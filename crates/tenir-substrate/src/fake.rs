@@ -53,6 +53,8 @@
 //! | After [`Fake::sigterm_worker`] a process that does not ignore `SIGTERM` is dead, and the actor reads `RUNNING` until its synchronous suspend fails `UNAVAILABLE` (atelet's text); the actor is then `SUSPENDING` and a request gets `(got: ACTOR_STATE_SUSPENDING, want ACTOR_STATE_SUSPENDED)`; it is `CRASHED` only when the test removes the worker (the old pod is gone, six seconds and more later); one that ignores `SIGTERM` ([`Fake::ignore_sigterm`]), or one suspended before the signal (the `preStop` hook), is suspended and resumes elsewhere with every file | C6 (`13/checks-c/c06.log:28-30` the `SUSPENDING` reads; `:34` the plain image's failed suspend; `:45-111` the other images: the `log` and `wrapped` ones suspended, `:57,103`, the `exit` one failed like the plain one, `:80`), C6b (`17/checks-c/c06b.log:43,54,57` the run without the hook, the old pod gone +11.7 s; `:99-139` the runs with the `preStop` hook, suspended before the signal) | SEEN. Not seen: what a request gets between the signal and the failed suspend (the stand-in refuses it loudly); the crash message when the old pod goes (ASSUMED: the worker-gone text); that an asynchronous suspend fails the same (ASSUMED) |
 //! | A worker removed without warning ([`Fake::remove_worker`]) crashes its actors at once: `worker pod went away while hosting the actor`; a revert and a request resume them on another worker with the last durable files | C6, killed (`13/checks-c/c06.log:121-139`) | SEEN |
 //! | A delete with a uid or a version that is not the object's (`DeleteOptions`: a later actor or policy under the same name) is refused and removes nothing | the proto (`DeleteOptions`: "delete only if the resource still has this uid") | PROTO; ASSUMED: the code `FAILED_PRECONDITION` and the text. The driver reads the actor after any failed delete and does not depend on the code |
+//! | A slow delete ([`Fake::delete_slowly`]): `DeleteActor` answers, and the actor reads `DELETING` until the stand-in's clock has moved on by the time set; then it goes, with its egress policy | the proto (`ActorState.DELETING`); no check saw an actor in that state | PROTO for the state; ASSUMED: how long it lasts, that the call answers before the actor goes, and that a repeat of the delete answers as the first did |
+//! | A delete that leaves the egress policy behind ([`Fake::delete_leaves_policy`]): the actor goes and its policy stays, held under the actor's name, until it is deleted by its own uid (a delete of it that sends no uid is refused `FAILED_PRECONDITION`, so a test sees the uid was sent); a create of a policy under that name is `ALREADY_EXISTS` | nothing: the proto says the policy goes with the actor | ASSUMED, all of it: a case the session driver must survive, not one seen |
 //! | `DeleteActor` removes an actor at once, in any state, with its egress policy | C9 (`13/checks-a/c09.log:27`: `DeleteActor` answered ok in 17 ms), C7 (`13/checks-b/c07.log:95`); the proto (`DeleteActor`: a running actor's workload is terminated and its worker released before the record is removed) | SEEN that a call answered ok. PROTO for a running actor. ASSUMED: the removal is at once in every state, with no `DELETING` step in between, and the policy goes with it. The session driver does not rely on either: it reads the actor after a delete (one still there is "deleting", and an open of it waits), and deletes a policy left behind |
 //! | The router ([`Fake::request`]) answers `404 actor <atespace>/<name> not found` for an actor that does not exist | nothing: no trace has the text | ASSUMED: the status and the text |
 //! | A template cannot be deleted while actors point at it | nothing | ASSUMED: the code and the text |
@@ -81,7 +83,8 @@
 //! Tests set what goes wrong: [`Fake::fail`] makes the next calls of a method
 //! answer with a status, [`Fake::delay`] makes a method slow, and the methods
 //! above break actors and workers. What was called, and with which token, is
-//! read back with [`Fake::calls`] and [`Fake::tokens`].
+//! read back with [`Fake::calls`] and [`Fake::tokens`]; how many calls of a
+//! method were in the server at once, at most, with [`Fake::most_at_once`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -226,6 +229,20 @@ struct State {
     suspends: Vec<i32>,
     faults: Vec<Fault>,
     delays: BTreeMap<String, Duration>,
+    /// The calls of each method in the server now, and the most at once.
+    in_flight: BTreeMap<String, (usize, usize)>,
+    /// How long a deleted actor reads `DELETING`, when a test set it.
+    slow_delete: Option<Duration>,
+    /// The actors being deleted, and when each goes.
+    deleting: BTreeMap<Key, SystemTime>,
+    /// Whether a delete leaves the actor's egress policy behind.
+    leave_policy: bool,
+    /// The policies a delete left behind, which are deleted only by their
+    /// own uid.
+    left_behind: BTreeSet<Key>,
+    /// The uid each `DeleteActorEgressPolicy` sent, in order: empty when it
+    /// sent none.
+    policy_deletes: Vec<String>,
     page_size: usize,
     require_token: Option<String>,
 }
@@ -338,6 +355,41 @@ fn born(m: &mut Option<ate::ResourceMetadata>, uid: String, now: SystemTime) {
 fn now(s: &State) -> SystemTime {
     s.now
         .unwrap_or(SystemTime::UNIX_EPOCH + Duration::from_secs(START))
+}
+
+/// Removes the actors whose slow delete is due, with their egress policies
+/// unless a delete leaves them ([`Fake::delete_leaves_policy`]).
+fn finish_deletes(s: &mut State) {
+    let at = now(s);
+    let due: Vec<Key> = s
+        .deleting
+        .iter()
+        .filter(|(_, goes)| **goes <= at)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in due {
+        s.deleting.remove(&k);
+        s.actors.remove(&k);
+        s.rt.remove(&k);
+        if !s.leave_policy {
+            s.egress.remove(&k);
+        } else if s.egress.contains_key(&k) {
+            s.left_behind.insert(k.clone());
+        }
+    }
+}
+
+/// A call that leaves the server when this is dropped: answered, failed, or
+/// given up by its client in the middle of a wait.
+struct Leaves<'a>(&'a Fake, &'static str);
+
+impl Drop for Leaves<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((now, _)) = s.in_flight.get_mut(self.1) {
+            *now = now.saturating_sub(1);
+        }
+    }
 }
 
 /// The name a test gives a worker, which is its pod's name. The API's own
@@ -737,6 +789,41 @@ impl Fake {
         self.lock().delays.insert(method.to_owned(), by);
     }
 
+    /// From now on, a deleted actor reads `DELETING` until the stand-in's
+    /// clock ([`Fake::advance`]) has moved on by `by`, and then goes, with
+    /// its egress policy. ASSUMED (see the table).
+    pub fn delete_slowly(&self, by: Duration) {
+        self.lock().slow_delete = Some(by);
+    }
+
+    /// From now on, a delete of an actor leaves its egress policy behind,
+    /// under the actor's name. ASSUMED (see the table): the proto says the
+    /// policy goes with the actor.
+    pub fn delete_leaves_policy(&self, leaves: bool) {
+        self.lock().leave_policy = leaves;
+    }
+
+    /// The most calls of `method` that were in the server at once, counted
+    /// as they arrive and as they are answered (a call that waits for
+    /// [`Fake::delay`] is in the server while it waits).
+    pub fn most_at_once(&self, method: &str) -> usize {
+        self.lock()
+            .in_flight
+            .get(method)
+            .map_or(0, |(_, most)| *most)
+    }
+
+    /// The uid that each `DeleteActorEgressPolicy` sent, in order: empty
+    /// when it sent none.
+    pub fn policy_deletes(&self) -> Vec<String> {
+        self.lock().policy_deletes.clone()
+    }
+
+    /// How many calls of `method` are in the server now.
+    pub fn in_server(&self, method: &str) -> usize {
+        self.lock().in_flight.get(method).map_or(0, |(now, _)| *now)
+    }
+
     /// Lists answer in pages of `size` when the request does not say.
     pub fn page_size(&self, size: usize) {
         self.lock().page_size = size;
@@ -777,14 +864,17 @@ impl Fake {
     /// Sets the time that the stand-in's create, update, crash and snapshot
     /// times read. It starts at 2026-12-06T00:00:00Z and moves only here.
     pub fn set_time(&self, at: SystemTime) {
-        self.lock().now = Some(at);
+        let mut s = self.lock();
+        s.now = Some(at);
+        finish_deletes(&mut s);
     }
 
-    /// Moves the clock on.
+    /// Moves the clock on. An actor whose slow delete is due goes.
     pub fn advance(&self, by: Duration) {
         let mut s = self.lock();
         let at = now(&s) + by;
         s.now = Some(at);
+        finish_deletes(&mut s);
     }
 
     pub fn now(&self) -> SystemTime {
@@ -1259,6 +1349,9 @@ impl Fake {
                     Some(_) => {}
                 }
             }
+            let (now, most) = s.in_flight.entry(method.to_owned()).or_default();
+            *now += 1;
+            *most = (*most).max(*now);
             let fault = s
                 .faults
                 .iter_mut()
@@ -1269,6 +1362,9 @@ impl Fake {
                 });
             (fault, s.delays.get(method).copied())
         };
+        // The call leaves the server when this returns, or when the
+        // client gives it up and the wait is dropped.
+        let _leaves = Leaves(self, method);
         if let Some(fault) = fault {
             return Err(fault);
         }
@@ -1716,9 +1812,27 @@ impl Service for Fake {
         let mut s = self.lock();
         let held = s.actors.get(&k).ok_or_else(|| not_found("actor", &k))?;
         precondition(&request.get_ref().options, &held.metadata, "actor", &k)?;
+        if let Some(by) = s.slow_delete {
+            let at = now(&s);
+            let goes = *s.deleting.entry(k.clone()).or_insert(at + by);
+            let actor = s.actors.get_mut(&k).expect("read above");
+            if state_of(actor) != ate::ActorState::Deleting {
+                set_state(actor, ate::ActorState::Deleting);
+                bump(&mut actor.metadata, at);
+            }
+            let actor = actor.clone();
+            if goes <= at {
+                finish_deletes(&mut s);
+            }
+            return Ok(Response::new(actor));
+        }
         let actor = s.actors.remove(&k).expect("read above");
         s.rt.remove(&k);
-        s.egress.remove(&k);
+        if !s.leave_policy {
+            s.egress.remove(&k);
+        } else if s.egress.contains_key(&k) {
+            s.left_behind.insert(k.clone());
+        }
         Ok(Response::new(actor))
     }
 
@@ -1812,11 +1926,24 @@ impl Service for Fake {
         let k = reference(&r.actor)?;
         check_policy_name(&r.name)?;
         let mut s = self.lock();
+        let uid = r
+            .options
+            .as_ref()
+            .map(|o| o.uid.clone())
+            .unwrap_or_default();
+        s.policy_deletes.push(uid.clone());
         let held = s
             .egress
             .get(&k)
             .ok_or_else(|| not_found("egress policy of actor", &k))?;
+        if uid.is_empty() && s.left_behind.contains(&k) {
+            return Err(Status::failed_precondition(format!(
+                "the egress policy of actor {}/{} was left behind by a delete, and is deleted only by its own uid",
+                k.0, k.1
+            )));
+        }
         precondition(&r.options, &held.metadata, "egress policy of actor", &k)?;
+        s.left_behind.remove(&k);
         Ok(Response::new(s.egress.remove(&k).expect("read above")))
     }
 

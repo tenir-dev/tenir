@@ -45,7 +45,8 @@ use serde::{Deserialize, Serialize};
 use super::egress::EgressRule;
 use super::template::{
     AGENT_PORT, ActorTemplate, CONTAINER, CREDENTIAL_PLACEHOLDER, ENV_CERT_FILE, ENV_PORT, EnvVar,
-    SESSION_DIR, TRUST_DIR, TRUST_VOLUME, cert_file, cpu_millicores, memory_bytes,
+    MEMORY_BYTES_MIN, SESSION_DIR, TRUST_DIR, TRUST_VOLUME, cert_file, cpu_millicores,
+    memory_bytes,
 };
 use super::{AGENT_NAME_MAX, SessionSettings, SessionVersion};
 use crate::name::Name;
@@ -315,8 +316,9 @@ fn check_outside(
 /// The rules of a template that need neither the charter nor its version,
 /// which the driver's read runs too (design 19.1): a template that breaks one
 /// costs its version alone there. Every container's environment follows
-/// [`check_env`], and the limits are above zero. The strict read checks the
-/// limits against the version, which holds them above zero.
+/// [`check_env`], the CPU limit is above zero, and the memory limit is at
+/// least [`MEMORY_BYTES_MIN`] (design 19.8). The strict read checks the
+/// limits against the version, which holds them so.
 fn check_own_rules(t: &ActorTemplate, at: &str, errors: &mut Errors) {
     for (n, c) in t.containers.iter().enumerate() {
         check_env(&c.env, &format!("{at}.containers[{n}].env"), errors);
@@ -332,6 +334,14 @@ fn check_own_rules(t: &ActorTemplate, at: &str, errors: &mut Errors) {
         errors.push(
             format!("{at}.resources.limits.memoryBytes"),
             "is 0: a session needs some memory",
+        );
+    } else if limits.memory_bytes < MEMORY_BYTES_MIN {
+        errors.push(
+            format!("{at}.resources.limits.memoryBytes"),
+            format!(
+                "is {} bytes, and an agent's memory limit is at least 1 MiB ({MEMORY_BYTES_MIN} bytes)",
+                limits.memory_bytes
+            ),
         );
     }
 }
