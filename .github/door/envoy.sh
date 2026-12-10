@@ -319,12 +319,23 @@ checked() {
   [[ -n "${id}" ]] || return 0
   jq -c --arg id "${id}" 'select(.headers["x-request-id"] == $id)' "${out}/driver-$1/checks.jsonl"
 }
-# The response headers of the last request, kept by `expect ... -D`.
+# A response header of the last request, kept by `expect ... -D`: its
+# values on one line, or nothing.
+got_header() { grep -i "^$1:" "${work}/head" | cut -d: -f2- | tr -d '\r' | sed 's/^ *//' | tr '\n' ' ' | sed 's/ $//'; }
+# The answer that `what` names carried no set-cookie, and each marker named
+# after it arrived: the stand-in that sent the marker sent a set-cookie
+# beside it, and the door removed the one and not the other.
 no_set_cookie() {
-  local got
-  got=$(grep -i '^set-cookie' "${work}/head" | tr -d '\r' | tr '\n' ' ')
-  echo "$1: set-cookie the caller got: ${got:-none}"
-  [[ -z "${got}" ]] || fail "$1: the caller got ${got}"
+  local what="$1" got marker
+  shift
+  got=$(got_header set-cookie)
+  echo "${what}: set-cookie the caller got: ${got:-none}"
+  [[ -z "${got}" ]] || fail "${what}: the caller got ${got}"
+  for marker in "$@"; do
+    echo "${what}: ${marker} the caller got: $(got_header "${marker}")"
+    [[ -n "$(got_header "${marker}")" ]] ||
+      fail "${what}: no ${marker}: no set-cookie was sent with this answer, so the case shows nothing"
+  done
 }
 # The request the router echoed has exactly this target, the door's own
 # name as its host, the door's view of the caller's address alone, and
@@ -499,31 +510,57 @@ clean "a cookie" growth/release-helper--s1 growth/release-helper
 checked growth | jq -e '.headers.cookie == null' >/dev/null || fail "the driver got the caller's cookie"
 # An agent's answer, the headers a driver adds on an allowed request, a
 # driver's refusal, and the door's own refusals after a driver's answer
-# that set one: the caller gets no set-cookie from any of them.
+# that set one: the caller gets no set-cookie from any of them. Each
+# stand-in sends a marker beside each set-cookie, which the door does not
+# remove: a marker that arrived shows the answer was sent with a cookie.
 cookie=(-H "x-test-set-cookie: 1" -D "${work}/head")
 expect 200 "the agent sets a cookie, and the driver adds one to its allow" "${auth[@]}" "${cookie[@]}" \
   -H "x-test-answer: own" "${door}/growth/release-helper/whoami"
 [[ "$(echoed '."set-cookie"')" == '"from-the-agent=1"' ]] || fail "the router stand-in set no cookie"
-no_set_cookie "the agent's answer and the driver's allow"
+no_set_cookie "the agent's answer and the driver's allow" x-test-cookie-sent-by-agent x-test-cookie-sent-by-driver
 expect 200 "the driver adds set-cookie to its answer" "${auth[@]}" -H "x-test-answer: respond:set-cookie" \
   -D "${work}/head" "${door}/growth/release-helper/whoami"
-no_set_cookie "the driver's allow, respond:set-cookie"
+no_set_cookie "the driver's allow, respond:set-cookie" x-test-cookie-sent-by-driver
 expect 403 "the driver refuses, and sets a cookie" "${auth[@]}" "${cookie[@]}" -H "x-test-answer: deny" \
   "${door}/growth/release-helper/whoami"
 grep -q 'denied by the driver' "${work}/body" || fail "deny with a cookie: not the driver's refusal"
-no_set_cookie "the driver's refusal"
+no_set_cookie "the driver's refusal" x-test-cookie-sent-by-driver
 expect 403 "the team check refuses an answer that set a cookie" "${auth[@]}" "${cookie[@]}" \
   -H "x-test-answer: other" "${door}/growth/release-helper/whoami"
 grep -q 'RBAC: access denied' "${work}/body" || fail "other with a cookie: not refused by the team check"
-no_set_cookie "the team check's refusal"
-expect 500 "the door refuses an answer that set another request header, and a cookie" "${auth[@]}" "${cookie[@]}" \
-  -H "x-test-answer: extra:x-other" "${door}/growth/release-helper/whoami"
-no_set_cookie "the refusal of a driver's answer"
+no_set_cookie "the team check's refusal" x-test-cookie-sent-by-driver
 expect 502 "a path under _tenir, the driver allows it and sets a cookie" "${auth[@]}" "${cookie[@]}" \
   -H "x-test-answer: own" -X POST "${door}/growth/release-helper/_tenir/session"
-no_set_cookie "the _tenir lock's refusal"
-expect 404 "no such agent, with a cookie asked" "${auth[@]}" "${cookie[@]}" "${door}/nowhere/"
-no_set_cookie "the door's 404"
+no_set_cookie "the _tenir lock's refusal" x-test-cookie-sent-by-driver
+# The door's 500 for a driver's answer that sets another request header is
+# sent before the driver's response headers are taken, so no set-cookie case
+# can fail there. What it asserts instead: nothing of the driver's answer
+# reaches the caller, neither the marker nor a set-cookie.
+expect 500 "the door refuses an answer that set another request header, and a cookie" "${auth[@]}" "${cookie[@]}" \
+  -H "x-test-answer: extra:x-other" "${door}/growth/release-helper/whoami"
+echo "the refusal of a driver's answer: set-cookie '$(got_header set-cookie)'," \
+  "x-test-cookie-sent-by-driver '$(got_header x-test-cookie-sent-by-driver)'"
+[[ -z "$(got_header set-cookie)" && -z "$(got_header x-test-cookie-sent-by-driver)" ]] ||
+  fail "the refusal of a driver's answer carries the driver's response headers"
+
+echo "== the door does not police redirects (design 19.5)"
+# Envoy's external authorisation over gRPC has no setting for the headers of
+# a denied answer, so the door cannot drop a driver's location and keep an
+# agent's: both reach the caller as they were set.
+before=$(routed)
+expect 307 "the driver refuses with a redirect to another host" "${auth[@]}" -H "x-test-answer: redirect" \
+  -D "${work}/head" "${door}/growth/release-helper/whoami"
+grep -q 'redirected by the driver' "${work}/body" || fail "redirect: not the driver's refusal"
+nothing_routed "${before}" "the driver's redirect"
+echo "the driver's 307: location '$(got_header location)'"
+[[ "$(got_header location)" == "https://elsewhere.example/from-the-driver" ]] ||
+  fail "the driver's 307: location '$(got_header location)', not the one it set"
+expect 302 "the agent answers with a redirect to another host" "${auth[@]}" -H "x-test-answer: own" \
+  -H "x-test-redirect: 1" -D "${work}/head" "${door}/growth/release-helper/whoami"
+clean "the agent's redirect" growth/release-helper--s1 growth/release-helper
+echo "the agent's 302: location '$(got_header location)'"
+[[ "$(got_header location)" == "https://elsewhere.example/from-the-agent" ]] ||
+  fail "the agent's 302: location '$(got_header location)', not the one it set"
 
 echo "== the candidate route"
 expect 200 "a session on a version" "${auth[@]}" -H "x-test-answer: own" \
@@ -609,12 +646,23 @@ routes_check "${version}" || fail "the files as rendered: the routes check fails
 expect 200 "the status port, /loaded? with an empty query" --path-as-is "http://127.0.0.1:8090/loaded?"
 [[ "$(grep -c . "${work}/body")" -eq 2 ]] || fail "/loaded? answers more than the two readouts"
 for path in /loaded?filter=. "/loaded?x" /loaded/ /Loaded //loaded /loaded%3Ffilter=. /stats "/stats?filter=." \
-  /config_dump /clusters /listeners /server_info /ready /admin/config_dump; do
+  /config_dump /clusters /listeners /server_info /ready /admin/config_dump \
+  /x/../loaded /loaded/../loaded /routes/../loaded /%2e%2e/loaded /x/%2E%2E/loaded /%6Coaded /loade%64 /%2Floaded \
+  /%2fstats /x/../stats /%73tats /stats%3Ffilter=. /x/%2e%2e/config_dump /config%5Fdump /loaded/../stats \
+  /quitquitquit /logging /runtime_modify; do
   expect 404 "the status port, ${path}" --path-as-is "http://127.0.0.1:8090${path}"
   grep -q 'version_text\|config_dump\|"@type"' "${work}/body" && fail "${path}: the status port answered Envoy's admin"
 done
 expect 404 "the status port, a POST to /loaded" -X POST http://127.0.0.1:8090/loaded
 expect 404 "the status port, a HEAD of /loaded" -I http://127.0.0.1:8090/loaded
+for method in PUT DELETE OPTIONS; do
+  expect 404 "the status port, ${method} /loaded" -X "${method}" http://127.0.0.1:8090/loaded
+  grep -q 'version_text' "${work}/body" && fail "${method} /loaded: the status port answered Envoy's admin"
+done
+for path in /quitquitquit /logging /runtime_modify /x/../quitquitquit; do
+  expect 404 "the status port, a POST to ${path}" --path-as-is -X POST "http://127.0.0.1:8090${path}"
+done
+[[ "$(admin /ready)" == "LIVE" ]] || fail "Envoy is no longer live after the status port's refused paths"
 expect 404 "/loaded, through the door's own listener" "${auth[@]}" "${door}/loaded"
 expect 200 "the API server's keys, through the relay" http://127.0.0.1:8090/keys/pod
 expect 200 "Agent Substrate's keys, from its issuer" http://127.0.0.1:8090/keys/actor
@@ -679,27 +727,50 @@ routes_check "${good}" || fail "every file of ${good:0:12}… loaded: the routes
 
 echo "== one listener or one cluster that Envoy refuses alone"
 # Envoy applies listeners and clusters one at a time: it refuses the one it
-# cannot apply and keeps the rest of the file. The door's listener on the
-# readiness listener's port is one it parses and cannot apply.
+# cannot apply and keeps the rest of the file. The routes check must fail
+# for the readout alone: /routes/<version> answers 200, /loaded answers 200,
+# the other file's readout is the new version, and the refused file's is the
+# version before.
+refused_alone() {
+  local what="$1" want="$2" refused="$3" before="$4" code loaded lds cds
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8090/routes/${want}")
+  loaded=$(curl -s -o "${work}/loaded" -w '%{http_code}' http://127.0.0.1:8090/loaded)
+  lds=$(readout listener_manager.lds.version_text "${work}/loaded")
+  cds=$(readout cluster_manager.cds.version_text "${work}/loaded")
+  echo "${what}: /routes/${want:0:12}… answered ${code}; /loaded answered ${loaded}; the listeners applied whole" \
+    "${lds:0:12}…, the clusters ${cds:0:12}…; the version before ${before:0:12}…"
+  [[ "${code}" == 200 ]] || fail "${what}: /routes/${want:0:12}… answered ${code}, not 200"
+  [[ "${loaded}" == 200 ]] || fail "${what}: /loaded answered ${loaded}, not 200"
+  if [[ "${refused}" == listeners ]]; then
+    [[ "${lds}" == "${before}" ]] || fail "${what}: the listeners applied whole are ${lds}, not the version before"
+    [[ "${cds}" == "${want}" ]] || fail "${what}: the clusters applied whole are ${cds}, not the new version"
+  else
+    [[ "${cds}" == "${before}" ]] || fail "${what}: the clusters applied whole are ${cds}, not the version before"
+    [[ "${lds}" == "${want}" ]] || fail "${what}: the listeners applied whole are ${lds}, not the new version"
+  fi
+  if routes_check "${want}"; then
+    fail "${what}: the routes check passes for ${want:0:12}…, while the door holds the ${refused} before"
+  fi
+}
+# The door's listener on the readiness listener's port is one Envoy parses
+# and cannot apply. The version before is ${good}, applied whole above.
 lds_refused=$(refusals listener_manager.lds)
 next=$(printf '%s door listener' "${version}" | sha256sum | cut -c1-64)
 release "${next}" lds.yaml '(.resources[] | select(.name == "door") | .address.socket_address.port_value) = 8081'
 [[ "$(refusals listener_manager.lds)" -gt "${lds_refused}" ]] ||
   fail "the door's listener on port 8081: Envoy did not refuse it"
 admin /listeners | grep -E '^door::' | tee -a "${out}/updates-stale.txt"
-if routes_check "${next}"; then
-  fail "the door's listener refused alone: the routes check passes for ${next:0:12}…, while the door serves the listener before"
-fi
+refused_alone "the door's listener refused alone" "${next}" listeners "${good}"
 # One driver's cluster whose trust bundle is a file that is not there: Envoy
-# parses it, and cannot build it.
+# parses it, and cannot build it. The version before is the release just
+# above, whose clusters Envoy applied whole.
+before_cds="${next}"
 cds_refused=$(refusals cluster_manager.cds)
 next=$(printf '%s driver cluster' "${version}" | sha256sum | cut -c1-64)
 release "${next}" cds.yaml '(.resources[] | select(.name == "driver_claims") | .transport_socket.typed_config.common_tls_context.validation_context.trusted_ca.filename) = "/run/door/servicedns-ca/no-such-file.pem"'
 [[ "$(refusals cluster_manager.cds)" -gt "${cds_refused}" ]] ||
   fail "claims' driver's cluster with no trust bundle: Envoy did not refuse it"
-if routes_check "${next}"; then
-  fail "claims' driver's cluster refused alone: the routes check passes for ${next:0:12}…, while the door holds the cluster before"
-fi
+refused_alone "claims' driver's cluster refused alone" "${next}" clusters "${before_cds}"
 
 echo "== a whole file that Envoy refuses"
 next=$(printf '%s lds' "${version}" | sha256sum | cut -c1-64)

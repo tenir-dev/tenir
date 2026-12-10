@@ -35,12 +35,22 @@
 //	extra:<name>     OK with own's header, and <name>: forged
 //	remove:<name>    OK with own's header, and <name> removed
 //	respond:<name>   OK with own's header, and the response header
-//	                 <name>: forged-by-the-driver
+//	                 <name>: forged-by-the-driver, with the marker
+//	                 x-test-cookie-sent-by-driver: respond beside it
 //	deny             denied, 403
+//	redirect         denied, 307, with location: https://elsewhere.example/from-the-driver
 //
 // A request with the header `x-test-set-cookie` has its driver's answer,
-// whatever it is, add the response header `set-cookie: from-the-driver=1`,
-// and the router's answer `set-cookie: from-the-agent=1`.
+// whatever it is, add the response header `set-cookie: from-the-driver=1`
+// and the marker `x-test-cookie-sent-by-driver: 1` beside it, and the
+// router's answer `set-cookie: from-the-agent=1` and the marker
+// `x-test-cookie-sent-by-agent: 1`. The door removes `set-cookie` and not the
+// markers, so a marker that reached the caller shows that a cookie was sent
+// with it.
+//
+// A request with the header `x-test-redirect` gets from the router the
+// answer 302, `location: https://elsewhere.example/from-the-agent`, with its
+// echo as the body.
 //
 // It writes each check it got to <out>/checks.jsonl, with the request's
 // headers, path, context extensions and metadata, and each access log
@@ -178,10 +188,15 @@ func router(out string) http.Handler {
 		echo := map[string]any{"method": r.Method, "path": r.URL.RequestURI(), "headers": headers}
 		if r.Header.Get("x-test-set-cookie") != "" {
 			w.Header().Set("set-cookie", "from-the-agent=1")
+			w.Header().Set("x-test-cookie-sent-by-agent", "1")
 			echo["set-cookie"] = "from-the-agent=1"
 		}
 		seen.write(echo)
 		w.Header().Set("content-type", "application/json")
+		if r.Header.Get("x-test-redirect") != "" {
+			w.Header().Set("location", "https://elsewhere.example/from-the-agent")
+			w.WriteHeader(http.StatusFound)
+		}
 		_ = json.NewEncoder(w).Encode(echo)
 	})
 }
@@ -224,11 +239,14 @@ func (s *authServer) Check(ctx context.Context, req *auth.CheckRequest) (*auth.C
 	if err != nil || req.GetAttributes().GetRequest().GetHttp().GetHeaders()["x-test-set-cookie"] == "" {
 		return response, err
 	}
-	cookie := header("set-cookie", "from-the-driver=1", core.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD)
+	cookie := []*core.HeaderValueOption{
+		header("set-cookie", "from-the-driver=1", core.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD),
+		header("x-test-cookie-sent-by-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
+	}
 	if allowed := response.GetOkResponse(); allowed != nil {
-		allowed.ResponseHeadersToAdd = append(allowed.ResponseHeadersToAdd, cookie)
+		allowed.ResponseHeadersToAdd = append(allowed.ResponseHeadersToAdd, cookie...)
 	} else if denied := response.GetDeniedResponse(); denied != nil {
-		denied.Headers = append(denied.Headers, cookie)
+		denied.Headers = append(denied.Headers, cookie...)
 	}
 	return response, nil
 }
@@ -298,15 +316,27 @@ func (s *authServer) answer(_ context.Context, req *auth.CheckRequest) (*auth.Ch
 		return ok(nil, nil), nil
 	case strings.HasPrefix(answer, "respond:"):
 		response := ok([]*core.HeaderValueOption{set}, nil)
-		response.GetOkResponse().ResponseHeadersToAdd = []*core.HeaderValueOption{header(
-			strings.TrimPrefix(answer, "respond:"), "forged-by-the-driver",
-			core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD)}
+		response.GetOkResponse().ResponseHeadersToAdd = []*core.HeaderValueOption{
+			header(strings.TrimPrefix(answer, "respond:"), "forged-by-the-driver",
+				core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
+			header("x-test-cookie-sent-by-driver", "respond", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
+		}
 		return response, nil
 	case strings.HasPrefix(answer, "extra:"):
 		return ok([]*core.HeaderValueOption{set, header(strings.TrimPrefix(answer, "extra:"), "forged",
 			core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD)}, nil), nil
 	case strings.HasPrefix(answer, "remove:"):
 		return ok([]*core.HeaderValueOption{set}, []string{strings.TrimPrefix(answer, "remove:")}), nil
+	case answer == "redirect":
+		return &auth.CheckResponse{
+			Status: &status.Status{Code: int32(code.Code_PERMISSION_DENIED)},
+			HttpResponse: &auth.CheckResponse_DeniedResponse{DeniedResponse: &auth.DeniedHttpResponse{
+				Status: &typev3.HttpStatus{Code: typev3.StatusCode_TemporaryRedirect},
+				Headers: []*core.HeaderValueOption{header("location", "https://elsewhere.example/from-the-driver",
+					core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD)},
+				Body: "redirected by the driver\n",
+			}},
+		}, nil
 	default:
 		return &auth.CheckResponse{
 			Status: &status.Status{Code: int32(code.Code_PERMISSION_DENIED)},
