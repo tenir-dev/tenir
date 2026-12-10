@@ -3093,7 +3093,7 @@ fn the_door_s_account_names_the_charter_s_pull_secret_and_tenir_writes_no_secret
         assert_eq!(
             account["imagePullSecrets"],
             serde_json::json!([{ "name": "acme-registry-pull" }]),
-            "{account}"
+            "a Tenir service account names the charter's pull Secret in its imagePullSecrets"
         );
     }
     let door = accounts(&named, "platform/lab/system/door/");
@@ -3102,8 +3102,7 @@ fn the_door_s_account_names_the_charter_s_pull_secret_and_tenir_writes_no_secret
     assert_eq!(
         door[0]["imagePullSecrets"],
         serde_json::json!([{ "name": "acme-registry-pull" }]),
-        "the door's account names the charter's pull Secret, which the user makes in tenir-door: {}",
-        door[0]
+        "the door's account names the charter's pull Secret in its imagePullSecrets, which the user makes in tenir-door"
     );
     let deployment = named
         .iter()
@@ -3135,8 +3134,7 @@ fn the_door_s_account_names_the_charter_s_pull_secret_and_tenir_writes_no_secret
     assert_eq!(door.len(), 1);
     assert!(
         door[0].get("imagePullSecrets").is_none(),
-        "no pull Secret in the charter, none on the door's account: {}",
-        door[0]
+        "no pull Secret in the charter, no imagePullSecrets on the door's account"
     );
 }
 

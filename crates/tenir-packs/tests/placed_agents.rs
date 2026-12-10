@@ -160,12 +160,12 @@ fn lost(back: &Value, found: &Value, at: &str) -> Option<String> {
 /// not know, or one in the wrong place, is lost, and fails here.
 fn typed<K: serde::de::DeserializeOwned + serde::Serialize>(found: &Value) -> K {
     let typed: K = serde_json::from_value(found.clone())
-        .unwrap_or_else(|e| panic!("{} is not one: {e}", found["kind"]));
+        .unwrap_or_else(|e| panic!("not a {}: {e}", std::any::type_name::<K>()));
     let back = serde_json::to_value(&typed).unwrap();
     if let Some(at) = lost(&back, found, "") {
         panic!(
-            "{} {}: its type does not know {at}, which Kubernetes would drop or refuse",
-            found["kind"], found["metadata"]["name"]
+            "{}: its type does not know {at}, which Kubernetes would drop or refuse",
+            std::any::type_name::<K>()
         );
     }
     typed
