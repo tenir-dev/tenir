@@ -1151,8 +1151,10 @@ elif case == "refused":
 elif case == "stopped":
     # `replica`, the only one that served, stopped at `stopped` (SIGSTOP);
     # the job saw the door drop it at `dropped`. A question sent to it before
-    # that waits the authorisation filter's own timeout, `timeout` ms.
-    tag, replica, stopped, dropped, timeout = args[0], args[1], int(args[2]), int(args[3]), int(args[4])
+    # that waits until the authorisation filter's own timeout, `timeout` ms,
+    # or until the door's PINGs close the dead connection it went on, at the
+    # latest `ka_bound` ms after the stop, whichever comes first.
+    tag, replica, stopped, dropped, timeout, ka_bound = args[0], args[1], int(args[2]), int(args[3]), int(args[4]), int(args[5])
     rows, took = run(tag)
     got = reached(rows)
     summary(tag, rows, got)
@@ -1160,25 +1162,32 @@ elif case == "stopped":
           + ", ".join(f"+{ms - stopped} ms {code} in {took[name]} ms" for ms, code, name in rows))
     if not rows:
         fail(f"{tag}: no request was sent")
-    waited = [row for row in rows if row[0] < stopped + 400]
+    waited = [row for row in rows if took[row[2]] >= 500]
     fast = [row for row in rows if row[0] > dropped]
-    print(f"{tag}: {len(waited)} request(s) sent in the first 400 ms, before the door could drop {replica}; "
-          f"{len(fast)} sent after the job saw it dropped at +{dropped - stopped} ms")
-    if not waited or not fast:
-        fail(f"{tag}: the run sent no request before the drop, or none after it")
+    print(f"{tag}: {len(waited)} request(s) waited on {replica}; {len(fast)} sent after the job saw it dropped at +{dropped - stopped} ms")
+    if not [row for row in rows if row[0] < stopped + 400] or not fast:
+        fail(f"{tag}: the run sent no request in the first 400 ms, or none after the drop")
     for ms, code, name in rows:
         if code != "503":
             fail(f"{tag}: {name}, sent at +{ms - stopped} ms, got {code}, not 503: a request was let through or refused otherwise")
-    for ms, code, name in waited:
-        if not timeout - 50 <= took[name] <= timeout + 1000:
-            fail(f"{tag}: {name}, sent at +{ms - stopped} ms, was refused in {took[name]} ms, "
-                 f"not after the filter's {timeout} ms timeout")
+    for ms, code, name in rows:
+        if ms < stopped + 400 and took[name] < 500:
+            fail(f"{tag}: {name}, sent at +{ms - stopped} ms, before the door could drop {replica}, was refused at once")
     for ms, code, name in fast:
         if took[name] >= 500:
             fail(f"{tag}: {name}, sent after the drop, took {took[name]} ms: the door still asked {replica}")
-    for ms, code, name in rows:
-        if not (took[name] < 500 or timeout - 50 <= took[name] <= timeout + 1000):
-            fail(f"{tag}: {name} took {took[name]} ms: neither the filter's timeout nor a refusal at once")
+    by_timeout = [row for row in waited if timeout - 50 <= took[row[2]] <= timeout + 1000]
+    by_close = [row for row in waited if took[row[2]] < timeout - 50]
+    print(f"{tag}: of those that waited, {len(by_timeout)} were refused at the filter's {timeout} ms timeout and "
+          f"{len(by_close)} when the door closed the dead connection, at "
+          + (", ".join(sorted({f"+{ms + took[name] - stopped} ms" for ms, _, name in by_close})) or "no time")
+          + f" after the stop (its keepalive's bound: {ka_bound} ms)")
+    for ms, code, name in waited:
+        end = ms + took[name] - stopped
+        if took[name] > timeout + 1000:
+            fail(f"{tag}: {name} waited {took[name]} ms, past the filter's {timeout} ms timeout")
+        elif took[name] < timeout - 50 and end > ka_bound + GRACE_MS:
+            fail(f"{tag}: {name} was refused at +{end} ms, before its timeout and after the keepalive's bound")
 
 elif case == "keepalive":
     # `old` held the access log's stream when its process stopped at
@@ -1420,7 +1429,7 @@ fi
 wait "${stopped}"
 echo "claims' hosts: $(claims_hosts)"
 nothing_routed "${before}" "stopped"
-leader stopped stopped driver-claims-b "${t_stop}" "${dropped}" "${answer_timeout}"
+leader stopped stopped driver-claims-b "${t_stop}" "${dropped}" "${answer_timeout}" "${ka_bound}"
 kill -CONT "${replica_pid[driver-claims-b]}"
 wait_flags 127.0.0.7 healthy 5 || fail "stopped: 127.0.0.7 is not healthy again 5 s after its process went on"
 
