@@ -151,15 +151,24 @@ pub const DRIVER_ANSWER_TIMEOUT: &str = "3s";
 ///
 /// Envoy sends the next check one interval after the answer to the last one
 /// arrived, or after its timeout ran out (CI's job `door`, case "a leader
-/// that stops while its answer is slow"). So the door can go on using a
-/// replica for one interval and two timeouts after the replica last worked
-/// out `SERVING`: that answer may take up to a timeout to arrive, the next
-/// check goes an interval later, and its `NOT_SERVING`, or nothing, takes up
-/// to a timeout more. 1 s + 2 × 0.5 s = 2 s, which is
-/// [`tenir_record::agent::DRIVER_SERVE_LEAD_MS`]: a replica stops saying
-/// `SERVING` that long before it stops acting. A new leader is used as soon
-/// as the door has its first `SERVING`, at most an interval and a timeout
-/// after it began to say so.
+/// that stops while its answer is slow"). So the door's health checker can
+/// go on taking a replica as serving for one interval and two timeouts after
+/// the replica last worked out `SERVING`: that answer may take up to a
+/// timeout to arrive, the next check goes an interval later, and its
+/// `NOT_SERVING`, or nothing, takes up to a timeout more. 1 s + 2 × 0.5 s =
+/// 2 s, which is [`tenir_record::agent::DRIVER_SERVE_LEAD_MS`], the lead
+/// with which a replica stops saying `SERVING` before it stops acting.
+///
+/// The door can use the replica a little longer than that: Envoy's main
+/// thread then tells its workers, and a question already on its way still
+/// arrives. The job measures that tail, and allows it 100 ms past the 2 s.
+/// A question that arrives after the replica stopped acting is refused by
+/// the driver itself, with 503 and `Retry-After` (design 19.9: it "refuses
+/// every question once it is not acting"). So the cost of the tail is a
+/// refused request at the edge of a lost lease, never two replicas acting.
+///
+/// A new leader is used as soon as the door has its first `SERVING`, at
+/// most an interval and a timeout after it began to say so.
 pub const DRIVER_HEALTH_INTERVAL: &str = "1s";
 pub const DRIVER_HEALTH_TIMEOUT: &str = "0.5s";
 /// How often the door pings each connection to a driver's replica, by
@@ -1250,8 +1259,10 @@ fn tls_cluster(name: &str, host: &str, port: u16, client: bool, http2: bool) -> 
 ///   protocol for [`DRIVER_HEALTH_SERVICE`], on the driver's port and over
 ///   the same TLS. One `SERVING` makes a host healthy; one other answer, or
 ///   none within [`DRIVER_HEALTH_TIMEOUT`], makes it unhealthy, so the door
-///   uses a replica at most 2 s after it last worked out `SERVING`
-///   ([`DRIVER_HEALTH_INTERVAL`]'s arithmetic), and drops a replica whose
+///   takes a replica as serving for at most 2 s after it last worked out
+///   `SERVING`, and then for the time Envoy takes to tell its workers, and a
+///   question already on its way still arrives
+///   ([`DRIVER_HEALTH_INTERVAL`]'s arithmetic). It drops a replica whose
 ///   process stopped within an interval and a timeout, 1.5 s. Each change
 ///   reaches Envoy's workers at once: by default Envoy holds every change
 ///   that follows another within a second, so a new leader that answered

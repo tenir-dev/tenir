@@ -75,10 +75,16 @@ pub const DRIVER_HEALTH_SERVICE: &str = "tenir.session_driver.v1.Leader";
 
 /// How long before it stops acting a replica of a team's session driver
 /// stops answering `SERVING` for [`DRIVER_HEALTH_SERVICE`], in milliseconds
-/// (design 19.9): the longest the door can go on using a replica after it
-/// last worked out `SERVING`, one check interval and two timeouts of the
-/// door's health check. The door's renderer holds its settings to it, and
-/// the driver stops serving this long before its lease's acting ends.
+/// (design 19.9): one check interval and two timeouts of the door's health
+/// check, the longest the door's health checker can go on taking a replica
+/// as serving after it last worked out `SERVING`. The door can use the
+/// replica for a little longer: the time Envoy takes to tell its workers,
+/// and a question already on its way still arrives. A question that arrives
+/// after the replica stopped acting is refused by the driver itself (503,
+/// with `Retry-After`), so that tail costs a refused request at the edge of
+/// a lost lease, never two replicas acting. The door's renderer holds its
+/// settings to it, and the driver stops serving this long before its
+/// lease's acting ends.
 pub const DRIVER_SERVE_LEAD_MS: u64 = 2000;
 
 /// The longest an agent's name may be, in characters, so that `<agent>-<hash>`
