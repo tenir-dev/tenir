@@ -270,11 +270,17 @@ async fn a_pass_stops_when_the_lease_runs_out_in_the_middle() {
     let control = Control::connect(&control_config(&serving.uri))
         .await
         .unwrap();
-    // A lease that lasts 150 ms, acted on for 100, and a call that takes 120.
+    // A lease that lasts 3 s, acted on for 2, and a call that waits 30 s.
+    // The lapse is in real time here: the stand-in's server is real, so
+    // tokio's clock cannot be paused. The windows are wide so that a slow
+    // runner still reaches the create before acting ends.
     let timing = Timing {
-        duration: Duration::from_millis(150),
-        renew_every: Duration::from_millis(50),
-        margin: Duration::from_millis(50),
+        duration: Duration::from_secs(3),
+        renew_every: Duration::from_secs(1),
+        attempt: Duration::from_millis(500),
+        margin: Duration::from_secs(1),
+        look_every: Duration::from_millis(100),
+        serve_lead: Duration::from_millis(100),
     };
     let lease = Memory::new();
     let leadership = Arc::new(Leadership::new(
@@ -283,7 +289,7 @@ async fn a_pass_stops_when_the_lease_runs_out_in_the_middle() {
     ));
     leadership.renew().await.unwrap();
     let driver = Driver::new(control, &Name::new("growth").unwrap(), leadership);
-    fake.delay("CreateActorTemplate", Duration::from_millis(120));
+    fake.delay("CreateActorTemplate", Duration::from_secs(30));
     let tick = service(driver, Fixed::of(&["notes", "todos"]))
         .tick()
         .await
@@ -297,7 +303,49 @@ async fn a_pass_stops_when_the_lease_runs_out_in_the_middle() {
         1,
         "todos was left for the replica that holds the lease"
     );
-    assert_eq!(fake.templates("growth").len(), 1);
+    // The create in flight when acting ended, at 2 s, was given up then, not
+    // answered at 30 (S2): it reached the server, and the stand-in drops a
+    // call its client gave up, so nothing was made. Agent Substrate may still carry such a call
+    // out; the next leader's pass finds the template there or makes it.
+    let given_up = tick.agents[0].templates.as_ref().unwrap_err();
+    assert!(matches!(given_up, Error::NotLeader { .. }), "{given_up:?}");
+    assert_eq!(
+        fake.most_at_once("CreateActorTemplate"),
+        1,
+        "it was in flight"
+    );
+    assert!(fake.templates("growth").is_empty());
+}
+
+/// S35 e: a pass that panics still hands the lease back, and the panic
+/// goes on after.
+#[tokio::test]
+async fn a_pass_that_panics_still_hands_the_lease_back() {
+    struct Panics;
+    impl AgentSource for Panics {
+        async fn agents(&self) -> Result<Loaded, Error> {
+            panic!("a pass that panics")
+        }
+    }
+    let r = rig().await;
+    let lease = r.lease.clone();
+    let leadership = r.driver.leadership().clone();
+    let service = Service::new(Arc::new(r.driver), Panics);
+    assert_eq!(lease.holder_now().as_deref(), Some("driver-a"));
+    let running = tokio::spawn(async move {
+        service
+            .run(
+                Duration::from_secs(30),
+                std::future::pending(),
+                |_| {},
+                |e| panic!("the lease: {e}"),
+            )
+            .await;
+    });
+    let ended = running.await.unwrap_err();
+    assert!(ended.is_panic(), "the panic goes on");
+    assert_eq!(lease.holder_now(), None, "the lease went back");
+    assert!(!leadership.acting() && !leadership.serving());
 }
 
 #[tokio::test]
@@ -500,4 +548,70 @@ async fn a_config_map_that_cannot_be_read_still_names_its_agent() {
     let refused: Vec<_> = tick.refused.iter().map(|r| r.config_map.as_str()).collect();
     assert_eq!(refused, ["notes", "notes-copy"]);
     assert!(tick.refused[0].reason.contains("notes-copy"));
+}
+
+/// S12: a stop is seen at once, not only between passes. A pass whose read
+/// hangs (here the team's `ListActors`, for a minute) is given up, the
+/// replica stops being ready and acting, and the lease goes back: all well
+/// within a pod's grace period, not after the read. The other replica then
+/// takes the lease at its next look.
+#[tokio::test]
+async fn a_stop_during_a_hung_read_gives_the_pass_up_and_hands_the_lease_back() {
+    let r = rig().await;
+    let lease = r.lease.clone();
+    let fake = r.fake.clone();
+    let control = r.control.clone();
+    let service = Arc::new(service(r.driver, Fixed::of(&["notes"])));
+    fake.delay("ListActors", Duration::from_secs(60));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let running = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .run(
+                    Duration::from_millis(20),
+                    async {
+                        let _ = stopped.await;
+                    },
+                    |_| {},
+                    |e| panic!("the lease: {e}"),
+                )
+                .await;
+        })
+    };
+    for _ in 0..500 {
+        if fake.in_server("ListActors") == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        fake.in_server("ListActors"),
+        1,
+        "the pass hangs on its read"
+    );
+    assert!(service.leadership().serving());
+    let asked = std::time::Instant::now();
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("the stop was seen in the middle of the pass")
+        .unwrap();
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert!(!service.leadership().serving() && !service.leadership().acting());
+    assert_eq!(lease.holder_now(), None, "the lease went back");
+    for _ in 0..500 {
+        if fake.in_server("ListActors") == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fake.in_server("ListActors"), 0, "the read was given up");
+    // The other replica takes the lease at its next look.
+    let other = driver_of(&control, &lease, "driver-b").await;
+    assert!(other.leadership().acting());
 }

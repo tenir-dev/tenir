@@ -8,7 +8,8 @@
 use std::path::PathBuf;
 
 use tenir_record::agent::template::{
-    CPU_MILLICORES_MAX, EnvVar, MEMORY_BYTES_MAX, PROBE_SECONDS_MAX, PROBE_SECONDS_MIN, VolumeMount,
+    CPU_MILLICORES_MAX, EnvVar, MEMORY_BYTES_MAX, MEMORY_BYTES_MIN, PROBE_SECONDS_MAX,
+    PROBE_SECONDS_MIN, VolumeMount,
 };
 use tenir_record::agent::{AGENT_NAME_MAX, AgentFile, EgressRule};
 use tenir_record::values::Quantity;
@@ -880,6 +881,18 @@ fn the_driver_s_read_runs_the_template_s_own_rules_and_the_version_alone_pays() 
             "no memory",
             format!("{at}.resources.limits.memoryBytes"),
             Box::new(|t| t.resources.limits.memory_bytes = 0),
+        ),
+        (
+            // The driver's own read, not only the strict one, holds the floor
+            // of design 19.8: 512 bytes is a forgotten unit (S33 a).
+            "memory under 1 MiB",
+            format!("{at}.resources.limits.memoryBytes"),
+            Box::new(|t| t.resources.limits.memory_bytes = 512),
+        ),
+        (
+            "memory one byte under 1 MiB",
+            format!("{at}.resources.limits.memoryBytes"),
+            Box::new(|t| t.resources.limits.memory_bytes = MEMORY_BYTES_MIN - 1),
         ),
         (
             "no CPU",

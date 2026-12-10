@@ -37,9 +37,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::FutureExt;
 use tenir_record::Name;
 use tenir_record::agent::DriverFile;
 
@@ -252,39 +254,68 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
     }
 
     /// Passes every `every` while this replica runs, beside the loop that
-    /// renews the lease, until `stop` is done; then the lease is given back,
-    /// so that the other replica takes over at once. The first pass waits
-    /// for the first renewal. `on_tick` hears every pass, and
+    /// keeps the lease, until `stop` is done. The first pass waits for the
+    /// first look at the lease. `on_tick` hears every pass, and
     /// `on_lease_error` every renewal that failed.
+    ///
+    /// **A stop is seen at once** (design 19.9), not only between passes: a
+    /// pass in flight, a read that hangs included, is given up, which drops
+    /// its calls. In this order: the replica stops acting, so readiness falls
+    /// and every write of this replica still in flight is given up
+    /// ([`Leadership::stop`]); the pass is dropped; then the lease is given
+    /// back, within `renew_every`, so that the other replica takes it at its
+    /// next look, a second later.
+    ///
+    /// **A pass that panics** is handled as a stop: the replica stops acting,
+    /// hands the lease back, and then the panic goes on.
     pub async fn run(
         &self,
         every: Duration,
         stop: impl Future<Output = ()>,
         mut on_tick: impl FnMut(Result<Tick, Error>),
-        mut on_lease_error: impl FnMut(&Error),
+        on_lease_error: impl FnMut(&Error),
     ) {
-        if let Err(e) = self.leadership().renew().await {
-            on_lease_error(&e);
-        }
-        let (stopped, wait) = tokio::sync::oneshot::channel::<()>();
+        let (stopping, stopped) = tokio::sync::watch::channel(false);
         let lease = self.leadership().run(
-            async {
-                let _ = wait.await;
+            async move {
+                let mut stopped = stopped;
+                let _ = stopped.wait_for(|s| *s).await;
             },
             on_lease_error,
         );
         let passes = async {
-            tokio::pin!(stop);
-            loop {
-                on_tick(self.tick().await);
+            // A pass that panics stops the replica as a stop does, so that
+            // the lease is still handed back; the panic goes on after.
+            let passed = AssertUnwindSafe(async {
+                tokio::pin!(stop);
                 tokio::select! {
-                    () = &mut stop => break,
-                    () = tokio::time::sleep(every) => {}
+                    biased;
+                    () = &mut stop => {}
+                    () = self.leadership().first_look() => loop {
+                        tokio::select! {
+                            biased;
+                            () = &mut stop => break,
+                            tick = self.tick() => on_tick(tick),
+                        }
+                        tokio::select! {
+                            biased;
+                            () = &mut stop => break,
+                            () = tokio::time::sleep(every) => {}
+                        }
+                    },
                 }
-            }
-            let _ = stopped.send(());
+            })
+            .catch_unwind()
+            .await;
+            // The pass in flight, if any, was dropped above.
+            self.leadership().stop();
+            let _ = stopping.send(true);
+            passed
         };
-        tokio::join!(lease, passes);
+        let ((), passed) = tokio::join!(lease, passes);
+        if let Err(panic) = passed {
+            std::panic::resume_unwind(panic);
+        }
     }
 }
 
