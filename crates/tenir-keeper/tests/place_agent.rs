@@ -777,6 +777,40 @@ fn the_worker_pool_is_sized_for_the_larger_of_the_placed_entry_and_the_file() {
     assert_eq!(number(&size.to) - number(&size.from), 4, "{size:?}");
 }
 
+/// The pool takes the larger CPU and the larger memory of a placed entry
+/// and its file too, each field by itself. release-helper is placed asking
+/// more CPU, or more memory, than any other run, the draft's included, so
+/// its entry sizes every worker; its owner then lowers that field in the
+/// file, and the plan stays empty: the workers keep the room the placed
+/// version runs in.
+#[test]
+fn the_worker_pool_keeps_the_placed_entry_s_larger_cpu_and_memory() {
+    let worker = |record: &Snapshot, parameter: &str| {
+        record.platforms[&lab()]
+            .component("tenir-workers")
+            .unwrap()
+            .parameters[parameter]
+            .clone()
+    };
+    for (parameter, asked, larger) in [
+        ("workerCpu", "cpu: 500m", "cpu: \"3\""),
+        ("workerMemory", "memory: 1Gi", "memory: 6Gi"),
+    ] {
+        let asking = edited(&fixture(), |t| t.replace(asked, larger));
+        let placed = with(&asking, &build(&asking, &["growth/release-helper"]));
+        assert_ne!(
+            worker(&placed, parameter),
+            worker(&fixture(), parameter),
+            "the placed entry sizes the workers' {parameter}"
+        );
+        let planned = plan(&placed, &lab(), &packs(), &inputs());
+        assert!(planned.is_empty(), "{parameter}: {planned:#?}");
+        let lowered = edited(&placed, |t| t.replace(larger, asked));
+        let planned = plan(&lowered, &lab(), &packs(), &inputs());
+        assert!(planned.is_empty(), "{parameter} lowered: {planned:#?}");
+    }
+}
+
 /// A trial runner that cannot wrap a task's image.
 struct TaskWrapsFail;
 
@@ -921,15 +955,16 @@ async fn a_placed_entry_that_no_longer_renders_is_that_agent_s_failure_alone() {
 /// the keeper's answer, and the broken agent still says its own error.
 #[tokio::test]
 async fn a_placed_entry_that_no_longer_renders_does_not_hide_an_earlier_task_s_failure() {
-    let record = fixture();
-    let path = "platform/lab/platform.yaml";
-    let text = String::from_utf8(record.files[path].clone()).unwrap();
-    let broken = text.replace("model: growth-openai", "model: growth-nowhere");
-    assert_ne!(broken, text);
-    let mut files = Files::from([(path.to_owned(), Some(broken.into_bytes()))]);
-    // `claims/billing` comes before every agent still to place.
-    files.insert(
-        "workloads/claims/billing/workload.yaml".into(),
+    // `claims/billing`, a task, comes before every agent still to place,
+    // on a platform built for it and release-helper, AX included.
+    let record = with_charter(&fixture(), |c| {
+        c.replace(
+            "  - { type: agent, sandbox: gvisor }",
+            "  - { type: agent, sandbox: gvisor }\n  - { type: task, sandbox: gvisor }",
+        )
+    });
+    let task = Files::from([(
+        "workloads/claims/billing/workload.yaml".to_owned(),
         Some(
             b"kind: Workload
 version: v1alpha1
@@ -941,13 +976,17 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
 "
             .to_vec(),
         ),
+    )]);
+    let record = with(&record, &task);
+    let record = with(&record, &build(&record, &["growth/release-helper"]));
+    let path = "platform/lab/platform.yaml";
+    let text = String::from_utf8(record.files[path].clone()).unwrap();
+    let broken = text.replace("model: growth-openai", "model: growth-nowhere");
+    assert_ne!(broken, text);
+    let record = with(
+        &record,
+        &Files::from([(path.to_owned(), Some(broken.into_bytes()))]),
     );
-    let record = with_charter(&with(&record, &files), |c| {
-        c.replace(
-            "  - { type: agent, sandbox: gvisor }",
-            "  - { type: agent, sandbox: gvisor }\n  - { type: task, sandbox: gvisor }",
-        )
-    });
     let dir = TempDir::new().unwrap();
     let host = host(&dir, &record);
     let packs = packs();
@@ -981,4 +1020,125 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
         "{intake}"
     );
     assert_eq!(pulls(&dir), 0);
+}
+
+/// The fixture with a task beside its agents, the charter allowing both,
+/// built with release-helper placed: AX is installed, and the router lists
+/// AX's server and the door.
+fn a_task_beside_a_placed_agent() -> Snapshot {
+    let record = with_charter(&fixture(), |c| {
+        c.replace(
+            "  - { type: agent, sandbox: gvisor }",
+            "  - { type: agent, sandbox: gvisor }\n  - { type: task, sandbox: gvisor }",
+        )
+    });
+    let task = Files::from([(
+        "workloads/growth/triage/workload.yaml".to_owned(),
+        Some(
+            b"kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/triage@sha256:3333333333333333333333333333333333333333333333333333333333333333
+run: { finishWithin: 5m }
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+"
+            .to_vec(),
+        ),
+    )]);
+    let record = with(&record, &task);
+    with(&record, &build(&record, &["growth/release-helper"]))
+}
+
+const AX_IDENTITY: &str = "spiffe://cluster.local/ns/ax-system/sa/ax-server";
+const DOOR_IDENTITY: &str = "spiffe://cluster.local/ns/tenir-door/sa/door";
+
+fn router_list(record: &Snapshot) -> String {
+    match record.platforms[&lab()]
+        .component("agent-substrate")
+        .unwrap()
+        .parameters
+        .get("routerIdentities")
+    {
+        Some(tenir_record::platform::Parameter::Text(t)) => t.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A placed agent beside tasks, once the charter no longer allows agents:
+/// the router's list keeps AX's identity and the door's, and nothing is
+/// removed.
+#[test]
+fn a_placed_agent_beside_tasks_keeps_ax_and_the_door_on_the_router_s_list() {
+    let record = a_task_beside_a_placed_agent();
+    let list = router_list(&record);
+    assert!(
+        list.contains(AX_IDENTITY) && list.contains(DOOR_IDENTITY),
+        "{list}"
+    );
+    let planned = plan(&record, &lab(), &packs(), &inputs());
+    assert!(planned.is_empty(), "{planned:#?}");
+    let tasks_only = with_charter(&record, |c| {
+        c.replace("  - { type: agent, sandbox: gvisor }\n", "")
+    });
+    let planned = plan(&tasks_only, &lab(), &packs(), &inputs());
+    assert!(
+        !planned
+            .components
+            .iter()
+            .any(|p| p.phase == tenir_record::platform::Phase::Remove),
+        "{planned:#?}"
+    );
+    for settings in &planned.settings {
+        assert!(
+            !settings
+                .changes
+                .iter()
+                .any(|c| c.parameter == "routerIdentities"),
+            "the router's list changes: {settings:#?}"
+        );
+    }
+}
+
+/// The last task retires while an agent is placed: AX goes, and AX's
+/// server leaves the router's list; the door, growth's atespace, the
+/// worker pool and Agent Substrate stay.
+#[test]
+fn the_last_task_retires_while_an_agent_is_placed() {
+    let record = a_task_beside_a_placed_agent();
+    let retired = with(
+        &record,
+        &Files::from([("workloads/growth/triage/workload.yaml".to_owned(), None)]),
+    );
+    let planned = plan(&retired, &lab(), &packs(), &inputs());
+    let changed: Vec<(String, tenir_record::platform::Phase)> = planned
+        .components
+        .iter()
+        .map(|p| (p.component.name.to_string(), p.phase))
+        .collect();
+    assert_eq!(
+        changed,
+        [("ax".to_owned(), tenir_record::platform::Phase::Remove)],
+        "{planned:#?}"
+    );
+    let substrate = planned
+        .settings
+        .iter()
+        .find(|s| s.component.name.as_str() == "agent-substrate")
+        .unwrap_or_else(|| panic!("AX leaves the router's list: {planned:#?}"));
+    let list = match substrate.component.parameters.get("routerIdentities") {
+        Some(tenir_record::platform::Parameter::Text(t)) => t.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        list.contains(DOOR_IDENTITY) && !list.contains(AX_IDENTITY),
+        "{list}"
+    );
+    assert!(
+        !substrate
+            .changes
+            .iter()
+            .any(|c| c.parameter == "agentTeams"),
+        "growth's atespace stays: {substrate:#?}"
+    );
 }

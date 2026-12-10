@@ -2455,6 +2455,106 @@ async fn when_every_workload_retires_the_door_s_removal_waits_until_no_router_po
     assert!(removal.starts_with("Remove door"), "{removal}");
 }
 
+/// Every workload retires while Agent Substrate is at the version of the
+/// release before this one. This release renders Agent Substrate's files
+/// only at the version it pins, so it cannot change that version's router
+/// list: no settings change opens, and the door's removal waits, through
+/// the keeper's real checks, with a status that says why. The router's
+/// hour does not run: with no time at all for the router, nothing goes to
+/// ops, and the router is not asked.
+#[tokio::test]
+async fn on_an_older_agent_substrate_the_door_s_removal_waits_and_says_why() {
+    let cluster = Cluster::default();
+    let dir = TempDir::new().unwrap();
+    let agents_only = |_: &WorkloadRef, kind: WorkloadType| kind == WorkloadType::Agent;
+    let mut files = record(|_| false, false, agents_only);
+    let snapshot = |files: &Files| {
+        let (record, errors) = Snapshot::from_files(
+            files
+                .iter()
+                .filter_map(|(path, bytes)| Some((path.clone(), bytes.clone()?)))
+                .collect(),
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+        record
+    };
+    // Agent Substrate as the release before left it: at v1.0.0, its files
+    // rendered at v1.0.0.
+    let mut platform: Platform = snapshot(&files).platforms[&lab()].clone();
+    for c in platform
+        .components
+        .iter_mut()
+        .filter(|c| c.name.as_str() == "agent-substrate")
+    {
+        assert_eq!(c.version, "v1.0.1");
+        c.version = "v1.0.0".into();
+    }
+    files.insert(
+        "platform/lab/platform.yaml".into(),
+        Some(serde_saphyr::to_string(&platform).unwrap().into_bytes()),
+    );
+    for (_, bytes) in files
+        .iter_mut()
+        .filter(|(path, _)| path.starts_with("platform/lab/system/agent-substrate/"))
+    {
+        let text = String::from_utf8(bytes.clone().unwrap()).unwrap();
+        *bytes = Some(
+            text.replace(
+                "from the agent-substrate pack at v1.0.1.",
+                "from the agent-substrate pack at v1.0.0.",
+            )
+            .into_bytes(),
+        );
+    }
+    let generated = render(
+        &snapshot(&files),
+        &lab(),
+        &Index::builtin().unwrap(),
+        &ArgoCd,
+    )
+    .unwrap();
+    for (path, bytes) in generated.files {
+        files.insert(path.to_string(), Some(bytes));
+    }
+    let mut keeper = keeper_real(&dir, &files, &cluster);
+    keeper.router_within = std::time::Duration::ZERO;
+    let before = head(&keeper).await;
+    assert_eq!(
+        before.platforms[&lab()]
+            .component("agent-substrate")
+            .unwrap()
+            .version,
+        "v1.0.0"
+    );
+    let with_door = substrate_text(&before, "routerIdentities");
+    assert!(with_door.contains(DOOR), "{with_door}");
+    cluster.router_runs(&with_door);
+    let why = applying(&waits(&keeper, 4).await);
+    assert!(!why.is_empty(), "the status says what it waits for");
+    for why in &why {
+        assert!(
+            why.starts_with("the door's removal waits: agent-substrate is at v1.0.0, and this release changes its settings only at v1.0.1")
+                && why.contains("the router's hour does not run"),
+            "{why}"
+        );
+    }
+    let record = head(&keeper).await;
+    assert!(open(&keeper).await.is_empty(), "{:#?}", open(&keeper).await);
+    assert!(
+        !record
+            .decisions
+            .values()
+            .any(|d| d.cause.starts_with("check/door/")),
+        "{:#?}",
+        record.decisions
+    );
+    assert!(record.platforms[&lab()].component("door").is_some());
+    assert!(
+        !cluster.asked.load(Ordering::SeqCst),
+        "the router is not asked"
+    );
+}
+
 /// The hour that the door's change waits for the router runs from when
 /// the record's platform file last changed, not from when this keeper
 /// started: a keeper that restarts does not wait it again.
@@ -2486,11 +2586,19 @@ async fn a_restarted_keeper_does_not_start_the_router_s_hour_again() {
         .with(Applies::default(), checks, inputs())
         .with_runs(Arc::new(Running::default()));
     again.router_within = std::time::Duration::from_secs(1);
-    let failed = next_opened(&again).await;
+    // Its first tick, by itself: the hour is past at once. Counted from
+    // when this keeper first saw the wait, it would only start now, and
+    // the tick would say that it waits.
+    let first = again.tick().await;
+    let Status::Opened { title, .. } = &first else {
+        panic!("the restarted keeper's first tick: {first:?}");
+    };
     assert!(
-        failed.starts_with("Remove door") && failed.ends_with(": the router does not follow"),
-        "{failed}"
+        title.starts_with("Remove door") && title.ends_with(": the router does not follow"),
+        "{title}"
     );
+    let said = body(&dir, &titled(&again, title).await);
+    assert!(said.contains("The door's removal waited 0m"), "{said}");
 }
 
 /// A platform with tasks alone has no door, so its ticks never ask the

@@ -3364,10 +3364,16 @@ where
     /// When the merge that last changed Agent Substrate's router list
     /// (`routerIdentities` in the platform file) reached main, as the record
     /// source's Git history says. Main's history is walked by first parent,
-    /// so a merge commit counts as the change it brought, at its own commit
-    /// time; a squash merge is one commit on main, at its time. The source's
-    /// copy is read as the tick's own read of the record left it, with no
-    /// fetch of its own. Nothing when the source has no history to ask.
+    /// newest first, over the commits that changed the platform file: the
+    /// change is the newest one whose list differs from the list of the
+    /// commit before it, compared as parsed, since the file may write a long
+    /// list folded over two lines. A merge commit counts as the change it
+    /// brought, at its own commit time; a squash merge is one commit on
+    /// main, at its time. The walk stops at the first difference, so a tick
+    /// reads the platform file once for each commit since that change and
+    /// one more. The source's copy is read as the tick's own read of the
+    /// record left it, with no fetch of its own. Nothing when the source has
+    /// no history to ask.
     async fn router_list_changed_at(&self) -> Option<Timestamp> {
         let head = self.host.head().await.ok()?;
         let repo = self.source.history().await.ok()?;
@@ -3375,23 +3381,42 @@ where
             cluster: self.cluster.clone(),
         }
         .to_string();
-        let out = tenir_githost::repo::run(
+        let commits = tenir_githost::repo::run(
             &repo,
             &[
                 "log",
-                "-1",
                 "--first-parent",
-                "--diff-merges=first-parent",
-                "-G",
-                "routerIdentities",
-                "--format=%ct",
+                "--format=%H %ct",
                 head.0.as_str(),
                 "--",
                 path.as_str(),
             ],
         )
         .ok()?;
-        let seconds: i64 = out.trim().parse().ok()?;
+        let list_at = |commit: &str| -> Option<String> {
+            let text =
+                tenir_githost::repo::run(&repo, &["show", &format!("{commit}:{path}")]).ok()?;
+            let platform: Platform = tenir_record::from_yaml(&text).ok()?;
+            match platform
+                .component("agent-substrate")?
+                .parameters
+                .get("routerIdentities")?
+            {
+                tenir_record::platform::Parameter::Text(list) => Some(list.clone()),
+                _ => None,
+            }
+        };
+        let mut changed: Option<(Option<String>, i64)> = None;
+        for line in commits.lines() {
+            let (commit, seconds) = line.split_once(' ')?;
+            let seconds: i64 = seconds.trim().parse().ok()?;
+            let list = list_at(commit);
+            match &changed {
+                Some((newer, _)) if *newer != list => break,
+                _ => changed = Some((list, seconds)),
+            }
+        }
+        let (_, seconds) = changed?;
         jiff::Timestamp::from_second(seconds)
             .ok()
             .map(Timestamp::from_jiff)

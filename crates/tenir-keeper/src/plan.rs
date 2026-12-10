@@ -1223,7 +1223,9 @@ fn agent_teams(record: &Snapshot) -> BTreeSet<String> {
 
 /// The larger of a placed agent's allocation and its file's, field by
 /// field: the pool is planned for the sessions the placed file allows and
-/// for those a new version would bring (design 19.13).
+/// for those a new version would bring (design 19.13). Taken field by
+/// field, it can plan more room than either version needs, such as the
+/// one's sessions at the other's CPU, and never less.
 fn larger(placed: &WorkloadAllocation, file: Option<&WorkloadAllocation>) -> WorkloadAllocation {
     let Some(file) = file else {
         return placed.clone();
