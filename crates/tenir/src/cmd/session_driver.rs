@@ -21,8 +21,14 @@
 //! read again as the kubelet rotates it), and admits one client, the door's
 //! pod certificate, `--door-identity`, verified against the trust bundle of
 //! the signer that issues it, `podidentity` (`--door-ca-file`). Until the
-//! certificate can be read the port closes every connection and the log
-//! says why; the rest of the driver goes on.
+//! certificate can be read the port closes every connection, the log says
+//! why, and the replica is not ready; the rest of the driver goes on.
+//!
+//! **A replica whose port for the door cannot serve does not lead** (design
+//! 19.9). If the door's server ends while the process runs, whether it
+//! returns, fails or panics, the replica stops acting, hands the lease back
+//! as a stop does, says why, and the process exits non-zero, so that the
+//! other replica takes over ([`DoorWatch`]).
 //!
 //! It serves its probes in plain HTTP on `--probes` (`[::]:8080`, which
 //! takes IPv4 and IPv6 alike; on a node without IPv6, `0.0.0.0:8080`), apart
@@ -39,12 +45,16 @@
 //! or hold a request open. Neither probe says who leads (design 19.9):
 //!
 //! - `GET /readyz`: 200 once a look of the loop that keeps the lease has
-//!   answered (this replica holds the lease, or another does), and from
-//!   then on while the loop goes round, through an outage of the API
-//!   server too, on the leader and the standby alike, so that a Deployment
-//!   can roll the two replicas. 503 before a look has answered (so a
-//!   replica that can never read the lease is never ready), once the loop
-//!   has stopped going round, and from the stop on.
+//!   answered (this replica holds the lease, or another does) and the
+//!   door's port can serve ([`DoorPort`]), and from then on while the loop
+//!   goes round, through an outage of the API server too, on the leader and
+//!   the standby alike, so that a Deployment can roll the two replicas. 503
+//!   before a look has answered (so a replica that can never read the lease
+//!   is never ready), before the door's port holds a certificate and a
+//!   trust bundle it could use (so a rollout that ships a fault there stops
+//!   before the old replicas go), once the loop has stopped going round,
+//!   and from the stop on. A later reload of the files that fails keeps
+//!   what is in use, and changes nothing here.
 //! - `GET /healthz`: 200 while the loop that keeps the lease goes round,
 //!   whether this replica holds the lease or not; 503 once it has stopped
 //!   going round. A standby is alive.
@@ -76,6 +86,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use tenir_cluster::{Reader, Scope, Writer};
 use tenir_record::Name;
+use tenir_record::agent::DRIVER_SERVE_LEAD_MS;
 use tenir_sessions::door::tls::{Tls, TlsFiles};
 use tenir_sessions::door::{Agents, Door};
 use tenir_sessions::{
@@ -86,6 +97,10 @@ use tenir_substrate::control::{Config, Control};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+/// The lease's length by default, in seconds (design 19.9).
+pub const LEASE_SECONDS: u32 = 15;
 
 /// How many connections the probes keep open at once. A further one is
 /// accepted, and an older one closed ([`Shedding`]).
@@ -130,9 +145,13 @@ pub struct SessionDriver {
     pub pod_name: Option<String>,
     /// How long the lease lasts without a renewal, in seconds, 6 to 3600
     /// (design 19.9: 15). It is renewed every third of that, and the driver
-    /// stops acting a third before it runs out. A replica that does not hold
-    /// it looks every second.
-    #[arg(long, default_value_t = 15, value_parser = lease_seconds)]
+    /// stops acting a third before it runs out. It stops answering the
+    /// door's health check `SERVING` `DRIVER_SERVE_LEAD_MS` (2 s) before
+    /// that with the default lease, the same share of any other: a shorter
+    /// lease's lead is under what the door can go on believing, which costs
+    /// refused requests at the edge of a lost lease, never two replicas
+    /// acting. A replica that does not hold it looks every second.
+    #[arg(long, default_value_t = u64::from(LEASE_SECONDS), value_parser = lease_seconds)]
     pub lease_seconds: u64,
     /// Where the probes listen, in plain HTTP: `/readyz` and `/healthz`.
     /// `[::]` takes IPv4 too, and falls back to `0.0.0.0` on a node without
@@ -184,6 +203,8 @@ fn lease_seconds(text: &str) -> Result<u64, String> {
 
 impl SessionDriver {
     fn timing(&self) -> Timing {
+        // At most 3600, by the parser.
+        let lease_seconds = u32::try_from(self.lease_seconds).unwrap_or(u32::MAX);
         let duration = Duration::from_secs(self.lease_seconds);
         let renew_every = duration / 3;
         Timing {
@@ -192,7 +213,9 @@ impl SessionDriver {
             attempt: renew_every / 2,
             margin: duration / 3,
             look_every: Duration::from_secs(1),
-            serve_lead: renew_every * 2 / 5,
+            // The default lease's lead is the door's bound; another lease
+            // keeps the same share of its length.
+            serve_lead: Duration::from_millis(DRIVER_SERVE_LEAD_MS) * lease_seconds / LEASE_SECONDS,
         }
     }
 
@@ -248,13 +271,19 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
                 move || leadership.acting(),
             )
         };
+        let tls = Arc::new(Tls::new(TlsFiles {
+            bundle: args.serving_bundle.clone(),
+            client_ca: args.door_ca_file.clone(),
+            client_identity: args.door_identity.clone(),
+        }));
+        let port = DoorPort::new(tls.clone());
         let listener = bind_probes(args.probes)
             .await
             .with_context(|| format!("listening for the probes on {}", args.probes))?;
         let probes = tokio::spawn(
             axum::serve(
                 Shedding::new(listener, PROBE_CONNECTIONS, PROBE_TIME, PROBE_GRACE),
-                probes(leadership.clone()),
+                self::probes(leadership.clone(), port.clone()),
             )
             .into_future(),
         );
@@ -263,17 +292,13 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
             .with_context(|| format!("listening for the door on {}", args.door_listen))?;
         let driver = Arc::new(Driver::new(control, &team, leadership).with_events(events));
         let service = Arc::new(Service::new(driver.clone(), ConfigMaps::new(reader, &namespace)));
-        let tls = Arc::new(Tls::new(TlsFiles {
-            bundle: args.serving_bundle.clone(),
-            client_ca: args.door_ca_file.clone(),
-            client_identity: args.door_identity.clone(),
-        }));
         let agents: Arc<dyn Agents> = service.clone();
         let door = tokio::spawn(Door::new(driver, agents).serve(
             door_listener,
             tls,
             std::future::pending(),
         ));
+        let (stop, watch) = DoorWatch::new(door, port, super::stopped());
         eprintln!(
             "tenir session-driver {} serves team {team} from {namespace}, a pass every {}s, the door on {}",
             env!("CARGO_PKG_VERSION"),
@@ -284,7 +309,7 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
         service
             .run(
                 Duration::from_secs(args.tick),
-                super::stopped(),
+                stop,
                 |tick| match tick {
                     Ok(tick) => said.tick(&tick),
                     Err(e) => said.line(format!("a pass failed: {e}")),
@@ -295,11 +320,102 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
         eprintln!("tenir session-driver: stopped, and gave the lease back");
         // The door's port refuses every question from the stop on, and its
         // log streams ended within a tenth of a second of it.
-        door.abort();
         probes.abort();
-        anyhow::Ok(())
+        watch.end()
     })?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// The door's port, as the readiness probe sees it: it can serve once its
+/// server runs and it holds a certificate and a trust bundle it could use.
+/// Its listener is bound before the server starts, so from then on a
+/// connection is taken. A later reload that fails keeps the files in use.
+#[derive(Clone)]
+struct DoorPort {
+    tls: Arc<Tls>,
+    /// False once the server's task has ended.
+    running: Arc<AtomicBool>,
+}
+
+impl DoorPort {
+    fn new(tls: Arc<Tls>) -> Self {
+        Self {
+            tls,
+            running: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn can_serve(&self) -> bool {
+        self.running.load(Ordering::SeqCst) && self.tls.config().is_some()
+    }
+}
+
+/// The watch on the door's server (design 19.9): its stop ends on
+/// `stopped` (SIGTERM) or as soon as the server's task ends, however it
+/// ends, so that the loop that keeps the lease stops acting and hands the
+/// lease back as a stop does. [`DoorWatch::end`] then says why, and is an
+/// error, so the process exits non-zero.
+struct DoorWatch {
+    door: tokio::task::AbortHandle,
+    watcher: JoinHandle<()>,
+    ended: Arc<std::sync::OnceLock<String>>,
+}
+
+impl DoorWatch {
+    fn new<E: std::fmt::Display + Send + 'static>(
+        door: JoinHandle<Result<(), E>>,
+        port: DoorPort,
+        stopped: impl Future<Output = ()> + 'static,
+    ) -> (impl Future<Output = ()> + 'static, Self) {
+        let (tell, told) = oneshot::channel();
+        let abort = door.abort_handle();
+        let watcher = tokio::spawn(async move {
+            let why = match door.await {
+                Ok(Ok(())) => "its server returned".to_owned(),
+                Ok(Err(e)) => format!("its server failed: {e}"),
+                Err(e) if e.is_panic() => "its server panicked".to_owned(),
+                Err(e) => format!("its server's task ended: {e}"),
+            };
+            port.running.store(false, Ordering::SeqCst);
+            let _ = tell.send(why);
+        });
+        let ended = Arc::new(std::sync::OnceLock::new());
+        let stop = {
+            let ended = ended.clone();
+            async move {
+                tokio::select! {
+                    () = stopped => {}
+                    Ok(why) = told => {
+                        eprintln!(
+                            "tenir session-driver: the door's port can no longer serve ({why}): this replica stops acting, hands the lease back and exits"
+                        );
+                        let _ = ended.set(why);
+                    }
+                }
+            }
+        };
+        (
+            stop,
+            Self {
+                door: abort,
+                watcher,
+                ended,
+            },
+        )
+    }
+
+    /// After the loop that keeps the lease has stopped: stops the server
+    /// and the watch, and is an error if the server had ended first.
+    fn end(self) -> anyhow::Result<()> {
+        self.watcher.abort();
+        self.door.abort();
+        match self.ended.get() {
+            Some(why) => Err(anyhow::anyhow!(
+                "the door's port stopped serving ({why}); this replica gave the lease back"
+            )),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Where the driver's Kubernetes writer may act: its own namespace alone,
@@ -499,16 +615,38 @@ impl AsyncWrite for Timed {
     }
 }
 
+/// What the probes read: the lease's loop, and the door's port.
+struct Probed<L> {
+    leadership: Arc<Leadership<L>>,
+    port: DoorPort,
+}
+
+impl<L> Clone for Probed<L> {
+    fn clone(&self) -> Self {
+        Self {
+            leadership: self.leadership.clone(),
+            port: self.port.clone(),
+        }
+    }
+}
+
 /// The probes of a replica, neither of which says who leads.
-fn probes<L: Lease>(leadership: Arc<Leadership<L>>) -> Router {
+fn probes<L: Lease>(leadership: Arc<Leadership<L>>, port: DoorPort) -> Router {
     Router::new()
         .route("/readyz", get(readyz::<L>))
         .route("/healthz", get(healthz::<L>))
-        .with_state(leadership)
+        .with_state(Probed { leadership, port })
 }
 
-async fn readyz<L: Lease>(State(leadership): State<Arc<Leadership<L>>>) -> Response {
-    if leadership.ready() {
+async fn readyz<L: Lease>(State(probed): State<Probed<L>>) -> Response {
+    let leadership = &probed.leadership;
+    if leadership.ready() && !probed.port.can_serve() {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not ready: the door's port cannot serve, with no certificate and trust bundle it could use yet, or its server has ended\n",
+        )
+            .into_response()
+    } else if leadership.ready() {
         (
             StatusCode::OK,
             "ready: a look at the lease has answered and the loop that keeps it goes round; this does not say which replica leads\n",
@@ -523,8 +661,8 @@ async fn readyz<L: Lease>(State(leadership): State<Arc<Leadership<L>>>) -> Respo
     }
 }
 
-async fn healthz<L: Lease>(State(leadership): State<Arc<Leadership<L>>>) -> Response {
-    if leadership.alive() {
+async fn healthz<L: Lease>(State(probed): State<Probed<L>>) -> Response {
+    if probed.leadership.alive() {
         (StatusCode::OK, "ok\n").into_response()
     } else {
         (
@@ -695,7 +833,10 @@ mod tests {
         assert_eq!(timing.renew_every, Duration::from_secs(5));
         assert_eq!(timing.margin, Duration::from_secs(5));
         assert_eq!(timing.look_every, Duration::from_secs(1));
-        assert_eq!(timing.serve_lead, Duration::from_secs(2));
+        assert_eq!(
+            timing.serve_lead,
+            Duration::from_millis(DRIVER_SERVE_LEAD_MS)
+        );
         assert_eq!(timing.attempt, Duration::from_millis(2500));
         assert_eq!(a.tick, 30);
         assert_eq!(a.probes, "[::]:8080".parse::<SocketAddr>().unwrap());
@@ -751,6 +892,8 @@ mod tests {
             Duration::from_secs(render::LEASE_SECONDS)
         );
         assert_eq!(a.lease, render::LEASE_NAME, "the lease the Role names");
+        // The one client admitted: the door, in its fixed namespace (S41 b).
+        assert_eq!(a.door_identity, render::door_identity());
         assert_eq!(a.probes.port(), render::PROBES_PORT);
         // The stop is bounded by a third of the lease, within the grace period.
         assert!(render::grace_seconds(a.lease_seconds) > a.lease_seconds / 3);
@@ -1004,7 +1147,7 @@ mod tests {
         tokio::spawn(
             axum::serve(
                 Shedding::new(listener, PROBE_CONNECTIONS, PROBE_TIME, PROBE_GRACE),
-                probes(a),
+                probes(a, port_that_serves()),
             )
             .into_future(),
         );
@@ -1044,7 +1187,7 @@ mod tests {
         tokio::spawn(
             axum::serve(
                 Shedding::new(listener, PROBE_CONNECTIONS, PROBE_TIME, PROBE_GRACE),
-                probes(a),
+                probes(a, port_that_serves()),
             )
             .into_future(),
         );
@@ -1119,7 +1262,7 @@ mod tests {
                     Duration::from_secs(30),
                     Duration::from_secs(2),
                 ),
-                probes(a),
+                probes(a, port_that_serves()),
             )
             .into_future(),
         );
@@ -1182,7 +1325,11 @@ mod tests {
         ));
         let time = Duration::from_millis(500);
         tokio::spawn(
-            axum::serve(Shedding::new(listener, 2, time, PROBE_GRACE), probes(a)).into_future(),
+            axum::serve(
+                Shedding::new(listener, 2, time, PROBE_GRACE),
+                probes(a, port_that_serves()),
+            )
+            .into_future(),
         );
         let opened = tokio::time::Instant::now();
         let mut idle = TcpStream::connect(at).await.unwrap();
@@ -1216,7 +1363,7 @@ mod tests {
         let serve = |l: Arc<Leadership<MemoryLease>>| async move {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let at = listener.local_addr().unwrap();
-            tokio::spawn(axum::serve(listener, probes(l)).into_future());
+            tokio::spawn(axum::serve(listener, probes(l, port_that_serves())).into_future());
             format!("http://{at}")
         };
         let (at_a, at_b) = (serve(a.clone()).await, serve(b.clone()).await);
@@ -1267,6 +1414,173 @@ mod tests {
         assert_eq!(status(format!("{at_b}/readyz")).await, 200, "and serving");
         stop_b.send(()).unwrap();
         running_b.await.unwrap();
+    }
+
+    /// The door's files: a CA, the driver's certificate it signs, and the
+    /// CA again as the door's trust bundle, written into `dir`.
+    fn door_files(dir: &std::path::Path) -> TlsFiles {
+        use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let leaf = CertificateParams::new(vec!["session-driver.tenir-runs-growth.svc".to_owned()])
+            .unwrap()
+            .signed_by(&key, &ca)
+            .unwrap();
+        let files = TlsFiles {
+            bundle: dir.join("credential-bundle.pem"),
+            client_ca: dir.join("trust-bundle.pem"),
+            client_identity: "spiffe://cluster.local/ns/tenir-door/sa/door".to_owned(),
+        };
+        std::fs::write(
+            &files.bundle,
+            format!("{}{}", key.serialize_pem(), leaf.pem()),
+        )
+        .unwrap();
+        std::fs::write(&files.client_ca, ca.as_ref().pem()).unwrap();
+        files
+    }
+
+    /// A door's port that can serve, for the probes' tests that are not
+    /// about it.
+    fn port_that_serves() -> DoorPort {
+        let dir = tempfile::tempdir().unwrap();
+        let tls = Arc::new(Tls::new(door_files(dir.path())));
+        assert!(tls.reload().unwrap());
+        DoorPort::new(tls)
+    }
+
+    /// S41 a (design 19.9): a replica whose port for the door has no
+    /// certificate and trust bundle it could use is not ready, though it has
+    /// read the lease, so a rollout that ships the fault stops before the
+    /// old replicas go. Once the files can be used it is ready, and a later
+    /// reload that fails keeps it so. In real time: the probes' sockets are
+    /// real.
+    #[tokio::test]
+    async fn a_replica_whose_door_port_cannot_serve_is_not_ready() {
+        use tenir_sessions::leader::memory::Memory;
+
+        let store = Memory::new();
+        let timing = Timing::default();
+        let a = Arc::new(Leadership::new(
+            store.holder("driver-a", timing.duration),
+            timing,
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let files = door_files(dir.path());
+        let good = std::fs::read(&files.bundle).unwrap();
+        // The bundle as a kubelet that has not written it yet, or a wrong
+        // one: not a credential bundle.
+        std::fs::write(&files.bundle, "not a bundle").unwrap();
+        let tls = Arc::new(Tls::new(files.clone()));
+        assert!(tls.reload().is_err());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(
+            axum::serve(listener, probes(a.clone(), DoorPort::new(tls.clone()))).into_future(),
+        );
+        let (stop, stopped) = oneshot::channel::<()>();
+        let running = tokio::spawn({
+            let a = a.clone();
+            async move {
+                a.run(
+                    async {
+                        let _ = stopped.await;
+                    },
+                    |_| {},
+                )
+                .await;
+            }
+        });
+        a.first_look().await;
+        assert!(a.ready() && a.acting(), "the lease is read, and held");
+        let http = reqwest::Client::new();
+        let readyz = || {
+            let http = http.clone();
+            async move {
+                let answer = http
+                    .get(format!("http://{at}/readyz"))
+                    .send()
+                    .await
+                    .unwrap();
+                (answer.status().as_u16(), answer.text().await.unwrap())
+            }
+        };
+        let (status, body) = readyz().await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("door's port"), "{body}");
+        std::fs::write(&files.bundle, &good).unwrap();
+        assert!(tls.reload().unwrap());
+        assert_eq!(readyz().await.0, 200, "the files can be used");
+        std::fs::write(&files.bundle, "not a bundle").unwrap();
+        assert!(tls.reload().is_err());
+        assert_eq!(
+            readyz().await.0,
+            200,
+            "a failed reload keeps what is in use"
+        );
+        stop.send(()).unwrap();
+        running.await.unwrap();
+    }
+
+    /// S41 a (design 19.9): when the door's server ends while the replica
+    /// runs, whether it returns or panics, the replica stops acting, hands
+    /// the lease back, and its run ends in an error, so the process exits
+    /// non-zero; the door's port no longer counts as able to serve. The run
+    /// is the lease's own loop, which `Service::run` drives in the command:
+    /// a `Service` needs Substrate, so this test cannot build one, and a
+    /// server that fails with a transport error mid-run cannot be made
+    /// here; a task that returns and one that panics stand in for it.
+    #[tokio::test]
+    async fn a_door_server_that_ends_gives_the_lease_back_and_fails_the_run() {
+        use tenir_sessions::leader::memory::Memory;
+
+        for (how, said) in [("returns", "returned"), ("panics", "panicked")] {
+            let store = Memory::new();
+            let timing = Timing::default();
+            let a = Arc::new(Leadership::new(
+                store.holder("driver-a", timing.duration),
+                timing,
+            ));
+            let door = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert!(how != "panics", "the door's server panics, as a test");
+                Ok::<(), String>(())
+            });
+            let port = port_that_serves();
+            let (stop, watch) = DoorWatch::new(door, port.clone(), std::future::pending());
+            let running = tokio::spawn({
+                let a = a.clone();
+                async move { a.run(stop, |_| {}).await }
+            });
+            a.first_look().await;
+            assert!(a.acting(), "{how}: it leads");
+            assert_eq!(store.holder_now().as_deref(), Some("driver-a"), "{how}");
+            assert!(port.can_serve(), "{how}");
+            tokio::time::timeout(Duration::from_secs(10), running)
+                .await
+                .unwrap_or_else(|_| panic!("{how}: the run did not stop"))
+                .unwrap();
+            assert!(!a.acting() && !a.serving(), "{how}: it stopped acting");
+            assert_eq!(store.holder_now(), None, "{how}: the lease is handed back");
+            assert!(!port.can_serve(), "{how}: the port no longer serves");
+            let failed = watch.end().unwrap_err().to_string();
+            assert!(failed.contains(said), "{how}: {failed}");
+            assert!(failed.contains("gave the lease back"), "{how}: {failed}");
+        }
+    }
+
+    /// A stop by SIGTERM while the door's server runs is no error, and
+    /// stops the server.
+    #[tokio::test]
+    async fn a_stop_while_the_door_s_server_runs_is_no_error() {
+        let door = tokio::spawn(std::future::pending::<Result<(), String>>());
+        let port = port_that_serves();
+        let (stop, watch) = DoorWatch::new(door, port, async {});
+        stop.await;
+        watch.end().unwrap();
     }
 
     #[test]

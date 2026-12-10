@@ -1300,7 +1300,10 @@ async fn stopping_the_server_s_task_stops_its_accept_and_reload_tasks() {
         })
         .await
         .unwrap();
-    assert!(Arc::strong_count(&tls) > 1, "the server's tasks hold the files");
+    assert!(
+        Arc::strong_count(&tls) > 1,
+        "the server's tasks hold the files"
+    );
     server.abort();
     let _ = server.await;
     let deadline = std::time::Instant::now() + Duration::from_secs(2);

@@ -137,7 +137,9 @@ async fn run() -> Result<(), String> {
         }
         if !busy && said.trim() == "busy" {
             let calls = Retry::default().attempts;
-            eprintln!("door-driver: Substrate is busy for {calls} GetActor calls, as the switch says");
+            eprintln!(
+                "door-driver: Substrate is busy for {calls} GetActor calls, as the switch says"
+            );
             fake.fail(
                 "GetActor",
                 tonic::Code::Unavailable,
