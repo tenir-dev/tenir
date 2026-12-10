@@ -1383,9 +1383,35 @@ wait "${gap}"
 leader gap gap "${t0}" "${t1}" driver-claims-b driver-claims
 echo "claims' hosts: $(claims_hosts)"
 
+echo "-- a handover: the leader stops first, and the other serves once the door has its NOT_SERVING"
+# The order a change of lease takes: the old leader stops serving, and the
+# new one serves only later. Here the new one says SERVING as soon as the
+# old one has answered the door NOT_SERVING, so the two answers come less
+# than a check interval apart. With Envoy's default merge window of 1 s the
+# second would wait behind the first, and the door would refuse the
+# callers of a team whose new leader already said SERVING.
+burst handover 6 &
+handover=$!
+sleep 1
+t0=$(now_ms)
+answer driver-claims NOT_SERVING
+until jq -se --argjson t "${t0}" 'any(.[]; .ms >= $t and .answer != "SERVING")' \
+  "${out}/driver-claims/health.jsonl" >/dev/null; do
+  [[ $(($(now_ms) - t0)) -lt 3000 ]] || break
+  sleep 0.02
+done
+echo "handover: driver-claims answered the door NOT_SERVING; driver-claims-b serves from t0+$(($(now_ms) - t0)) ms"
+answer driver-claims-b SERVING
+wait "${handover}"
+sleep 2 # the access log's buffer is flushed every second
+leader switch handover "${t0}" driver-claims driver-claims-b
+echo "claims' hosts: $(claims_hosts)"
+
 echo "-- none serves"
 answer driver-claims NOT_SERVING
+answer driver-claims-b NOT_SERVING
 wait_flags 127.0.0.2 unhealthy 5 || fail "none serves: 127.0.0.2 is still healthy 5 s after it stopped serving"
+wait_flags 127.0.0.7 unhealthy 5 || fail "none serves: 127.0.0.7 is still healthy 5 s after it stopped serving"
 echo "claims' hosts: $(claims_hosts)"
 before=$(routed)
 errors=$(admin /stats | awk -F': ' '$1 == "http.door.ext_authz.error" { print $2 }')
