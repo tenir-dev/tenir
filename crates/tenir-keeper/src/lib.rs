@@ -2256,6 +2256,7 @@ where
                 build: None,
                 components: Vec::new(),
                 workloads: Vec::new(),
+                agents: Vec::new(),
             });
         // A first build under way is one change: its steps are checked in
         // order, and it ends, done or undone whole, in one pull request.

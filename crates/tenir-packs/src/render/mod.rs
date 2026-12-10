@@ -9,6 +9,7 @@ pub mod argo;
 pub mod door;
 mod patch;
 mod rebuild;
+pub mod session_driver;
 mod system;
 mod waiting;
 mod workload;
@@ -23,7 +24,7 @@ use tenir_record::{Name, RecordPath, Snapshot};
 use crate::Index;
 
 pub use argo::ArgoCd;
-pub use workload::{CREDENTIAL_LABEL, TEMPLATE_PATH, TaskTemplate, runs_namespace};
+pub use workload::{CREDENTIAL_LABEL, TEMPLATE_PATH, TaskTemplate, runs_namespace, version_name};
 
 /// The generated files of one cluster, by path.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -241,7 +242,7 @@ fn rendered(
     let system = system::render(
         cluster, platform, &patches, mirror, &charted, packs, marks, &kept, &waiting,
     );
-    let workloads = workload::render(cluster, platform, charter, packs, marks);
+    let workloads = workload::render(record, cluster, platform, charter, packs, marks);
     let mut tree = match (system, workloads) {
         (Ok(mut tree), Ok(workloads)) => {
             tree.files.extend(workloads.files);

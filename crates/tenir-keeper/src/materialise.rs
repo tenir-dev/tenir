@@ -12,7 +12,7 @@
 use crate::branch::Branch;
 use tenir_githost::{GitHost, NewChange};
 use tenir_record::charter::WorkloadType;
-use tenir_record::platform::{Placed, Platform};
+use tenir_record::platform::{Placed, PlacedAgent, Platform};
 use tenir_record::snapshot::WorkloadDir;
 use tenir_record::values::{ImageRef, WorkloadRef};
 use tenir_record::workload::{Completeness, Workload};
@@ -22,11 +22,33 @@ use crate::trial::{Trials, Wrap};
 use crate::{Error, Status, execute};
 
 /// Whether the record accepts the workload of `dir` on the platform: a task
-/// that is more than declared. A placed workload that the record does not
-/// accept comes off, in a change of its own.
+/// or an agent that is more than declared. A placed workload that the record
+/// does not accept comes off, in a change of its own.
 pub fn accepts(dir: &WorkloadDir) -> bool {
-    dir.workload.workload_type == WorkloadType::Task
-        && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
+    matches!(
+        dir.workload.workload_type,
+        WorkloadType::Task | WorkloadType::Agent
+    ) && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
+}
+
+/// Whether the placed agent is the accepted file: its image, which Agent
+/// Substrate runs as it is. The rest of the file is read from the record
+/// when the placement is rendered.
+pub fn agent_placed_as_accepted(placed: &PlacedAgent, accepted: &Workload) -> bool {
+    placed.image == accepted.image
+}
+
+/// The entry for an accepted agent. An agent's image is not wrapped.
+pub fn agent_entry(
+    workload: &WorkloadRef,
+    accepted: &Workload,
+    at: tenir_record::values::Timestamp,
+) -> PlacedAgent {
+    PlacedAgent {
+        workload: workload.clone(),
+        image: accepted.image.clone(),
+        placed_at: Some(at),
+    }
 }
 
 /// Whether the placed entry is the accepted file.
@@ -123,6 +145,41 @@ pub async fn materialise<H: GitHost + Sync>(
         .collect();
     let mut failed = None;
     for (workload, file) in &accepted {
+        if file.is_agent() {
+            let placed = platform.agents.iter().find(|p| &p.workload == *workload);
+            if placed.is_some_and(|p| agent_placed_as_accepted(p, file)) {
+                continue;
+            }
+            let branch = branch(branch_prefix, workload, file);
+            match closed.placement(host, &branch, workload).await? {
+                Branch::Closed(_) | Branch::Open(_) => continue,
+                Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
+            }
+            let mut next = platform.clone();
+            next.agents.retain(|p| &p.workload != *workload);
+            next.agents.push(agent_entry(workload, file, crate::now()));
+            next.agents.sort_by(|a, b| a.workload.cmp(&b.workload));
+            let files =
+                execute::platform_files(record, cluster, packs, &next).map_err(Error::Change)?;
+            let title = format!("Place {workload} on {cluster}");
+            let change = crate::branch::open(
+                host,
+                NewChange {
+                    branch,
+                    title: title.clone(),
+                    body: format!(
+                        "Tenir places the agent `{workload}` as it was accepted: `{}`, which Agent Substrate runs as it is, one copy for each session. Its file under `apps/` and its team's session driver under `system/` come with it.",
+                        file.image
+                    ),
+                    files,
+                },
+            )
+            .await?;
+            return Ok(Some(Status::Opened {
+                change: change.number,
+                title,
+            }));
+        }
         let placed = platform.workloads.iter().find(|p| &p.workload == *workload);
         if placed.is_some_and(|p| {
             placed_as_accepted(p, file)
@@ -222,18 +279,17 @@ pub async fn materialise<H: GitHost + Sync>(
             title,
         }));
     }
-    let gone: Vec<&Placed> = platform
+    let gone: Vec<&WorkloadRef> = platform
         .workloads
         .iter()
-        .filter(|p| !accepted.iter().any(|(w, _)| **w == p.workload))
+        .map(|p| &p.workload)
+        .chain(platform.agents.iter().map(|p| &p.workload))
+        .filter(|w| !accepted.iter().any(|(a, _)| a == w))
         .collect();
     let Some(first) = gone.first() else {
         return Ok(failed);
     };
-    let branch = format!(
-        "{branch_prefix}unplace/{}/{}",
-        first.workload.team, first.workload.name
-    );
+    let branch = format!("{branch_prefix}unplace/{}/{}", first.team, first.name);
     if matches!(
         closed.branch(host, &branch).await?,
         Branch::Open(_) | Branch::Closed(_)
@@ -241,17 +297,17 @@ pub async fn materialise<H: GitHost + Sync>(
         return Ok(failed);
     }
     let mut next = platform.clone();
-    next.workloads.retain(|p| p.workload != first.workload);
+    next.workloads.retain(|p| &p.workload != *first);
+    next.agents.retain(|p| &p.workload != *first);
     let files = execute::platform_files(record, cluster, packs, &next).map_err(Error::Change)?;
-    let title = format!("Take {} off {cluster}", first.workload);
+    let title = format!("Take {first} off {cluster}");
     let change = crate::branch::open(
         host,
         NewChange {
             branch,
             title: title.clone(),
             body: format!(
-                "`{}` is no longer accepted, so Tenir takes its objects off the platform.",
-                first.workload
+                "`{first}` is no longer accepted, so Tenir takes its objects off the platform.",
             ),
             files,
         },

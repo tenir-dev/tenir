@@ -62,6 +62,27 @@ pub struct Platform {
     /// Tenir materialises it here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workloads: Vec<Placed>,
+    /// The agents whose files and whose team's session driver are on the
+    /// platform, each as it was last accepted. An agent is not wrapped and
+    /// has no run: Agent Substrate runs its image as it was accepted, one
+    /// copy for each session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<PlacedAgent>,
+}
+
+/// An agent as it was placed. Its file, in a ConfigMap under `apps/`, and
+/// its team's session driver under `system/` are rendered from this entry,
+/// the agent's file in the record and the charter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PlacedAgent {
+    pub workload: WorkloadRef,
+    /// The owner's image, pinned by digest, as it was accepted. Agent
+    /// Substrate runs it as it is.
+    pub image: ImageRef,
+    /// When Tenir placed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed_at: Option<Timestamp>,
 }
 
 /// A workload as it was materialised. Its objects under `system/`, `apps/`
@@ -269,7 +290,7 @@ impl Validate for Platform {
                     );
                 }
             }
-            if !self.workloads.is_empty() {
+            if !self.workloads.is_empty() || !self.agents.is_empty() {
                 errors.push(
                     "workloads",
                     "nothing is placed while a build is under way: a placement is a change of its own",
@@ -386,6 +407,21 @@ impl Validate for Platform {
             }
             if w.allocation.at_once == 0 {
                 errors.push(format!("{field}.allocation.atOnce"), "must be at least 1");
+            }
+        }
+        for (i, a) in self.agents.iter().enumerate() {
+            let field = format!("agents[{i}]");
+            if !placed.insert(&a.workload) {
+                errors.push(
+                    format!("{field}.workload"),
+                    format!(
+                        "{} is placed more than once, as a task or as an agent",
+                        a.workload
+                    ),
+                );
+            }
+            if a.image.digest().is_none() {
+                errors.push(format!("{field}.image"), "must be pinned by digest");
             }
         }
         errors.into_vec()

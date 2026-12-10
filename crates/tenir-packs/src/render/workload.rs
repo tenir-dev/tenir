@@ -24,12 +24,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tenir_record::Name;
+use tenir_record::Snapshot;
 use tenir_record::agent::template::CREDENTIAL_PLACEHOLDER;
 use tenir_record::charter::{Charter, Credential};
 use tenir_record::layout::{RecordPath, RelPath, Tree};
 use tenir_record::platform::{Component, Parameter, Placed, Platform};
 
-use super::{Generated, Marks, RenderError, yaml};
+use super::{Generated, Marks, RenderError, agent, door, session_driver, yaml};
 use crate::Index;
 
 /// After every component's waves, so that a sync on an empty cluster
@@ -98,7 +99,7 @@ pub fn runs_namespace(team: &Name) -> String {
 
 /// What the workloads' objects need from the platform's components.
 struct Platformed<'a> {
-    tenir_image: &'a str,
+    tenir_image: String,
     /// Where the keeper's account is.
     keeper_namespace: String,
     ax_namespace: String,
@@ -125,15 +126,32 @@ fn parameter(component: &Component, pack: Option<&crate::Pack>, name: &str) -> O
     }
 }
 
-fn platformed<'a>(platform: &'a Platform, packs: &Index) -> Result<Platformed<'a>, String> {
+fn platformed<'a>(
+    platform: &'a Platform,
+    packs: &Index,
+    tasks: bool,
+) -> Result<Platformed<'a>, String> {
     let by_pack = |pack: &str| platform.components.iter().find(|c| c.pack.as_str() == pack);
-    let ax = by_pack("ax").ok_or("the workloads need the ax component on the platform")?;
-    let pool = by_pack("worker-pool")
-        .ok_or("the workloads need a worker-pool component on the platform")?;
     let substrate = by_pack("agent-substrate")
         .ok_or("the workloads need the agent-substrate component on the platform")?;
-    let tenir_image = match ax.parameters.get("tenirImage") {
-        Some(Parameter::Text(image)) if !image.is_empty() => image.as_str(),
+    // A platform with agents alone has no AX and no worker pool of its own
+    // here: what a task needs of them is asked for only when it has a task.
+    let (ax, pool) = if tasks {
+        (
+            Some(by_pack("ax").ok_or("the workloads need the ax component on the platform")?),
+            Some(
+                by_pack("worker-pool")
+                    .ok_or("the workloads need a worker-pool component on the platform")?,
+            ),
+        )
+    } else {
+        (by_pack("ax"), by_pack("worker-pool"))
+    };
+    let tenir_image = match ax.and_then(|ax| ax.parameters.get("tenirImage")) {
+        Some(Parameter::Text(image)) if !image.is_empty() => image.clone(),
+        // Without a task there is no run driver, and the image is the
+        // keeper's own, as the door's.
+        _ if !tasks => door::tenir_image(platform, packs),
         _ => return Err("the ax component names no tenirImage, which runs the run driver".into()),
     };
     let keeper_namespace = by_pack("tenir")
@@ -151,13 +169,15 @@ fn platformed<'a>(platform: &'a Platform, packs: &Index) -> Result<Platformed<'a
     Ok(Platformed {
         tenir_image,
         keeper_namespace,
-        ax_namespace: parameter(ax, packs.get("ax"), "namespace")
+        ax_namespace: ax
+            .and_then(|ax| parameter(ax, packs.get("ax"), "namespace"))
             .unwrap_or_else(|| "ax-system".into()),
         substrate_namespace: parameter(substrate, packs.get("agent-substrate"), "namespace")
             .unwrap_or_else(|| "ate-system".into()),
-        pool_namespace: parameter(pool, packs.get("worker-pool"), "namespace")
+        pool_namespace: pool
+            .and_then(|pool| parameter(pool, packs.get("worker-pool"), "namespace"))
             .unwrap_or_else(|| "tenir-workers".into()),
-        pool: pool.name.as_str(),
+        pool: pool.map_or("", |pool| pool.name.as_str()),
     })
 }
 
@@ -195,6 +215,7 @@ fn labels(placed: &Placed) -> Value {
 }
 
 pub(super) fn render(
+    record: &Snapshot,
     cluster: &Name,
     platform: &Platform,
     charter: Option<&Charter>,
@@ -202,12 +223,12 @@ pub(super) fn render(
     marks: &dyn Marks,
 ) -> Result<Generated, Vec<RenderError>> {
     let mut generated = Generated::default();
-    if platform.workloads.is_empty() {
+    if platform.workloads.is_empty() && platform.agents.is_empty() {
         return Ok(generated);
     }
     let at = |i: usize| format!("platform/{cluster}/platform.yaml: workloads[{i}]");
     let mut errors = Vec::new();
-    let on = match platformed(platform, packs) {
+    let on = match platformed(platform, packs, !platform.workloads.is_empty()) {
         Ok(on) => on,
         Err(message) => return Err(vec![RenderError::new(at(0), message)]),
     };
@@ -252,22 +273,46 @@ pub(super) fn render(
             Err(e) => errors.push(RenderError::new(at(i), e.message)),
         }
     }
-    for team in teams {
-        let Some(allocation) = charter.and_then(|c| c.allocations.get(team)) else {
+    let agents = placed_agents(
+        record,
+        cluster,
+        platform,
+        charter,
+        packs,
+        &on,
+        &teams,
+        &mut errors,
+    );
+    let driver_teams: BTreeSet<&Name> = agents.teams.iter().collect();
+    for team in &teams {
+        let Some(allocation) = charter.and_then(|c| c.allocations.get(*team)) else {
             errors.push(RenderError::new(
                 format!("charter/{cluster}.yaml: allocations"),
                 format!("{team} has materialised workloads and no allocation"),
             ));
             continue;
         };
-        match team_files(cluster, team, allocation.at_once, &on) {
+        match team_files(
+            cluster,
+            team,
+            allocation.at_once,
+            driver_teams.contains(team),
+            &on,
+        ) {
             Ok(found) => files.extend(found),
             Err(e) => errors.push(e),
         }
     }
-    match policy_file(cluster, platform, &on) {
-        Ok(found) => files.extend(found),
-        Err(e) => errors.push(e),
+    let agent_paths: BTreeSet<RecordPath> =
+        agents.files.iter().map(|(p, _, _)| p.clone()).collect();
+    files.extend(agents.files);
+    // The provider's policy is rendered while a task needs it, and for a
+    // platform with agents alone, once an agent reaches a model.
+    if !platform.workloads.is_empty() || !agents.model_teams.is_empty() {
+        match policy_file(cluster, platform, &agents.model_teams, &on) {
+            Ok(found) => files.extend(found),
+            Err(e) => errors.push(e),
+        }
     }
     for (path, mut objects, wave) in files {
         // AX's objects go through AX's API, not the GitOps engine.
@@ -275,7 +320,12 @@ pub(super) fn render(
         for object in objects.iter_mut().filter(|_| !ax) {
             marks.mark(object, wave);
         }
-        match yaml::emit(HEADER, &objects) {
+        let header = if agent_paths.contains(&path) {
+            AGENT_HEADER
+        } else {
+            HEADER
+        };
+        match yaml::emit(header, &objects) {
             Ok(bytes) => {
                 generated.files.insert(path, bytes);
             }
@@ -514,13 +564,196 @@ fn workload_files(
     Ok(files)
 }
 
+/// What an agent's placement renders besides the tasks'.
+#[derive(Default)]
+struct PlacedFiles {
+    files: Files,
+    /// The teams with a placed agent: each has a session driver.
+    teams: Vec<Name>,
+    /// The teams with a placed agent that reaches a model.
+    model_teams: BTreeSet<Name>,
+}
+
+const AGENT_HEADER: &str = "# Generated by Tenir from the platform file's agents and the agent's file. Change the agent, and Tenir places it, instead of this file.\n";
+
+/// A version's name, from its image: `v` and the first eight hex digits of
+/// its digest. An agent has one live version in a placement, the image it was
+/// accepted with.
+pub fn version_name(image: &tenir_record::values::ImageRef) -> Result<Name, String> {
+    let digest = image
+        .digest()
+        .ok_or("a placed agent's image is pinned by digest")?;
+    let hex = digest.split_once(':').map_or(digest, |(_, h)| h);
+    Name::new(format!("v{}", &hex[..hex.len().min(8)])).map_err(|e| e.to_string())
+}
+
+/// The files of the placed agents: each agent's file in its ConfigMap, and
+/// each team's session driver and scenario account, once, with the team's
+/// first agent. A team without a task has no namespace from `runs.yaml`, so
+/// it gets one here.
+#[allow(clippy::too_many_arguments)]
+fn placed_agents(
+    record: &Snapshot,
+    cluster: &Name,
+    platform: &Platform,
+    charter: Option<&Charter>,
+    packs: &Index,
+    on: &Platformed<'_>,
+    task_teams: &BTreeSet<&Name>,
+    errors: &mut Vec<RenderError>,
+) -> PlacedFiles {
+    let mut found = PlacedFiles::default();
+    if platform.agents.is_empty() {
+        return found;
+    }
+    let at = |i: usize| format!("platform/{cluster}/platform.yaml: agents[{i}]");
+    let Some(charter) = charter else {
+        errors.push(RenderError::new(
+            at(0),
+            "placed agents need the charter, whose credentials and allocations they use",
+        ));
+        return found;
+    };
+    let component = |pack: &str| platform.components.iter().find(|c| c.pack.as_str() == pack);
+    let namespace_of = |pack: &str, default: &str| {
+        component(pack)
+            .and_then(|c| parameter(c, packs.get(pack), "namespace"))
+            .or_else(|| {
+                packs
+                    .get(pack)?
+                    .parameters
+                    .iter()
+                    .find(|p| p.name == "namespace")?
+                    .default
+                    .clone()
+            })
+            .unwrap_or_else(|| default.to_owned())
+    };
+    let door_namespace = namespace_of("door", "tenir-door");
+    let pull_secret = charter.registry().and_then(|r| r.pull_secret());
+    let driver = session_driver::On {
+        tenir_image: &on.tenir_image,
+        substrate_namespace: &on.substrate_namespace,
+        door_namespace: &door_namespace,
+        pull_secret,
+    };
+    let mut teams: BTreeSet<&Name> = BTreeSet::new();
+    for (i, placed) in platform.agents.iter().enumerate() {
+        let (team, name) = (&placed.workload.team, &placed.workload.name);
+        let Some(dir) = record.workloads.get(&placed.workload) else {
+            errors.push(RenderError::new(
+                at(i),
+                format!("{} has no workload file in the record", placed.workload),
+            ));
+            continue;
+        };
+        let workload = &dir.workload;
+        if !workload.is_agent() {
+            errors.push(RenderError::new(
+                at(i),
+                format!(
+                    "{} is placed as an agent and its file is not one",
+                    placed.workload
+                ),
+            ));
+            continue;
+        }
+        let version = match version_name(&placed.image).and_then(|v| {
+            tenir_record::agent::SessionVersion::of(workload, v, placed.image.clone())
+        }) {
+            Ok(version) => version,
+            Err(e) => {
+                errors.push(RenderError::new(at(i), e));
+                continue;
+            }
+        };
+        let live = version.name.clone();
+        let file = match agent::agent_file(
+            &placed.workload,
+            workload,
+            vec![version],
+            live,
+            charter,
+            false,
+        ) {
+            Ok(file) => file,
+            Err(messages) => {
+                for message in messages {
+                    errors.push(RenderError::new(at(i), message));
+                }
+                continue;
+            }
+        };
+        let map = match agent::config_map(team, &file) {
+            Ok(map) => map,
+            Err(e) => {
+                errors.push(RenderError::new(at(i), e));
+                continue;
+            }
+        };
+        match path(cluster, Tree::Apps, format!("{team}/{name}.yaml")) {
+            Ok(file_path) => found.files.push((file_path, vec![map], 0)),
+            Err(e) => {
+                errors.push(e);
+                continue;
+            }
+        }
+        if workload.reach.model.is_some() {
+            found.model_teams.insert(team.clone());
+        }
+        teams.insert(team);
+    }
+    for team in teams {
+        let at_team = |file: &str| {
+            path(
+                cluster,
+                Tree::System,
+                format!("{}/{file}", runs_namespace(team)),
+            )
+        };
+        let mut push = |file: &str, objects| match at_team(file) {
+            Ok(file_path) => found.files.push((file_path, objects, WAVE)),
+            Err(e) => errors.push(e),
+        };
+        if !task_teams.contains(team) {
+            push("namespace.yaml", session_driver::namespace(team));
+        }
+        push("session-driver.yaml", session_driver::driver(team, &driver));
+        push("scenario.yaml", session_driver::scenario(team, &driver));
+        found.teams.push(team.clone());
+    }
+    found
+}
+
+/// What the replicas of a team's session driver take of the namespace's
+/// quota: none for a team without an agent.
+#[derive(Default)]
+struct Share {
+    pods: u64,
+    cpu_m: u64,
+    memory_mi: u64,
+    limit_mi: u64,
+}
+
 fn team_files(
     cluster: &Name,
     team: &Name,
     at_once: u32,
+    with_driver: bool,
     on: &Platformed<'_>,
 ) -> Result<Files, RenderError> {
     let namespace = runs_namespace(team);
+    let drivers = if with_driver {
+        let replicas = u64::from(session_driver::REPLICAS);
+        Share {
+            pods: replicas,
+            cpu_m: replicas * session_driver::CPU_M,
+            memory_mi: replicas * session_driver::MEMORY_MI,
+            limit_mi: replicas * session_driver::LIMIT_MI,
+        }
+    } else {
+        Share::default()
+    };
     let managed =
         json!({ "app.kubernetes.io/managed-by": "tenir", "tenir.dev/team": team.as_str() });
     let mut namespace_labels = managed.clone();
@@ -538,11 +771,13 @@ fn team_files(
             // As many run drivers at once as the team's allocation runs, and
             // no more than theirs: a pod that names no requests, or more,
             // does not fit.
+            // A team with an agent also has the replicas of its session
+            // driver in the namespace, which the quota counts as well.
             "spec": { "hard": {
-                "pods": at_once.to_string(),
-                "requests.cpu": format!("{}m", DRIVER_CPU_M * u64::from(at_once)),
-                "requests.memory": format!("{}Mi", DRIVER_MEMORY_MI * u64::from(at_once)),
-                "limits.memory": format!("{}Mi", DRIVER_LIMIT_MI * u64::from(at_once)),
+                "pods": (u64::from(at_once) + drivers.pods).to_string(),
+                "requests.cpu": format!("{}m", DRIVER_CPU_M * u64::from(at_once) + drivers.cpu_m),
+                "requests.memory": format!("{}Mi", DRIVER_MEMORY_MI * u64::from(at_once) + drivers.memory_mi),
+                "limits.memory": format!("{}Mi", DRIVER_LIMIT_MI * u64::from(at_once) + drivers.limit_mi),
             } },
         })),
         object(json!({
@@ -634,6 +869,7 @@ fn team_files(
 fn policy_file(
     cluster: &Name,
     platform: &Platform,
+    agent_teams: &BTreeSet<Name>,
     on: &Platformed<'_>,
 ) -> Result<Files, RenderError> {
     let mut teams: Vec<&Name> = platform
@@ -641,6 +877,7 @@ fn policy_file(
         .iter()
         .filter(|w| w.reach.model.is_some())
         .map(|w| &w.workload.team)
+        .chain(agent_teams)
         .collect();
     teams.sort_unstable();
     teams.dedup();

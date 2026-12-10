@@ -745,6 +745,7 @@ One of: string.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
+| `agents` | list of `PlacedAgent` | no | The agents whose files and whose team's session driver are on the platform, each as it was last accepted. An agent is not wrapped and has no run: Agent Substrate runs its image as it was accepted, one copy for each session. |
 | `build` | `Build` | no | Set while the first build of an empty cluster is under way, from the pull request that opens it to the one that ends it, done or undone. Its components are in the build's order, and none carries `change`. |
 | `cluster` | `Name` | yes |  |
 | `components` | list of `Component` | no |  |
@@ -866,6 +867,16 @@ A workload as it was materialised. Its objects under `system/`, `apps/` and `ax/
 | `placedAt` | `Timestamp` | no | When Tenir placed it: a draft's period runs from here. |
 | `reach` | `WorkloadReach` | no |  |
 | `schedule` | `Schedule` | no | Without a schedule, the workload runs on demand only. |
+| `workload` | `WorkloadRef` | yes |  |
+
+### `PlacedAgent`
+
+An agent as it was placed. Its file, in a ConfigMap under `apps/`, and its team's session driver under `system/` are rendered from this entry, the agent's file in the record and the charter.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `image` | `ImageRef` | yes | The owner's image, pinned by digest, as it was accepted. Agent Substrate runs it as it is. |
+| `placedAt` | `Timestamp` | no | When Tenir placed it. |
 | `workload` | `WorkloadRef` | yes |  |
 
 ### `PlatformKind`

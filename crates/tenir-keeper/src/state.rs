@@ -669,6 +669,13 @@ pub fn workload_views(
     let placed = |w: &WorkloadRef| {
         platform.and_then(|p| p.workloads.iter().find(|placed| &placed.workload == w))
     };
+    let agent_placed = |w: &WorkloadRef, dir: &tenir_record::snapshot::WorkloadDir| {
+        platform
+            .and_then(|p| p.agents.iter().find(|placed| &placed.workload == w))
+            .is_some_and(|placed| {
+                crate::materialise::agent_placed_as_accepted(placed, &dir.workload)
+            })
+    };
     let decisions = |w: &WorkloadRef| -> Vec<DecisionView> {
         record
             .decisions
@@ -698,15 +705,24 @@ pub fn workload_views(
             ),
             Completeness::Draft if dir.workload.is_agent() => (
                 WorkloadState::Draft,
-                format!("accepted without scenarios; Tenir does not place agents yet, so it serves nowhere on {cluster}"),
+                if agent_placed(w, dir) {
+                    format!("accepted without scenarios; placed on {cluster}, where its team's session driver serves it")
+                } else {
+                    format!("accepted without scenarios; waiting to be placed on {cluster}, so it serves nowhere yet")
+                },
             ),
             Completeness::Draft => (
                 WorkloadState::Draft,
                 "accepted without scenarios: it runs on best effort and expires unless its owner adds scenarios".to_owned(),
             ),
+            Completeness::Complete if dir.workload.is_agent() && agent_placed(w, dir) => (
+                // No check of a placed agent runs yet, so none has passed.
+                WorkloadState::Unmet,
+                format!("placed on {cluster}, where its team's session driver serves it; no check of it has passed yet"),
+            ),
             Completeness::Complete if dir.workload.is_agent() => (
                 WorkloadState::Unmet,
-                format!("accepted; Tenir does not place agents yet, so it serves nowhere on {cluster}"),
+                format!("accepted; waiting to be placed on {cluster}, so it serves nowhere yet"),
             ),
             Completeness::Complete => match on {
                 Some(p) if crate::materialise::placed_as_accepted(p, &dir.workload) => {

@@ -1,0 +1,14 @@
+---
+source: crates/tenir-packs/tests/placed_agents.rs
+expression: "paths(&tree).join(\"\\n\")"
+---
+platform/lab/system/agent-substrate/access-policy.yaml
+platform/lab/system/agent-substrate/install.yaml
+platform/lab/system/agent-substrate/installer-access.yaml
+platform/lab/system/agent-substrate/keeper-access.yaml
+platform/lab/system/tenir-credentials/policy.yaml
+platform/lab/system/tenir-credentials/restart.yaml
+platform/lab/system/tenir-runs-growth/namespace.yaml
+platform/lab/system/tenir-runs-growth/scenario.yaml
+platform/lab/system/tenir-runs-growth/session-driver.yaml
+platform/lab/apps/growth/release-helper.yaml

@@ -3,6 +3,13 @@
   "title": "Platform",
   "type": "object",
   "properties": {
+    "agents": {
+      "description": "The agents whose files and whose team's session driver are on the\nplatform, each as it was last accepted. An agent is not wrapped and\nhas no run: Agent Substrate runs its image as it was accepted, one\ncopy for each session.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PlacedAgent"
+      }
+    },
     "build": {
       "description": "Set while the first build of an empty cluster is under way, from the\npull request that opens it to the one that ends it, done or undone.\nIts components are in the build's order, and none carries `change`.",
       "anyOf": [
@@ -353,6 +360,35 @@
         "command",
         "finishWithin",
         "allocation"
+      ]
+    },
+    "PlacedAgent": {
+      "description": "An agent as it was placed. Its file, in a ConfigMap under `apps/`, and\nits team's session driver under `system/` are rendered from this entry,\nthe agent's file in the record and the charter.",
+      "type": "object",
+      "properties": {
+        "image": {
+          "description": "The owner's image, pinned by digest, as it was accepted. Agent\nSubstrate runs it as it is.",
+          "$ref": "#/$defs/ImageRef"
+        },
+        "placedAt": {
+          "description": "When Tenir placed it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "workload": {
+          "$ref": "#/$defs/WorkloadRef"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "workload",
+        "image"
       ]
     },
     "PlatformKind": {

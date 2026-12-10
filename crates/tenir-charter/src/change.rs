@@ -10,7 +10,7 @@ use std::fmt;
 use serde::Serialize;
 use serde_json::Value;
 use tenir_record::layout::{PathError, RecordPath, RelPath};
-use tenir_record::platform::{Component, Phase, Placed, Platform};
+use tenir_record::platform::{Component, Phase, Placed, PlacedAgent, Platform};
 use tenir_record::snapshot::{Snapshot, WorkloadDir};
 use tenir_record::values::WorkloadRef;
 use tenir_record::{Id, Name};
@@ -568,12 +568,42 @@ fn platform_changes(
         .unwrap_or_default()
     };
     let (bw, hw) = (placed(b), placed(h));
+    // An agent is placed as a task is: its team's runs namespace, session
+    // driver and account come with the team's first one, of either type.
+    let placed_agents = |p: Option<&Platform>| -> BTreeMap<WorkloadRef, PlacedAgent> {
+        p.map(|p| {
+            p.agents
+                .iter()
+                .map(|w| (w.workload.clone(), w.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+    };
+    let (ba, ha) = (placed_agents(b), placed_agents(h));
+    let teams_before: BTreeSet<&Name> = bw.keys().chain(ba.keys()).map(|w| &w.team).collect();
     for (workload, before, after) in pairs(&bw, &hw) {
         let cluster = cluster.clone();
         match (before, after) {
             (None, Some(_)) => out.push(Change::WorkloadPlaced {
                 cluster,
-                new_team: !bw.keys().any(|w| w.team == workload.team),
+                new_team: !teams_before.contains(&workload.team),
+                workload,
+            }),
+            (Some(_), None) => out.push(Change::WorkloadUnplaced { cluster, workload }),
+            (Some(before), Some(after)) if before != after => out.push(Change::WorkloadReplaced {
+                cluster,
+                workload,
+                fields: changed_fields(before, after, &[]),
+            }),
+            _ => {}
+        }
+    }
+    for (workload, before, after) in pairs(&ba, &ha) {
+        let cluster = cluster.clone();
+        match (before, after) {
+            (None, Some(_)) => out.push(Change::WorkloadPlaced {
+                cluster,
+                new_team: !teams_before.contains(&workload.team),
                 workload,
             }),
             (Some(_), None) => out.push(Change::WorkloadUnplaced { cluster, workload }),

@@ -1330,6 +1330,7 @@ fn empty_platform(cluster: &Name, packs: &Index) -> tenir_record::Platform {
         build: None,
         components: Vec::new(),
         workloads: Vec::new(),
+        agents: Vec::new(),
     }
 }
 
