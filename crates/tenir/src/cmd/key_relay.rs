@@ -34,10 +34,13 @@
 //!
 //! What it refuses at start, each with the reason, so that a value no
 //! release would write cannot reach a running relay: `--keep` of zero, a
-//! `--keep` shorter than `--every`, an `--every` longer than an hour or a
-//! `--keep` longer than a day (and so any whose arithmetic on the clock would
-//! overflow), and a `--discovery-url` and a `--jwks-url` that do not share
-//! scheme, host and port: the pod's token goes to one server.
+//! `--keep` shorter than twice `--every`, an `--every` longer than an hour or
+//! a `--keep` longer than a day (and so any whose arithmetic on the clock
+//! would overflow), a `--max-bytes` over 1 MiB, the keeper's own limit for an
+//! issuer's keys, and a `--discovery-url` and a `--jwks-url` that do not
+//! share scheme, host and port: the pod's token goes to one server. A
+//! `--keep` of twice `--every` rides out one failed fetch, and a fetch that
+//! takes longer than the one before.
 //!
 //! **The command line is a contract with every later release** (design
 //! 19.4). The door's Deployment names this command with the arguments that
@@ -179,13 +182,11 @@ impl KeyRelay {
         if self.keep.is_zero() {
             bail!("--keep: more than nothing; with none the relay would serve no key set");
         }
-        if self.keep < self.every {
+        if self.keep < self.every.saturating_mul(2) {
             bail!(
-                "--keep {}s is shorter than --every {}s: the relay would serve the last good set for {}s of each {}s",
+                "--keep {}s is shorter than twice --every {}s: one failed fetch, or one slower than the one before, would leave the relay serving no key set",
                 self.keep.as_secs(),
                 self.every.as_secs(),
-                self.keep.as_secs(),
-                self.every.as_secs()
             );
         }
         if self.keep > MAX_KEEP {
@@ -203,6 +204,12 @@ impl KeyRelay {
         }
         if self.max_bytes == 0 {
             bail!("--max-bytes: more than nothing");
+        }
+        if self.max_bytes > MAX_BYTES {
+            bail!(
+                "--max-bytes {}: at most {MAX_BYTES} (1 MiB), the keeper's own limit for an issuer's keys",
+                self.max_bytes
+            );
         }
         if self.issuer.is_empty() {
             bail!("--issuer: the issuer the door was rendered for");
@@ -257,6 +264,9 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_EVERY: Duration = Duration::from_secs(60 * 60);
 /// The longest `--keep` the relay takes.
 const MAX_KEEP: Duration = Duration::from_secs(24 * 60 * 60);
+/// The largest `--max-bytes` the relay takes: 1 MiB, the keeper's own limit
+/// for an issuer's keys.
+const MAX_BYTES: u64 = 1024 * 1024;
 
 /// How the relay's port holds out against a slow or stuck client.
 #[derive(Debug, Clone, Copy)]
@@ -273,6 +283,10 @@ struct Limits {
     accept_failing: Duration,
 }
 
+/// How long the relay waits for its tasks when it ends, by a stop or an
+/// error.
+const SHUTDOWN: Duration = Duration::from_secs(1);
+
 const LIMITS: Limits = Limits {
     connections: 16,
     head_bytes: 8 * 1024,
@@ -287,7 +301,7 @@ pub fn run(args: &KeyRelay) -> anyhow::Result<ExitCode> {
         .enable_all()
         .build()
         .context("starting the async runtime")?;
-    runtime.block_on(async {
+    let served = runtime.block_on(async {
         // The handler is set before anything waits.
         let stop = super::stopped();
         let listener = TcpListener::bind(settings.listen)
@@ -307,8 +321,12 @@ pub fn run(args: &KeyRelay) -> anyhow::Result<ExitCode> {
             eprintln!("tenir key-relay: {line}");
         })
         .await
-    })?;
-    runtime.shutdown_timeout(Duration::from_secs(1));
+    });
+    // On either path, the stop's or an error's: a fetch stuck reading its
+    // files holds a blocking thread, and dropping the runtime would wait for
+    // it without end, so the kubelet would never restart the relay.
+    runtime.shutdown_timeout(SHUTDOWN);
+    served?;
     eprintln!("tenir key-relay: stopped");
     Ok(ExitCode::SUCCESS)
 }
