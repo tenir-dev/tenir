@@ -287,6 +287,8 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         // the door off the router's list first, as when the last agent
         // retires beside tasks (design 19.7): the router drops the door,
         // then the door goes, then the worker pool and Agent Substrate.
+        // When that change cannot be planned, the door's removal waits, and
+        // the plan says why.
         let settings: Vec<Settings> = record
             .platforms
             .get(cluster)
@@ -298,6 +300,10 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             summary: settings.iter().flat_map(settings_words).collect(),
             settings,
             components: removals(record, cluster, packs, tasks, agents),
+            blocked: router_keeps_the_door(record, cluster, packs, inputs)
+                .map(|why| format!("The door's removal waits: {why}"))
+                .into_iter()
+                .collect(),
             ..Plan::default()
         };
     }
@@ -1281,6 +1287,65 @@ fn door_leaves_the_router(
             agents: false,
         },
     )
+}
+
+/// Why the door's removal cannot have the router drop the door now: Agent
+/// Substrate has a change under way, which comes first, or its router's
+/// list in the record holds the door and it is at another version than
+/// this release's. This release renders Agent Substrate's files only at the
+/// version it pins, and keeps another version's byte for byte, so it cannot
+/// change that version's settings (`tenir_packs::render`'s `waiting`).
+/// Nothing on a platform without the door, and nothing when the settings
+/// change that drops the door can be planned or has merged.
+pub fn router_keeps_the_door(
+    record: &Snapshot,
+    cluster: &Name,
+    packs: &Index,
+    inputs: &Inputs,
+) -> Option<String> {
+    let charter = record.charters.get(cluster)?;
+    let platform = record.platforms.get(cluster)?;
+    platform.component("door")?;
+    let found = platform.component("agent-substrate")?;
+    let pack = packs.get(found.pack.as_str())?;
+    if let Some(change) = &found.change {
+        let what = match change.phase {
+            Phase::Install => "install".to_owned(),
+            Phase::Remove => "removal".to_owned(),
+            Phase::Upgrade => match change.target.as_deref() {
+                Some(to) if to != found.version => format!("upgrade to {to}"),
+                _ => "settings change".to_owned(),
+            },
+        };
+        return Some(format!(
+            "{}'s {what} is under way, at its {} step, and comes first; the router's hour does not run until a settings change has taken the door off the router's list",
+            found.name, change.step
+        ));
+    }
+    if found.version == pack.pin.version()
+        || !entries(found.parameters.get("routerIdentities")).contains(DOOR_IDENTITY)
+    {
+        return None;
+    }
+    let pinned = pin_of(charter, pack.name.as_str(), inputs)
+        .map(|pin| {
+            let until = pin
+                .until
+                .as_ref()
+                .map(|u| format!(" until {}", u.as_str()))
+                .unwrap_or_default();
+            format!(
+                ", where the charter's pin at {}{until} holds it",
+                pin.version
+            )
+        })
+        .unwrap_or_default();
+    Some(format!(
+        "{} is at {}{pinned}, and this release changes its settings only at {}, so the router's list in the record keeps the door; nothing of the door goes while the router lists it, and the router's hour does not run",
+        found.name,
+        found.version,
+        pack.pin.version()
+    ))
 }
 
 /// The Kubernetes principal of a SPIFFE identity of a service account, as

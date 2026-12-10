@@ -914,3 +914,71 @@ async fn a_placed_entry_that_no_longer_renders_is_that_agent_s_failure_alone() {
     }
     assert_eq!(pulls(&dir), 0);
 }
+
+/// A placed entry that no longer renders, found while an agent is tried,
+/// does not take the place of a failure recorded earlier in the same pass:
+/// a task before it in the record's order that cannot be wrapped is still
+/// the keeper's answer, and the broken agent still says its own error.
+#[tokio::test]
+async fn a_placed_entry_that_no_longer_renders_does_not_hide_an_earlier_task_s_failure() {
+    let record = fixture();
+    let path = "platform/lab/platform.yaml";
+    let text = String::from_utf8(record.files[path].clone()).unwrap();
+    let broken = text.replace("model: growth-openai", "model: growth-nowhere");
+    assert_ne!(broken, text);
+    let mut files = Files::from([(path.to_owned(), Some(broken.into_bytes()))]);
+    // `claims/billing` comes before every agent still to place.
+    files.insert(
+        "workloads/claims/billing/workload.yaml".into(),
+        Some(
+            b"kind: Workload
+version: v1alpha1
+type: task
+team: claims
+image: ghcr.io/acme/billing@sha256:4444444444444444444444444444444444444444444444444444444444444444
+run: { finishWithin: 5m }
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+"
+            .to_vec(),
+        ),
+    );
+    let record = with_charter(&with(&record, &files), |c| {
+        c.replace(
+            "  - { type: agent, sandbox: gvisor }",
+            "  - { type: agent, sandbox: gvisor }\n  - { type: task, sandbox: gvisor }",
+        )
+    });
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let packs = packs();
+    let planned = plan(&record, &lab(), &packs, &inputs());
+    let pending = pending(&record, &lab(), &planned);
+    let mut said = BTreeMap::new();
+    let status = materialise(
+        &host,
+        &TaskWrapsFail,
+        &record,
+        &lab(),
+        &record.platforms[&lab()],
+        &packs,
+        "tenir/",
+        &Closed::default(),
+        &pending,
+        &mut said,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&status, Some(Status::Materialising { workload, why })
+            if workload == "claims/billing" && why.contains("cannot be wrapped")),
+        "{status:?}"
+    );
+    let own = &said[&workload("growth/release-helper")];
+    assert!(own.contains("growth-nowhere"), "{own}");
+    let intake = &said[&workload("claims/intake")];
+    assert!(
+        intake.contains("waits until the placed agent growth/release-helper renders again"),
+        "{intake}"
+    );
+    assert_eq!(pulls(&dir), 0);
+}

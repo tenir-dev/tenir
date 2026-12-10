@@ -83,6 +83,13 @@ pub trait RecordSource {
             ))
         }
     }
+
+    /// The same repository as the source's last read of the record left
+    /// it, with no fetch of its own: main's history up to the revision the
+    /// tick read. By default, `repository`.
+    fn history(&self) -> impl Future<Output = Result<PathBuf, Error>> + Send {
+        self.repository()
+    }
 }
 
 /// A Git repository on disk, such as the local host's bare repository or the
@@ -110,6 +117,11 @@ impl RecordSource for tenir_githost::github::GitHub {
 
     async fn repository(&self) -> Result<PathBuf, Error> {
         Ok(self.fetched().await?)
+    }
+
+    /// The working copy as the tick's read of the record fetched it.
+    async fn history(&self) -> Result<PathBuf, Error> {
+        Ok(self.workdir_path().to_owned())
     }
 }
 
@@ -3227,6 +3239,18 @@ where
         let Some(mut pack) = self.packs.get(substrate.pack.as_str()).cloned() else {
             return Ok(RouterWait::Open);
         };
+        // While the record's router list cannot drop the door, the router
+        // cannot follow: the removal waits for what holds the list, says
+        // so, and its hour does not run.
+        if planned.phase == Phase::Remove
+            && let Some(why) =
+                plan::router_keeps_the_door(record, &self.cluster, &self.packs, &self.inputs_now())
+        {
+            return Ok(RouterWait::Waits(Status::Applying {
+                revision: self.host.head().await?.0,
+                why: format!("the door's removal waits: {why}"),
+            }));
+        }
         // The door's removal waits until no router pod lists the door,
         // whatever the record's list holds: the check is asked of the list
         // without the door. The plan takes the door off the record's list
@@ -3264,16 +3288,24 @@ where
             return Ok(RouterWait::Open);
         }
         let at = now();
-        // The hour runs from when the record's platform file last changed
-        // on main: the merge of Agent Substrate's settings change, which
-        // the door's change waits on, since nothing else of the plan opens
-        // before the door's. A record source that cannot say has it
-        // counted from when this keeper first saw the wait, and the status
-        // says that a restart starts it again.
-        let (seen, origin) = match self.platform_changed_at().await {
+        // The hour runs from the merge on main that last changed the
+        // router's list in the record (`routerIdentities` in the platform
+        // file): the change the router has to follow. A door's change that
+        // first meets the wait more than an hour after it, with the router
+        // still not following, goes to ops at once: the router had its
+        // hour. A commit time later than the keeper's clock counts as now.
+        // A record source that cannot say has it counted from when this
+        // keeper first saw the wait, and the status says that a restart
+        // starts it again.
+        let (seen, origin) = match self.router_list_changed_at().await {
             Some(changed) => (
-                changed,
-                "when the record's platform file last changed on main".to_owned(),
+                if changed.as_jiff() > at.as_jiff() {
+                    at
+                } else {
+                    changed
+                },
+                "when the merge that last changed the router's list in the record reached main"
+                    .to_owned(),
             ),
             None => (
                 self.router_since
@@ -3329,12 +3361,16 @@ where
         }))
     }
 
-    /// When main last changed the platform file, as the record source's
-    /// Git history says: the merge of the last change of a component's
-    /// settings or steps. Nothing when the source has no history to ask.
-    async fn platform_changed_at(&self) -> Option<Timestamp> {
+    /// When the merge that last changed Agent Substrate's router list
+    /// (`routerIdentities` in the platform file) reached main, as the record
+    /// source's Git history says. Main's history is walked by first parent,
+    /// so a merge commit counts as the change it brought, at its own commit
+    /// time; a squash merge is one commit on main, at its time. The source's
+    /// copy is read as the tick's own read of the record left it, with no
+    /// fetch of its own. Nothing when the source has no history to ask.
+    async fn router_list_changed_at(&self) -> Option<Timestamp> {
         let head = self.host.head().await.ok()?;
-        let repo = self.source.repository().await.ok()?;
+        let repo = self.source.history().await.ok()?;
         let path = RecordPath::Platform {
             cluster: self.cluster.clone(),
         }
@@ -3344,6 +3380,10 @@ where
             &[
                 "log",
                 "-1",
+                "--first-parent",
+                "--diff-merges=first-parent",
+                "-G",
+                "routerIdentities",
                 "--format=%ct",
                 head.0.as_str(),
                 "--",

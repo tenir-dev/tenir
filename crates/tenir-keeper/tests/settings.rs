@@ -2436,7 +2436,7 @@ async fn when_every_workload_retires_the_door_s_removal_waits_until_no_router_po
     for why in &why {
         assert!(
             why.contains("the door's removal waits until agent-substrate's router no longer lists the door, for 60m from ")
-                && why.contains("(when the record's platform file last changed on main)")
+                && why.contains("(when the merge that last changed the router's list in the record reached main)")
                 && why.contains(&format!("has {DOOR} more than rendered")),
             "{why}"
         );

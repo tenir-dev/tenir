@@ -339,7 +339,9 @@ pub async fn materialise<H: GitHost + Sync>(
                             format!("it waits until the placed agent {broken} renders again: every change of the platform waits on it"),
                         );
                         said.insert(broken.clone(), why.clone());
-                        failed = Some(Status::Materialising {
+                        // A failure recorded earlier in this pass, a
+                        // task's too, stays the keeper's answer.
+                        failed.get_or_insert(Status::Materialising {
                             workload: broken.to_string(),
                             why: why.clone(),
                         });
