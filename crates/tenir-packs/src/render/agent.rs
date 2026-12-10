@@ -201,9 +201,7 @@ pub fn egress_rules(
     let mut rules = Vec::new();
     let mut injected = None;
     if let Some(model) = &reach.model {
-        let credential = charter.credentials.get(model).ok_or_else(|| {
-            format!("reach.model names {model}, which the charter's credentials do not define")
-        })?;
+        let credential = charter.credential_of(model)?;
         injected = Some(credential.host.as_str());
         rules.push(EgressRule::Https(HostRule {
             hostnames: rule_hostnames([credential.host.as_str()]),
@@ -272,11 +270,7 @@ pub fn agent_file(
     team_fits(team).map_err(|e| vec![e])?;
     let settings = SessionSettings::of(workload, versions, new_sessions).map_err(|e| vec![e])?;
     let model = match &workload.reach.model {
-        Some(model) => Some(charter.credentials.get(model).ok_or_else(|| {
-            vec![format!(
-                "reach.model names {model}, which the charter's credentials do not define"
-            )]
-        })?),
+        Some(model) => Some(charter.credential_of(model).map_err(|e| vec![e])?),
         None => None,
     };
     let mut templates = Vec::new();

@@ -1,0 +1,11 @@
+# growth-openai now reads its key from PORT, and in the same pull request both agents that reached it reach growth-spare instead (digest-bot
+# also drops api.openai.com from its hosts). The head's agents are judged against the head's charter: every file renders, so the gate does
+# not refuse the charter change. Reach is what the team decides: alice approves the agents, and ops (avery) the charter. (Row T19.)
+base: agents-accepted
+author: avery
+approvals: [alice]
+passes: true
+expect:
+  - { change: "charter lab changed: credentials", outcome: allowed }
+  - { change: "workload growth/digest-bot changed: reach.hosts, reach.model", outcome: allowed, why: "approved by alice" }
+  - { change: "workload growth/release-helper changed: reach.model", outcome: allowed, why: "approved by alice" }

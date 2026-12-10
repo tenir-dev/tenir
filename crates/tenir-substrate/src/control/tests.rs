@@ -947,3 +947,137 @@ async fn the_api_is_verified_against_the_trust_bundle_with_the_service_name() {
         "nothing reached the API but the first"
     );
 }
+
+/// A guard that lets `left` checks pass and then refuses, or lapses when
+/// `lapse` is told to.
+struct Switch {
+    left: std::sync::Mutex<u32>,
+    lapse: tokio::sync::watch::Sender<bool>,
+}
+
+impl Switch {
+    fn new(left: u32) -> Arc<Self> {
+        Arc::new(Self {
+            left: std::sync::Mutex::new(left),
+            lapse: tokio::sync::watch::channel(false).0,
+        })
+    }
+}
+
+impl Guard for Switch {
+    fn check(&self) -> Result<(), String> {
+        let mut left = self.left.lock().unwrap();
+        if *left == 0 || *self.lapse.borrow() {
+            return Err("this replica no longer holds the lease".into());
+        }
+        *left -= 1;
+        Ok(())
+    }
+
+    fn lapsed(&self) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let mut lapse = self.lapse.subscribe();
+        Box::pin(async move {
+            let _ = lapse.wait_for(|l| *l).await;
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_guarded_write_asks_the_guard_before_each_repeat() {
+    // S33 b: the client repeats a safe write on UNAVAILABLE; the guard is
+    // asked again first, so a replica that lost its lease between two
+    // attempts sends nothing more.
+    let r = rig().await;
+    r.control
+        .create_template(&template("t", &["/data"]))
+        .await
+        .unwrap();
+    r.fake.fail("CreateActor", Code::Unavailable, "down", 3);
+    let guarded = r.control.guarded(Switch::new(1));
+    let got = guarded.create_actor(ATESPACE, "a", "t").await;
+    assert!(
+        matches!(&got, Err(Error::Lapsed { call: "CreateActor", why }) if why.contains("lease")),
+        "{got:?}"
+    );
+    assert_eq!(
+        r.fake.count("CreateActor"),
+        1,
+        "the first attempt went, the repeat did not"
+    );
+    // The unguarded client repeats as before.
+    let got = r.control.create_actor(ATESPACE, "a", "t").await;
+    assert!(got.is_ok(), "{got:?}");
+    assert_eq!(r.fake.count("CreateActor"), 4);
+}
+
+#[tokio::test]
+async fn a_guarded_write_in_flight_is_given_up_when_the_guard_lapses() {
+    // S2: a synchronous suspend can last minutes; a replica whose lease
+    // lapses gives it up, and does not wait for the answer.
+    let r = rig_with(|c| c.limits.call = Duration::from_secs(60)).await;
+    r.control
+        .create_template(&template("t", &["/data"]))
+        .await
+        .unwrap();
+    r.fake.delay("CreateActor", Duration::from_secs(30));
+    let switch = Switch::new(10);
+    let guarded = r.control.guarded(switch.clone());
+    let started = Instant::now();
+    let call = tokio::spawn(async move { guarded.create_actor(ATESPACE, "a", "t").await });
+    for _ in 0..500 {
+        if r.fake.most_at_once("CreateActor") == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        r.fake.most_at_once("CreateActor"),
+        1,
+        "the call is in flight"
+    );
+    switch.lapse.send_replace(true);
+    let got = call.await.unwrap();
+    assert!(
+        matches!(&got, Err(Error::Lapsed { call: "CreateActor", why }) if why.contains("given up")),
+        "{got:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "given up at once, not after the 30 s the server takes: {:?}",
+        started.elapsed()
+    );
+    // The stand-in drops a call whose client gave it up: nothing was made.
+    // Agent Substrate may still carry out what it received (see the module).
+    for _ in 0..500 {
+        if r.fake.in_server("CreateActor") == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(r.fake.actor(ATESPACE, "a").is_none());
+}
+
+#[tokio::test]
+async fn a_guard_never_stops_a_read() {
+    let r = rig().await;
+    let guarded = r.control.guarded(Switch::new(0));
+    let got = guarded.get_actor(ATESPACE, "a").await;
+    assert!(matches!(got, Err(Error::NotFound(_))), "{got:?}");
+    assert!(guarded.list_actors(ATESPACE).await.unwrap().is_empty());
+    let got = guarded.delete_actor(ATESPACE, "a", "").await;
+    assert!(
+        matches!(
+            got,
+            Err(Error::Lapsed {
+                call: "DeleteActor",
+                ..
+            })
+        ),
+        "{got:?}"
+    );
+    assert_eq!(
+        r.fake.count("DeleteActor"),
+        0,
+        "a refused write is not sent"
+    );
+}

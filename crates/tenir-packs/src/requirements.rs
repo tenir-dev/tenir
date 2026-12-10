@@ -282,6 +282,13 @@ pub fn platform_room<'a>(
         listed_parts(&parts)
     );
     let (status, mut reason) = room(cpu_millis, memory_bytes, &needs, observed);
+    if size.estimated {
+        reason.push_str(
+            ". The charter lets agents run, so the worker count is an estimate from the \
+             charter's atOnce: the planner counts each accepted agent's own atOnce, so \
+             agents with many small sessions need more workers",
+        );
+    }
     if pool.is_none() {
         reason.push_str(
             ". The charter's allocations add a worker for each run they allow at once: \

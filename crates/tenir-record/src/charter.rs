@@ -859,6 +859,15 @@ impl Charter {
         self.allocations.get(team)
     }
 
+    /// The credential of the model `model` names, or the words for a charter
+    /// that does not define it. The renderer and the gate both ask it here,
+    /// so that they say the same.
+    pub fn credential_of(&self, model: &Name) -> Result<&Credential, String> {
+        self.credentials.get(model).ok_or_else(|| {
+            format!("reach.model names {model}, which the charter's credentials do not define")
+        })
+    }
+
     pub fn allows(&self, kind: WorkloadType, sandbox: Sandbox) -> bool {
         self.may_run
             .iter()

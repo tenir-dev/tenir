@@ -1,0 +1,8 @@
+# digest-bot reaches 128 in-cluster hosts and api.openai.com, which is the model's host and so has no rule of its own: 256 names. The
+# credential moves to another host, api.openai.com gets a rule of its own, and the 257th name is one more than a rule holds.
+base: agents-accepted
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: credentials", outcome: refused, why: "agent growth/digest-bot: reach.hosts makes 257 host names" }

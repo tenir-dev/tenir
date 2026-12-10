@@ -1,0 +1,7 @@
+# The charter no longer defines growth-openai, which both agents reach: their files could not be rendered.
+base: agents-accepted
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: credentials, reach", outcome: refused, why: "would leave 2 accepted agents that Tenir could no longer render: agent growth/digest-bot: reach.model names growth-openai, which the charter's credentials do not define. agent growth/release-helper: reach.model names" }
