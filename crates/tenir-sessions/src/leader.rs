@@ -83,6 +83,7 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use tenir_cluster::Writer;
 use tenir_cluster::lease::{LeaseConfig, Taken};
+use tenir_record::agent::DRIVER_SERVE_LEAD_MS;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -117,8 +118,10 @@ pub fn conflict() -> Error {
 /// How long the lease lasts and how it is kept (design 19.9).
 ///
 /// The seconds below are the default lease's: 15 s, renewed every 5 s, a
-/// 5 s margin, a 2 s serving lead, a look every second, and 2.5 s before a
-/// renewal with no answer has another sent beside it. With
+/// 5 s margin, a serving lead of [`DRIVER_SERVE_LEAD_MS`] (2 s: what the
+/// door's health check can go on believing a replica, design 19.9), a look
+/// every second, and 2.5 s before a renewal with no answer has another sent
+/// beside it. With
 /// `tenir session-driver --lease-seconds`, each but the look is the same
 /// share of the lease as here (a renewal every third, a margin of a third,
 /// a lead of 2/15, `attempt` a sixth), so the times scale with it.
@@ -180,7 +183,7 @@ impl Default for Timing {
             attempt: Duration::from_millis(2500),
             margin: Duration::from_secs(5),
             look_every: Duration::from_secs(1),
-            serve_lead: Duration::from_secs(2),
+            serve_lead: Duration::from_millis(DRIVER_SERVE_LEAD_MS),
         }
     }
 }
@@ -959,6 +962,9 @@ pub(crate) mod tests {
             "a release is taken within a second or two"
         );
         assert!(t.serve_lead > Duration::ZERO && t.serve_lead < t.margin);
+        // S41 c: the lead is the one the door's render holds its health
+        // check to, not a number of its own.
+        assert_eq!(t.serve_lead, Duration::from_millis(DRIVER_SERVE_LEAD_MS));
         // S34: a renewal with no answer has another sent beside it before serving falls,
         // and a 2 s renewal needs none.
         assert_eq!(t.attempt, Duration::from_millis(2500));

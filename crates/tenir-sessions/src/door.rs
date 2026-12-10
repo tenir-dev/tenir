@@ -96,11 +96,34 @@
 //!   fell behind. They are bounded by the team's sessions that exist, which
 //!   a pass's list prunes to, plus those opened within one pass; past
 //!   [`KNOWN_MOST`] they are all dropped, which costs one find each.
+//! - **A session deleted by anyone but this driver** (Substrate itself, a
+//!   person with `kubectl`) is still answered from memory until the next
+//!   pass lists the team's actors without it: up to one pass, `--tick`
+//!   (30 s by default). Until then the door sends its requests to an actor
+//!   that is gone, and the router refuses them. A later slice may drop the
+//!   entry when the access log shows the router's 404 or 503 for that actor.
 //! - **The opens under way**, one lock for each session being opened:
 //!   removed when its open ends, so bounded by the opens in flight.
 //! - **The requests in flight**: see [`Door::in_flight`].
 //!   Bounded by the requests allowed within one answer limit, and by
-//!   [`IN_FLIGHT_MOST`], past which the oldest is given up.
+//!   [`IN_FLIGHT_MOST`], past which the oldest is given up. They are not
+//!   reset at a new term of the lease: a request this replica allowed in an
+//!   earlier term stays counted until its log line comes or its answer limit
+//!   and [`LOG_SLACK`] pass (up to 305 s), even if its line went to the
+//!   other replica meanwhile. That is the safe side: a session counted busy
+//!   for a while longer is suspended later, never while a request is still
+//!   being answered.
+//!
+//! # What a listed caller can cost
+//!
+//! Every question for a session this server does not hold in memory asks
+//! Substrate (a find, at least one `GetActor`), and nothing remembers a name
+//! that was not found. So a caller the agent lists can make the driver ask
+//! Substrate once for every request it sends with a new session name, an
+//! agent at `sessions.max` included (each then ends in 429). That is bounded
+//! by the caller's own request rate; the opens it starts are bounded by the sessions' count and the client's
+//! requests in flight to Substrate. Envoy gives up a question after its
+//! 3 s and drops the find with it.
 //!
 //! # Not here
 //!
@@ -231,6 +254,8 @@ pub struct Stats {
     pub given_up: u64,
     /// Requests in flight now.
     pub in_flight: u64,
+    /// The most requests in flight at once since the server started.
+    pub peak_in_flight: u64,
     /// Access-log streams ended because this replica no longer serves.
     pub streams_ended: u64,
     /// Health checks answered `SERVING`, and `NOT_SERVING`.
@@ -320,6 +345,8 @@ struct Flight {
     actors: HashMap<String, (usize, Instant)>,
     unmatched: u64,
     given_up: u64,
+    /// The most requests in flight at once.
+    peak: usize,
 }
 
 impl Flight {
@@ -343,6 +370,7 @@ impl Flight {
             },
         );
         self.expiry.insert((until, id.to_owned()));
+        self.peak = self.peak.max(self.open.len());
         let entry = self.actors.entry(actor.to_owned()).or_insert((0, now));
         entry.0 += 1;
         entry.1 = now;
@@ -613,6 +641,7 @@ impl<L: Lease> Door<L> {
             unmatched: flight.unmatched,
             given_up: flight.given_up,
             in_flight: u64::try_from(flight.open.len()).unwrap_or(u64::MAX),
+            peak_in_flight: u64::try_from(flight.peak).unwrap_or(u64::MAX),
             streams_ended: get(&c.streams_ended),
             health_serving: get(&c.health_serving),
             health_not_serving: get(&c.health_not_serving),
@@ -620,7 +649,9 @@ impl<L: Lease> Door<L> {
     }
 
     /// The requests in flight to `actor` now, for the slices that will act
-    /// on them (the idle suspend). Nothing acts on it here.
+    /// on them (the idle suspend). Nothing acts on it here. A new term of
+    /// the lease does not reset them (the module's "What the server keeps in
+    /// memory"): the count errs on the busy side.
     pub fn in_flight(&self, actor: &str) -> usize {
         let mut flight = lock(&self.inner.flight);
         flight.expire(Instant::now());
@@ -974,6 +1005,12 @@ impl<L: Lease> Door<L> {
     /// [`tls::RELOAD_EVERY`], until `stop` ends. A connection that comes
     /// before the files could be read once is closed; the files are tried
     /// again on that schedule, and each failure is said once.
+    ///
+    /// The tasks that accept connections and read the files again end with
+    /// this future, however it ends: when `stop` ends, when the server
+    /// fails, and when the task it runs in is aborted or dropped (S41 g).
+    /// The listener goes with them, so a port whose server is gone refuses
+    /// connections instead of finishing handshakes that nobody serves.
     pub async fn serve(
         self,
         listener: TcpListener,
@@ -1025,21 +1062,30 @@ impl<L: Lease> Door<L> {
                 });
             }
         });
+        let _tasks = Aborted([reload.abort_handle(), accept.abort_handle()]);
         let incoming = futures::stream::unfold(receiver, |mut receiver| async move {
             receiver
                 .recv()
                 .await
                 .map(|conn| (Ok::<_, io::Error>(conn), receiver))
         });
-        let served = tonic::transport::Server::builder()
+        tonic::transport::Server::builder()
             .add_service(AuthorizationServer::new(self.clone()))
             .add_service(AccessLogServiceServer::new(self.clone()))
             .add_service(HealthServer::new(self))
             .serve_with_incoming_shutdown(incoming, stop)
-            .await;
-        accept.abort();
-        reload.abort();
-        served
+            .await
+    }
+}
+
+/// Tasks aborted when this is dropped, as the future that holds it is.
+struct Aborted<const N: usize>([tokio::task::AbortHandle; N]);
+
+impl<const N: usize> Drop for Aborted<N> {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
     }
 }
 

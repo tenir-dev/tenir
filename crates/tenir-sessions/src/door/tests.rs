@@ -838,6 +838,43 @@ async fn a_replica_that_stops_acting_during_an_open_refuses_the_question() {
     assert_eq!(r.door.stats().in_flight, 0);
 }
 
+/// S41 e: the second look at the lease, after a wait, is what refuses. The
+/// session exists and is not in memory, so the question finds it, and a
+/// find is a read: it answers whole whether the replica acts or not. The
+/// replica stops during the find, and only the look after it can refuse.
+#[tokio::test]
+async fn a_replica_that_stops_acting_during_a_find_refuses_the_question() {
+    let r = rig().await;
+    let q = serving("whoami", Claims::Pod(LISTED_POD), Some("found"));
+    // Opened by the driver alone, as by another replica before a handover.
+    let caller = caller_of(&q);
+    let file = notes();
+    let ask = Ask {
+        caller: &caller,
+        route: &Route::Serving,
+        session: Some("found"),
+        tenant: None,
+    };
+    r.driver.open_session(&file, &ask).await.unwrap();
+    r.fake.forget_calls();
+    r.fake.delay("GetActor", Duration::from_millis(600));
+    let asking = tokio::spawn({
+        let mut client = AuthorizationClient::new(r.channel().await);
+        async move { client.check(q).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    r.driver.leadership().stop();
+    let answer = asking.await.unwrap().unwrap().into_inner();
+    assert_eq!(r.fake.count("CreateActor"), 0, "found, not opened");
+    assert_eq!(r.fake.count("GetActor"), 1, "the find ran");
+    assert_eq!(target(&answer), None);
+    let (status, body, retry) = refusal(&answer);
+    assert_eq!((status, retry.as_deref()), (503, Some("2")));
+    assert!(body.contains("does not lead"), "{body}");
+    assert_eq!(r.door.stats().allowed, 0);
+    assert_eq!(r.door.stats().in_flight, 0);
+}
+
 #[tokio::test]
 async fn the_health_check_says_serving_exactly_while_the_replica_serves() {
     let r = rig().await;
@@ -921,9 +958,18 @@ async fn an_answer_to_the_health_check_does_not_wait_for_an_open() {
         .into_inner()
         .status;
     assert_eq!(status, SERVING);
+    // Within the door's own timeout for a health check, which its render
+    // writes.
+    let timeout = tenir_packs::render::door::DRIVER_HEALTH_TIMEOUT;
+    let timeout = Duration::from_secs_f64(
+        timeout
+            .strip_suffix('s')
+            .and_then(|t| t.parse().ok())
+            .unwrap_or_else(|| panic!("the door's health timeout is {timeout:?}")),
+    );
     assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "{:?}",
+        started.elapsed() < timeout,
+        "{:?}, and the door waits {timeout:?}",
         started.elapsed()
     );
     opening.await.unwrap().unwrap();
@@ -1011,8 +1057,13 @@ async fn the_log_ends_each_request_in_flight_and_ignores_lines_it_never_allowed(
     assert!(r.door.quiet_since(&actor).is_some());
     let stats = r.door.stats();
     assert_eq!(
-        (stats.log_lines, stats.unmatched, stats.in_flight),
-        (3, 1, 0)
+        (
+            stats.log_lines,
+            stats.unmatched,
+            stats.in_flight,
+            stats.peak_in_flight
+        ),
+        (3, 1, 0, 2)
     );
     drop(sender);
     call.await.unwrap().unwrap();
@@ -1222,4 +1273,47 @@ async fn a_rotated_certificate_is_used_from_the_next_connection() {
     assert!(r.tls.reload().is_err());
     assert!(r.tls.config().is_some());
     let _ = &r.dir;
+}
+
+/// S41 g: aborting the task the server runs in stops its own tasks too, the
+/// one that accepts connections and the one that reads the files again:
+/// both let go of the files, and the port refuses connections.
+#[tokio::test]
+async fn stopping_the_server_s_task_stops_its_accept_and_reload_tasks() {
+    let r = rig().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let tls = Arc::new(Tls::new(r.tls.files().clone()));
+    assert!(tls.reload().unwrap());
+    let server = tokio::spawn(
+        r.door
+            .clone()
+            .serve(listener, tls.clone(), std::future::pending()),
+    );
+    // Served: a client reaches the health check.
+    let channel = channel_to(address, &r.pki.ca, Some(&r.pki.door))
+        .await
+        .unwrap();
+    HealthClient::new(channel)
+        .check(HealthCheckRequest {
+            service: DRIVER_HEALTH_SERVICE.to_owned(),
+        })
+        .await
+        .unwrap();
+    assert!(Arc::strong_count(&tls) > 1, "the server's tasks hold the files");
+    server.abort();
+    let _ = server.await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while Arc::strong_count(&tls) > 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        Arc::strong_count(&tls),
+        1,
+        "the accept and reload tasks still run"
+    );
+    assert!(
+        TcpStream::connect(address).await.is_err(),
+        "the port still accepts with no server"
+    );
 }

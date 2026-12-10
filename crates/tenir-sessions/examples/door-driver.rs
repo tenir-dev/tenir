@@ -20,7 +20,11 @@
 //!   serves and acts, the server's counts ([`tenir_sessions::door::Stats`]),
 //!   and the calls the stand-in Substrate got (`CreateActor` and all).
 //! - `--switch`: read every 100 ms; once it holds `stop`, the replica stops,
-//!   as on SIGTERM: it no longer serves or acts, for good.
+//!   as on SIGTERM: it no longer serves or acts, for good. Once it holds
+//!   `busy`, the stand-in Substrate answers its next `GetActor` calls
+//!   `UNAVAILABLE`, as many as the tries the driver's client makes of one
+//!   call (`Retry`'s default): a question for a session the server does not hold
+//!   is then refused by the server itself, 503 with `Retry-After`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -123,11 +127,24 @@ async fn run() -> Result<(), String> {
     eprintln!("door-driver: team {team} on {listen}");
     tokio::spawn(door.clone().serve(listener, tls, std::future::pending()));
     let mut stopped = false;
+    let mut busy = false;
     loop {
-        if !stopped && std::fs::read_to_string(&switch).is_ok_and(|s| s.trim() == "stop") {
+        let said = std::fs::read_to_string(&switch).unwrap_or_default();
+        if !stopped && said.trim() == "stop" {
             eprintln!("door-driver: stopping, as the switch says");
             leadership.stop();
             stopped = true;
+        }
+        if !busy && said.trim() == "busy" {
+            let calls = Retry::default().attempts;
+            eprintln!("door-driver: Substrate is busy for {calls} GetActor calls, as the switch says");
+            fake.fail(
+                "GetActor",
+                tonic::Code::Unavailable,
+                "busy, as the switch says",
+                calls,
+            );
+            busy = true;
         }
         let stats = door.stats();
         let calls = fake.calls();
@@ -142,6 +159,7 @@ async fn run() -> Result<(), String> {
             "unmatched": stats.unmatched,
             "given_up": stats.given_up,
             "in_flight": stats.in_flight,
+            "peak_in_flight": stats.peak_in_flight,
             "streams_ended": stats.streams_ended,
             "health_serving": stats.health_serving,
             "health_not_serving": stats.health_not_serving,
