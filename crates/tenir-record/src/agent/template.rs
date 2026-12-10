@@ -48,8 +48,12 @@ pub const CONTAINER: &str = "agent";
 
 // The bounds below are those `ateapi.proto` states for each field of the
 // template (its `+k8s:maximum`, `+k8s:minimum`, `+k8s:maxItems` and
-// `+k8s:maxLength`), so that both reads of the file refuse what Substrate
-// would refuse.
+// `+k8s:maxLength`): both reads of the file refuse a number, a count or a
+// length that Substrate would refuse. They do not mirror the proto's custom
+// checks (the rules a validating function of Substrate's applies, such as
+// how mounts name volumes, beyond those the read checks itself), so
+// Substrate may still refuse a template both reads took; the driver then
+// gives the version the verdict `Refused`, with Substrate's message.
 
 /// The most CPU a template may ask for: `Resources.cpu_millicores` has
 /// `+k8s:maximum=999999`, "less than 1000 cores".

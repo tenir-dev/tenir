@@ -89,6 +89,7 @@ use crate::Error;
 use crate::ask::{self, Admitted, Ask, OpenError};
 use crate::config::said;
 use crate::convert::{self, same_files};
+use crate::events::{Events, Reason};
 use crate::leader::{Leadership, Lease};
 use crate::names::{Kind, Route, actor_name, agent_of, is_session_of, kind_of};
 
@@ -106,7 +107,7 @@ pub enum Made {
 }
 
 /// Why the driver cannot use a version. Each is a verdict for that version
-/// alone, which a later slice writes as an Event.
+/// alone, which a pass writes as a `VersionUnusable` Event.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Unusable {
     /// The driver's read of the file refused the version's template. Each
@@ -155,13 +156,15 @@ impl fmt::Display for Unusable {
 }
 
 /// Something about a version that the driver serves all the same. Each is a
-/// verdict for that version, which a later slice writes as a warning Event.
+/// verdict for that version, which a pass logs.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Warning {
     /// The version's template and its entry in `settings.versions` disagree
-    /// on the image or the kept directories. The driver goes by the template,
-    /// which is what Substrate runs; the renderer and the gate would have
-    /// refused such a file.
+    /// on the image, the kept directories, the ready path, or the CPU or
+    /// memory limit: every field the two both hold. The environment is the
+    /// template's alone (the entry has none), so it is not compared. The
+    /// driver goes by the template, which is what Substrate runs; the
+    /// renderer and the gate would have refused such a file.
     NotAsSettings { what: String },
 }
 
@@ -286,6 +289,43 @@ pub enum Suspended {
     Later { state: String },
 }
 
+/// Why the driver suspends a session. The reason decides how
+/// ([`durability_for`]), in one place, by design section 7's table and
+/// 19.11.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuspendFor {
+    /// No request in flight for `suspendAfter`: synchronously when the
+    /// agent keeps files, else asynchronously.
+    Idle,
+    /// The session has run longer than `saveEvery`: synchronously, at its
+    /// next moment with no request in flight.
+    Save,
+    /// The session's worker is `DRAINING`: synchronously, kept files or
+    /// not, because the worker is about to go and a snapshot still on its
+    /// node would go with it.
+    Draining,
+    /// A scenario's `suspend` step, or the resume check (design 19.11,
+    /// section 8): synchronously, answered once the save is in storage.
+    Scenario,
+}
+
+/// Why the driver reverts a session (design section 7's table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevertFor {
+    /// Substrate reports a crash: a dead sandbox, a failed resume, a lost
+    /// node. Only a session Substrate reads `CRASHED` is reverted for it;
+    /// one it still reads `RUNNING` (a memory kill is reported 2.9 s late,
+    /// C4) is looked at again by a later pass.
+    Crash,
+    /// The door saw `503 … connection termination` from a session that
+    /// Substrate still reads `RUNNING`, which is what a process that exited
+    /// gives (C4). The same answer is what a request in flight gets when a
+    /// suspend cuts it (C5), so the driver never takes it as a dead process
+    /// while it is suspending that session or just has
+    /// ([`Driver::suspending`]).
+    ConnectionTermination,
+}
+
 /// What a revert came to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reverted {
@@ -297,8 +337,70 @@ pub enum Reverted {
     /// actor holds a node-local snapshot, throw that work away.
     Nothing(ate::Actor),
     /// The session is between two states (`SUSPENDING`, `RESUMING`,
-    /// `REVERTING`): no failure to count, and a later pass looks again.
+    /// `REVERTING`), or Substrate does not read it crashed yet for a revert
+    /// asked for a crash: no failure to count, and a later pass looks again.
     Later { state: String },
+    /// Not reverted: this replica is suspending the session, or did within
+    /// [`SUSPEND_QUIET`], or took the lease within it (the other replica may
+    /// have been suspending it), so `503 … connection termination` is no
+    /// proof of a dead process (C5). A revert would drop the save under way.
+    Suspending,
+}
+
+/// How long after a suspend of a session ends, and after this replica
+/// starts to act, the driver does not take `503 … connection termination`
+/// from that session as a dead process (design section 7). The door reports
+/// a cut request within seconds; a minute leaves room for a slow report,
+/// and costs a session whose process did die in that minute one more
+/// failed request before it is reverted.
+pub const SUSPEND_QUIET: Duration = Duration::from_secs(60);
+
+/// The suspends this replica has under way, and when each session's last
+/// one ended: what [`Driver::suspending`] answers from.
+#[derive(Debug, Default)]
+struct Suspends {
+    /// The suspends under way, by actor.
+    under_way: BTreeMap<String, usize>,
+    /// When the last suspend of each actor ended, within the quiet time.
+    ended: BTreeMap<String, tokio::time::Instant>,
+}
+
+/// A suspend under way: marked when this is made, and ended when it is
+/// dropped, whatever became of the suspend, a future dropped half-way
+/// included.
+struct Suspending<'a> {
+    suspends: &'a std::sync::Mutex<Suspends>,
+    actor: String,
+    quiet: Duration,
+}
+
+impl<'a> Suspending<'a> {
+    fn start(suspends: &'a std::sync::Mutex<Suspends>, actor: &str, quiet: Duration) -> Self {
+        let mut s = suspends.lock().unwrap_or_else(|e| e.into_inner());
+        *s.under_way.entry(actor.to_owned()).or_default() += 1;
+        Self {
+            suspends,
+            actor: actor.to_owned(),
+            quiet,
+        }
+    }
+}
+
+impl Drop for Suspending<'_> {
+    fn drop(&mut self) {
+        let mut s = self.suspends.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = s.under_way.get_mut(&self.actor) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                s.under_way.remove(&self.actor);
+            }
+        }
+        let now = tokio::time::Instant::now();
+        let quiet = self.quiet;
+        s.ended
+            .retain(|_, at| now.saturating_duration_since(*at) < quiet);
+        s.ended.insert(self.actor.clone(), now);
+    }
 }
 
 /// A team's session driver.
@@ -316,6 +418,38 @@ pub struct Driver<L> {
     /// Each agent's serving sessions, counted in memory, so that opening a
     /// session does not list the atespace (S30e).
     counts: std::sync::Mutex<Counts>,
+    /// The suspends under way and just ended (S28).
+    suspends: std::sync::Mutex<Suspends>,
+    /// [`SUSPEND_QUIET`], or less in a test.
+    quiet: Duration,
+    /// Where the driver's Events go, when it writes them (S18).
+    events: Option<Events>,
+    /// The templates Substrate refused, by name, and when to ask again
+    /// (S21 d).
+    refused_templates: std::sync::Mutex<BTreeMap<String, RefusedTemplate>>,
+    /// [`TEMPLATE_RETRY_FIRST`], or less in a test.
+    template_retry: Duration,
+}
+
+/// How long the driver waits before it asks Substrate again for a template
+/// it refused: this, doubled at each refusal of the same content, up to
+/// [`TEMPLATE_RETRY_LONGEST`]. A refusal is a disagreement between the file
+/// and Substrate that the next pass would not settle, so the driver does not
+/// send the same template every half minute; the version's verdict and its
+/// `VersionUnusable` Event stand meanwhile.
+pub const TEMPLATE_RETRY_FIRST: Duration = Duration::from_secs(60);
+
+/// The longest wait between two asks for a template Substrate refused.
+pub const TEMPLATE_RETRY_LONGEST: Duration = Duration::from_secs(30 * 60);
+
+/// A template Substrate refused.
+#[derive(Debug, Clone)]
+struct RefusedTemplate {
+    /// The content refused: another content is asked at once.
+    content: Vec<u8>,
+    message: String,
+    wait: Duration,
+    again: tokio::time::Instant,
 }
 
 /// The number of each agent's serving sessions, kept in memory so that an
@@ -476,7 +610,66 @@ impl<L: Lease> Driver<L> {
             scenario: scenario_caller(team),
             opening: std::sync::Mutex::new(BTreeMap::new()),
             counts: std::sync::Mutex::new(Counts::default()),
+            suspends: std::sync::Mutex::new(Suspends::default()),
+            quiet: SUSPEND_QUIET,
+            events: None,
+            refused_templates: std::sync::Mutex::new(BTreeMap::new()),
+            template_retry: TEMPLATE_RETRY_FIRST,
         }
+    }
+
+    /// Another first wait than [`TEMPLATE_RETRY_FIRST`], for the tests that
+    /// run in real time.
+    #[cfg(test)]
+    pub(crate) fn set_template_retry(&mut self, first: Duration) {
+        self.template_retry = first;
+    }
+
+    fn refused_templates(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, RefusedTemplate>> {
+        self.refused_templates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The same driver, writing its Events to `events` (S18).
+    #[must_use]
+    pub fn with_events(mut self, events: Events) -> Self {
+        self.events = Some(events);
+        self
+    }
+
+    /// Where the driver's Events go, when it writes them.
+    pub fn events(&self) -> Option<&Events> {
+        self.events.as_ref()
+    }
+
+    /// Records an Event about `agent`, on its ConfigMap.
+    fn note(&self, agent: &str, reason: Reason, message: String) {
+        if let Some(events) = &self.events {
+            events.record(events.agent(agent), reason, message);
+        }
+    }
+
+    /// The same driver with another quiet time than [`SUSPEND_QUIET`], for
+    /// the tests that run in real time.
+    #[cfg(test)]
+    pub(crate) fn set_suspend_quiet(&mut self, quiet: Duration) {
+        self.quiet = quiet;
+    }
+
+    /// Whether `503 … connection termination` from `actor` is no proof of
+    /// a dead process (design section 7, C5): this replica has a suspend of
+    /// it under way, or ended one within [`SUSPEND_QUIET`], or has acted in
+    /// its present term for less than that, so that a suspend the other
+    /// replica made before a handover is covered too.
+    pub fn suspending(&self, actor: &str) -> bool {
+        let now = tokio::time::Instant::now();
+        let recent = |at: tokio::time::Instant| now.saturating_duration_since(at) < self.quiet;
+        if self.leadership.term_since().is_none_or(recent) {
+            return true;
+        }
+        let s = self.suspends.lock().unwrap_or_else(|e| e.into_inner());
+        s.under_way.contains_key(actor) || s.ended.get(actor).copied().is_some_and(recent)
     }
 
     fn counts(&self) -> std::sync::MutexGuard<'_, Counts> {
@@ -608,6 +801,10 @@ impl<L: Lease> Driver<L> {
     /// new template, and its lack is [`Error::Retiring`]. A template
     /// Substrate refuses is a verdict for its version; a transport fault, a
     /// lost lease or a right the driver lacks is an error of the whole call.
+    ///
+    /// A template Substrate refused is not sent again with the same content
+    /// before its wait has passed ([`TEMPLATE_RETRY_FIRST`]): until then the
+    /// same verdict is given with no create.
     async fn ensure_template(
         &self,
         t: &VersionTemplate,
@@ -638,8 +835,41 @@ impl<L: Lease> Driver<L> {
             }
             Err(e) => return Err(e.into()),
         }
+        let content = want.encode_to_vec();
+        let now = tokio::time::Instant::now();
+        if let Some(r) = self.refused_templates().get(&t.name)
+            && r.content == content
+            && now < r.again
+        {
+            return Ok(Err(Unusable::Refused {
+                message: r.message.clone(),
+            }));
+        }
         self.leadership.require()?;
-        match self.control.create_template(&want).await {
+        let created = self.control.create_template(&want).await;
+        match &created {
+            Err(ControlError::Invalid(message) | ControlError::FailedPrecondition(message)) => {
+                let mut refused = self.refused_templates();
+                let wait = match refused.get(&t.name) {
+                    Some(r) if r.content == content => (r.wait * 2).min(TEMPLATE_RETRY_LONGEST),
+                    _ => self.template_retry,
+                };
+                refused.insert(
+                    t.name.clone(),
+                    RefusedTemplate {
+                        content,
+                        message: message.clone(),
+                        wait,
+                        again: now + wait,
+                    },
+                );
+            }
+            Err(_) => {}
+            Ok(_) => {
+                self.refused_templates().remove(&t.name);
+            }
+        }
+        match created {
             Ok(_) => Ok(Ok(Made::Created)),
             // Another request made it first.
             Err(ControlError::AlreadyExists(_)) => {
@@ -785,11 +1015,29 @@ impl<L: Lease> Driver<L> {
     /// (design 19.10). The count is of what Substrate holds, and it and the
     /// create are one step: the agent's lock is held from the count until the
     /// session is whole or undone.
+    ///
+    /// A session refused for `sessions.max` is written as a
+    /// `SessionRefused` Event on the agent's ConfigMap.
     pub async fn open_session(
         &self,
         agent: &DriverFile,
         ask: &Ask<'_>,
     ) -> Result<Opened, OpenError> {
+        let opened = self.open(agent, ask).await;
+        if let Err(OpenError::Full { agent: name, max }) = &opened {
+            self.note(
+                name,
+                Reason::SessionRefused,
+                format!(
+                    "a new session of {name} was refused: it has {max} serving sessions, its sessions.max"
+                ),
+            );
+        }
+        opened
+    }
+
+    /// [`Driver::open_session`]'s work.
+    async fn open(&self, agent: &DriverFile, ask: &Ask<'_>) -> Result<Opened, OpenError> {
         self.leadership.require()?;
         let admitted = self.admit(agent, ask)?;
         let rules = convert::egress_rules(&agent.egress);
@@ -1123,6 +1371,15 @@ impl<L: Lease> Driver<L> {
         };
         let counting = counted.map(|agent| Counting::start(&self.counts, term, agent));
         let done = self.delete_whole(actor).await;
+        if let (Ok(Deleted::Now | Deleted::Deleting), Some((agent, _))) =
+            (&done, agent_of(actor.name()))
+        {
+            self.note(
+                agent,
+                Reason::SessionRemoved,
+                format!("removed session {}", actor.name()),
+            );
+        }
         if let Some(counting) = counting {
             counting.ends(match done {
                 Ok(Deleted::Now) => Some(-1),
@@ -1182,13 +1439,19 @@ impl<L: Lease> Driver<L> {
         Ok(self.control.get_actor(&self.atespace, actor).await?)
     }
 
-    /// Suspends a session, synchronously when its template keeps files, so
+    /// Suspends a session, for `why`, synchronously or not as
+    /// [`durability_for`] decides: synchronously for every reason but an
+    /// idle session's, and for an idle one when its template keeps files, so
     /// that they are in storage when it returns (design section 7). A
     /// session whose template the file no longer names is suspended
     /// synchronously too, and so is one whose template Substrate holds with
     /// other content than the file's: what it keeps is what Substrate holds.
     /// A request in flight is cut, so callers suspend a session only when
-    /// none is.
+    /// none is, or, for a draining worker, after 2 minutes.
+    ///
+    /// While the suspend is under way, and for [`SUSPEND_QUIET`] after,
+    /// [`Driver::suspending`] says so, and no revert for
+    /// `503 … connection termination` touches the session.
     ///
     /// The session is read first. A suspended one is done, with no call: the
     /// proto calls a suspend of a suspended actor a success, which no check
@@ -1198,11 +1461,28 @@ impl<L: Lease> Driver<L> {
     /// session is read again: a crash is reported as a crash, not as a
     /// suspend, and a session left between two states (`SUSPENDING` after a
     /// suspend on a worker that got `SIGTERM`, C6) as "look again later".
-    pub async fn suspend(&self, agent: &DriverFile, actor: &str) -> Result<Suspended, Error> {
+    pub async fn suspend(
+        &self,
+        agent: &DriverFile,
+        actor: &str,
+        why: SuspendFor,
+    ) -> Result<Suspended, Error> {
         self.leadership.require()?;
+        let _suspending = is_session_of(&agent.agent, actor)
+            .then(|| Suspending::start(&self.suspends, actor, self.quiet));
         let session = self.session(agent, actor).await?;
         match session.state() {
-            ate::ActorState::Crashed => return Ok(crashed(session)),
+            ate::ActorState::Crashed => {
+                let found = crashed(session);
+                if let Suspended::Crashed { message, .. } = &found {
+                    self.note(
+                        agent.agent.as_str(),
+                        Reason::Crashed,
+                        format!("session {actor} is crashed: {message}"),
+                    );
+                }
+                return Ok(found);
+            }
             ate::ActorState::Suspended => return Ok(Suspended::Done(session)),
             ate::ActorState::Running => {}
             state => {
@@ -1211,9 +1491,9 @@ impl<L: Lease> Driver<L> {
                 });
             }
         }
-        let durability = self.durability(agent, &session).await;
+        let durability = self.durability(agent, &session, why).await;
         self.leadership.require()?;
-        match self
+        let done = match self
             .control
             .suspend_actor(&self.atespace, actor, durability)
             .await
@@ -1227,35 +1507,79 @@ impl<L: Lease> Driver<L> {
                 }),
                 _ => Err(e.into()),
             },
+        };
+        match &done {
+            Ok(Suspended::Done(_)) if durability == Durability::Synchronous => self.note(
+                agent.agent.as_str(),
+                Reason::Saved,
+                format!("saved session {actor} to storage, synchronously ({why:?})"),
+            ),
+            Ok(Suspended::Crashed { message, .. }) => self.note(
+                agent.agent.as_str(),
+                Reason::Crashed,
+                format!("session {actor} is crashed: {message}"),
+            ),
+            _ => {}
         }
+        done
     }
 
-    /// Returns a crashed session to its last durable snapshot, suspended. It
-    /// needs no version, so a session whose template the file no longer
-    /// names is reverted too.
+    /// Returns a crashed session to its last durable snapshot, suspended,
+    /// for `why` (design section 7). It needs no version, so a session whose
+    /// template the file no longer names is reverted too. This is the one
+    /// path in the driver that reverts.
     ///
     /// The proto reverts a crashed or running actor, and a suspended one
     /// only while it holds a node-local snapshot, which a revert throws away
     /// for the last durable one. The driver reads the session first and
-    /// decides: a crashed or running one is reverted; a suspended one is
-    /// never reverted (a fresh session, a retry after a lost answer, or one
-    /// suspended since, whose node-local snapshot is work to keep); one
-    /// between two states is left for a later pass, and is no failure. Any
-    /// other state is an error that names it.
-    pub async fn revert(&self, agent: &DriverFile, actor: &str) -> Result<Reverted, Error> {
+    /// decides:
+    ///
+    /// - a crashed one is reverted, whatever `why`;
+    /// - a running one only for [`RevertFor::ConnectionTermination`], and
+    ///   only when the driver is not suspending it, has not just, and has
+    ///   not just taken the lease ([`Driver::suspending`]), else
+    ///   [`Reverted::Suspending`]; for [`RevertFor::Crash`] Substrate does
+    ///   not read it crashed (yet), and a later pass looks again;
+    /// - a suspended one is never reverted (a fresh session, a retry after a
+    ///   lost answer, or one suspended since, whose node-local snapshot is
+    ///   work to keep);
+    /// - one between two states is left for a later pass, and is no failure.
+    ///
+    /// Any other state is an error that names it. The guard is asked again
+    /// right before the revert is sent, so a suspend that starts meanwhile
+    /// stops it.
+    pub async fn revert(
+        &self,
+        agent: &DriverFile,
+        actor: &str,
+        why: RevertFor,
+    ) -> Result<Reverted, Error> {
         self.leadership.require()?;
         let session = self.session(agent, actor).await?;
-        match session.state() {
-            ate::ActorState::Crashed | ate::ActorState::Running => {}
-            ate::ActorState::Suspended => return Ok(Reverted::Nothing(session)),
-            state @ (ate::ActorState::Suspending
-            | ate::ActorState::Resuming
-            | ate::ActorState::Reverting) => {
+        match (session.state(), why) {
+            (ate::ActorState::Crashed, _) => {}
+            (ate::ActorState::Running, RevertFor::ConnectionTermination) => {
+                if self.suspending(actor) {
+                    return Ok(Reverted::Suspending);
+                }
+            }
+            (ate::ActorState::Running, RevertFor::Crash) => {
+                return Ok(Reverted::Later {
+                    state: state_text(ate::ActorState::Running),
+                });
+            }
+            (ate::ActorState::Suspended, _) => return Ok(Reverted::Nothing(session)),
+            (
+                state @ (ate::ActorState::Suspending
+                | ate::ActorState::Resuming
+                | ate::ActorState::Reverting),
+                _,
+            ) => {
                 return Ok(Reverted::Later {
                     state: state_text(state),
                 });
             }
-            state => {
+            (state, _) => {
                 return Err(Error::CannotRevert {
                     actor: actor.to_owned(),
                     state: state_text(state),
@@ -1263,8 +1587,27 @@ impl<L: Lease> Driver<L> {
             }
         }
         self.leadership.require()?;
+        if session.state() == ate::ActorState::Running && self.suspending(actor) {
+            return Ok(Reverted::Suspending);
+        }
         match self.control.revert_actor(&self.atespace, actor).await {
-            Ok(done) => Ok(Reverted::Done(done)),
+            Ok(done) => {
+                let said = match (why, session.crash_message()) {
+                    (_, Some(message)) if !message.is_empty() => {
+                        format!("Agent Substrate's crash message: {message}")
+                    }
+                    (RevertFor::ConnectionTermination, _) => {
+                        "its process was gone: the door saw 503 connection termination from it while Agent Substrate read it running, and the driver was suspending none".to_owned()
+                    }
+                    (RevertFor::Crash, _) => "Agent Substrate gave no crash message".to_owned(),
+                };
+                self.note(
+                    agent.agent.as_str(),
+                    Reason::Reverted,
+                    format!("reverted session {actor} to its last durable save: {said}"),
+                );
+                Ok(Reverted::Done(done))
+            }
             // The state moved between the read and the revert.
             Err(e) => match self.control.get_actor(&self.atespace, actor).await {
                 Ok(now) if now.state() == ate::ActorState::Suspended => Ok(Reverted::Nothing(now)),
@@ -1444,11 +1787,17 @@ fn time(t: &prost_types::Timestamp) -> Option<SystemTime> {
 }
 
 impl<L: Lease> Driver<L> {
-    /// How `session` is suspended: as [`durability_for`] says from the file,
-    /// and synchronously when Substrate holds the session's template with
-    /// other content than the file's, or cannot say what it holds.
-    async fn durability(&self, agent: &DriverFile, session: &ate::Actor) -> Durability {
-        let durability = durability_for(agent, session);
+    /// How `session` is suspended for `why`: as [`durability_for`] says
+    /// from the file, and synchronously when Substrate holds the session's
+    /// template with other content than the file's, or cannot say what it
+    /// holds.
+    async fn durability(
+        &self,
+        agent: &DriverFile,
+        session: &ate::Actor,
+        why: SuspendFor,
+    ) -> Durability {
+        let durability = durability_for(agent, session, why);
         if durability == Durability::Synchronous {
             return durability;
         }
@@ -1466,13 +1815,38 @@ impl<L: Lease> Driver<L> {
 }
 
 /// Where `t` disagrees with its version's entry in `settings.versions`: the
-/// image, and the kept directories in the order of their paths.
+/// image, the kept directories in the order of their paths, the ready path,
+/// and the CPU and memory limits (S21 b). The environment is not in the
+/// entry, so it is not compared.
 fn not_as_settings(settings: &SessionVersion, t: &VersionTemplate) -> Vec<Warning> {
+    use tenir_record::agent::template::{cpu_millicores, memory_bytes};
+
     let mut warnings = Vec::new();
-    let image = t.template.containers.first().map(|c| c.image.as_str());
+    let container = t.template.containers.first();
+    let image = container.map(|c| c.image.as_str());
     if image != Some(settings.image.as_str()) {
         warnings.push(Warning::NotAsSettings {
             what: format!("runs the image {}", image.unwrap_or("of no container")),
+        });
+    }
+    let ready = container.map(|c| c.wakeup_probe.http_get.path.as_str());
+    if ready != settings.ready.as_ref().map(|r| r.as_str()) {
+        warnings.push(Warning::NotAsSettings {
+            what: format!(
+                "answers ready on {}",
+                ready.unwrap_or("no path, having no container")
+            ),
+        });
+    }
+    let limits = &t.template.resources.limits;
+    if cpu_millicores(&settings.cpu).ok() != Some(limits.cpu_millicores) {
+        warnings.push(Warning::NotAsSettings {
+            what: format!("has a CPU limit of {}m", limits.cpu_millicores),
+        });
+    }
+    if memory_bytes(&settings.memory).ok() != Some(limits.memory_bytes) {
+        warnings.push(Warning::NotAsSettings {
+            what: format!("has a memory limit of {} bytes", limits.memory_bytes),
         });
     }
     let mut kept: Vec<&str> = settings.files.iter().map(|f| f.as_str()).collect();
@@ -1500,13 +1874,26 @@ pub fn version_of<'a>(agent: &'a DriverFile, session: &ate::Actor) -> Option<&'a
         .find(|t| t.name == session.template())
 }
 
-/// How `session` is suspended, from the file alone: synchronously when its
-/// template keeps files, and when its version is not known. The driver also
-/// asks Substrate what it holds before it suspends asynchronously.
-pub fn durability_for(agent: &DriverFile, session: &ate::Actor) -> Durability {
-    match version_of(agent, session) {
-        Some(t) if !keeps_files(&t.template) => Durability::Asynchronous,
-        _ => Durability::Synchronous,
+/// How `session` is suspended for `why`, from the file alone: the one
+/// place that decides, by design section 7's table and 19.11.
+///
+/// | Why | Keeps files | Keeps none |
+/// | --- | --- | --- |
+/// | [`SuspendFor::Idle`] | synchronously | asynchronously |
+/// | [`SuspendFor::Save`] | synchronously | synchronously |
+/// | [`SuspendFor::Draining`] | synchronously | synchronously |
+/// | [`SuspendFor::Scenario`] | synchronously | synchronously |
+///
+/// A session whose version is not known is suspended synchronously. The
+/// driver also asks Substrate what it holds before it suspends
+/// asynchronously.
+pub fn durability_for(agent: &DriverFile, session: &ate::Actor, why: SuspendFor) -> Durability {
+    match why {
+        SuspendFor::Save | SuspendFor::Draining | SuspendFor::Scenario => Durability::Synchronous,
+        SuspendFor::Idle => match version_of(agent, session) {
+            Some(t) if !keeps_files(&t.template) => Durability::Asynchronous,
+            _ => Durability::Synchronous,
+        },
     }
 }
 
