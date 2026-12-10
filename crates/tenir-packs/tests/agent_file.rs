@@ -307,6 +307,31 @@ fn a_memory_limit_is_whole_bytes_above_zero_and_never_rounded() {
         forgot.contains("512 bytes") && forgot.contains("did you mean 512Mi"),
         "{forgot}"
     );
+    // The hint only for a number small enough that mebibytes were plainly
+    // meant (row T17): a byte short of 1 MiB, a float and a large value in
+    // thousandths get the byte count and the rule.
+    let under = memory_bytes(&quantity("1048575")).unwrap_err();
+    assert!(
+        under.contains("1048575 bytes") && under.contains("at least 1 MiB"),
+        "{under}"
+    );
+    assert!(!under.contains("did you mean"), "{under}");
+    // An unquoted `1e6` in the record is a float, which reads as 1000000
+    // bytes, and nobody meant a terabyte.
+    let unquoted: Quantity = serde_saphyr::from_str("1e6").expect("a float is a quantity");
+    let float = memory_bytes(&unquoted).unwrap_err();
+    assert!(float.contains("at least 1 MiB"), "{float}");
+    assert!(!float.contains("did you mean"), "{float}");
+    let large = memory_bytes(&quantity("2000000000m")).unwrap_err();
+    assert!(
+        large.contains("m suffix") && large.contains("at least 1 MiB"),
+        "{large}"
+    );
+    assert!(!large.contains("did you mean"), "{large}");
+    let edge = memory_bytes(&quantity("65536")).unwrap_err();
+    assert!(edge.contains("did you mean 65536Mi"), "{edge}");
+    let past = memory_bytes(&quantity("65537")).unwrap_err();
+    assert!(!past.contains("did you mean"), "{past}");
     let small = memory_bytes(&quantity("0.5Ki")).unwrap_err();
     assert!(
         small.contains("at least 1 MiB") && !small.contains("did you mean"),

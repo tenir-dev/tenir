@@ -1,0 +1,7 @@
+# growth's cap on sessions goes from 300 to 50: release-helper allows 100. The agent's file still renders: ops decide, as for a task. (Row T19.)
+base: agents-accepted
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: allocations", outcome: allowed, why: "ops: avery is the author" }

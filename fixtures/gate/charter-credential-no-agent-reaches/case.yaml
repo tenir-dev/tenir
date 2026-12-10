@@ -1,0 +1,7 @@
+# growth-spare reads its key from PORT, but no agent reaches it: judged as today, and ops change it.
+base: agents-accepted
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: credentials", outcome: allowed, why: "ops: avery is the author" }

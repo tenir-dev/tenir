@@ -1,0 +1,7 @@
+# The charter no longer lets agents run, with agents accepted. The agents' files still render: ops decide, as for a task. (Row T19.)
+base: agents-accepted
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: mayRun", outcome: allowed, why: "ops: avery is the author" }
