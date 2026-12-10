@@ -648,7 +648,11 @@ async fn a_suspend_of_a_suspended_session_asks_nothing() {
     let agent = notes();
     let opened = open(&r, &agent, &session(&nightly(), "a")).await.unwrap();
     r.fake.forget_calls();
-    let done = r.driver.suspend(&agent, opened.actor.name()).await.unwrap();
+    let done = r
+        .driver
+        .suspend(&agent, opened.actor.name(), SuspendFor::Idle)
+        .await
+        .unwrap();
     assert!(matches!(done, Suspended::Done(_)), "{done:?}");
     assert_eq!(r.fake.count("SuspendActor"), 0);
 }
@@ -1270,19 +1274,31 @@ async fn a_revert_reads_the_session_first_and_never_reverts_what_is_suspended() 
     let fresh = open(&r, &agent, &session(&nightly(), "fresh"))
         .await
         .unwrap();
-    let done = r.driver.revert(&agent, fresh.actor.name()).await.unwrap();
+    let done = r
+        .driver
+        .revert(&agent, fresh.actor.name(), RevertFor::Crash)
+        .await
+        .unwrap();
     assert!(matches!(done, Reverted::Nothing(_)), "{done:?}");
     assert_eq!(r.fake.count("RevertActor"), 0);
 
     // A crash, reverted; then again, as after a lost answer.
     let live = running(&r, &agent, "live").await;
     r.fake.kill_sandbox(TEAM, &live);
-    let done = r.driver.revert(&agent, &live).await.unwrap();
+    let done = r
+        .driver
+        .revert(&agent, &live, RevertFor::Crash)
+        .await
+        .unwrap();
     assert!(
         matches!(&done, Reverted::Done(a) if a.state() == ate::ActorState::Suspended),
         "{done:?}"
     );
-    let again = r.driver.revert(&agent, &live).await.unwrap();
+    let again = r
+        .driver
+        .revert(&agent, &live, RevertFor::Crash)
+        .await
+        .unwrap();
     assert!(matches!(again, Reverted::Nothing(_)), "{again:?}");
     assert_eq!(
         r.fake.count("RevertActor"),
@@ -1301,7 +1317,11 @@ async fn a_revert_after_a_failed_suspend_on_a_worker_that_got_sigterm_waits_for_
     // The synchronous suspend fails, once (the client does not repeat it),
     // and leaves the session SUSPENDING: the driver reads it after the
     // failure, and says "look again later", not "unavailable".
-    let later = r.driver.suspend(&agent, &live).await.unwrap();
+    let later = r
+        .driver
+        .suspend(&agent, &live, SuspendFor::Idle)
+        .await
+        .unwrap();
     assert_eq!(
         later,
         Suspended::Later {
@@ -1311,7 +1331,11 @@ async fn a_revert_after_a_failed_suspend_on_a_worker_that_got_sigterm_waits_for_
     assert_eq!(r.fake.count("SuspendActor"), 1);
     assert_eq!(state(&r, &live), ate::ActorState::Suspending);
     // The revert is no failure to count: it asks nothing, and looks again.
-    let later = r.driver.revert(&agent, &live).await.unwrap();
+    let later = r
+        .driver
+        .revert(&agent, &live, RevertFor::Crash)
+        .await
+        .unwrap();
     assert_eq!(
         later,
         Reverted::Later {
@@ -1319,7 +1343,11 @@ async fn a_revert_after_a_failed_suspend_on_a_worker_that_got_sigterm_waits_for_
         }
     );
     // So does a suspend of it.
-    let later = r.driver.suspend(&agent, &live).await.unwrap();
+    let later = r
+        .driver
+        .suspend(&agent, &live, SuspendFor::Idle)
+        .await
+        .unwrap();
     assert_eq!(
         later,
         Suspended::Later {
@@ -1331,7 +1359,11 @@ async fn a_revert_after_a_failed_suspend_on_a_worker_that_got_sigterm_waits_for_
     // The old pod is gone: the session is crashed, and the next pass reverts.
     r.fake.advance(Duration::from_secs(6));
     r.fake.remove_worker("w1");
-    let done = r.driver.revert(&agent, &live).await.unwrap();
+    let done = r
+        .driver
+        .revert(&agent, &live, RevertFor::Crash)
+        .await
+        .unwrap();
     assert!(matches!(done, Reverted::Done(_)), "{done:?}");
 }
 
@@ -1356,9 +1388,17 @@ async fn a_session_whose_resume_found_no_room_is_still_a_suspended_session() {
         .await
         .unwrap();
     assert!(!found.created);
-    let done = r.driver.suspend(&agent, &second).await.unwrap();
+    let done = r
+        .driver
+        .suspend(&agent, &second, SuspendFor::Idle)
+        .await
+        .unwrap();
     assert!(matches!(done, Suspended::Done(_)), "{done:?}");
-    let done = r.driver.revert(&agent, &second).await.unwrap();
+    let done = r
+        .driver
+        .revert(&agent, &second, RevertFor::Crash)
+        .await
+        .unwrap();
     assert!(matches!(done, Reverted::Nothing(_)), "{done:?}");
     let moved = r.driver.move_to(&agent, &second, &v("v2")).await.unwrap();
     assert_eq!(moved.template(), template_of(&agent, "v2"));
@@ -1389,7 +1429,7 @@ async fn a_suspend_that_races_a_crash_reports_the_crash() {
     let live = running(&r, &agent, "live").await;
     // The sandbox dies while the suspend is on its way.
     r.fake.delay("SuspendActor", Duration::from_millis(200));
-    let (done, ()) = tokio::join!(r.driver.suspend(&agent, &live), async {
+    let (done, ()) = tokio::join!(r.driver.suspend(&agent, &live, SuspendFor::Idle), async {
         tokio::time::sleep(Duration::from_millis(50)).await;
         r.fake.kill_sandbox(TEAM, &live);
     });
@@ -1403,7 +1443,11 @@ async fn a_suspend_that_races_a_crash_reports_the_crash() {
     }
     // A session crashed before the suspend: reported, with no suspend asked.
     r.fake.forget_calls();
-    let done = r.driver.suspend(&agent, &live).await.unwrap();
+    let done = r
+        .driver
+        .suspend(&agent, &live, SuspendFor::Idle)
+        .await
+        .unwrap();
     assert!(matches!(done, Suspended::Crashed { .. }), "{done:?}");
     assert_eq!(r.fake.count("SuspendActor"), 0);
 }
@@ -1419,4 +1463,229 @@ async fn every_failure_says_its_answer() {
     assert_eq!(denied.answer().status(), 500);
     let retiring = OpenError::from(Error::Retiring { agent: "a".into() });
     assert_eq!(retiring.answer().status(), 404);
+}
+
+// ---- S14: the suspend's reason chooses how ----
+
+/// S14: the choice of a synchronous suspend, by design section 7's table
+/// and 19.11, for each reason and each kind of agent: only an idle session
+/// of an agent that keeps no files is suspended asynchronously. Through the
+/// stand-in, as Substrate is asked.
+#[tokio::test]
+async fn the_suspend_s_reason_chooses_how_for_each_kind_of_agent() {
+    let r = rig().await;
+    let keeps = notes();
+    let bare = crate::testing::file("bare", &[("v1", &[])], "v1", 10);
+    let reasons = [
+        SuspendFor::Idle,
+        SuspendFor::Save,
+        SuspendFor::Draining,
+        SuspendFor::Scenario,
+    ];
+    for (agent, keeps_files) in [(&keeps, true), (&bare, false)] {
+        let live = running(&r, agent, &format!("reasons-{keeps_files}")).await;
+        for why in reasons {
+            let session = r.control.get_actor(TEAM, &live).await.unwrap();
+            let want = if keeps_files || why != SuspendFor::Idle {
+                Durability::Synchronous
+            } else {
+                Durability::Asynchronous
+            };
+            assert_eq!(
+                durability_for(agent, &session, why),
+                want,
+                "{why:?}, keeps files: {keeps_files}"
+            );
+            let before = r.fake.suspend_modes().len();
+            let done = r.driver.suspend(agent, &live, why).await.unwrap();
+            assert!(matches!(done, Suspended::Done(_)), "{why:?}: {done:?}");
+            let asked = r.fake.suspend_modes()[before];
+            let mode = match want {
+                Durability::Synchronous => ate::DurabilityMode::Synchronous,
+                Durability::Asynchronous => ate::DurabilityMode::Asynchronous,
+            };
+            assert_eq!(asked, mode, "{why:?}, keeps files: {keeps_files}");
+            r.control.resume_actor(TEAM, &live).await.unwrap();
+        }
+    }
+}
+
+/// S14: a session on a worker that is `DRAINING` is suspended
+/// synchronously though its agent keeps no files, and its snapshot is in
+/// storage when the suspend returns.
+#[tokio::test]
+async fn a_session_on_a_draining_worker_is_suspended_synchronously_without_kept_files() {
+    let r = rig().await;
+    let bare = crate::testing::file("bare", &[("v1", &[])], "v1", 10);
+    let live = running(&r, &bare, "draining").await;
+    r.fake.drain_worker("w1");
+    let done = r
+        .driver
+        .suspend(&bare, &live, SuspendFor::Draining)
+        .await
+        .unwrap();
+    assert!(matches!(done, Suspended::Done(_)), "{done:?}");
+    assert_eq!(r.fake.suspend_modes(), [ate::DurabilityMode::Synchronous]);
+}
+
+// ---- S28: `503 … connection termination` is no proof of a dead process ----
+
+/// S28: a revert for `503 … connection termination` reverts a running
+/// session whose process exited (C4), when the driver is not suspending
+/// it; while a suspend of it is under way, and for the quiet time after,
+/// it reverts nothing, since a request the suspend cut gets the same answer
+/// (C5). A crash Substrate reports is reverted whatever the driver does.
+/// In real time, with a quiet time of 300 ms.
+#[tokio::test]
+async fn no_revert_for_a_connection_termination_while_the_driver_suspends_or_just_has() {
+    let mut r = rig().await;
+    let quiet = Duration::from_millis(300);
+    r.driver.set_suspend_quiet(quiet);
+    let agent = notes();
+    tokio::time::sleep(quiet).await;
+
+    // A process that exited, and no suspend: reverted.
+    let dead = running(&r, &agent, "dead").await;
+    r.fake.kill_process(TEAM, &dead);
+    assert!(!r.driver.suspending(&dead));
+    let done = r
+        .driver
+        .revert(&agent, &dead, RevertFor::ConnectionTermination)
+        .await
+        .unwrap();
+    assert!(matches!(done, Reverted::Done(_)), "{done:?}");
+    assert_eq!(r.fake.count("RevertActor"), 1);
+
+    // A suspend under way: the 503 is the cut of a request in flight.
+    let live = running(&r, &agent, "live").await;
+    r.fake.delay("SuspendActor", Duration::from_millis(200));
+    let (suspended, during) =
+        tokio::join!(r.driver.suspend(&agent, &live, SuspendFor::Idle), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(r.driver.suspending(&live));
+            r.driver
+                .revert(&agent, &live, RevertFor::ConnectionTermination)
+                .await
+        });
+    assert!(matches!(suspended.unwrap(), Suspended::Done(_)));
+    assert_eq!(during.unwrap(), Reverted::Suspending);
+    assert_eq!(r.fake.count("RevertActor"), 1, "nothing more was reverted");
+
+    // Just suspended: the router resumes it for the next request, and a
+    // late report of the cut request reverts nothing either.
+    r.control.resume_actor(TEAM, &live).await.unwrap();
+    let after = r
+        .driver
+        .revert(&agent, &live, RevertFor::ConnectionTermination)
+        .await
+        .unwrap();
+    assert_eq!(after, Reverted::Suspending);
+    assert_eq!(r.fake.count("RevertActor"), 1);
+    // Another session is not covered by that suspend.
+    assert!(!r.driver.suspending(&dead));
+
+    // A crash that Substrate reports is reverted, suspend or not.
+    r.fake.kill_sandbox(TEAM, &live);
+    let crashed = r
+        .driver
+        .revert(&agent, &live, RevertFor::Crash)
+        .await
+        .unwrap();
+    assert!(matches!(crashed, Reverted::Done(_)), "{crashed:?}");
+
+    // Once the quiet time has passed, the answer is taken again.
+    r.control.resume_actor(TEAM, &live).await.unwrap();
+    tokio::time::sleep(quiet + Duration::from_millis(50)).await;
+    assert!(!r.driver.suspending(&live));
+    r.fake.kill_process(TEAM, &live);
+    let done = r
+        .driver
+        .revert(&agent, &live, RevertFor::ConnectionTermination)
+        .await
+        .unwrap();
+    assert!(matches!(done, Reverted::Done(_)), "{done:?}");
+}
+
+/// S28: a replica that has just started to act takes no
+/// `503 … connection termination` as a dead process for the quiet time:
+/// the other replica may have been suspending the session before the
+/// handover.
+#[tokio::test]
+async fn a_replica_that_just_took_the_lease_reverts_nothing_on_a_connection_termination() {
+    let mut r = rig().await;
+    r.driver.set_suspend_quiet(Duration::from_secs(600));
+    let agent = notes();
+    let dead = running(&r, &agent, "dead").await;
+    r.fake.kill_process(TEAM, &dead);
+    assert!(r.driver.suspending(&dead));
+    let done = r
+        .driver
+        .revert(&agent, &dead, RevertFor::ConnectionTermination)
+        .await
+        .unwrap();
+    assert_eq!(done, Reverted::Suspending);
+    assert_eq!(r.fake.count("RevertActor"), 0);
+}
+
+/// S28: Substrate reported a memory kill 2.9 s late (C4). A revert for a
+/// crash of a session Substrate still reads `RUNNING` reverts nothing and
+/// leaves it for a later pass; once the crash is reported, it reverts.
+#[tokio::test]
+async fn a_crash_reported_late_is_reverted_once_substrate_reports_it() {
+    let r = rig().await;
+    let agent = notes();
+    let live = running(&r, &agent, "live").await;
+    r.fake.report_crashes_after(Duration::from_millis(2900));
+    r.fake.crash_out_of_memory(TEAM, &live);
+    let later = r
+        .driver
+        .revert(&agent, &live, RevertFor::Crash)
+        .await
+        .unwrap();
+    assert_eq!(
+        later,
+        Reverted::Later {
+            state: "running".into()
+        }
+    );
+    assert_eq!(r.fake.count("RevertActor"), 0);
+    r.fake.advance(Duration::from_secs(3));
+    let done = r
+        .driver
+        .revert(&agent, &live, RevertFor::Crash)
+        .await
+        .unwrap();
+    assert!(matches!(done, Reverted::Done(_)), "{done:?}");
+    assert_eq!(r.fake.count("RevertActor"), 1);
+}
+
+/// S28: a resume that fails took 31 s and ten 503s on a cluster (C1), the
+/// session `RESUMING` meanwhile. A revert asked then, for a crash or for a
+/// connection termination, reverts nothing and is no failure: a later pass
+/// looks again, and finds it `CRASHED` once the resume has failed.
+#[tokio::test]
+async fn a_revert_during_a_slow_failed_resume_waits_for_a_later_pass() {
+    let mut r = rig().await;
+    r.driver.set_suspend_quiet(Duration::ZERO);
+    let agent = notes();
+    let live = running(&r, &agent, "live").await;
+    r.fake.set_state(TEAM, &live, ate::ActorState::Resuming);
+    for why in [RevertFor::Crash, RevertFor::ConnectionTermination] {
+        let later = r.driver.revert(&agent, &live, why).await.unwrap();
+        assert_eq!(
+            later,
+            Reverted::Later {
+                state: "resuming".into()
+            },
+            "{why:?}"
+        );
+    }
+    assert_eq!(r.fake.count("RevertActor"), 0);
+    r.fake.set_state(TEAM, &live, ate::ActorState::Crashed);
+    let done = r
+        .driver
+        .revert(&agent, &live, RevertFor::Crash)
+        .await
+        .unwrap();
+    assert!(matches!(done, Reverted::Done(_)), "{done:?}");
 }

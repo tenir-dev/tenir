@@ -51,8 +51,8 @@ pub use ask::{Admitted, Answer, Ask, BadRequest, OpenError, Refusal, Route};
 pub use caller::{ACTOR_CLAIMS, CallerKind, DoorClaims, Issuer, POD_CLAIMS, VerifiedCaller};
 pub use config::{AgentSource, ConfigMaps, Found, Loaded, Refused};
 pub use driver::{
-    CandidateSession, Deleted, Driver, EgressOutcome, Made, Opened, Reach, ReachOutcome, Reverted,
-    Suspended, TemplateOutcome, Unusable, Warning, Whole,
+    CandidateSession, Deleted, Driver, EgressOutcome, Made, Opened, Reach, ReachOutcome, RevertFor,
+    Reverted, SuspendFor, Suspended, TemplateOutcome, Unusable, Warning, Whole,
 };
 pub use error::Error;
 pub use leader::{KubeLease, Leadership, Lease, Role, Timing};
