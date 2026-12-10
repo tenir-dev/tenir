@@ -135,7 +135,7 @@ data:
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       connect_timeout: 2s
       load_assignment:
-        cluster_name: routes-0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
+        cluster_name: routes-1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
         endpoints:
         - lb_endpoints:
           - endpoint:
@@ -143,16 +143,21 @@ data:
                 socket_address:
                   address: "127.0.0.1"
                   port_value: 8081
-      name: routes-0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
+      name: routes-1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
       type: STATIC
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+      cluster_type:
+        name: envoy.clusters.dns
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.clusters.dns.v3.DnsCluster
+          all_addresses_in_single_endpoint: false
+          dns_refresh_rate: 2s
       common_lb_config:
         healthy_panic_threshold:
           value: 0.0
         ignore_new_hosts_until_first_hc: true
         update_merge_window: 0s
       connect_timeout: 5s
-      dns_refresh_rate: 2s
       health_checks:
       - grpc_health_check:
           authority: session-driver.tenir-runs-claims.svc
@@ -161,7 +166,7 @@ data:
         interval: 1s
         no_traffic_healthy_interval: 1s
         no_traffic_interval: 1s
-        timeout: 1s
+        timeout: 0.5s
         tls_options:
           alpn_protocols:
           - h2
@@ -198,20 +203,27 @@ data:
               trusted_ca:
                 filename: /run/door/servicedns-ca/trust-bundle.pem
           sni: session-driver.tenir-runs-claims.svc
-      type: STRICT_DNS
       typed_extension_protocol_options:
         envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
           "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
           explicit_http_config:
-            http2_protocol_options: {}
+            http2_protocol_options:
+              connection_keepalive:
+                interval: 3s
+                timeout: 2s
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+      cluster_type:
+        name: envoy.clusters.dns
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.clusters.dns.v3.DnsCluster
+          all_addresses_in_single_endpoint: false
+          dns_refresh_rate: 2s
       common_lb_config:
         healthy_panic_threshold:
           value: 0.0
         ignore_new_hosts_until_first_hc: true
         update_merge_window: 0s
       connect_timeout: 5s
-      dns_refresh_rate: 2s
       health_checks:
       - grpc_health_check:
           authority: session-driver.tenir-runs-growth.svc
@@ -220,7 +232,7 @@ data:
         interval: 1s
         no_traffic_healthy_interval: 1s
         no_traffic_interval: 1s
-        timeout: 1s
+        timeout: 0.5s
         tls_options:
           alpn_protocols:
           - h2
@@ -257,13 +269,15 @@ data:
               trusted_ca:
                 filename: /run/door/servicedns-ca/trust-bundle.pem
           sni: session-driver.tenir-runs-growth.svc
-      type: STRICT_DNS
       typed_extension_protocol_options:
         envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
           "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
           explicit_http_config:
-            http2_protocol_options: {}
-    version_info: 0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
+            http2_protocol_options:
+              connection_keepalive:
+                interval: 3s
+                timeout: 2s
+    version_info: 1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
   lds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.listener.v3.Listener
@@ -604,7 +618,7 @@ data:
                     append_action: OVERWRITE_IF_EXISTS_OR_ADD
                     header:
                       key: tenir-door-status
-                      value: 0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
+                      value: 1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
             http_filters:
             - name: envoy.filters.http.router
               typed_config:
@@ -620,7 +634,7 @@ data:
               route_config_name: door_routes
             stat_prefix: status
       name: status
-    version_info: 0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
+    version_info: 1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
   rds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
@@ -638,10 +652,10 @@ data:
             headers:
             - name: tenir-door-status
               string_match:
-                exact: 0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
-            path: /routes/0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
+                exact: 1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
+            path: /routes/1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
           route:
-            cluster: routes-0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
+            cluster: routes-1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
             prefix_rewrite: /ready
             timeout: 5s
           typed_per_filter_config:
@@ -1035,9 +1049,9 @@ data:
           typed_per_filter_config:
             hold_to_team:
               "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
-    version_info: 0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
+    version_info: 1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
   routes-version: |
-    0d61d7f14f3216c29f8ea39981229a270757f27eb0b6ddce607e01ea18c502dd
+    1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
   sds-client.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret

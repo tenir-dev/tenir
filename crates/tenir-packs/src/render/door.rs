@@ -57,10 +57,19 @@
 //! Envoy's external authorisation, over gRPC, checks only that the response
 //! headers a driver sets are valid HTTP, and has no rule on their names. A
 //! driver is meant to set `Tenir-Session-Restored` on an allowed request
-//! (design 6.4) and, on a refusal, the status and a body. It could set
-//! another response header on an answer to its own team's callers, and so
-//! spoil its own team's requests. Through the door it reaches no other
-//! team's agent or callers: no cookie passes.
+//! (design 6.4), which the door must let through, and, on a refusal, the
+//! status and a body. It could set another response header on an answer to
+//! its own team's callers, and so spoil its own team's requests. Through the
+//! door it reaches no other team's agent or callers: no cookie passes.
+//! Envoy 1.39's filter has a list of the response headers that an allowed
+//! answer may add, `allowed_client_headers_on_success`, for an authorisation
+//! service over HTTP alone; over gRPC its one rule on what a service sets,
+//! `decoder_header_mutation_rules`, covers the request's headers and not the
+//! response's
+//! (<https://www.envoyproxy.io/docs/envoy/v1.39.5/api-v3/extensions/filters/http/ext_authz/v3/ext_authz.proto>).
+//! So on a request it allows, a driver can replace the `location` of a
+//! redirect that the agent itself answers, and the door cannot tell the
+//! filter to stop it (design 19.5).
 //!
 //! The door does not police an agent's redirects (design 19.5). A
 //! `location` that an agent sets on its answer reaches the caller as it was
@@ -138,11 +147,43 @@ pub const DRIVER_PORT: u16 = 9001;
 /// retry finds the actor made.
 pub const DRIVER_ANSWER_TIMEOUT: &str = "3s";
 /// How often the door asks each replica of a team's driver whether it leads,
-/// and how long it waits for the answer (design 19.9). A replica that stops
-/// leading is dropped at the latest one interval and one timeout after it
-/// stopped saying so, and a new leader is used one interval after it began.
+/// and how long it waits for the answer (design 19.9).
+///
+/// Envoy sends the next check one interval after the answer to the last one
+/// arrived, or after its timeout ran out (CI's job `door`, case "a leader
+/// that stops while its answer is slow"). So the door's health checker can
+/// go on taking a replica as serving for one interval and two timeouts after
+/// the replica last worked out `SERVING`: that answer may take up to a
+/// timeout to arrive, the next check goes an interval later, and its
+/// `NOT_SERVING`, or nothing, takes up to a timeout more. 1 s + 2 × 0.5 s =
+/// 2 s, which is [`tenir_record::agent::DRIVER_SERVE_LEAD_MS`], the lead
+/// with which a replica stops saying `SERVING` before it stops acting.
+///
+/// The door can use the replica a little longer than that: Envoy's main
+/// thread then tells its workers, and a question already on its way still
+/// arrives. The job measures that tail, and allows it 100 ms past the 2 s.
+/// A question that arrives after the replica stopped acting is refused by
+/// the driver itself, with 503 and `Retry-After` (design 19.9: it "refuses
+/// every question once it is not acting"). So the cost of the tail is a
+/// refused request at the edge of a lost lease, never two replicas acting.
+///
+/// A new leader is used as soon as the door has its first `SERVING`, at
+/// most an interval and a timeout after it began to say so.
 pub const DRIVER_HEALTH_INTERVAL: &str = "1s";
-pub const DRIVER_HEALTH_TIMEOUT: &str = "1s";
+pub const DRIVER_HEALTH_TIMEOUT: &str = "0.5s";
+/// How often the door pings each connection to a driver's replica, by
+/// HTTP/2's PING, and how long it waits for the answer before it closes the
+/// connection (design 19.9). A replica whose node is gone answers nothing,
+/// and nothing else ends the streams the door holds on it, the access log's
+/// above all, until TCP gives up, which takes about 15 minutes. Envoy pings
+/// an interval after the last answer, plus up to 15 % of jitter (its
+/// default), so a dead peer's connections are closed at the latest
+/// 3 s × 1.15 + 2 s = 5.45 s after it last answered a ping. The access log's
+/// next flush, a second later at most, opens its stream on the leader. It
+/// does not end the streams of a replica that is alive and no longer leads:
+/// that replica answers pings, and ends its streams itself.
+pub const DRIVER_KEEPALIVE_INTERVAL: &str = "3s";
+pub const DRIVER_KEEPALIVE_TIMEOUT: &str = "2s";
 /// How often the door resolves a team's headless Service again, which is how
 /// soon it sees a replica that became ready. A rollout keeps the new replica
 /// ready this long, plus the cluster DNS's own cache and one health check,
@@ -1207,20 +1248,34 @@ fn tls_cluster(name: &str, host: &str, port: u16, client: bool, http2: bool) -> 
 /// sends the door's questions and access log to the one that leads
 /// (design 19.9).
 ///
-/// - The team's Service is headless, so `STRICT_DNS` makes each ready
-///   replica's address a host of the cluster, every [`DRIVER_DNS_REFRESH`],
-///   and each replica must show a certificate for the Service's exact name.
+/// - The team's Service is headless, so Envoy's DNS cluster extension,
+///   with each address an endpoint of its own (`STRICT_DNS`'s way), makes
+///   each ready replica's address a host of the cluster, every
+///   [`DRIVER_DNS_REFRESH`], and each replica must show a certificate for
+///   the Service's exact name. The cluster's own `dns_refresh_rate` is
+///   deprecated in this Envoy in favour of the extension, and the door's
+///   Envoy moves with Agent Substrate.
 /// - Envoy asks each host every [`DRIVER_HEALTH_INTERVAL`], by gRPC's health
 ///   protocol for [`DRIVER_HEALTH_SERVICE`], on the driver's port and over
 ///   the same TLS. One `SERVING` makes a host healthy; one other answer, or
-///   none within [`DRIVER_HEALTH_TIMEOUT`], makes it unhealthy. Each change
+///   none within [`DRIVER_HEALTH_TIMEOUT`], makes it unhealthy, so the door
+///   takes a replica as serving for at most 2 s after it last worked out
+///   `SERVING`, and then for the time Envoy takes to tell its workers, and a
+///   question already on its way still arrives
+///   ([`DRIVER_HEALTH_INTERVAL`]'s arithmetic). It drops a replica whose
+///   process stopped within an interval and a timeout, 1.5 s. Each change
 ///   reaches Envoy's workers at once: by default Envoy holds every change
 ///   that follows another within a second, so a new leader that answered
 ///   `SERVING` in the same round as the old one's `NOT_SERVING` waited a
-///   second longer (CI's job `door`, run 48444103819).
+///   second longer (CI's job `door`, run 48444103819). The job fails if the
+///   window comes back: the old leader is asked after its `NOT_SERVING`
+///   (run 48550230165), or callers are refused after the new one's
+///   `SERVING` (run 48551286843, the case "a handover").
 /// - The access log's stream stays open on the replica it began with, even
 ///   once that replica is unhealthy (run 48444103819): a replica that stops
-///   leading ends its streams, and Envoy opens the next on the leader.
+///   leading ends its streams, and Envoy opens the next on the leader. A
+///   replica whose node is gone ends nothing: the door's HTTP/2 PINGs close
+///   its connections within 5.45 s ([`DRIVER_KEEPALIVE_INTERVAL`]).
 /// - Nothing reaches a host that is not healthy. Panic mode, which would
 ///   send to every host once half of them fail, is off; a host that DNS adds
 ///   is left out until its first check passes; and the checks keep their
@@ -1232,7 +1287,21 @@ fn leader_cluster(team: &Name) -> Value {
     let host = driver_host(team);
     let mut cluster = tls_cluster(&driver_cluster(team), &host, DRIVER_PORT, true, true);
     let fields = cluster.as_object_mut().expect("a cluster is an object");
-    fields.insert("dns_refresh_rate".into(), json!(DRIVER_DNS_REFRESH));
+    // Envoy's DNS cluster extension, where the cluster's own
+    // `dns_refresh_rate` is deprecated: each address a host of its own, as
+    // `STRICT_DNS` made it.
+    fields.remove("type");
+    fields.insert(
+        "cluster_type".into(),
+        json!({
+            "name": "envoy.clusters.dns",
+            "typed_config": {
+                "@type": format!("{TYPE_URL}/envoy.extensions.clusters.dns.v3.DnsCluster"),
+                "dns_refresh_rate": DRIVER_DNS_REFRESH,
+                "all_addresses_in_single_endpoint": false,
+            },
+        }),
+    );
     fields.insert(
         "common_lb_config".into(),
         json!({
@@ -1257,6 +1326,13 @@ fn leader_cluster(team: &Name) -> Value {
             "tls_options": { "alpn_protocols": ["h2"] },
         }]),
     );
+    // A dead peer's connections, and the streams on them, are closed within
+    // seconds, not when TCP gives up.
+    cluster["typed_extension_protocol_options"]["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
+        ["explicit_http_config"]["http2_protocol_options"]["connection_keepalive"] = json!({
+        "interval": DRIVER_KEEPALIVE_INTERVAL,
+        "timeout": DRIVER_KEEPALIVE_TIMEOUT,
+    });
     cluster
 }
 
@@ -1546,6 +1622,7 @@ fn yaml(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tenir_record::agent::DRIVER_SERVE_LEAD_MS;
 
     fn agent(team: &str, name: &str, seconds: u64, callers: &[&str]) -> Agent {
         Agent {
@@ -1570,6 +1647,12 @@ mod tests {
 
     fn resources(config: &Config, name: &str) -> Vec<Value> {
         file(config, name)["resources"].as_array().unwrap().clone()
+    }
+
+    /// A duration as Envoy reads it, `2s` or `0.5s`, in milliseconds.
+    fn millis(text: &str) -> u64 {
+        let seconds: f64 = text.strip_suffix('s').unwrap().parse().unwrap();
+        (seconds * 1000.0).round() as u64
     }
 
     fn named<'a>(list: &'a [Value], name: &str) -> &'a Value {
@@ -2277,11 +2360,37 @@ mod tests {
         for team in ["claims", "growth"] {
             let host = format!("session-driver.tenir-runs-{team}.svc");
             let driver = named(&clusters, &format!("driver_{team}"));
-            assert_eq!(
-                driver["type"], "STRICT_DNS",
-                "each address of the headless Service is a host"
+            assert!(
+                driver.get("type").is_none() && driver.get("dns_refresh_rate").is_none(),
+                "the DNS cluster extension, not the cluster's deprecated fields"
             );
-            assert_eq!(driver["dns_refresh_rate"], DRIVER_DNS_REFRESH);
+            assert_eq!(
+                driver["cluster_type"],
+                serde_json::json!({
+                    "name": "envoy.clusters.dns",
+                    "typed_config": {
+                        "@type": "type.googleapis.com/envoy.extensions.clusters.dns.v3.DnsCluster",
+                        "dns_refresh_rate": DRIVER_DNS_REFRESH,
+                        "all_addresses_in_single_endpoint": false,
+                    },
+                }),
+                "each address of the headless Service is a host, read again every 2 s"
+            );
+            assert_eq!(DRIVER_DNS_REFRESH, "2s");
+            assert_eq!(
+                driver["typed_extension_protocol_options"]["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
+                    ["explicit_http_config"]["http2_protocol_options"],
+                serde_json::json!({ "connection_keepalive": {
+                    "interval": DRIVER_KEEPALIVE_INTERVAL,
+                    "timeout": DRIVER_KEEPALIVE_TIMEOUT,
+                } }),
+                "a dead peer's connections close within seconds"
+            );
+            // A ping every 3 s, up to 15 % later, and 2 s for its answer.
+            assert_eq!(
+                millis(DRIVER_KEEPALIVE_INTERVAL) * 115 / 100 + millis(DRIVER_KEEPALIVE_TIMEOUT),
+                5450
+            );
             let checks = driver["health_checks"].as_array().unwrap();
             assert_eq!(checks.len(), 1);
             let check = &checks[0];
@@ -2298,7 +2407,14 @@ mod tests {
             }
             assert_eq!(DRIVER_HEALTH_INTERVAL, "1s");
             assert_eq!(check["timeout"], DRIVER_HEALTH_TIMEOUT);
-            assert_eq!(DRIVER_HEALTH_TIMEOUT, "1s");
+            assert_eq!(DRIVER_HEALTH_TIMEOUT, "0.5s");
+            // The longest the door goes on using a replica after it last
+            // worked out SERVING, one interval and two timeouts, is the lead
+            // with which the driver stops serving before it stops acting.
+            assert_eq!(
+                millis(DRIVER_HEALTH_INTERVAL) + 2 * millis(DRIVER_HEALTH_TIMEOUT),
+                DRIVER_SERVE_LEAD_MS
+            );
             assert_eq!(check["healthy_threshold"], 1, "used after one SERVING");
             assert_eq!(
                 check["unhealthy_threshold"], 1,
