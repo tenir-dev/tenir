@@ -121,7 +121,11 @@ async fn https_get(ca_file: &std::path::Path, url: &str) -> Result<Vec<u8>, Stri
     if roots.is_empty() {
         return Err(format!("{} holds no certificate", ca_file.display()));
     }
+    // No proxy from the keeper's environment: the issuer is a Service in
+    // the cluster, and a proxy that a cluster puts into pods would fail the
+    // check on a healthy issuer.
     let client = reqwest::Client::builder()
+        .no_proxy()
         .tls_certs_only(roots)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
@@ -1275,6 +1279,73 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    /// A CA certificate for the issuer test: nothing is signed with it,
+    /// since the test's issuer never answers TLS.
+    const ISSUER_CA: &str = "-----BEGIN CERTIFICATE-----
+MIIBHDCBxAIJAMOtxQmXo7NoMAoGCCqGSM49BAMCMBYxFDASBgNVBAMMC2lzc3Vl
+ci50ZXN0MCAXDTI2MTIxMDEzMzI1NFoYDzIxMjYxMTE2MTMzMjU0WjAWMRQwEgYD
+VQQDDAtpc3N1ZXIudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABEM98xrs
+5FO9xb+c5gY5VnkQr4s7S6M1YTAB6TaBc1870EYQM7CBtaOI99IjCdk1fBqYouRi
+/d4TCBHwr93rpqIwCgYIKoZIzj0EAwIDRwAwRAIgAzDE+xSvV0xXMj0NxPwJ8Gbq
++IKPiVD16959folBZUoCIC7ztGg/FDNxeW9HhaGJlbTc/1Tic2ujdakI6lMQRS6e
+-----END CERTIFICATE-----
+";
+
+    /// The variable that makes the issuer test its own child process,
+    /// with the issuer's port.
+    const ISSUER_CHILD: &str = "TENIR_TEST_ISSUER_PORT";
+
+    /// The issuer's keys are read with no proxy from the keeper's
+    /// environment. The read runs in a child process of this test binary,
+    /// whose environment alone names a proxy, so that no other test sees
+    /// it: the child connects to the issuer, and never to the proxy.
+    #[test]
+    fn the_issuer_s_keys_are_read_with_no_proxy_from_the_environment() {
+        if let Some(port) = std::env::var_os(ISSUER_CHILD) {
+            let dir = tempfile::TempDir::new().unwrap();
+            let ca = dir.path().join("ca.pem");
+            std::fs::write(&ca, ISSUER_CA).unwrap();
+            let url = format!("https://127.0.0.1:{}/keys", port.to_string_lossy());
+            let read = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(https_get(&ca, &url));
+            assert!(read.is_err(), "the issuer speaks no TLS: {read:?}");
+            return;
+        }
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let issuer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let through = format!("http://{}", proxy.local_addr().unwrap());
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "checks::probe::tests::the_issuer_s_keys_are_read_with_no_proxy_from_the_environment",
+                "--test-threads=1",
+            ])
+            .env(ISSUER_CHILD, issuer.local_addr().unwrap().port().to_string())
+            .env("HTTPS_PROXY", &through)
+            .env("https_proxy", &through)
+            .env("ALL_PROXY", &through)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        proxy.set_nonblocking(true).unwrap();
+        issuer.set_nonblocking(true).unwrap();
+        assert!(
+            proxy.accept().is_err(),
+            "the read went through the environment's proxy"
+        );
+        assert!(issuer.accept().is_ok(), "the read reached the issuer");
+    }
 
     /// A door pod that answers a redirect: the keeper judges the 302 as it
     /// came, and asks nothing of the place it names.

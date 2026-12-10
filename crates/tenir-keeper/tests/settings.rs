@@ -2339,6 +2339,14 @@ async fn the_door_s_change_fails_and_asks_ops_once_the_router_wait_passes_its_ti
     );
     let options: Vec<&str> = decision.options.iter().map(|o| o.id.as_str()).collect();
     assert_eq!(options, ["retry", "leave"]);
+    // What `leave` costs on a removal: the pool's hook stays with the door.
+    assert!(
+        decision.options[1]
+            .cost
+            .contains("the worker pool's drain hook Job and its Role"),
+        "{}",
+        decision.options[1].cost
+    );
     let entry = record
         .changelog
         .values()
@@ -2374,6 +2382,114 @@ async fn the_door_s_change_fails_and_asks_ops_once_the_router_wait_passes_its_ti
     assert!(
         removal.starts_with("Remove door") && !removal.ends_with("does not follow"),
         "{removal}"
+    );
+}
+
+/// Every workload retires, and nothing is placed: the planner wants no
+/// Agent Substrate at all, yet the door's removal does not come while the
+/// router lists the door (design 19.7). Agent Substrate's settings change
+/// takes the door off the router's list first; the door's removal then
+/// waits, through the keeper's real checks and the pack's real condition,
+/// until no router pod lists the door, and the hour it waits runs from when
+/// that change merged.
+#[tokio::test]
+async fn when_every_workload_retires_the_door_s_removal_waits_until_no_router_pod_lists_it() {
+    let cluster = Cluster::default();
+    let dir = TempDir::new().unwrap();
+    let agents_only = |_: &WorkloadRef, kind: WorkloadType| kind == WorkloadType::Agent;
+    let keeper = keeper_real(&dir, &record(|_| false, false, agents_only), &cluster);
+    let before = head(&keeper).await;
+    assert!(before.workloads.is_empty());
+    assert!(before.platforms[&lab()].agents.is_empty(), "nothing placed");
+    let with_door = substrate_text(&before, "routerIdentities");
+    assert!(with_door.contains(DOOR), "{with_door}");
+    cluster.router_runs(&with_door);
+    let planned = plan(&before, &lab(), &Index::builtin().unwrap(), &inputs());
+    let removed: Vec<&str> = planned
+        .components
+        .iter()
+        .map(|p| p.component.name.as_str())
+        .collect();
+    assert_eq!(removed, ["door", "tenir-workers", "agent-substrate"]);
+    assert_eq!(
+        planned
+            .settings
+            .iter()
+            .map(|s| s.component.name.as_str())
+            .collect::<Vec<_>>(),
+        ["agent-substrate"],
+        "the router drops the door first"
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change agent-substrate's settings on lab"
+    );
+    let said = waits(&keeper, 6).await;
+    let record = head(&keeper).await;
+    let without = substrate_text(&record, "routerIdentities");
+    assert!(!without.contains(DOOR), "the settings merged: {without}");
+    let why = applying(&said);
+    assert!(
+        !why.is_empty(),
+        "the status says what it waits for: {said:?}"
+    );
+    for why in &why {
+        assert!(
+            why.contains("the door's removal waits until agent-substrate's router no longer lists the door, for 60m from ")
+                && why.contains("(when the record's platform file last changed on main)")
+                && why.contains(&format!("has {DOOR} more than rendered")),
+            "{why}"
+        );
+    }
+    assert!(record.platforms[&lab()].component("door").is_some());
+    assert!(
+        !open(&keeper)
+            .await
+            .iter()
+            .any(|c| c.title.starts_with("Remove door")),
+        "{:#?}",
+        open(&keeper).await
+    );
+    cluster.router_runs(&without);
+    let removal = next_opened(&keeper).await;
+    assert!(removal.starts_with("Remove door"), "{removal}");
+}
+
+/// The hour that the door's change waits for the router runs from when
+/// the record's platform file last changed, not from when this keeper
+/// started: a keeper that restarts does not wait it again.
+#[tokio::test]
+async fn a_restarted_keeper_does_not_start_the_router_s_hour_again() {
+    let cluster = Cluster::default();
+    let (dir, keeper, _) = last_agent_retires(&cluster).await;
+    let why = applying(&waits(&keeper, 2).await);
+    assert!(!why.is_empty());
+    drop(keeper);
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    // The keeper starts again, on the same record, and the hour is a
+    // second long: with its start counted from the merge, it is past.
+    let host = LocalHost::open(
+        dir.path(),
+        "tenir[bot]",
+        Identity {
+            name: "tenir[bot]".into(),
+            email: "tenir@example.test".into(),
+        },
+        Box::new(|_| Gate::Passed),
+    )
+    .unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let mut checks = PlatformChecks::new(cluster.clone());
+    checks.attempts = 1;
+    checks.pause = std::time::Duration::ZERO;
+    let mut again: Real = Keeper::new(lab(), host, source, Index::builtin().unwrap())
+        .with(Applies::default(), checks, inputs())
+        .with_runs(Arc::new(Running::default()));
+    again.router_within = std::time::Duration::from_secs(1);
+    let failed = next_opened(&again).await;
+    assert!(
+        failed.starts_with("Remove door") && failed.ends_with(": the router does not follow"),
+        "{failed}"
     );
 }
 

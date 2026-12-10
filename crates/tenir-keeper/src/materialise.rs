@@ -237,6 +237,10 @@ pub async fn materialise<H: GitHost + Sync>(
         .map(|(w, dir)| (w, &dir.workload))
         .collect();
     let mut failed = None;
+    // A placed agent that waits, for versions or for retiring, says so in
+    // its own status. It is the keeper's answer only when nothing else
+    // failed, so that a task's failure still shows.
+    let mut waits = None;
     // A placed agent that the record no longer accepts as an agent stays.
     for placed in &platform.agents {
         if !accepted
@@ -244,18 +248,27 @@ pub async fn materialise<H: GitHost + Sync>(
             .any(|(w, f)| **w == placed.workload && f.is_agent())
         {
             said.insert(placed.workload.clone(), REMOVAL_WAITS.to_owned());
-            failed.get_or_insert(Status::Materialising {
+            waits.get_or_insert(Status::Materialising {
                 workload: placed.workload.to_string(),
                 why: REMOVAL_WAITS.to_owned(),
             });
         }
     }
+    let charter = record.charters.get(cluster);
+    let agents_allowed =
+        charter.is_some_and(|c| c.may_run.iter().any(|m| m.kind == WorkloadType::Agent));
+    // An entry already placed that no longer renders stops every change of
+    // the platform until it is mended (design 19.13): the failure is that
+    // agent's, and an agent still to place waits for it.
+    let mut unrendered: Option<(WorkloadRef, String)> = None;
     for (workload, file) in &accepted {
         if file.is_agent() {
             if let Some(placed) = platform.agents.iter().find(|p| &p.workload == *workload) {
                 if !agent_placed_as_accepted(placed, file) {
-                    said.insert((*workload).clone(), NEW_VERSION_WAITS.to_owned());
-                    failed.get_or_insert(Status::Materialising {
+                    // What another agent's trial found of this one stays.
+                    said.entry((*workload).clone())
+                        .or_insert_with(|| NEW_VERSION_WAITS.to_owned());
+                    waits.get_or_insert(Status::Materialising {
                         workload: workload.to_string(),
                         why: NEW_VERSION_WAITS.to_owned(),
                     });
@@ -265,6 +278,25 @@ pub async fn materialise<H: GitHost + Sync>(
             // A placed task whose file became an agent comes off as a task
             // first, below.
             if platform.workloads.iter().any(|p| &p.workload == *workload) {
+                continue;
+            }
+            // The charter is checked where the platform is: an agent is not
+            // placed while the charter does not allow agents, even on a
+            // platform that a placed agent keeps able to serve it.
+            if !agents_allowed {
+                let why = "it is not placed: the charter does not allow agents (mayRun has no type agent)".to_owned();
+                said.insert((*workload).clone(), why.clone());
+                failed.get_or_insert(Status::Materialising {
+                    workload: workload.to_string(),
+                    why,
+                });
+                continue;
+            }
+            if let Some((broken, _)) = &unrendered {
+                said.insert(
+                    (*workload).clone(),
+                    format!("it waits until the placed agent {broken} renders again: every change of the platform waits on it"),
+                );
                 continue;
             }
             if let Some(why) = agent_waits(platform, pending, &workload.team) {
@@ -299,6 +331,21 @@ pub async fn materialise<H: GitHost + Sync>(
             let files = match execute::platform_files(record, cluster, packs, &next) {
                 Ok(files) => files,
                 Err(why) => {
+                    // The failure may be an agent's already placed: it is
+                    // that agent's, and this one waits for it.
+                    if let Some(broken) = execute::unrendered_agent(record, cluster, packs, &next) {
+                        said.insert(
+                            (*workload).clone(),
+                            format!("it waits until the placed agent {broken} renders again: every change of the platform waits on it"),
+                        );
+                        said.insert(broken.clone(), why.clone());
+                        failed = Some(Status::Materialising {
+                            workload: broken.to_string(),
+                            why: why.clone(),
+                        });
+                        unrendered = Some((broken, why));
+                        continue;
+                    }
                     let why = format!("its placement cannot be rendered: {why}");
                     said.insert((*workload).clone(), why.clone());
                     failed.get_or_insert(Status::Materialising {
@@ -330,6 +377,10 @@ pub async fn materialise<H: GitHost + Sync>(
         // A placed agent whose file became a task stays as placed until
         // retiring is built, and the task waits for it.
         if platform.agents.iter().any(|p| &p.workload == *workload) {
+            continue;
+        }
+        // Nothing is placed while a placed agent does not render.
+        if unrendered.is_some() {
             continue;
         }
         let placed = platform.workloads.iter().find(|p| &p.workload == *workload);
@@ -438,7 +489,8 @@ pub async fn materialise<H: GitHost + Sync>(
         .map(|p| &p.workload)
         .filter(|w| !accepted.iter().any(|(a, f)| a == w && !f.is_agent()))
         .collect();
-    let Some(first) = gone.first() else {
+    let failed = failed.or(waits);
+    let Some(first) = gone.first().filter(|_| unrendered.is_none()) else {
         return Ok(failed);
     };
     let branch = format!("{branch_prefix}unplace/{}/{}", first.team, first.name);

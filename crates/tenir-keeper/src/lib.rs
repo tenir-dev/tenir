@@ -592,6 +592,15 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
     }
 
     /// The declarations picked up since this was last asked.
+    /// What the placing step said, at the last tick that reached it, of
+    /// each agent that is not placed as accepted: why it waits or failed.
+    pub fn agents_said(&self) -> BTreeMap<tenir_record::values::WorkloadRef, String> {
+        self.agents_said
+            .lock()
+            .map(|said| said.clone())
+            .unwrap_or_default()
+    }
+
     /// What the last tick saw of the workloads and the platform, once.
     pub fn last_views(&self) -> Option<state::Views> {
         self.views.lock().ok().and_then(|mut v| v.take())
@@ -3218,6 +3227,23 @@ where
         let Some(mut pack) = self.packs.get(substrate.pack.as_str()).cloned() else {
             return Ok(RouterWait::Open);
         };
+        // The door's removal waits until no router pod lists the door,
+        // whatever the record's list holds: the check is asked of the list
+        // without the door. The plan takes the door off the record's list
+        // first, so the two agree once that change has merged.
+        let mut substrate = substrate.clone();
+        if planned.phase == Phase::Remove
+            && let Some(tenir_record::platform::Parameter::Text(list)) =
+                substrate.parameters.get_mut("routerIdentities")
+        {
+            *list = list
+                .split(',')
+                .map(str::trim)
+                .filter(|i| !i.is_empty() && *i != plan::DOOR_IDENTITY)
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+        let substrate = &substrate;
         let Some(mut step) = pack.steps.install.first().cloned() else {
             return Ok(RouterWait::Open);
         };
@@ -3238,11 +3264,26 @@ where
             return Ok(RouterWait::Open);
         }
         let at = now();
-        let seen = self
-            .router_since
-            .lock()
-            .map(|mut since| *since.entry(key).or_insert(at))
-            .unwrap_or(at);
+        // The hour runs from when the record's platform file last changed
+        // on main: the merge of Agent Substrate's settings change, which
+        // the door's change waits on, since nothing else of the plan opens
+        // before the door's. A record source that cannot say has it
+        // counted from when this keeper first saw the wait, and the status
+        // says that a restart starts it again.
+        let (seen, origin) = match self.platform_changed_at().await {
+            Some(changed) => (
+                changed,
+                "when the record's platform file last changed on main".to_owned(),
+            ),
+            None => (
+                self.router_since
+                    .lock()
+                    .map(|mut since| *since.entry(key).or_insert(at))
+                    .unwrap_or(at),
+                "when this keeper first saw the wait: a restart of the keeper starts it again"
+                    .to_owned(),
+            ),
+        };
         // Ops' `retry` to a decision about this wait starts it again.
         let cause = format!(
             "check/{}/{}/",
@@ -3272,15 +3313,48 @@ where
         Ok(RouterWait::Waits(Status::Applying {
             revision: self.host.head().await?.0,
             why: format!(
-                "the door's {what} waits until {}'s router {until}, for {}m from {since}: {}",
+                "the door's {what} waits until {}'s router {until}, for {}m from {since} ({}): {}",
                 substrate.name,
                 self.router_within.as_secs() / 60,
+                if since == seen {
+                    origin
+                } else {
+                    "when ops answered retry".to_owned()
+                },
                 open.iter()
                     .map(|c| c.evidence.as_str())
                     .collect::<Vec<_>>()
                     .join("; ")
             ),
         }))
+    }
+
+    /// When main last changed the platform file, as the record source's
+    /// Git history says: the merge of the last change of a component's
+    /// settings or steps. Nothing when the source has no history to ask.
+    async fn platform_changed_at(&self) -> Option<Timestamp> {
+        let head = self.host.head().await.ok()?;
+        let repo = self.source.repository().await.ok()?;
+        let path = RecordPath::Platform {
+            cluster: self.cluster.clone(),
+        }
+        .to_string();
+        let out = tenir_githost::repo::run(
+            &repo,
+            &[
+                "log",
+                "-1",
+                "--format=%ct",
+                head.0.as_str(),
+                "--",
+                path.as_str(),
+            ],
+        )
+        .ok()?;
+        let seconds: i64 = out.trim().parse().ok()?;
+        jiff::Timestamp::from_second(seconds)
+            .ok()
+            .map(Timestamp::from_jiff)
     }
 
     /// The change of the door, whose wait on the router passed its time:
@@ -3335,11 +3409,16 @@ where
         decision.question = format!(
             "The door's {what} did not open: Agent Substrate's router did not come to list exactly what the record renders within {minutes}m of {since}, and the door's {what} waits until it {until}. {evidence}"
         );
-        if let [retry, _] = decision.options.as_mut_slice() {
+        if let [retry, leave] = decision.options.as_mut_slice() {
             retry.summary = "Wait for the router again.".into();
             retry.cost = format!(
                 "The door's {what} waits {minutes}m more, and opens once the router {until}. Nothing else, if the installer's Job has run since."
             );
+            leave.cost = if planned.phase == Phase::Remove {
+                "The door stays installed, and so do the worker pool's drain hook Job and its Role, which may patch the workers' Deployment: the pool's change that takes them off comes only after the door's removal.".into()
+            } else {
+                "The door is not installed, and its identity stays on Agent Substrate's router's list with no door behind it: whoever can create the account door in tenir-door could reach every actor, until the agents retire or ops take Agent Substrate's change back.".into()
+            };
         }
         let decision_id = Id::new(execute::failed_decision_id(&id, &first.id, 1))
             .map_err(|e| Error::Change(e.to_string()))?;
