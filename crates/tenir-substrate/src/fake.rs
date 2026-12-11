@@ -60,6 +60,7 @@
 //! | A template cannot be deleted while actors point at it | nothing | ASSUMED: the code and the text |
 //! | Times (create, update, crash) come from a clock the test sets ([`Fake::set_time`], [`Fake::advance`]) | the stand-in's own choice, so that the driver's tests can compare times | ASSUMED; the server's real times are its own |
 //! | An egress policy belongs to an actor, is named `default`, and goes with the actor | the proto | PROTO |
+//! | The global access policy and an atespace's are named `default`; a read that names none is refused with `name: Required value` | suite run 48688791646 (`agent-first`: the keeper's check `access-policies` stood on `GetGlobalAccessPolicy: name: Required value`), the proto (`GetGlobalAccessPolicyRequest.name`: "Must be \"default\"") | SEEN: the text; ASSUMED: the code `INVALID_ARGUMENT` |
 //!
 //! **Not modelled** (the stand-in does not pretend): a request in flight when a
 //! suspend arrives, and a request during a suspend (C5). The consequence: such
@@ -2108,6 +2109,7 @@ impl Service for Fake {
         request: Request<ate::GetGlobalAccessPolicyRequest>,
     ) -> Result<Response<ate::AccessPolicy>, Status> {
         self.enter("GetGlobalAccessPolicy", &request).await?;
+        check_policy_name(&request.get_ref().name)?;
         self.lock()
             .global_policy
             .clone()
@@ -2162,8 +2164,13 @@ impl Service for Fake {
     }
 }
 
+/// An egress or access policy is a singleton named `default`. Agent
+/// Substrate v1.0.1 refuses any other name with `InvalidArgument`, an empty
+/// one as `name: Required value`.
 fn check_policy_name(name: &str) -> Result<(), Status> {
-    if name == crate::control::EGRESS_POLICY {
+    if name.is_empty() {
+        Err(Status::invalid_argument("name: Required value"))
+    } else if name == crate::control::ACCESS_POLICY {
         Ok(())
     } else {
         Err(Status::invalid_argument("the name must be \"default\""))

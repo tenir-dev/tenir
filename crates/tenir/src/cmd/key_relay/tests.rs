@@ -211,6 +211,14 @@ async fn connection(tcp: TcpStream, inner: Arc<Mutex<Inner>>) {
         name.eq_ignore_ascii_case("authorization")
             .then(|| value.trim().to_owned())
     });
+    let accept = text
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("accept")
+                .then(|| value.trim().to_owned())
+        })
+        .unwrap_or_default();
     let reply = {
         let mut inner = inner.lock().unwrap();
         inner.seen.push(Seen {
@@ -220,6 +228,29 @@ async fn connection(tcp: TcpStream, inner: Arc<Mutex<Inner>>) {
         inner.replies.get(&path).cloned()
     }
     .unwrap_or_else(|| Reply::status(404, "{}"));
+    // As the API server's routes do: each produces one type, and a request
+    // whose Accept admits neither it nor everything is answered 406. Suite
+    // run 48732380241: the real API server answered every door pod's relay
+    // 406 for the key set, which it asked for as `application/json`.
+    let produces = if path == JWKS_PATH {
+        Some("application/jwk-set+json")
+    } else if path == DISCOVERY_PATH {
+        Some("application/json")
+    } else {
+        None
+    };
+    let reply = match produces {
+        Some(kind)
+            if !accept.is_empty()
+                && !accept
+                    .split(',')
+                    .map(|a| a.split(';').next().unwrap_or_default().trim())
+                    .any(|a| a == kind || a == "*/*") =>
+        {
+            Reply::status(406, "{}")
+        }
+        _ => reply,
+    };
     let mut out = format!(
         "HTTP/1.1 {} Stand-in\r\nconnection: close\r\n",
         reply.status

@@ -53,6 +53,7 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
             substrate: None,
         },
         cluster,
+        api: crate::substrate::Api::default(),
     };
     match probe.canary().await {
         Ok(Ok(evidence)) => println!("  canary-task: {evidence}"),

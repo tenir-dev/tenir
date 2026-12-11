@@ -1,0 +1,23 @@
+# The notes sample (fixtures/agents/notes), accepted for growth. The suite
+# builds the image in the run and puts the digest it pushed in place of this
+# one before the record is made. Two callers of agent-callers are listed; a
+# third account there, stranger, is not.
+kind: Workload
+version: v1alpha1
+type: agent
+team: growth
+image: localhost:5001/tenir/samples/notes@sha256:0000000000000000000000000000000000000000000000000000000000000000
+serve:
+  per: session
+  ready: /healthz
+  callers: ["pod:agent-callers/caller-a", "pod:agent-callers/caller-b"]
+  resumeWithin: 5s
+  answerWithin: 1m
+  suspendAfter: 10m
+  sessions: { max: 10, expireAfter: 7d }
+keep: { files: [/data], saveEvery: 1h }
+reach:
+  hosts: []
+pass: 4 of 5
+allocation: { cpu: 250m, memory: 256Mi, atOnce: 3 }
+askFirst: [image, model, tools, hosts, agents, callers]

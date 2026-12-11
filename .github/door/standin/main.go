@@ -90,11 +90,14 @@
 // request to <out>/router.jsonl. The issuer serves a JWKS at
 // /openid/v1/jwks.
 //
-// The API server serves the files --jwks at /openid/v1/jwks and --discovery
-// at /.well-known/openid-configuration, each read again for every request,
-// so that the job can change what it answers; anything else is 404. It writes
-// each request's method, path and Authorization to <out>/apiserver.jsonl:
-// the job's token for the key relay is a test value.
+// The API server serves the files --jwks at /openid/v1/jwks, as
+// application/jwk-set+json, and --discovery at
+// /.well-known/openid-configuration, as application/json, each read again
+// for every request, so that the job can change what it answers; anything
+// else is 404. As the real API server does, it answers 406 to a request
+// whose Accept admits neither the route's type nor */*. It writes each
+// request's method, path, Accept and Authorization to
+// <out>/apiserver.jsonl: the job's token for the key relay is a test value.
 package main
 
 import (
@@ -241,11 +244,19 @@ func router(out string) http.Handler {
 func apiserver(jwks, discovery, out string) http.Handler {
 	seen := &lines{path: filepath.Join(out, "apiserver.jsonl")}
 	files := map[string]string{"/openid/v1/jwks": jwks, "/.well-known/openid-configuration": discovery}
+	// What each route produces, as the real API server's routes do: one type
+	// each.
+	produces := map[string]string{"/openid/v1/jwks": "application/jwk-set+json", "/.well-known/openid-configuration": "application/json"}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seen.write(map[string]any{"method": r.Method, "path": r.URL.RequestURI(), "authorization": r.Header.Get("authorization")})
+		seen.write(map[string]any{"method": r.Method, "path": r.URL.RequestURI(), "authorization": r.Header.Get("authorization"), "accept": r.Header.Get("accept")})
 		file, ok := files[r.URL.Path]
 		if !ok || r.Method != http.MethodGet {
 			http.NotFound(w, r)
+			return
+		}
+		kind := produces[r.URL.Path]
+		if !admits(r.Header.Get("accept"), kind) {
+			http.Error(w, "406: Not Acceptable", http.StatusNotAcceptable)
 			return
 		}
 		body, err := os.ReadFile(file)
@@ -253,9 +264,26 @@ func apiserver(jwks, discovery, out string) http.Handler {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		w.Header().Set("content-type", "application/json")
+		w.Header().Set("content-type", kind)
 		_, _ = w.Write(body)
 	})
+}
+
+// admits is whether a request's Accept takes kind: no Accept, kind itself, or
+// */*. The real API server answers 406 to anything else: it refused the key
+// relay's request for the key set as application/json (suite run
+// 48732380241).
+func admits(accept, kind string) bool {
+	if strings.TrimSpace(accept) == "" {
+		return true
+	}
+	for _, one := range strings.Split(accept, ",") {
+		media := strings.TrimSpace(strings.SplitN(one, ";", 2)[0])
+		if strings.EqualFold(media, kind) || media == "*/*" {
+			return true
+		}
+	}
+	return false
 }
 
 type authServer struct {

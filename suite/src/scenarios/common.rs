@@ -85,6 +85,12 @@ pub fn first_task_files() -> anyhow::Result<Files> {
     fixture(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/records/first-task"))
 }
 
+/// The charter and the accepted agent of fixtures/records/agent-first, whose
+/// image the scenario names once it has pushed it.
+pub fn agent_first_files() -> anyhow::Result<Files> {
+    fixture(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/records/agent-first"))
+}
+
 pub fn inputs() -> anyhow::Result<Inputs> {
     Ok(Inputs {
         keeper_image: std::env::var("TENIR_SUITE_IMAGE").context("TENIR_SUITE_IMAGE is not set")?,
@@ -424,6 +430,7 @@ pub fn keeper<'r, 'c>(
             substrate: None,
         },
         cluster,
+        api: crate::substrate::Api::default(),
     });
     checks.attempts = 30;
     let keeper = Keeper::new(lab(), host, GitDir(bare.clone()), packs()?).with(

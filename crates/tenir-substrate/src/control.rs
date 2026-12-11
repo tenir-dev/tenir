@@ -76,6 +76,13 @@ use ate::control_client::ControlClient;
 /// The one egress policy that an actor has is named `default`.
 pub const EGRESS_POLICY: &str = "default";
 
+/// The global access policy and an atespace's are singletons named
+/// `default`: Agent Substrate v1.0.1's API refuses a read of either with any
+/// other name, an empty one included (`name: Required value`), and the
+/// access Job that Tenir renders writes them under that name
+/// (`packs/agent-substrate/templates/access-policy.yaml`).
+pub const ACCESS_POLICY: &str = "default";
+
 /// What went wrong with a call. The variants are the answers that callers
 /// act on; the text says which call, and carries Substrate's own message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -123,7 +130,7 @@ pub enum Error {
 
 impl Error {
     fn from_status(call: &'static str, status: Status) -> Self {
-        let message = format!("{call}: {}", status.message());
+        let message = format!("{call}: {}", described(&status));
         match status.code() {
             Code::NotFound => Error::NotFound(message),
             Code::AlreadyExists => Error::AlreadyExists(message),
@@ -136,7 +143,7 @@ impl Error {
             code => Error::Other {
                 call,
                 code,
-                message: status.message().to_owned(),
+                message: described(&status),
             },
         }
     }
@@ -157,6 +164,23 @@ impl Error {
             _ => false,
         }
     }
+}
+
+/// A status's message with the chain of what caused it: a connection that
+/// failed is `transport error` to tonic, and only its source says why (suite
+/// run 48752027952: the session driver logged `transport error` alone).
+fn described(status: &Status) -> String {
+    let mut text = status.message().to_owned();
+    let mut cause = std::error::Error::source(status);
+    while let Some(error) = cause {
+        let said = error.to_string();
+        if !text.ends_with(&said) {
+            text.push_str(": ");
+            text.push_str(&said);
+        }
+        cause = error.source();
+    }
+    text
 }
 
 /// Whether a call may be made again after an answer that can come after
@@ -981,7 +1005,7 @@ impl Control {
         self.call("GetAtespaceAccessPolicy", self.limits.call, |mut c| {
             let request = ate::GetAtespaceAccessPolicyRequest {
                 atespace: Some(object("", atespace)),
-                name: "default".to_owned(),
+                name: ACCESS_POLICY.to_owned(),
             };
             async move { c.get_atespace_access_policy(request).await }
         })
@@ -993,8 +1017,10 @@ impl Control {
             "GetGlobalAccessPolicy",
             self.limits.call,
             |mut c| async move {
-                c.get_global_access_policy(ate::GetGlobalAccessPolicyRequest::default())
-                    .await
+                c.get_global_access_policy(ate::GetGlobalAccessPolicyRequest {
+                    name: ACCESS_POLICY.to_owned(),
+                })
+                .await
             },
         )
         .await

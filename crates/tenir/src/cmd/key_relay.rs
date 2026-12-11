@@ -258,6 +258,12 @@ fn https(flag: &str, text: &str) -> anyhow::Result<Url> {
     Ok(url)
 }
 
+/// What the API server serves its discovery document as.
+const DISCOVERY_TYPE: &str = "application/json";
+/// What the API server serves its key set as, and the one type its route
+/// produces: it answers `406 Not Acceptable` to a request that accepts only
+/// `application/json` (suite run 48732380241, every door pod's relay).
+const JWKS_TYPE: &str = "application/jwk-set+json";
 /// The longest one request to the API server may take.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest `--every` the relay takes.
@@ -447,12 +453,14 @@ impl Source {
         })
         .await
         .map_err(|e| format!("reading the token and the CA: {e}"))??;
-        let discovery = self.get(&client, &self.discovery, &token).await?;
+        let discovery = self
+            .get(&client, &self.discovery, &token, DISCOVERY_TYPE)
+            .await?;
         let issuer = issuer(&discovery).map_err(|why| format!("{}: {why}", self.discovery))?;
         if issuer != self.issuer {
             return Ok(Fetched::OtherIssuer(issuer));
         }
-        let keys = self.get(&client, &self.jwks, &token).await?;
+        let keys = self.get(&client, &self.jwks, &token, JWKS_TYPE).await?;
         check_keys(&keys).map_err(|why| format!("{}: {why}", self.jwks))?;
         Ok(Fetched::Keys(keys))
     }
@@ -510,18 +518,20 @@ impl Source {
         Ok(value)
     }
 
-    /// One `GET` with the token, read up to `max_bytes` and no further.
+    /// One `GET` with the token, asking for `accept`, read up to
+    /// `max_bytes` and no further.
     async fn get(
         &self,
         client: &reqwest::Client,
         url: &Url,
         token: &HeaderValue,
+        accept: &'static str,
     ) -> Result<Vec<u8>, String> {
         let max = self.max_bytes;
         let mut response = client
             .get(url.clone())
             .header(AUTHORIZATION, token.clone())
-            .header(ACCEPT, "application/json")
+            .header(ACCEPT, accept)
             .send()
             .await
             .map_err(|e| format!("{url}: {}", chain(&e.without_url())))?;

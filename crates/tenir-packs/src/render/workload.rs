@@ -722,6 +722,11 @@ fn team_files(
         json!({ "app.kubernetes.io/managed-by": "tenir", "tenir.dev/team": team.as_str() });
     let mut namespace_labels = managed.clone();
     namespace_labels["pod-security.kubernetes.io/enforce"] = json!("restricted");
+    // Its session driver calls Agent Substrate's API.
+    if with_driver {
+        let (key, value) = session_driver::API_ACCESS;
+        namespace_labels[key] = json!(value);
+    }
     let runs = vec![
         object(json!({
             "apiVersion": "v1",
