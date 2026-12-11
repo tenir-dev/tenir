@@ -919,14 +919,18 @@ fn bootstrap() -> Value {
 ///   one that ends the pod.
 ///
 /// The arithmetic of [`MAX_CONNECTIONS`]: the pod's limit is 512 MiB. One
-/// caller's connection costs Envoy its TLS session and HTTP/2 state, and at
-/// most [`BUFFER_LIMIT_BYTES`] of buffer each way before the door stops
-/// reading: about 128 KiB at its worst with no request on it, so 2,048
-/// connections take at most 256 MiB, half the limit, and leave the other
-/// half for Envoy itself and for the requests in flight. A connection's
+/// caller's connection costs Envoy its TLS session and connection state, and
+/// at most [`BUFFER_LIMIT_BYTES`] of buffer each way before the door stops
+/// reading. CI's job `door` measures the first on Envoy 1.39.5 under the
+/// pod's limit (run 48825580491): 2,047 idle TLS connections grew Envoy's
+/// heap by 25.6 MB, about 12.5 KB each, and the container's memory from
+/// 32 MiB to 60 MiB, 11 % of the limit. With both buffers full, a
+/// connection costs about 12.5 + 2 × 32 = 77 KiB, so 2,048 of them take
+/// about 154 MiB, under a third of the limit, and leave the rest for Envoy
+/// itself (32 MiB idle) and for the requests in flight. A connection's
 /// requests' headers are bounded by Envoy's own limit on their size and by
 /// [`STREAMS_PER_CONNECTION`]; past what memory holds, the memory monitor
-/// sheds before the kubelet kills the pod.
+/// sheds at 95 % before the kubelet kills the pod at 100 %.
 fn overload_manager() -> Value {
     let memory = "envoy.resource_monitors.cgroup_memory";
     let at = |name: &str, value: f64| json!({ "name": name, "triggers": [{ "name": memory, "threshold": { "value": value } }] });
