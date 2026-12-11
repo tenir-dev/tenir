@@ -1897,7 +1897,7 @@ else
   [[ "$(ping_timeouts)" == "${timeouts_before}" ]] ||
     fail "real driver: a ping to the real server went unanswered"
 
-  echo "-- real driver: a refusal of the driver's with Retry-After reaches the caller"
+  echo "-- real driver: a refusal of the driver's with Retry-After reaches the caller, in a fixed sentence"
   # Substrate answers UNAVAILABLE to every try of a find: the server's own
   # refusal of a passing condition, 503 with Retry-After (Answer::TryLater).
   echo busy >"${work}/switch-growth"
@@ -1906,9 +1906,24 @@ else
   expect 503 "real driver: helpdesk, a new session while Substrate is busy" -D "${work}/head" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: busy" "${door}/growth/release-helper/whoami"
   echo "real driver: retry-after '$(got_header retry-after)'"
-  grep -q 'try again later' "${work}/body" || fail "real driver: the 503 is not the driver's"
   [[ "$(got_header retry-after)" == 2 ]] || fail "real driver: the driver's Retry-After did not reach the caller ($(got_header retry-after))"
   nothing_routed "${before}" "real driver: Substrate busy"
+  # The fixed sentence, with the door's request id, and not Agent
+  # Substrate's text; the driver's log has the cause under the same id.
+  busy_id=$(sed -n 's/.*the driver'"'"'s log has the cause under the request id \([0-9a-f-]*\).*/\1/p' "${work}/body")
+  echo "real driver: fixed sentence: request id '${busy_id}'"
+  grep -qF "growth's session driver cannot answer now: try again later; the driver's log has the cause under the request id ${busy_id}" "${work}/body" ||
+    fail "real driver: fixed sentence: the 503 is not the driver's fixed sentence"
+  [[ -n "${busy_id}" ]] || fail "real driver: fixed sentence: the 503 names no request id"
+  if grep -qF 'busy, as the switch says' "${work}/body"; then
+    fail "real driver: fixed sentence: the 503 carries Agent Substrate's text"
+  fi
+  for _ in $(seq 1 20); do
+    grep -qF "refused request ${busy_id} 503" "${real}/driver.log" && break
+    sleep 0.1
+  done
+  grep -F "refused request ${busy_id} 503" "${real}/driver.log" ||
+    fail "real driver: fixed sentence: the driver's log has no cause under the request id ${busy_id}"
 
   echo "-- real driver: atOnce, a new session past it gets 503 with Retry-After and no actor"
   # release-helper runs with atOnce 3 here, and helpdesk's and

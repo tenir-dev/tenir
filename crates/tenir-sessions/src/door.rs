@@ -72,9 +72,13 @@
 //! | `sessions.max` | 429 ([`Answer::Full`]) | why | `content-type` |
 //! | `atOnce`: a new session of an agent whose sessions, serving and candidate, number `atOnce` | 503 ([`Answer::AtOnce`]) | why | `Retry-After` ([`AT_ONCE_RETRY_AFTER_SECONDS`]), `content-type` |
 //! | A version the file does not hold, a retiring agent | 404 ([`Answer::NotFound`]) | why | `content-type` |
-//! | A version that cannot be used | 503 ([`Answer::VersionUnusable`]) | why | `content-type` |
-//! | Substrate unreachable or busy, the lease lost, a session between two states | 503 ([`Answer::TryLater`]) | why | `Retry-After`, `content-type` |
-//! | A fault of the driver or of Substrate's answer | 500 ([`Answer::Fault`]) | why | `content-type` |
+//! | A version that cannot be used | 503 ([`Answer::VersionUnusable`]) | a fixed sentence ([`Sentence`]) | `content-type` |
+//! | Substrate unreachable or busy, the lease lost, a session between two states | 503 ([`Answer::TryLater`]) | a fixed sentence ([`Sentence`]) | `Retry-After`, `content-type` |
+//! | A fault of the driver or of Substrate's answer | 500 ([`Answer::Fault`]) | a fixed sentence ([`Sentence`]) | `content-type` |
+//!
+//! A fixed sentence names the request's id, the door's `x-request-id`, and
+//! the driver's log holds the cause under the same id (design 19.5, S45 c):
+//! the cause may hold Agent Substrate's error text, which no caller reads.
 //!
 //! # Envoy's deadline
 //!
@@ -440,6 +444,46 @@ pub struct Refused {
     pub body: String,
     /// `Retry-After`, in seconds.
     pub retry_after: Option<u64>,
+    /// For a refusal that says a fixed sentence ([`Sentence`]): the cause,
+    /// which goes to the driver's log with the request's id and never to
+    /// the caller.
+    pub cause: Option<(Sentence, String)>,
+}
+
+/// The kinds of refusal whose words are a fixed sentence, not their cause
+/// (design 19.5, register S45 c): a cause may hold Agent Substrate's error
+/// text, a holder's pod name or a panic's message, which no caller reads.
+/// The caller gets the sentence, with the request's id when the door gave
+/// one; the driver's log gets the cause, with the same id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sentence {
+    /// A fault of the driver or of Substrate's answer: 500.
+    Fault,
+    /// A passing condition: 503 with `Retry-After`.
+    Later,
+    /// A version that cannot be used: 503 without `Retry-After`; its owner
+    /// reads why in the agent's `VersionUnusable` Event.
+    VersionUnusable,
+}
+
+impl Sentence {
+    /// What the caller reads, for `team`'s driver and the request `id`.
+    pub fn sentence(self, team: &str, id: &str) -> String {
+        let id = if id.is_empty() {
+            "; the driver's log has the cause".to_owned()
+        } else {
+            format!("; the driver's log has the cause under the request id {id}")
+        };
+        match self {
+            Sentence::Fault => format!("{team}'s session driver could not answer this request{id}"),
+            Sentence::Later => {
+                format!("{team}'s session driver cannot answer now: try again later{id}")
+            }
+            Sentence::VersionUnusable => format!(
+                "the version this agent gives new sessions cannot be used now, and its owner sees why in the agent's events{id}"
+            ),
+        }
+    }
 }
 
 impl Refused {
@@ -448,6 +492,7 @@ impl Refused {
             status,
             body: body.into(),
             retry_after: None,
+            cause: None,
         }
     }
 
@@ -456,19 +501,44 @@ impl Refused {
             status: 503,
             body: body.into(),
             retry_after: Some(RETRY_AFTER_SECONDS),
+            cause: None,
         }
     }
 
-    /// The refusal of a typed failure: its [`Answer`]'s status, its words,
-    /// and `Retry-After` for a passing condition and for `atOnce` alone.
+    /// A refusal of `kind` for `cause`: its words are written when the
+    /// request's id is known ([`Door::decide`]).
+    fn fixed(kind: Sentence, cause: String) -> Self {
+        let (status, retry_after) = match kind {
+            Sentence::Fault => (500, None),
+            Sentence::Later => (503, Some(RETRY_AFTER_SECONDS)),
+            Sentence::VersionUnusable => (503, None),
+        };
+        Self {
+            status,
+            body: String::new(),
+            retry_after,
+            cause: Some((kind, cause)),
+        }
+    }
+
+    /// The refusal of a typed failure: its [`Answer`]'s status, its words or
+    /// a fixed sentence, and `Retry-After` for a passing condition and for
+    /// `atOnce` alone.
     fn of(e: &OpenError) -> Self {
         let answer = e.answer();
-        let mut refused = Self::new(answer.status(), e.to_string());
-        refused.retry_after = match answer {
-            Answer::TryLater => Some(RETRY_AFTER_SECONDS),
-            Answer::AtOnce => Some(AT_ONCE_RETRY_AFTER_SECONDS),
+        let sentence = match answer {
+            Answer::Fault => Some(Sentence::Fault),
+            Answer::TryLater => Some(Sentence::Later),
+            Answer::VersionUnusable => Some(Sentence::VersionUnusable),
             _ => None,
         };
+        if let Some(kind) = sentence {
+            return Self::fixed(kind, e.to_string());
+        }
+        let mut refused = Self::new(answer.status(), e.to_string());
+        if answer == Answer::AtOnce {
+            refused.retry_after = Some(AT_ONCE_RETRY_AFTER_SECONDS);
+        }
         refused
     }
 }
@@ -544,6 +614,26 @@ struct Question<'a> {
     reserved: bool,
     headers: &'a HashMap<String, String>,
     request_id: &'a str,
+}
+
+/// The request's id: the one the door makes in `x-request-id`, else Envoy's
+/// own, else empty.
+fn request_id_in(http: &envoy::HttpRequest) -> &str {
+    http.headers
+        .get(REQUEST_ID_HEADER)
+        .map(String::as_str)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(http.id.as_str())
+}
+
+/// [`request_id_in`] the question's request, if it carries one.
+fn request_id_of(request: &envoy::CheckRequest) -> &str {
+    request
+        .attributes
+        .as_ref()
+        .and_then(|a| a.request.as_ref())
+        .and_then(|r| r.http.as_ref())
+        .map_or("", request_id_in)
 }
 
 /// `text` with each `%XX` decoded, where `XX` is hexadecimal.
@@ -789,12 +879,7 @@ impl<L: Lease> Door<L> {
             (Route::Serving, rest)
         };
         let first = rest.split('/').next().unwrap_or("");
-        let request_id = http
-            .headers
-            .get(REQUEST_ID_HEADER)
-            .map(String::as_str)
-            .filter(|id| !id.is_empty())
-            .unwrap_or(http.id.as_str());
+        let request_id = request_id_in(http);
         Ok(Question {
             agent,
             route,
@@ -804,11 +889,25 @@ impl<L: Lease> Door<L> {
         })
     }
 
-    /// The answer to one question (the module's order).
+    /// The answer to one question (the module's order). A refusal of a
+    /// [`Sentence`] kind gets its sentence here, and its cause goes to the
+    /// driver's log, both with the request's id.
     pub async fn decide(&self, request: &envoy::CheckRequest) -> Decision {
         match self.decision(request).await {
             Ok(actor) => Decision::Allowed { actor },
-            Err(refused) => Decision::Refused(refused),
+            Err(mut refused) => {
+                if let Some((kind, cause)) = &refused.cause {
+                    let id = request_id_of(request);
+                    let team = self.driver().atespace();
+                    eprintln!(
+                        "tenir session-driver: refused request {} {}: {cause}",
+                        if id.is_empty() { "(no id)" } else { id },
+                        refused.status
+                    );
+                    refused.body = kind.sentence(team, id);
+                }
+                Decision::Refused(refused)
+            }
         }
     }
 
@@ -959,8 +1058,8 @@ impl<L: Lease> Door<L> {
         });
         match task.await {
             Ok(opened) => opened,
-            Err(e) => Err(Refused::new(
-                500,
+            Err(e) => Err(Refused::fixed(
+                Sentence::Fault,
                 format!("opening the session failed: {e}"),
             )),
         }

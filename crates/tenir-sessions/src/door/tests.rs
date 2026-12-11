@@ -1603,3 +1603,87 @@ async fn a_pod_s_token_that_lives_too_long_or_names_no_pod_is_refused_and_the_ku
         "a refused token opens nothing"
     );
 }
+
+/// `notes` on its serving route, for a listed pod in session `session`,
+/// with the door's request id `id`.
+fn with_id(session: &str, id: &str) -> CheckRequest {
+    question(
+        "growth/notes",
+        "/growth/notes/x",
+        Claims::Pod(LISTED_POD),
+        &[(SESSION_HEADER, session), (REQUEST_ID_HEADER, id)],
+    )
+}
+
+#[tokio::test]
+async fn a_fault_and_a_try_later_say_a_fixed_sentence_with_the_request_id_and_no_cause() {
+    let r = rig().await;
+    // A fault of Substrate's answer: 500. The driver's client does not try
+    // a fault again, so one call fails.
+    r.fake.fail(
+        "GetActor",
+        Code::Internal,
+        "secret-internal-text of Agent Substrate",
+        1,
+    );
+    let (status, body, retry) = refusal(&r.ask(with_id("s1", "req-fault-1")).await);
+    assert_eq!((status, retry), (500, None));
+    assert_eq!(
+        body,
+        "growth's session driver could not answer this request; the driver's log has the cause under the request id req-fault-1\n"
+    );
+    // With no id from the door, the sentence names none; the cause is kept
+    // for the log, and only there.
+    r.fake.fail("GetActor", Code::Internal, "secret", 1);
+    let decided = r
+        .door
+        .decide(&question(
+            "growth/notes",
+            "/growth/notes/x",
+            Claims::Pod(LISTED_POD),
+            &[(SESSION_HEADER, "s1"), (REQUEST_ID_HEADER, "")],
+        ))
+        .await;
+    let Decision::Refused(refused) = decided else {
+        panic!("{decided:?}")
+    };
+    assert_eq!(
+        refused.body,
+        "growth's session driver could not answer this request; the driver's log has the cause"
+    );
+    let (kind, cause) = refused.cause.unwrap();
+    assert_eq!(kind, Sentence::Fault);
+    assert!(cause.contains("secret"), "{cause}");
+    // Substrate busy, every try: 503 with Retry-After.
+    r.fake.fail(
+        "GetActor",
+        Code::Unavailable,
+        "secret-busy-text of Agent Substrate",
+        100,
+    );
+    let (status, body, retry) = refusal(&r.ask(with_id("s1", "req-later-1")).await);
+    assert_eq!((status, retry.as_deref()), (503, Some("2")));
+    assert_eq!(
+        body,
+        "growth's session driver cannot answer now: try again later; the driver's log has the cause under the request id req-later-1\n"
+    );
+    r.fake.take_refusals();
+}
+
+#[tokio::test]
+async fn a_version_substrate_refuses_says_a_fixed_sentence_without_substrate_s_text() {
+    let r = rig().await;
+    r.fake.fail(
+        "CreateActorTemplate",
+        Code::InvalidArgument,
+        "secret-template-text of Agent Substrate",
+        10,
+    );
+    let (status, body, retry) = refusal(&r.ask(with_id("s1", "req-unusable-1")).await);
+    assert_eq!((status, retry), (503, None));
+    assert_eq!(
+        body,
+        "the version this agent gives new sessions cannot be used now, and its owner sees why in the agent's events; the driver's log has the cause under the request id req-unusable-1\n"
+    );
+    r.fake.take_refusals();
+}
