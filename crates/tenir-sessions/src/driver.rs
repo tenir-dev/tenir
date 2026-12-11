@@ -831,6 +831,22 @@ impl<L: Lease> Driver<L> {
         lock.lock_owned().await
     }
 
+    /// Holds `agent`'s lock, as an open or a delete does, for a test.
+    #[cfg(test)]
+    pub(crate) async fn hold_lock(&self, agent: &Name) -> tokio::sync::OwnedMutexGuard<()> {
+        self.lock(agent).await
+    }
+
+    /// How many hold or wait for `agent`'s lock now, for a test.
+    #[cfg(test)]
+    pub(crate) fn lock_users(&self, agent: &Name) -> usize {
+        self.opening
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(agent)
+            .map_or(0, |lock| Arc::strong_count(lock) - 1)
+    }
+
     pub fn atespace(&self) -> &str {
         &self.atespace
     }
@@ -1045,9 +1061,15 @@ impl<L: Lease> Driver<L> {
     /// [`Driver::open_session`], which makes it whole or fails, may come
     /// before the first request the door forwards to it.
     ///
-    /// A read: it needs no lease, and makes nothing. Its cost is bounded:
-    /// at most two calls, `GetActor` and, when the actor is there,
-    /// `GetActorEgressPolicy`.
+    /// A read: it needs no lease, and makes no actor; a refusal writes its
+    /// Event. Its cost is bounded: at most two calls, `GetActor` and, when
+    /// the actor is there, `GetActorEgressPolicy`.
+    ///
+    /// A session whose actor is not there at all, of an agent this replica
+    /// knows to be full, is refused here, with the answer of the bound that
+    /// refuses it and its Event, before any lock (`full_from_memory`, S46
+    /// a): so a caller that sends new names to a full agent costs one
+    /// `GetActor` each, and queues nothing on the agent's lock.
     pub async fn find_session(
         &self,
         agent: &DriverFile,
@@ -1061,7 +1083,15 @@ impl<L: Lease> Driver<L> {
         {
             Ok(actor) if actor.state() == ate::ActorState::Deleting => return Ok(None),
             Ok(actor) => actor,
-            Err(ControlError::NotFound(_)) => return Ok(None),
+            Err(ControlError::NotFound(_)) => {
+                return match self.full_from_memory(agent, &admitted) {
+                    Ok(()) => Ok(None),
+                    Err(e) => {
+                        self.note_refusal(&e);
+                        Err(e)
+                    }
+                };
+            }
             Err(e) => return Err(Error::from(e).into()),
         };
         let rules = convert::egress_rules(&agent.egress);
@@ -1098,7 +1128,9 @@ impl<L: Lease> Driver<L> {
     /// answer. The counts are of what Substrate holds, and they and the
     /// create are one step: the agent's lock is held from the count until
     /// the session is whole or undone, so two opens that race for the last
-    /// place make one session.
+    /// place make one session. A full agent whose count this replica knows
+    /// refuses before that lock, once the actor is found not to be there
+    /// (S46 a); a count it does not know is read under the lock as before.
     ///
     /// A session refused for either bound is written as a `SessionRefused`
     /// Event on the agent's ConfigMap.
@@ -1108,18 +1140,27 @@ impl<L: Lease> Driver<L> {
         ask: &Ask<'_>,
     ) -> Result<Opened, OpenError> {
         let opened = self.open(agent, ask).await;
-        match &opened {
-            Err(OpenError::Full { agent: name, max }) => self.note(
+        if let Err(e) = &opened {
+            self.note_refusal(e);
+        }
+        opened
+    }
+
+    /// Writes the `SessionRefused` Event of a new session refused for
+    /// `sessions.max` or `atOnce`; any other failure writes none.
+    fn note_refusal(&self, e: &OpenError) {
+        match e {
+            OpenError::Full { agent: name, max } => self.note(
                 name,
                 Reason::SessionRefused,
                 format!(
                     "a new session of {name} was refused: it has {max} serving sessions, its sessions.max"
                 ),
             ),
-            Err(OpenError::AtOnce {
+            OpenError::AtOnce {
                 agent: name,
                 at_once,
-            }) => self.note(
+            } => self.note(
                 name,
                 Reason::SessionRefused,
                 format!(
@@ -1128,7 +1169,34 @@ impl<L: Lease> Driver<L> {
             ),
             _ => {}
         }
-        opened
+    }
+
+    /// Refuses a new session of `agent` from memory alone, with no call and
+    /// no lock, when this replica acts and knows the agent's count in the
+    /// present term, no change of its sessions is under way, and the count
+    /// is already at `sessions.max` or `atOnce`: with the answer
+    /// [`Driver::create`] gives under the lock (S46 a). Anything it does not
+    /// know goes on to the lock as before: a new term, a count forgotten
+    /// after an outcome nobody knows, a create or delete under way, a
+    /// retiring agent, whose answer is that it retires. It only refuses
+    /// early: the check under the lock is what holds the bound.
+    fn full_from_memory(&self, agent: &DriverFile, admitted: &Admitted) -> Result<(), OpenError> {
+        if agent.retire || !self.leadership.acting() {
+            return Ok(());
+        }
+        let term = self.leadership.term();
+        let held = {
+            let counts = self.counts();
+            let name = agent.agent.as_str();
+            if counts.term != term || counts.pending.contains_key(name) {
+                return Ok(());
+            }
+            match counts.held.get(name) {
+                Some(held) => *held,
+                None => return Ok(()),
+            }
+        };
+        bounds(agent, admitted.kind, held)
     }
 
     /// [`Driver::open_session`]'s work.
@@ -1155,6 +1223,10 @@ impl<L: Lease> Driver<L> {
                 created: false,
                 egress,
             });
+        }
+        // No such actor: a full agent refuses before its lock.
+        if found.is_none() {
+            self.full_from_memory(agent, &admitted)?;
         }
 
         let _held = self.lock(&agent.agent).await;
@@ -1191,30 +1263,7 @@ impl<L: Lease> Driver<L> {
         }
         let term = self.leadership.term();
         let held = self.held(&agent.agent).await?;
-        let bound = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
-        // `sessions.max` first (design 6.4, step 2 before step 3): it bounds
-        // the sessions that exist, which only an end frees, so where both
-        // refuse, 429 is the answer that stays true; `atOnce` bounds the
-        // sessions that run, which a suspend will free.
-        if admitted.kind == Kind::Serving {
-            let max = agent.settings.sessions.max;
-            if held.serving >= bound(max) {
-                return Err(OpenError::Full {
-                    agent: agent.agent.as_str().to_owned(),
-                    max,
-                });
-            }
-        }
-        // Until the driver suspends idle sessions, every session that exists
-        // may run, and none can make room: `atOnce` bounds them all, serving
-        // and candidate together (design 6.4 step 3, 19.10; S44).
-        let at_once = agent.settings.at_once;
-        if held.all() >= bound(at_once) {
-            return Err(OpenError::AtOnce {
-                agent: agent.agent.as_str().to_owned(),
-                at_once,
-            });
-        }
+        bounds(agent, admitted.kind, held)?;
         let template = self.ready(agent, &admitted.version).await?;
         self.leadership.require()?;
         let counting = Counting::start(&self.counts, term, agent.agent.as_str(), admitted.kind);
@@ -1781,6 +1830,35 @@ impl<L: Lease> Driver<L> {
 
 /// `actor`, unless Substrate is deleting it: a session being deleted is
 /// neither found nor opened, and a request for it tries again later.
+/// Whether `agent`, holding `held`, may have one session more of `kind`.
+/// `sessions.max` first (design 6.4, step 2 before step 3): it bounds the
+/// sessions that exist, which only an end frees, so where both refuse, 429
+/// is the answer that stays true; `atOnce` bounds the sessions that run,
+/// which a suspend will free.
+fn bounds(agent: &DriverFile, kind: Kind, held: Held) -> Result<(), OpenError> {
+    let bound = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+    if kind == Kind::Serving {
+        let max = agent.settings.sessions.max;
+        if held.serving >= bound(max) {
+            return Err(OpenError::Full {
+                agent: agent.agent.as_str().to_owned(),
+                max,
+            });
+        }
+    }
+    // Until the driver suspends idle sessions, every session that exists may
+    // run, and none can make room: `atOnce` bounds them all, serving and
+    // candidate together (design 6.4 step 3, 19.10; S44).
+    let at_once = agent.settings.at_once;
+    if held.all() >= bound(at_once) {
+        return Err(OpenError::AtOnce {
+            agent: agent.agent.as_str().to_owned(),
+            at_once,
+        });
+    }
+    Ok(())
+}
+
 fn not_deleting(actor: ate::Actor) -> Result<ate::Actor, Error> {
     if actor.state() == ate::ActorState::Deleting {
         return Err(Error::Deleting {

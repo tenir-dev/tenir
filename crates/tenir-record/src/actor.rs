@@ -25,13 +25,35 @@ pub const SEPARATOR: &str = "--";
 /// their tasks, gateways and workspaces there.
 pub const TRIAL_ATESPACE: &str = "tenir-trial";
 
-/// Every atespace that Tenir names itself rather than after a team. A team
-/// that has an agent gets an atespace named after it, and its session driver
-/// edits that atespace and reads each actor there as its team's workload; so
-/// the gate refuses an agent of a team named like one of these (register
-/// G11). The packs that write such an atespace's access policy name it in
-/// their templates too.
-pub const TENIR_ATESPACES: &[&str] = &[TRIAL_ATESPACE];
+/// How long a lifetime, in seconds, the token Agent Substrate's egress mints
+/// for an actor that calls the door asks for: the door's render writes it in
+/// the egress rule, and the session driver refuses an actor's token that
+/// lives longer. One constant for both (register S46 d).
+pub const ACTOR_TOKEN_SECONDS: u32 = 900;
+
+/// The atespace where the keeper's canary task runs: Agent Substrate's own
+/// `default`.
+pub const CANARY_ATESPACE: &str = "default";
+
+/// Every atespace that Tenir names itself rather than after a team, with what
+/// lives there. A team that has an agent gets an atespace named after it, and
+/// its session driver edits that atespace and reads each actor there as its
+/// team's workload; so the gate refuses an agent of a team named like one of
+/// these (register G11, S46). The packs that write such an atespace's access
+/// policy name it in their templates too.
+pub const TENIR_ATESPACES: &[(&str, &str)] = &[
+    (TRIAL_ATESPACE, "where every team's trial runs live"),
+    (CANARY_ATESPACE, "where the keeper's canary task runs"),
+];
+
+/// What lives in `atespace` if Tenir names it itself
+/// ([`TENIR_ATESPACES`]), or `None` for an atespace Tenir does not name.
+pub fn tenir_atespace(atespace: &str) -> Option<&'static str> {
+    TENIR_ATESPACES
+        .iter()
+        .find(|(name, _)| *name == atespace)
+        .map(|(_, holds)| *holds)
+}
 
 /// A run's id: its start time and four hexadecimal digits, as
 /// `20261120t070003-7f3a`.

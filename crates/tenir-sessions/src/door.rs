@@ -141,7 +141,10 @@
 //! `Retry-After` (design 6.4 step 3, S44); a session that exists is answered
 //! as before. The count is the driver's, under the agent's lock (see
 //! [`Driver::open_session`]), so two opens that race for the last place make
-//! one session.
+//! one session. When the driver already knows the agent is full, a new
+//! session is refused by [`Driver::find_session`], after its one `GetActor`,
+//! and this server starts no open for it (S46 a): a caller that sends new
+//! names to a full agent queues nothing on the agent's lock.
 //!
 //! # Not here
 //!
