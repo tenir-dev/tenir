@@ -80,6 +80,17 @@
 // answer 302, `location: https://elsewhere.example/from-the-agent`, with its
 // echo as the body.
 //
+// A request with the header `x-test-forge-refusal` forges the door's
+// refusal for a full budget: with `agent`, the router answers 503 with
+// `tenir-door-refusal: team-full`, `retry-after: 1` and the marker
+// `x-test-refusal-sent-by-agent: 1`; with `driver`, the driver's answer,
+// an allow and a refusal alike, adds `tenir-door-refusal: team-full` and the
+// marker `x-test-refusal-sent-by-driver: 1`; with `driver:<value>`, the
+// driver's answer adds `tenir-door-refusal: <value>`, another header of the
+// door's, `tenir-door-from-the-driver: 1`, and the same marker. The door
+// removes the first and not the markers, so a marker that reached the caller
+// shows that the header was sent with it.
+//
 // It writes each check it got to <out>/checks.jsonl, with the request's
 // headers, path, context extensions and metadata, and each access log
 // entry to <out>/access.jsonl, one JSON object a line. Each line of the three
@@ -136,9 +147,13 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatal("usage: standin driver|router|issuer [flags]")
+		log.Fatal("usage: standin driver|router|issuer|apiserver|load|streams|hold|conns [flags]")
 	}
 	mode := os.Args[1]
+	if client, ok := clients[mode]; ok {
+		client(os.Args[2:])
+		return
+	}
 	flags := flag.NewFlagSet(mode, flag.ExitOnError)
 	listen := flags.String("listen", "", "address to listen on")
 	cert := flags.String("cert", "", "serving certificate (PEM)")
@@ -218,6 +233,8 @@ func (l *lines) write(v any) {
 
 func router(out string) http.Handler {
 	seen := &lines{path: filepath.Join(out, "router.jsonl")}
+	var mu sync.Mutex
+	inflight := map[string]int{}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		headers := map[string][]string{}
 		for name, values := range r.Header {
@@ -225,15 +242,43 @@ func router(out string) http.Handler {
 		}
 		headers["host"] = []string{r.Host}
 		_, _ = io.Copy(io.Discard, r.Body)
-		echo := map[string]any{"method": r.Method, "path": r.URL.RequestURI(), "headers": headers}
+		// How many of this team's requests the router holds now, this one
+		// among them: the team is the actor's atespace.
+		team := strings.SplitN(r.Header.Get("ate-target-actor"), "/", 2)[0]
+		mu.Lock()
+		inflight[team]++
+		now := inflight[team]
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			inflight[team]--
+			mu.Unlock()
+		}()
+		echo := map[string]any{"method": r.Method, "path": r.URL.RequestURI(), "headers": headers,
+			"ms": time.Now().UnixMilli(), "team": team, "inflight": now}
 		if r.Header.Get("x-test-set-cookie") != "" {
 			w.Header().Set("set-cookie", "from-the-agent=1")
 			w.Header().Set("x-test-cookie-sent-by-agent", "1")
 			echo["set-cookie"] = "from-the-agent=1"
 		}
 		seen.write(echo)
+		// An agent that answers slowly holds its team's request for this
+		// many milliseconds.
+		if slow, err := strconv.Atoi(r.Header.Get("x-test-slow")); err == nil {
+			time.Sleep(time.Duration(slow) * time.Millisecond)
+		}
+		// Agent Substrate's router is an Envoy, and says how long the actor
+		// took; the marker beside it, which the door does not remove, shows
+		// that this answer was sent with one.
+		w.Header().Set("x-envoy-upstream-service-time", "7")
+		w.Header().Set("x-test-envoy-sent-by-agent", "1")
 		w.Header().Set("content-type", "application/json")
-		if r.Header.Get("x-test-redirect") != "" {
+		if r.Header.Get("x-test-forge-refusal") == "agent" {
+			w.Header().Set("tenir-door-refusal", "team-full")
+			w.Header().Set("retry-after", "1")
+			w.Header().Set("x-test-refusal-sent-by-agent", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		} else if r.Header.Get("x-test-redirect") != "" {
 			w.Header().Set("location", "https://elsewhere.example/from-the-agent")
 			w.WriteHeader(http.StatusFound)
 		}
@@ -301,17 +346,35 @@ func header(name, value string, appendAction core.HeaderValueOption_HeaderAppend
 
 func (s *authServer) Check(ctx context.Context, req *auth.CheckRequest) (*auth.CheckResponse, error) {
 	response, err := s.answer(ctx, req)
-	if err != nil || req.GetAttributes().GetRequest().GetHttp().GetHeaders()["x-test-set-cookie"] == "" {
+	if err != nil {
 		return response, err
 	}
-	cookie := []*core.HeaderValueOption{
-		header("set-cookie", "from-the-driver=1", core.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD),
-		header("x-test-cookie-sent-by-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
+	// Every answer, an allow and a refusal alike, sets a header of Envoy's
+	// for the caller, with a marker beside it that the door does not remove.
+	added := []*core.HeaderValueOption{
+		header("x-envoy-from-the-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
+		header("x-test-envoy-sent-by-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
+	}
+	forge := req.GetAttributes().GetRequest().GetHttp().GetHeaders()["x-test-forge-refusal"]
+	if forge == "driver" {
+		added = append(added,
+			header("tenir-door-refusal", "team-full", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
+			header("x-test-refusal-sent-by-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD))
+	} else if value, ok := strings.CutPrefix(forge, "driver:"); ok {
+		added = append(added,
+			header("tenir-door-refusal", value, core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
+			header("tenir-door-from-the-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
+			header("x-test-refusal-sent-by-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD))
+	}
+	if req.GetAttributes().GetRequest().GetHttp().GetHeaders()["x-test-set-cookie"] != "" {
+		added = append(added,
+			header("set-cookie", "from-the-driver=1", core.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD),
+			header("x-test-cookie-sent-by-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD))
 	}
 	if allowed := response.GetOkResponse(); allowed != nil {
-		allowed.ResponseHeadersToAdd = append(allowed.ResponseHeadersToAdd, cookie...)
+		allowed.ResponseHeadersToAdd = append(allowed.ResponseHeadersToAdd, added...)
 	} else if denied := response.GetDeniedResponse(); denied != nil {
-		denied.Headers = append(denied.Headers, cookie...)
+		denied.Headers = append(denied.Headers, added...)
 	}
 	return response, nil
 }

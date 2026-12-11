@@ -54,7 +54,11 @@ spec:
       containers:
         - name: envoy
           image: {{ images.envoy }}
-          command: [/usr/local/bin/envoy, -c, /etc/door/bootstrap.yaml, --log-level, info]
+          # Two worker threads, whatever the node's cores: two so that every
+          # team's handshakes and requests do not share one core, and pinned
+          # so that the door's connections to the router and its memory do
+          # not follow the node's cores (door.rs, WORKERS).
+          command: [/usr/local/bin/envoy, -c, /etc/door/bootstrap.yaml, --log-level, info, --concurrency, "2"]
           securityContext:
             allowPrivilegeEscalation: false
             runAsNonRoot: true
