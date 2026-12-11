@@ -56,7 +56,7 @@ use tenir_record::changelog::CheckResult;
 use super::common::{self, lab};
 use super::task::{image, image_from, root, run as command};
 use crate::cluster::Cluster;
-use crate::keeper::drive;
+use crate::keeper::drive_watched;
 use crate::substrate::Api;
 
 const TEAM: &str = "growth";
@@ -71,6 +71,11 @@ const DOOR_URL: &str = "https://agents.tenir-door.svc";
 const DOOR_AUDIENCE: &str = "https://agents.tenir-door.svc";
 /// The lease the team's session drivers hold.
 const LEASE: &str = "tenir-session-driver";
+/// The longest the keeper may stand on one status. In suite run 48688791646
+/// Agent Substrate's own install, the longest step of the build, held one
+/// status for 2 min 32 s on the runner (Argo CD's wave 2 from 01:58:12 to
+/// the step's check at 02:00:44); six minutes is more than twice that.
+const ONE_STATUS: Duration = Duration::from_secs(360);
 /// The base of the callers' image: the one Tenir's own image starts from.
 const ALPINE: &str =
     "alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf";
@@ -571,7 +576,14 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let (keeper, bare, dir) = common::keeper(cluster, reader, record, inputs)?;
     *trace.record.lock().unwrap_or_else(|p| p.into_inner()) = Some((bare.clone(), dir));
     let build = Instant::now();
-    let opened = drive(&keeper, cluster, "avery", Duration::from_secs(5400)).await?;
+    let opened = drive_watched(
+        &keeper,
+        cluster,
+        "avery",
+        Duration::from_secs(5400),
+        Some(ONE_STATUS),
+    )
+    .await?;
     for title in &opened {
         trace.say(format!("the keeper opened: {title}"));
     }

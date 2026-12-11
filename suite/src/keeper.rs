@@ -447,10 +447,28 @@ where
     G: GitOpsEngine + Sync,
     C: Checker + Sync,
 {
+    drive_watched(keeper, cluster, ops, timeout, None).await
+}
+
+/// [`drive`], which also fails when the keeper's status has not changed for
+/// `stall`: a check that waits on what will not come fails in minutes, not
+/// at the overall limit. The failure names the last status.
+pub async fn drive_watched<G, C>(
+    keeper: &Keeper<LocalHost, GitDir, G, C>,
+    cluster: &Cluster,
+    ops: &str,
+    timeout: Duration,
+    stall: Option<Duration>,
+) -> anyhow::Result<Vec<String>>
+where
+    G: GitOpsEngine + Sync,
+    C: Checker + Sync,
+{
     let started = Instant::now();
     let mut opened = Vec::new();
     let mut failures = 0;
     let mut last = String::new();
+    let mut since = Instant::now();
     loop {
         let (status, pause) = tick_once(keeper, cluster, ops).await?;
         let shown = format!("{status:?}");
@@ -465,14 +483,23 @@ where
             }
             _ => {}
         }
-        if shown != last && pause {
-            println!("  {shown}");
+        if shown != last {
+            if pause {
+                println!("  {shown}");
+            }
+            since = Instant::now();
         }
         last = shown;
         if started.elapsed() > timeout {
             bail!(
                 "the keeper did not finish within {}s; last: {last}",
                 timeout.as_secs()
+            );
+        }
+        if let Some(stall) = stall.filter(|s| since.elapsed() > *s) {
+            bail!(
+                "the keeper's status has not changed for {}s (the limit of one status); last: {last}",
+                stall.as_secs()
             );
         }
         if pause {
