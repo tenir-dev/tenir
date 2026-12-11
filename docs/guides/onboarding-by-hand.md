@@ -308,7 +308,7 @@ tenir status
 
 For each pull request that waits for ops, read it and approve it on GitHub as `avery`. An approval starts no run of the gate, so on its next tick the keeper asks the gate to judge the pull request again, and on a later one merges it once the gate has passed.
 
-If `tenir status` says that the commit of `Place growth/echo on lab` was refused because its image cannot be checked, the keeper could not read the registry, and the message says why. Correct the Secret `tenir-registry-read`. The keeper tries again every five minutes.
+If `tenir status` says that the commit of `Place growth/echo on lab` was refused because its image cannot be checked, the keeper could not read the registry, and the message says why. Correct the Secret the keeper reads the registry with, `acme-registry-read` here. The keeper tries again every five minutes.
 
 ## 12. Kept
 

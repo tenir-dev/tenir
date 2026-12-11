@@ -28,7 +28,7 @@ Tenir is an open source agent that builds, runs and keeps an AI platform on your
 
 ## Design decisions
 
-- [Decision records](adr/README.md): the seven commitments that shape Tenir, and why.
+- [Decision records](adr/README.md): the commitments that shape Tenir, and why.
 
 ## Contributing
 

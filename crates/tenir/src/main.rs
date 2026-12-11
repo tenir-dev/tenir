@@ -7,27 +7,106 @@
 // placeholder the user fills in, not HTML.
 #![allow(rustdoc::invalid_html_tags)]
 
+use std::fmt::Write as _;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 mod cmd;
 
 /// Tenir builds, runs and keeps an open platform for AI agents on Kubernetes.
 #[derive(Debug, Parser)]
-#[command(name = "tenir", version, about)]
+#[command(name = "tenir", version, about, after_help = START)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 }
 
+/// What help ends with: where a person starts, and where each command's
+/// flags are.
+const START: &str = "\
+Start with `tenir onboard discover`: it only reads, and prints the plan.
+`tenir help <command>` shows a command's flags, and an example for most.
+The quickstart: https://github.com/tenir-dev/tenir/blob/main/docs/quickstart.md";
+
+/// The headings that `tenir --help` lists the commands under, in the order a
+/// person meets them. Every command that help shows is under one of them; a
+/// test holds that. The commands hidden from help are the ones Tenir's own
+/// Jobs and pods run.
+const GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Start here",
+        &["onboard", "preflight", "login", "logout", "whoami"],
+    ),
+    (
+        "Every day",
+        &[
+            "declare", "accept", "status", "run", "runs", "decide", "retire",
+        ],
+    ),
+    ("Ops", &["hold", "release", "pin", "copy-images"]),
+    (
+        "The gate, and each step by hand",
+        &[
+            "init",
+            "install",
+            "verify",
+            "render",
+            "follows",
+            "starts",
+            "wrap",
+            "check-wrap",
+        ],
+    ),
+    (
+        "Inside the cluster",
+        &["keeper", "agent", "slack", "console"],
+    ),
+];
+
+/// The command line, with help that lists the commands under [`GROUPS`].
+/// clap lists every subcommand under one heading, so the list is written
+/// here, from each command's own description, in clap's styles.
+fn command() -> clap::Command {
+    let command = Cli::command();
+    let styles = command.get_styles().clone();
+    let (header, literal) = (styles.get_header(), styles.get_literal());
+    let width = GROUPS
+        .iter()
+        .flat_map(|(_, names)| names.iter())
+        .map(|name| name.len())
+        .max()
+        .unwrap_or_default();
+    let mut commands = String::new();
+    for (heading, names) in GROUPS {
+        let _ = writeln!(commands, "{header}{heading}:{header:#}");
+        for name in *names {
+            let about = command
+                .find_subcommand(name)
+                .and_then(clap::Command::get_about)
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            let _ = writeln!(commands, "  {literal}{name:width$}{literal:#}  {about}");
+        }
+        commands.push('\n');
+    }
+    command.help_template(format!(
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{commands}{header}Options:{header:#}\n{{options}}{{after-help}}"
+    ))
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Accept a drafted workload: commit Tenir's draft, approve and merge it, in your name.
+    #[command(after_help = "Example:\n  tenir accept growth/notes-agent")]
     Accept(cmd::accept::Accept),
     /// Answer a decision in your name, in a pull request of yours.
+    #[command(after_help = "Example:\n  tenir decide upgrade-ax-28c414720e32-prove-check retry")]
     Decide(cmd::decide::Decide),
     /// Declare an image as a team's workload, in a pull request in your name.
+    #[command(
+        after_help = "Examples:\n  tenir declare ghcr.io/acme/notes-agent:1.0 --team growth\n  tenir declare ghcr.io/acme/notes-agent:1.0 --team growth --dry-run"
+    )]
     Declare(cmd::declare::Declare),
     /// The release the gate judges a change with: the newest of the one
     /// given and those the record's platform files name at each revision.
@@ -37,36 +116,57 @@ enum Command {
     /// Write the starting files of a record repository.
     Init(cmd::init::InitCommand),
     /// Print the bootstrap manifests that start Tenir on a cluster, or apply them.
+    #[command(
+        after_help = "Examples:\n  tenir install --cluster lab --repository https://github.com/acme/record.git\n  tenir install --cluster lab --repository https://github.com/acme/record.git --apply --context lab\n  tenir install --cluster lab --uninstall"
+    )]
     Install(cmd::install::InstallCommand),
     /// Stop every change Tenir makes to a cluster, in your name; ops only.
+    #[command(after_help = "Example:\n  tenir hold --cluster lab")]
     Hold(cmd::pin::Hold),
     /// Run the keeper, inside the cluster.
     Keeper(cmd::keeper::Keeper),
     /// Take your own cluster and registry, with a signed-in gh, to a task
     /// that Tenir keeps; `discover` first, which only reads.
+    #[command(
+        after_help = "Examples:\n  tenir onboard discover --context lab --registry registry.example.com/acme/agents\n  tenir onboard --context lab --registry registry.example.com/acme/agents --snapshot-setting storage.snapshotLocation=s3://acme-snapshots/ --snapshot-secret snapshot-keys\n  tenir onboard\n\nThe last one goes on from the step after the last one done, with what you chose before."
+    )]
     Onboard(cmd::onboard::Onboard),
     /// Keep a component at a version, in your name; ops only.
+    #[command(
+        after_help = "Example:\n  tenir pin ax 28c414720e32 --cluster lab --until 2027-01-31"
+    )]
     Pin(cmd::pin::Pin),
     /// Read what a cluster offers and judge it against what every pack needs.
+    #[command(
+        after_help = "Example:\n  tenir preflight --context lab --registry registry.example.com/acme/agents"
+    )]
     Preflight(cmd::preflight::Preflight),
     /// Let Tenir change a held cluster again, in your name; ops only.
+    #[command(after_help = "Example:\n  tenir release --cluster lab")]
     Release(cmd::pin::Hold),
     /// Render a cluster's generated tree from a record.
     Render(cmd::render::Render),
     /// Retire a workload, in your name; Tenir takes it off the platform.
+    #[command(after_help = "Example:\n  tenir retire growth/notes-agent")]
     Retire(cmd::retire::Retire),
     /// Sign in through the `tenir` GitHub App's device flow.
+    #[command(after_help = "Example:\n  tenir login")]
     Login(cmd::login::Login),
     /// Sign out: remove the sign-in this machine keeps.
     Logout,
     /// Who this machine is signed in as.
     Whoami,
     /// Start a run of a workload, through the keeper.
+    #[command(after_help = "Example:\n  tenir run growth/notes-agent")]
     Run(cmd::run::Run),
     /// List a workload's recent runs and their results, through the keeper.
+    #[command(
+        after_help = "Examples:\n  tenir runs growth/notes-agent\n  tenir runs growth/notes-agent --json"
+    )]
     Runs(cmd::run::Runs),
     /// Show the platform, or one workload's card, state, runs and decisions,
     /// through the keeper.
+    #[command(after_help = "Examples:\n  tenir status\n  tenir status growth/notes-agent")]
     Status(cmd::status::Status),
     /// Check a change to a record repository against its charter.
     Verify(cmd::verify::Verify),
@@ -84,6 +184,9 @@ enum Command {
     /// Check that a wrapped image is its original plus exactly the runner layer.
     CheckWrap(cmd::wrap::CheckWrap),
     /// Copy every image this release runs into the charter's registry, by digest.
+    #[command(
+        after_help = "Examples:\n  tenir copy-images --to registry.example.com/acme --list\n  tenir copy-images --to registry.example.com/acme --registry-config push.json"
+    )]
     CopyImages(cmd::copy_images::CopyImages),
     /// Create a Secret with a random value when it is missing; run by a
     /// pack's Job.
@@ -117,7 +220,10 @@ fn main() -> ExitCode {
     // A command line that does not parse exits with 64, as sysexits' EX_USAGE,
     // so that 2 means only that a command waits on a person; help and the
     // version exit with 0.
-    let cli = match Cli::try_parse() {
+    let parsed = command()
+        .try_get_matches()
+        .and_then(|matches| Cli::from_arg_matches(&matches));
+    let cli = match parsed {
         Ok(cli) => cli,
         Err(e) => {
             let usage = e.use_stderr();
@@ -126,8 +232,10 @@ fn main() -> ExitCode {
         }
     };
     let result = match cli.command {
+        // Without a command there is nothing to do but say what the commands
+        // are and where to start: the same help as `tenir --help`.
         None => {
-            println!("tenir {}", env!("CARGO_PKG_VERSION"));
+            let _ = command().print_help();
             Ok(ExitCode::SUCCESS)
         }
         Some(Command::Accept(args)) => cmd::accept::run(&args),
@@ -170,5 +278,66 @@ fn main() -> ExitCode {
             eprintln!("tenir: {e:#}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_command_that_help_shows_is_under_one_heading() {
+        let command = Cli::command();
+        let mut shown: Vec<&str> = command
+            .get_subcommands()
+            .filter(|sub| !sub.is_hide_set())
+            .map(clap::Command::get_name)
+            .collect();
+        shown.sort_unstable();
+        let mut grouped: Vec<&str> = GROUPS
+            .iter()
+            .flat_map(|(_, names)| names.iter().copied())
+            .collect();
+        grouped.sort_unstable();
+        assert_eq!(
+            grouped, shown,
+            "GROUPS names each command that help shows once, and no other"
+        );
+        // The list is written into clap's help template, where a brace opens
+        // a tag.
+        for sub in command.get_subcommands() {
+            let about = sub.get_about().map(ToString::to_string).unwrap_or_default();
+            assert!(
+                !about.contains(['{', '}']),
+                "the description of {} holds a brace",
+                sub.get_name()
+            );
+        }
+    }
+
+    #[test]
+    fn every_example_in_help_parses() {
+        let command = command();
+        let mut examples = 0;
+        for sub in command.get_subcommands() {
+            let Some(after) = sub.get_after_help() else {
+                continue;
+            };
+            let after = after.to_string();
+            for example in after
+                .lines()
+                .filter_map(|line| line.strip_prefix("  tenir "))
+            {
+                let line = std::iter::once("tenir").chain(example.split_whitespace());
+                if let Err(e) = command.clone().try_get_matches_from(line) {
+                    panic!(
+                        "`tenir {example}`, in the help of {}, does not parse: {e}",
+                        sub.get_name()
+                    );
+                }
+                examples += 1;
+            }
+        }
+        assert!(examples >= 15, "found {examples} examples in help");
     }
 }
