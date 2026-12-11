@@ -20,6 +20,7 @@ Each pack under `packs/` names the version it installs in `pin`. Tenir 0.8.2 pin
 | Tenir itself | `tenir` | release `v0.8.2` | |
 | Argo CD, when the cluster has no GitOps engine | `argo-cd` | release `v3.6.1` | |
 | Agent Substrate | `agent-substrate` | release `v1.0.1` | |
+| The door, for agents | `door` | release `v1.0.1` | Agent Substrate `v1.0.x` |
 | The worker pool, `tenir-workers` | `worker-pool` | release `v1.0.1` | Agent Substrate `v1.0.x` |
 | AX | `ax` | commit `28c414720e32` | Agent Substrate `v1.0.x` |
 
@@ -276,6 +277,15 @@ From the release that places agents, `platform/<cluster>/platform.yaml` lists th
 - **An earlier release cannot read a platform file that lists an agent.** Its keeper stops on the record, as on any record it cannot read, and its gate fails every pull request.
 - **Tenir takes no placed agent off yet, and nobody may change the platform file by hand.** Taking an agent off comes with retiring, and the gate refuses any person's change to `platform.yaml` or to a generated file.
 - **So a roll back past this release with an agent placed needs a change that goes round the gate:** a change, merged without the gate, that takes every agent out of the platform file and its generated files, before you go back to the earlier release. With no agent placed, roll back as before.
+
+## A platform with tasks only gets a new installer image
+
+From the release that places agents, the `agent-substrate` pack pins a new image for Agent Substrate's installer, at the same Agent Substrate version, `v1.0.1`: `substrate-installer:v1.0.1@sha256:5ff289f4a6b2e3044e1c499457c06651a93204b1668898b0aaffc01b07a7b448`. A patch baked into it gives the egress gateway an init container, `merge-upstream-ca`, on every platform, with agents or without. This is the one change of this release that a platform with tasks only gets.
+
+- **The generated files change by that digest.** The install Job, the access policy's Job and the uninstall Job name the new image. Nothing else in a tasks-only platform's files moves.
+- **Tenir opens no change for it alone.** The component's version and parameters are the same, so the plan has nothing to move. The files reach the record with the first change the keeper of this release opens, whatever it is, since every change writes the files the release renders differently. When Tenir moves itself, that is the `keeper` step, a `platform-upgrade`: with the charter that `tenir init` writes, ops approve it. A later change is judged by its own class, and the files go with it with no decision of their own.
+- **When that change merges, Argo CD creates the changed Jobs again.** The install Job runs Agent Substrate's whole deploy as cluster-admin once more, and the egress gateway's pods restart once. Their init container adds the cluster's own `servicedns` CA to the roots they trust, so every task's egress also trusts certificates that signer issued, for example the door's. The platform check `egress-trust` is asked only while the record has an agent.
+- **Copy the image first where the charter names a mirror.** The keeper looks in the mirror before a component's move, and this change is none, so it does not look for this image. Run `tenir copy-images` for the new release before Tenir moves, as [above](#before-an-upgrade-copy-the-images). A Job whose image the mirror lacks cannot start.
 
 ## A task's run is named with two hyphens
 
