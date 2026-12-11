@@ -1061,9 +1061,9 @@ impl<L: Lease> Driver<L> {
     /// [`Driver::open_session`], which makes it whole or fails, may come
     /// before the first request the door forwards to it.
     ///
-    /// A read: it needs no lease, and makes nothing. Its cost is bounded:
-    /// at most two calls, `GetActor` and, when the actor is there,
-    /// `GetActorEgressPolicy`.
+    /// A read: it needs no lease, and makes no actor; a refusal writes its
+    /// Event. Its cost is bounded: at most two calls, `GetActor` and, when
+    /// the actor is there, `GetActorEgressPolicy`.
     ///
     /// A session whose actor is not there at all, of an agent this replica
     /// knows to be full, is refused here, with the answer of the bound that

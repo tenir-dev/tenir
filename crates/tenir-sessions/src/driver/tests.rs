@@ -1777,3 +1777,106 @@ async fn a_full_agent_refuses_a_new_session_before_its_lock_and_still_mends_a_ha
     );
     assert_eq!(r.fake.count("CreateActor"), 0);
 }
+
+/// S46 a: a counted delete under way stops the early check. The agent is
+/// full; a delete of one of its sessions holds the agent's lock, its
+/// `DeleteActor` in flight; an open of a new name made meanwhile is not
+/// refused from the full count in memory: it waits for the lock, and is made
+/// once the delete has freed its place, as before the early check.
+#[tokio::test]
+async fn a_new_session_asked_for_during_a_delete_is_made_once_the_delete_ends() {
+    let r = rig().await;
+    let agent = bounded(200, 2);
+    let c = caller("support/nightly-triage");
+    r.driver
+        .open_session(&agent, &session(&c, "a").ask())
+        .await
+        .unwrap();
+    let p = r
+        .driver
+        .open_session(&agent, &candidate("p").ask())
+        .await
+        .unwrap();
+    r.fake.forget_calls();
+    r.fake.delay("DeleteActor", Duration::from_millis(300));
+    let b = session(&c, "b");
+    let (deleted, opened) =
+        tokio::join!(r.driver.delete_candidate(&agent, p.actor.name()), async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while r.fake.count("DeleteActor") == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the delete reached DeleteActor");
+            r.driver.open_session(&agent, &b.ask()).await
+        });
+    assert_eq!(deleted.unwrap(), Deleted::Now);
+    let opened = opened.expect("refused while the delete was under way");
+    assert!(opened.created);
+    assert_eq!(
+        r.fake.calls()[..3],
+        ["GetActor", "DeleteActor", "GetActor"],
+        "the open's read came while the delete was in flight"
+    );
+    assert_eq!(r.fake.count("CreateActor"), 1, "{:?}", r.fake.calls());
+    assert_eq!(
+        r.fake.count("ListActors"),
+        0,
+        "the count followed the delete"
+    );
+}
+
+/// S46 a: a count of an earlier term refuses nothing early. The agent is
+/// full in one term; the lease goes to the other replica, which deletes the
+/// session, and comes back: in its new term this replica reads the count
+/// again, under the lock, and makes the new session.
+#[tokio::test]
+async fn a_full_count_of_an_earlier_term_refuses_nothing_in_the_next() {
+    let r = rig().await;
+    let agent = bounded(200, 1);
+    let c = caller("support/nightly-triage");
+    let a = r
+        .driver
+        .open_session(&agent, &session(&c, "a").ask())
+        .await
+        .unwrap();
+    let error = r
+        .driver
+        .open_session(&agent, &session(&c, "b").ask())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, OpenError::AtOnce { at_once: 1, .. }),
+        "{error:?}"
+    );
+    let term = r.driver.leadership().term();
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    r.driver.leadership().give_back().await.unwrap();
+    assert!(standby.leadership().renew().await.is_ok());
+    assert_eq!(
+        standby.delete_session(&a.actor).await.unwrap(),
+        Deleted::Now
+    );
+    standby.leadership().give_back().await.unwrap();
+    r.driver.leadership().renew().await.unwrap();
+    assert!(r.driver.leadership().acting());
+    assert!(r.driver.leadership().term() > term);
+    r.fake.forget_calls();
+    let b = session(&c, "b");
+    assert!(
+        r.driver
+            .find_session(&agent, &b.ask())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let opened = r.driver.open_session(&agent, &b.ask()).await.unwrap();
+    assert!(opened.created);
+    assert_eq!(
+        r.fake.count("ListActors"),
+        1,
+        "the new term's count is listed: {:?}",
+        r.fake.calls()
+    );
+}
