@@ -416,6 +416,34 @@ fn a_door_with_no_agent_admits_only_the_keeper_to_its_status_and_answers_404_to_
     );
 }
 
+/// The door's namespace is fixed (design 19.6): the host, the tokens'
+/// audience, the router's identity and the egress rule all name it, so a
+/// platform file that sets one gets no door nothing can reach.
+#[test]
+fn a_platform_file_cannot_set_the_door_s_namespace() {
+    let case = "door-without-agents";
+    let (mut record, errors) = Snapshot::from_dir(&fixtures().join(case)).expect("readable");
+    assert!(errors.is_empty(), "{case}: {errors:#?}");
+    let lab = Name::new("lab").unwrap();
+    let door = record
+        .platforms
+        .get_mut(&lab)
+        .unwrap()
+        .components
+        .iter_mut()
+        .find(|c| c.pack.as_str() == "door")
+        .unwrap();
+    assert!(!door.parameters.contains_key("namespace"));
+    door.parameters
+        .insert("namespace".into(), Parameter::Text("elsewhere".into()));
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let refused = render(&record, &lab, &packs, &ArgoCd)
+        .expect_err("a door with a namespace of its own is refused");
+    let text = format!("{refused:#?}");
+    assert!(text.contains("namespace"), "{text}");
+    assert_eq!(tenir_packs::render::door::NAMESPACE, "tenir-door");
+}
+
 #[test]
 fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity() {
     use tenir_packs::render::door;
@@ -3067,7 +3095,7 @@ fn the_door_s_account_names_the_charter_s_pull_secret_and_tenir_writes_no_secret
         assert_eq!(
             account["imagePullSecrets"],
             serde_json::json!([{ "name": "acme-registry-pull" }]),
-            "{account}"
+            "a Tenir service account names the charter's pull Secret in its imagePullSecrets"
         );
     }
     let door = accounts(&named, "platform/lab/system/door/");
@@ -3076,8 +3104,7 @@ fn the_door_s_account_names_the_charter_s_pull_secret_and_tenir_writes_no_secret
     assert_eq!(
         door[0]["imagePullSecrets"],
         serde_json::json!([{ "name": "acme-registry-pull" }]),
-        "the door's account names the charter's pull Secret, which the user makes in tenir-door: {}",
-        door[0]
+        "the door's account names the charter's pull Secret in its imagePullSecrets, which the user makes in tenir-door"
     );
     let deployment = named
         .iter()
@@ -3109,8 +3136,7 @@ fn the_door_s_account_names_the_charter_s_pull_secret_and_tenir_writes_no_secret
     assert_eq!(door.len(), 1);
     assert!(
         door[0].get("imagePullSecrets").is_none(),
-        "no pull Secret in the charter, none on the door's account: {}",
-        door[0]
+        "no pull Secret in the charter, no imagePullSecrets on the door's account"
     );
 }
 

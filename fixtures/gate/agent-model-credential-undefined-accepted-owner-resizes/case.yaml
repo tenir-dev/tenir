@@ -1,0 +1,10 @@
+# The record holds an agent from before the gate checked its model's credential: growth's reach lists growth-openai and the charter defines no
+# such credential. Its owner changes its allocation, and nothing else: refused, as any change of the agent's own file is, with the reason that
+# names the credential. A record can hold this only from before the check; no ops approval is asked about, since the file could never render.
+# (Row T24.)
+base: agents-credential-missing
+author: alice
+approvals: [avery]
+passes: false
+expect:
+  - { change: "workload growth/release-helper changed: allocation", outcome: refused, why: "reach.model names growth-openai, which the charter's credentials do not define" }

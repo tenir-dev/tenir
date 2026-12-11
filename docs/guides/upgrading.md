@@ -277,6 +277,13 @@ From the release that places agents, `platform/<cluster>/platform.yaml` lists th
 - **Tenir takes no placed agent off yet, and nobody may change the platform file by hand.** Taking an agent off comes with retiring, and the gate refuses any person's change to `platform.yaml` or to a generated file.
 - **So a roll back past this release with an agent placed needs a change that goes round the gate:** a change, merged without the gate, that takes every agent out of the platform file and its generated files, before you go back to the earlier release. With no agent placed, roll back as before.
 
+## A task's run is named with two hyphens
+
+From the release that places agents, a task's plain run is `<workload>--<run id>` in Agent Substrate, where earlier releases name it `<workload>-<run id>`.
+
+- **A roll back with a run in flight leaves that run's task behind.** The keeper of an earlier release does not read the new name as a run of the workload: it neither deletes the task as an earlier run's nor sweeps it if its driver was killed. The task stays in Agent Substrate, with its reach, until someone deletes it.
+- **So let the runs in flight end before you roll back.** A run's driver deletes its own task when it ends. A task left behind is deleted through AX, in the team's atespace.
+
 ## The gate's workflow
 
 The gate's workflow, `.github/workflows/tenir-verify.yml`, belongs to ops, and Tenir never changes it. It follows Tenir's upgrades by itself: it judges with the newest release among the one it names and those the record's platform files name.

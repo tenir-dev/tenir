@@ -29,10 +29,11 @@ images:
 # ready replica, asks each every second by gRPC's health protocol whether it
 # leads, and sends its questions and access log to the one that answers
 # SERVING alone (design 19.9).
+# The door's namespace, `tenir-door`, is not a parameter: its host, the tokens'
+# audience, the router's identity for the door, the egress rule and the
+# driver's admitted identity all name it (design 19.6), so no platform file
+# may set another. The renderer's constant is `render::door::NAMESPACE`.
 parameters:
-  - name: namespace
-    default: tenir-door
-    change: { class: platform-upgrade, undo: restore }
   # The issuer of the API server's service account tokens, which pods send
   # to the door. Kubernetes' own default is the one below; a managed cluster
   # may name another, which its discovery document shows at
@@ -83,7 +84,7 @@ checks:
   # issuer: cached keys still verify tokens while one cannot be reached.
   - id: ready
     check:
-      ready: { kind: Deployment, namespace: "{{ params.namespace }}", name: door }
+      ready: { kind: Deployment, namespace: "tenir-door", name: door }
   # Every pod's Envoy holds the files of the applied ConfigMap that a request
   # depends on: its listeners, clusters and routes. The version in the
   # ConfigMap covers the three. A pod's status listener, which admits the
@@ -100,7 +101,7 @@ checks:
   - id: routes
     check:
       routesHeld:
-        namespace: "{{ params.namespace }}"
+        namespace: "tenir-door"
         service: door-status
         port: 8090
         path: /routes/
@@ -113,7 +114,7 @@ checks:
   # system:service-account-issuer-discovery, fails `pod-keys`.
   - id: pod-keys
     check:
-      http: { namespace: "{{ params.namespace }}", service: door-status, port: 8090, path: /keys/pod }
+      http: { namespace: "tenir-door", service: door-status, port: 8090, path: /keys/pod }
   - id: actor-keys
     check:
-      http: { namespace: "{{ params.namespace }}", service: door-status, port: 8090, path: /keys/actor }
+      http: { namespace: "tenir-door", service: door-status, port: 8090, path: /keys/actor }
