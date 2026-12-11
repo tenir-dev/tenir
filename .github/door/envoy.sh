@@ -168,16 +168,28 @@ PY
 mkdir -p "${work}/apiserver" "${work}/sa"
 jwks "${work}/pod-key.pem" >"${work}/apiserver/jwks.json"
 jwks "${work}/actor-key.pem" >"${work}/actor-jwks.json"
-# A token signed with `key`, for `audience`, from `iss`, naming `sub`.
+# A token signed with `key`, for `audience`, from `iss`, naming `sub`, that
+# lives $5 seconds (600 by default). A subject `system:serviceaccount:…` is
+# bound to a pod, as a projected token is (its `kubernetes.io` claim names
+# the namespace, the node, the pod and the account), unless $6 is `unbound`:
+# the session driver takes a pod's token only when it is (design 6.2).
 token() {
-  python3 - "$1" "$2" "$3" "$4" <<'PY'
+  python3 - "$1" "$2" "$3" "$4" "${5:-600}" "${6:-bound}" <<'PY'
 import base64, json, subprocess, sys, time
-key, audience, issuer, subject = sys.argv[1:5]
+key, audience, issuer, subject, life, binding = sys.argv[1:7]
 b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 now = int(time.time())
 head = b64(json.dumps({"alg": "RS256", "typ": "JWT", "kid": "door-test"}).encode())
-body = b64(json.dumps({"iss": issuer, "aud": [audience], "sub": subject,
-                       "iat": now, "nbf": now, "exp": now + 600}).encode())
+claims = {"iss": issuer, "aud": [audience], "sub": subject, "iat": now, "nbf": now, "exp": now + int(life)}
+if subject.startswith("system:serviceaccount:") and binding == "bound":
+    namespace, account = subject.split(":")[2:4]
+    claims["kubernetes.io"] = {
+        "namespace": namespace,
+        "node": {"name": "node-1", "uid": "646e7c5e-32d6-4d42-9dbd-e504e6cbe6b1"},
+        "pod": {"name": f"{account}-7d9f", "uid": "5e0bd49b-f040-43b0-99b7-22765a53f7f3"},
+        "serviceaccount": {"name": account, "uid": "14ee3fa4-a7e2-420f-9f9a-dbc4507c3798"},
+    }
+body = b64(json.dumps(claims).encode())
 signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key], input=f"{head}.{body}".encode(),
                            capture_output=True, check=True).stdout
 print(f"{head}.{body}.{b64(signature)}")
@@ -1720,7 +1732,8 @@ echo "== the real session driver, for growth"
 # server of `tenir session-driver` with the stand-in Agent Substrate
 # (tenir-substrate's fake) and a lease kept in memory, serving the fixture
 # fixtures/agents/files/release-helper.yaml, whose callers are
-# support/nightly-triage and pod:support/helpdesk. Claims keeps its
+# support/nightly-triage and pod:support/helpdesk, with its atOnce set to 3
+# here, so that a case can fill it (S44). Claims keeps its
 # stand-ins. The server writes its counts to state.json every 100 ms, and
 # stops, as on SIGTERM, once its switch file says `stop`.
 real="${out}/real-driver-growth"
@@ -1772,8 +1785,9 @@ else
   sleep 1
   echo "real driver: growth's connections after its stand-in stopped: $(growth_cx)"
   cat "${pki}/driver-growth.key" "${pki}/driver-growth.pem" >"${work}/driver-growth-bundle.pem"
+  yq '.settings.atOnce = 3' "${root}/fixtures/agents/files/release-helper.yaml" >"${work}/release-helper.yaml"
   "${door_driver}" --listen 127.0.0.3:9001 --team growth \
-    --agent "${root}/fixtures/agents/files/release-helper.yaml" \
+    --agent "${work}/release-helper.yaml" \
     --bundle "${work}/driver-growth-bundle.pem" --client-ca "${pki}/ca.pem" \
     --state "${real}/state.json" --switch "${work}/switch-growth" >"${real}/driver.log" 2>&1 &
   pids+=($!)
@@ -1883,7 +1897,7 @@ else
   [[ "$(ping_timeouts)" == "${timeouts_before}" ]] ||
     fail "real driver: a ping to the real server went unanswered"
 
-  echo "-- real driver: a refusal of the driver's with Retry-After reaches the caller"
+  echo "-- real driver: a refusal of the driver's with Retry-After reaches the caller, in a fixed sentence"
   # Substrate answers UNAVAILABLE to every try of a find: the server's own
   # refusal of a passing condition, 503 with Retry-After (Answer::TryLater).
   echo busy >"${work}/switch-growth"
@@ -1892,9 +1906,66 @@ else
   expect 503 "real driver: helpdesk, a new session while Substrate is busy" -D "${work}/head" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: busy" "${door}/growth/release-helper/whoami"
   echo "real driver: retry-after '$(got_header retry-after)'"
-  grep -q 'try again later' "${work}/body" || fail "real driver: the 503 is not the driver's"
   [[ "$(got_header retry-after)" == 2 ]] || fail "real driver: the driver's Retry-After did not reach the caller ($(got_header retry-after))"
   nothing_routed "${before}" "real driver: Substrate busy"
+  # The fixed sentence, with the door's request id, and not Agent
+  # Substrate's text; the driver's log has the cause under the same id.
+  busy_id=$(sed -n 's/.*the driver'"'"'s log has the cause under the request id \([0-9a-f-]*\).*/\1/p' "${work}/body")
+  echo "real driver: fixed sentence: request id '${busy_id}'"
+  grep -qF "growth's session driver cannot answer now: try again later; the driver's log has the cause under the request id ${busy_id}" "${work}/body" ||
+    fail "real driver: fixed sentence: the 503 is not the driver's fixed sentence"
+  [[ -n "${busy_id}" ]] || fail "real driver: fixed sentence: the 503 names no request id"
+  if grep -qF 'busy, as the switch says' "${work}/body"; then
+    fail "real driver: fixed sentence: the 503 carries Agent Substrate's text"
+  fi
+  for _ in $(seq 1 20); do
+    grep -qF "refused request ${busy_id} 503" "${real}/driver.log" && break
+    sleep 0.1
+  done
+  grep -F "refused request ${busy_id} 503" "${real}/driver.log" ||
+    fail "real driver: fixed sentence: the driver's log has no cause under the request id ${busy_id}"
+
+  echo "-- real driver: atOnce, a new session past it gets 503 with Retry-After and no actor"
+  # release-helper runs with atOnce 3 here, and helpdesk's and
+  # nightly-triage's sessions "one" hold two places: helpdesk's session
+  # "two" takes the last, and "three" finds none. Until the driver suspends
+  # idle sessions, no running session can make room (design 6.4 step 3).
+  expect 200 "real driver: atOnce, helpdesk, session two, the last place" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: two" "${door}/growth/release-helper/whoami"
+  wait_state '.create_actor == 3' 2 || fail "real driver: atOnce: $(real_state '.create_actor') actors, not 3"
+  before=$(routed)
+  expect 503 "real driver: atOnce, helpdesk, session three, past atOnce" -D "${work}/head" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: three" "${door}/growth/release-helper/whoami"
+  echo "real driver: atOnce: retry-after '$(got_header retry-after)'"
+  grep -qF 'release-helper runs as many sessions as it may at once (3, its atOnce)' "${work}/body" ||
+    fail "real driver: atOnce: the 503 does not say the agent runs as many sessions as it may"
+  [[ "$(got_header retry-after)" == 30 ]] ||
+    fail "real driver: atOnce: Retry-After is '$(got_header retry-after)', not 30"
+  nothing_routed "${before}" "real driver: atOnce, past it"
+  sleep 0.3
+  [[ "$(real_state '.create_actor')" == 3 ]] ||
+    fail "real driver: atOnce: an actor was created past atOnce ($(real_state '.create_actor'))"
+  echo "-- real driver: a pod's token that lives over an hour, or is bound to no pod, gets 403"
+  # The token itself passes the door's filter (signature, issuer, audience,
+  # expiry); the driver reads its life and its binding from the claims the
+  # door hands over, and refuses with words a caller can act on.
+  before=$(routed)
+  long_pod=$(token "${work}/pod-key.pem" https://agents.tenir-door.svc "${issuer}" system:serviceaccount:support:helpdesk 7200)
+  expect 403 "real driver: token life, helpdesk, a token that lives two hours" \
+    -H "Authorization: Bearer ${long_pod}" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  grep -qF "the API server's token lives 7200 s from its issue, and the door takes one that lives at most 3600 s" "${work}/body" ||
+    fail "real driver: token life: the 403 for a two-hour token is not the driver's"
+  unbound_pod=$(token "${work}/pod-key.pem" https://agents.tenir-door.svc "${issuer}" system:serviceaccount:support:helpdesk 600 unbound)
+  expect 403 "real driver: token life, helpdesk, a token bound to no pod" \
+    -H "Authorization: Bearer ${unbound_pod}" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  grep -qF "the API server's token is bound to no pod" "${work}/body" ||
+    fail "real driver: token life: the 403 for a token bound to no pod is not the driver's"
+  nothing_routed "${before}" "real driver: token life"
+
+  expect 200 "real driver: atOnce, helpdesk, session one, its agent full" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  [[ "$(echoed '.headers["ate-target-actor"][0]')" == "${first_target}" ]] ||
+    fail "real driver: atOnce: session one reached $(echoed '.headers["ate-target-actor"][0]'), not ${first_target}"
 
   echo "-- real driver: a client without the door's certificate cannot ask"
   grpc_probe() {

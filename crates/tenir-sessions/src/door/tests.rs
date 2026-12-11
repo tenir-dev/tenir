@@ -252,8 +252,8 @@ fn caller_of(question: &CheckRequest) -> VerifiedCaller {
         .unwrap();
     let claims = claims.filter_metadata.get(CLAIMS_NAMESPACE);
     VerifiedCaller::from_door(DoorClaims {
-        pod: subject_of(claims, Issuer::ApiServer).unwrap(),
-        actor: subject_of(claims, Issuer::Substrate).unwrap(),
+        pod: token_of(claims, Issuer::ApiServer).unwrap(),
+        actor: token_of(claims, Issuer::Substrate).unwrap(),
     })
     .unwrap()
 }
@@ -264,26 +264,87 @@ fn string(s: &str) -> Value {
     }
 }
 
-/// The claims a token of `issuer` with subject `sub` gives, as the door's
-/// JWT filter hands them over: `sub` absent when `None`.
-fn claims(sub: Option<&str>, issuer: &str) -> Value {
-    let mut fields = std::collections::BTreeMap::from([
-        ("iss".to_owned(), string(issuer)),
+fn number(n: f64) -> Value {
+    Value {
+        kind: Some(ValueKind::NumberValue(n)),
+    }
+}
+
+fn object(fields: &[(&str, Value)]) -> Value {
+    Value {
+        kind: Some(ValueKind::StructValue(Struct {
+            fields: fields
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect(),
+        })),
+    }
+}
+
+/// When the tests' tokens were issued.
+const ISSUED: f64 = 1_796_949_610.0;
+
+/// A projected token's binding, as the API server writes it: namespace,
+/// node, pod and service account.
+fn bound_to_a_pod() -> Value {
+    let named = |name: &str, uid: &str| object(&[("name", string(name)), ("uid", string(uid))]);
+    object(&[
+        ("namespace", string("support")),
         (
-            "aud".to_owned(),
+            "node",
+            named("node-1", "646e7c5e-32d6-4d42-9dbd-e504e6cbe6b1"),
+        ),
+        (
+            "pod",
+            named("helpdesk-7d9f", "5e0bd49b-f040-43b0-99b7-22765a53f7f3"),
+        ),
+        (
+            "serviceaccount",
+            named("helpdesk", "14ee3fa4-a7e2-420f-9f9a-dbc4507c3798"),
+        ),
+    ])
+}
+
+/// The claims a token of `issuer` with subject `sub` gives, as the door's
+/// JWT filter hands them over, its numbers as doubles: `sub` absent when
+/// `None`; a pod's projected by the kubelet by default (one hour, bound to
+/// its pod), an actor's as the gateway mints it for Tenir's rule (900 s).
+fn claims(sub: Option<&str>, issuer: &str) -> Value {
+    let pod = !issuer.contains("ate-system");
+    let mut fields = vec![
+        ("iss", string(issuer)),
+        (
+            "aud",
             Value {
                 kind: Some(ValueKind::ListValue(prost_types::ListValue {
                     values: vec![string("https://agents.tenir-door.svc")],
                 })),
             },
         ),
-    ]);
+        ("iat", number(ISSUED)),
+        ("nbf", number(if pod { ISSUED } else { ISSUED - 300.0 })),
+        ("exp", number(ISSUED + if pod { 3600.0 } else { 900.0 })),
+    ];
+    if pod {
+        fields.push(("kubernetes.io", bound_to_a_pod()));
+    }
     if let Some(sub) = sub {
-        fields.insert("sub".to_owned(), string(sub));
+        fields.push(("sub", string(sub)));
     }
-    Value {
-        kind: Some(ValueKind::StructValue(Struct { fields })),
-    }
+    object(&fields)
+}
+
+/// [`claims`] of a pod's token, with `change` made to its fields.
+fn pod_claims_with(change: impl FnOnce(&mut Struct)) -> Value {
+    let mut value = claims(
+        Some(LISTED_POD),
+        "https://kubernetes.default.svc.cluster.local",
+    );
+    let Some(ValueKind::StructValue(fields)) = &mut value.kind else {
+        unreachable!()
+    };
+    change(fields);
+    value
 }
 
 /// Which claims the door hands over.
@@ -293,6 +354,8 @@ enum Claims<'a> {
     Both,
     Neither,
     PodWithoutSub,
+    /// These claims of a pod's token.
+    PodToken(Value),
 }
 
 /// A question as the door asks it, for `path` on `route`, with `headers`.
@@ -320,6 +383,9 @@ fn question(route: &str, path: &str, who: Claims<'_>, headers: &[(&str, &str)]) 
         Claims::Neither => {}
         Claims::PodWithoutSub => {
             keys.insert(POD_CLAIMS_KEY.to_owned(), claims(None, pod_issuer));
+        }
+        Claims::PodToken(value) => {
+            keys.insert(POD_CLAIMS_KEY.to_owned(), value);
         }
     }
     let mut all = std::collections::HashMap::from([
@@ -1319,4 +1385,305 @@ async fn stopping_the_server_s_task_stops_its_accept_and_reload_tasks() {
         TcpStream::connect(address).await.is_err(),
         "the port still accepts with no server"
     );
+}
+
+/// `notes` with `atOnce` of `at_once`, and `sessions.max` of 200.
+fn at_once(at_once: u32) -> DriverFile {
+    let mut f = notes_file();
+    f.settings.at_once = at_once;
+    read(&f)
+}
+
+/// The team's scenario account, which alone calls the candidate route.
+const SCENARIO_POD: &str = "system:serviceaccount:tenir-runs-growth:tenir-scenario";
+
+/// A candidate session `session` of `notes` on `v2`.
+fn candidate(session: &str) -> CheckRequest {
+    question(
+        "growth/notes/_candidate",
+        "/growth/notes/_candidate/v2/x",
+        Claims::Pod(SCENARIO_POD),
+        &[(SESSION_HEADER, session)],
+    )
+}
+
+/// What a caller reads when `notes` runs `n` sessions, its `atOnce`.
+fn at_once_words(n: u32) -> String {
+    format!(
+        "notes runs as many sessions as it may at once ({n}, its atOnce): a new session is refused until one of its sessions ends; try again later\n"
+    )
+}
+
+#[tokio::test]
+async fn the_at_once_th_session_is_made_and_the_next_is_503_with_retry_after_and_no_actor() {
+    let r = rig_with(at_once(2)).await;
+    for s in ["one", "two"] {
+        let answer = r.ask(serving("x", Claims::Pod(LISTED_POD), Some(s))).await;
+        assert!(target(&answer).is_some(), "{s}: {answer:?}");
+    }
+    assert_eq!(r.fake.count("CreateActor"), 2);
+    let (status, body, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("three")))
+            .await,
+    );
+    assert_eq!((status, retry.as_deref()), (503, Some("30")));
+    assert_eq!(body, at_once_words(2));
+    // Another listed caller's new session too: the bound is the agent's.
+    let (status, body, _) = refusal(
+        &r.ask(serving("x", Claims::Actor(LISTED_ACTOR), Some("one")))
+            .await,
+    );
+    assert_eq!((status, body), (503, at_once_words(2)));
+    assert_eq!(
+        r.fake.count("CreateActor"),
+        2,
+        "no actor for a refused session"
+    );
+}
+
+#[tokio::test]
+async fn a_session_that_exists_answers_while_its_agent_runs_all_it_may() {
+    let r = rig_with(at_once(1)).await;
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let actor = r.actor_of(&q);
+    assert!(target(&r.ask(q).await).is_some());
+    assert_eq!(
+        refusal(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
+                .await
+        )
+        .0,
+        503
+    );
+    // From memory.
+    let again = r
+        .ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+        .await;
+    assert_eq!(target(&again), Some(format!("growth/{actor}")));
+    // And found by a server that does not hold it in memory, as after a
+    // restart of the server.
+    let fresh = Door::new(r.driver.clone(), Arc::new(Fixed::of([at_once(1)])));
+    let found = fresh
+        .decide(&serving("x", Claims::Pod(LISTED_POD), Some("one")))
+        .await;
+    assert_eq!(found, Decision::Allowed { actor });
+    assert_eq!(r.fake.count("CreateActor"), 1);
+}
+
+#[tokio::test]
+async fn candidate_sessions_take_room_from_at_once_and_a_delete_gives_it_back() {
+    let r = rig_with(at_once(2)).await;
+    let p = target(&r.ask(candidate("p")).await).unwrap();
+    assert!(
+        target(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+                .await
+        )
+        .is_some()
+    );
+    // Both kinds are refused now.
+    let (status, body, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
+            .await,
+    );
+    assert_eq!(
+        (status, body.as_str(), retry.as_deref()),
+        (503, at_once_words(2).as_str(), Some("30"))
+    );
+    assert_eq!(refusal(&r.ask(candidate("q")).await).0, 503);
+    assert_eq!(r.fake.count("CreateActor"), 2);
+    // The driver's own delete of the candidate gives its place back.
+    let p = p.strip_prefix("growth/").unwrap();
+    assert_eq!(
+        r.driver.delete_candidate(&at_once(2), p).await.unwrap(),
+        crate::driver::Deleted::Now
+    );
+    assert!(
+        target(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
+                .await
+        )
+        .is_some()
+    );
+    assert_eq!(r.fake.count("CreateActor"), 3);
+}
+
+#[tokio::test]
+async fn two_new_sessions_that_race_for_the_last_place_make_one_actor() {
+    let r = rig_with(at_once(2)).await;
+    assert!(
+        target(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+                .await
+        )
+        .is_some()
+    );
+    r.fake.delay("CreateActor", Duration::from_millis(300));
+    let channel = r.channel().await;
+    let asks = [
+        serving("x", Claims::Pod(LISTED_POD), Some("a")),
+        serving("x", Claims::Actor(LISTED_ACTOR), Some("b")),
+    ]
+    .map(|q| {
+        let mut client = AuthorizationClient::new(channel.clone());
+        async move { client.check(q).await.unwrap().into_inner() }
+    });
+    let answers = futures::future::join_all(asks).await;
+    let allowed = answers.iter().filter(|a| target(a).is_some()).count();
+    assert_eq!(allowed, 1, "{answers:?}");
+    let refused: Vec<_> = answers
+        .iter()
+        .filter(|a| target(a).is_none())
+        .map(refusal)
+        .collect();
+    assert_eq!(refused[0].0, 503, "{refused:?}");
+    assert_eq!(refused[0].2.as_deref(), Some("30"));
+    assert_eq!(r.fake.count("CreateActor"), 2);
+}
+
+#[tokio::test]
+async fn a_pod_s_token_that_lives_too_long_or_names_no_pod_is_refused_and_the_kubelet_s_passes() {
+    let r = rig().await;
+    let ask = |who: Claims<'static>| serving("x", who, Some("s1"));
+    // The kubelet's default projected token: one hour, bound to its pod.
+    assert!(target(&r.ask(ask(Claims::Pod(LISTED_POD))).await).is_some());
+    let refused = |value| {
+        let q = ask(Claims::PodToken(value));
+        async { refusal(&r.ask(q).await) }
+    };
+    // Over an hour.
+    let (status, body, retry) = refused(pod_claims_with(|f| {
+        f.fields.insert("exp".to_owned(), number(ISSUED + 3601.0));
+    }))
+    .await;
+    assert_eq!((status, retry), (403, None));
+    assert_eq!(
+        body,
+        "the API server's token lives 3601 s from its issue, and the door takes one that lives at most 3600 s: mount a projected service account token for the door's audience in the calling pod, with the default life (expirationSeconds 3600 or less)\n"
+    );
+    // Bound to no pod: no kubernetes.io, or a binding without a pod.
+    for change in [
+        Box::new(|f: &mut Struct| {
+            f.fields.remove("kubernetes.io");
+        }) as Box<dyn FnOnce(&mut Struct)>,
+        Box::new(|f: &mut Struct| {
+            f.fields.insert(
+                "kubernetes.io".to_owned(),
+                object(&[("namespace", string("support"))]),
+            );
+        }),
+        Box::new(|f: &mut Struct| {
+            f.fields.insert(
+                "kubernetes.io".to_owned(),
+                object(&[("pod", object(&[("name", string("helpdesk-7d9f"))]))]),
+            );
+        }),
+    ] {
+        let (status, body, _) = refused(pod_claims_with(change)).await;
+        assert_eq!(status, 403);
+        assert!(body.contains("bound to no pod"), "{body}");
+        assert!(body.contains("projected service account token"), "{body}");
+    }
+    // No iat, or an exp that is not a number.
+    for change in [
+        Box::new(|f: &mut Struct| {
+            f.fields.remove("iat");
+        }) as Box<dyn FnOnce(&mut Struct)>,
+        Box::new(|f: &mut Struct| {
+            f.fields.insert("exp".to_owned(), string("later"));
+        }),
+    ] {
+        let (status, body, _) = refused(pod_claims_with(change)).await;
+        assert_eq!(status, 403);
+        assert!(body.contains("(iat and exp)"), "{body}");
+    }
+    assert_eq!(
+        r.fake.count("CreateActor"),
+        1,
+        "a refused token opens nothing"
+    );
+}
+
+/// `notes` on its serving route, for a listed pod in session `session`,
+/// with the door's request id `id`.
+fn with_id(session: &str, id: &str) -> CheckRequest {
+    question(
+        "growth/notes",
+        "/growth/notes/x",
+        Claims::Pod(LISTED_POD),
+        &[(SESSION_HEADER, session), (REQUEST_ID_HEADER, id)],
+    )
+}
+
+#[tokio::test]
+async fn a_fault_and_a_try_later_say_a_fixed_sentence_with_the_request_id_and_no_cause() {
+    let r = rig().await;
+    // A fault of Substrate's answer: 500. The driver's client does not try
+    // a fault again, so one call fails.
+    r.fake.fail(
+        "GetActor",
+        Code::Internal,
+        "secret-internal-text of Agent Substrate",
+        1,
+    );
+    let (status, body, retry) = refusal(&r.ask(with_id("s1", "req-fault-1")).await);
+    assert_eq!((status, retry), (500, None));
+    assert_eq!(
+        body,
+        "growth's session driver could not answer this request; the driver's log has the cause under the request id req-fault-1\n"
+    );
+    // With no id from the door, the sentence names none; the cause is kept
+    // for the log, and only there.
+    r.fake.fail("GetActor", Code::Internal, "secret", 1);
+    let decided = r
+        .door
+        .decide(&question(
+            "growth/notes",
+            "/growth/notes/x",
+            Claims::Pod(LISTED_POD),
+            &[(SESSION_HEADER, "s1"), (REQUEST_ID_HEADER, "")],
+        ))
+        .await;
+    let Decision::Refused(refused) = decided else {
+        panic!("{decided:?}")
+    };
+    assert_eq!(
+        refused.body,
+        "growth's session driver could not answer this request; the driver's log has the cause"
+    );
+    let (kind, cause) = refused.cause.unwrap();
+    assert_eq!(kind, Sentence::Fault);
+    assert!(cause.contains("secret"), "{cause}");
+    // Substrate busy, every try: 503 with Retry-After.
+    r.fake.fail(
+        "GetActor",
+        Code::Unavailable,
+        "secret-busy-text of Agent Substrate",
+        100,
+    );
+    let (status, body, retry) = refusal(&r.ask(with_id("s1", "req-later-1")).await);
+    assert_eq!((status, retry.as_deref()), (503, Some("2")));
+    assert_eq!(
+        body,
+        "growth's session driver cannot answer now: try again later; the driver's log has the cause under the request id req-later-1\n"
+    );
+    r.fake.take_refusals();
+}
+
+#[tokio::test]
+async fn a_version_substrate_refuses_says_a_fixed_sentence_without_substrate_s_text() {
+    let r = rig().await;
+    r.fake.fail(
+        "CreateActorTemplate",
+        Code::InvalidArgument,
+        "secret-template-text of Agent Substrate",
+        10,
+    );
+    let (status, body, retry) = refusal(&r.ask(with_id("s1", "req-unusable-1")).await);
+    assert_eq!((status, retry), (503, None));
+    assert_eq!(
+        body,
+        "the version this agent gives new sessions cannot be used now, and its owner sees why in the agent's events; the driver's log has the cause under the request id req-unusable-1\n"
+    );
+    r.fake.take_refusals();
 }

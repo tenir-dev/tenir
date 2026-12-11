@@ -40,8 +40,9 @@ use crate::wrap::{JOB_LABEL, WrapJob, job as wrap_job, result as wrap_result};
 
 /// The label that ties a Job to the declaration's pull request.
 pub const DECLARATION_LABEL: &str = "tenir.dev/declaration";
-/// Where every trial's task, gateway and workspace go.
-pub const TRIAL_ATESPACE: &str = "tenir-trial";
+/// Where every trial's task, gateway and workspace go: one of the atespaces
+/// Tenir names itself ([`tenir_record::actor::TENIR_ATESPACES`]).
+pub const TRIAL_ATESPACE: &str = tenir_record::actor::TRIAL_ATESPACE;
 /// A run's task is the template's name and a run id of 20 characters.
 const MAX_TRIAL_NAME: usize = 42;
 

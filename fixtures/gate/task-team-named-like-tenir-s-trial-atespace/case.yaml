@@ -1,0 +1,11 @@
+# The rule of agent-team-named-like-tenir-s-trial-atespace is for agents
+# alone: a team named tenir-trial gets no atespace for its tasks, whose runs
+# go to the team's namespace, so its task is judged as any team's: here, as a
+# new team's task against the base's charter, which ops and the team approve.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: allocations, people", outcome: needs, from: [ops], why: "only ops change the charter" }
+  - { change: workload tenir-trial/digest-bot declared, outcome: needs, why: "tenir-trial is not a team in the charter" }
