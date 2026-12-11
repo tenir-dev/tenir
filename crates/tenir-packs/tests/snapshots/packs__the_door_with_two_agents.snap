@@ -125,7 +125,7 @@ data:
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       connect_timeout: 2s
       load_assignment:
-        cluster_name: routes-eea24e9b78878571de40e66b2b2417a61c2fe6a15448d286be913b38a52a83d2
+        cluster_name: routes-05d0694d731be22a6a9723bf5328771b2ae0c5f0673707ce33ea6665e2aa55de
         endpoints:
         - lb_endpoints:
           - endpoint:
@@ -133,7 +133,7 @@ data:
                 socket_address:
                   address: "127.0.0.1"
                   port_value: 8081
-      name: routes-eea24e9b78878571de40e66b2b2417a61c2fe6a15448d286be913b38a52a83d2
+      name: routes-05d0694d731be22a6a9723bf5328771b2ae0c5f0673707ce33ea6665e2aa55de
       type: STATIC
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       cluster_type:
@@ -204,7 +204,7 @@ data:
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       circuit_breakers:
         thresholds:
-        - max_connections: 64
+        - max_connections: 128
           max_pending_requests: 32
           max_requests: 32
           max_retries: 0
@@ -251,6 +251,18 @@ data:
             idle_timeout: 10s
           explicit_http_config:
             http_protocol_options: {}
+          http_filters:
+          - name: strip_agent_door_headers
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+              mutations:
+                response_mutations:
+                - remove_on_match:
+                    key_matcher:
+                      prefix: tenir-door-
+          - name: envoy.filters.http.upstream_codec
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.upstream_codec.v3.UpstreamCodec
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       cluster_type:
         name: envoy.clusters.dns
@@ -320,7 +332,7 @@ data:
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       circuit_breakers:
         thresholds:
-        - max_connections: 160
+        - max_connections: 320
           max_pending_requests: 80
           max_requests: 80
           max_retries: 0
@@ -367,7 +379,19 @@ data:
             idle_timeout: 10s
           explicit_http_config:
             http_protocol_options: {}
-    version_info: eea24e9b78878571de40e66b2b2417a61c2fe6a15448d286be913b38a52a83d2
+          http_filters:
+          - name: strip_agent_door_headers
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+              mutations:
+                response_mutations:
+                - remove_on_match:
+                    key_matcher:
+                      prefix: tenir-door-
+          - name: envoy.filters.http.upstream_codec
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.upstream_codec.v3.UpstreamCodec
+    version_info: 05d0694d731be22a6a9723bf5328771b2ae0c5f0673707ce33ea6665e2aa55de
   lds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.listener.v3.Listener
@@ -469,6 +493,37 @@ data:
                   - remove_on_match:
                       key_matcher:
                         prefix: x-envoy-
+            - name: drop_foreign_door_headers
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.common.matching.v3.ExtensionWithMatcher
+                extension_config:
+                  name: drop_foreign_door_headers
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+                    mutations:
+                      response_mutations:
+                      - remove_on_match:
+                          key_matcher:
+                            prefix: tenir-door-
+                xds_matcher:
+                  matcher_list:
+                    matchers:
+                    - on_match:
+                        action:
+                          name: skip
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.extensions.filters.common.matcher.action.v3.SkipFilter
+                      predicate:
+                        not_matcher:
+                          single_predicate:
+                            input:
+                              name: tenir-door-foreign
+                              typed_config:
+                                "@type": type.googleapis.com/envoy.type.matcher.v3.HttpResponseHeaderMatchInput
+                                header_name: tenir-door-foreign
+                            value_match:
+                              safe_regex:
+                                regex: .*
             - name: drop_driver_location
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.common.matching.v3.ExtensionWithMatcher
@@ -590,6 +645,37 @@ data:
                   code: ServiceUnavailable
                 transport_api_version: V3
                 validate_mutations: true
+            - name: mark_foreign_answers
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.common.matching.v3.ExtensionWithMatcher
+                extension_config:
+                  name: mark_foreign_answers
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+                    mutations:
+                      response_mutations:
+                      - append:
+                          append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                          header:
+                            key: tenir-door-foreign
+                            value: "1"
+                xds_matcher:
+                  matcher_list:
+                    matchers:
+                    - on_match:
+                        action:
+                          name: skip
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.extensions.filters.common.matcher.action.v3.SkipFilter
+                      predicate:
+                        single_predicate:
+                          input:
+                            name: tenir-door-refusal
+                            typed_config:
+                              "@type": type.googleapis.com/envoy.type.matcher.v3.HttpResponseHeaderMatchInput
+                              header_name: tenir-door-refusal
+                          value_match:
+                            exact: team-full
             - name: hold_to_team
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC
@@ -629,7 +715,20 @@ data:
                   header:
                     key: tenir-door-driver-redirect
                     value: driver
+                - append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                  header:
+                    key: tenir-door-foreign
+                    value: "1"
                 status_code: 403
+              - filter:
+                  response_flag_filter:
+                    flags:
+                    - UAEX
+                headers_to_add:
+                - append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                  header:
+                    key: tenir-door-foreign
+                    value: "1"
               - body:
                   inline_string: |
                     this team's agents hold as many requests as the door lets one team hold; try again later
@@ -738,7 +837,7 @@ data:
                     append_action: OVERWRITE_IF_EXISTS_OR_ADD
                     header:
                       key: tenir-door-status
-                      value: eea24e9b78878571de40e66b2b2417a61c2fe6a15448d286be913b38a52a83d2
+                      value: 05d0694d731be22a6a9723bf5328771b2ae0c5f0673707ce33ea6665e2aa55de
             http_filters:
             - name: envoy.filters.http.router
               typed_config:
@@ -755,7 +854,7 @@ data:
             stat_prefix: status
       ignore_global_conn_limit: true
       name: status
-    version_info: eea24e9b78878571de40e66b2b2417a61c2fe6a15448d286be913b38a52a83d2
+    version_info: 05d0694d731be22a6a9723bf5328771b2ae0c5f0673707ce33ea6665e2aa55de
   rds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
@@ -773,10 +872,10 @@ data:
             headers:
             - name: tenir-door-status
               string_match:
-                exact: eea24e9b78878571de40e66b2b2417a61c2fe6a15448d286be913b38a52a83d2
-            path: /routes/eea24e9b78878571de40e66b2b2417a61c2fe6a15448d286be913b38a52a83d2
+                exact: 05d0694d731be22a6a9723bf5328771b2ae0c5f0673707ce33ea6665e2aa55de
+            path: /routes/05d0694d731be22a6a9723bf5328771b2ae0c5f0673707ce33ea6665e2aa55de
           route:
-            cluster: routes-eea24e9b78878571de40e66b2b2417a61c2fe6a15448d286be913b38a52a83d2
+            cluster: routes-05d0694d731be22a6a9723bf5328771b2ae0c5f0673707ce33ea6665e2aa55de
             prefix_rewrite: /ready
             timeout: 5s
           typed_per_filter_config:
@@ -1170,9 +1269,9 @@ data:
           typed_per_filter_config:
             hold_to_team:
               "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
-    version_info: eea24e9b78878571de40e66b2b2417a61c2fe6a15448d286be913b38a52a83d2
+    version_info: 05d0694d731be22a6a9723bf5328771b2ae0c5f0673707ce33ea6665e2aa55de
   routes-version: |
-    eea24e9b78878571de40e66b2b2417a61c2fe6a15448d286be913b38a52a83d2
+    05d0694d731be22a6a9723bf5328771b2ae0c5f0673707ce33ea6665e2aa55de
   sds-client.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
@@ -1246,7 +1345,7 @@ spec:
         - --log-level
         - info
         - --concurrency
-        - "1"
+        - "2"
         image: ghcr.io/agent-substrate/substrate/envoy-dataplane:v1.0.1@sha256:6f59332e4e45da4b1600cf1f0c2104c595d875b661be86b4b8c5b16603ad8191
         lifecycle:
           preStop:

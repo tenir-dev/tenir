@@ -128,8 +128,9 @@
 //!   sheds new requests and connections at [`SHED_AT`] of its memory limit,
 //!   while its readiness and status listeners go on answering
 //!   (`overload_manager`).
-//! - Envoy runs [`WORKERS`] worker thread, whatever the node's size, so that
-//!   its connection pools and its memory do not grow with the node's cores.
+//! - Envoy runs [`WORKERS`] worker threads, whatever the node's size, so
+//!   that its connection pools and its memory do not grow with the node's
+//!   cores.
 //! - No `x-envoy-*` header reaches a caller, whoever set it ([`ENVOY_PREFIX`]).
 //!
 //! What they do not stop:
@@ -139,6 +140,11 @@
 //!   token cache.
 //! - Many callers of one team together filling that team's budget for each
 //!   other.
+//! - A pod with no token that reconnects in a loop. Each of its connections
+//!   costs the door a TLS handshake on one of its [`WORKERS`] workers before
+//!   any token is read, and those handshakes slow every team's requests on
+//!   the same workers. Network policy, which says who reaches the port,
+//!   bounds who can.
 //! - Connections that take every connection a pod has, for every team, up to
 //!   [`MAX_CONNECTIONS`]. No token is needed: any pod that reaches the door's
 //!   port can open them, and each one that sends a request a minute, refused
@@ -268,11 +274,13 @@ pub const TEAM_FULL_BODY: &str =
 /// The header that names the kind of a refusal the door makes itself, so
 /// that a caller tells it from a driver's answer, an agent's, or Envoy's 503
 /// when no replica serves, without reading the body. Its name begins with
-/// `tenir-door-`, which the door drops from every caller's request
-/// ([`CALLER_PREFIXES`]), so a caller cannot send it on to an agent; the
-/// door removes no header of that name from an answer. An agent's own
-/// answer could still carry it: what tells the door's refusal is the
-/// header with a 503 that came from no agent.
+/// [`DOOR_PREFIX`], which the door drops from every caller's request
+/// ([`CALLER_PREFIXES`]), from every agent's answer (`team_router_cluster`)
+/// and from all that a driver adds to an answer or to its refusal
+/// ([`mark_foreign_filter`]): only the door's own refusal carries it. One
+/// limit: a team's driver that adds headers to its answer for a request it
+/// allows can take the header off the door's refusal of that same request,
+/// or change its value; it cannot put it on any other answer.
 pub const REFUSAL_HEADER: &str = "tenir-door-refusal";
 /// [`REFUSAL_HEADER`]'s value when a team's budget towards the router is
 /// full.
@@ -346,12 +354,23 @@ pub const SHRINK_AT: f64 = 0.90;
 /// (<https://www.envoyproxy.io/docs/envoy/v1.39.5/operations/cli>), and each
 /// worker has its own connection pools towards the router: on a node of 64
 /// cores the door's connections, and its memory, would be 64 workers' worth.
-/// The pod requests 100m of CPU, a tenth of a core, and one worker fits it.
-/// One worker also keeps each team's budget exact: Envoy counts the
-/// thresholds across workers, and one worker leaves no race between them.
-/// Agent Substrate's own Envoys (its router and egress gateway, v1.0.1) set
-/// no `--concurrency`, and run one worker per hardware thread.
-pub const WORKERS: u32 = 1;
+/// Every caller's TLS handshake, token check and proxied byte runs on a
+/// worker, so the door runs two: one worker would make every team's
+/// handshakes and requests share one core, where Envoy's default lets them
+/// use any free core of the node. The number is pinned, so that the door's
+/// connection pools and memory do not follow the node's cores. The pod's
+/// 100m of CPU is a request, what the pod is promised, not a limit: the pod
+/// has none, and its two workers may use two cores when the node has them
+/// free.
+///
+/// Envoy counts each team's thresholds across its workers, and "since the
+/// implementation is eventually consistent, races between threads may allow
+/// limits to be potentially exceeded"
+/// (<https://www.envoyproxy.io/docs/envoy/v1.39.5/intro/arch_overview/upstream/circuit_breaking>):
+/// two requests of one team that arrive on two workers at the same instant
+/// may take one place past the budget. Requests on one caller's connection
+/// are on one worker, and are held to the budget exactly.
+pub const WORKERS: u32 = 2;
 /// How long a team's connection to the router stays open with no request on
 /// it (`idle_timeout` of the cluster's `HttpProtocolOptions`, one hour by
 /// default in Envoy:
@@ -424,7 +443,12 @@ pub const CALLER_ADDRESS: &[&str] = &[
 /// door: Agent Substrate's (`ate-`, the target among them), Envoy's own
 /// (`x-envoy-`: a timeout, a retry, an original path) and the door's own
 /// (`tenir-door-`: the route's mark and the status listener's).
-pub const CALLER_PREFIXES: &[&str] = &["ate-", ENVOY_PREFIX, "tenir-door-"];
+pub const CALLER_PREFIXES: &[&str] = &["ate-", ENVOY_PREFIX, DOOR_PREFIX];
+/// The door's own headers: the route's mark, the status listener's, and the
+/// refusal's ([`REFUSAL_HEADER`]). The door drops them from a caller's
+/// request, from an agent's answer (`team_router_cluster`), and from what a
+/// driver adds to an answer or to its refusal ([`mark_foreign_filter`]).
+pub const DOOR_PREFIX: &str = "tenir-door-";
 /// Envoy's own headers, which the door drops from a caller's request and
 /// from every answer to a caller, whoever set them: Agent Substrate's router
 /// is an Envoy too, and its `x-envoy-upstream-service-time` would tell a
@@ -613,6 +637,14 @@ const REGEX_PROGRAM_SIZE: u32 = 1000;
 
 /// The filters of the listener, by the names the routes use.
 const STRIP_FILTER: &str = "strip_caller_headers";
+const DROP_FOREIGN_FILTER: &str = "drop_foreign_door_headers";
+const MARK_FOREIGN_FILTER: &str = "mark_foreign_answers";
+/// The filter of each team's cluster towards the router that drops every
+/// [`DOOR_PREFIX`] header from the agent's answer.
+const AGENT_STRIP_FILTER: &str = "strip_agent_door_headers";
+/// The mark of every answer that is not the door's own refusal for a full
+/// budget ([`mark_foreign_filter`]); [`drop_foreign_filter`] removes it.
+const FOREIGN_MARK: &str = "tenir-door-foreign";
 const DROP_LOCATION_FILTER: &str = "drop_driver_location";
 const TEAM_FILTER: &str = "hold_to_team";
 /// The header that marks a driver's redirect the door made a refusal, for
@@ -1138,6 +1170,7 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
                 },
             },
         }),
+        drop_foreign_filter(),
         drop_location_filter(),
         json!({
             "name": "envoy.filters.http.jwt_authn",
@@ -1222,6 +1255,7 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
             },
         }));
     }
+    filters.push(mark_foreign_filter());
     // The driver's answer is held to the route's own team. With no policy
     // the filter refuses every request, so a route that does not open it
     // passes nothing on.
@@ -1368,27 +1402,43 @@ fn driver_redirect_to_refusal() -> Value {
             status("LE", 399, "highest"),
         ] } },
         "status_code": 403,
-        "headers_to_add": [{
-            "header": { "key": DRIVER_REDIRECT_MARK, "value": "driver" },
-            "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
-        }],
+        "headers_to_add": [
+            {
+                "header": { "key": DRIVER_REDIRECT_MARK, "value": "driver" },
+                "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+            },
+            foreign_mark(),
+        ],
     })
 }
 
+/// [`FOREIGN_MARK`], as a local reply's mapper or a filter adds it.
+fn foreign_mark() -> Value {
+    json!({ "header": { "key": FOREIGN_MARK, "value": "1" }, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD" })
+}
+
 /// The connection manager's mapping of the door's own replies, in order:
-/// a driver's redirect becomes a refusal ([`driver_redirect_to_refusal`]),
-/// and a request refused because its team's budget towards the router is
-/// full (response flag `UO`, upstream overflow) gets [`TEAM_FULL_BODY`],
+/// a driver's redirect becomes a refusal ([`driver_redirect_to_refusal`]);
+/// every other refusal of a driver's (response flag `UAEX`) gets
+/// [`FOREIGN_MARK`], as the redirect does, so that [`drop_foreign_filter`]
+/// removes every [`DOOR_PREFIX`] header the driver set on it: Envoy sets a
+/// refusal's headers from the driver's answer before it maps the reply; and
+/// a request refused because its team's budget towards the router is full
+/// (response flag `UO`, upstream overflow) gets [`TEAM_FULL_BODY`],
 /// [`REFUSAL_HEADER`] and `retry-after` with Envoy's own 503
 /// (`team_router_cluster`). Envoy applies the first mapper that matches, and
-/// the two match no reply in common: a driver's answer has the flag `UAEX`,
-/// and `UO` comes only from a team's budget, since the door's routes go
-/// only to the teams' clusters towards the router. Every other local reply
-/// is as Envoy makes it.
+/// the driver's and the budget's match no reply in common: a driver's answer
+/// has the flag `UAEX`, and `UO` comes only from a team's budget, since the
+/// door's routes go only to the teams' clusters towards the router. Every
+/// other local reply is as Envoy makes it.
 fn local_replies() -> Value {
     let add = |key: &str, value: &str| json!({ "header": { "key": key, "value": value }, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD" });
     json!({ "mappers": [
         driver_redirect_to_refusal(),
+        {
+            "filter": { "response_flag_filter": { "flags": ["UAEX"] } },
+            "headers_to_add": [foreign_mark()],
+        },
         {
             "filter": { "response_flag_filter": { "flags": ["UO"] } },
             "body": { "inline_string": TEAM_FULL_BODY },
@@ -1404,8 +1454,8 @@ fn local_replies() -> Value {
 /// redirect that [`driver_redirect_to_refusal`] made a 403. It runs on an
 /// answer that carries the mark and skips every other, by a matcher on the
 /// response's headers: Envoy's mapping of local replies can add a header and
-/// cannot remove one. An agent that sets the mark on its own answer loses
-/// that answer's `location` and nothing else.
+/// cannot remove one. No agent's answer carries the mark: its team's cluster
+/// towards the router drops every [`DOOR_PREFIX`] header from it.
 fn drop_location_filter() -> Value {
     json!({
         "name": DROP_LOCATION_FILTER,
@@ -1441,6 +1491,80 @@ fn drop_location_filter() -> Value {
             }] } },
         },
     })
+}
+
+/// An answer's header, as a matcher reads it.
+fn answer_header(header: &str) -> Value {
+    json!({
+        "name": header,
+        "typed_config": {
+            "@type": format!("{TYPE_URL}/envoy.type.matcher.v3.HttpResponseHeaderMatchInput"),
+            "header_name": header,
+        },
+    })
+}
+
+/// A filter that makes `mutations` on an answer, and skips every answer that
+/// `skip` matches.
+fn answer_mutation_unless(name: &str, mutations: Value, skip: Value) -> Value {
+    json!({
+        "name": name,
+        "typed_config": {
+            "@type": format!("{TYPE_URL}/envoy.extensions.common.matching.v3.ExtensionWithMatcher"),
+            "extension_config": {
+                "name": name,
+                "typed_config": {
+                    "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation"),
+                    "mutations": { "response_mutations": mutations },
+                },
+            },
+            "xds_matcher": { "matcher_list": { "matchers": [{
+                "predicate": skip,
+                "on_match": { "action": {
+                    "name": "skip",
+                    "typed_config": {
+                        "@type": format!("{TYPE_URL}/envoy.extensions.filters.common.matcher.action.v3.SkipFilter"),
+                    },
+                } },
+            }] } },
+        },
+    })
+}
+
+/// The filter that marks, with [`FOREIGN_MARK`], every answer but the door's
+/// own refusal for a full budget. It comes after the drivers' filters, so it
+/// sees an answer before they add the driver's headers to it, and what it
+/// sees with [`REFUSAL_HEADER`] at [`REFUSAL_TEAM_FULL`] is the door's own
+/// refusal alone: an agent's answer lost its [`DOOR_PREFIX`] headers in its
+/// team's cluster (`team_router_cluster`), and a driver's refusal carries the
+/// mark already ([`local_replies`]). A driver's answer can add headers to
+/// an answer and cannot remove one, so the mark stays on every answer it
+/// was put on, and [`drop_foreign_filter`] then removes every
+/// [`DOOR_PREFIX`] header from it, the driver's too.
+fn mark_foreign_filter() -> Value {
+    answer_mutation_unless(
+        MARK_FOREIGN_FILTER,
+        json!([{ "append": foreign_mark() }]),
+        json!({ "single_predicate": {
+            "input": answer_header(REFUSAL_HEADER),
+            "value_match": { "exact": REFUSAL_TEAM_FULL },
+        } }),
+    )
+}
+
+/// The filter that removes every [`DOOR_PREFIX`] header from an answer that
+/// carries [`FOREIGN_MARK`], with any value, the mark among them; it skips
+/// an answer without it, which is the door's own refusal for a full budget.
+/// It comes before the drivers' filters, so it sees what a driver added.
+fn drop_foreign_filter() -> Value {
+    answer_mutation_unless(
+        DROP_FOREIGN_FILTER,
+        json!([{ "remove_on_match": { "key_matcher": { "prefix": DOOR_PREFIX } } }]),
+        json!({ "not_matcher": { "single_predicate": {
+            "input": answer_header(FOREIGN_MARK),
+            "value_match": { "safe_regex": { "regex": ".*" } },
+        } } }),
+    )
 }
 
 /// The router filter. It adds no `x-envoy-*` header of its own to what it
@@ -1772,6 +1896,14 @@ fn router_cluster(team: &Name) -> String {
 /// left. The cluster buffers at most [`BUFFER_LIMIT_BYTES`] of an answer
 /// for each connection before it waits for the caller to read it.
 ///
+/// Among the cluster's upstream filters, which see what the router sends
+/// back and not the door's own replies, the first drops every
+/// [`DOOR_PREFIX`] header from the agent's answer, so that no agent forges
+/// [`REFUSAL_HEADER`]: Envoy makes the refusal for a full budget in the
+/// connection manager's router filter, when the pool refuses the request
+/// (`UpstreamRequest::onPoolFailure`), and no upstream filter sees it. The
+/// last upstream filter must be `upstream_codec`.
+///
 /// A new agent of the team, or a change of an agent's `atOnce` or
 /// `sessions.max`, changes the team's budget and so this cluster, and no
 /// other. Envoy warms the new one beside the old: "For updated clusters, the
@@ -1789,8 +1921,25 @@ fn team_router_cluster(team: &Name, budget: u32, router: &str) -> Value {
         "max_retries": 0,
         "track_remaining": true,
     }] });
-    cluster["typed_extension_protocol_options"]["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
-        ["common_http_protocol_options"] = json!({ "idle_timeout": ROUTER_IDLE_CONNECTION });
+    let options = &mut cluster["typed_extension_protocol_options"]["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"];
+    options["common_http_protocol_options"] = json!({ "idle_timeout": ROUTER_IDLE_CONNECTION });
+    options["http_filters"] = json!([
+        {
+            "name": AGENT_STRIP_FILTER,
+            "typed_config": {
+                "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation"),
+                "mutations": { "response_mutations": [
+                    { "remove_on_match": { "key_matcher": { "prefix": DOOR_PREFIX } } },
+                ] },
+            },
+        },
+        {
+            "name": "envoy.filters.http.upstream_codec",
+            "typed_config": {
+                "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.upstream_codec.v3.UpstreamCodec"),
+            },
+        },
+    ]);
     cluster["per_connection_buffer_limit_bytes"] = json!(BUFFER_LIMIT_BYTES);
     cluster
 }
@@ -2445,14 +2594,16 @@ mod tests {
             order,
             [
                 STRIP_FILTER,
+                DROP_FOREIGN_FILTER,
                 DROP_LOCATION_FILTER,
                 "envoy.filters.http.jwt_authn",
                 "ext_authz_claims",
                 "ext_authz_growth",
+                MARK_FOREIGN_FILTER,
                 TEAM_FILTER,
                 "envoy.filters.http.router"
             ],
-            "the caller's headers go, a driver's redirect loses its location, the token is checked, the driver is asked, its answer is held to the team, then the router"
+            "the caller's headers go, a driver's redirect loses its location, the token is checked, the driver is asked, its answer is held to the team, then the router; an answer is marked before a driver adds to it, and loses the door's headers after"
         );
         for team in ["claims", "growth"] {
             let filter = named(&filters, &format!("ext_authz_{team}"));
@@ -2961,8 +3112,8 @@ mod tests {
             .clone();
         assert_eq!(
             mappers.len(),
-            2,
-            "a driver's redirect, a full team's budget, and every other local reply as it was"
+            3,
+            "a driver's redirect, a driver's other refusals, a full team's budget, and every other local reply as it was"
         );
         let mapper = &mappers[0];
         assert_eq!(
@@ -3356,13 +3507,13 @@ mod tests {
                 cluster["circuit_breakers"],
                 serde_json::json!({ "thresholds": [{
                     "priority": "DEFAULT",
-                    "max_connections": 2 * budget,
+                    "max_connections": 2 * WORKERS * budget,
                     "max_pending_requests": budget,
                     "max_requests": budget,
                     "max_retries": 0,
                     "track_remaining": true,
                 }] }),
-                "{team}: the connections never bind, with one worker"
+                "{team}: the connections never bind, on either worker"
             );
             assert_eq!(cluster["per_connection_buffer_limit_bytes"], 32768);
             assert_eq!(
@@ -3372,9 +3523,9 @@ mod tests {
                 "{team}: an idle connection to the router is not held for an hour"
             );
         }
-        assert_eq!(WORKERS, 1);
-        assert_eq!(router_connections(32), 64);
-        assert_eq!(router_connections(TEAM_BUDGET_CEILING), 2048);
+        assert_eq!(WORKERS, 2);
+        assert_eq!(router_connections(32), 128);
+        assert_eq!(router_connections(TEAM_BUDGET_CEILING), 4096);
         // Every route of a team's agents, the candidate's too, goes to the
         // team's own cluster, and no route retries.
         for route in all_routes(&config) {
@@ -3395,7 +3546,7 @@ mod tests {
         // a sentence of its own.
         let mappers = manager(&config)["local_reply_config"]["mappers"].clone();
         assert_eq!(
-            mappers[1],
+            mappers[2],
             serde_json::json!({
                 "filter": { "response_flag_filter": { "flags": ["UO"] } },
                 "body": { "inline_string": TEAM_FULL_BODY },
@@ -3408,10 +3559,13 @@ mod tests {
             })
         );
         // A caller cannot send the refusal's header on, and the door keeps
-        // it in its own answer: no mutation of an answer removes it.
-        assert!(REFUSAL_HEADER.starts_with("tenir-door-"));
-        assert!(CALLER_PREFIXES.contains(&"tenir-door-"));
-        let strip = &http_filters(&config)[0];
+        // it in its own answer: the filter that removes Envoy's headers
+        // from every answer leaves it.
+        assert!(REFUSAL_HEADER.starts_with(DOOR_PREFIX));
+        assert!(FOREIGN_MARK.starts_with(DOOR_PREFIX));
+        assert!(CALLER_PREFIXES.contains(&DOOR_PREFIX));
+        let filters = http_filters(&config);
+        let strip = &filters[0];
         assert_eq!(strip["name"], STRIP_FILTER);
         for removal in strip["typed_config"]["mutations"]["response_mutations"]
             .as_array()
@@ -3427,13 +3581,108 @@ mod tests {
             );
             assert_ne!(name, REFUSAL_HEADER);
         }
-        // The driver's redirect mapper is first and matches the flag of a
-        // driver's answer alone.
+        // No agent can forge it: each team's cluster towards the router
+        // drops every header of the door's from the agent's answer, among
+        // its upstream filters, which see the agent's answers and not the
+        // door's own refusal.
+        for team in ["claims", "growth"] {
+            let cluster = named(&clusters, &format!("router_{team}"));
+            assert_eq!(
+                cluster["typed_extension_protocol_options"]["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
+                    ["http_filters"],
+                serde_json::json!([
+                    {
+                        "name": AGENT_STRIP_FILTER,
+                        "typed_config": {
+                            "@type": "type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation",
+                            "mutations": { "response_mutations": [
+                                { "remove_on_match": { "key_matcher": { "prefix": "tenir-door-" } } },
+                            ] },
+                        },
+                    },
+                    {
+                        "name": "envoy.filters.http.upstream_codec",
+                        "typed_config": {
+                            "@type": "type.googleapis.com/envoy.extensions.filters.http.upstream_codec.v3.UpstreamCodec",
+                        },
+                    },
+                ]),
+                "{team}"
+            );
+        }
+        // No driver can forge it: every answer but the door's refusal is
+        // marked before a driver adds to it, every refusal of a driver's
+        // is marked too, and a marked answer loses every header of the
+        // door's.
+        let mark = named(&filters, MARK_FOREIGN_FILTER);
+        assert_eq!(
+            mark["typed_config"]["extension_config"]["typed_config"]["mutations"],
+            serde_json::json!({ "response_mutations": [{ "append": {
+                "header": { "key": FOREIGN_MARK, "value": "1" },
+                "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+            } }] })
+        );
+        let skip = &mark["typed_config"]["xds_matcher"]["matcher_list"]["matchers"][0];
+        assert_eq!(
+            skip["predicate"]["single_predicate"]["input"]["typed_config"]["header_name"],
+            REFUSAL_HEADER
+        );
+        assert_eq!(
+            skip["predicate"]["single_predicate"]["value_match"],
+            serde_json::json!({ "exact": "team-full" }),
+            "skipped on the door's own refusal alone"
+        );
+        let drop = named(&filters, DROP_FOREIGN_FILTER);
+        assert_eq!(
+            drop["typed_config"]["extension_config"]["typed_config"]["mutations"],
+            serde_json::json!({ "response_mutations": [
+                { "remove_on_match": { "key_matcher": { "prefix": "tenir-door-" } } },
+            ] })
+        );
+        let skip = &drop["typed_config"]["xds_matcher"]["matcher_list"]["matchers"][0];
+        assert_eq!(
+            skip["predicate"]["not_matcher"]["single_predicate"]["input"]["typed_config"]["header_name"],
+            FOREIGN_MARK,
+            "skipped on an answer without the mark, whatever its value"
+        );
+        assert_eq!(
+            skip["predicate"]["not_matcher"]["single_predicate"]["value_match"],
+            serde_json::json!({ "safe_regex": { "regex": ".*" } })
+        );
+        let position = |name: &str| filters.iter().position(|f| f["name"] == name).unwrap();
+        for team in ["claims", "growth"] {
+            let driver = position(&format!("ext_authz_{team}"));
+            assert!(
+                position(MARK_FOREIGN_FILTER) > driver,
+                "marked before the driver adds"
+            );
+            assert!(
+                position(DROP_FOREIGN_FILTER) < driver,
+                "dropped after the driver adds"
+            );
+        }
+        // The driver's mappers are first and match the flag of a driver's
+        // answer alone, and each marks the refusal.
         assert_eq!(
             mappers[0]["filter"]["and_filter"]["filters"][0],
             serde_json::json!({ "response_flag_filter": { "flags": ["UAEX"] } })
         );
-        assert!(mappers[1].get("status_code").is_none(), "Envoy's own 503");
+        assert_eq!(
+            mappers[1],
+            serde_json::json!({
+                "filter": { "response_flag_filter": { "flags": ["UAEX"] } },
+                "headers_to_add": [{ "header": { "key": FOREIGN_MARK, "value": "1" },
+                    "append_action": "OVERWRITE_IF_EXISTS_OR_ADD" }],
+            })
+        );
+        assert!(
+            mappers[0]["headers_to_add"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["header"]["key"] == FOREIGN_MARK)
+        );
+        assert!(mappers[2].get("status_code").is_none(), "Envoy's own 503");
     }
 
     #[test]
@@ -3692,8 +3941,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 STRIP_FILTER,
+                DROP_FOREIGN_FILTER,
                 DROP_LOCATION_FILTER,
                 "envoy.filters.http.jwt_authn",
+                MARK_FOREIGN_FILTER,
                 TEAM_FILTER,
                 "envoy.filters.http.router"
             ]
