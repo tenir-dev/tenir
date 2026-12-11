@@ -257,6 +257,11 @@ impl Trace {
         );
         let record = self.record.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((bare, _)) = record.as_ref() {
+            // Each finished step's checks, from the changelog, on failure too.
+            match common::head_record(bare) {
+                Ok(head) => keeper_checks(self, &head),
+                Err(e) => self.write("keeper/step-checks.txt", &format!("the record: {e:#}\n")),
+            }
             let git = |args: &[&str]| {
                 Command::new("git")
                     .arg("-C")
