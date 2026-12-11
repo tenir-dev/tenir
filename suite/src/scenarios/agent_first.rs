@@ -365,7 +365,8 @@ impl Trace {
         } else {
             report
         };
-        self.write("SECRETS-CHECK.txt", &format!("{report}\n{verdict}"));
+        let known = "Some MASKED lines hold names that are no secrets, which gitleaks' generic-api-key matches by their field: suite/README.md lists those seen (postgres-connection-string, the sandbox runtime's digest attribute, Envoy's extension names).\n\n";
+        self.write("SECRETS-CHECK.txt", &format!("{known}{report}\n{verdict}"));
         println!(
             "  the traces' check for secrets:\n{report}  {}",
             verdict.trim()
