@@ -1656,6 +1656,10 @@ echo "the API server got, with the pod's token: $(fetched_with "${sa_token}")"
   fail "the relay did not fetch the discovery document and the key set with the pod's token"
 jq -e -s 'all(.[]; .method == "GET" and (.path == "/.well-known/openid-configuration" or .path == "/openid/v1/jwks"))' \
   "${out}/apiserver/apiserver.jsonl" >/dev/null || fail "the relay sent the API server something else"
+# The stand-in answers 406, as the real API server does, to a key set asked
+# for as anything but its type: the relay must ask for it as that type.
+jq -e -s '[.[] | select(.path == "/openid/v1/jwks")] | length > 0 and all(.[]; .accept | test("application/jwk-set\\+json"))' \
+  "${out}/apiserver/apiserver.jsonl" >/dev/null || fail "the relay asked for the key set as another type than application/jwk-set+json"
 expect 200 "the relay, GET /k8s/jwks" http://127.0.0.1:9002/k8s/jwks
 cmp -s "${work}/body" "${work}/apiserver/jwks.json" || fail "the relay did not serve the bytes the API server sent"
 expect 404 "the relay, GET /k8s/jwks with a query" "http://127.0.0.1:9002/k8s/jwks?x=1"

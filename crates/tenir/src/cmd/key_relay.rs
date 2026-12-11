@@ -258,13 +258,13 @@ fn https(flag: &str, text: &str) -> anyhow::Result<Url> {
     Ok(url)
 }
 
-/// The longest one request to the API server may take.
 /// What the API server serves its discovery document as.
 const DISCOVERY_TYPE: &str = "application/json";
 /// What the API server serves its key set as, and the one type its route
 /// produces: it answers `406 Not Acceptable` to a request that accepts only
 /// `application/json` (suite run 48732380241, every door pod's relay).
 const JWKS_TYPE: &str = "application/jwk-set+json";
+/// The longest one request to the API server may take.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest `--every` the relay takes.
 const MAX_EVERY: Duration = Duration::from_secs(60 * 60);
