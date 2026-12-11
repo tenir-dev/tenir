@@ -444,20 +444,26 @@ pub enum PlatformCheckKind {
         init_container: String,
         signer: String,
     },
-    /// The pods of a namespace are not stuck unable to pull their image,
-    /// where the service account `service_account` names a pull Secret: the
-    /// charter's `registry.pullSecret`, which the user makes in this
-    /// namespace and Tenir does not write. A pod that waits with
-    /// `ErrImagePull` or `ImagePullBackOff` is not a pass but a wait: the
-    /// check is unknown, and says which Secret to make where. An account
-    /// that names no pull Secret asks nothing of the cluster. The kubelet
-    /// retries the pull, so the check passes by itself once the Secret is
-    /// there. The keeper reads pods and accounts, which it already reads in
-    /// every namespace, and no Secret.
+    /// The pods of a namespace are not stuck unable to pull Tenir's image in
+    /// their container `container`, where the service account
+    /// `service_account` names a pull Secret: the charter's
+    /// `registry.pullSecret`, which the user makes in this namespace and
+    /// Tenir does not write. Only `container` is read, the one that runs
+    /// Tenir's image: another image's pull is no business of that Secret.
+    /// A container that waits with `ErrImagePull` or `ImagePullBackOff` is
+    /// not a pass but a wait: the check is unknown, and says which Secret
+    /// the charter names, where, and the kubelet's own message. While the
+    /// step is not yet applied and healthy the keeper asks this check too,
+    /// and the step waits on it without its time running. An account that
+    /// names no pull Secret lists no pods: the check reads the account
+    /// alone. The kubelet retries the pull, so the check passes by itself
+    /// once the pull succeeds. The keeper reads pods and accounts, which it
+    /// already reads in every namespace, and no Secret.
     PullSecretMade {
         namespace: String,
         #[serde(rename = "serviceAccount")]
         service_account: String,
+        container: String,
     },
     /// A canary task runs a command in a sandbox.
     CanaryTask,

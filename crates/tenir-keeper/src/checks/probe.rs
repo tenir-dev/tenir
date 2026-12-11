@@ -251,35 +251,52 @@ fn init_states(pods: &[Pod], container: &str) -> Vec<InitState> {
         .collect()
 }
 
-/// The containers of the pods that run, and that wait with `ErrImagePull` or
-/// `ImagePullBackOff`.
-fn pull_waits(pods: &[Pod]) -> Vec<PullWait> {
+/// The containers of the pods that run, init containers too, and that wait
+/// with `ErrImagePull` or `ImagePullBackOff`: pods that ended or are being
+/// deleted are left out. The image is the one the pod's spec names, which
+/// the renderer wrote; the kubelet's message is kept as it is.
+pub(crate) fn pull_waits(pods: &[Pod]) -> Vec<PullWait> {
     let mut out = Vec::new();
     for pod in pods
         .iter()
         .filter(|p| p.metadata.deletion_timestamp.is_none() && !ended(p))
     {
         let Some(status) = &pod.status else { continue };
+        let spec_image = |name: &str| {
+            pod.spec.as_ref().and_then(|spec| {
+                spec.init_containers
+                    .iter()
+                    .flatten()
+                    .chain(spec.containers.iter())
+                    .find(|c| c.name == name)
+                    .and_then(|c| c.image.clone())
+            })
+        };
         for container in status
             .init_container_statuses
             .iter()
             .flatten()
             .chain(status.container_statuses.iter().flatten())
         {
-            let Some(reason) = container
+            let Some(waiting) = container
                 .state
                 .as_ref()
                 .and_then(|s| s.waiting.as_ref())
-                .and_then(|w| w.reason.as_deref())
-                .filter(|r| matches!(*r, "ErrImagePull" | "ImagePullBackOff"))
+                .filter(|w| {
+                    matches!(
+                        w.reason.as_deref(),
+                        Some("ErrImagePull" | "ImagePullBackOff")
+                    )
+                })
             else {
                 continue;
             };
             out.push(PullWait {
                 pod: pod.metadata.name.clone().unwrap_or_default(),
                 container: container.name.clone(),
-                image: container.image.clone(),
-                reason: reason.to_owned(),
+                image: spec_image(&container.name).unwrap_or_else(|| container.image.clone()),
+                reason: waiting.reason.clone().unwrap_or_default(),
+                message: waiting.message.clone().unwrap_or_default(),
             });
         }
     }
@@ -983,10 +1000,18 @@ impl Probe for KubeProbe {
             .collect())
     }
 
-    async fn pull_waits(&self, namespace: &str) -> Result<Vec<PullWait>, String> {
+    async fn pull_waits(
+        &self,
+        namespace: &str,
+        selector: Option<&str>,
+    ) -> Result<Vec<PullWait>, String> {
+        let params = match selector {
+            Some(selector) => ListParams::default().labels(selector),
+            None => ListParams::default(),
+        };
         let pods = self
             .reader
-            .list_in::<Pod>(namespace, &ListParams::default())
+            .list_in::<Pod>(namespace, &params)
             .await
             .map_err(text)?;
         Ok(pull_waits(&pods.items))

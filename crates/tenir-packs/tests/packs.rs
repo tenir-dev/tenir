@@ -606,7 +606,18 @@ fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity()
         serde_json::json!({ "pullSecretMade": {
             "namespace": "tenir-door",
             "serviceAccount": "door",
+            "container": "key-relay",
         } })
+    );
+    // The container the check reads is the key relay's, which runs Tenir's
+    // image; Envoy's is not read.
+    let template = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/door/templates/door.yaml"),
+    )
+    .unwrap();
+    assert!(
+        template.contains("- name: key-relay\n          image: {{ door.relayImage }}"),
+        "{template}"
     );
     assert_eq!(
         serde_json::to_value(&checks[2].check).unwrap(),

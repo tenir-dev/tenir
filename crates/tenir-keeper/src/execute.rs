@@ -51,13 +51,31 @@ pub trait Checker {
         async { Vec::new() }
     }
 
-    /// What an operator reads when pods of `namespace` wait to pull Tenir's
-    /// image and the charter names the pull Secret `secret` for it: the user
-    /// makes it there. Nothing when no pod waits.
-    fn pull_wait(
+    /// The step's pull check, where a pod of the step waits to pull Tenir's
+    /// image under a pull Secret that the charter names: its record, which
+    /// says the Secret, the namespace and that the user makes it there.
+    /// Asked while the step is not yet applied and healthy, as its other
+    /// checks are not: the step waits on it and is not late meanwhile.
+    /// Nothing when the step has no such check, when no pod waits, or when
+    /// the cluster could not be read.
+    fn step_pull_wait(
+        &self,
+        _cluster: &Name,
+        _component: &Component,
+        _pack: &Pack,
+        _step: &Step,
+    ) -> impl Future<Output = Option<CheckRecord>> + Send {
+        async { None }
+    }
+
+    /// What an operator reads when the session driver's pods in `namespace`
+    /// wait to pull `image`, Tenir's image, and the charter names the pull
+    /// Secret `secret` for it. Nothing when no such pod waits.
+    fn driver_pull_wait(
         &self,
         _namespace: &str,
         _secret: &str,
+        _image: &str,
     ) -> impl Future<Output = Option<String>> + Send {
         async { None }
     }

@@ -118,23 +118,100 @@ pub const INIT_WITHIN: Duration = Duration::from_secs(10 * 60);
 pub struct PullWait {
     pub pod: String,
     pub container: String,
+    /// The image as the pod's spec names it: what the renderer wrote.
     pub image: String,
     /// `ErrImagePull` or `ImagePullBackOff`.
     pub reason: String,
+    /// The kubelet's own message, from the container's waiting state, as
+    /// Kubernetes gives it: [`pull_secret_words`] cuts and scrubs it.
+    pub message: String,
+}
+
+/// How many characters of the kubelet's message the words keep.
+const KUBELET_MESSAGE_CHARS: usize = 300;
+
+/// The kubelet's message about a pull, fit to be said: one line, at most
+/// [`KUBELET_MESSAGE_CHARS`] characters, and nothing in it that could carry a
+/// credential. It is the container runtime's error text, which names the
+/// image, the registry's URLs and the registry's answer (`401 Unauthorized`,
+/// `not found`, a dial error); a URL's user-info part (`user:password@`), a
+/// query's value (`?token=…`), an `Authorization` header's value and any run
+/// of 32 or more token characters that is not an image's digest are taken
+/// out all the same.
+pub fn kubelet_message(raw: &str) -> String {
+    static USERINFO: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]*@").expect("the pattern")
+    });
+    static QUERY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"([?&][^=&\s#]+=)[^&\s#]*").expect("the pattern")
+    });
+    static SCHEME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(bearer|basic)\s+\S+").expect("the pattern")
+    });
+    static LONG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(sha256:)?[A-Za-z0-9+/=_.~-]{32,}").expect("the pattern")
+    });
+    let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = USERINFO.replace_all(&line, "$1");
+    let line = QUERY.replace_all(&line, "$1…");
+    let line = SCHEME.replace_all(&line, "$1 …");
+    let line = LONG.replace_all(&line, |found: &regex::Captures<'_>| {
+        if found.get(1).is_some() {
+            found[0].to_owned()
+        } else {
+            "…".to_owned()
+        }
+    });
+    let mut cut: String = line.chars().take(KUBELET_MESSAGE_CHARS).collect();
+    if line.chars().count() > KUBELET_MESSAGE_CHARS {
+        cut.push('…');
+    }
+    cut
 }
 
 /// What an operator reads where pods wait to pull Tenir's image and the
-/// charter names a pull Secret for it: which pods, in which namespace, which
-/// Secret the charter names, and that the user makes it there. Tenir writes
-/// none, and the kubelet retries the pull, so nothing else has to be done.
+/// charter names a pull Secret for it: which pods, in which namespace, the
+/// image and the kubelet's own message, and the Secret the charter names.
+/// The keeper reads no Secret, so it cannot tell a missing Secret from a
+/// wrong credential, a wrong image or a registry that does not answer: the
+/// words say only that, if the Secret is not there, the user makes it
+/// there. Tenir writes none, and the kubelet retries the pull by itself.
 pub fn pull_secret_words(namespace: &str, secret: &str, waits: &[PullWait]) -> String {
     let pods = waits
         .iter()
-        .map(|w| format!("{} ({}, {}: {})", w.pod, w.container, w.image, w.reason))
+        .map(|w| {
+            let message = kubelet_message(&w.message);
+            let message = if message.is_empty() {
+                w.reason.clone()
+            } else {
+                message
+            };
+            format!(
+                "pod {} ({}) in namespace {namespace} cannot pull {}: {message}",
+                w.pod, w.container, w.image
+            )
+        })
         .collect::<Vec<_>>()
         .join("; ");
     format!(
-        "cannot pull the image in namespace {namespace}: {pods}. The charter's registry.pullSecret names the Secret {secret}: the user makes it in namespace {namespace}, and Tenir writes none; the pull is retried by itself once it is there"
+        "{pods}. The charter's registry.pullSecret names the Secret {secret}: if it is not in namespace {namespace}, the user makes it there (Tenir writes none); the pull is retried by itself"
+    )
+}
+
+/// The door's step while its pods wait to pull Tenir's image: the wait has
+/// no end of its own.
+pub fn door_pull_wait_words(namespace: &str, secret: &str, waits: &[PullWait]) -> String {
+    format!(
+        "waits until no pod of {namespace} waits to pull Tenir's image: {}",
+        pull_secret_words(namespace, secret, waits)
+    )
+}
+
+/// A team's session driver while its pods wait to pull Tenir's image.
+pub fn driver_pull_wait_words(namespace: &str, secret: &str, waits: &[PullWait]) -> String {
+    format!(
+        "its team's session driver waits until its pods can pull Tenir's image: {}",
+        pull_secret_words(namespace, secret, waits)
     )
 }
 
@@ -306,14 +383,15 @@ pub trait Probe {
         let _ = (namespace, account);
         async { Ok(Vec::new()) }
     }
-    /// The containers of the namespace's pods that wait with `ErrImagePull`
-    /// or `ImagePullBackOff`; pods that ended or are being deleted are left
-    /// out.
+    /// The containers of the namespace's pods, those `selector` takes when
+    /// set, that wait with `ErrImagePull` or `ImagePullBackOff`, init
+    /// containers too; pods that ended or are being deleted are left out.
     fn pull_waits(
         &self,
         namespace: &str,
+        selector: Option<&str>,
     ) -> impl Future<Output = Result<Vec<PullWait>, String>> + Send {
-        let _ = namespace;
+        let _ = (namespace, selector);
         async { Ok(Vec::new()) }
     }
     fn job(
@@ -468,7 +546,87 @@ fn digest(image: &str) -> Option<&str> {
     image.split_once('@').map(|(_, digest)| digest)
 }
 
+/// What a pull check found.
+enum PullRead {
+    /// The account names no pull Secret: nothing is waited for.
+    NoSecret,
+    /// No container of the kind waits to pull.
+    Clear,
+    /// Containers wait to pull: the door's words for the wait.
+    Waits(String),
+}
+
 impl<P: Probe + Sync> PlatformChecks<P> {
+    /// One look at the pods of `namespace` whose `container` cannot pull its
+    /// image, where `account` names a pull Secret. Only that container is
+    /// read: in the door's pods, the key relay, which runs Tenir's image.
+    /// Envoy's image comes from where the release pins it, or the charter's
+    /// mirror, so a pod whose Envoy cannot pull is left to `ready` and the
+    /// GitOps engine's words. Without a pull Secret, no pod is listed.
+    async fn pull_read(
+        &self,
+        namespace: &str,
+        account: &str,
+        container: &str,
+    ) -> Result<PullRead, String> {
+        let secrets = self.probe.account_pull_secrets(namespace, account).await?;
+        if secrets.is_empty() {
+            return Ok(PullRead::NoSecret);
+        }
+        let waits: Vec<PullWait> = self
+            .probe
+            .pull_waits(namespace, None)
+            .await?
+            .into_iter()
+            .filter(|w| w.container == container)
+            .collect();
+        Ok(if waits.is_empty() {
+            PullRead::Clear
+        } else {
+            PullRead::Waits(door_pull_wait_words(
+                namespace,
+                &secrets.join(", "),
+                &waits,
+            ))
+        })
+    }
+
+    /// The step's pull checks that find a pod waiting to pull Tenir's image:
+    /// the first, as a record. Nothing when the step names no pull check,
+    /// when no pod waits, or when the cluster could not be read.
+    async fn pull_waiting(
+        &self,
+        cluster: &Name,
+        component: &Component,
+        pack: &Pack,
+        step: &Step,
+    ) -> Option<CheckRecord> {
+        // A step without a pull check renders nothing and reads nothing.
+        if !pack.checks.iter().any(|c| {
+            step.checks.contains(&c.id) && matches!(c.check, PlatformCheckKind::PullSecretMade { .. })
+        }) {
+            return None;
+        }
+        let checks = render::checks(cluster, component, pack).ok()?;
+        for check in checks.iter().filter(|c| step.checks.contains(&c.id)) {
+            if let PlatformCheckKind::PullSecretMade {
+                namespace,
+                service_account,
+                container,
+            } = &check.check
+                && let Ok(PullRead::Waits(words)) =
+                    self.pull_read(namespace, service_account, container).await
+            {
+                return Some(record(
+                    check.id.to_string(),
+                    CheckResult::Unknown,
+                    words,
+                ));
+            }
+        }
+        None
+    }
+
     /// A step's check, looked at again while it does not pass. A failure
     /// can be a component that is still starting, so the last look counts.
     pub async fn run(&self, check: &PlatformCheck) -> CheckRecord {
@@ -602,33 +760,26 @@ impl<P: Probe + Sync> PlatformChecks<P> {
             PlatformCheckKind::PullSecretMade {
                 namespace,
                 service_account,
+                container,
             } => (
                 match self
-                    .probe
-                    .account_pull_secrets(namespace, service_account)
+                    .pull_read(namespace, service_account, container)
                     .await
                 {
                     Err(e) => record(name, Unknown, e),
-                    Ok(secrets) if secrets.is_empty() => record(
+                    Ok(PullRead::NoSecret) => record(
                         name,
                         Passed,
                         format!("{namespace}/{service_account} names no pull Secret"),
                     ),
-                    Ok(secrets) => match self.probe.pull_waits(namespace).await {
-                        Err(e) => record(name, Unknown, e),
-                        Ok(waits) if waits.is_empty() => record(
-                            name,
-                            Passed,
-                            format!("no pod of {namespace} waits to pull its image"),
-                        ),
-                        // A wait: the user makes the Secret, and the kubelet
-                        // retries the pull by itself.
-                        Ok(waits) => record(
-                            name,
-                            Unknown,
-                            pull_secret_words(namespace, &secrets.join(", "), &waits),
-                        ),
-                    },
+                    Ok(PullRead::Clear) => record(
+                        name,
+                        Passed,
+                        format!("no {container} container of {namespace} waits to pull its image"),
+                    ),
+                    // A wait: the user makes the Secret if it is not there,
+                    // and the kubelet retries the pull by itself.
+                    Ok(PullRead::Waits(words)) => record(name, Unknown, words),
                 },
                 Vec::new(),
             ),
@@ -1644,11 +1795,35 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
         out
     }
 
-    async fn pull_wait(&self, namespace: &str, secret: &str) -> Option<String> {
-        match self.probe.pull_waits(namespace).await {
-            Ok(waits) if !waits.is_empty() => Some(pull_secret_words(namespace, secret, &waits)),
-            _ => None,
-        }
+    async fn step_pull_wait(
+        &self,
+        cluster: &Name,
+        component: &Component,
+        pack: &Pack,
+        step: &Step,
+    ) -> Option<CheckRecord> {
+        self.pull_waiting(cluster, component, pack, step).await
+    }
+
+    /// Only the session driver's pods, by its label, and only their
+    /// containers that run `image`, Tenir's image as the driver is rendered
+    /// with it: a task's pod in the same namespace runs its owner's image,
+    /// and its pull is no business of the charter's pull Secret.
+    async fn driver_pull_wait(&self, namespace: &str, secret: &str, image: &str) -> Option<String> {
+        let selector = format!(
+            "{}={}",
+            render::session_driver::POD_LABEL,
+            render::session_driver::NAME
+        );
+        let waits: Vec<PullWait> = self
+            .probe
+            .pull_waits(namespace, Some(&selector))
+            .await
+            .ok()?
+            .into_iter()
+            .filter(|w| w.image == image)
+            .collect();
+        (!waits.is_empty()).then(|| driver_pull_wait_words(namespace, secret, &waits))
     }
 
     async fn tried(
@@ -1660,6 +1835,9 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
     ) -> Vec<CheckRecord> {
         let checks = render::checks(cluster, component, pack).unwrap_or_default();
         let mut out = Vec::new();
+        // A step that failed while a pod waits to pull Tenir's image names
+        // the wait in its evidence.
+        out.extend(self.pull_waiting(cluster, component, pack, step).await);
         for check in checks.iter().filter(|c| step.checks.contains(&c.id)) {
             if let PlatformCheckKind::JobComplete { namespace, name } = &check.check
                 && let Ok(Some(state)) = self.probe.job(namespace, name).await

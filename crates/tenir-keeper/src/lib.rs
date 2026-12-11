@@ -213,6 +213,12 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// by the change's phase and version: a cache that a restart empties,
     /// which only makes the wait start again.
     router_since: Mutex<BTreeMap<String, Timestamp>>,
+    /// When this keeper last saw a step's pod wait to pull Tenir's image, by
+    /// the step's changelog entry and id: the step's time to apply runs
+    /// from then at the earliest, so the time it waited for the user's pull
+    /// Secret does not count. A cache that a restart empties, which only
+    /// gives back the time from the step's merge.
+    pull_waited: Mutex<BTreeMap<(Id, String), Timestamp>>,
     pub checker: C,
     pub inputs: Inputs,
     /// Brings AX's objects to the record after each merge, when set.
@@ -340,6 +346,7 @@ impl<H, S> Keeper<H, S> {
             apply_within: APPLY_WITHIN,
             router_within: ROUTER_WITHIN,
             router_since: Mutex::new(BTreeMap::new()),
+            pull_waited: Mutex::new(BTreeMap::new()),
             checker: NoChecks,
             inputs: Inputs {
                 keeper_image: format!("ghcr.io/tenir-dev/tenir:{}", env!("CARGO_PKG_VERSION")),
@@ -405,6 +412,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             apply_within: self.apply_within,
             router_within: self.router_within,
             router_since: self.router_since,
+            pull_waited: self.pull_waited,
             checker,
             inputs,
             ax: self.ax,
@@ -1395,14 +1403,14 @@ where
         worded
     }
 
-    /// The engine's explanation of a failing run, in its owner's terms;
-    /// nothing without an engine, or when it fails.
     /// Where the charter names a pull Secret for Tenir's image, the session
     /// driver of each team with a placed agent runs it in the team's runs
     /// namespace, where the user makes the Secret and Tenir writes none. A
-    /// driver whose pods wait to pull is said in that team's agents' own
-    /// status: the agent's wait, not the keeper's failure. What an agent
-    /// already says (a wait for versions, a render that failed) stays first.
+    /// driver whose pods wait to pull it is said in that team's agents' own
+    /// status: the agent's wait, not the keeper's failure. Only the driver's
+    /// pods and Tenir's image are read: a task's pod there runs its owner's
+    /// image. What an agent already says (a wait for versions, a render
+    /// that failed) stays first.
     async fn name_pull_waits(
         &self,
         record: &Snapshot,
@@ -1417,20 +1425,28 @@ where
         else {
             return;
         };
+        let image = tenir_packs::render::door::tenir_image(platform, &self.packs);
         let mut teams: BTreeMap<&tenir_record::Name, Option<String>> = BTreeMap::new();
         for placed in &platform.agents {
             let team = &placed.workload.team;
             if !teams.contains_key(team) {
                 let namespace = tenir_packs::render::runs_namespace(team);
-                teams.insert(team, self.checker.pull_wait(&namespace, secret).await);
+                teams.insert(
+                    team,
+                    self.checker
+                        .driver_pull_wait(&namespace, secret, &image)
+                        .await,
+                );
             }
             if let Some(Some(words)) = teams.get(team) {
                 said.entry(placed.workload.clone())
-                    .or_insert_with(|| format!("its team's session driver {words}"));
+                    .or_insert_with(|| words.clone());
             }
         }
     }
 
+    /// The engine's explanation of a failing run, in its owner's terms;
+    /// nothing without an engine, or when it fails.
     async fn explained(&self, record: &Snapshot, check: &checks::run::RunCheck) -> Option<String> {
         let recent: Vec<String> = record
             .changelog
@@ -4266,6 +4282,24 @@ where
         }
     }
 
+    /// The step under way's pull check, where a pod of the step waits to
+    /// pull Tenir's image: its record. The keeper keeps when it saw it,
+    /// so that the step's time to apply runs from then at the earliest.
+    async fn pull_waiting(&self, component: &Component, change: &InChange) -> Option<CheckRecord> {
+        let pack = self.packs.get(component.pack.as_str())?;
+        let step = execute::phase_steps(pack, change.phase, &component.version)
+            .into_iter()
+            .find(|s| s.id == change.step)?;
+        let wait = self
+            .checker
+            .step_pull_wait(&self.cluster, component, pack, step)
+            .await?;
+        if let Ok(mut waited) = self.pull_waited.lock() {
+            waited.insert((change.entry.clone(), change.step.to_string()), now());
+        }
+        Some(wait)
+    }
+
     /// What the step under way is late from, once its objects' time is up.
     /// The time runs from the merge of the pull request of the step's try,
     /// when its change reached main, so a step that waited for ops' approval
@@ -4307,6 +4341,14 @@ where
             },
             _ => Since::Started(started),
         };
+        // The time a pod of the step waited to pull Tenir's image does not
+        // count: the step has its whole time again from the last such wait.
+        if let Ok(waited) = self.pull_waited.lock()
+            && let Some(seen) = waited.get(&(change.entry.clone(), step.to_owned()))
+            && !past(*seen, self.apply_within, checked)
+        {
+            return Ok(None);
+        }
         Ok(past(since.at(), self.apply_within, checked).then_some(since))
     }
 
@@ -4582,6 +4624,16 @@ where
             // Waiting has an end: the time the step's objects have, from
             // when its change reached main.
             let why = applied.message.unwrap_or_else(|| "not applied yet".into());
+            // A pod of the step that waits to pull Tenir's image under the
+            // charter's pull Secret keeps the step from being applied: the
+            // step waits until the pull succeeds, says why, and its time to
+            // apply does not run meanwhile (design 19.6).
+            if !pausing && let Some(wait) = self.pull_waiting(component, &change).await {
+                return Ok(Status::Applying {
+                    revision: head.0.clone(),
+                    why: format!("{}: {}", wait.name, wait.evidence),
+                });
+            }
             let Some(since) = self.late(record, &change).await? else {
                 return Ok(Status::Applying {
                     revision: head.0.clone(),

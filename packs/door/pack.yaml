@@ -74,12 +74,17 @@ checks:
   # Where the charter names a pull Secret for Tenir's image (`registry.pullSecret`),
   # the door's account names it, and the user makes it in this namespace:
   # Tenir writes none. The key relay beside Envoy runs Tenir's image, so a
-  # pod that cannot pull it waits with ErrImagePull or ImagePullBackOff. The
-  # step waits on this check, which comes before `ready`, and goes on by
-  # itself once the Secret is there. Without a pull Secret it asks nothing.
+  # pod that cannot pull it waits with ErrImagePull or ImagePullBackOff. Only
+  # the relay's container is read: Envoy's image comes from where the release
+  # pins it, or the charter's mirror, and a pod whose Envoy cannot pull is
+  # left to `ready`. The keeper asks this check before the step is applied
+  # and healthy too: the step waits on it, with no end of its own and without
+  # its time to apply running, and goes on by itself once the pull succeeds.
+  # It comes before `ready`. Without a pull Secret it lists no pods: it reads
+  # the door's account alone.
   - id: pull-secret
     check:
-      pullSecretMade: { namespace: "tenir-door", serviceAccount: door }
+      pullSecretMade: { namespace: "tenir-door", serviceAccount: door, container: key-relay }
   # Every pod ready: Envoy serves its listeners. Readiness does not hang on an
   # issuer: cached keys still verify tokens while one cannot be reached.
   - id: ready
