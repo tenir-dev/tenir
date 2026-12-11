@@ -13,6 +13,7 @@ A scenario uses it to check that a session keeps what it wrote: call it twice wi
 | `GET /notes` | Every note, in order, as a JSON list of strings. |
 | `GET /notes/<n>` | `{"n":<n>,"note":"…"}`, or 404 when there is no such note. |
 | `GET /whoami` | `{"id","starts","uptime_seconds","hostname"}`: `id` is made once and kept in the data directory, so it is the same across suspends and differs between two sessions; `starts` counts how many times a process has started against this directory; `uptime_seconds` is this process's; `hostname` is where it runs. |
+| `GET /process` | `{"process","uid","gid","dir"}`: `process` is chosen at this process's start and kept nowhere, so two answers with the same one came from one process; `uid` and `gid` are what the process runs as; `dir` is the kept directory's `path`, its owner's `uid` and `gid`, its `mode`, and `writable`, whether the process could make a file there just now (with `error` when not). |
 | `GET /slow?seconds=<n>` | Answers after `n` seconds (at most 300), with one line a second: `second 1 of 3`. For long answers and requests in flight. |
 | anything else | 404. A method other than GET and POST, or POST on a path that only reads, is 405. |
 
@@ -46,7 +47,7 @@ The image is `scratch` and the binary, runs as user 10001, declares `EXPOSE 80`,
 
 ## Running it as an agent
 
-The workload that runs this image must list `/data` in `keep.files`. Without it the notes are written to a directory that a suspend does not keep. A kept directory must be writable by the image's user, 10001; nobody has yet seen that come true on Agent Substrate for a non-root user, and the cluster scenario is where it shows.
+The workload that runs this image must list `/data` in `keep.files`. Without it the notes are written to a directory that a suspend does not keep. A kept directory must be writable by the image's user, 10001. On Agent Substrate it is: in suite run 48793786085 the actor answered on `/process` that it runs as 10001:10001 and that `/data` is owned by root (0:0) with mode 0777, writable by it, whatever owner the image gave the directory.
 
 ## Build and run
 

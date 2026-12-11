@@ -4155,6 +4155,8 @@ dependencies = [
  "tenir-packs",
  "tenir-record",
  "tenir-secrets",
+ "tenir-sessions",
+ "tenir-substrate",
  "tokio",
  "tokio-tungstenite",
 ]

@@ -496,3 +496,69 @@ func TestConcurrentPostsAreNumberedOnceEach(t *testing.T) {
 		}
 	}
 }
+
+func process(t *testing.T, url string) map[string]any {
+	t.Helper()
+	code, body := do(t, "GET", url+"/process", "")
+	if code != 200 {
+		t.Fatalf("process: %d %s", code, body)
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(body), &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestProcessSaysWhoItRunsAsAndWhoOwnsItsDirectory(t *testing.T) {
+	dir := t.TempDir()
+	srv, s := start(t, dir)
+	p := process(t, srv.URL)
+	if int(p["uid"].(float64)) != os.Getuid() || int(p["gid"].(float64)) != os.Getgid() {
+		t.Errorf("uid and gid: %v %v, want %d %d", p["uid"], p["gid"], os.Getuid(), os.Getgid())
+	}
+	d := p["dir"].(map[string]any)
+	if d["path"] != dir || int(d["uid"].(float64)) != os.Getuid() || d["writable"] != true {
+		t.Errorf("the directory: %v", d)
+	}
+	info, _ := os.Stat(dir)
+	if want := fmt.Sprintf("%04o", info.Mode().Perm()); d["mode"] != want {
+		t.Errorf("mode: %v, want %s", d["mode"], want)
+	}
+	if id, _ := p["process"].(string); len(id) != 32 {
+		t.Errorf("process: %v", p["process"])
+	}
+	// The probe leaves nothing in the directory.
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".writable-") {
+			t.Errorf("left behind: %s", e.Name())
+		}
+	}
+	// One process answers the same id every time, and a new start another.
+	if again := process(t, srv.URL); again["process"] != p["process"] {
+		t.Errorf("one process, two ids: %v, %v", p["process"], again["process"])
+	}
+	srv.Close()
+	s.file.Close()
+	next, _ := start(t, dir)
+	if other := process(t, next.URL); other["process"] == p["process"] {
+		t.Errorf("a new start kept the id %v", p["process"])
+	}
+}
+
+func TestProcessSaysWhenItsDirectoryIsNotWritable(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root writes anywhere")
+	}
+	dir := t.TempDir()
+	srv, _ := start(t, dir)
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	d := process(t, srv.URL)["dir"].(map[string]any)
+	if d["writable"] != false || d["mode"] != "0555" || d["error"] == nil {
+		t.Errorf("the directory: %v", d)
+	}
+}

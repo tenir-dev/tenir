@@ -1231,3 +1231,19 @@ async fn a_guard_never_stops_a_read() {
         "a refused write is not sent"
     );
 }
+
+#[test]
+fn an_error_says_the_cause_of_a_transport_error() {
+    let mut status = tonic::Status::new(tonic::Code::Unknown, "transport error");
+    status.set_source(std::sync::Arc::new(std::io::Error::new(
+        std::io::ErrorKind::ConnectionRefused,
+        "tcp connect error: Connection refused",
+    )));
+    let error = Error::from_status("ListActors", status);
+    assert_eq!(
+        error.to_string(),
+        "ListActors: Unknown: transport error: tcp connect error: Connection refused"
+    );
+    let plain = Error::from_status("GetActor", tonic::Status::not_found("actor x"));
+    assert_eq!(plain.to_string(), "GetActor: actor x");
+}
