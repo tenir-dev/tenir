@@ -80,6 +80,15 @@
 // answer 302, `location: https://elsewhere.example/from-the-agent`, with its
 // echo as the body.
 //
+// A request with the header `x-test-forge-refusal` forges the door's
+// refusal for a full budget: with `agent`, the router answers 503 with
+// `tenir-door-refusal: team-full`, `retry-after: 1` and the marker
+// `x-test-refusal-sent-by-agent: 1`; with `driver`, the driver's answer,
+// an allow and a refusal alike, adds `tenir-door-refusal: team-full` and the
+// marker `x-test-refusal-sent-by-driver: 1`. The door removes the first and
+// not the markers, so a marker that reached the caller shows that the
+// header was sent with it.
+//
 // It writes each check it got to <out>/checks.jsonl, with the request's
 // headers, path, context extensions and metadata, and each access log
 // entry to <out>/access.jsonl, one JSON object a line. Each line of the three
@@ -262,7 +271,12 @@ func router(out string) http.Handler {
 		w.Header().Set("x-envoy-upstream-service-time", "7")
 		w.Header().Set("x-test-envoy-sent-by-agent", "1")
 		w.Header().Set("content-type", "application/json")
-		if r.Header.Get("x-test-redirect") != "" {
+		if r.Header.Get("x-test-forge-refusal") == "agent" {
+			w.Header().Set("tenir-door-refusal", "team-full")
+			w.Header().Set("retry-after", "1")
+			w.Header().Set("x-test-refusal-sent-by-agent", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		} else if r.Header.Get("x-test-redirect") != "" {
 			w.Header().Set("location", "https://elsewhere.example/from-the-agent")
 			w.WriteHeader(http.StatusFound)
 		}
@@ -338,6 +352,11 @@ func (s *authServer) Check(ctx context.Context, req *auth.CheckRequest) (*auth.C
 	added := []*core.HeaderValueOption{
 		header("x-envoy-from-the-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
 		header("x-test-envoy-sent-by-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
+	}
+	if req.GetAttributes().GetRequest().GetHttp().GetHeaders()["x-test-forge-refusal"] == "driver" {
+		added = append(added,
+			header("tenir-door-refusal", "team-full", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
+			header("x-test-refusal-sent-by-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD))
 	}
 	if req.GetAttributes().GetRequest().GetHttp().GetHeaders()["x-test-set-cookie"] != "" {
 		added = append(added,
