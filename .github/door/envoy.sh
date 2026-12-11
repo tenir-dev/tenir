@@ -309,9 +309,25 @@ pids+=($!)
 touch "${out}/router/router.jsonl"
 
 echo "== run"
-docker run -d --name door-envoy --network host --user 65532 "${hosts[@]}" "${mounts[@]}" \
+# Envoy runs under the memory limit of the pod's own container, which the
+# door's memory monitor reads from the container's cgroup.
+limit=$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[] | select(.name == "envoy") |
+  .resources.limits.memory' "${work}/door.yaml")
+[[ "${limit}" =~ ^[0-9]+Mi$ ]] || { echo "the envoy container's memory limit is ${limit}, not in Mi"; exit 1; }
+echo "the envoy container's memory limit: ${limit}"
+# And with the pod's own number of worker threads, whatever the runner's
+# cores: each worker has its own connections to the router.
+# shellcheck disable=SC2016 # yq's own variables
+workers=$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[] | select(.name == "envoy") |
+  .command as $c | ($c | to_entries | .[] | select(.value == "--concurrency") | .key) as $i | $c[$i + 1]' \
+  "${work}/door.yaml")
+[[ "${workers}" =~ ^[0-9]+$ ]] || { echo "the envoy container's --concurrency is '${workers}', not a number"; exit 1; }
+echo "the envoy container's worker threads: ${workers} (the runner has $(nproc) cores)"
+docker run -d --name door-envoy --network host --user 65532 --memory "${limit%Mi}m" --memory-swap "${limit%Mi}m" \
+  "${hosts[@]}" "${mounts[@]}" \
   --entrypoint /usr/local/bin/envoy "${image}" \
-  -c /etc/door/bootstrap.yaml --log-level info --component-log-level config:debug,jwt:debug,ext_authz:debug,rbac:debug,hc:debug \
+  -c /etc/door/bootstrap.yaml --log-level info --concurrency "${workers}" \
+  --component-log-level config:debug,jwt:debug,ext_authz:debug,rbac:debug,hc:debug \
   >/dev/null
 admin() { sudo curl -s --unix-socket "${work}/admin/admin.sock" "http://localhost$1"; }
 # One of Envoy's statistics, by its full name, or nothing.
@@ -322,6 +338,9 @@ for _ in $(seq 1 30); do
 done
 echo "server: $(admin /ready)"
 [[ "$(admin /ready)" == "LIVE" ]] || fail "Envoy is not live"
+running=$(admin /server_info | jq -r '.command_line_options.concurrency')
+echo "Envoy runs ${running} worker thread(s)"
+[[ "${running}" == "${workers}" ]] || fail "Envoy runs ${running} workers, not the pod's ${workers}"
 
 echo "== what Envoy loaded"
 admin /stats | grep -E '^(listener_manager\.lds|cluster_manager\.cds|http\.[a-z_]+\.rds\.[a-z_]+)\.update_(success|rejected|failure)' |
@@ -397,14 +416,40 @@ for dir in driver-growth driver-claims driver-claims-b; do
 done
 admin /stats | grep -E '^cluster\.driver_(claims|growth)\.(upstream_cx_total|upstream_rq_total|health_check\.(attempt|success|failure)):'
 
-# One request, the status it must get, and its body in ${work}/body.
+# One request, the status it must get, and its body in ${work}/body; its
+# response headers in ${work}/head, which must hold no header of Envoy's
+# (design 19.5): the stand-in router sets x-envoy-upstream-service-time on
+# every answer, as Agent Substrate's router does, and each stand-in driver
+# sets x-envoy-from-the-driver on every answer, an allow and a refusal alike,
+# each with a marker beside it that the door does not remove.
+envoy_checked=0
+envoy_from_agent=0
+envoy_from_driver=0
 expect() {
   local want="$1" what="$2"
   shift 2
   local got
-  got=$(curl -sk -o "${work}/body" -w '%{http_code}' "$@")
+  got=$(curl -sk -o "${work}/body" -D "${work}/head" -w '%{http_code}' "$@")
   echo "${what}: ${got} $(head -c 300 "${work}/body" | tr '\n' ' ')"
   [[ "${got}" == "${want}" ]] || fail "${what}: wanted ${want}, got ${got}"
+  no_envoy_header "${what}"
+}
+# The last answer carried no header of Envoy's; count the markers it carried.
+no_envoy_header() {
+  local found
+  found=$(grep -i '^x-envoy-' "${work}/head" | tr -d '\r' | tr '\n' ' ')
+  envoy_checked=$((envoy_checked + 1))
+  [[ -z "${found}" ]] || fail "$1: the caller got ${found}"
+  # The door's refusal for a full budget is the only answer with its
+  # header: no driver's answer, the redirect it turns into a 403 among
+  # them, and no agent's, even one that sets it. A driver's own retry-after
+  # reaches the caller (its "Substrate is busy" sends one), so only the
+  # header is the door's. The door's mark of the answers that are not its
+  # refusal reaches no caller either.
+  found=$(grep -iE '^tenir-door-(refusal|foreign):' "${work}/head" | tr -d '\r' | tr '\n' ' ')
+  [[ -z "${found}" ]] || fail "$1: an answer that is no full budget's refusal carried ${found}"
+  if grep -qi '^x-test-envoy-sent-by-agent:' "${work}/head"; then envoy_from_agent=$((envoy_from_agent + 1)); fi
+  if grep -qi '^x-test-envoy-sent-by-driver:' "${work}/head"; then envoy_from_driver=$((envoy_from_driver + 1)); fi
 }
 # What the router echoed, by a jq expression, from ${work}/body.
 echoed() { jq -c "$1" "${work}/body" 2>/dev/null; }
@@ -668,6 +713,52 @@ echo "the agent's 302: location '$(got_header location)'"
 [[ "$(got_header location)" == "https://elsewhere.example/from-the-agent" ]] ||
   fail "the agent's 302: location '$(got_header location)', not the one it set"
 
+echo "== no agent and no driver can forge the door's refusal for a full budget (design 19.5)"
+# The stand-in agent answers 503 with tenir-door-refusal: team-full and
+# retry-after: 1, as the door's refusal does; the stand-in driver adds
+# tenir-door-refusal: team-full to its allow and to its refusals. Each sends
+# a marker beside the header, which the door does not remove. The caller
+# gets the marker and not the header: `expect` fails on the header on any
+# answer. The door's own refusal still carries it: the budget's cases below
+# count only refusals that do.
+forged_sent=0
+forged() {
+  local what="$1" marker="$2"
+  echo "${what}: tenir-door-refusal the caller got '$(got_header tenir-door-refusal)'," \
+    "${marker} '$(got_header "${marker}")'"
+  [[ -n "$(got_header "${marker}")" ]] || fail "${what}: no ${marker}: the header was not sent, so the case shows nothing"
+  forged_sent=$((forged_sent + 1))
+}
+before=$(routed)
+expect 503 "the agent answers with the door's refusal header" "${auth[@]}" -H "x-test-answer: own" \
+  -H "x-test-forge-refusal: agent" "${door}/growth/release-helper/whoami"
+[[ "$(routed)" -eq "$((before + 1))" ]] || fail "the agent's forged refusal: the request did not reach the router"
+forged "the agent's 503" x-test-refusal-sent-by-agent
+expect 200 "the driver adds the door's refusal header to its allow" "${auth[@]}" -H "x-test-answer: own" \
+  -H "x-test-forge-refusal: driver" "${door}/growth/release-helper/whoami"
+forged "the driver's allow" x-test-refusal-sent-by-driver
+expect 403 "the driver refuses with the door's refusal header" "${auth[@]}" -H "x-test-answer: deny" \
+  -H "x-test-forge-refusal: driver" "${door}/growth/release-helper/whoami"
+grep -q 'denied by the driver' "${work}/body" || fail "the driver's forged refusal: not the driver's refusal"
+forged "the driver's refusal" x-test-refusal-sent-by-driver
+expect 403 "the driver redirects with the door's refusal header" "${auth[@]}" -H "x-test-answer: redirect" \
+  -H "x-test-forge-refusal: driver" "${door}/growth/release-helper/whoami"
+grep -q 'redirected by the driver' "${work}/body" || fail "the driver's forged redirect: not the driver's refusal"
+[[ -z "$(got_header location)" ]] || fail "the driver's forged redirect: the caller got location '$(got_header location)'"
+forged "the driver's redirect" x-test-refusal-sent-by-driver
+# A driver that allows the request, forges the header and names an actor of
+# another team: the team check refuses it, and its 403 is the case the
+# door's mark exists for, a local reply of the door's own that the driver's
+# headers reach after the mark.
+before=$(routed)
+expect 403 "the driver allows with the door's refusal header and names claims' actor" "${auth[@]}" \
+  -H "x-test-answer: other" -H "x-test-forge-refusal: driver" "${door}/growth/release-helper/whoami"
+grep -q 'RBAC: access denied' "${work}/body" || fail "the driver's forged allow for claims: not refused by the team check"
+nothing_routed "${before}" "the driver's forged allow for claims"
+forged "the team check's refusal of the driver's allow" x-test-refusal-sent-by-driver
+echo "forged: ${forged_sent} answers were sent with tenir-door-refusal: team-full, 1 by the agent and" \
+  "$((forged_sent - 1)) by the driver; none reached the caller"
+
 echo "== the candidate route"
 expect 200 "a session on a version" "${auth[@]}" -H "x-test-answer: own" \
   "${door}/growth/release-helper/_candidate/v1a2b3c4d/whoami"
@@ -914,6 +1005,424 @@ for name in pod second actor other_audience other_key; do
   done
 done
 echo "searched ${out} for the five tokens and their signatures"
+
+echo "== the door bounds what one caller and one team can take from the others (design 19.5)"
+# Every number as the door's files hold it.
+bounds="${out}/bounds"
+mkdir -p "${bounds}"
+yq -o=json '.' "${cm}/cds.yaml" >"${work}/cds.json"
+yq -o=json '.' "${cm}/bootstrap.yaml" >"${work}/bootstrap.json"
+threshold() {
+  jq -r --arg c "router_$1" --arg k "$2" '.resources[] | select(.name == $c) | .circuit_breakers.thresholds[0][$k]' \
+    "${work}/cds.json"
+}
+door_manager() {
+  jq -r ".resources[] | select(.name == \"door\") | .filter_chains[0].filters[0].typed_config | $1" "${work}/lds.json"
+}
+claims_budget=$(threshold claims max_requests)
+claims_waiting=$(threshold claims max_pending_requests)
+growth_budget=$(threshold growth max_requests)
+growth_waiting=$(threshold growth max_pending_requests)
+claims_cx=$(threshold claims max_connections)
+growth_cx=$(threshold growth max_connections)
+router_idle=$(jq -r '.resources[] | select(.name == "router_claims") | .typed_extension_protocol_options[]
+  | .common_http_protocol_options.idle_timeout' "${work}/cds.json")
+cap_streams=$(door_manager .http2_protocol_options.max_concurrent_streams)
+headers_within=$(door_manager .request_headers_timeout)
+idle_within=$(door_manager .common_http_protocol_options.idle_timeout)
+handshake_within=$(jq -r '.resources[] | select(.name == "door") | .filter_chains[0].transport_socket_connect_timeout' \
+  "${work}/lds.json")
+cap_connections=$(jq -r '.overload_manager.resource_monitors[]
+  | select(.name == "envoy.resource_monitors.global_downstream_max_connections")
+  | .typed_config.max_active_downstream_connections' "${work}/bootstrap.json")
+echo "rendered: claims' budget ${claims_budget} in flight and ${claims_waiting} waiting, growth's ${growth_budget} and" \
+  "${growth_waiting}; connections to the router at most ${claims_cx} and ${growth_cx}, idle for ${router_idle};" \
+  "${cap_streams} streams on a connection; headers within ${headers_within}, a handshake within" \
+  "${handshake_within}, idle for ${idle_within}; ${cap_connections} connections"
+for number in "${claims_budget}" "${claims_waiting}" "${growth_budget}" "${growth_waiting}" "${cap_streams}" \
+  "${cap_connections}" "${claims_cx}" "${growth_cx}"; do
+  [[ "${number}" =~ ^[0-9]+$ ]] || fail "a bound is not rendered as a number: ${number}"
+done
+# The connections never bind: each worker may hold a team's requests in
+# flight and its requests waiting for a connection, 2 x the budget.
+[[ "${claims_cx}" -eq "$((2 * workers * claims_budget))" && "${growth_cx}" -eq "$((2 * workers * growth_budget))" ]] ||
+  fail "the connections to the router are not 2 x ${workers} worker(s) x the budget"
+[[ "${claims_waiting}" -eq "${claims_budget}" && "${growth_waiting}" -eq "${growth_budget}" ]] ||
+  fail "a team's waiting room is not its budget"
+for duration in "${headers_within}" "${idle_within}" "${handshake_within}" "${router_idle}"; do
+  [[ "${duration}" =~ ^[0-9]+s$ ]] || fail "a time bound is not rendered in whole seconds: ${duration}"
+done
+ms_of() { echo $((${1%s} * 1000)); }
+# Three connections that stall, in the background while the other cases run:
+# one that sends half a request's headers, one that finishes its TLS
+# handshake and sends nothing, and one that never starts its handshake.
+"${work}/standin" hold --addr 127.0.0.1:8443 --tls --ca "${pki}/ca.pem" \
+  --send 'GET /growth/release-helper/whoami HTTP/1.1\r\nHost: agents.tenir-door.svc\r\nAuthorization: Bearer ' \
+  --limit 60s --out "${bounds}/half-headers.json" 2>"${bounds}/half-headers.log" &
+half_pid=$!
+"${work}/standin" hold --addr 127.0.0.1:8443 --tls --ca "${pki}/ca.pem" --limit 180s \
+  --out "${bounds}/idle.json" 2>"${bounds}/idle.log" &
+idle_pid=$!
+"${work}/standin" hold --addr 127.0.0.1:8443 --limit 60s --out "${bounds}/no-handshake.json" \
+  2>"${bounds}/no-handshake.log" &
+bare_pid=$!
+pids+=("${half_pid}" "${idle_pid}" "${bare_pid}")
+stalled_at=$(now_ms)
+
+echo "-- 1. a team's budget: claims' agent answers slowly and is filled past its budget, and growth's go on"
+# More of claims' requests at once than its budget and its waiting room
+# together, each on a connection of its own, to an agent that answers after
+# four seconds; growth's requests in the same seconds.
+flood=$((claims_budget + claims_waiting + 16))
+"${work}/standin" load --url "${door}/claims/triage-helper/whoami" --token "${pod}" --ca "${pki}/ca.pem" \
+  --count "${flood}" --header "x-test-answer: own" --header "x-test-slow: 4000" \
+  --out "${bounds}/claims-flood.json" 2>"${bounds}/claims-flood.log" &
+flood_pid=$!
+sleep 1.5
+"${work}/standin" load --url "${door}/growth/release-helper/whoami" --token "${pod}" --ca "${pki}/ca.pem" \
+  --count 20 --header "x-test-answer: own" --out "${bounds}/growth-meanwhile.json" 2>"${bounds}/growth-meanwhile.log"
+growth_done=$(now_ms)
+wait "${flood_pid}" || fail "budget: the claims client failed: $(cat "${bounds}/claims-flood.log")"
+admin /stats | grep -E '^cluster\.router_(claims|growth)\.(upstream_rq_(pending|active)_overflow|upstream_rq_total|upstream_cx_total|circuit_breakers\.default\.)' |
+  tee "${bounds}/budget-stats.txt"
+summary() {
+  jq -c '{answers: length, by_status: (group_by(.status) | map({key: (.[0].status | tostring), value: length}) | from_entries),
+    errors: [.[] | select(.error) | .error] | unique, slowest_ms: ([.[].ms] | max),
+    with_envoy_headers: [.[] | select(.envoy)] | length}' "$1"
+}
+echo "budget: claims' ${flood} requests: $(summary "${bounds}/claims-flood.json")"
+echo "budget: growth's 20 requests meanwhile: $(summary "${bounds}/growth-meanwhile.json")"
+# The door's refusal for a full budget, as a caller sees it: Envoy's 503,
+# the door's sentence, its header and retry-after, and no location (the
+# driver's redirect mapper, which turns a driver's 3xx into a 403 and marks
+# it, did not touch it). An answer of the agent carries none of them.
+team_full='select(.status == 503 and (.body | startswith("this team'"'"'s agents hold as many requests"))
+  and .refusal == "team-full" and .retry_after == "1" and ((.location // "") == ""))'
+plain_answer='select(.status == 200 and ((.refusal // "") == "") and ((.retry_after // "") == ""))'
+served=$(jq "[.[] | ${plain_answer}] | length" "${bounds}/claims-flood.json")
+full=$(jq "[.[] | ${team_full}] | length" "${bounds}/claims-flood.json")
+full_slowest=$(jq '[.[] | select(.status == 503) | .ms] | max // 0' "${bounds}/claims-flood.json")
+held_most=$(jq -s '[.[] | select(.team == "claims") | .inflight] | max' "${out}/router/router.jsonl")
+echo "budget: claims got ${served} answers and ${full} refusals for a full budget, each refusal within ${full_slowest} ms;" \
+  "the router held at most ${held_most} of claims' requests at once (budget ${claims_budget})"
+echo "budget: a refusal as the caller got it: $(jq -c "[.[] | select(.status == 503)][0] | {status, body, refusal, retry_after}" \
+  "${bounds}/claims-flood.json")"
+[[ "$((served + full))" -eq "${flood}" ]] ||
+  fail "budget: claims got answers other than 200 and the full budget's 503 with its header and retry-after"
+# Up to the budget a request goes to the router; past it, it is refused at
+# once and waits for no other to finish: the agent answers after four
+# seconds, and every request arrived within the first. Each request is on a
+# connection of its own, so on either worker: Envoy counts the budget across
+# its workers, and a race between them may let one request for each other
+# worker past it (door.rs, WORKERS).
+race=$((workers - 1))
+echo "budget: ${workers} worker(s), so up to ${race} request(s) past the budget by a race between them"
+[[ "${served}" -ge "${claims_budget}" && "${served}" -le "$((claims_budget + race))" && "${full}" -eq "$((flood - served))" ]] ||
+  fail "budget: ${served} served and ${full} refused of ${flood}, not ${claims_budget} (up to ${race} more) and the rest"
+[[ "${full_slowest}" -le 1000 ]] || fail "budget: a refusal took ${full_slowest} ms, not at once"
+[[ "${held_most}" -ge "${claims_budget}" && "${held_most}" -le "$((claims_budget + race))" ]] ||
+  fail "budget: the router held ${held_most} of claims' requests at once"
+growth_ok=$(jq '[.[] | select(.status == 200 and .ms <= 2000)] | length' "${bounds}/growth-meanwhile.json")
+held_until=$(jq '[.[] | select(.status == 200) | .started + .ms] | max' "${bounds}/claims-flood.json")
+echo "budget: growth's requests: ${growth_ok} of 20 answered 200 within 2 s, the last at $((growth_done - stalled_at)) ms;" \
+  "claims' last answer came $((held_until - growth_done)) ms after it"
+[[ "${growth_ok}" -eq 20 ]] || fail "budget: growth's requests were refused or slowed while claims' budget was full"
+[[ "${held_until}" -gt "${growth_done}" ]] || fail "budget: claims' budget was no longer full when growth asked"
+overflow_growth=$(awk -F': ' '$1 ~ /^cluster\.router_growth\.upstream_rq_(pending|active)_overflow$/ { s += $2 } END { print s + 0 }' \
+  "${bounds}/budget-stats.txt")
+overflow_claims=$(awk -F': ' '$1 ~ /^cluster\.router_claims\.upstream_rq_(pending|active)_overflow$/ { s += $2 } END { print s + 0 }' \
+  "${bounds}/budget-stats.txt")
+echo "budget: Envoy counted ${overflow_claims} overflows on router_claims and ${overflow_growth} on router_growth"
+[[ "${overflow_claims}" -ge "${full}" ]] || fail "budget: Envoy counted fewer overflows than refusals"
+[[ "${overflow_growth}" -eq 0 ]] || fail "budget: growth's budget overflowed"
+for file in claims-flood growth-meanwhile; do
+  [[ "$(jq '[.[] | select(.envoy)] | length' "${bounds}/${file}.json")" -eq 0 ]] ||
+    fail "budget: an answer of ${file} carried a header of Envoy's"
+done
+# A team's cluster towards the router, as Envoy reads it: its connections
+# open, its requests in flight and waiting, and what is left of each bound.
+readouts() {
+  admin /stats | grep -E "^cluster\.router_$1\.(upstream_cx_active|upstream_cx_total|upstream_cx_overflow|upstream_cx_idle_timeout|upstream_rq_active|upstream_rq_pending_active|circuit_breakers\.default\.remaining_(cx|rq|pending)):"
+}
+readout() { awk -F': ' -v k="cluster.router_$1.$2" '$1 == k { print $2 }' "$3"; }
+# Once a case's requests are answered, the team holds none in flight and
+# none waiting, and its whole budget is left. Its connections stay open,
+# idle, for the next burst: a request that finds one takes it, and the
+# door makes one only for a request that waits. The limit on connections
+# never bound (upstream_cx_overflow stays 0): it is what the requests in
+# flight and waiting can open on each worker. Envoy counts the limit and
+# what is left of it for the cluster, across its workers: the connections
+# open and remaining_cx add up to the limit.
+drained() {
+  local team="$1" budget="$2" limit="$3" name="$4" file="${bounds}/readouts-$5.txt"
+  sleep 0.5
+  readouts "${team}" >"${file}"
+  local cx rq pending left_cx left_rq left_pending overflow
+  cx=$(readout "${team}" upstream_cx_active "${file}")
+  overflow=$(readout "${team}" upstream_cx_overflow "${file}")
+  rq=$(readout "${team}" upstream_rq_active "${file}")
+  pending=$(readout "${team}" upstream_rq_pending_active "${file}")
+  left_cx=$(readout "${team}" circuit_breakers.default.remaining_cx "${file}")
+  left_rq=$(readout "${team}" circuit_breakers.default.remaining_rq "${file}")
+  left_pending=$(readout "${team}" circuit_breakers.default.remaining_pending "${file}")
+  echo "${name}: router_${team} holds ${cx} connection(s) open, ${rq} request(s) in flight and ${pending} waiting;" \
+    "left: remaining_rq ${left_rq} and remaining_pending ${left_pending} of ${budget}, remaining_cx ${left_cx} of ${limit};" \
+    "the limit on connections bound ${overflow} time(s)"
+  [[ "${rq}" -eq 0 && "${pending}" -eq 0 ]] || fail "${name}: router_${team} still holds requests"
+  [[ "${left_rq}" -eq "${budget}" && "${left_pending}" -eq "${budget}" ]] ||
+    fail "${name}: router_${team} has less than its budget left"
+  [[ "${overflow}" -eq 0 ]] || fail "${name}: router_${team}'s limit on connections bound ${overflow} time(s)"
+  [[ "$((cx + left_cx))" -eq "${limit}" ]] ||
+    fail "${name}: router_${team}'s ${cx} connection(s) open and remaining_cx ${left_cx} do not add up to its limit ${limit}"
+}
+drained claims "${claims_budget}" "${claims_cx}" "budget, after the flood" after-flood
+
+echo "-- 1b. a second burst of claims' whole budget, on one HTTP/2 connection, all held by the router at once"
+# Right after the first: claims' connections to the router from the flood
+# are still open, idle, within ${router_idle}.
+made_before=$(readout claims upstream_cx_total "${bounds}/readouts-after-flood.txt")
+open_before=$(readout claims upstream_cx_active "${bounds}/readouts-after-flood.txt")
+burst_from=$(now_ms)
+"${work}/standin" streams --addr 127.0.0.1:8443 --ca "${pki}/ca.pem" --path /claims/triage-helper/whoami \
+  --token "${pod}" --streams "${claims_budget}" --header "x-test-answer: own" --header "x-test-slow: 2000" \
+  --out "${bounds}/second-burst.json" 2>"${bounds}/second-burst.log" ||
+  fail "second burst: the client failed: $(cat "${bounds}/second-burst.log")"
+echo "second burst: $(jq -c 'del(.answers)' "${bounds}/second-burst.json")"
+ok=$(jq "[.answers[] | ${plain_answer}] | length" "${bounds}/second-burst.json")
+refused=$(jq '[.answers[] | select(.status != 200)] | length' "${bounds}/second-burst.json")
+held=$(jq -s --argjson from "${burst_from}" '[.[] | select(.team == "claims" and .ms >= $from) | .inflight] | max // 0' \
+  "${out}/router/router.jsonl")
+drained claims "${claims_budget}" "${claims_cx}" "second burst, after it" after-second-burst
+made=$(($(readout claims upstream_cx_total "${bounds}/readouts-after-second-burst.txt") - made_before))
+echo "second burst: ${ok} of ${claims_budget} streams answered 200 and ${refused} otherwise; the router held ${held} of" \
+  "claims' requests at once; the door made ${made} new connection(s) to the router for it, with ${open_before}" \
+  "of the flood's open before it, on both workers"
+[[ "${ok}" -eq "${claims_budget}" && "${refused}" -eq 0 ]] ||
+  fail "second burst: ${ok} of ${claims_budget} served, ${refused} refused, after the first burst had drained"
+[[ "${held}" -eq "${claims_budget}" ]] || fail "second burst: the router held ${held} of claims' requests at once, not ${claims_budget}"
+# The burst's one connection is on one worker, whose pool holds the idle
+# connections that worker made in the flood, and no other worker's: a stream
+# takes one of them, and the door makes a connection only for a stream that
+# finds none. With one worker that is none; with more, fewer than the
+# budget, since the worker made connections in the flood.
+if [[ "${workers}" -eq 1 ]]; then
+  [[ "${made}" -eq 0 ]] || fail "second burst: the door made ${made} new connection(s) to the router with one worker"
+else
+  [[ "${made}" -lt "${claims_budget}" ]] ||
+    fail "second burst: the door made ${made} new connection(s) to the router, so no idle one of the flood served"
+fi
+
+echo "-- 1c. a driver that forges on the requests it allows, during a flood that fills claims' budget"
+# The one limit on the refusal's header (door.rs, REFUSAL_HEADER): on the
+# door's refusal of a request that the team's own driver allowed, what the
+# driver added to its allow reaches the caller, and no filter of the door's
+# drops it. Claims' stand-in driver allows every request of a second flood
+# and adds tenir-door-refusal: forged-by-the-driver, tenir-door-from-the-driver:
+# 1 and its marker to each. The job records what the door's refusals then
+# carry of the door's headers; nothing else of them changes: Envoy's 503,
+# the door's sentence, retry-after: 1, no location, no header of Envoy's.
+# The agent's answers carry the marker and no header of the door's.
+"${work}/standin" load --url "${door}/claims/triage-helper/whoami" --token "${pod}" --ca "${pki}/ca.pem" \
+  --count "${flood}" --header "x-test-answer: own" --header "x-test-slow: 4000" \
+  --header "x-test-forge-refusal: driver:forged-by-the-driver" \
+  --out "${bounds}/forged-flood.json" 2>"${bounds}/forged-flood.log" ||
+  fail "forged flood: the claims client failed: $(cat "${bounds}/forged-flood.log")"
+echo "forged flood: claims' ${flood} requests: $(summary "${bounds}/forged-flood.json")"
+door_refusal='select(.status == 503 and (.body | startswith("this team'"'"'s agents hold as many requests"))
+  and .retry_after == "1" and ((.location // "") == "") and ((.envoy // []) | length) == 0)'
+agent_forged='select(.status == 200 and ((.retry_after // "") == "") and ((.envoy // []) | length) == 0
+  and ((.door // {}) | keys | map(select(startswith("tenir-door-"))) | length) == 0
+  and ((.door // {})["x-test-refusal-sent-by-driver"] // [] | length) > 0)'
+forged_served=$(jq "[.[] | ${agent_forged}] | length" "${bounds}/forged-flood.json")
+forged_full=$(jq "[.[] | ${door_refusal}] | length" "${bounds}/forged-flood.json")
+echo "forged flood: ${forged_served} answers of the agent with the driver's marker and no header of the door's," \
+  "${forged_full} refusals for a full budget"
+echo "forged flood: the door's refusals carried, of the door's headers and the driver's marker:" \
+  "$(jq -c "[.[] | ${door_refusal} | (.door // {})] | group_by(.) | map({headers: .[0], refusals: length})" \
+    "${bounds}/forged-flood.json")"
+[[ "$((forged_served + forged_full))" -eq "${flood}" ]] ||
+  fail "forged flood: answers other than the agent's 200 with the marker alone and the door's 503 for a full budget"
+[[ "${forged_served}" -ge "${claims_budget}" && "${forged_served}" -le "$((claims_budget + race))" ]] ||
+  fail "forged flood: ${forged_served} served of ${flood}, not ${claims_budget} (up to ${race} more)"
+[[ "${forged_full}" -ge 1 ]] || fail "forged flood: no refusal for a full budget, so the case shows nothing"
+drained claims "${claims_budget}" "${claims_cx}" "forged flood, after it" after-forged-flood
+
+echo "-- 2. a caller's HTTP/2 connection carries at most ${cap_streams} requests at once"
+# The door offers no ALPN: a caller speaks HTTP/2 to it by prior knowledge,
+# and Envoy's codec tells it by the preface. The client opens every stream at
+# once, without waiting for an answer.
+codec_stats() {
+  admin /stats | grep -E '^(http\.door\.downstream_cx_protocol_error|http\.door\.downstream_cx_http2_total|http2\.[a-z_]+):' |
+    grep -vE '^http2\.(dynamic_table|pending_send_bytes|streams_active|deferred_stream_close)'
+}
+streams_case() {
+  local name="$1" count="$2" slow="$3"
+  codec_stats >"${bounds}/${name}-codec-before.txt"
+  "${work}/standin" streams --addr 127.0.0.1:8443 --ca "${pki}/ca.pem" --path /growth/release-helper/whoami \
+    --token "${pod}" --streams "${count}" --header "x-test-answer: own" --header "x-test-slow: ${slow}" \
+    --out "${bounds}/${name}.json" 2>"${bounds}/${name}.log" &
+  local pid=$!
+  sleep 0.5
+  expect 200 "${name}: another connection meanwhile" "${auth[@]}" -H "x-test-answer: own" \
+    "${door}/claims/triage-helper/whoami"
+  wait "${pid}" || fail "${name}: the client failed: $(cat "${bounds}/${name}.log")"
+  codec_stats >"${bounds}/${name}-codec-after.txt"
+  echo "${name}: $(jq -c 'del(.answers)' "${bounds}/${name}.json")"
+  echo "${name}: Envoy's codec readings that moved: $(diff "${bounds}/${name}-codec-before.txt" \
+    "${bounds}/${name}-codec-after.txt" | grep '^>' | cut -c3- | tr '\n' ' ')"
+}
+# The agent answers after two seconds, so that every stream reaches the
+# team's pool before the first answer frees a place.
+streams_case streams-at-the-cap "${cap_streams}" 2000
+advertised=$(jq '.max_concurrent_streams' "${bounds}/streams-at-the-cap.json")
+answered=$(jq '[.statuses[]] | add // 0' "${bounds}/streams-at-the-cap.json")
+served=$(jq "[.answers[] | ${plain_answer}] | length" "${bounds}/streams-at-the-cap.json")
+full=$(jq "[.answers[] | ${team_full}] | length" "${bounds}/streams-at-the-cap.json")
+echo "streams: the door advertised ${advertised}, and answered ${answered} of ${cap_streams} streams opened at once" \
+  "on one connection ($(jq -c .statuses "${bounds}/streams-at-the-cap.json")): ${served} served, ${full} refused for" \
+  "growth's full budget of ${growth_budget}"
+[[ "${advertised}" -eq "${cap_streams}" ]] || fail "streams: the door advertised ${advertised}, not ${cap_streams}"
+[[ "${answered}" -eq "${cap_streams}" ]] || fail "streams: ${answered} of ${cap_streams} streams at the cap were answered"
+# Growth's budget is less than the cap: of one caller's burst on a cold or
+# a warm cluster, its budget is served, each stream past it gets the door's
+# refusal, and nothing else.
+want=$((growth_budget < cap_streams ? growth_budget : cap_streams))
+[[ "${served}" -eq "${want}" && "${full}" -eq "$((cap_streams - want))" ]] ||
+  fail "streams: ${served} served and ${full} refused for a full budget, not ${want} and $((cap_streams - want))"
+drained growth "${growth_budget}" "${growth_cx}" "streams, after the cap" after-streams
+[[ "$(jq '.with_envoy_headers' "${bounds}/streams-at-the-cap.json")" -eq 0 ]] ||
+  fail "streams: an answer carried a header of Envoy's"
+opened=$((cap_streams + 20))
+streams_case streams-past-the-cap "${opened}" 3000
+answered=$(jq '[.statuses[]] | add // 0' "${bounds}/streams-past-the-cap.json")
+reset=$(jq '[.resets[]] | add // 0' "${bounds}/streams-past-the-cap.json")
+ended=$(jq -r '.read_error' "${bounds}/streams-past-the-cap.json")
+protocol_errors=$(($(awk -F': ' '$1 == "http.door.downstream_cx_protocol_error" { print $2 }' "${bounds}/streams-past-the-cap-codec-after.txt") - $(awk -F': ' '$1 == "http.door.downstream_cx_protocol_error" { print $2 }' "${bounds}/streams-past-the-cap-codec-before.txt")))
+echo "streams: of ${opened} streams opened at once, ${answered} were answered and ${reset} reset" \
+  "($(jq -c .resets "${bounds}/streams-past-the-cap.json")); the connection ended '${ended}'," \
+  "GOAWAY '$(jq -r .goaway "${bounds}/streams-past-the-cap.json")'; Envoy counted ${protocol_errors} protocol error(s)"
+[[ "${answered}" -le "${cap_streams}" ]] || fail "streams: ${answered} streams answered on one connection, past the cap"
+# RFC 9113, 5.1.2, allows a stream error for each stream past the cap; Envoy
+# 1.39.5 ends the whole connection instead.
+[[ "${reset}" -ge "$((opened - cap_streams))" || ("${ended}" != "" && "${protocol_errors}" -ge 1) ]] ||
+  fail "streams: the door neither reset the streams past its cap nor ended the connection"
+
+echo "-- the door closes a team's idle connections to the router after ${router_idle}"
+# Since the second burst, claims was asked once on another connection in
+# each streams case, which ended seconds ago.
+closed_idle=""
+idle_from=$(now_ms)
+for _ in $(seq 1 $((${router_idle%s} * 2 + 10))); do
+  readouts claims >"${bounds}/readouts-idle.txt"
+  if [[ "$(readout claims upstream_cx_active "${bounds}/readouts-idle.txt")" -eq 0 ]]; then
+    closed_idle="all closed $(($(now_ms) - idle_from)) ms after this check began"
+    break
+  fi
+  sleep 0.5
+done
+echo "idle: router_claims holds $(readout claims upstream_cx_active "${bounds}/readouts-idle.txt") connection(s);" \
+  "$(readout claims upstream_cx_idle_timeout "${bounds}/readouts-idle.txt") closed for their idle time; ${closed_idle:-not closed}"
+[[ -n "${closed_idle}" && "$(readout claims upstream_cx_idle_timeout "${bounds}/readouts-idle.txt")" -ge 1 ]] ||
+  fail "idle: claims' connections to the router were not closed for their idle time"
+
+echo "-- 4. the door takes at most ${cap_connections} connections, and its readiness and status go on answering"
+memory() { admin /memory | jq -c '{allocated: (.allocated | tonumber), heap_size: (.heap_size | tonumber)}'; }
+cgroup() { docker stats --no-stream --format '{{.MemUsage}}' door-envoy; }
+overload() { admin /stats | grep -E '^overload\.'; }
+before_memory=$(memory)
+echo "connections: before, Envoy's memory ${before_memory}, the container's $(cgroup)"
+overload | tee "${bounds}/overload-before.txt"
+rm -f "${work}/release"
+asked=$((cap_connections + 100))
+"${work}/standin" conns --addr 127.0.0.1:8443 --ca "${pki}/ca.pem" --count "${asked}" \
+  --path /growth/release-helper/whoami --token "${pod}" --status-url http://127.0.0.1:8090/loaded \
+  --ready-url http://127.0.0.1:8081/ready --out "${bounds}/connections.json" --release "${work}/release" --hold 40s \
+  2>"${bounds}/connections.log" &
+conns_pid=$!
+for _ in $(seq 1 120); do
+  [[ -s "${bounds}/connections.json" ]] && break
+  sleep 0.5
+done
+held_memory=$(memory)
+echo "connections: while held, Envoy's memory ${held_memory}, the container's $(cgroup)"
+overload | tee "${bounds}/overload-held.txt"
+admin /stats | grep -E '^listener\.0\.0\.0\.0_(8443|8090|8081)\.downstream_(cx_active|cx_total|global_cx_overflow|cx_overload_reject)' |
+  tee "${bounds}/listeners-held.txt"
+# The cases above left Envoy on a later version of the files than
+# ${version}: the status listener's /loaded answers whatever it holds.
+expect 200 "connections: the keeper's check of what Envoy loaded, at the cap" http://127.0.0.1:8090/loaded
+expect 200 "connections: the kubelet's probe, at the cap" http://127.0.0.1:8081/ready
+touch "${work}/release"
+wait "${conns_pid}" || fail "connections: the client failed: $(cat "${bounds}/connections.log")"
+echo "connections: $(jq -c . "${bounds}/connections.json")"
+echo "connections: at release, $(jq -c . "${bounds}/connections-at-release.json")"
+held=$(jq '.held' "${bounds}/connections.json")
+pressure=$(awk -F': ' '$1 == "overload.envoy.resource_monitors.cgroup_memory.pressure" { print $2 }' "${bounds}/overload-held.txt")
+failed_reads=$(awk -F': ' '$1 == "overload.envoy.resource_monitors.cgroup_memory.failed_updates" { print $2 }' \
+  "${bounds}/overload-held.txt")
+overflowed=$(awk -F': ' '$1 == "listener.0.0.0.0_8443.downstream_global_cx_overflow" { print $2 }' "${bounds}/listeners-held.txt")
+each=$((($(jq '.allocated' <<<"${held_memory}") - $(jq '.allocated' <<<"${before_memory}")) / (held > 0 ? held : 1)))
+echo "connections: the door held ${held} of ${asked} and refused ${overflowed:-none} at its cap of ${cap_connections};" \
+  "Envoy's heap grew by about ${each} bytes a connection; the memory monitor read ${pressure:-nothing} % of the limit" \
+  "(failed reads: ${failed_reads:-none})"
+[[ "${held}" -le "${cap_connections}" ]] || fail "connections: the door held ${held}, past its cap"
+# The stalled connections above, if still open, count too.
+[[ "${held}" -ge "$((cap_connections - 8))" ]] || fail "connections: the door held ${held}, well short of its cap"
+still=$(jq '.held' "${bounds}/connections-at-release.json")
+[[ "${still}" -ge "$((cap_connections - 8))" ]] || fail "connections: the door held ${still} at release, well short of its cap"
+[[ "${overflowed:-0}" -ge "$((asked - cap_connections))" ]] || fail "connections: Envoy refused ${overflowed:-0} at its cap"
+[[ "$(jq -r '.held_request' "${bounds}/connections.json")" == "answered 200" ]] ||
+  fail "connections: a request on a connection the door held got $(jq '.held_request' "${bounds}/connections.json")"
+jq -e '.new_connection | test("^(refused|closed)")' "${bounds}/connections.json" >/dev/null ||
+  fail "connections: a new connection at the cap was $(jq '.new_connection' "${bounds}/connections.json")"
+[[ "$(jq '.status' "${bounds}/connections.json")" == 200 ]] || fail "connections: the status listener did not answer at the cap"
+[[ "$(jq '.ready' "${bounds}/connections.json")" == 200 ]] || fail "connections: the readiness listener did not answer at the cap"
+[[ "${failed_reads:-1}" -eq 0 && "${pressure:-0}" -gt 0 ]] ||
+  fail "connections: the memory monitor read nothing of the container's memory"
+[[ "${pressure:-100}" -lt 95 ]] || fail "connections: at the cap the door was at ${pressure} % of its memory limit, where it sheds"
+sleep 1
+expect 200 "connections: a new connection once the others closed" "${auth[@]}" -H "x-test-answer: own" \
+  "${door}/growth/release-helper/whoami"
+
+echo "-- 3. a request's headers arrive in time, a handshake ends, and an idle connection ends"
+wait "${half_pid}" "${idle_pid}" "${bare_pid}"
+for name in half-headers no-handshake idle; do
+  echo "${name}: $(jq -c . "${bounds}/${name}.json" 2>/dev/null || cat "${bounds}/${name}.log")"
+done
+# A stalled connection ends at its bound. When the door answers first (the
+# half-headers' 408), the answer comes at the bound and the connection ends
+# up to one second later: Envoy waits that long for the caller to close
+# after an answer that closes the connection (the connection manager's
+# delayed_close_timeout, 1000 ms by default in 1.39.5), and this client
+# does not close. The margin is for the runner's scheduling.
+within() {
+  local name="$1" bound="$2" closed by answered
+  closed=$(jq '.closed_after_ms' "${bounds}/${name}.json")
+  by=$(jq '.closed_by_the_door' "${bounds}/${name}.json")
+  answered=$(jq '.answered_after_ms // empty' "${bounds}/${name}.json")
+  echo "${name}: closed by the door ${by}, ${closed} ms after it stalled (bound ${bound} ms)" \
+    "${answered:+, answered ${answered} ms after it stalled}"
+  [[ "${by}" == true ]] || fail "${name}: the door did not close the connection"
+  local at="${answered:-${closed}}" delayed=0
+  [[ -n "${answered}" ]] && delayed=1000
+  [[ "${at}" -ge "$((bound - 500))" && "${at}" -le "$((bound + 1000))" ]] ||
+    fail "${name}: ended ${at} ms after it stalled, not at the bound of ${bound} ms"
+  [[ "${closed}" -ge "${at}" && "${closed}" -le "$((at + delayed + 500))" ]] ||
+    fail "${name}: closed ${closed} ms after it stalled, ${at} ms after its answer"
+}
+within half-headers "$(ms_of "${headers_within}")"
+within no-handshake "$(ms_of "${handshake_within}")"
+within idle "$(ms_of "${idle_within}")"
+if jq -r '.received' "${bounds}/half-headers.json" | grep -qi '^x-envoy-'; then
+  fail "half-headers: the door's answer carried a header of Envoy's"
+fi
+echo "half-headers: the door answered $(jq -r '.received' "${bounds}/half-headers.json" | head -n 1)"
+
+echo "-- 5. no answer carries a header of Envoy's"
+echo "${envoy_checked} answers checked so far: ${envoy_from_agent} carried the agent's marker and" \
+  "${envoy_from_driver} the driver's, so each was sent with a header of Envoy's; none reached the caller"
+[[ "${envoy_from_agent}" -ge 1 && "${envoy_from_driver}" -ge 1 ]] ||
+  fail "no answer was sent with a header of Envoy's: the case shows nothing"
 
 echo "== the door finds the leader among a team's driver replicas (design 19.9)"
 # Claims' driver has replicas at 127.0.0.2 (driver-claims) and 127.0.0.7
@@ -1744,9 +2253,11 @@ growth_flags() {
 }
 # Envoy's counts of the connections to growth's driver (the health checks'
 # own connections are not among them): made, open, closed by the remote
-# side, and of those, closed with a stream on them.
+# side, and of those, closed with a stream on them; and the streams on them:
+# open, and begun. A question is a stream, and so is each worker's
+# access-log stream, which stays open while the driver takes it.
 growth_cx() {
-  echo "made $(stat_of cluster.driver_growth.upstream_cx_total), open $(stat_of cluster.driver_growth.upstream_cx_active), closed by the remote side $(stat_of cluster.driver_growth.upstream_cx_destroy_remote), of which with a stream on them $(stat_of cluster.driver_growth.upstream_cx_destroy_remote_with_active_rq)"
+  echo "made $(stat_of cluster.driver_growth.upstream_cx_total), open $(stat_of cluster.driver_growth.upstream_cx_active), closed by the remote side $(stat_of cluster.driver_growth.upstream_cx_destroy_remote), of which with a stream on them $(stat_of cluster.driver_growth.upstream_cx_destroy_remote_with_active_rq); streams open $(stat_of cluster.driver_growth.upstream_rq_active), begun $(stat_of cluster.driver_growth.upstream_rq_total)"
 }
 # A number from the real server's state, by a jq expression.
 real_state() { jq -r "$1" "${real}/state.json" 2>/dev/null; }
@@ -1802,10 +2313,87 @@ else
   wait_growth healthy 15 || fail "real driver: 127.0.0.3 is not healthy 15 s after the real server started"
   echo "growth's host: $(growth_flags); the server's health answers: $(real_state '.health_serving') SERVING, $(real_state '.health_not_serving') NOT_SERVING"
 
-  echo "-- real driver: a listed caller calls twice with one Tenir-Session"
-  expect 200 "real driver: helpdesk, session one, first" -H "Authorization: Bearer ${listed_pod}" \
-    -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  echo "-- real driver: a connection with no stream on it while the first request's agent answers, and the door's pings close nothing"
+  # A worker of Envoy's opens its access-log stream to a driver at its first
+  # log line, and logs a request when it completes. So from a worker's first
+  # question to the driver until that request's log line, the connection
+  # that carried the question carries no stream, and the door pings it every
+  # 3 s (design 19.9); so does any connection whose log stream ended, until
+  # the next line. Design 19.9 asks the driver to take the door's pings on a
+  # connection with no stream: a gRPC server with grpc-go's default
+  # enforcement answers them with GOAWAY too_many_pings. Growth's stand-in
+  # stopped, and its connections went with it (open 0 above): the real
+  # server's first request opens the first connection to it, and its agent
+  # answers after ${slow_ms} ms. Envoy's readouts, for the cluster, all its
+  # workers: upstream_cx_active, the connections open; upstream_rq_active,
+  # the streams open on them (a question is one, a worker's log stream one);
+  # upstream_cx_destroy_remote, connections the driver's side closed;
+  # upstream_cx_close_notify, those closed on a GOAWAY; http2.keepalive_timeout,
+  # those closed for a PING unanswered within 2 s. Envoy counts no PING it
+  # sent: that the door pings is the keepalive case's, above. Every half
+  # second of the hold, from half a second after the router got the request
+  # to half a second before its agent answers, at least one connection is
+  # open and no stream is: every open connection has no stream. Over the
+  # hold, none is closed by the server, by a GOAWAY or for a PING; the
+  # request then answers 200 and its log line reaches the driver.
+  remote_closed() { stat_of cluster.driver_growth.upstream_cx_destroy_remote; }
+  local_closed() { stat_of cluster.driver_growth.upstream_cx_destroy_local; }
+  goaways() { stat_of cluster.driver_growth.upstream_cx_close_notify; }
+  ping_timeouts() { stat_of cluster.driver_growth.http2.keepalive_timeout; }
+  open_now() { stat_of cluster.driver_growth.upstream_cx_active; }
+  streams_now() { stat_of cluster.driver_growth.upstream_rq_active; }
+  made_so_far() { stat_of cluster.driver_growth.upstream_cx_total; }
+  # Every half second until the file $1 exists: the time, the connections
+  # open and the streams open, from one read of Envoy's counts.
+  growth_samples() {
+    while [[ ! -e "$1" ]]; do
+      admin /stats | awk -F': ' -v t="$(now_ms)" '
+        $1 == "cluster.driver_growth.upstream_cx_active" { c = $2 }
+        $1 == "cluster.driver_growth.upstream_rq_active" { r = $2 }
+        END { print t, c + 0, r + 0 }'
+      sleep 0.5
+    done
+  }
+  slow_ms=9000
+  echo "real driver: before the first request, growth's connections: $(growth_cx)"
+  [[ "$(open_now)" -eq 0 ]] ||
+    fail "real driver: a connection to growth's driver was open before its first request: the hold may show none fresh"
+  closed_before=$(remote_closed)
+  goaways_before=$(goaways)
+  timeouts_before=$(ping_timeouts)
+  logged_before=$(real_state '.log_lines')
+  rm -f "${work}/held-answered"
+  growth_samples "${work}/held-answered" >"${real}/held-samples.txt" &
+  sampler_pid=$!
+  expect 200 "real driver: helpdesk, session one, first, its agent answering after ${slow_ms} ms" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: one" -H "x-test-slow: ${slow_ms}" \
+    "${door}/growth/release-helper/whoami"
+  touch "${work}/held-answered"
+  wait "${sampler_pid}"
   first_target=$(echoed '.headers["ate-target-actor"][0]')
+  held_from=$(echoed '.ms')
+  held=$(awk -v a="$((held_from + 500))" -v b="$((held_from + slow_ms - 500))" '
+    $1 >= a && $1 <= b { n++; if (n == 1) { first = $1; open = $2 } last = $1
+      if ($2 < open) open = $2; if ($3 > streams) streams = $3 }
+    END { printf "%d %d %d %d\n", n, last - first, open, streams }' "${real}/held-samples.txt")
+  read -r held_readings held_span held_fewest_open held_most_streams <<<"${held}"
+  closed=$(($(remote_closed) - ${closed_before:-0}))
+  goaway_closed=$(($(goaways) - ${goaways_before:-0}))
+  echo "real driver: during the hold, ${held_readings} reading(s) over ${held_span} ms: at least" \
+    "${held_fewest_open} connection(s) open and at most ${held_most_streams} stream(s); over it ${closed} closed by" \
+    "the server, ${goaway_closed} on a GOAWAY, ping timeouts ${timeouts_before:-0} -> $(ping_timeouts)"
+  [[ "${held_readings}" -ge 10 && "${held_span}" -ge 7000 ]] ||
+    fail "real driver: ${held_readings} reading(s) over ${held_span} ms of the hold: too few to cover two pings"
+  [[ "${held_fewest_open}" -ge 1 ]] || fail "real driver: no connection to the real driver was open through the hold"
+  [[ "${held_most_streams}" -eq 0 ]] ||
+    fail "real driver: a stream was open during the hold: the connection did not go without one"
+  [[ "${closed}" -eq 0 && "${goaway_closed}" -eq 0 ]] ||
+    fail "real driver: the real server closed a connection with no stream that the door pinged"
+  [[ "$(ping_timeouts)" == "${timeouts_before}" ]] || fail "real driver: a ping to the real server went unanswered"
+  wait_state ".log_lines > ${logged_before:-0}" 5 || fail "real driver: the held request's log line did not reach the driver"
+  echo "real driver: its log line arrived; growth's connections after it: $(growth_cx)"
+
+  echo "-- real driver: a listed caller calls twice with one Tenir-Session"
   expect 200 "real driver: helpdesk, session one, again" -H "Authorization: Bearer ${listed_pod}" \
     -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
   again_target=$(echoed '.headers["ate-target-actor"][0]')
@@ -1863,39 +2451,43 @@ else
   [[ "$(real_state '.unmatched')" -eq "${refused_sent}" ]] ||
     fail "real driver: $(real_state '.unmatched') log lines matched no request, not the ${refused_sent} refused"
 
-  echo "-- real driver: the door's pings on an idle connection close nothing"
-  # The door pings each connection to a driver every 3 s (design 19.9); the
-  # real server must answer them on a connection with no stream and close
-  # none. The real server is left idle for 20 s with the door up, about six
-  # PINGs on each connection: only the health checks, on their own
-  # connection, reach it. At least two connections stay open through the
-  # wait (the access-log stream's carries a stream; the others carry
-  # none), and none has to be made again.
-  remote_closed() { stat_of cluster.driver_growth.upstream_cx_destroy_remote; }
-  ping_timeouts() { stat_of cluster.driver_growth.http2.keepalive_timeout; }
-  open_now() { stat_of cluster.driver_growth.upstream_cx_active; }
-  made_so_far() { stat_of cluster.driver_growth.upstream_cx_total; }
+  echo "-- real driver: the door's pings close nothing on connections that carry the log streams"
+  # The door pings each connection to a driver every 3 s (design 19.9). By
+  # now each of Envoy's workers that asked the driver has logged a request,
+  # so its connection carries its access-log stream; the first case of the
+  # real driver showed a connection with no stream. The real server is left
+  # 20 s with the door up, about six PINGs on each connection; only the
+  # health checks, on their own connection, reach it. Each second Envoy's
+  # readouts must show a connection open and at least as many streams open
+  # as connections; over the wait none made, none closed by the server, no
+  # PING unanswered.
   closed_before=$(remote_closed)
   timeouts_before=$(ping_timeouts)
   made_before=$(made_so_far)
   asked=$(real_state '.checks')
   echo "real driver: before the idle wait, growth's connections: $(growth_cx)"
   fewest_open=$(open_now)
+  fewest_spare=$(($(streams_now) - fewest_open))
   for _ in $(seq 1 20); do
     sleep 1
     open=$(open_now)
+    spare=$(($(streams_now) - ${open:-0}))
     [[ "${open:-0}" -lt "${fewest_open:-0}" ]] && fewest_open=${open:-0}
+    [[ "${spare}" -lt "${fewest_spare}" ]] && fewest_spare=${spare}
   done
+  made=$(($(made_so_far) - ${made_before:-0}))
+  closed=$(($(remote_closed) - ${closed_before:-0}))
+  echo "real driver: after 20 s idle, growth's connections: $(growth_cx)"
+  echo "real driver: through the 20 s, at least ${fewest_open:-0} connection(s) open, never fewer streams open than" \
+    "connections (fewest streams beyond them: ${fewest_spare}); ${made} made, ${closed} closed by the server," \
+    "ping timeouts ${timeouts_before:-0} -> $(ping_timeouts)"
   [[ "$(real_state '.checks')" == "${asked}" ]] || fail "real driver: the idle wait was not idle"
-  echo "real driver: after 20 s idle, growth's connections: $(growth_cx); ping timeouts ${timeouts_before:-0} -> $(ping_timeouts), at least ${fewest_open:-0} open through the wait"
-  [[ "${fewest_open:-0}" -ge 2 ]] ||
-    fail "real driver: ${fewest_open:-0} connection(s) open at some point of the wait, not at least 2 for the pings"
-  [[ "$(made_so_far)" == "${made_before}" ]] ||
-    fail "real driver: $(($(made_so_far) - ${made_before:-0})) new connection(s) made during the idle wait"
-  [[ "$(remote_closed)" == "${closed_before}" ]] ||
-    fail "real driver: the real server closed $(($(remote_closed) - ${closed_before:-0})) idle connection(s) the door pinged"
-  [[ "$(ping_timeouts)" == "${timeouts_before}" ]] ||
-    fail "real driver: a ping to the real server went unanswered"
+  [[ "${fewest_open:-0}" -ge 1 ]] || fail "real driver: no connection to the real driver was open through the wait"
+  [[ "${fewest_spare}" -ge 0 ]] ||
+    fail "real driver: fewer streams than connections at a reading: a worker's log stream ended while the driver served"
+  [[ "${made}" -eq 0 ]] || fail "real driver: ${made} new connection(s) made during the idle wait"
+  [[ "${closed}" -eq 0 ]] || fail "real driver: the real server closed ${closed} connection(s) the door pinged"
+  [[ "$(ping_timeouts)" == "${timeouts_before}" ]] || fail "real driver: a ping to the real server went unanswered"
 
   echo "-- real driver: a refusal of the driver's with Retry-After reaches the caller, in a fixed sentence"
   # Substrate answers UNAVAILABLE to every try of a find: the server's own
@@ -1985,10 +2577,37 @@ else
   [[ "${other}" == 000 ]] || fail "real driver: a client with another identity got an answer"
 
   echo "-- real driver: a switch stops the real server serving, and the door refuses the team"
+  # While it serves, the door's connections to it carry the access-log
+  # streams: Envoy counts them among the streams open.
+  echo "real driver: growth's connections while it serves: $(growth_cx)"
+  streams_serving=$(stat_of cluster.driver_growth.upstream_rq_active)
+  open_serving=$(open_now)
+  local_before=$(local_closed)
+  remote_before=$(remote_closed)
+  goaways_before=$(goaways)
+  [[ "${streams_serving:-0}" -ge 1 ]] ||
+    fail "real driver: Envoy counts ${streams_serving:-0} stream(s) open to the serving driver, not its access-log stream"
   stopped_at=$(now_ms)
   echo stop >"${work}/switch-growth"
   wait_growth unhealthy 5 || fail "real driver: 127.0.0.3 is still healthy 5 s after the server stopped serving"
   echo "real driver: unhealthy $(($(now_ms) - stopped_at)) ms after the switch; log streams ended: $(real_state '.streams_ended')"
+  # The driver ended its log streams, and Envoy 1.39.5 drains a host's
+  # connections when its health check fails (ClusterManagerImpl::
+  # onHostHealthFailure, DrainExistingConnections): it closes the idle ones
+  # itself, the server closes none and sends no GOAWAY.
+  closed_at=""
+  for _ in $(seq 1 50); do
+    [[ "$(open_now)" -eq 0 ]] && { closed_at=$(($(now_ms) - stopped_at)); break; }
+    sleep 0.1
+  done
+  echo "real driver: after it stepped down, growth's connections: $(growth_cx); the door closed" \
+    "$(($(local_closed) - ${local_before:-0})) of the ${open_serving:-0} open ${closed_at:+within ${closed_at} ms of the switch}," \
+    "the server $(($(remote_closed) - ${remote_before:-0})), by GOAWAY $(($(goaways) - ${goaways_before:-0}))"
+  [[ -n "${closed_at}" ]] || fail "real driver: a connection to the stepped-down driver stayed open after its log streams ended"
+  [[ "$(($(local_closed) - ${local_before:-0}))" -eq "${open_serving:-0}" ]] ||
+    fail "real driver: the door did not close the connections to the stepped-down driver itself"
+  [[ "$(remote_closed)" == "${remote_before}" && "$(goaways)" == "${goaways_before}" ]] ||
+    fail "real driver: the stepped-down driver closed a connection the door held"
   wait_state '.serving == false' 2 || fail "real driver: the server still says it serves"
   asked=$(real_state '.checks')
   before=$(routed)
@@ -1998,6 +2617,7 @@ else
   sleep 0.5
   [[ "$(real_state '.checks')" == "${asked}" ]] || fail "real driver: a question reached the stopped server"
   [[ "$(real_state '.streams_ended')" -ge 1 ]] || fail "real driver: the access log's stream was not ended at the stop"
+
   cp "${real}/state.json" "${real}/state-at-the-end.json"
   echo "real driver: its state at the end: $(cat "${real}/state-at-the-end.json")"
 fi
