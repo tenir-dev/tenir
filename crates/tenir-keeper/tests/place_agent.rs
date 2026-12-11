@@ -1333,6 +1333,9 @@ struct Door {
     files: Arc<std::sync::Mutex<BTreeMap<(String, String), String>>>,
     /// The namespace of every read, in order.
     reads: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The pods that wait for a node, by namespace.
+    unscheduled:
+        Arc<std::sync::Mutex<BTreeMap<String, Vec<tenir_keeper::checks::platform::Unscheduled>>>>,
 }
 
 impl Door {
@@ -1387,6 +1390,22 @@ fn routes(record: &Snapshot) -> String {
 }
 
 impl tenir_keeper::checks::platform::Probe for Door {
+    async fn capacity(&self) -> Result<tenir_keeper::checks::platform::Room, String> {
+        Ok(nodes(&[("kind-control-plane", 3050, 8 << 10)]))
+    }
+    async fn unschedulable(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<tenir_keeper::checks::platform::Unscheduled>, String> {
+        self.read(namespace);
+        Ok(self
+            .unscheduled
+            .lock()
+            .unwrap()
+            .get(namespace)
+            .cloned()
+            .unwrap_or_default())
+    }
     async fn workload(
         &self,
         _: tenir_packs::model::WorkloadKind,
@@ -1923,4 +1942,48 @@ async fn a_tasks_only_build_s_change_and_status_are_as_before_whatever_the_room(
     assert_eq!(tiny.status, unread.status);
     let json = serde_json::to_string(&tiny.status).unwrap();
     assert!(!json.contains("room"), "{json}");
+}
+
+/// A step whose pods cannot be scheduled says so: the scheduler's words for
+/// one such pod, with the nodes' room beside them (design section 10). The
+/// suite's case: the worker pool on one node of 4 CPUs.
+#[tokio::test]
+async fn a_step_whose_pods_wait_for_a_node_says_so_with_the_scheduler_s_words_and_the_room() {
+    use tenir_keeper::execute::Checker;
+    let record = fixture();
+    let pool = record.platforms[&lab()]
+        .components
+        .iter()
+        .find(|c| c.pack.as_str() == "worker-pool")
+        .unwrap()
+        .clone();
+    let packs = packs();
+    let pack = packs.get("worker-pool").unwrap();
+    let step = &pack.steps.install[0];
+    let door = Door::default();
+    let checks = tenir_keeper::checks::platform::PlatformChecks::new(door.clone());
+    assert_eq!(checks.unschedulable(&lab(), &pool, pack, step).await, None);
+    let message = "0/1 nodes are available: 1 Insufficient cpu. preemption: 0/1 nodes are available: 1 No preemption victims found for incoming pod.";
+    door.unscheduled.lock().unwrap().insert(
+        "tenir-workers".into(),
+        ["workers-7c-a", "workers-7c-b"]
+            .iter()
+            .map(|pod| tenir_keeper::checks::platform::Unscheduled {
+                pod: (*pod).into(),
+                message: message.into(),
+            })
+            .collect(),
+    );
+    let found = checks
+        .unschedulable(&lab(), &pool, pack, step)
+        .await
+        .expect("a pod waits for a node");
+    assert_eq!(found.name, "scheduled");
+    assert_eq!(found.result, tenir_record::changelog::CheckResult::Failed);
+    assert_eq!(
+        found.evidence,
+        format!(
+            "pod tenir-workers/workers-7c-a cannot be scheduled (1 more of the namespace's pods wait for a node): the scheduler says {message}; the schedulable nodes have 3050m CPU and 8.0 GiB free in all, the freest, kind-control-plane, 3050m CPU and 8.0 GiB"
+        )
+    );
 }

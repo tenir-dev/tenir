@@ -2392,4 +2392,139 @@ VQQDDAtpc3N1ZXIudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABEM98xrs
         let said = last_lines(&format!("aws_access_key_id = {key}")).unwrap();
         assert!(!said.contains(&key), "{said}");
     }
+
+    fn node(name: &str, cpu: &str, memory: &str, extra: Value) -> k8s_openapi::api::core::v1::Node {
+        let mut node = json!({
+            "metadata": { "name": name },
+            "spec": {},
+            "status": { "allocatable": { "cpu": cpu, "memory": memory } },
+        });
+        merge(&mut node, extra);
+        serde_json::from_value(node).unwrap()
+    }
+
+    /// A running pod on `node`, or waiting for one with none, whose one
+    /// container requests `cpu` and `memory`.
+    fn bound(name: &str, node: Option<&str>, cpu: &str, memory: &str) -> Pod {
+        let mut spec = json!({
+            "containers": [{ "name": "c", "resources": { "requests": { "cpu": cpu, "memory": memory } } }],
+        });
+        if let Some(node) = node {
+            spec["nodeName"] = json!(node);
+        }
+        serde_json::from_value(json!({
+            "metadata": { "name": name },
+            "spec": spec,
+            "status": { "phase": if node.is_some() { "Running" } else { "Pending" } },
+        }))
+        .unwrap()
+    }
+
+    /// Free room is the schedulable nodes' allocatable less the requests of
+    /// the pods bound to them: a tainted control plane's static pods, a
+    /// cordoned node's pods and a pod that waits for a node count against
+    /// nothing (review finding 1).
+    #[test]
+    fn the_room_counts_only_the_pods_bound_to_the_schedulable_nodes() {
+        let nodes = vec![
+            node("worker-a", "4", "8Gi", json!({})),
+            node("worker-b", "2", "4Gi", json!({})),
+            node(
+                "control-plane",
+                "4",
+                "8Gi",
+                json!({ "spec": { "taints": [{ "key": "node-role.kubernetes.io/control-plane", "effect": "NoSchedule" }] } }),
+            ),
+            node(
+                "cordoned",
+                "8",
+                "16Gi",
+                json!({ "spec": { "unschedulable": true } }),
+            ),
+        ];
+        let pods = vec![
+            bound("app", Some("worker-a"), "500m", "512Mi"),
+            bound("other", Some("worker-b"), "1500m", "1Gi"),
+            bound("etcd", Some("control-plane"), "2", "4Gi"),
+            bound("left", Some("cordoned"), "6", "8Gi"),
+            bound("waits", None, "3", "2Gi"),
+        ];
+        let room = room_of(&nodes, &pods);
+        let c = &room.capacity;
+        assert_eq!(
+            (
+                c.allocatable_cpu_millis,
+                c.allocatable_memory_bytes >> 20,
+                c.requested_cpu_millis,
+                c.requested_memory_bytes >> 20,
+                c.taking_pods
+            ),
+            (6000, 12 << 10, 2000, 1536, 2)
+        );
+        assert_eq!(
+            c.held_back
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .len(),
+            2
+        );
+        assert_eq!(
+            room.nodes,
+            [
+                NodeRoom {
+                    node: "worker-a".into(),
+                    free_cpu_millis: 3500,
+                    free_memory_bytes: 7680 << 20,
+                },
+                NodeRoom {
+                    node: "worker-b".into(),
+                    free_cpu_millis: 500,
+                    free_memory_bytes: 3 << 30,
+                },
+            ]
+        );
+        assert_eq!(room.freest().unwrap().node, "worker-a");
+        assert!(room.fits_a_node(3500, 7 << 30));
+        assert!(
+            !room.fits_a_node(3600, 1 << 30),
+            "4 CPU free in all, 3500m at most on one node"
+        );
+        assert_eq!(
+            room.free_words(),
+            "the schedulable nodes have 4 CPU and 10.5 GiB free in all, the freest, worker-a, 3500m CPU and 7.5 GiB"
+        );
+    }
+
+    /// A pod waits for a node when it is Pending with the scheduler's
+    /// `Unschedulable`; one being deleted, or Pending for another reason
+    /// (its image pulls), does not.
+    #[test]
+    fn the_pods_that_wait_for_a_node_are_read_with_the_scheduler_s_words() {
+        let unschedulable = json!({ "status": { "conditions": [{
+            "type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+            "message": "0/1 nodes are available: 1 Insufficient cpu. preemption: 0/1 nodes are available: 1 No preemption victims found for incoming pod.",
+        }] } });
+        let pods = vec![
+            pod("workers-a", "Pending", unschedulable.clone()),
+            pod(
+                "workers-b",
+                "Pending",
+                json!({ "status": { "conditions": [{ "type": "PodScheduled", "status": "True" }] } }),
+            ),
+            pod("workers-c", "Running", json!({})),
+            pod(
+                "workers-d",
+                "Pending",
+                json!({ "metadata": { "deletionTimestamp": "2026-12-11T09:00:00Z" }, "status": unschedulable["status"].clone() }),
+            ),
+        ];
+        assert_eq!(
+            unschedulable_of(&pods),
+            [Unscheduled {
+                pod: "workers-a".into(),
+                message: "0/1 nodes are available: 1 Insufficient cpu. preemption: 0/1 nodes are available: 1 No preemption victims found for incoming pod.".into(),
+            }]
+        );
+    }
 }
