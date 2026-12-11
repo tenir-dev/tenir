@@ -551,6 +551,19 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
 
     // The record: the charter and growth/notes, accepted, naming the image
     // pushed in this run.
+    // Agent Substrate pulls an actor's image itself, from atelet's pod, with
+    // go-containerregistry: `localhost:5001`, the name the kubelet's
+    // containerd maps to the kind registry, is atelet's own loopback there
+    // (suite run 48760276904: `dial tcp [::1]:5001: connect: connection
+    // refused`). An owner names an image by an address the cluster
+    // reaches: the record names the same repository and digest at the kind
+    // registry's address on the cluster's Docker network, which atelet
+    // reaches, and over plain HTTP since it is a private address.
+    let pulled = notes.replacen(&crate::images::registry(), &in_cluster_registry()?, 1);
+    ensure!(pulled != notes, "{notes} is not in the suite's registry");
+    trace.say(format!(
+        "the record names the sample's image as the cluster reaches it: {pulled}"
+    ));
     let mut files = common::agent_first_files()?;
     let workload = "workloads/growth/notes/workload.yaml".to_owned();
     let text = String::from_utf8(
@@ -564,7 +577,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         .lines()
         .map(|l| {
             if l.starts_with("image: ") {
-                format!("image: {notes}")
+                format!("image: {pulled}")
             } else {
                 l.to_owned()
             }
@@ -999,6 +1012,26 @@ fn provide_tenir_image(cluster: &Cluster, trace: &Trace) -> anyhow::Result<Strin
         "this checkout's image, {built}, is loaded into the nodes as {named}, the image a platform without the tenir component names for the key relay and the driver"
     ));
     Ok(named)
+}
+
+/// The kind registry's address on the cluster's Docker network: what a pod
+/// reaches, as `<IPv4 address>:5000`.
+fn in_cluster_registry() -> anyhow::Result<String> {
+    let network =
+        std::env::var("KIND_EXPERIMENTAL_DOCKER_NETWORK").unwrap_or_else(|_| "kind".into());
+    let container = if network == "kind" {
+        "kind-registry".to_owned()
+    } else {
+        format!("{network}-registry")
+    };
+    let format = format!("{{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}");
+    let address = command("docker", &["inspect", "-f", &format, &container])?;
+    let address = address.trim();
+    ensure!(
+        address.parse::<std::net::Ipv4Addr>().is_ok(),
+        "{container} has no IPv4 address on {network}: {address:?}"
+    );
+    Ok(format!("{address}:5000"))
 }
 
 const APPLY: [&str; 5] = ["apply", "--server-side", "--force-conflicts", "-f", "-"];
