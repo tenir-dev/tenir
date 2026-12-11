@@ -77,16 +77,20 @@ fn findings(file: &Path, text: &str) -> Vec<(Finding, Kind)> {
     let aligned = lines.len() == redacted.len();
     let mut out = Vec::new();
     for (n, line) in redacted.iter().enumerate() {
+        let parts = if aligned {
+            values(lines[n], line)
+        } else {
+            None
+        };
         for found in &filtered.findings {
             if line.contains(&found.marker) {
-                let kind = if aligned
-                    && found.rule == "generic-api-key"
-                    && value(lines[n], line).is_some_and(is_a_file_name)
-                {
-                    Kind::FileName
-                } else {
-                    Kind::Value
-                };
+                let named = found.rule == "generic-api-key"
+                    && parts.as_ref().is_some_and(|parts| {
+                        parts
+                            .iter()
+                            .filter(|(marker, _)| *marker == found.marker)
+                            .all(|(_, value)| is_a_file_name(value))
+                    });
                 out.push((
                     Finding {
                         file: file.to_owned(),
@@ -94,7 +98,7 @@ fn findings(file: &Path, text: &str) -> Vec<(Finding, Kind)> {
                         line: n + 1,
                         masked: shown(line),
                     },
-                    kind,
+                    if named { Kind::FileName } else { Kind::Value },
                 ));
             }
         }
@@ -102,20 +106,57 @@ fn findings(file: &Path, text: &str) -> Vec<(Finding, Kind)> {
     out
 }
 
-/// The value a line's one marker stands for: what the original line has
-/// between the redacted line's text before the marker and after it. None
-/// when the line has more than one marker.
-fn value<'a>(original: &'a str, redacted: &str) -> Option<&'a str> {
-    let start = redacted.find("[REDACTED_SECRET:")?;
-    let end = start + redacted[start..].find(']')? + 1;
-    if redacted[end..].contains("[REDACTED_SECRET:") {
-        return None;
+/// Each marker of a redacted line with the value it stands for in the
+/// original line, in order: the original is the redacted line's text between
+/// the markers, with a value in place of each. None when the two do not
+/// line up that way, or when two markers touch.
+fn values<'a, 'r>(original: &'a str, redacted: &'r str) -> Option<Vec<(&'r str, &'a str)>> {
+    // The redacted line as literal text and markers, in turn.
+    let mut literals = Vec::new();
+    let mut markers = Vec::new();
+    let mut rest = redacted;
+    while let Some(start) = rest.find("[REDACTED_SECRET:") {
+        let end = start + rest[start..].find(']')? + 1;
+        literals.push(&rest[..start]);
+        markers.push(&rest[start..end]);
+        rest = &rest[end..];
     }
-    let (before, after) = (&redacted[..start], &redacted[end..]);
-    if !original.starts_with(before) || !original.ends_with(after) {
-        return None;
+    literals.push(rest);
+    let mut at = original.strip_prefix(literals[0])?;
+    let mut found = Vec::new();
+    for (i, marker) in markers.iter().enumerate() {
+        let next = literals[i + 1];
+        let last = i + 1 == markers.len();
+        let value = if last {
+            at.strip_suffix(next)?
+        } else if next.is_empty() {
+            return None;
+        } else {
+            &at[..at.find(next)?]
+        };
+        found.push((*marker, value));
+        at = &at[value.len() + next.len()..];
     }
-    original.get(before.len()..original.len().checked_sub(after.len())?)
+    Some(found)
+}
+
+/// The line with each value that is not a file's name in place of its
+/// marker's value, and each file's name as it was: the redacted line when
+/// the two do not line up.
+fn masked_line(original: &str, redacted: &str) -> String {
+    let Some(parts) = values(original, redacted) else {
+        return redacted.to_owned();
+    };
+    let mut out = String::new();
+    let mut rest = redacted;
+    for (marker, value) in parts {
+        let start = rest.find(marker).unwrap_or(rest.len());
+        out.push_str(&rest[..start]);
+        out.push_str(if is_a_file_name(value) { value } else { marker });
+        rest = rest.get(start + marker.len()..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A file's name or path: words of lower-case letters, digits, `-` and `_`,
@@ -144,7 +185,8 @@ pub struct Masked {
     /// Each finding, with whether it was masked (a value) or kept (a file's
     /// name).
     pub findings: Vec<(Finding, Kind)>,
-    /// Lines that held a JSON Web Token's shape, masked.
+    /// Lines that held a JSON Web Token's shape, masked, or that were
+    /// masked whole.
     pub tokens: Vec<usize>,
     /// The whole file was replaced by its redacted text: a secret over
     /// several lines.
@@ -162,40 +204,69 @@ pub fn mask(dir: &Path) -> anyhow::Result<Vec<Masked>> {
     let mut done = Vec::new();
     for file in files {
         let bytes = std::fs::read(&file)?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        let found = findings(&file, &text);
-        let filtered = tenir_secrets::filter(&text);
-        let lines: Vec<&str> = text.lines().collect();
-        let redacted: Vec<&str> = filtered.text.lines().collect();
-        let whole = !found.is_empty() && lines.len() != redacted.len();
+        let original = String::from_utf8_lossy(&bytes).into_owned();
+        let found = findings(&file, &original);
+        let mut text = original.clone();
+        let mut whole = false;
         let mut tokens = Vec::new();
-        let mut out = Vec::with_capacity(lines.len());
-        if whole {
-            out.extend(redacted.iter().map(|l| (*l).to_owned()));
-        } else {
-            for (n, line) in lines.iter().enumerate() {
-                let masked_here = found
+        // Masking one value can bare a shorter match the filter had left
+        // inside it (run 2, a Deployment's annotation on one line): mask
+        // again until nothing but files' names is found.
+        for _ in 0..5 {
+            let now = findings(&file, &text);
+            if !now.iter().any(|(_, kind)| *kind == Kind::Value) {
+                break;
+            }
+            let filtered = tenir_secrets::filter(&text);
+            let lines: Vec<&str> = text.lines().collect();
+            let redacted: Vec<&str> = filtered.text.lines().collect();
+            let next: Vec<String> = if lines.len() == redacted.len() {
+                lines
                     .iter()
-                    .any(|(f, kind)| f.line == n + 1 && *kind == Kind::Value);
-                let mut kept = if masked_here {
-                    redacted[n].to_owned()
-                } else {
-                    (*line).to_owned()
-                };
-                if looks_like_a_jwt(&kept) {
-                    kept = mask_jwts(&kept);
-                    tokens.push(n + 1);
-                }
-                out.push(kept);
+                    .zip(&redacted)
+                    .map(|(l, r)| {
+                        if l == r {
+                            (*l).to_owned()
+                        } else {
+                            masked_line(l, r)
+                        }
+                    })
+                    .collect()
+            } else {
+                whole = true;
+                redacted.iter().map(|l| (*l).to_owned()).collect()
+            };
+            text = next.join("\n");
+            if original.ends_with('\n') {
+                text.push('\n');
             }
         }
-        let changed = whole || !tokens.is_empty() || found.iter().any(|(_, k)| *k == Kind::Value);
-        if changed {
-            let mut written = out.join("\n");
-            if text.ends_with('\n') {
-                written.push('\n');
+        // What five passes did not clear goes whole.
+        let left: Vec<usize> = findings(&file, &text)
+            .iter()
+            .filter(|(_, kind)| *kind == Kind::Value)
+            .map(|(f, _)| f.line)
+            .collect();
+        let mut out = Vec::new();
+        for (n, line) in text.lines().enumerate() {
+            if left.contains(&(n + 1)) {
+                out.push("[MASKED_LINE: the secret filter still finds a value here]".to_owned());
+                tokens.push(n + 1);
+            } else if looks_like_a_jwt(line) {
+                tokens.push(n + 1);
+                out.push(mask_jwts(line));
+            } else {
+                out.push(line.to_owned());
             }
-            std::fs::write(&file, written)?;
+        }
+        if !tokens.is_empty() || !left.is_empty() {
+            text = out.join("\n");
+            if original.ends_with('\n') {
+                text.push('\n');
+            }
+        }
+        if text != original {
+            std::fs::write(&file, &text)?;
         }
         if !found.is_empty() || !tokens.is_empty() {
             done.push(Masked {
@@ -350,6 +421,36 @@ mod tests {
         let after = std::fs::read_to_string(&file).unwrap();
         assert!(!after.contains(token), "{after}");
         assert!(check_traces(dir.path()).unwrap().is_empty(), "{after}");
+    }
+
+    /// Suite run 48725046672: a Deployment's annotation, one line of JSON
+    /// with several matches, was still found after it was masked.
+    #[test]
+    fn a_line_with_several_matches_keeps_its_file_names_and_masks_the_rest() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // A fake key, split so that secret scanners skip it.
+        let key = concat!("Zq8vN3", "xR7tY2", "mK9pL4", "wB6cH1");
+        let file = dir.path().join("door.yaml");
+        let text = format!(
+            "{{\"credentialBundlePath\":\"credential-bundle.pem\",\"api_key\":\"{key}\",\"keyPath\":\"/run/door/client/credential-bundle.pem\"}}\n"
+        );
+        std::fs::write(&file, &text).unwrap();
+        mask(dir.path()).unwrap();
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert!(!after.contains(key), "{after}");
+        assert!(after.contains("credential-bundle.pem\""), "{after}");
+        assert!(check_traces(dir.path()).unwrap().is_empty(), "{after}");
+        let (redacted, original) = (
+            "a [REDACTED_SECRET:x:1] b [REDACTED_SECRET:x:2]",
+            "a one b two",
+        );
+        assert_eq!(
+            values(original, redacted),
+            Some(vec![
+                ("[REDACTED_SECRET:x:1]", "one"),
+                ("[REDACTED_SECRET:x:2]", "two")
+            ])
+        );
     }
 
     #[test]

@@ -78,7 +78,7 @@ async fn main() -> ExitCode {
                     }
                     for line in &file.tokens {
                         println!(
-                            "MASKED: {}:{line}: a JSON Web Token's shape",
+                            "MASKED: {}:{line}: a JSON Web Token's shape, or the whole line",
                             file.file.display()
                         );
                     }

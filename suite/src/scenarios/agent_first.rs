@@ -325,7 +325,7 @@ impl Trace {
                     }
                     for line in &file.tokens {
                         report.push_str(&format!(
-                            "MASKED: {}:{line}: a JSON Web Token's shape\n",
+                            "MASKED: {}:{line}: a JSON Web Token's shape, or the whole line\n",
                             file.file.display()
                         ));
                     }
