@@ -2055,7 +2055,7 @@ fn door_with_pods(packs: &Index, pods: Vec<Pod>) -> (Snapshot, Fake) {
 /// image, the kubelet's message scrubbed of the URL's credentials and the
 /// query's values, the Secret the charter names, and that the user makes
 /// it only if it is not there.
-const DOOR_WAITS: &str = "waits until no pod of tenir-door waits to pull Tenir's image: pod door-7d9f-a (key-relay) in namespace tenir-door cannot pull ghcr.io/tenir-dev/tenir:0.3.0: failed to pull and unpack image \"ghcr.io/tenir-dev/tenir:0.3.0\": failed to resolve reference \"ghcr.io/tenir-dev/tenir:0.3.0\": failed to authorize: failed to fetch oauth token: unexpected status from GET request to https://ghcr.io/token?scope=…&service=… 401 Unauthorized. The charter's registry.pullSecret names the Secret acme-registry-pull: if it is not in namespace tenir-door, the user makes it there (Tenir writes none); the pull is retried by itself";
+const DOOR_WAITS: &str = "waits until no pod of tenir-door waits to pull Tenir's image: pod door-7d9f-a (key-relay) in namespace tenir-door cannot pull ghcr.io/tenir-dev/tenir:0.3.0: failed to pull and unpack image \"ghcr.io/tenir-dev/tenir:0.3.0\": failed to resolve reference \"ghcr.io/tenir-dev/tenir:0.3.0\": failed to authorize: failed to fetch oauth token: unexpected status from GET request to https://ghcr.io/token?scope=…&service=…: 401 Unauthorized. The charter's registry.pullSecret names the Secret acme-registry-pull: if it is not in namespace tenir-door, the user makes it there (Tenir writes none); the pull is retried by itself";
 
 #[tokio::test]
 async fn a_pull_secret_the_user_has_not_made_in_the_door_s_namespace_is_said_and_waited_for() {
@@ -2291,8 +2291,9 @@ async fn a_session_driver_that_cannot_pull_tenir_s_image_is_said() {
             .await
             .as_deref(),
         Some(
-            "its team's session driver waits until its pods can pull Tenir's image: pod session-driver-0 (session-driver) in namespace tenir-runs-growth cannot pull ghcr.io/tenir-dev/tenir:0.3.0: manifest unknown. The charter's registry.pullSecret names the Secret acme-registry-pull: if it is not in namespace tenir-runs-growth, the user makes it there (Tenir writes none); the pull is retried by itself"
-        )
+            "its team's session driver cannot pull Tenir's image: pod session-driver-0 (session-driver) in namespace tenir-runs-growth cannot pull ghcr.io/tenir-dev/tenir:0.3.0: manifest unknown. The registry did not refuse the caller, so the pull Secret acme-registry-pull is not the cause: the image's name or tag, or the registry, is; the pull is retried by itself"
+        ),
+        "for a cause no pull Secret answers, the words name no Secret as the fix"
     );
     // A driver rendered with another image than Tenir's is not said.
     assert_eq!(
@@ -2327,8 +2328,370 @@ fn the_kubelet_s_message_is_cut_and_scrubbed() {
         kubelet_message(&format!("token {} refused", "Zx9".repeat(12))),
         "token … refused"
     );
-    let long = "x ".repeat(400);
+    // The end is kept, from the start of a word: the runtime names the
+    // image before the cause.
+    let long = format!("{} 401 Unauthorized", "x ".repeat(400));
     let cut = kubelet_message(&long);
-    assert_eq!(cut.chars().count(), 301, "{cut}");
-    assert!(cut.ends_with('…'));
+    assert!(cut.chars().count() <= 301, "{cut}");
+    assert!(cut.starts_with("…x x "), "{cut}");
+    assert!(cut.ends_with("x 401 Unauthorized"), "{cut}");
+}
+
+/// What the scrubbing spares: a registry's host and a path, and words like
+/// `no basic auth credentials`. What it takes out: a URL's user-info, a
+/// query's values, a `Bearer` or `Basic` value, and long token-like words.
+#[test]
+fn the_scrubbing_keeps_a_registry_s_host_and_path_and_takes_out_credentials() {
+    use tenir_keeper::checks::platform::kubelet_message;
+    // ECR: a long host, and containerd's words for a pull without
+    // credentials.
+    let ecr = "failed to resolve reference \"123456789012.dkr.ecr.eu-west-1.amazonaws.com/tenir:0.3.0\": unexpected status from HEAD request to https://123456789012.dkr.ecr.eu-west-1.amazonaws.com/v2/tenir/manifests/0.3.0: 401 Unauthorized";
+    assert_eq!(kubelet_message(ecr), ecr);
+    let basic = "failed to resolve reference \"123456789012.dkr.ecr.eu-west-1.amazonaws.com/tenir:0.3.0\": pull access denied, repository does not exist or may require authorization: authorization failed: no basic auth credentials";
+    assert_eq!(kubelet_message(basic), basic);
+    // ghcr.io: a registry's path, and a long path word with no digit.
+    let ghcr = "unexpected status from HEAD request to https://ghcr.io/v2/tenir-dev/agentservicesreleasecandidates/manifests/0.3.0: 403 Forbidden";
+    assert_eq!(kubelet_message(ghcr), ghcr);
+    // A challenge's realm is no credential.
+    let realm = "www-authenticate: Basic realm=\"https://auth.example/token\"";
+    assert_eq!(kubelet_message(realm), realm);
+    // Each kind of credential.
+    assert_eq!(
+        kubelet_message("GET https://robot:s3cr3t@ghcr.io/token: 401 Unauthorized"),
+        "GET https://ghcr.io/token: 401 Unauthorized"
+    );
+    assert_eq!(
+        kubelet_message(
+            "GET https://ghcr.io/token?scope=repository%3Atenir%3Apull&service=ghcr.io&token=abc123: 401 Unauthorized"
+        ),
+        "GET https://ghcr.io/token?scope=…&service=…&token=…: 401 Unauthorized"
+    );
+    assert_eq!(
+        kubelet_message(
+            "Authorization: Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJyb2JvdCJ9.c2lnbmF0dXJl refused"
+        ),
+        "Authorization: Bearer … refused"
+    );
+    assert_eq!(
+        kubelet_message("Authorization: Basic cm9ib3Q6czNjcjN0 refused"),
+        "Authorization: Basic … refused"
+    );
+    assert_eq!(
+        kubelet_message("token ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8 refused"),
+        "token … refused"
+    );
+}
+
+/// containerd's and CRI-O's texts, as the kubelet gives them: a refusal of
+/// the caller, which a pull Secret answers, is told from any other failure
+/// of a pull.
+#[test]
+fn each_runtime_s_refusal_of_the_caller_is_told_from_other_pull_failures() {
+    use tenir_keeper::checks::platform::{PullCause, judge};
+    let ghcr = "ghcr.io/tenir-dev/tenir:0.3.0";
+    let hub = "docker.io/acme/tenir:0.3.0";
+    let ecr = "123456789012.dkr.ecr.eu-west-1.amazonaws.com/tenir:0.3.0";
+    let refusals = [
+        // containerd: ghcr.io refuses an anonymous token.
+        (
+            ghcr,
+            format!(
+                "rpc error: code = Unknown desc = failed to pull and unpack image \"{ghcr}\": failed to resolve reference \"{ghcr}\": failed to authorize: failed to fetch anonymous token: unexpected status from GET request to https://ghcr.io/token?scope=repository%3Atenir-dev%2Ftenir%3Apull&service=ghcr.io: 401 Unauthorized"
+            ),
+        ),
+        // containerd: Docker Hub, a private or missing repository.
+        (
+            hub,
+            format!(
+                "rpc error: code = Unknown desc = failed to pull and unpack image \"{hub}\": failed to resolve reference \"{hub}\": pull access denied, repository does not exist or may require authorization: server message: insufficient_scope: authorization failed"
+            ),
+        ),
+        // containerd: ECR asks for basic auth, and the pull has none.
+        (
+            ecr,
+            format!(
+                "rpc error: code = Unknown desc = failed to pull and unpack image \"{ecr}\": failed to resolve reference \"{ecr}\": pull access denied, repository does not exist or may require authorization: authorization failed: no basic auth credentials"
+            ),
+        ),
+        // containerd: a registry that forbids the caller.
+        (
+            ghcr,
+            format!(
+                "failed to pull and unpack image \"{ghcr}\": failed to resolve reference \"{ghcr}\": unexpected status from HEAD request to https://ghcr.io/v2/tenir-dev/tenir/manifests/0.3.0: 403 Forbidden"
+            ),
+        ),
+        // CRI-O, through containers/image: the UNAUTHORIZED code's message.
+        (
+            ghcr,
+            format!(
+                "rpc error: code = Unknown desc = initializing source docker://{ghcr}: reading manifest 0.3.0 in ghcr.io/tenir-dev/tenir: authentication required"
+            ),
+        ),
+        // CRI-O: the DENIED code's message.
+        (
+            hub,
+            format!(
+                "rpc error: code = Unknown desc = initializing source docker://{hub}: reading manifest 0.3.0 in docker.io/acme/tenir: requested access to the resource is denied"
+            ),
+        ),
+        // CRI-O: a token the registry does not give for these credentials.
+        (
+            hub,
+            format!(
+                "rpc error: code = Unknown desc = initializing source docker://{hub}: unable to retrieve auth token: invalid username/password: unauthorized: incorrect username or password"
+            ),
+        ),
+    ];
+    for (image, text) in &refusals {
+        assert_eq!(
+            judge(image, Some(text)),
+            PullCause::Refused(text.clone()),
+            "{text}"
+        );
+    }
+    let tagged = "ghcr.io/tenir-dev/tenir:401";
+    let others = [
+        // containerd: no such tag.
+        (
+            ghcr,
+            format!(
+                "rpc error: code = NotFound desc = failed to pull and unpack image \"{ghcr}\": failed to resolve reference \"{ghcr}\": {ghcr}: not found"
+            ),
+        ),
+        // A tag that reads as a status is not one.
+        (
+            tagged,
+            format!(
+                "rpc error: code = NotFound desc = failed to pull and unpack image \"{tagged}\": failed to resolve reference \"{tagged}\": {tagged}: not found"
+            ),
+        ),
+        // containerd: a host that does not resolve, and one that does not answer.
+        (
+            ghcr,
+            format!(
+                "rpc error: code = Unknown desc = failed to pull and unpack image \"{ghcr}\": failed to resolve reference \"{ghcr}\": failed to do request: Head \"https://ghcr.io/v2/tenir-dev/tenir/manifests/0.3.0\": dial tcp: lookup ghcr.io on 10.96.0.10:53: no such host"
+            ),
+        ),
+        (
+            ghcr,
+            format!(
+                "rpc error: code = DeadlineExceeded desc = failed to pull and unpack image \"{ghcr}\": failed to resolve reference \"{ghcr}\": failed to do request: Head \"https://ghcr.io/v2/tenir-dev/tenir/manifests/0.3.0\": dial tcp 140.82.121.34:443: i/o timeout"
+            ),
+        ),
+        // containerd: Docker Hub's rate limit.
+        (
+            hub,
+            format!(
+                "failed to pull and unpack image \"{hub}\": failed to resolve reference \"{hub}\": unexpected status from HEAD request to https://registry-1.docker.io/v2/acme/tenir/manifests/0.3.0: 429 Too Many Requests"
+            ),
+        ),
+        // CRI-O: no such tag, and no such host.
+        (
+            ghcr,
+            format!(
+                "rpc error: code = Unknown desc = reading manifest 0.3.0 in ghcr.io/tenir-dev/tenir: manifest unknown"
+            ),
+        ),
+        (
+            ghcr,
+            format!(
+                "rpc error: code = Unknown desc = initializing source docker://{ghcr}: pinging container registry ghcr.io: Get \"https://ghcr.io/v2/\": dial tcp: lookup ghcr.io: no such host"
+            ),
+        ),
+        // CRI-O: a registry that refuses the connection (RegistryUnavailable).
+        (
+            ghcr,
+            format!(
+                "image pull failed for {ghcr} because the registry is unavailable: pinging container registry ghcr.io: Get \"https://ghcr.io/v2/\": dial tcp 140.82.121.34:443: connect: connection refused"
+            ),
+        ),
+    ];
+    for (image, text) in &others {
+        assert_eq!(
+            judge(image, Some(text)),
+            PullCause::Other(text.clone()),
+            "{text}"
+        );
+    }
+    assert_eq!(judge(ghcr, None), PullCause::NotKnownYet);
+}
+
+/// The door's relay, as the kubelet says it at each look.
+fn relay_waits(packs: &Index, reason: &str, message: &str) -> Vec<Pod> {
+    vec![door_pod(
+        packs,
+        "door-7d9f-a",
+        &[("key-relay", reason, message)],
+    )]
+}
+
+/// containerd's words when the registry has no such tag.
+const NOT_FOUND: &str = "rpc error: code = NotFound desc = failed to pull and unpack image \"ghcr.io/tenir-dev/tenir:0.3.0\": failed to resolve reference \"ghcr.io/tenir-dev/tenir:0.3.0\": ghcr.io/tenir-dev/tenir:0.3.0: not found";
+
+/// The kubelet's message while it backs off, before Kubernetes 1.32: no
+/// cause.
+const BACK_OFF: &str = "Back-off pulling image \"ghcr.io/tenir-dev/tenir:0.3.0\"";
+
+/// The door's install step's pull wait, at one look.
+async fn door_pull_wait(
+    checker: &PlatformChecks<Fake>,
+    record: &Snapshot,
+    packs: &Index,
+) -> Option<CheckRecord> {
+    let component = record.platforms[&lab()].component("door").unwrap();
+    let pack = packs.get("door").unwrap();
+    let step = pack.steps.install.first().unwrap();
+    checker.step_pull_wait(&lab(), component, pack, step).await
+}
+
+/// The registry refused the caller, then the kubelet backs off and its
+/// message has no cause: the cause last seen still holds the step, and is
+/// said.
+#[tokio::test]
+async fn a_back_off_after_a_refusal_still_waits_for_the_secret() {
+    let packs = Index::builtin().unwrap();
+    let (record, fake) = door_with_pods(&packs, relay_waits(&packs, "ErrImagePull", UNAUTHORIZED));
+    let mut checker = checks(fake);
+    let first = door_pull_wait(&checker, &record, &packs).await.unwrap();
+    assert_eq!(
+        (first.result, first.evidence.as_str()),
+        (CheckResult::Unknown, DOOR_WAITS)
+    );
+    checker.probe.namespace_pods.insert(
+        "tenir-door".into(),
+        relay_waits(&packs, "ImagePullBackOff", BACK_OFF),
+    );
+    let backing_off = door_pull_wait(&checker, &record, &packs).await.unwrap();
+    assert_eq!(
+        (backing_off.result, backing_off.evidence.as_str()),
+        (CheckResult::Unknown, DOOR_WAITS)
+    );
+}
+
+/// The registry has no such tag, then the kubelet backs off: the cause last
+/// seen is no refusal, so the step's time runs, and the words name no
+/// Secret as the fix.
+#[tokio::test]
+async fn a_back_off_after_not_found_does_not_wait() {
+    let packs = Index::builtin().unwrap();
+    let (record, fake) = door_with_pods(&packs, relay_waits(&packs, "ErrImagePull", NOT_FOUND));
+    let mut checker = checks(fake);
+    let said = "a pod of tenir-door cannot pull Tenir's image for a cause no pull Secret answers, and the step's time to apply runs: pod door-7d9f-a (key-relay) in namespace tenir-door cannot pull ghcr.io/tenir-dev/tenir:0.3.0: rpc error: code = NotFound desc = failed to pull and unpack image \"ghcr.io/tenir-dev/tenir:0.3.0\": failed to resolve reference \"ghcr.io/tenir-dev/tenir:0.3.0\": ghcr.io/tenir-dev/tenir:0.3.0: not found. The registry did not refuse the caller, so the pull Secret acme-registry-pull is not the cause: the image's name or tag, or the registry, is; the pull is retried by itself";
+    let first = door_pull_wait(&checker, &record, &packs).await.unwrap();
+    assert_eq!(
+        (first.result, first.evidence.as_str()),
+        (CheckResult::Failed, said)
+    );
+    checker.probe.namespace_pods.insert(
+        "tenir-door".into(),
+        relay_waits(&packs, "ImagePullBackOff", BACK_OFF),
+    );
+    let backing_off = door_pull_wait(&checker, &record, &packs).await.unwrap();
+    assert_eq!(
+        (backing_off.result, backing_off.evidence.as_str()),
+        (CheckResult::Failed, said)
+    );
+    // Once the step is applied, the check fails the step all the same.
+    let component = record.platforms[&lab()].component("door").unwrap();
+    let pack = packs.get("door").unwrap();
+    let step = pack.steps.install.first().unwrap();
+    let row = checker.check(&lab(), component, pack, step).await;
+    assert_eq!(
+        row.iter()
+            .map(|r| (r.name.as_str(), r.result, r.evidence.as_str()))
+            .collect::<Vec<_>>(),
+        [("pull-secret", CheckResult::Failed, said)]
+    );
+}
+
+/// A back-off whose cause the keeper never saw (it started before the
+/// keeper looked): a wait for the Secret until a cause is seen, and the
+/// words say the cause is not known yet.
+#[tokio::test]
+async fn a_back_off_whose_cause_was_never_seen_waits_and_says_so() {
+    let packs = Index::builtin().unwrap();
+    let (record, fake) = door_with_pods(&packs, relay_waits(&packs, "ImagePullBackOff", BACK_OFF));
+    let mut checker = checks(fake);
+    let wait = door_pull_wait(&checker, &record, &packs).await.unwrap();
+    assert_eq!(
+        (wait.result, wait.evidence.as_str()),
+        (
+            CheckResult::Unknown,
+            "waits until no pod of tenir-door waits to pull Tenir's image: pod door-7d9f-a (key-relay) in namespace tenir-door cannot pull ghcr.io/tenir-dev/tenir:0.3.0: the kubelet backs off, and the cause is not known yet. The charter's registry.pullSecret names the Secret acme-registry-pull: if it is not in namespace tenir-door, the user makes it there (Tenir writes none); the pull is retried by itself"
+        )
+    );
+    // The next failed pull says the cause.
+    checker.probe.namespace_pods.insert(
+        "tenir-door".into(),
+        relay_waits(&packs, "ErrImagePull", NOT_FOUND),
+    );
+    let seen = door_pull_wait(&checker, &record, &packs).await.unwrap();
+    assert_eq!(seen.result, CheckResult::Failed, "{}", seen.evidence);
+}
+
+/// Since Kubernetes 1.32 the kubelet's back-off message carries the last
+/// failed pull's reason and cause: it is judged by it, with nothing seen
+/// before.
+#[tokio::test]
+async fn a_back_off_that_carries_its_cause_is_judged_by_it() {
+    let packs = Index::builtin().unwrap();
+    let (record, fake) = door_with_pods(
+        &packs,
+        relay_waits(
+            &packs,
+            "ImagePullBackOff",
+            &format!("{BACK_OFF}: ErrImagePull: {NOT_FOUND}"),
+        ),
+    );
+    let checker = checks(fake);
+    let wait = door_pull_wait(&checker, &record, &packs).await.unwrap();
+    assert_eq!(wait.result, CheckResult::Failed, "{}", wait.evidence);
+    assert!(
+        wait.evidence
+            .contains("cannot pull ghcr.io/tenir-dev/tenir:0.3.0: rpc error: code = NotFound"),
+        "{}",
+        wait.evidence
+    );
+    let (record, fake) = door_with_pods(
+        &packs,
+        relay_waits(
+            &packs,
+            "ImagePullBackOff",
+            &format!("{BACK_OFF}: ErrImagePull: {UNAUTHORIZED}"),
+        ),
+    );
+    let checker = checks(fake);
+    let wait = door_pull_wait(&checker, &record, &packs).await.unwrap();
+    assert_eq!(
+        (wait.result, wait.evidence.as_str()),
+        (CheckResult::Unknown, DOOR_WAITS)
+    );
+}
+
+/// A team's session driver refused by the registry: its words name the
+/// Secret the user makes, as the door's do.
+#[tokio::test]
+async fn a_session_driver_refused_by_the_registry_names_the_pull_secret() {
+    use tenir_packs::render::session_driver::{NAME, POD_LABEL};
+    let packs = Index::builtin().unwrap();
+    let mut fake = Fake::healthy(&packs);
+    fake.namespace_pods.insert(
+        "tenir-runs-growth".into(),
+        vec![pod_of(
+            "session-driver-0",
+            serde_json::json!({ POD_LABEL: NAME }),
+            &[(NAME, TENIR)],
+            &[(NAME, "ErrImagePull", UNAUTHORIZED)],
+        )],
+    );
+    let checker = checks(fake);
+    assert_eq!(
+        checker
+            .driver_pull_wait("tenir-runs-growth", "acme-registry-pull", TENIR)
+            .await
+            .as_deref(),
+        Some(
+            "its team's session driver waits until its pods can pull Tenir's image: pod session-driver-0 (session-driver) in namespace tenir-runs-growth cannot pull ghcr.io/tenir-dev/tenir:0.3.0: failed to pull and unpack image \"ghcr.io/tenir-dev/tenir:0.3.0\": failed to resolve reference \"ghcr.io/tenir-dev/tenir:0.3.0\": failed to authorize: failed to fetch oauth token: unexpected status from GET request to https://ghcr.io/token?scope=…&service=…: 401 Unauthorized. The charter's registry.pullSecret names the Secret acme-registry-pull: if it is not in namespace tenir-runs-growth, the user makes it there (Tenir writes none); the pull is retried by itself"
+        )
+    );
 }
