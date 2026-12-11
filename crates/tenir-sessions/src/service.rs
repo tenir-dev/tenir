@@ -48,6 +48,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -111,6 +112,8 @@ pub struct Service<S, L> {
     files: Mutex<BTreeMap<Name, Last>>,
     /// The term of the lease whose start was last written as an Event.
     term_said: Mutex<u64>,
+    /// Whether a pass has read the agents' ConfigMaps once.
+    read_once: AtomicBool,
 }
 
 impl<S: AgentSource, L: Lease> Service<S, L> {
@@ -120,6 +123,7 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
             source,
             files: Mutex::new(BTreeMap::new()),
             term_said: Mutex::new(0),
+            read_once: AtomicBool::new(false),
         }
     }
 
@@ -223,6 +227,9 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
             }
             *files = next;
         }
+        // From now on an agent the door asks about and no file names is not
+        // one still to be read.
+        self.read_once.store(true, Ordering::SeqCst);
         refused.sort_by(|a, b| a.config_map.cmp(&b.config_map));
         if !acting {
             return Ok(Tick::default());
@@ -422,6 +429,16 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
         if let Err(panic) = passed {
             std::panic::resume_unwind(panic);
         }
+    }
+}
+
+impl<S: AgentSource + Send + Sync + 'static, L: Lease> crate::door::Agents for Service<S, L> {
+    fn agent(&self, agent: &Name) -> Option<Arc<DriverFile>> {
+        Service::agent(self, agent)
+    }
+
+    fn read_once(&self) -> bool {
+        self.read_once.load(Ordering::SeqCst)
     }
 }
 

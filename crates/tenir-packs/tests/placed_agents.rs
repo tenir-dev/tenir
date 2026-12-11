@@ -351,6 +351,17 @@ fn the_driver_s_deployment_is_what_design_19_9_says() {
             .field_path
             .as_str()
     };
+    // The one client the driver admits: the door's identity, in the door's
+    // fixed namespace, the namespace its network policy lets in (S41 b).
+    let args = container.args.as_ref().unwrap();
+    let at = args.iter().position(|a| a == "--door-identity").unwrap();
+    assert_eq!(
+        args[at + 1],
+        format!(
+            "spiffe://cluster.local/ns/{}/sa/door",
+            tenir_packs::render::door::NAMESPACE
+        )
+    );
     assert_eq!(field("POD_NAME"), "metadata.name");
     assert_eq!(field("POD_NAMESPACE"), "metadata.namespace");
     assert_eq!(env["TENIR_TEAM"].value.as_deref(), Some("growth"));
@@ -397,8 +408,9 @@ fn the_driver_s_deployment_is_what_design_19_9_says() {
         Some(true)
     );
     // The certificate from the servicedns signer, mounted as the door mounts
-    // its own, and Agent Substrate's token and trust bundle where the
-    // command's defaults look for them.
+    // its own, Agent Substrate's token and trust bundle, and the trust bundle
+    // of the door's client certificate, from the podidentity signer, where
+    // the command's defaults look for them.
     let volumes = serde_json::to_value(pod.volumes.as_ref().unwrap()).unwrap();
     let projected = |name: &str| {
         volumes
@@ -421,6 +433,16 @@ fn the_driver_s_deployment_is_what_design_19_9_says() {
         projected("servicedns-ca")["clusterTrustBundle"]["signerName"],
         "servicedns.podcert.ate.dev/identity"
     );
+    let door_ca = projected("podidentity-ca")["clusterTrustBundle"].clone();
+    assert_eq!(
+        door_ca["signerName"],
+        "podidentity.podcert.ate.dev/identity"
+    );
+    assert_eq!(
+        door_ca["labelSelector"]["matchLabels"]["podcert.ate.dev/canarying"],
+        "live"
+    );
+    assert_eq!(door_ca["path"], "trust-bundle.pem");
     let mounts: BTreeMap<_, _> = container
         .volume_mounts
         .as_ref()
@@ -431,6 +453,16 @@ fn the_driver_s_deployment_is_what_design_19_9_says() {
     assert_eq!(mounts["ateapi-token"], "/var/run/secrets/ateapi");
     assert_eq!(mounts["servicedns-ca"], "/run/servicedns-ca");
     assert_eq!(mounts["serving"], "/run/session-driver/serving");
+    assert_eq!(mounts["podidentity-ca"], "/run/podidentity-ca");
+    assert!(
+        container
+            .volume_mounts
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|m| m.read_only == Some(true)),
+        "every mount of the driver is read-only"
+    );
 }
 
 #[test]
@@ -475,7 +507,8 @@ fn the_service_is_headless_and_the_policies_keep_the_door_alone_on_the_port() {
             .match_labels
             .as_ref()
             .unwrap()["kubernetes.io/metadata.name"],
-        "tenir-door"
+        tenir_packs::render::door::NAMESPACE,
+        "the door's fixed namespace, the one the driver admits by identity"
     );
     assert!(from[0].pod_selector.is_none() && from[0].ip_block.is_none());
 }

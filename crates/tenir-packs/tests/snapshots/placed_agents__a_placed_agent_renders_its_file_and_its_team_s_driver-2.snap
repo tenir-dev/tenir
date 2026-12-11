@@ -168,6 +168,8 @@ spec:
         - ate-system
         - --lease-seconds
         - "15"
+        - --door-identity
+        - spiffe://cluster.local/ns/tenir-door/sa/door
         env:
         - name: POD_NAME
           valueFrom:
@@ -223,6 +225,9 @@ spec:
         - mountPath: /run/session-driver/serving
           name: serving
           readOnly: true
+        - mountPath: /run/podidentity-ca
+          name: podidentity-ca
+          readOnly: true
       enableServiceLinks: false
       securityContext:
         runAsGroup: 10001
@@ -263,6 +268,15 @@ spec:
               credentialBundlePath: credential-bundle.pem
               keyType: ECDSAP256
               signerName: servicedns.podcert.ate.dev/identity
+      - name: podidentity-ca
+        projected:
+          sources:
+          - clusterTrustBundle:
+              labelSelector:
+                matchLabels:
+                  podcert.ate.dev/canarying: live
+              path: trust-bundle.pem
+              signerName: podidentity.podcert.ate.dev/identity
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
