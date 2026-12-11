@@ -1508,6 +1508,75 @@ async fn candidate_sessions_take_room_from_at_once_and_a_delete_gives_it_back() 
     assert_eq!(r.fake.count("CreateActor"), 3);
 }
 
+/// S46 a: a full agent refuses a new session after the one read that finds
+/// no such actor, before the agent's lock. A hundred new names, asked at once
+/// while the agent's lock is held elsewhere, are each refused after one
+/// `GetActor` and nothing else: no open starts, and nobody waits on the
+/// lock. A place the driver's own delete frees is then seen without a list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_agent_refuses_new_names_after_one_read_each_and_before_its_lock() {
+    let file = at_once(2);
+    let r = rig_with(file.clone()).await;
+    let p = target(&r.ask(candidate("p")).await).unwrap();
+    assert!(
+        target(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+                .await
+        )
+        .is_some()
+    );
+    r.fake.forget_calls();
+    let held = r.driver.hold_lock(&file.agent).await;
+    let questions: Vec<_> = (0..100)
+        .map(|i| serving("x", Claims::Pod(LISTED_POD), Some(&format!("new-{i}"))))
+        .collect();
+    let decided = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join_all(questions.iter().map(|q| r.door.decide(q))),
+    )
+    .await
+    .expect("a refusal waited on the agent's lock");
+    // The body as the driver words it; the answer on the wire ends in a
+    // newline.
+    let words = at_once_words(2);
+    let words = words.trim_end();
+    for decision in &decided {
+        match decision {
+            Decision::Refused(refused) => assert_eq!(
+                (refused.status, refused.body.as_str(), refused.retry_after),
+                (503, words, Some(30))
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(r.fake.count("GetActor"), 100, "{:?}", r.fake.calls());
+    assert_eq!(r.fake.calls().len(), 100, "{:?}", r.fake.calls());
+    assert_eq!(
+        r.driver.lock_users(&file.agent),
+        1,
+        "the test's guard alone"
+    );
+    assert_eq!(r.door.opening(), 0);
+    drop(held);
+    // The driver's own delete gives a place back, and the check before the
+    // lock sees it: the next new name opens, from the count in memory.
+    let p = p.strip_prefix("growth/").unwrap();
+    assert_eq!(
+        r.driver.delete_candidate(&file, p).await.unwrap(),
+        crate::driver::Deleted::Now
+    );
+    r.fake.forget_calls();
+    assert!(
+        target(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("new-0")))
+                .await
+        )
+        .is_some()
+    );
+    assert_eq!(r.fake.count("ListActors"), 0, "{:?}", r.fake.calls());
+    assert_eq!(r.fake.count("CreateActor"), 1);
+}
+
 #[tokio::test]
 async fn two_new_sessions_that_race_for_the_last_place_make_one_actor() {
     let r = rig_with(at_once(2)).await;

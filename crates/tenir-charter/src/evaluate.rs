@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use tenir_record::actor::{TENIR_ATESPACES, WORKLOAD_NAME_MAX_FOR_RUNS};
+use tenir_record::actor::{WORKLOAD_NAME_MAX_FOR_RUNS, tenir_atespace};
 use tenir_record::agent::egress::{HOSTNAMES_MAX, rule_hostnames};
 use tenir_record::agent::template::{
     ENV_CERT_FILE, ENV_NAME_CHARS_MAX, ENV_PORT, IMAGE_CHARS_MAX, KEPT_DIRS_MAX,
@@ -340,9 +340,9 @@ impl Judge<'_> {
             ));
         }
         // A name that no draft mends either: the team's (register G11).
-        if workload.is_agent() && TENIR_ATESPACES.contains(&w.team.as_str()) {
+        if let Some(holds) = tenir_atespace(w.team.as_str()).filter(|_| workload.is_agent()) {
             return refused(format!(
-                "team {team} may not have an agent: a team that has agents gets an Agent Substrate atespace named after it, which its session driver edits, and {team} is an atespace Tenir names itself, where every team's trial runs live. Ops can give the team another name in the charter",
+                "team {team} may not have an agent: a team that has agents gets an Agent Substrate atespace named after it, which its session driver edits, and {team} is an atespace Tenir names itself, {holds}. Ops can give the team another name in the charter",
                 team = w.team
             ));
         }
