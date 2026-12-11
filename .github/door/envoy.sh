@@ -1128,8 +1128,9 @@ readout() { awk -F': ' -v k="cluster.router_$1.$2" '$1 == k { print $2 }' "$3"; 
 # idle, for the next burst: a request that finds one takes it, and the
 # door makes one only for a request that waits. The limit on connections
 # never bound (upstream_cx_overflow stays 0): it is what the requests in
-# flight and waiting can open on each worker. remaining_cx is printed as a
-# readout only: it is the limit less the connections open.
+# flight and waiting can open on each worker. Envoy counts the limit and
+# what is left of it for the cluster, across its workers: the connections
+# open and remaining_cx add up to the limit.
 drained() {
   local team="$1" budget="$2" limit="$3" name="$4" file="${bounds}/readouts-$5.txt"
   sleep 0.5
@@ -1143,12 +1144,14 @@ drained() {
   left_rq=$(readout "${team}" circuit_breakers.default.remaining_rq "${file}")
   left_pending=$(readout "${team}" circuit_breakers.default.remaining_pending "${file}")
   echo "${name}: router_${team} holds ${cx} connection(s) open, ${rq} request(s) in flight and ${pending} waiting;" \
-    "left: remaining_rq ${left_rq} and remaining_pending ${left_pending} of ${budget} (readout: remaining_cx ${left_cx} of ${limit});" \
+    "left: remaining_rq ${left_rq} and remaining_pending ${left_pending} of ${budget}, remaining_cx ${left_cx} of ${limit};" \
     "the limit on connections bound ${overflow} time(s)"
   [[ "${rq}" -eq 0 && "${pending}" -eq 0 ]] || fail "${name}: router_${team} still holds requests"
   [[ "${left_rq}" -eq "${budget}" && "${left_pending}" -eq "${budget}" ]] ||
     fail "${name}: router_${team} has less than its budget left"
   [[ "${overflow}" -eq 0 ]] || fail "${name}: router_${team}'s limit on connections bound ${overflow} time(s)"
+  [[ "$((cx + left_cx))" -eq "${limit}" ]] ||
+    fail "${name}: router_${team}'s ${cx} connection(s) open and remaining_cx ${left_cx} do not add up to its limit ${limit}"
 }
 drained claims "${claims_budget}" "${claims_cx}" "budget, after the flood" after-flood
 
@@ -1156,6 +1159,7 @@ echo "-- 1b. a second burst of claims' whole budget, on one HTTP/2 connection, a
 # Right after the first: claims' connections to the router from the flood
 # are still open, idle, within ${router_idle}.
 made_before=$(readout claims upstream_cx_total "${bounds}/readouts-after-flood.txt")
+open_before=$(readout claims upstream_cx_active "${bounds}/readouts-after-flood.txt")
 burst_from=$(now_ms)
 "${work}/standin" streams --addr 127.0.0.1:8443 --ca "${pki}/ca.pem" --path /claims/triage-helper/whoami \
   --token "${pod}" --streams "${claims_budget}" --header "x-test-answer: own" --header "x-test-slow: 2000" \
@@ -1169,7 +1173,8 @@ held=$(jq -s --argjson from "${burst_from}" '[.[] | select(.team == "claims" and
 drained claims "${claims_budget}" "${claims_cx}" "second burst, after it" after-second-burst
 made=$(($(readout claims upstream_cx_total "${bounds}/readouts-after-second-burst.txt") - made_before))
 echo "second burst: ${ok} of ${claims_budget} streams answered 200 and ${refused} otherwise; the router held ${held} of" \
-  "claims' requests at once; the door made ${made} new connection(s) to the router for it"
+  "claims' requests at once; the door made ${made} new connection(s) to the router for it, with ${open_before}" \
+  "of the flood's open before it, on both workers"
 [[ "${ok}" -eq "${claims_budget}" && "${refused}" -eq 0 ]] ||
   fail "second burst: ${ok} of ${claims_budget} served, ${refused} refused, after the first burst had drained"
 [[ "${held}" -eq "${claims_budget}" ]] || fail "second burst: the router held ${held} of claims' requests at once, not ${claims_budget}"
