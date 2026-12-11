@@ -119,7 +119,7 @@ data:
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       connect_timeout: 2s
       load_assignment:
-        cluster_name: routes-27d95c1684d517aa5af7173a344a84884f753d337eca3a5e4bfc3b8ec364dafd
+        cluster_name: routes-5548c8d07aa98b20790708edf5df10956074639046ff20046c3d58675eb10d00
         endpoints:
         - lb_endpoints:
           - endpoint:
@@ -127,7 +127,7 @@ data:
                 socket_address:
                   address: "127.0.0.1"
                   port_value: 8081
-      name: routes-27d95c1684d517aa5af7173a344a84884f753d337eca3a5e4bfc3b8ec364dafd
+      name: routes-5548c8d07aa98b20790708edf5df10956074639046ff20046c3d58675eb10d00
       type: STATIC
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       cluster_type:
@@ -198,7 +198,7 @@ data:
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       circuit_breakers:
         thresholds:
-        - max_connections: 80
+        - max_connections: 160
           max_pending_requests: 80
           max_requests: 80
           max_retries: 0
@@ -241,9 +241,11 @@ data:
       typed_extension_protocol_options:
         envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
           "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          common_http_protocol_options:
+            idle_timeout: 10s
           explicit_http_config:
             http_protocol_options: {}
-    version_info: 27d95c1684d517aa5af7173a344a84884f753d337eca3a5e4bfc3b8ec364dafd
+    version_info: 5548c8d07aa98b20790708edf5df10956074639046ff20046c3d58675eb10d00
   lds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.listener.v3.Listener
@@ -302,7 +304,7 @@ data:
                 - remove: cookie
             generate_request_id: true
             http2_protocol_options:
-              initial_connection_window_size: 1048576
+              initial_connection_window_size: 262144
               initial_stream_window_size: 65536
               max_concurrent_streams: 100
             http_filters:
@@ -470,6 +472,15 @@ data:
                   response_flag_filter:
                     flags:
                     - UO
+                headers_to_add:
+                - append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                  header:
+                    key: tenir-door-refusal
+                    value: team-full
+                - append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                  header:
+                    key: retry-after
+                    value: "1"
             merge_slashes: true
             normalize_path: true
             path_with_escaped_slashes_action: REJECT_REQUEST
@@ -562,7 +573,7 @@ data:
                     append_action: OVERWRITE_IF_EXISTS_OR_ADD
                     header:
                       key: tenir-door-status
-                      value: 27d95c1684d517aa5af7173a344a84884f753d337eca3a5e4bfc3b8ec364dafd
+                      value: 5548c8d07aa98b20790708edf5df10956074639046ff20046c3d58675eb10d00
             http_filters:
             - name: envoy.filters.http.router
               typed_config:
@@ -579,7 +590,7 @@ data:
             stat_prefix: status
       ignore_global_conn_limit: true
       name: status
-    version_info: 27d95c1684d517aa5af7173a344a84884f753d337eca3a5e4bfc3b8ec364dafd
+    version_info: 5548c8d07aa98b20790708edf5df10956074639046ff20046c3d58675eb10d00
   rds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
@@ -597,10 +608,10 @@ data:
             headers:
             - name: tenir-door-status
               string_match:
-                exact: 27d95c1684d517aa5af7173a344a84884f753d337eca3a5e4bfc3b8ec364dafd
-            path: /routes/27d95c1684d517aa5af7173a344a84884f753d337eca3a5e4bfc3b8ec364dafd
+                exact: 5548c8d07aa98b20790708edf5df10956074639046ff20046c3d58675eb10d00
+            path: /routes/5548c8d07aa98b20790708edf5df10956074639046ff20046c3d58675eb10d00
           route:
-            cluster: routes-27d95c1684d517aa5af7173a344a84884f753d337eca3a5e4bfc3b8ec364dafd
+            cluster: routes-5548c8d07aa98b20790708edf5df10956074639046ff20046c3d58675eb10d00
             prefix_rewrite: /ready
             timeout: 5s
           typed_per_filter_config:
@@ -833,9 +844,9 @@ data:
           typed_per_filter_config:
             hold_to_team:
               "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
-    version_info: 27d95c1684d517aa5af7173a344a84884f753d337eca3a5e4bfc3b8ec364dafd
+    version_info: 5548c8d07aa98b20790708edf5df10956074639046ff20046c3d58675eb10d00
   routes-version: |
-    27d95c1684d517aa5af7173a344a84884f753d337eca3a5e4bfc3b8ec364dafd
+    5548c8d07aa98b20790708edf5df10956074639046ff20046c3d58675eb10d00
   sds-client.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret

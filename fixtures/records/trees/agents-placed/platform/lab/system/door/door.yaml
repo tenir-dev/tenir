@@ -38,6 +38,8 @@ spec:
         - /etc/door/bootstrap.yaml
         - --log-level
         - info
+        - --concurrency
+        - "1"
         image: ghcr.io/acme/agents/envoy-dataplane:v1.0.1@sha256:6f59332e4e45da4b1600cf1f0c2104c595d875b661be86b4b8c5b16603ad8191
         lifecycle:
           preStop:
