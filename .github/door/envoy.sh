@@ -734,6 +734,16 @@ expect 403 "the driver redirects with the door's refusal header" "${auth[@]}" -H
 grep -q 'redirected by the driver' "${work}/body" || fail "the driver's forged redirect: not the driver's refusal"
 [[ -z "$(got_header location)" ]] || fail "the driver's forged redirect: the caller got location '$(got_header location)'"
 forged "the driver's redirect" x-test-refusal-sent-by-driver
+# A driver that allows the request, forges the header and names an actor of
+# another team: the team check refuses it, and its 403 is the case the
+# door's mark exists for, a local reply of the door's own that the driver's
+# headers reach after the mark.
+before=$(routed)
+expect 403 "the driver allows with the door's refusal header and names claims' actor" "${auth[@]}" \
+  -H "x-test-answer: other" -H "x-test-forge-refusal: driver" "${door}/growth/release-helper/whoami"
+grep -q 'RBAC: access denied' "${work}/body" || fail "the driver's forged allow for claims: not refused by the team check"
+nothing_routed "${before}" "the driver's forged allow for claims"
+forged "the team check's refusal of the driver's allow" x-test-refusal-sent-by-driver
 echo "forged: ${forged_sent} answers were sent with tenir-door-refusal: team-full, 1 by the agent and" \
   "$((forged_sent - 1)) by the driver; none reached the caller"
 
