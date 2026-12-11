@@ -23,7 +23,8 @@ use tenir_githost::local::LocalHost;
 use tenir_githost::repo::Identity;
 use tenir_githost::{ChangeStatus, Files, Gate, GitHost, NewChange};
 use tenir_keeper::checks::platform::{
-    ArgsRolled, JobState, LiveObject, PlatformChecks, PoolState, Probe, RollState, Workload,
+    ArgsRolled, JobState, LiveObject, PlatformChecks, PodAddress, PoolState, Probe, PullWait,
+    RollState, Workload,
 };
 use tenir_keeper::execute::Checker;
 use tenir_keeper::plan::{Inputs, plan};
@@ -229,7 +230,16 @@ fn record(
     second_team: bool,
     built_for: impl Fn(&WorkloadRef, WorkloadType) -> bool,
 ) -> Files {
-    let mut files = tree();
+    record_in(tree(), keep, second_team, built_for)
+}
+
+/// The same, from `files` in place of the `agents` tree.
+fn record_in(
+    mut files: Files,
+    keep: impl Fn(WorkloadType) -> bool,
+    second_team: bool,
+    built_for: impl Fn(&WorkloadRef, WorkloadType) -> bool,
+) -> Files {
     files.retain(|path, _| {
         !(path.starts_with("platform/lab/system/") || path == "platform/lab/REBUILD.md")
     });
@@ -1973,7 +1983,23 @@ struct Router {
 struct Cluster {
     router: Arc<Mutex<Router>>,
     asked: Arc<AtomicBool>,
+    pulls: Arc<Mutex<Pulls>>,
 }
+
+/// The door's pulls as the cluster has them.
+#[derive(Clone, Default)]
+struct Pulls {
+    /// The door's account names the charter's pull Secret.
+    secret: bool,
+    /// The door's new pod waits to pull Tenir's image for its key relay.
+    waiting: bool,
+    /// How many lists of the door's pods fail before one answers: an API
+    /// server that did not answer.
+    failing: usize,
+}
+
+/// The door's routes' version, as its ConfigMap and its Envoy hold it.
+const ROUTES: &str = "routes-1";
 
 impl Cluster {
     /// The router's template and both its pods list `list`, its roll done.
@@ -1990,6 +2016,10 @@ impl Cluster {
 
     fn set_router(&self, change: impl FnOnce(&mut Router)) {
         change(&mut self.router.lock().unwrap());
+    }
+
+    fn set_pulls(&self, change: impl FnOnce(&mut Pulls)) {
+        change(&mut self.pulls.lock().unwrap());
     }
 }
 
@@ -2065,6 +2095,64 @@ impl Probe for Cluster {
             RollState::Done { workers: 2 },
         )])
     }
+    async fn account_pull_secrets(
+        &self,
+        namespace: &str,
+        account: &str,
+    ) -> Result<Vec<String>, String> {
+        let named = (namespace, account) == ("tenir-door", "door") && self.pulls.lock().unwrap().secret;
+        Ok(if named {
+            vec!["acme-registry-pull".into()]
+        } else {
+            Vec::new()
+        })
+    }
+    async fn pull_waits(&self, namespace: &str, _: Option<&str>) -> Result<Vec<PullWait>, String> {
+        if namespace != "tenir-door" {
+            return Ok(Vec::new());
+        }
+        let mut pulls = self.pulls.lock().unwrap();
+        if pulls.failing > 0 {
+            pulls.failing -= 1;
+            return Err("the API server did not answer".into());
+        }
+        Ok(if pulls.waiting {
+            vec![PullWait {
+                pod: "door-7d9f-a".into(),
+                container: "key-relay".into(),
+                image: inputs().keeper_image,
+                reason: "ErrImagePull".into(),
+                message: "401 Unauthorized".into(),
+            }]
+        } else {
+            Vec::new()
+        })
+    }
+    async fn config_value(&self, _: &str, _: &str, _: &str) -> Result<Option<String>, String> {
+        Ok(Some(ROUTES.into()))
+    }
+    async fn endpoints(&self, _: &str, _: &str, port: u16) -> Result<Vec<PodAddress>, String> {
+        Ok(vec![PodAddress {
+            pod: "door-7d9f-a".into(),
+            address: "10.0.0.9".into(),
+            port,
+        }])
+    }
+    async fn http_at(
+        &self,
+        _: &str,
+        _: &PodAddress,
+        _: &str,
+    ) -> Result<Result<(u16, String), String>, String> {
+        Ok(Ok((
+            200,
+            format!(
+                "{}: \"{ROUTES}\"\n{}: \"{ROUTES}\"\n",
+                tenir_packs::render::door::LISTENERS_READOUT,
+                tenir_packs::render::door::CLUSTERS_READOUT
+            ),
+        )))
+    }
 }
 
 type Real = Keeps<PlatformChecks<Cluster>>;
@@ -2072,16 +2160,15 @@ type Real = Keeps<PlatformChecks<Cluster>>;
 /// A keeper whose checker is the keeper's own platform checks, on `cluster`,
 /// each check looked at once.
 fn keeper_real(dir: &TempDir, files: &Files, cluster: &Cluster) -> Real {
+    keeper_real_with(dir, files, cluster, Applies::default())
+}
+
+/// The same, with `applies` as the GitOps engine.
+fn keeper_real_with(dir: &TempDir, files: &Files, cluster: &Cluster, applies: Applies) -> Real {
     let mut checks = PlatformChecks::new(cluster.clone());
     checks.attempts = 1;
     checks.pause = std::time::Duration::ZERO;
-    keeper_with(
-        dir,
-        files,
-        Some(Running::default()),
-        checks,
-        Applies::default(),
-    )
+    keeper_with(dir, files, Some(Running::default()), checks, applies)
 }
 
 /// A parameter of Agent Substrate in the record: empty when it is not set.
@@ -2613,4 +2700,162 @@ async fn a_platform_with_tasks_alone_never_asks_the_router() {
         assert!(!matches!(&status, Status::Applying { .. }), "{status:?}");
     }
     assert!(!cluster.asked.load(Ordering::SeqCst));
+}
+
+/// The `agents` tree whose charter names a pull Secret for Tenir's image.
+fn tree_with_a_pull_secret() -> Files {
+    let mut files = tree();
+    let charter = files.get_mut("charter/lab.yaml").unwrap().as_mut().unwrap();
+    let text = String::from_utf8(charter.clone()).unwrap();
+    let edited = text.replace(
+        "mustReuse:\n  registry: ghcr.io/acme/agents\n",
+        "registry:\n  wraps: ghcr.io/acme/agents\n  pushSecret: acme-registry-push\n  pullSecret: acme-registry-pull\n",
+    );
+    assert_ne!(edited, text);
+    *charter = edited.into_bytes();
+    files
+}
+
+/// What an operator reads while the door's new pod cannot pull Tenir's
+/// image for its key relay.
+fn door_waits() -> String {
+    format!(
+        "pull-secret: waits until no pod of tenir-door waits to pull Tenir's image: pod door-7d9f-a (key-relay) in namespace tenir-door cannot pull {}: 401 Unauthorized. The charter's registry.pullSecret names the Secret acme-registry-pull: if it is not in namespace tenir-door, the user makes it there (Tenir writes none); the pull is retried by itself",
+        inputs().keeper_image
+    )
+}
+
+/// The first agent, under a charter that names a pull Secret: the ticks up
+/// to the door's install merged, its pods not yet applied and healthy
+/// (the engine says Progressing), with the keeper's own platform checks.
+async fn door_install_merged(dir: &TempDir, cluster: &Cluster, applies: &Applies) -> Real {
+    let keeper = keeper_real_with(
+        dir,
+        &record_in(tree_with_a_pull_secret(), all, false, built_for_tasks),
+        cluster,
+        applies.clone(),
+    );
+    let without = substrate_text(&head(&keeper).await, "routerIdentities");
+    cluster.router_runs(&without);
+    through_the_pool(&keeper).await;
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change agent-substrate's settings on lab"
+    );
+    waits(&keeper, 6).await;
+    let with_door = substrate_text(&head(&keeper).await, "routerIdentities");
+    assert!(with_door.contains(DOOR));
+    cluster.router_runs(&with_door);
+    let install = next_opened(&keeper).await;
+    assert!(install.starts_with("Install door "), "{install}");
+    // From here the engine does not report the door healthy.
+    applies.stuck.store(true, Ordering::SeqCst);
+    let merged = keeper.tick().await;
+    assert!(matches!(merged, Status::Merged { .. }), "{merged:?}");
+    keeper
+}
+
+/// Through the keeper's tick: while the door's step is not applied and a
+/// pod of the door waits to pull Tenir's image, the status says the wait,
+/// the Secret and the namespace; past the time to apply the step still
+/// waits and does not fail, and nothing goes to ops; once the pod runs and
+/// the engine reports the door healthy, the step goes on and passes.
+#[tokio::test]
+async fn the_door_s_install_waits_while_its_relay_cannot_pull_and_goes_on_once_it_can() {
+    let dir = TempDir::new().unwrap();
+    let cluster = Cluster::default();
+    cluster.set_pulls(|p| {
+        p.secret = true;
+        p.waiting = true;
+    });
+    let applies = Applies::default();
+    let mut keeper = door_install_merged(&dir, &cluster, &applies).await;
+    let why = applying(&waits(&keeper, 3).await);
+    assert_eq!(why, vec![door_waits(); 3]);
+    // Its time to apply is up: the wait has no end of its own.
+    keeper.apply_within = std::time::Duration::ZERO;
+    let why = applying(&waits(&keeper, 3).await);
+    assert_eq!(why, vec![door_waits(); 3]);
+    let record = head(&keeper).await;
+    assert!(
+        !record
+            .decisions
+            .values()
+            .any(|d| d.cause.starts_with("check/door/")),
+        "nothing goes to ops for the wait"
+    );
+    assert!(open(&keeper).await.is_empty(), "{:#?}", open(&keeper).await);
+    // The user made the Secret: the kubelet's retry pulled, and the engine
+    // reports the door healthy.
+    cluster.set_pulls(|p| p.waiting = false);
+    applies.stuck.store(false, Ordering::SeqCst);
+    let done = next_opened(&keeper).await;
+    assert!(
+        done.starts_with("Install door ") && done.ends_with(": done"),
+        "{done}"
+    );
+    let merged = keeper.tick().await;
+    assert!(matches!(merged, Status::Merged { .. }), "{merged:?}");
+    let record = head(&keeper).await;
+    let entry = record
+        .changelog
+        .iter()
+        .find(|((_, id), _)| id.as_str().starts_with("install-door"))
+        .map(|(_, e)| e)
+        .expect("the door's entry");
+    let step = &entry.steps[0];
+    assert!(
+        step.checks
+            .iter()
+            .any(|c| c.name == "pull-secret" && c.result == CheckResult::Passed),
+        "{step:#?}"
+    );
+}
+
+/// Through the keeper's tick: the door's step is late for another reason
+/// (the look at its pods before the time check got no answer), and a pod of
+/// the door waits to pull all the same: the step fails, and its evidence
+/// names the wait beside the engine's words.
+#[tokio::test]
+async fn a_door_step_late_for_another_reason_names_the_pull_wait_in_its_evidence() {
+    let dir = TempDir::new().unwrap();
+    let cluster = Cluster::default();
+    cluster.set_pulls(|p| {
+        p.secret = true;
+        p.waiting = true;
+    });
+    let applies = Applies::default();
+    let mut keeper = door_install_merged(&dir, &cluster, &applies).await;
+    keeper.apply_within = std::time::Duration::ZERO;
+    cluster.set_pulls(|p| p.failing = 1);
+    let failed = next_opened(&keeper).await;
+    assert!(
+        failed.starts_with("Install door ") && failed.ends_with("the door step failed its checks"),
+        "{failed}"
+    );
+    waits(&keeper, 1).await;
+    let record = head(&keeper).await;
+    let entry = record
+        .changelog
+        .iter()
+        .find(|((_, id), _)| id.as_str().starts_with("install-door"))
+        .map(|(_, e)| e)
+        .expect("the door's entry");
+    let checks = &entry.steps[0].checks;
+    let named: Vec<(&str, CheckResult, &str)> = checks
+        .iter()
+        .map(|c| (c.name.as_str(), c.result, c.evidence.as_str()))
+        .collect();
+    assert!(
+        named.iter().any(|(name, result, evidence)| *name == "applied"
+            && *result == CheckResult::Failed
+            && evidence.contains("the application does not sync")),
+        "{named:#?}"
+    );
+    assert!(
+        named.iter().any(|(name, result, evidence)| *name == "pull-secret"
+            && *result == CheckResult::Unknown
+            && format!("pull-secret: {evidence}") == door_waits()),
+        "{named:#?}"
+    );
 }
