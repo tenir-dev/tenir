@@ -602,7 +602,14 @@ fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity()
         serde_saphyr::from_str("name: door\npack: door\nversion: v1.0.1\nreason: x\n").unwrap();
     let checks = tenir_packs::render::checks(&Name::new("lab").unwrap(), &component, pack).unwrap();
     assert_eq!(
-        serde_json::to_value(&checks[1].check).unwrap(),
+        serde_json::to_value(&checks[0].check).unwrap(),
+        serde_json::json!({ "pullSecretMade": {
+            "namespace": "tenir-door",
+            "serviceAccount": "door",
+        } })
+    );
+    assert_eq!(
+        serde_json::to_value(&checks[2].check).unwrap(),
         serde_json::json!({ "routesHeld": {
             "namespace": "tenir-door",
             "service": door::STATUS_SERVICE,
@@ -614,8 +621,8 @@ fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity()
         } })
     );
     for (check, path) in [
-        (&checks[2], door::STATUS_POD_KEYS),
-        (&checks[3], door::STATUS_ACTOR_KEYS),
+        (&checks[3], door::STATUS_POD_KEYS),
+        (&checks[4], door::STATUS_ACTOR_KEYS),
     ] {
         assert_eq!(
             serde_json::to_value(&check.check).unwrap(),
