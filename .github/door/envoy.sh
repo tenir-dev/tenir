@@ -1034,31 +1034,54 @@ for file in claims-flood growth-meanwhile; do
 done
 
 echo "-- 2. a caller's HTTP/2 connection carries at most ${cap_streams} requests at once"
-opened=$((cap_streams + 20))
-sudo curl -s -X POST --unix-socket "${work}/admin/admin.sock" "http://localhost/logging?http2=debug&connection=debug" >/dev/null
-"${work}/standin" streams --addr 127.0.0.1:8443 --ca "${pki}/ca.pem" --path /growth/release-helper/whoami \
-  --token "${pod}" --streams "${opened}" --header "x-test-answer: own" --header "x-test-slow: 3000" \
-  --out "${bounds}/streams.json" 2>"${bounds}/streams.log" &
-streams_pid=$!
-sleep 1
-expect 200 "streams: another connection while one holds its streams" "${auth[@]}" -H "x-test-answer: own" \
-  "${door}/claims/triage-helper/whoami"
-wait "${streams_pid}" || fail "streams: the client failed: $(cat "${bounds}/streams.log")"
-sudo curl -s -X POST --unix-socket "${work}/admin/admin.sock" "http://localhost/logging?http2=info&connection=info" >/dev/null
-echo "streams: $(jq -c . "${bounds}/streams.json")"
-advertised=$(jq '.max_concurrent_streams' "${bounds}/streams.json")
-answered=$(jq '[.statuses[]] | add // 0' "${bounds}/streams.json")
-refused_streams=$(jq '.resets.REFUSED_STREAM // 0' "${bounds}/streams.json")
-answered_ok=$(jq '(.statuses["200"] // 0) + (.statuses["503"] // 0)' "${bounds}/streams.json")
-echo "streams: over ALPN '$(jq -r .alpn "${bounds}/streams.json")', the door advertised ${advertised}; of ${opened} streams opened at once, ${answered} were answered and" \
-  "${refused_streams} refused with REFUSED_STREAM"
+# The door offers no ALPN: a caller speaks HTTP/2 to it by prior knowledge,
+# and Envoy's codec tells it by the preface. The client opens every stream at
+# once, without waiting for an answer.
+codec_stats() {
+  admin /stats | grep -E '^(http\.door\.downstream_cx_protocol_error|http\.door\.downstream_cx_http2_total|http2\.[a-z_]+):' |
+    grep -vE '^http2\.(dynamic_table|pending_send_bytes|streams_active|deferred_stream_close)'
+}
+streams_case() {
+  local name="$1" count="$2" slow="$3"
+  codec_stats >"${bounds}/${name}-codec-before.txt"
+  "${work}/standin" streams --addr 127.0.0.1:8443 --ca "${pki}/ca.pem" --path /growth/release-helper/whoami \
+    --token "${pod}" --streams "${count}" --header "x-test-answer: own" --header "x-test-slow: ${slow}" \
+    --out "${bounds}/${name}.json" 2>"${bounds}/${name}.log" &
+  local pid=$!
+  sleep 0.5
+  expect 200 "${name}: another connection meanwhile" "${auth[@]}" -H "x-test-answer: own" \
+    "${door}/claims/triage-helper/whoami"
+  wait "${pid}" || fail "${name}: the client failed: $(cat "${bounds}/${name}.log")"
+  codec_stats >"${bounds}/${name}-codec-after.txt"
+  echo "${name}: $(jq -c . "${bounds}/${name}.json")"
+  echo "${name}: Envoy's codec readings that moved: $(diff "${bounds}/${name}-codec-before.txt" \
+    "${bounds}/${name}-codec-after.txt" | grep '^>' | cut -c3- | tr '\n' ' ')"
+}
+streams_case streams-at-the-cap "${cap_streams}" 500
+advertised=$(jq '.max_concurrent_streams' "${bounds}/streams-at-the-cap.json")
+answered=$(jq '[.statuses[]] | add // 0' "${bounds}/streams-at-the-cap.json")
+answered_ok=$(jq '(.statuses["200"] // 0) + (.statuses["503"] // 0)' "${bounds}/streams-at-the-cap.json")
+echo "streams: the door advertised ${advertised}, and answered ${answered} of ${cap_streams} streams opened at once" \
+  "on one connection ($(jq -c .statuses "${bounds}/streams-at-the-cap.json"))"
 [[ "${advertised}" -eq "${cap_streams}" ]] || fail "streams: the door advertised ${advertised}, not ${cap_streams}"
-[[ "${answered}" -le "${cap_streams}" ]] || fail "streams: ${answered} streams answered on one connection"
-[[ "${refused_streams}" -ge "$((opened - cap_streams))" ]] ||
-  fail "streams: ${refused_streams} streams refused, not the $((opened - cap_streams)) past the cap"
+[[ "${answered}" -eq "${cap_streams}" ]] || fail "streams: ${answered} of ${cap_streams} streams at the cap were answered"
 [[ "${answered_ok}" -eq "${answered}" ]] || fail "streams: a stream got another answer than 200 or a full budget"
-[[ "$(jq '.unanswered' "${bounds}/streams.json")" -eq 0 ]] || fail "streams: a stream got no answer"
-[[ "$(jq '.with_envoy_headers' "${bounds}/streams.json")" -eq 0 ]] || fail "streams: an answer carried a header of Envoy's"
+[[ "$(jq '.with_envoy_headers' "${bounds}/streams-at-the-cap.json")" -eq 0 ]] ||
+  fail "streams: an answer carried a header of Envoy's"
+opened=$((cap_streams + 20))
+streams_case streams-past-the-cap "${opened}" 3000
+answered=$(jq '[.statuses[]] | add // 0' "${bounds}/streams-past-the-cap.json")
+reset=$(jq '[.resets[]] | add // 0' "${bounds}/streams-past-the-cap.json")
+ended=$(jq -r '.read_error' "${bounds}/streams-past-the-cap.json")
+protocol_errors=$(($(awk -F': ' '$1 == "http.door.downstream_cx_protocol_error" { print $2 }' "${bounds}/streams-past-the-cap-codec-after.txt") - $(awk -F': ' '$1 == "http.door.downstream_cx_protocol_error" { print $2 }' "${bounds}/streams-past-the-cap-codec-before.txt")))
+echo "streams: of ${opened} streams opened at once, ${answered} were answered and ${reset} reset" \
+  "($(jq -c .resets "${bounds}/streams-past-the-cap.json")); the connection ended '${ended}'," \
+  "GOAWAY '$(jq -r .goaway "${bounds}/streams-past-the-cap.json")'; Envoy counted ${protocol_errors} protocol error(s)"
+[[ "${answered}" -le "${cap_streams}" ]] || fail "streams: ${answered} streams answered on one connection, past the cap"
+# RFC 9113, 5.1.2, allows a stream error for each stream past the cap; Envoy
+# 1.39.5 ends the whole connection instead.
+[[ "${reset}" -ge "$((opened - cap_streams))" || ("${ended}" != "" && "${protocol_errors}" -ge 1) ]] ||
+  fail "streams: the door neither reset the streams past its cap nor ended the connection"
 
 echo "-- 4. the door takes at most ${cap_connections} connections, and its readiness and status go on answering"
 memory() { admin /memory | jq -c '{allocated: (.allocated | tonumber), heap_size: (.heap_size | tonumber)}'; }
@@ -1068,9 +1091,6 @@ before_memory=$(memory)
 echo "connections: before, Envoy's memory ${before_memory}, the container's $(cgroup)"
 overload | tee "${bounds}/overload-before.txt"
 rm -f "${work}/release"
-# Envoy says, in its log, why it closes each connection, for this case alone.
-sudo curl -s -X POST --unix-socket "${work}/admin/admin.sock" \
-  "http://localhost/logging?connection=debug&conn_handler=debug" >/dev/null
 asked=$((cap_connections + 100))
 "${work}/standin" conns --addr 127.0.0.1:8443 --ca "${pki}/ca.pem" --count "${asked}" \
   --path /growth/release-helper/whoami --token "${pod}" --status-url http://127.0.0.1:8090/loaded \
@@ -1092,8 +1112,6 @@ expect 200 "connections: the keeper's check of what Envoy loaded, at the cap" ht
 expect 200 "connections: the kubelet's probe, at the cap" http://127.0.0.1:8081/ready
 touch "${work}/release"
 wait "${conns_pid}" || fail "connections: the client failed: $(cat "${bounds}/connections.log")"
-sudo curl -s -X POST --unix-socket "${work}/admin/admin.sock" \
-  "http://localhost/logging?connection=info&conn_handler=info" >/dev/null
 echo "connections: $(jq -c . "${bounds}/connections.json")"
 echo "connections: at release, $(jq -c . "${bounds}/connections-at-release.json")"
 held=$(jq '.held' "${bounds}/connections.json")
