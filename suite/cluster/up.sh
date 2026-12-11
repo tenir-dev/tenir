@@ -63,7 +63,8 @@ kubectl config use-context "kind-${cluster}" >/dev/null
 # kind keeps its control plane's taint once the cluster has workers; the
 # suite's pods may go on every node, as on the one node of a single-node
 # cluster.
-if [[ "${TENIR_SUITE_NODES:-1}" -gt 1 ]]; then
+if [[ "${TENIR_SUITE_NODES:-1}" -gt 1 ]] && kubectl get nodes -l node-role.kubernetes.io/control-plane \
+    -o jsonpath='{.items[*].spec.taints[*].key}' | grep -q node-role.kubernetes.io/control-plane; then
   kubectl taint nodes -l node-role.kubernetes.io/control-plane node-role.kubernetes.io/control-plane- >/dev/null
 fi
 
