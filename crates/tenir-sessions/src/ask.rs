@@ -89,6 +89,31 @@ pub enum Refusal {
     /// one that is not a string: a token with no `sub` names nobody.
     #[error("the door handed over claims of {issuer} with no subject")]
     NoSubject { issuer: Issuer },
+    /// The token's claims lack `iat` or `exp`, so its life is not known
+    /// (design 6.2).
+    #[error(
+        "{issuer}'s token does not say when it was issued and when it expires (iat and exp), and the door takes a token whose life it can bound{}",
+        remedy(*issuer)
+    )]
+    TokenLifeUnknown { issuer: Issuer },
+    /// The token lives longer than the driver takes from its issuer:
+    /// [`crate::caller::POD_TOKEN_LONGEST_SECONDS`] for a pod's,
+    /// [`crate::caller::ACTOR_TOKEN_LONGEST_SECONDS`] for an actor's.
+    #[error(
+        "{issuer}'s token lives {lives} s from its issue, and the door takes one that lives at most {most} s{}",
+        remedy(*issuer)
+    )]
+    TokenLivesTooLong {
+        issuer: Issuer,
+        lives: i64,
+        most: i64,
+    },
+    /// A token of the API server's issuer that names no pod in
+    /// `kubernetes.io.pod`: made for an account by hand, not projected.
+    #[error(
+        "the API server's token is bound to no pod, and the door takes a pod's token alone: mount a projected service account token for the door's audience in the calling pod, with the default life, and do not send a token made for an account by hand"
+    )]
+    NotBoundToAPod,
     /// The door handed the driver no issuer's claims.
     #[error(
         "the door handed over no issuer's claims, and the driver admits only a verified caller"
@@ -114,6 +139,16 @@ pub enum Refusal {
         "the candidate route of {agent} is the team's scenario account's, and {caller} is not it"
     )]
     CandidateRoute { agent: String, caller: String },
+}
+
+/// What a caller does about a token whose life the driver refuses.
+fn remedy(issuer: Issuer) -> &'static str {
+    match issuer {
+        Issuer::ApiServer => {
+            ": mount a projected service account token for the door's audience in the calling pod, with the default life (expirationSeconds 3600 or less)"
+        }
+        Issuer::Substrate => ": the egress rule Tenir renders for the door asks for 900 s",
+    }
 }
 
 /// What a request lacks or has too much of for this agent: the door answers

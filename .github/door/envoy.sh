@@ -168,16 +168,28 @@ PY
 mkdir -p "${work}/apiserver" "${work}/sa"
 jwks "${work}/pod-key.pem" >"${work}/apiserver/jwks.json"
 jwks "${work}/actor-key.pem" >"${work}/actor-jwks.json"
-# A token signed with `key`, for `audience`, from `iss`, naming `sub`.
+# A token signed with `key`, for `audience`, from `iss`, naming `sub`, that
+# lives $5 seconds (600 by default). A subject `system:serviceaccount:…` is
+# bound to a pod, as a projected token is (its `kubernetes.io` claim names
+# the namespace, the node, the pod and the account), unless $6 is `unbound`:
+# the session driver takes a pod's token only when it is (design 6.2).
 token() {
-  python3 - "$1" "$2" "$3" "$4" <<'PY'
+  python3 - "$1" "$2" "$3" "$4" "${5:-600}" "${6:-bound}" <<'PY'
 import base64, json, subprocess, sys, time
-key, audience, issuer, subject = sys.argv[1:5]
+key, audience, issuer, subject, life, binding = sys.argv[1:7]
 b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 now = int(time.time())
 head = b64(json.dumps({"alg": "RS256", "typ": "JWT", "kid": "door-test"}).encode())
-body = b64(json.dumps({"iss": issuer, "aud": [audience], "sub": subject,
-                       "iat": now, "nbf": now, "exp": now + 600}).encode())
+claims = {"iss": issuer, "aud": [audience], "sub": subject, "iat": now, "nbf": now, "exp": now + int(life)}
+if subject.startswith("system:serviceaccount:") and binding == "bound":
+    namespace, account = subject.split(":")[2:4]
+    claims["kubernetes.io"] = {
+        "namespace": namespace,
+        "node": {"name": "node-1", "uid": "646e7c5e-32d6-4d42-9dbd-e504e6cbe6b1"},
+        "pod": {"name": f"{account}-7d9f", "uid": "5e0bd49b-f040-43b0-99b7-22765a53f7f3"},
+        "serviceaccount": {"name": account, "uid": "14ee3fa4-a7e2-420f-9f9a-dbc4507c3798"},
+    }
+body = b64(json.dumps(claims).encode())
 signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key], input=f"{head}.{body}".encode(),
                            capture_output=True, check=True).stdout
 print(f"{head}.{body}.{b64(signature)}")
@@ -1918,6 +1930,23 @@ else
   sleep 0.3
   [[ "$(real_state '.create_actor')" == 3 ]] ||
     fail "real driver: atOnce: an actor was created past atOnce ($(real_state '.create_actor'))"
+  echo "-- real driver: a pod's token that lives over an hour, or is bound to no pod, gets 403"
+  # The token itself passes the door's filter (signature, issuer, audience,
+  # expiry); the driver reads its life and its binding from the claims the
+  # door hands over, and refuses with words a caller can act on.
+  before=$(routed)
+  long_pod=$(token "${work}/pod-key.pem" https://agents.tenir-door.svc "${issuer}" system:serviceaccount:support:helpdesk 7200)
+  expect 403 "real driver: token life, helpdesk, a token that lives two hours" \
+    -H "Authorization: Bearer ${long_pod}" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  grep -qF "the API server's token lives 7200 s from its issue, and the door takes one that lives at most 3600 s" "${work}/body" ||
+    fail "real driver: token life: the 403 for a two-hour token is not the driver's"
+  unbound_pod=$(token "${work}/pod-key.pem" https://agents.tenir-door.svc "${issuer}" system:serviceaccount:support:helpdesk 600 unbound)
+  expect 403 "real driver: token life, helpdesk, a token bound to no pod" \
+    -H "Authorization: Bearer ${unbound_pod}" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  grep -qF "the API server's token is bound to no pod" "${work}/body" ||
+    fail "real driver: token life: the 403 for a token bound to no pod is not the driver's"
+  nothing_routed "${before}" "real driver: token life"
+
   expect 200 "real driver: atOnce, helpdesk, session one, its agent full" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
   [[ "$(echoed '.headers["ate-target-actor"][0]')" == "${first_target}" ]] ||

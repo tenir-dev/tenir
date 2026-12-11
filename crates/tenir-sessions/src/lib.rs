@@ -55,7 +55,10 @@ pub mod service;
 pub(crate) mod testing;
 
 pub use ask::{Admitted, Answer, Ask, BadRequest, OpenError, Refusal, Route};
-pub use caller::{ACTOR_CLAIMS, CallerKind, DoorClaims, Issuer, POD_CLAIMS, VerifiedCaller};
+pub use caller::{
+    ACTOR_CLAIMS, ACTOR_TOKEN_LONGEST_SECONDS, CallerKind, DoorClaims, Issuer, POD_CLAIMS,
+    POD_TOKEN_LONGEST_SECONDS, TokenClaims, VerifiedCaller,
+};
 pub use config::{AgentSource, ConfigMaps, Found, Loaded, Refused};
 pub use driver::{
     CandidateSession, Deleted, Driver, EgressOutcome, Made, Opened, Reach, ReachOutcome, RevertFor,

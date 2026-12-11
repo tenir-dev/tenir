@@ -35,7 +35,9 @@
 //!    the door puts in the check's metadata under [`crate::POD_CLAIMS`] or
 //!    [`crate::ACTOR_CLAIMS`], and nothing else: exactly one issuer's key, whose
 //!    claims carry a `sub`. Both keys, neither, or a key whose claims carry no
-//!    `sub` are refused, 403 (S33 e, N1, N3). No header and no token is read
+//!    `sub` are refused, 403 (S33 e, N1, N3). So is a token that lives longer
+//!    than its issuer's bound or does not say how long, and a pod's token
+//!    bound to no pod (design 6.2, S45 b; [`crate::caller`]). No header and no token is read
 //!    for identity: the door sends neither `authorization` nor a cookie.
 //! 4. **Which session.** `Tenir-Session` and `Tenir-Tenant`, through
 //!    [`Ask`].
@@ -168,7 +170,7 @@ use tokio::time::Instant;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::ask::{Answer, Ask, OpenError, Refusal, Route};
-use crate::caller::{DoorClaims, Issuer, VerifiedCaller};
+use crate::caller::{DoorClaims, Issuer, TokenClaims, VerifiedCaller};
 use crate::driver::{Driver, SessionNews};
 use crate::leader::Lease;
 use envoy::access_log::access_log_service_server::{AccessLogService, AccessLogServiceServer};
@@ -573,25 +575,56 @@ pub fn is_reserved(segment: &str) -> bool {
     percent_decoded(segment).eq_ignore_ascii_case(RESERVED)
 }
 
-/// The subject of one issuer's claims, from the door's metadata: `Ok(None)`
-/// when the door handed over no claims under `issuer`'s key, a refusal when
-/// it handed over claims with no `sub`.
-fn subject_of(
+/// The claims the driver reads of one issuer's token, from the door's
+/// metadata: `Ok(None)` when the door handed over no claims under `issuer`'s
+/// key, a refusal when it handed over claims with no `sub`. Envoy hands the
+/// token's payload over whole, its numbers as doubles: `iat` and `exp` are
+/// read when they are whole numbers, and `kubernetes.io.pod` when it names a
+/// pod by a `name` and a `uid` ([`TokenClaims`]).
+fn token_of(
     claims: Option<&prost_types::Struct>,
     issuer: Issuer,
-) -> Result<Option<&str>, Refusal> {
+) -> Result<Option<TokenClaims<'_>>, Refusal> {
     use prost_types::value::Kind;
     let Some(value) = claims.and_then(|c| c.fields.get(issuer.key())) else {
         return Ok(None);
     };
-    let sub = match &value.kind {
-        Some(Kind::StructValue(s)) => s.fields.get("sub").and_then(|v| match &v.kind {
-            Some(Kind::StringValue(sub)) if !sub.is_empty() => Some(sub.as_str()),
+    let Some(Kind::StructValue(fields)) = &value.kind else {
+        return Err(Refusal::NoSubject { issuer });
+    };
+    fn get<'s>(s: &'s prost_types::Struct, key: &str) -> Option<&'s Kind> {
+        s.fields.get(key).and_then(|v| v.kind.as_ref())
+    }
+    fn text<'s>(s: &'s prost_types::Struct, key: &str) -> Option<&'s str> {
+        match get(s, key) {
+            Some(Kind::StringValue(t)) if !t.is_empty() => Some(t.as_str()),
             _ => None,
-        }),
+        }
+    }
+    let time = |key| match get(fields, key) {
+        Some(Kind::NumberValue(n)) if n.is_finite() && n.fract() == 0.0 && n.abs() < 1e15 =>
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            Some(*n as i64)
+        }
         _ => None,
     };
-    sub.map(Some).ok_or(Refusal::NoSubject { issuer })
+    let sub = text(fields, "sub").ok_or(Refusal::NoSubject { issuer })?;
+    let pod_bound = match get(fields, "kubernetes.io") {
+        Some(Kind::StructValue(k8s)) => match get(k8s, "pod") {
+            Some(Kind::StructValue(pod)) => {
+                text(pod, "name").is_some() && text(pod, "uid").is_some()
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    Ok(Some(TokenClaims {
+        sub,
+        iat: time("iat"),
+        exp: time("exp"),
+        pod_bound,
+    }))
 }
 
 impl<L: Lease> Door<L> {
@@ -819,8 +852,8 @@ impl<L: Lease> Door<L> {
             .and_then(|a| a.metadata_context.as_ref())
             .and_then(|m| m.filter_metadata.get(CLAIMS_NAMESPACE));
         let caller = VerifiedCaller::from_door(DoorClaims {
-            pod: subject_of(claims, Issuer::ApiServer)?,
-            actor: subject_of(claims, Issuer::Substrate)?,
+            pod: token_of(claims, Issuer::ApiServer)?,
+            actor: token_of(claims, Issuer::Substrate)?,
         })?;
         let ask = Ask {
             caller: &caller,

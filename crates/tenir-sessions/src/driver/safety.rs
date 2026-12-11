@@ -91,7 +91,7 @@ async fn a_listed_workload_is_its_team_s_and_a_listed_pod_matches_whole() {
         "system:serviceaccount:helpdesk:support",
     ] {
         let pod = VerifiedCaller::from_door(DoorClaims {
-            pod: Some(subject),
+            pod: Some(crate::caller::TokenClaims::projected(subject)),
             actor: None,
         })
         .unwrap();
