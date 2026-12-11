@@ -275,12 +275,18 @@ pub const TEAM_FULL_BODY: &str =
 /// that a caller tells it from a driver's answer, an agent's, or Envoy's 503
 /// when no replica serves, without reading the body. Its name begins with
 /// [`DOOR_PREFIX`], which the door drops from every caller's request
-/// ([`CALLER_PREFIXES`]), from every agent's answer (`team_router_cluster`)
+/// ([`CALLER_PREFIXES`]), from the headers of every agent's answer
+/// (`team_router_cluster`, which says why an agent's trailers do not pass)
 /// and from all that a driver adds to an answer or to its refusal
 /// (`mark_foreign_filter`): only the door's own refusal carries it. One
-/// limit: a team's driver that adds headers to its answer for a request it
-/// allows can take the header off the door's refusal of that same request,
-/// or change its value; it cannot put it on any other answer.
+/// limit, within one team: on the door's refusal of a request that the
+/// team's own driver allowed, that driver, by the headers it adds to its
+/// allow, can overwrite the header's value, add a second value, remove it
+/// (it adds `tenir-door-foreign`, and the door then drops every
+/// [`DOOR_PREFIX`] header), and add other [`DOOR_PREFIX`] headers. No
+/// caller, agent, router or other team's driver can, and no driver can put
+/// the header on any other answer. CI's job `door` shows the driver's
+/// forgery on the door's refusal as it reaches the caller.
 pub const REFUSAL_HEADER: &str = "tenir-door-refusal";
 /// [`REFUSAL_HEADER`]'s value when a team's budget towards the router is
 /// full.
@@ -446,7 +452,7 @@ pub const CALLER_ADDRESS: &[&str] = &[
 pub const CALLER_PREFIXES: &[&str] = &["ate-", ENVOY_PREFIX, DOOR_PREFIX];
 /// The door's own headers: the route's mark, the status listener's, and the
 /// refusal's ([`REFUSAL_HEADER`]). The door drops them from a caller's
-/// request, from an agent's answer (`team_router_cluster`), and from what a
+/// request, from an agent's answer's headers (`team_router_cluster`), and from what a
 /// driver adds to an answer or to its refusal (`mark_foreign_filter`).
 pub const DOOR_PREFIX: &str = "tenir-door-";
 /// Envoy's own headers, which the door drops from a caller's request and
@@ -1912,6 +1918,17 @@ fn router_cluster(team: &Name) -> String {
 /// connection manager's router filter, when the pool refuses the request
 /// (`UpstreamRequest::onPoolFailure`), and no upstream filter sees it. The
 /// last upstream filter must be `upstream_codec`.
+///
+/// It drops headers, not trailers. No agent's trailer reaches it: the door
+/// speaks HTTP/1.1 to the router, and "By default the HTTP/1 codec drops
+/// proxied trailers" unless `enable_trailers` is set
+/// (<https://www.envoyproxy.io/docs/envoy/v1.39.5/api-v3/config/core/v3/protocol.proto>),
+/// which the door does not set. The filter can take trailers ("The response
+/// trailer mutations are applied before the response is sent to the
+/// downstream client", `response_trailers_mutations`,
+/// <https://www.envoyproxy.io/docs/envoy/v1.39.5/api-v3/extensions/filters/http/header_mutation/v3/header_mutation.proto>):
+/// a cluster towards the router that carries trailers, HTTP/2 or
+/// `enable_trailers`, must drop the same prefix from them there.
 ///
 /// A new agent of the team, or a change of an agent's `atOnce` or
 /// `sessions.max`, changes the team's budget and so this cluster, and no
