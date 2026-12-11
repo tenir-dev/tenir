@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tenir_keeper::checks::platform::{
     ArgsRolled, Bindings, InitState, JobState, LiveObject, PlatformChecks, PodAddress, PolicyRead,
-    PoolState, Probe, RollState, Workload,
+    PoolState, Probe, PullWait, RollState, Workload,
 };
 use tenir_keeper::execute::Checker;
 use tenir_keeper::plan::{Inputs, plan};
@@ -105,6 +105,10 @@ struct Fake {
     egress_started: Option<jiff::Timestamp>,
     /// The pods behind the door's status Service.
     pods: Vec<DoorPod>,
+    /// The pull Secrets that ServiceAccounts name, by namespace and account.
+    pull_secrets: BTreeMap<(String, String), Vec<String>>,
+    /// The pods that wait to pull their image, by namespace.
+    pull_waits: BTreeMap<String, Vec<PullWait>>,
     asked: Mutex<Vec<String>>,
 }
 
@@ -215,6 +219,8 @@ impl Fake {
             ],
             egress_started: None,
             pods: Vec::new(),
+            pull_secrets: BTreeMap::new(),
+            pull_waits: BTreeMap::new(),
             asked: Mutex::new(Vec::new()),
         }
     }
@@ -294,6 +300,20 @@ impl Probe for Fake {
     }
     async fn missing_crds(&self, _: &[String]) -> Result<Vec<String>, String> {
         Ok(Vec::new())
+    }
+    async fn account_pull_secrets(
+        &self,
+        namespace: &str,
+        account: &str,
+    ) -> Result<Vec<String>, String> {
+        Ok(self
+            .pull_secrets
+            .get(&(namespace.to_owned(), account.to_owned()))
+            .cloned()
+            .unwrap_or_default())
+    }
+    async fn pull_waits(&self, namespace: &str) -> Result<Vec<PullWait>, String> {
+        Ok(self.pull_waits.get(namespace).cloned().unwrap_or_default())
     }
     async fn trust_bundles(&self, _: &str) -> Result<usize, String> {
         Ok(1)
@@ -1924,4 +1944,80 @@ async fn an_egress_pod_stuck_in_its_init_container_fails_and_is_named() {
     let record = only(&starting, "egress-trust");
     assert_eq!(record.result, CheckResult::Unknown, "{}", record.evidence);
     assert!(record.evidence.contains("has 10m from the pod's start"));
+}
+
+/// The door's install step, as its checks are asked of the cluster.
+async fn door_install(packs: &Index, record: &Snapshot, fake: Fake) -> Vec<CheckRecord> {
+    let platform = &record.platforms[&lab()];
+    let component = platform.component("door").unwrap();
+    let pack = packs.get("door").unwrap();
+    let step = pack.steps.install.first().unwrap();
+    checks(fake).check(&lab(), component, pack, step).await
+}
+
+fn waiting_to_pull() -> PullWait {
+    PullWait {
+        pod: "door-7d9f-a".into(),
+        container: "relay".into(),
+        image: "ghcr.io/tenir-dev/tenir:0.3.0".into(),
+        reason: "ImagePullBackOff".into(),
+    }
+}
+
+#[tokio::test]
+async fn a_pull_secret_the_user_has_not_made_in_the_door_s_namespace_is_said_and_waited_for() {
+    let packs = Index::builtin().unwrap();
+    let (record, mut fake) = with_a_door(&packs);
+    fake.pull_secrets.insert(
+        ("tenir-door".into(), "door".into()),
+        vec!["acme-registry-pull".into()],
+    );
+    fake.pull_waits
+        .insert("tenir-door".into(), vec![waiting_to_pull()]);
+    let row = door_install(&packs, &record, fake).await;
+    // The check comes before `ready`, and what comes after it is not asked
+    // while the user has yet to make the Secret.
+    assert_eq!(row.len(), 1, "{row:#?}");
+    assert_eq!(row[0].name, "pull-secret");
+    assert_eq!(
+        row[0].result,
+        CheckResult::Unknown,
+        "a wait, not a failure of the step"
+    );
+    assert_eq!(
+        row[0].evidence,
+        "cannot pull the image in namespace tenir-door: door-7d9f-a (relay, ghcr.io/tenir-dev/tenir:0.3.0: ImagePullBackOff). The charter's registry.pullSecret names the Secret acme-registry-pull: the user makes it in namespace tenir-door, and Tenir writes none; the pull is retried by itself once it is there"
+    );
+}
+
+#[tokio::test]
+async fn once_the_user_has_made_the_pull_secret_the_door_s_install_goes_on() {
+    let packs = Index::builtin().unwrap();
+    let (record, mut fake) = with_a_door(&packs);
+    fake.pull_secrets.insert(
+        ("tenir-door".into(), "door".into()),
+        vec!["acme-registry-pull".into()],
+    );
+    // The kubelet retried the pull: no pod waits to pull any more.
+    let row = door_install(&packs, &record, fake).await;
+    let names: Vec<&str> = row.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["pull-secret", "ready", "routes", "pod-keys", "actor-keys"]
+    );
+    assert_eq!(failing(&row), Vec::<(String, String)>::new());
+}
+
+#[tokio::test]
+async fn with_no_pull_secret_in_the_charter_the_door_asks_nothing_of_the_cluster() {
+    let packs = Index::builtin().unwrap();
+    let (record, mut fake) = with_a_door(&packs);
+    // Pods that wait for another reason are no pull Secret's wait.
+    fake.pull_waits
+        .insert("tenir-door".into(), vec![waiting_to_pull()]);
+    let row = door_install(&packs, &record, fake).await;
+    assert_eq!(row[0].name, "pull-secret");
+    assert_eq!(row[0].result, CheckResult::Passed, "{}", row[0].evidence);
+    assert_eq!(row[0].evidence, "tenir-door/door names no pull Secret");
+    assert_eq!(row.len(), 5, "{row:#?}");
 }
