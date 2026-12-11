@@ -124,7 +124,7 @@ data:
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       connect_timeout: 2s
       load_assignment:
-        cluster_name: routes-07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
+        cluster_name: routes-32a129eb20566828ed2be495a7745d59acdc1a602333f687213deb4bc75df81d
         endpoints:
         - lb_endpoints:
           - endpoint:
@@ -132,7 +132,7 @@ data:
                 socket_address:
                   address: "127.0.0.1"
                   port_value: 8081
-      name: routes-07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
+      name: routes-32a129eb20566828ed2be495a7745d59acdc1a602333f687213deb4bc75df81d
       type: STATIC
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       cluster_type:
@@ -362,7 +362,7 @@ data:
           "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
           explicit_http_config:
             http_protocol_options: {}
-    version_info: 07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
+    version_info: 32a129eb20566828ed2be495a7745d59acdc1a602333f687213deb4bc75df81d
   lds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.listener.v3.Listener
@@ -724,7 +724,7 @@ data:
                     append_action: OVERWRITE_IF_EXISTS_OR_ADD
                     header:
                       key: tenir-door-status
-                      value: 07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
+                      value: 32a129eb20566828ed2be495a7745d59acdc1a602333f687213deb4bc75df81d
             http_filters:
             - name: envoy.filters.http.router
               typed_config:
@@ -741,7 +741,7 @@ data:
             stat_prefix: status
       ignore_global_conn_limit: true
       name: status
-    version_info: 07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
+    version_info: 32a129eb20566828ed2be495a7745d59acdc1a602333f687213deb4bc75df81d
   rds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
@@ -759,10 +759,10 @@ data:
             headers:
             - name: tenir-door-status
               string_match:
-                exact: 07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
-            path: /routes/07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
+                exact: 32a129eb20566828ed2be495a7745d59acdc1a602333f687213deb4bc75df81d
+            path: /routes/32a129eb20566828ed2be495a7745d59acdc1a602333f687213deb4bc75df81d
           route:
-            cluster: routes-07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
+            cluster: routes-32a129eb20566828ed2be495a7745d59acdc1a602333f687213deb4bc75df81d
             prefix_rewrite: /ready
             timeout: 5s
           typed_per_filter_config:
@@ -1032,7 +1032,7 @@ data:
                 team: growth
           name: growth/release-helper/_candidate
           route:
-            cluster: router_growth
+            cluster: router_claims
             host_rewrite_literal: agents.tenir-door.svc
             regex_rewrite:
               pattern:
@@ -1119,7 +1119,7 @@ data:
                 team: growth
           name: growth/release-helper
           route:
-            cluster: router_growth
+            cluster: router_claims
             host_rewrite_literal: agents.tenir-door.svc
             prefix_rewrite: /
             timeout: 120s
@@ -1156,9 +1156,9 @@ data:
           typed_per_filter_config:
             hold_to_team:
               "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
-    version_info: 07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
+    version_info: 32a129eb20566828ed2be495a7745d59acdc1a602333f687213deb4bc75df81d
   routes-version: |
-    07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
+    32a129eb20566828ed2be495a7745d59acdc1a602333f687213deb4bc75df81d
   sds-client.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
