@@ -131,7 +131,7 @@ pub struct PullWait {
 const KUBELET_MESSAGE_CHARS: usize = 300;
 
 /// The kubelet's message about a pull, fit to be said: one line, at most
-/// [`KUBELET_MESSAGE_CHARS`] characters, and nothing in it that could carry a
+/// 300 characters, and nothing in it that could carry a
 /// credential. It is the container runtime's error text, which names the
 /// image, the registry's URLs and the registry's answer (`401 Unauthorized`,
 /// `not found`, a dial error); a URL's user-info part (`user:password@`), a
