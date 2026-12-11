@@ -1544,7 +1544,7 @@ fn summary(
         let name = c.component.pack.as_str();
         let rooms = packs.get(name).into_iter().flat_map(|p| &p.requires);
         for r in rooms {
-            if let tenir_packs::Check::Room { cpu, memory } = &r.check {
+            if let tenir_packs::Check::Room { cpu, memory, .. } = &r.check {
                 lines.push(format!(
                     "Footprint of {name}: {cpu} CPU and {memory} memory requested."
                 ));

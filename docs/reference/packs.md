@@ -202,7 +202,7 @@ requires:
   - id: room
     source: "Tenir, docs/reference/upstream.md, Agent Substrate's requests as Tenir installs it"
     check:
-      room: { cpu: 2310m, memory: 1824Mi }
+      room: { cpu: 2310m, memory: 1824Mi, largestPod: { name: postgres, cpu: 2010m, memory: 1056Mi } }
 ```
 
 The `source` is a sentence that says where upstream states the requirement: the project and version, the document and its section. It cannot be empty. When Tenir found a requirement by measuring, the source says so and names the section of [How the upstream projects behave](upstream.md) that records it.
@@ -216,7 +216,7 @@ The `source` is a sentence that says where upstream states the requirement: the 
 | `kernel: { min, backports }` | Every node runs at least `min`, or at least one of the `backports` in that backport's older series. A backport must be older than `min`. A vendor kernel that looks older is unknown, since it may carry the backport. |
 | `memoryPressure` | Every node's kernel counts memory pressure (PSI). The API does not show it, so this is always reported as unknown, with where to look on a node. Without it, Tenir does not learn that a run was killed for memory: [How the upstream projects behave](upstream.md#usage-records) says why. |
 | `defaultStorageClass` | A StorageClass is marked as the default, or, when the volume claimed names a StorageClass, the cluster has that class. |
-| `room: { cpu, memory }` | What the pack's own pods request. Neither may be zero. It is judged with every other pack's room and the worker pool's, as one requirement: see [Room for the whole platform](#room-for-the-whole-platform). |
+| `room: { cpu, memory, largestPod }` | What the pack's own pods request. Neither may be zero. It is judged with every other pack's room and the worker pool's, as one requirement: see [Room for the whole platform](#room-for-the-whole-platform). `largestPod: { name, cpu, memory }`, optional, is the one of those pods that asks the most, which one node must have free on its own: a build that serves agents names it when no node has that much free. |
 | `registry` | The workers can pull from the charter's registry. |
 | `snapshotStorage` | The settings say where snapshots go (`storage.snapshotLocation`), and the Secret the object-store plugin reads, if any, is in Agent Substrate's namespace, as its metadata shows: the one the settings name, or `ate-snapshot-store-keys` for a bucket in the form of 0.8.0 and 0.8.1. Tenir never reads the Secret, and it judges no store by its kind: the first snapshot that Agent Substrate writes proves the store works. Unknown when nothing is given. |
 
@@ -807,7 +807,7 @@ The packs are checked whenever Tenir loads them: in the tests, and in every `ten
 - a `name` that differs from the directory's;
 - a `pin` with both `release` and `commit`, or neither; a commit that is not 7 to 40 hexadecimal digits; an empty release;
 - a `needs` entry that names the pack itself, is empty, or names a pack the release does not carry;
-- a requirement whose `id` is listed twice or whose `source` is empty; a `kubernetes` range whose `min` is above its `max`; an empty `apiResources`, `featureGates` or `nodeArchitecture`; a kernel backport that is not older than `min`; a `room` of zero;
+- a requirement whose `id` is listed twice or whose `source` is empty; a `kubernetes` range whose `min` is above its `max`; an empty `apiResources`, `featureGates` or `nodeArchitecture`; a kernel backport that is not older than `min`; a `room` of zero, or a `largestPod` with no name or that asks more than its `room`;
 - an image without a digest;
 - a parameter whose name is empty or listed twice, or that has no `change`;
 - a check `id` listed twice;

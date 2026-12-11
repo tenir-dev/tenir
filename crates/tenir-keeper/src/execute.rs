@@ -83,6 +83,55 @@ pub trait Checker {
         async { None }
     }
 
+    /// Whether every door pod holds `version`, the routes that the record's
+    /// head renders: the door pack's check `routes` (`routesHeld`), asked
+    /// for that version rather than for the one the door's ConfigMap holds
+    /// now, which lags while Argo CD has not applied the change. `Failed`
+    /// names each pod that lags. Nothing when it is not asked.
+    fn door_holds(
+        &self,
+        _cluster: &Name,
+        _door: &Component,
+        _pack: &Pack,
+        _version: &str,
+    ) -> impl Future<Output = Option<CheckRecord>> + Send {
+        async { None }
+    }
+
+    /// Whether a team's session driver can hold an agent's file: the
+    /// agent's ConfigMap `config_map` in `namespace` holds `file`, the file
+    /// the record's head renders, and the driver's Deployment there is
+    /// ready. Nothing on the cluster says that the driver has read it: it
+    /// reads its agents' ConfigMaps once a pass. Nothing when it is not
+    /// asked.
+    fn driver_holds(
+        &self,
+        _namespace: &str,
+        _config_map: &str,
+        _file: &str,
+    ) -> impl Future<Output = Option<CheckRecord>> + Send {
+        async { None }
+    }
+
+    /// The nodes' room: what the schedulable nodes can give pods, less what
+    /// the pods bound to them request. Nothing when it could not be read.
+    fn capacity(&self) -> impl Future<Output = Option<crate::checks::platform::Room>> + Send {
+        async { None }
+    }
+
+    /// Whether a pod of the step waits for a node: its record, `Failed`,
+    /// with the scheduler's message for one such pod and the nodes' room
+    /// beside it. Nothing when no pod waits, or when it is not asked.
+    fn unschedulable(
+        &self,
+        _cluster: &Name,
+        _component: &Component,
+        _pack: &Pack,
+        _step: &Step,
+    ) -> impl Future<Output = Option<CheckRecord>> + Send {
+        async { None }
+    }
+
     fn survey(
         &self,
         _cluster: &Name,
