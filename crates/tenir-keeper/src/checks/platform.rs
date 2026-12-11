@@ -289,9 +289,11 @@ fn scrubbed(raw: &str) -> String {
     .into_owned()
 }
 
-/// The kubelet's message about a pull, fit to be said: scrubbed as
-/// [`scrubbed`] says, and at most its last 300 characters, from the start
-/// of a word. The runtime names the image, often more than once, before
+/// The kubelet's message about a pull, fit to be said: on one line, with
+/// nothing in it that could carry a credential (a URL's user-info, a
+/// query's values, a `Bearer` or `Basic` value, a long token-like word),
+/// a registry's host and a path kept, and at most its last 300
+/// characters, from the start of a word. The runtime names the image, often more than once, before
 /// the cause: the cause is at the end, and the image is said beside it.
 pub fn kubelet_message(raw: &str) -> String {
     let line = scrubbed(raw);
