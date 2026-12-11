@@ -137,6 +137,9 @@ jobs:
           SCENARIOS: ${{ matrix.scenarios }}
           TENIR_SUITE_NODES: ${{ matrix.nodes }}
         run: |
+          # A step's shell is bash -e without pipefail: without this, the
+          # status would be tee's (suite run 48793786085 lost a 3 so).
+          set -o pipefail
           read -r -a chosen <<< "${SCENARIOS}"
           code=0
           suite/run.sh "${chosen[@]}" 2>&1 | tee "${RUNNER_TEMP}/suite.log" || code=$?

@@ -47,7 +47,7 @@ The image is `scratch` and the binary, runs as user 10001, declares `EXPOSE 80`,
 
 ## Running it as an agent
 
-The workload that runs this image must list `/data` in `keep.files`. Without it the notes are written to a directory that a suspend does not keep. A kept directory must be writable by the image's user, 10001; nobody has yet seen that come true on Agent Substrate for a non-root user, and the cluster scenario is where it shows.
+The workload that runs this image must list `/data` in `keep.files`. Without it the notes are written to a directory that a suspend does not keep. A kept directory must be writable by the image's user, 10001. On Agent Substrate it is: in suite run 48793786085 the actor answered on `/process` that it runs as 10001:10001 and that `/data` is owned by root (0:0) with mode 0777, writable by it, whatever owner the image gave the directory.
 
 ## Build and run
 
