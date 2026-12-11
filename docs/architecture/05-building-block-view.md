@@ -102,7 +102,7 @@ The diagram and the list below it are generated from the workspace's manifests, 
 ```mermaid
 flowchart TB
   accTitle: The crates
-  accDescr: Generated from the workspace's manifests. tenir depends on tenir-console, tenir-keeper, tenir-sessions and tenir-slack. tenir-api depends on tenir-githost. tenir-charter depends on tenir-record. tenir-cluster depends on tenir-record. tenir-console depends on tenir-api and tenir-chat. tenir-engine depends on tenir-chat and tenir-secrets. tenir-githost depends on tenir-record. tenir-keeper depends on tenir-api, tenir-ax, tenir-cluster, tenir-engine, tenir-oci, tenir-packs and tenir-substrate. tenir-packs depends on tenir-charter. tenir-sessions depends on tenir-cluster and tenir-substrate. tenir-slack depends on tenir-api and tenir-chat. tenir-suite depends on tenir-keeper.
+  accDescr: Generated from the workspace's manifests. tenir depends on tenir-console, tenir-keeper, tenir-sessions and tenir-slack. tenir-api depends on tenir-githost. tenir-charter depends on tenir-record. tenir-cluster depends on tenir-record. tenir-console depends on tenir-api and tenir-chat. tenir-engine depends on tenir-chat and tenir-secrets. tenir-githost depends on tenir-record. tenir-keeper depends on tenir-api, tenir-ax, tenir-cluster, tenir-engine, tenir-oci, tenir-packs and tenir-substrate. tenir-packs depends on tenir-charter. tenir-sessions depends on tenir-cluster and tenir-substrate. tenir-slack depends on tenir-api and tenir-chat. tenir-suite depends on tenir-keeper and tenir-sessions.
 
   tenir[[tenir]]
   tenir_api[tenir-api]
@@ -148,6 +148,7 @@ flowchart TB
   tenir_slack --> tenir_api
   tenir_slack --> tenir_chat
   tenir_suite --> tenir_keeper
+  tenir_suite --> tenir_sessions
 ```
 
 Every direct dependency between the workspace's crates, the ones the diagram leaves out included:
@@ -171,7 +172,7 @@ Every direct dependency between the workspace's crates, the ones the diagram lea
 | `tenir-sessions` | `tenir-cluster`, `tenir-record`, `tenir-substrate` |
 | `tenir-slack` | `tenir-api`, `tenir-chat`, `tenir-githost`, `tenir-record` |
 | `tenir-substrate` | No other crate of the workspace |
-| `tenir-suite` | `tenir-ax`, `tenir-charter`, `tenir-cluster`, `tenir-engine`, `tenir-githost`, `tenir-keeper`, `tenir-packs`, `tenir-record`, `tenir-secrets` |
+| `tenir-suite` | `tenir-ax`, `tenir-charter`, `tenir-cluster`, `tenir-engine`, `tenir-githost`, `tenir-keeper`, `tenir-packs`, `tenir-record`, `tenir-secrets`, `tenir-sessions`, `tenir-substrate` |
 
 <!-- The crate diagram ends here. -->
 
