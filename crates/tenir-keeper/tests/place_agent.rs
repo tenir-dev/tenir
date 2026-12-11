@@ -1142,3 +1142,181 @@ fn the_last_task_retires_while_an_agent_is_placed() {
         "growth's atespace stays: {substrate:#?}"
     );
 }
+
+/// A checker that sees pods wait to pull in the namespaces it names, and
+/// keeps which namespaces it was asked about.
+#[derive(Default)]
+struct PullsStuck {
+    stuck: Vec<String>,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl tenir_keeper::execute::Checker for PullsStuck {
+    async fn check(
+        &self,
+        _: &Name,
+        _: &tenir_record::platform::Component,
+        _: &tenir_packs::model::Pack,
+        _: &tenir_packs::model::Step,
+    ) -> Vec<tenir_record::changelog::CheckRecord> {
+        Vec::new()
+    }
+
+    async fn driver_pull_wait(&self, namespace: &str, secret: &str, image: &str) -> Option<String> {
+        self.asked.lock().unwrap().push(namespace.to_owned());
+        self.stuck.iter().any(|n| n == namespace).then(|| {
+            tenir_keeper::checks::platform::driver_pull_wait_words(
+                namespace,
+                secret,
+                &[(
+                    tenir_keeper::checks::platform::PullWait {
+                        pod: "session-driver-0".into(),
+                        container: "session-driver".into(),
+                        image: image.into(),
+                        reason: "ErrImagePull".into(),
+                        message: "401 Unauthorized".into(),
+                    },
+                    tenir_keeper::checks::platform::PullCause::Refused("401 Unauthorized".into()),
+                )],
+            )
+        })
+    }
+}
+
+/// The fixture's charter names a registry and its pull Secret.
+fn with_a_pull_secret(c: &str) -> String {
+    c.replace(
+        "  registry: ghcr.io/acme/agents\n",
+        "registry:\n  wraps: ghcr.io/acme/agents\n  pushSecret: acme-registry-push\n  pullSecret: acme-registry-pull\n",
+    )
+}
+
+/// The fixture with `placed` placed under a charter that `edit` changes,
+/// rendered under that charter.
+fn placed_under(placed: &[&str], edit: impl Fn(&str) -> String) -> Snapshot {
+    let record = with_charter(&fixture(), edit);
+    let files = build(&record, placed);
+    with(&record, &files)
+}
+
+async fn said_after_ticks(
+    record: &Snapshot,
+    stuck: &[&str],
+) -> (BTreeMap<WorkloadRef, String>, Vec<String>) {
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper(host(&dir, record)).with(
+        tenir_keeper::NoEngine,
+        PullsStuck {
+            stuck: stuck.iter().map(|s| (*s).to_owned()).collect(),
+            ..PullsStuck::default()
+        },
+        inputs(),
+    );
+    for _ in 0..2 {
+        let status = keeper.tick().await;
+        assert!(
+            !matches!(status, Status::Opened { .. } | Status::Failed { .. }),
+            "{status:?}"
+        );
+    }
+    let asked = keeper.checker.asked.lock().unwrap().clone();
+    (keeper.agents_said(), asked)
+}
+
+#[tokio::test]
+async fn a_pull_secret_missing_in_a_team_s_runs_namespace_is_said_in_its_agents_status() {
+    let record = placed_under(
+        &["claims/intake", "growth/notes", "growth/release-helper"],
+        with_a_pull_secret,
+    );
+    let (said, asked) = said_after_ticks(&record, &["tenir-runs-growth"]).await;
+    for agent in ["growth/notes", "growth/release-helper"] {
+        let words = said
+            .get(&workload(agent))
+            .unwrap_or_else(|| panic!("{agent}: {said:#?}"));
+        assert_eq!(
+            words,
+            "its team's session driver waits until its pods can pull Tenir's image: pod session-driver-0 (session-driver) in namespace tenir-runs-growth cannot pull ghcr.io/tenir-dev/tenir:0.8.2: 401 Unauthorized. The charter's registry.pullSecret names the Secret acme-registry-pull: if it is not in namespace tenir-runs-growth, the user makes it there (Tenir writes none); the pull is retried by itself"
+        );
+    }
+    assert!(!said.contains_key(&workload("claims/intake")), "{said:#?}");
+    // One look for each team, not for each agent, in each of the two ticks.
+    assert_eq!(
+        asked,
+        [
+            "tenir-runs-claims",
+            "tenir-runs-growth",
+            "tenir-runs-claims",
+            "tenir-runs-growth"
+        ],
+    );
+}
+
+#[tokio::test]
+async fn with_no_pull_secret_in_the_charter_no_runs_namespace_is_looked_at() {
+    let record = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
+    let (said, asked) = said_after_ticks(&record, &["tenir-runs-growth"]).await;
+    assert!(said.is_empty(), "{said:#?}");
+    assert!(asked.is_empty(), "{asked:?}");
+}
+
+/// A driver that cannot pull is that team's agents' wait, said in their own
+/// status. A task whose image cannot be wrapped is still the keeper's answer.
+#[tokio::test]
+async fn a_pull_wait_does_not_hide_a_task_s_failure() {
+    let chartered = with_charter(&fixture(), |c| {
+        with_a_pull_secret(c).replace(
+            "  - { type: agent, sandbox: gvisor }",
+            "  - { type: agent, sandbox: gvisor }\n  - { type: task, sandbox: gvisor }",
+        )
+    });
+    let mut files = Files::new();
+    files.insert(
+        "workloads/growth/triage/workload.yaml".into(),
+        Some(
+            b"kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/triage@sha256:3333333333333333333333333333333333333333333333333333333333333333
+run: { finishWithin: 5m }
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+"
+            .to_vec(),
+        ),
+    );
+    let accepted = with(&chartered, &files);
+    // Planned and rendered with the task accepted, so that the platform is
+    // as the plan wants it and only the task's wrap is left to do.
+    let record = with(
+        &accepted,
+        &build(
+            &accepted,
+            &["claims/intake", "growth/notes", "growth/release-helper"],
+        ),
+    );
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let source = GitDir(host.repository().to_owned());
+    let keeper = Keeper::new(lab(), host, source, packs())
+        .with_trials(Arc::new(TaskWrapsFail))
+        .with(
+            tenir_keeper::NoEngine,
+            PullsStuck {
+                stuck: vec!["tenir-runs-growth".into()],
+                ..PullsStuck::default()
+            },
+            inputs(),
+        );
+    let status = keeper.tick().await;
+    assert!(
+        matches!(&status, Status::Materialising { workload, why }
+            if workload == "growth/triage" && why.contains("cannot be wrapped")),
+        "{status:?}"
+    );
+    let said = keeper.agents_said();
+    assert!(
+        said[&workload("growth/notes")].contains("namespace tenir-runs-growth"),
+        "{said:#?}"
+    );
+}

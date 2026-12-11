@@ -30,7 +30,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::platform::{
     ArgsRolled, Bindings, InitState, JobState, LiveObject, PodAddress, PolicyRead, PoolState,
-    Probe, RollState, Workload,
+    Probe, PullWait, RollState, Workload,
 };
 
 /// The canary task: a command in AX's default task image.
@@ -249,6 +249,65 @@ fn init_states(pods: &[Pod], container: &str) -> Vec<InitState> {
                 .and_then(at),
         })
         .collect()
+}
+
+/// The containers of the pods that run, init containers too, and that wait
+/// with `ErrImagePull`, `ImagePullBackOff`, or the reasons the kubelet gives
+/// a runtime's own failed pull (`RegistryUnavailable`, as CRI-O says a
+/// registry that refused the connection, and `SignatureValidationFailed`):
+/// pods that ended or are being deleted are left out. The image is the one the pod's spec names, which
+/// the renderer wrote; the kubelet's message is kept as it is.
+pub fn waiting_to_pull(pods: &[Pod]) -> Vec<PullWait> {
+    let mut out = Vec::new();
+    for pod in pods
+        .iter()
+        .filter(|p| p.metadata.deletion_timestamp.is_none() && !ended(p))
+    {
+        let Some(status) = &pod.status else { continue };
+        let spec_image = |name: &str| {
+            pod.spec.as_ref().and_then(|spec| {
+                spec.init_containers
+                    .iter()
+                    .flatten()
+                    .chain(spec.containers.iter())
+                    .find(|c| c.name == name)
+                    .and_then(|c| c.image.clone())
+            })
+        };
+        for container in status
+            .init_container_statuses
+            .iter()
+            .flatten()
+            .chain(status.container_statuses.iter().flatten())
+        {
+            let Some(waiting) = container
+                .state
+                .as_ref()
+                .and_then(|s| s.waiting.as_ref())
+                .filter(|w| {
+                    matches!(
+                        w.reason.as_deref(),
+                        Some(
+                            "ErrImagePull"
+                                | "ImagePullBackOff"
+                                | "RegistryUnavailable"
+                                | "SignatureValidationFailed"
+                        )
+                    )
+                })
+            else {
+                continue;
+            };
+            out.push(PullWait {
+                pod: pod.metadata.name.clone().unwrap_or_default(),
+                container: container.name.clone(),
+                image: spec_image(&container.name).unwrap_or_else(|| container.image.clone()),
+                reason: waiting.reason.clone().unwrap_or_default(),
+                message: waiting.message.clone().unwrap_or_default(),
+            });
+        }
+    }
+    out
 }
 
 /// Whether a pod has ended: evicted, failed or finished.
@@ -930,6 +989,41 @@ impl Probe for KubeProbe {
         Ok(init_states(&pods.items, container))
     }
 
+    async fn account_pull_secrets(
+        &self,
+        namespace: &str,
+        account: &str,
+    ) -> Result<Vec<String>, String> {
+        let found = self
+            .reader
+            .get_in::<ServiceAccount>(namespace, account)
+            .await
+            .map_err(text)?;
+        Ok(found
+            .and_then(|a| a.image_pull_secrets)
+            .into_iter()
+            .flatten()
+            .map(|s| s.name)
+            .collect())
+    }
+
+    async fn pull_waits(
+        &self,
+        namespace: &str,
+        selector: Option<&str>,
+    ) -> Result<Vec<PullWait>, String> {
+        let params = match selector {
+            Some(selector) => ListParams::default().labels(selector),
+            None => ListParams::default(),
+        };
+        let pods = self
+            .reader
+            .list_in::<Pod>(namespace, &params)
+            .await
+            .map_err(text)?;
+        Ok(waiting_to_pull(&pods.items))
+    }
+
     async fn bundle_changed(&self, signer: &str) -> Result<Option<jiff::Timestamp>, String> {
         let resource = ApiResource::from_gvk_with_plural(
             &GroupVersionKind::gvk("certificates.k8s.io", "v1", "ClusterTrustBundle"),
@@ -1279,6 +1373,144 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    /// A pod of the door, from its status as Kubernetes gives it.
+    fn pod(name: &str, phase: &str, extra: Value) -> Pod {
+        let mut pod = json!({
+            "metadata": { "name": name },
+            "spec": {
+                "initContainers": [{ "name": "wait-for-keys", "image": "ghcr.io/tenir-dev/tenir:0.8.2@sha256:aaaa" }],
+                "containers": [
+                    { "name": "envoy", "image": "ghcr.io/agent-substrate/substrate/envoy-dataplane:v1.0.1" },
+                    { "name": "key-relay", "image": "ghcr.io/tenir-dev/tenir:0.8.2@sha256:aaaa" },
+                ],
+            },
+            "status": { "phase": phase },
+        });
+        merge(&mut pod, extra);
+        serde_json::from_value(pod).unwrap()
+    }
+
+    fn merge(into: &mut Value, from: Value) {
+        match (into, from) {
+            (Value::Object(into), Value::Object(from)) => {
+                for (k, v) in from {
+                    merge(into.entry(k).or_insert(Value::Null), v);
+                }
+            }
+            (into, from) => *into = from,
+        }
+    }
+
+    fn waiting(name: &str, reason: &str, message: &str) -> Value {
+        json!({
+            "name": name,
+            "image": "status-image",
+            "imageID": "",
+            "ready": false,
+            "restartCount": 0,
+            "state": { "waiting": { "reason": reason, "message": message } },
+        })
+    }
+
+    fn running(name: &str) -> Value {
+        json!({
+            "name": name,
+            "image": "status-image",
+            "imageID": "",
+            "ready": true,
+            "restartCount": 0,
+            "state": { "running": {} },
+        })
+    }
+
+    /// Only the reasons of a failed pull count, in init containers too; pods
+    /// that ended or are being deleted are left out; the image is the one
+    /// the spec names, and the kubelet's message is kept.
+    #[test]
+    fn the_containers_that_wait_to_pull_are_read_from_the_pods() {
+        let pods = vec![
+            pod(
+                "door-a",
+                "Pending",
+                json!({ "status": { "containerStatuses": [
+                    running("envoy"),
+                    waiting("key-relay", "ImagePullBackOff", "Back-off pulling image"),
+                ] } }),
+            ),
+            pod(
+                "door-b",
+                "Pending",
+                json!({ "status": { "initContainerStatuses": [
+                    waiting("wait-for-keys", "ErrImagePull", "401 Unauthorized"),
+                ] } }),
+            ),
+            // Waits for another reason.
+            pod(
+                "door-c",
+                "Pending",
+                json!({ "status": { "containerStatuses": [
+                    waiting("key-relay", "CrashLoopBackOff", "back-off 5m0s"),
+                    waiting("envoy", "CreateContainerConfigError", "secret not found"),
+                ] } }),
+            ),
+            // Ended.
+            pod(
+                "door-d",
+                "Failed",
+                json!({ "status": { "containerStatuses": [
+                    waiting("key-relay", "ErrImagePull", "not found"),
+                ] } }),
+            ),
+            // Being deleted.
+            pod(
+                "door-e",
+                "Pending",
+                json!({
+                    "metadata": { "deletionTimestamp": "2026-12-11T10:00:00Z" },
+                    "status": { "containerStatuses": [
+                        waiting("key-relay", "ErrImagePull", "not found"),
+                    ] },
+                }),
+            ),
+            // No status yet.
+            serde_json::from_value(json!({ "metadata": { "name": "door-f" } })).unwrap(),
+            // CRI-O: the registry refused the connection.
+            pod(
+                "door-g",
+                "Pending",
+                json!({ "status": { "containerStatuses": [
+                    waiting("key-relay", "RegistryUnavailable", "image pull failed for x because the registry is unavailable: connection refused"),
+                ] } }),
+            ),
+        ];
+        assert_eq!(
+            waiting_to_pull(&pods),
+            vec![
+                PullWait {
+                    pod: "door-a".into(),
+                    container: "key-relay".into(),
+                    image: "ghcr.io/tenir-dev/tenir:0.8.2@sha256:aaaa".into(),
+                    reason: "ImagePullBackOff".into(),
+                    message: "Back-off pulling image".into(),
+                },
+                PullWait {
+                    pod: "door-b".into(),
+                    container: "wait-for-keys".into(),
+                    image: "ghcr.io/tenir-dev/tenir:0.8.2@sha256:aaaa".into(),
+                    reason: "ErrImagePull".into(),
+                    message: "401 Unauthorized".into(),
+                },
+                PullWait {
+                    pod: "door-g".into(),
+                    container: "key-relay".into(),
+                    image: "ghcr.io/tenir-dev/tenir:0.8.2@sha256:aaaa".into(),
+                    reason: "RegistryUnavailable".into(),
+                    message: "image pull failed for x because the registry is unavailable: connection refused".into(),
+                },
+            ]
+        );
+    }
 
     /// A CA certificate for the issuer test: nothing is signed with it,
     /// since the test's issuer never answers TLS.

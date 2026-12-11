@@ -588,11 +588,14 @@ fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity()
     assert_eq!(probe["path"], door::READY_PATH);
     assert_eq!(probe["port"], u64::from(door::READY_PORT));
     assert!(relay.get("readinessProbe").is_none());
-    // The pack proves its steps with every check it has: ready, the routes
-    // held, and both issuers' keys.
+    // The pack proves its steps with every check it has: the pull Secret
+    // that the user makes, ready, the routes held, and both issuers' keys.
     let pack = packs.get("door").unwrap();
     let ids: Vec<&str> = pack.checks.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(ids, ["ready", "routes", "pod-keys", "actor-keys"]);
+    assert_eq!(
+        ids,
+        ["pull-secret", "ready", "routes", "pod-keys", "actor-keys"]
+    );
     for step in pack.steps.install.iter().chain(&pack.steps.upgrade) {
         assert_eq!(
             step.checks.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
@@ -603,7 +606,26 @@ fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity()
         serde_saphyr::from_str("name: door\npack: door\nversion: v1.0.1\nreason: x\n").unwrap();
     let checks = tenir_packs::render::checks(&Name::new("lab").unwrap(), &component, pack).unwrap();
     assert_eq!(
-        serde_json::to_value(&checks[1].check).unwrap(),
+        serde_json::to_value(&checks[0].check).unwrap(),
+        serde_json::json!({ "pullSecretMade": {
+            "namespace": "tenir-door",
+            "serviceAccount": "door",
+            "container": "key-relay",
+        } })
+    );
+    // The container the check reads is the key relay's, which runs Tenir's
+    // image; Envoy's is not read.
+    let template = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packs/door/templates/door.yaml"),
+    )
+    .unwrap();
+    assert!(
+        template.contains("- name: key-relay\n          image: {{ door.relayImage }}"),
+        "{template}"
+    );
+    assert_eq!(
+        serde_json::to_value(&checks[2].check).unwrap(),
         serde_json::json!({ "routesHeld": {
             "namespace": "tenir-door",
             "service": door::STATUS_SERVICE,
@@ -615,8 +637,8 @@ fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity()
         } })
     );
     for (check, path) in [
-        (&checks[2], door::STATUS_POD_KEYS),
-        (&checks[3], door::STATUS_ACTOR_KEYS),
+        (&checks[3], door::STATUS_POD_KEYS),
+        (&checks[4], door::STATUS_ACTOR_KEYS),
     ] {
         assert_eq!(
             serde_json::to_value(&check.check).unwrap(),
