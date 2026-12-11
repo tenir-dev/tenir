@@ -485,7 +485,9 @@ async fn an_agent_has_a_page_and_the_workload_list_names_it() {
         assert!(read.contains(row), "{row}\n{read}");
     }
     assert!(
-        read.contains("No session has been served: Tenir does not place agents yet."),
+        read.contains(
+            "It is not placed yet. Tenir places an agent once it is complete and accepted."
+        ),
         "{read}"
     );
     for task_word in [
