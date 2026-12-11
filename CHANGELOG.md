@@ -15,6 +15,7 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
   - The GKE guide no longer says that everything in it was tested: its way to snapshots on Cloud Storage was not.
   - The roadmap says two GKE nodes, and the docs index no longer counts seven decision records.
   - Onboarding by hand names its own read Secret, and the CLI reference lists the fifth hidden command, `sample-image`.
+- **When registry Secrets are missing, onboarding gives the commands that make them, at the step `install` too** ([#269](https://github.com/tenir-dev/tenir/issues/269)). After `tenir onboard down`, which deletes `tenir-system` and the registry Secrets you made there, a run again stopped at the step `install` on preflight's finding `cluster.preflight`. That finding named the Secrets, but its fix only sent you to `tenir preflight`, which without the registry's flags does not check them. The finding's fix now gives the `kubectl` commands that make each missing Secret, the registry's and the one the snapshot store's plugin reads, as the step `preflight` gives them. It still sends you to `tenir preflight` when something else is not met, now with `--kubeconfig` when one is named. A fix of several commands prints with each command under the one before. `tenir onboard down` now names the registry's Secrets among what goes with `tenir-system`, and the CLI reference and the GKE guide say so.
 
 ### Changed
 

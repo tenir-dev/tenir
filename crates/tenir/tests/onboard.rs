@@ -6286,6 +6286,14 @@ async fn down_removes_only_what_tenir_installed_and_a_run_again_installs_it() {
         "{}",
         stdout(&output)
     );
+    // It says that the registry's Secret goes too.
+    assert!(
+        stdout(&output).contains(
+            "and its reader? The registry's Secret tenir-registry-push in tenir-system goes with that namespace. The cluster,"
+        ),
+        "{}",
+        stdout(&output)
+    );
     let deleted = |requests: Vec<wiremock::Request>| -> Vec<String> {
         requests
             .iter()
@@ -6318,7 +6326,7 @@ async fn down_removes_only_what_tenir_installed_and_a_run_again_installs_it() {
     let said = stdout(&output);
     assert!(
         said.contains(&format!(
-            "Removed from lab, through the context {CONTEXT}: Application argocd/tenir-system, Application argocd/tenir-apps, AppProject argocd/tenir-system, AppProject argocd/tenir-apps, Namespace tenir-system, ClusterRole tenir-reader. The cluster, the registry and the record stay"
+            "Removed from lab, through the context {CONTEXT}: Application argocd/tenir-system, Application argocd/tenir-apps, AppProject argocd/tenir-system, AppProject argocd/tenir-apps, Namespace tenir-system, ClusterRole tenir-reader. The registry's Secret tenir-registry-push in tenir-system went with that namespace. The cluster, the registry and the record stay, and tenir onboard installs Tenir again once it is made there again, and gives the commands that make it."
         )),
         "{said}"
     );
@@ -6813,6 +6821,38 @@ async fn the_step_install_names_the_person_s_registry_secrets_and_writes_none() 
             names.join(", ")
         )),
         "{ran:#}"
+    );
+    // Its fix is the commands that make each, the namespace first, and
+    // nothing else, since nothing else is not met.
+    let commands = fix["fix"].as_str().unwrap_or_default();
+    let lines: Vec<&str> = commands.lines().collect();
+    assert_eq!(lines.len(), 1 + names.len(), "{commands}");
+    assert_eq!(
+        lines[0],
+        format!("kubectl --context {CONTEXT} create namespace tenir-system"),
+        "{ran:#}"
+    );
+    for (name, line) in names.iter().zip(&lines[1..]) {
+        assert_eq!(
+            *line,
+            format!(
+                "kubectl --context {CONTEXT} -n tenir-system create secret generic {name} --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=<your Docker configuration>"
+            ),
+            "{ran:#}"
+        );
+    }
+    // Printed, each command starts under the first.
+    let output = gate
+        .host
+        .tenir(&["onboard", "--until", "install", "--api", &gate.api]);
+    assert_eq!(output.status.code(), Some(2), "{}", both(&output));
+    assert!(
+        stdout(&output).contains(&format!(
+            "    fix: kubectl --context {CONTEXT} create namespace tenir-system\n         kubectl --context {CONTEXT} -n tenir-system create secret generic {} ",
+            names[0]
+        )),
+        "{}",
+        both(&output)
     );
     assert!(
         holds.all().is_empty(),

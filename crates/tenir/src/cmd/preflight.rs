@@ -462,7 +462,7 @@ fn default_namespace() -> String {
 }
 
 /// What preflight judged, in short, for a command that reports it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Judged {
     pub met: usize,
@@ -470,6 +470,60 @@ pub(crate) struct Judged {
     pub unknown: usize,
     /// Each requirement not met, as `<pack>/<id>: <reason>`.
     pub not_met_reasons: Vec<String>,
+    /// The Secrets found missing that make a requirement not met, for the
+    /// commands that make them.
+    #[serde(skip)]
+    pub missing_secrets: MissingSecrets,
+}
+
+/// The Secrets that preflight found missing, each of which alone makes a
+/// requirement not met: those named for the registry, not in Tenir's
+/// namespace, and the one the snapshot store's plugin reads, not in Agent
+/// Substrate's. A Secret whose presence could not be read is not among
+/// them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MissingSecrets {
+    pub registry: Vec<String>,
+    pub snapshot: Option<String>,
+    /// How many of the requirements not met they make so: once they are
+    /// made, these are met.
+    pub not_met: usize,
+}
+
+impl MissingSecrets {
+    /// The Secrets found missing in what was observed. The snapshot
+    /// store's counts only when its location is given: without it, the
+    /// requirement is not met for that.
+    fn of(observed: &Observed) -> Self {
+        let missing = |seen: &&SecretSeen| seen.found == Some(false);
+        Self {
+            registry: observed
+                .registry
+                .iter()
+                .flat_map(|registry| &registry.secrets)
+                .filter(missing)
+                .map(|seen| seen.name.clone())
+                .collect(),
+            snapshot: observed
+                .snapshot_storage
+                .as_ref()
+                .filter(|storage| storage.location.is_some())
+                .and_then(|storage| storage.secret.as_ref())
+                .filter(missing)
+                .map(|seen| seen.name.clone()),
+            not_met: 0,
+        }
+    }
+
+    /// Whether the requirement of `check`, not met, is so for these
+    /// Secrets alone.
+    fn make_not_met(&self, check: &tenir_packs::Check) -> bool {
+        match check {
+            tenir_packs::Check::Registry => !self.registry.is_empty(),
+            tenir_packs::Check::SnapshotStorage => self.snapshot.is_some(),
+            _ => false,
+        }
+    }
 }
 
 /// The report of `tenir preflight --json` on what was observed, for the
@@ -485,17 +539,33 @@ pub(crate) fn report_json(observed: Observed, judging: Judging<'_>) -> anyhow::R
 /// and worker pool.
 pub(crate) fn judge(observed: Observed, judging: Judging<'_>) -> anyhow::Result<Judged> {
     let index = super::packs()?;
+    let mut missing_secrets = MissingSecrets::of(&observed);
     let report = report(&index, observed, judging);
+    let not_met: Vec<&Finding> = report
+        .findings
+        .iter()
+        .filter(|f| f.status == Status::NotMet)
+        .collect();
+    missing_secrets.not_met = not_met
+        .iter()
+        .filter(|f| {
+            index
+                .packs()
+                .filter(|pack| pack.name == f.pack)
+                .flat_map(|pack| &pack.requires)
+                .find(|requirement| requirement.id == f.id)
+                .is_some_and(|requirement| missing_secrets.make_not_met(&requirement.check))
+        })
+        .count();
     Ok(Judged {
         met: report.summary.met,
         not_met: report.summary.not_met,
         unknown: report.summary.unknown,
-        not_met_reasons: report
-            .findings
+        not_met_reasons: not_met
             .iter()
-            .filter(|f| f.status == Status::NotMet)
             .map(|f| format!("{}/{}: {}", f.pack, f.id, f.reason))
             .collect(),
+        missing_secrets,
     })
 }
 
@@ -855,5 +925,60 @@ mod tests {
         let storage = storage_of(None, &flags).unwrap().expect("the flags'");
         assert_eq!(storage.location().as_deref(), Some("s3://flags/"));
         assert_eq!(storage_of(None, &none).unwrap(), None);
+    }
+
+    fn secret(name: &str, namespace: &str, found: Option<bool>) -> SecretSeen {
+        SecretSeen {
+            name: name.into(),
+            namespace: namespace.into(),
+            found,
+            unknown: found.is_none().then(|| "forbidden".to_owned()),
+        }
+    }
+
+    /// The Secrets found missing are told from the rest of what is not
+    /// met, so that onboarding gives the commands that make them; one whose
+    /// presence could not be read is not among them.
+    #[test]
+    fn the_secrets_found_missing_are_told_from_the_rest_of_what_is_not_met() {
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/preflight/ax-e2e.json"),
+        )
+        .expect("the observations");
+        let mut observed: Observed = serde_json::from_str(&text).expect("observed");
+        let registry = observed.registry.as_mut().expect("a registry");
+        registry.secrets = vec![
+            secret("acme-registry-push", "tenir-system", Some(false)),
+            secret("acme-registry-read", "tenir-system", Some(true)),
+            secret("acme-registry-pull", "tenir-system", None),
+        ];
+        observed.snapshot_storage = Some(StorageSeen {
+            location: Some("s3://acme-snapshots/".into()),
+            secret: Some(secret("acme-snapshot-keys", "ate-system", Some(false))),
+        });
+        let judged = judge(observed.clone(), Judging::default()).expect("judged");
+        let missing = &judged.missing_secrets;
+        assert_eq!(missing.registry, ["acme-registry-push"]);
+        assert_eq!(missing.snapshot.as_deref(), Some("acme-snapshot-keys"));
+        assert_eq!(missing.not_met, 2, "{:#?}", judged.not_met_reasons);
+        assert!(judged.not_met >= 2, "{judged:#?}");
+
+        // Without a location, the snapshot store's requirement is not met
+        // for that: its Secret alone would not meet it.
+        observed.snapshot_storage = Some(StorageSeen {
+            location: None,
+            secret: Some(secret("acme-snapshot-keys", "ate-system", Some(false))),
+        });
+        let judged = judge(observed.clone(), Judging::default()).expect("judged");
+        assert_eq!(judged.missing_secrets.snapshot, None);
+        assert_eq!(judged.missing_secrets.not_met, 1, "{judged:#?}");
+
+        // Every Secret there: none is missing, and none counts.
+        observed.registry.as_mut().expect("a registry").secrets =
+            vec![secret("acme-registry-push", "tenir-system", Some(true))];
+        observed.snapshot_storage = None;
+        let judged = judge(observed, Judging::default()).expect("judged");
+        assert_eq!(judged.missing_secrets, MissingSecrets::default());
     }
 }

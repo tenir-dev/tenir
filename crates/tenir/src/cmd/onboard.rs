@@ -966,6 +966,7 @@ fn text(report: &Report<'_>) -> String {
             let indent = "           ";
             match (&f.fix, f.fix_by) {
                 (Some(fix), Some(FixBy::Person)) => {
+                    let fix = finding::hanging(fix, indent.len() + "fix: ".len());
                     let _ = writeln!(out, "{indent}fix: {fix}");
                 }
                 (Some(fix), _) => {
@@ -1026,7 +1027,8 @@ fn text(report: &Report<'_>) -> String {
     if !blocking.is_empty() {
         let _ = writeln!(out, "\nFix first:");
         for f in blocking {
-            let _ = writeln!(out, "  {}: {}", f.id, f.fix.as_deref().unwrap_or(""));
+            let fix = finding::hanging(f.fix.as_deref().unwrap_or(""), f.id.len() + 4);
+            let _ = writeln!(out, "  {}: {fix}", f.id);
         }
     }
     let _ = writeln!(
@@ -1220,6 +1222,7 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
                     for f in &stopped.fixes {
                         let _ = writeln!(out, "  {}: {}", f.id, f.what);
                         if let Some(fix) = &f.fix {
+                            let fix = finding::hanging(fix, "    fix: ".len());
                             let _ = writeln!(out, "    fix: {fix}");
                         }
                     }
@@ -1270,8 +1273,23 @@ async fn down(options: &Options) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
     let kubeconfig = state.chosen.kubeconfig.clone();
+    // The registry's Secrets in Tenir's namespace go with it, and a run
+    // again waits until they are made again.
+    let namespace = super::registry_secrets::namespace();
+    let names = registry_secrets(&state);
+    let one = names.as_ref().is_some_and(|names| names.len() == 1);
+    let secrets = names
+        .as_deref()
+        .map(|names| format!("{} in {namespace}", secrets_named(names)));
     let question = format!(
-        "Remove Tenir from the cluster {cluster}, through the context {context}: Argo CD's applications and projects of the record, the keeper's namespace and its reader? The cluster, what the record built on it, the registry and the record stay."
+        "Remove Tenir from the cluster {cluster}, through the context {context}: Argo CD's applications and projects of the record, the keeper's namespace and its reader?{} The cluster, what the record built on it, the registry and the record stay.",
+        secrets
+            .as_deref()
+            .map(|secrets| format!(
+                " {secrets} {} with that namespace.",
+                if one { "goes" } else { "go" }
+            ))
+            .unwrap_or_default()
     );
     if !options.yes {
         let interactive = !options.json && std::io::IsTerminal::is_terminal(&std::io::stdin());
@@ -1312,10 +1330,43 @@ async fn down(options: &Options) -> anyhow::Result<ExitCode> {
     } else {
         gone.join(", ")
     };
+    let again = match secrets {
+        Some(secrets) if gone.contains(&format!("Namespace {namespace}")) => format!(
+            "{secrets} went with that namespace. The cluster, the registry and the record stay, and tenir onboard installs Tenir again once {} made there again, and gives the commands that make {}.",
+            if one { "it is" } else { "they are" },
+            if one { "it" } else { "them" }
+        ),
+        _ => {
+            "The cluster, the registry and the record stay, and tenir onboard installs Tenir again."
+                .to_owned()
+        }
+    };
     print(&format!(
-        "Removed from {cluster}, through the context {context}: {removed}. The cluster, the registry and the record stay, and tenir onboard installs Tenir again.\n"
+        "Removed from {cluster}, through the context {context}: {removed}. {again}\n"
     ));
     Ok(ExitCode::SUCCESS)
+}
+
+/// The registry's Secrets that the state names, which are in Tenir's
+/// namespace; `None` when no registry is chosen.
+fn registry_secrets(state: &State) -> Option<Vec<String>> {
+    let wraps = state.chosen.registry.as_deref()?;
+    let registry = state.chosen.registry_names.registry(wraps).ok()?;
+    Some(
+        RegistryUse::Named(&registry)
+            .named_secrets()
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// `The registry's Secret <name>`, or `The registry's Secrets <a>, <b>`.
+fn secrets_named(names: &[String]) -> String {
+    match names {
+        [one] => format!("The registry's Secret {one}"),
+        _ => format!("The registry's Secrets {}", names.join(", ")),
+    }
 }
 
 #[cfg(test)]

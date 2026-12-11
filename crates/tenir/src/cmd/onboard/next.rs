@@ -137,7 +137,13 @@ fn words(next: &Next, total: usize) -> String {
         Some(wait) => {
             let _ = writeln!(out, "  It waits on {}", wait.what);
             for fix in &wait.fixes {
-                let _ = writeln!(out, "    {}: {}\n      fix: {}", fix.id, fix.what, fix.fix);
+                let _ = writeln!(
+                    out,
+                    "    {}: {}\n      fix: {}",
+                    fix.id,
+                    fix.what,
+                    super::finding::hanging(&fix.fix, "      fix: ".len())
+                );
             }
             let _ = writeln!(out, "  Then run: {}", wait.then);
         }

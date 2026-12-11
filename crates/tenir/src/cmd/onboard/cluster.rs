@@ -22,6 +22,7 @@ use tenir_record::charter::SnapshotStorage;
 
 use super::finding::{Choice, Finding, Probe};
 use crate::cmd::preflight::{self, Judged};
+use crate::cmd::snapshot_storage::shell_word;
 
 const PREFLIGHT_LIMIT: Duration = Duration::from_secs(45);
 
@@ -70,7 +71,7 @@ pub async fn probe(inputs: &Inputs<'_>) -> (Vec<Finding>, Observed) {
             inputs.database_volume,
         )
         .await;
-        findings.push(preflight_finding(&context, &judged));
+        findings.push(preflight_finding(&context, inputs.kubeconfig, &judged));
         observed.preflight = judged.ok();
     }
     (findings, observed)
@@ -264,7 +265,14 @@ pub async fn read_preflight(
     }
 }
 
-pub fn preflight_finding(context: &str, judged: &Result<Judged, String>) -> Finding {
+/// The finding on what preflight judged. When it is not met for Secrets
+/// found missing, its fix is the commands that make them, then how to learn
+/// what else is not met, if anything is.
+pub fn preflight_finding(
+    context: &str,
+    kubeconfig: Option<&Path>,
+    judged: &Result<Judged, String>,
+) -> Finding {
     let id = "cluster.preflight";
     match judged {
         Err(why) => Finding::unknown(
@@ -290,9 +298,51 @@ pub fn preflight_finding(context: &str, judged: &Result<Judged, String>) -> Find
                 j.unknown,
                 j.not_met_reasons.first().map_or("", String::as_str)
             ),
-            format!("tenir preflight --context {context} says what each needs"),
+            preflight_fix(context, kubeconfig, j),
         ),
     }
+}
+
+/// What to do when preflight finds a requirement not met: make the Secrets
+/// found missing, with the commands that make them, then learn from `tenir
+/// preflight` what else is not met, if anything is.
+fn preflight_fix(context: &str, kubeconfig: Option<&Path>, judged: &Judged) -> String {
+    let missing = &judged.missing_secrets;
+    let kubeconfig = kubeconfig.map(|path| path.display().to_string());
+    let mut fix = Vec::new();
+    if !missing.registry.is_empty() {
+        let secrets: Vec<(&str, Option<&Path>)> = missing
+            .registry
+            .iter()
+            .map(|name| (name.as_str(), None))
+            .collect();
+        fix.push(crate::cmd::registry_secrets::secret_commands(
+            &secrets,
+            Some(context),
+            kubeconfig.as_deref(),
+        ));
+    }
+    if let Some(secret) = &missing.snapshot {
+        fix.push(crate::cmd::snapshot_storage::secret_commands(
+            secret,
+            Some(context),
+            kubeconfig.as_deref(),
+            None,
+        ));
+    }
+    if judged.not_met > missing.not_met {
+        let mut preflight = String::from("tenir preflight");
+        if let Some(kubeconfig) = &kubeconfig {
+            preflight.push_str(&format!(" --kubeconfig {}", shell_word(kubeconfig)));
+        }
+        preflight.push_str(&format!(" --context {}", shell_word(context)));
+        fix.push(if fix.is_empty() {
+            format!("{preflight} says what each needs")
+        } else {
+            format!("{preflight} says what else is not met")
+        });
+    }
+    fix.join("\n")
 }
 
 #[cfg(test)]
@@ -362,13 +412,79 @@ mod tests {
             not_met: 1,
             unknown: 2,
             not_met_reasons: vec!["kernel: 6.6.12 is below 6.7".into()],
+            ..Judged::default()
         });
-        let finding = preflight_finding("lab", &judged);
+        let finding = preflight_finding("lab", None, &judged);
         assert_eq!(finding.status, Status::Missing);
         assert!(
             finding.what.contains("First not met: kernel"),
             "{}",
             finding.what
+        );
+        assert_eq!(
+            finding.fix.as_deref(),
+            Some("tenir preflight --context lab says what each needs")
+        );
+    }
+
+    /// Preflight's verdict with Secrets missing, which make `by_secrets`
+    /// requirements not met, and `others` not met for something else.
+    fn missing_secrets(by_secrets: usize, others: usize) -> Result<Judged, String> {
+        Ok(Judged {
+            met: 8,
+            not_met: by_secrets + others,
+            unknown: 2,
+            not_met_reasons: vec![
+                "ax/registry: the Secrets acme-registry-push, acme-registry-read are not in tenir-system".into(),
+            ],
+            missing_secrets: preflight::MissingSecrets {
+                registry: vec!["acme-registry-push".into(), "acme-registry-read".into()],
+                snapshot: (by_secrets == 2).then(|| "acme-snapshot-keys".into()),
+                not_met: by_secrets,
+            },
+        })
+    }
+
+    /// Secrets found missing, as after tenir onboard down deletes
+    /// tenir-system: the fix is the commands that make each, through the
+    /// context and the kubeconfig named.
+    #[test]
+    fn the_fix_makes_the_secrets_found_missing() {
+        let kubeconfig = Path::new("/home/me/gke config");
+        let finding = preflight_finding("gke", Some(kubeconfig), &missing_secrets(2, 0));
+        assert_eq!(finding.status, Status::Missing);
+        assert_eq!(finding.fix_by, Some(FixBy::Person));
+        let kubectl = "kubectl --kubeconfig '/home/me/gke config' --context gke";
+        assert_eq!(
+            finding.fix.as_deref(),
+            Some(
+                format!(
+                    "{kubectl} create namespace tenir-system\n\
+                     {kubectl} -n tenir-system create secret generic acme-registry-push --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=<your Docker configuration>\n\
+                     {kubectl} -n tenir-system create secret generic acme-registry-read --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=<your Docker configuration>\n\
+                     {kubectl} create namespace ate-system\n\
+                     {kubectl} -n ate-system create secret generic acme-snapshot-keys --from-env-file=<your file>"
+                )
+                .as_str()
+            )
+        );
+    }
+
+    /// Secrets missing, and something else not met: the commands, then
+    /// where to learn the rest.
+    #[test]
+    fn the_fix_says_where_to_learn_what_else_is_not_met() {
+        let finding = preflight_finding("gke", None, &missing_secrets(1, 1));
+        let fix = finding.fix.expect("a fix");
+        let lines: Vec<&str> = fix.lines().collect();
+        assert_eq!(lines.len(), 4, "{fix}");
+        assert_eq!(
+            lines[0],
+            "kubectl --context gke create namespace tenir-system"
+        );
+        assert_eq!(
+            lines[3],
+            "tenir preflight --context gke says what else is not met"
         );
     }
 }

@@ -587,6 +587,8 @@ It asks first, unless you pass `--yes`. In the test it said:
 Removed from tenir, through the context <context>: Application argocd/tenir-system, Application argocd/tenir-apps, AppProject argocd/tenir-system, AppProject argocd/tenir-apps, Namespace tenir-system, ClusterRoleBinding tenir-reader, ClusterRole tenir-reader. The cluster, the registry and the record stay, and tenir onboard installs Tenir again.
 ```
 
+With `tenir-system` went the registry's Secrets that you made there in [step 4](#4-onboard), `tenir-registry-push` and `tenir-registry-read`, which 0.8.2 did not say. To install Tenir again, make them again first. In the test, `tenir onboard` run again stopped at the step `install` on preflight's finding, which named them but gave no command ([#269](https://github.com/tenir-dev/tenir/issues/269)). `tenir onboard down` now names them among what goes, and the finding gives the `kubectl` commands that make them.
+
 It removes Tenir only, not the platform. These stay:
 
 - the platform's namespaces: `argocd`, `ate-system`, `ax-system`, `podcertificate-controller-system`, `tenir-install`, `tenir-workers` and `tenir-runs-<team>`, with their volumes, the database's disk among them;
