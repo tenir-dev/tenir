@@ -44,6 +44,11 @@ pub const MIN_READY_SECONDS: u32 = 30;
 /// The lease's length in seconds, which design 19.9 fixes at 15 and the
 /// command takes as `--lease-seconds`.
 pub const LEASE_SECONDS: u64 = 15;
+/// Seconds between the driver's passes over its team's agents: the default
+/// of `tenir session-driver --tick`, which the renderer does not set, and
+/// what the keeper counts a pass as when it waits for a driver to read an
+/// agent's file.
+pub const PASS_SECONDS: u64 = 30;
 /// The name of the lease, which is the command's default for `--lease`.
 pub const LEASE_NAME: &str = "tenir-session-driver";
 /// What one replica asks for, and may use. The team's quota counts both.

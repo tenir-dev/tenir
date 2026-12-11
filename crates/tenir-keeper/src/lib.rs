@@ -226,8 +226,8 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     pull_waited: Mutex<BTreeMap<(Id, String), Timestamp>>,
     /// How long a team's session driver goes between two reads of its
     /// agents' ConfigMaps: a placed agent is said to be placed only once its
-    /// ConfigMap has held its file, with the driver ready, for this long
-    /// ([`served`]).
+    /// ConfigMap has held its file, with the driver ready, for two of these
+    /// ([`served::DRIVER_WAIT`]).
     pub driver_pass: std::time::Duration,
     /// What the build under way said of the room when it opened, by its
     /// entry, while the cluster seemed to lack it: kept until that entry
@@ -273,6 +273,10 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// placing: what it waits for, or why it cannot be rendered; and for a
     /// placed agent, whether the door serves it or what it waits for.
     agents_said: Mutex<BTreeMap<tenir_record::values::WorkloadRef, String>>,
+    /// What the last views said of each workload before the agents' words
+    /// were added: the placing step of the same tick names its agents again
+    /// on these ([`state::rename_agent_waits`]).
+    view_bases: Mutex<BTreeMap<String, String>>,
     /// Tells the crews when a decision opens or a promise becomes unmet.
     pub notifier: Option<Arc<notify::Notifier>>,
     /// Words drafts, explanations and decisions, and proposes patches; every
@@ -397,6 +401,7 @@ impl<H, S> Keeper<H, S> {
             matters: Mutex::new(matters::Memory::default()),
             likely: Mutex::new(BTreeMap::new()),
             agents_said: Mutex::new(BTreeMap::new()),
+            view_bases: Mutex::new(BTreeMap::new()),
             notifier: None,
             engine: Arc::new(tenir_engine::NoEngine),
             releases: None,
@@ -456,6 +461,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             matters: self.matters,
             likely: self.likely,
             agents_said: self.agents_said,
+            view_bases: self.view_bases,
             notifier: self.notifier,
             engine: self.engine,
             releases: self.releases,
@@ -2186,6 +2192,12 @@ where
         let matters = self.matters(record, &runs, &waiting).await;
         let mut workloads = state::workload_views(record, &self.cluster, &open, &runs);
         state::name_placements(&mut workloads, record, &self.cluster, &placements);
+        if let Ok(mut bases) = self.view_bases.lock() {
+            *bases = workloads
+                .iter()
+                .map(|v| (v.workload.clone(), v.because.clone()))
+                .collect();
+        }
         if let Ok(said) = self.agents_said.lock() {
             state::name_agent_waits(&mut workloads, &said);
         }
@@ -2477,8 +2489,9 @@ where
                         if let Ok(mut agents) = self.agents_said.lock() {
                             if let Ok(mut views) = self.views.lock()
                                 && let Some(views) = views.as_mut()
+                                && let Ok(bases) = self.view_bases.lock()
                             {
-                                state::rename_agent_waits(&mut views.workloads, &agents, &said);
+                                state::rename_agent_waits(&mut views.workloads, &bases, &said);
                             }
                             *agents = said;
                         }

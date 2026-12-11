@@ -159,7 +159,7 @@ pub struct SessionDriver {
     #[arg(long, env = "TENIR_PROBES", default_value = "[::]:8080")]
     pub probes: SocketAddr,
     /// Seconds between passes over the team's agents.
-    #[arg(long, default_value_t = 30)]
+    #[arg(long, default_value_t = tenir_packs::render::session_driver::PASS_SECONDS)]
     pub tick: u64,
     /// Where the door's port listens: gRPC over TLS, for Envoy alone
     /// (design 19.6). `[::]` takes IPv4 too, and falls back to `0.0.0.0` on

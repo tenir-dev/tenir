@@ -1619,7 +1619,7 @@ async fn once_every_door_pod_holds_the_new_routes_the_agent_is_placed_and_the_ke
     assert_eq!(
         because(&keeper, "growth/notes"),
         format!(
-            "accepted without scenarios; placed on lab: the door serves it: every door pod holds the routes of the record's head, {version}, and its team's session driver has had its file for a pass"
+            "accepted without scenarios; placed on lab: the door serves it: every door pod held the routes of {version}, which carry it, and its team's session driver has had time to read its file (two passes, 0 s)"
         )
     );
     // What served is not asked again.
@@ -1633,7 +1633,7 @@ async fn once_every_door_pod_holds_the_new_routes_the_agent_is_placed_and_the_ke
 }
 
 #[tokio::test]
-async fn an_agent_whose_driver_has_not_had_its_file_for_a_pass_waits() {
+async fn an_agent_whose_driver_has_not_had_two_passes_with_its_file_waits() {
     let record = all_placed();
     let version = routes(&record);
     let door = Door::default();
@@ -1654,7 +1654,8 @@ async fn an_agent_whose_driver_has_not_had_its_file_for_a_pass_waits() {
     // had a pass since.
     assert_eq!(workload, "claims/intake");
     assert!(
-        why.starts_with("it waits for the door to serve it: its team's session driver reads its file at its next pass: ConfigMap tenir-runs-claims/intake holds the file of the record's head, and Deployment tenir-runs-claims/session-driver has 2 of 2 ready, since "),
+        why.starts_with("it waits for the door to serve it: its team's session driver has not had time to read its file yet: ConfigMap tenir-runs-claims/intake holds the file of the record's head, and Deployment tenir-runs-claims/session-driver has 2 of 2 ready, since ")
+            && why.ends_with(", and the keeper waits two of the driver's passes, 7200 s, since the driver says nothing of what it read"),
         "{why}"
     );
     assert_eq!(
@@ -1680,7 +1681,7 @@ async fn a_door_that_does_not_serve_a_placed_agent_in_time_is_said_with_the_pod_
     assert_eq!(workload, "claims/intake");
     assert!(
         why.starts_with("the door did not serve it within 0m of ")
-            && why.contains(", when the keeper first saw it wait, and ops are told: 1 of the 2 pods behind Service tenir-door/door-status's port 8090 does not hold the routes of the record's head")
+            && why.contains(", when the keeper first saw it wait, and ops are not told (the keeper has no notifier): 1 of the 2 pods behind Service tenir-door/door-status's port 8090 does not hold the routes of the record's head")
             && why.ends_with(&format!("door-7d9f-a (10.0.0.1:8090/routes/{version}) answered 404")),
         "{why}"
     );
@@ -1985,5 +1986,76 @@ async fn a_step_whose_pods_wait_for_a_node_says_so_with_the_scheduler_s_words_an
         format!(
             "pod tenir-workers/workers-7c-a cannot be scheduled (1 more of the namespace's pods wait for a node): the scheduler says {message}; the schedulable nodes have 3050m CPU and 8.0 GiB free in all, the freest, kind-control-plane, 3050m CPU and 8.0 GiB"
         )
+    );
+}
+
+/// One agent's wait is its own (review finding 2): an agent seen served
+/// stays served when another agent's placement moves the routes' version,
+/// and the keeper's status names the agent that really waits.
+#[tokio::test]
+async fn a_second_agent_placed_leaves_the_first_served_and_the_status_names_the_one_that_waits() {
+    let record = placed(&["claims/intake", "growth/notes"]);
+    let version = routes(&record);
+    let door = Door::default();
+    door.holding(&version, &version);
+    door.files_of(&record);
+    let dir = TempDir::new().unwrap();
+    let keeper = door_keeper(&dir, &record, &door);
+    // The first tick places release-helper, and sees the other two served.
+    let status = keeper.tick().await;
+    let Status::Opened { change, title } = &status else {
+        panic!("{status:?}");
+    };
+    assert!(title.contains("release-helper"), "{title}");
+    let served = format!(
+        "the door serves it: every door pod held the routes of {version}, which carry it, and its team's session driver has had time to read its file (two passes, 0 s)"
+    );
+    let intake = WorkloadRef::parse("claims/intake").unwrap();
+    assert_eq!(keeper.agents_said()[&intake], served);
+    keeper
+        .host
+        .merge(&tenir_githost::ChangeRef {
+            number: *change,
+            branch: String::new(),
+        })
+        .await
+        .unwrap();
+    // The routes move on for release-helper, and both door pods lag.
+    let reads = door.reads.lock().unwrap().len();
+    let status = keeper.tick().await;
+    let Status::Materialising { workload, why } = &status else {
+        panic!("{status:?}");
+    };
+    assert_eq!(workload, "growth/release-helper");
+    assert!(
+        why.starts_with("it waits for the door to serve it: 2 of the 2 pods behind Service tenir-door/door-status's port 8090 do not hold the routes of the record's head")
+            && why.ends_with("ConfigMap tenir-runs-growth/release-helper has no agent.yaml yet"),
+        "{why}"
+    );
+    let said = keeper.agents_said();
+    assert_eq!(said[&intake], served, "not set back to waiting");
+    assert_eq!(said[&WorkloadRef::parse("growth/notes").unwrap()], served);
+    assert!(
+        because(&keeper, "claims/intake").ends_with(&format!("placed on lab: {served}")),
+        "{}",
+        because(&keeper, "claims/intake")
+    );
+    // Neither served agent's ConfigMap is read again.
+    let read: Vec<String> = door.reads.lock().unwrap()[reads..].to_vec();
+    assert!(!read.iter().any(|n| n == "tenir-runs-claims"), "{read:?}");
+}
+
+/// The keeper's wait for the driver and the driver's own pass are one
+/// number (review finding 3): `tenir session-driver --tick` defaults to the
+/// same constant, and the keeper waits two passes, 60 s.
+#[test]
+fn the_keeper_s_driver_pass_is_the_driver_s_tick() {
+    assert_eq!(
+        tenir_keeper::served::DRIVER_PASS.as_secs(),
+        tenir_packs::render::session_driver::PASS_SECONDS
+    );
+    assert_eq!(
+        (tenir_keeper::served::DRIVER_PASS * tenir_keeper::served::DRIVER_WAIT).as_secs(),
+        60
     );
 }

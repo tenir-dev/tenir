@@ -18,27 +18,36 @@
 //!   holds now, which lags while Argo CD has not applied the change;
 //! - the agent's ConfigMap in its team's runs namespace holds the file the
 //!   record's head renders, the team's session driver is ready, and both
-//!   have held for one pass of the driver ([`DRIVER_PASS`]). Nothing on the
-//!   cluster says that the driver has read a file: it keeps its files in
-//!   memory and writes an Event only when it cannot take one. It reads
-//!   every ConfigMap of its agents once a pass, its standby too, so a
-//!   ConfigMap that has held the file, with the driver ready, for one pass
-//!   has been read.
+//!   have held for two of the driver's passes ([`DRIVER_WAIT`]). Nothing on
+//!   the cluster says that the driver has read a file: it keeps its files
+//!   in memory and writes an Event only when it cannot take one. It reads
+//!   every ConfigMap of its agents once a pass, so two passes give it the
+//!   time to read the file, with a pass's own length and a lease's change
+//!   beside it; this is a wait, not a reading, and a signal from the driver
+//!   replaces it later.
 //!
-//! What this keeper saw serve is kept, so a platform whose agents are
-//! served is not read again until the record renders other routes or
-//! another file. A platform with no agent placed is not read at all.
+//! "Served" means seen served once for that agent, at its own placement:
+//! the file the record's head renders for it. Once seen, the agent stays
+//! served while only the routes' version moves, as it does when another
+//! agent is placed, and it is not read again until its own file changes. A
+//! door pod that restarts afterwards, or moves to a node where it has no
+//! routes for a while, is left to the door pack's own readiness and routes
+//! checks. A platform with no agent placed is not read at all.
 //!
 //! The wait has an end, as a step's time to apply has: `apply_within` from
-//! when this keeper first saw the agent wait, a cache that a restart
-//! empties, which only makes the wait start again, as the door's wait on
-//! Agent Substrate's router does. Past it, the keeper says that the door
-//! did not serve the agent in time, names the pod that lags, and tells ops
-//! once; it is still not idle, and it says placed as soon as the door
-//! serves the agent. No decision is opened: a placement has no undo until
-//! retiring is built.
+//! when this keeper first saw that agent wait at its own placement, which
+//! another agent's placement does not move. Past it, the keeper says that
+//! the door did not serve the agent in time, names the pod that lags, and
+//! tells ops once for each run of the keeper: what this keeper saw is held
+//! in memory, and a restart starts the wait again, as the door's wait on
+//! Agent Substrate's router does. The words say "ops are told" only once a
+//! message went out; with no notifier, or when the post fails, they say
+//! that ops are not told and why, and a failed post is tried again at the
+//! next tick. The keeper is still not idle, and it says placed as soon as
+//! the door serves the agent. No decision is opened: a placement has no
+//! undo until retiring is built.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -52,25 +61,36 @@ use tenir_record::{Crew, Snapshot};
 use crate::execute::Checker;
 use crate::{Keeper, RecordSource, Status, now, past};
 
-/// How long a team's session driver goes between two reads of its agents'
-/// ConfigMaps: the default of `tenir session-driver --tick`, which the
-/// renderer does not set.
-pub const DRIVER_PASS: Duration = Duration::from_secs(30);
+/// One pass of a team's session driver, the time between two reads of its
+/// agents' ConfigMaps: the default of `tenir session-driver --tick`, which
+/// the renderer does not set. Both read
+/// [`tenir_packs::render::session_driver::PASS_SECONDS`].
+pub const DRIVER_PASS: Duration =
+    Duration::from_secs(tenir_packs::render::session_driver::PASS_SECONDS);
+
+/// How many of the driver's passes the keeper waits, from when the agent's
+/// ConfigMap was first seen to hold its file with the driver ready, before
+/// it takes the driver to have had the time to read it.
+pub const DRIVER_WAIT: u32 = 2;
+const _: () = assert!(DRIVER_WAIT == 2, "the agent's words say two passes");
 
 /// What this keeper saw of the door and the drivers serving the placed
-/// agents.
+/// agents, in memory: a restart empties it.
 #[derive(Debug, Default)]
 pub struct Serving {
     /// The routes version every door pod was seen to hold.
     door: Option<String>,
+    /// By agent: the file it was seen served at, its own placement, and the
+    /// routes version every door pod held then.
+    served: BTreeMap<WorkloadRef, (String, String)>,
     /// By agent: the file its ConfigMap was first seen to hold, with the
     /// driver ready, and when.
     files: BTreeMap<WorkloadRef, (String, Timestamp)>,
-    /// By agent: when this keeper first saw it wait for the door.
-    since: BTreeMap<WorkloadRef, Timestamp>,
-    /// The agents whose late wait ops were told of, with the routes
-    /// version it was.
-    told: BTreeSet<(WorkloadRef, String)>,
+    /// By agent: the file it waits at, and when this keeper first saw it
+    /// wait at that file.
+    since: BTreeMap<WorkloadRef, (String, Timestamp)>,
+    /// By agent: the file at which ops were told of its late wait.
+    told: BTreeMap<WorkloadRef, String>,
 }
 
 /// The file that the record's head renders for a placed agent: the key
@@ -119,7 +139,8 @@ where
     /// Whether the door serves every agent placed on `platform`. Says in
     /// `said`, for each, that the door serves it or what it waits for, and
     /// gives the keeper's status for the first that waits: a placement that
-    /// is not served yet keeps the keeper from going idle. Nothing for a
+    /// is not served yet keeps the keeper from going idle. An agent seen
+    /// served at its own placement is not read again. Nothing for a
     /// platform with no agent placed, which is not read, and nothing said
     /// for a checker that does not ask the cluster.
     pub(crate) async fn served(
@@ -140,6 +161,37 @@ where
         let pack = self.packs.get(door.pack.as_str())?;
         let version = tenir_packs::render::door::routes_version(platform, &self.packs);
         if version.is_empty() {
+            return None;
+        }
+        let wait = self.driver_pass * DRIVER_WAIT;
+        let served = |at: &str| {
+            format!(
+                "the door serves it: every door pod held the routes of {at}, which carry it, and its team's session driver has had time to read its file (two passes, {} s)",
+                wait.as_secs()
+            )
+        };
+        // The agents not seen served at their own placement wait; the others
+        // are not read.
+        let mut waiting = Vec::new();
+        for placed in &platform.agents {
+            let agent = &placed.workload;
+            let Some(file) = rendered_file(record, &self.cluster, agent) else {
+                continue;
+            };
+            let seen = self
+                .serving
+                .lock()
+                .ok()
+                .and_then(|s| s.served.get(agent).cloned())
+                .filter(|(held, _)| *held == file);
+            match seen {
+                Some((_, at)) => {
+                    said.entry(agent.clone()).or_insert_with(|| served(&at));
+                }
+                None => waiting.push((agent, file)),
+            }
+        }
+        if waiting.is_empty() {
             return None;
         }
         let known = self
@@ -169,11 +221,7 @@ where
         };
         let checked = now();
         let mut status = None;
-        for placed in &platform.agents {
-            let agent = &placed.workload;
-            let Some(file) = rendered_file(record, &self.cluster, agent) else {
-                continue;
-            };
+        for (agent, file) in waiting {
             let seen = self
                 .serving
                 .lock()
@@ -182,7 +230,7 @@ where
                 .filter(|(held, _)| *held == file);
             let read = seen
                 .as_ref()
-                .is_some_and(|(_, at)| past(*at, self.driver_pass, checked));
+                .is_some_and(|(_, at)| past(*at, wait, checked));
             let driver_lags = if read {
                 None
             } else {
@@ -198,11 +246,11 @@ where
                         if let Ok(mut serving) = self.serving.lock() {
                             serving.files.insert(agent.clone(), (file.clone(), at));
                         }
-                        (!past(at, self.driver_pass, checked)).then(|| {
+                        (!past(at, wait, checked)).then(|| {
                             format!(
-                                "its team's session driver reads its file at its next pass: {}, since {at}, and the driver reads its agents' ConfigMaps every {} s",
+                                "its team's session driver has not had time to read its file yet: {}, since {at}, and the keeper waits two of the driver's passes, {} s, since the driver says nothing of what it read",
                                 found.evidence,
-                                self.driver_pass.as_secs()
+                                wait.as_secs()
                             )
                         })
                     }
@@ -216,31 +264,44 @@ where
             };
             if door_lags.is_none() && driver_lags.is_none() {
                 if let Ok(mut serving) = self.serving.lock() {
+                    serving
+                        .served
+                        .insert(agent.clone(), (file.clone(), version.clone()));
                     serving.since.remove(agent);
-                    serving.told.retain(|(a, _)| a != agent);
+                    serving.told.remove(agent);
                 }
-                said.entry(agent.clone()).or_insert_with(|| {
-                    format!(
-                        "the door serves it: every door pod holds the routes of the record's head, {version}, and its team's session driver has had its file for a pass"
-                    )
-                });
+                said.entry(agent.clone())
+                    .or_insert_with(|| served(&version));
                 continue;
             }
             let lag = lagging(door_lags.as_ref(), driver_lags.as_deref());
+            // The wait's start is this agent's own: another agent's
+            // placement, which moves the routes' version, does not move it.
             let since = self
                 .serving
                 .lock()
                 .ok()
-                .map(|mut s| *s.since.entry(agent.clone()).or_insert(checked))
+                .map(|mut s| {
+                    let entry = s
+                        .since
+                        .entry(agent.clone())
+                        .or_insert_with(|| (file.clone(), checked));
+                    if entry.0 != file {
+                        *entry = (file.clone(), checked);
+                    }
+                    entry.1
+                })
                 .unwrap_or(checked);
             let why = if past(since, self.apply_within, checked) {
                 let minutes = self.apply_within.as_secs() / 60;
-                let first = self
+                let told_before = self
                     .serving
                     .lock()
                     .ok()
-                    .is_some_and(|mut s| s.told.insert((agent.clone(), version.clone())));
-                if first {
+                    .is_some_and(|s| s.told.get(agent) == Some(&file));
+                let told = if told_before {
+                    Ok(())
+                } else {
                     let line = format!(
                         "{agent} is placed on {}, and the door has not served it for {minutes} minutes: {lag}",
                         self.cluster
@@ -250,10 +311,20 @@ where
                         .as_ref()
                         .map(|n| n.workload(agent))
                         .unwrap_or_default();
-                    self.tell(record, &Crew::Ops, &line, link).await;
-                }
+                    let told = self.tell_ops(record, &line, link).await;
+                    if told.is_ok()
+                        && let Ok(mut serving) = self.serving.lock()
+                    {
+                        serving.told.insert(agent.clone(), file.clone());
+                    }
+                    told
+                };
+                let ops = match told {
+                    Ok(()) => "ops are told".to_owned(),
+                    Err(why) => format!("ops are not told ({why})"),
+                };
                 format!(
-                    "the door did not serve it within {minutes}m of {since}, when the keeper first saw it wait, and ops are told: {lag}"
+                    "the door did not serve it within {minutes}m of {since}, when the keeper first saw it wait, and {ops}: {lag}"
                 )
             } else {
                 format!("it waits for the door to serve it: {lag}")
@@ -265,5 +336,20 @@ where
             });
         }
         status
+    }
+
+    /// Posts `line` to ops: `Ok` once a message went out, else why not.
+    async fn tell_ops(&self, record: &Snapshot, line: &str, link: String) -> Result<(), String> {
+        let Some(notifier) = &self.notifier else {
+            return Err("the keeper has no notifier".to_owned());
+        };
+        let Some(charter) = record.charters.get(&self.cluster) else {
+            return Err(format!("the record holds no charter for {}", self.cluster));
+        };
+        match notifier.post(charter, &Crew::Ops, line, &link).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("the charter names no webhook for ops".to_owned()),
+            Err(e) => Err(format!("the post failed, and is tried again: {e}")),
+        }
     }
 }
