@@ -224,6 +224,12 @@ pub struct Report {
     /// RFC 3339, while GitHub says the rate limit of Tenir's app is reached.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github_waits_until: Option<String>,
+    /// What the build under way said of the room when it opened, while the
+    /// cluster seemed to lack it (design section 10, "Room is said, and is
+    /// no gate"): what was counted, what the schedulable nodes have free,
+    /// and that the build went on. Kept until the build's entry closes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
     /// Where that wait is read, from the keeper's GitHub client.
     #[serde(skip)]
     pub github: Option<tenir_githost::github::RateLimit>,
@@ -312,6 +318,7 @@ impl Shared {
             record: None,
             registry_unread: None,
             github_waits_until: None,
+            room: None,
             github: None,
         })))
     }
@@ -319,6 +326,11 @@ impl Shared {
     /// Reads the keeper's wait for GitHub's reset from its client.
     pub async fn watch_github(&self, rate_limit: tenir_githost::github::RateLimit) {
         self.0.write().await.github = Some(rate_limit);
+    }
+
+    /// Keeps what the build under way said of the room.
+    pub async fn record_room(&self, room: Option<String>) {
+        self.0.write().await.room = room;
     }
 
     /// Keeps what is missing for the keeper to read the registry.
@@ -672,10 +684,9 @@ pub fn workload_views(
     let agent_on = |w: &WorkloadRef| {
         platform.and_then(|p| p.agents.iter().find(|placed| &placed.workload == w))
     };
-    // What a placed agent's status says: true of it today (design 19.13).
-    let serving = format!(
-        "placed on {cluster}: its file and its team's session driver are on the platform, and the door refuses its requests until the driver answers the door, which a later release builds"
-    );
+    // What a placed agent's status says (design 19.13). The keeper adds
+    // when the door was seen to serve it, or what it waits for ([`crate::served`]).
+    let serving = format!("placed on {cluster}");
     // Why an accepted agent is where it is: placed as accepted, placed as
     // accepted before, or not placed yet.
     let agent_words = |w: &WorkloadRef, dir: &tenir_record::snapshot::WorkloadDir| match agent_on(w)
@@ -992,6 +1003,24 @@ pub fn name_agent_waits(
             view.because = format!("{}: {why}", view.because);
         }
     }
+}
+
+/// Names the agents again on the views, with `said`, what the placing step
+/// says now: the views are made before the placing step of the same tick,
+/// so an agent's status says placed at the tick the keeper goes idle, not
+/// one later. Each view starts again from `bases`, what it said before any
+/// agent's words were added, so no text is cut out of a joined one.
+pub fn rename_agent_waits(
+    views: &mut [WorkloadView],
+    bases: &std::collections::BTreeMap<String, String>,
+    said: &std::collections::BTreeMap<tenir_record::values::WorkloadRef, String>,
+) {
+    for view in views.iter_mut() {
+        if let Some(base) = bases.get(&view.workload) {
+            view.because.clone_from(base);
+        }
+    }
+    name_agent_waits(views, said);
 }
 
 /// The platform's components, with the reasons they are there.

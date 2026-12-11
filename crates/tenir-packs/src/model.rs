@@ -657,12 +657,33 @@ pub enum Check {
     MemoryPressure,
     /// A StorageClass is marked as the default.
     DefaultStorageClass,
-    /// The nodes have this much allocatable CPU and memory left over.
-    Room { cpu: Quantity, memory: Quantity },
+    /// The nodes have this much allocatable CPU and memory left over: what
+    /// the pack's own pods request, summed. Beside the sum, the largest of
+    /// those pods, which one node must have free on its own.
+    Room {
+        cpu: Quantity,
+        memory: Quantity,
+        #[serde(
+            default,
+            rename = "largestPod",
+            skip_serializing_if = "Option::is_none"
+        )]
+        largest_pod: Option<LargestPod>,
+    },
     /// The workers can pull from the charter's registry.
     Registry,
     /// The installer has somewhere to keep snapshots.
     SnapshotStorage,
+}
+
+/// The largest of a pack's pods, of those its `room` sums: the one that asks
+/// the most, by its name in the pack's or upstream's manifests.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LargestPod {
+    pub name: String,
+    pub cpu: Quantity,
+    pub memory: Quantity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1004,12 +1025,27 @@ fn check_errors(check: &Check, at: &str, errors: &mut Errors) {
                 }
             }
         }
-        Check::Room { cpu, memory } => {
+        Check::Room {
+            cpu,
+            memory,
+            largest_pod,
+        } => {
             if cpu.millis() == 0 {
                 errors.push(format!("{at}.room.cpu"), "is zero");
             }
             if memory.millis() == 0 {
                 errors.push(format!("{at}.room.memory"), "is zero");
+            }
+            if let Some(pod) = largest_pod {
+                if pod.name.is_empty() {
+                    errors.push(format!("{at}.room.largestPod.name"), "is empty");
+                }
+                if pod.cpu.millis() > cpu.millis() || pod.memory.millis() > memory.millis() {
+                    errors.push(
+                        format!("{at}.room.largestPod"),
+                        "asks more than the room it is part of",
+                    );
+                }
             }
         }
         _ => {}

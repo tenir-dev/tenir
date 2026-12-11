@@ -29,8 +29,8 @@ use tenir_record::values::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::platform::{
-    ArgsRolled, Bindings, InitState, JobState, LiveObject, PodAddress, PolicyRead, PoolState,
-    Probe, PullWait, RollState, Workload,
+    ArgsRolled, Bindings, InitState, JobState, LiveObject, NodeRoom, PodAddress, PolicyRead,
+    PoolState, Probe, PullWait, RollState, Room, Unscheduled, Workload,
 };
 
 /// The canary task: a command in AX's default task image.
@@ -247,6 +247,91 @@ fn init_states(pods: &[Pod], container: &str) -> Vec<InitState> {
                 .and_then(|c| c.state.as_ref()?.terminated.as_ref())
                 .and_then(|t| t.finished_at.as_ref())
                 .and_then(at),
+        })
+        .collect()
+}
+
+/// The room the scheduler has, from the nodes and the pods that have not
+/// ended: each schedulable node's allocatable (not cordoned, no `NoSchedule`
+/// or `NoExecute` taint), less the requests of the pods bound to it
+/// (`spec.nodeName`). A pod on a cordoned or tainted node, such as a
+/// control plane's static pods or a tainted pool's DaemonSets, and a pod
+/// that waits for a node, count against nothing: the scheduler cannot use
+/// that room, and a pod with no node takes none yet.
+pub fn room_of(nodes: &[k8s_openapi::api::core::v1::Node], pods: &[Pod]) -> Room {
+    use tenir_cluster::collect::{node_info, requests};
+    use tenir_packs::requirements::{Capacity, HeldBack};
+    let nodes: Vec<_> = nodes.iter().map(node_info).collect();
+    let mut by_node: Vec<NodeRoom> = Vec::new();
+    let (mut cpu, mut memory, mut used_cpu, mut used_memory) = (0u128, 0u128, 0u128, 0u128);
+    for node in nodes.iter().filter(|n| n.schedulable) {
+        let bound: Vec<Pod> = pods
+            .iter()
+            .filter(|p| {
+                p.spec
+                    .as_ref()
+                    .and_then(|s| s.node_name.as_deref())
+                    .is_some_and(|n| n == node.name)
+            })
+            .cloned()
+            .collect();
+        let used = requests(&bound);
+        let (node_cpu, node_memory) = (
+            u128::from(node.allocatable_cpu_millis),
+            u128::from(node.allocatable_memory_bytes),
+        );
+        let (pods_cpu, pods_memory) = (u128::from(used.cpu_millis), u128::from(used.memory_bytes));
+        cpu += node_cpu;
+        memory += node_memory;
+        used_cpu += pods_cpu;
+        used_memory += pods_memory;
+        by_node.push(NodeRoom {
+            node: node.name.clone(),
+            free_cpu_millis: node_cpu.saturating_sub(pods_cpu),
+            free_memory_bytes: node_memory.saturating_sub(pods_memory),
+        });
+    }
+    Room {
+        capacity: Capacity {
+            allocatable_cpu_millis: cpu,
+            allocatable_memory_bytes: memory,
+            requested_cpu_millis: used_cpu,
+            requested_memory_bytes: used_memory,
+            taking_pods: by_node.len(),
+            held_back: nodes
+                .iter()
+                .filter(|n| !n.schedulable)
+                .map(|n| HeldBack {
+                    node: n.name.clone(),
+                    cordoned: n.cordoned,
+                    taints: n.taints.clone(),
+                })
+                .collect(),
+        },
+        nodes: by_node,
+    }
+}
+
+/// The pods that wait for a node: `Pending`, not being deleted, with the
+/// condition `PodScheduled` false for `Unschedulable`, each with the
+/// scheduler's message.
+pub fn unschedulable_of(pods: &[Pod]) -> Vec<Unscheduled> {
+    pods.iter()
+        .filter(|p| p.metadata.deletion_timestamp.is_none())
+        .filter_map(|p| {
+            let status = p.status.as_ref()?;
+            if status.phase.as_deref() != Some("Pending") {
+                return None;
+            }
+            let condition = status.conditions.iter().flatten().find(|c| {
+                c.type_ == "PodScheduled"
+                    && c.status == "False"
+                    && c.reason.as_deref() == Some("Unschedulable")
+            })?;
+            Some(Unscheduled {
+                pod: p.metadata.name.clone().unwrap_or_default(),
+                message: condition.message.clone().unwrap_or_default(),
+            })
         })
         .collect()
 }
@@ -1327,6 +1412,31 @@ impl Probe for KubeProbe {
             .collect())
     }
 
+    /// The nodes and the pods that have not ended, read whole, judged by
+    /// [`room_of`].
+    async fn capacity(&self) -> Result<Room, String> {
+        let nodes = self
+            .reader
+            .list::<k8s_openapi::api::core::v1::Node>(&ListParams::default())
+            .await
+            .map_err(|e| e.to_string())?;
+        let pods = self
+            .reader
+            .list::<Pod>(&ListParams::default().fields(tenir_cluster::collect::RUNNING_PODS))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(room_of(&nodes.items, &pods.items))
+    }
+
+    async fn unschedulable(&self, namespace: &str) -> Result<Vec<Unscheduled>, String> {
+        let pods = self
+            .reader
+            .list_in::<Pod>(namespace, &ListParams::default())
+            .await
+            .map_err(text)?;
+        Ok(unschedulable_of(&pods.items))
+    }
+
     async fn rolls(&self, to: &str) -> Result<Vec<(String, RollState)>, String> {
         // The pack `to` names, without its release: a pool that rolled for
         // another release of it is not there yet.
@@ -2281,5 +2391,140 @@ VQQDDAtpc3N1ZXIudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABEM98xrs
         let key = format!("AKIA{}", "IOSFODNN7EXAMPLQ");
         let said = last_lines(&format!("aws_access_key_id = {key}")).unwrap();
         assert!(!said.contains(&key), "{said}");
+    }
+
+    fn node(name: &str, cpu: &str, memory: &str, extra: Value) -> k8s_openapi::api::core::v1::Node {
+        let mut node = json!({
+            "metadata": { "name": name },
+            "spec": {},
+            "status": { "allocatable": { "cpu": cpu, "memory": memory } },
+        });
+        merge(&mut node, extra);
+        serde_json::from_value(node).unwrap()
+    }
+
+    /// A running pod on `node`, or waiting for one with none, whose one
+    /// container requests `cpu` and `memory`.
+    fn bound(name: &str, node: Option<&str>, cpu: &str, memory: &str) -> Pod {
+        let mut spec = json!({
+            "containers": [{ "name": "c", "resources": { "requests": { "cpu": cpu, "memory": memory } } }],
+        });
+        if let Some(node) = node {
+            spec["nodeName"] = json!(node);
+        }
+        serde_json::from_value(json!({
+            "metadata": { "name": name },
+            "spec": spec,
+            "status": { "phase": if node.is_some() { "Running" } else { "Pending" } },
+        }))
+        .unwrap()
+    }
+
+    /// Free room is the schedulable nodes' allocatable less the requests of
+    /// the pods bound to them: a tainted control plane's static pods, a
+    /// cordoned node's pods and a pod that waits for a node count against
+    /// nothing (review finding 1).
+    #[test]
+    fn the_room_counts_only_the_pods_bound_to_the_schedulable_nodes() {
+        let nodes = vec![
+            node("worker-a", "4", "8Gi", json!({})),
+            node("worker-b", "2", "4Gi", json!({})),
+            node(
+                "control-plane",
+                "4",
+                "8Gi",
+                json!({ "spec": { "taints": [{ "key": "node-role.kubernetes.io/control-plane", "effect": "NoSchedule" }] } }),
+            ),
+            node(
+                "cordoned",
+                "8",
+                "16Gi",
+                json!({ "spec": { "unschedulable": true } }),
+            ),
+        ];
+        let pods = vec![
+            bound("app", Some("worker-a"), "500m", "512Mi"),
+            bound("other", Some("worker-b"), "1500m", "1Gi"),
+            bound("etcd", Some("control-plane"), "2", "4Gi"),
+            bound("left", Some("cordoned"), "6", "8Gi"),
+            bound("waits", None, "3", "2Gi"),
+        ];
+        let room = room_of(&nodes, &pods);
+        let c = &room.capacity;
+        assert_eq!(
+            (
+                c.allocatable_cpu_millis,
+                c.allocatable_memory_bytes >> 20,
+                c.requested_cpu_millis,
+                c.requested_memory_bytes >> 20,
+                c.taking_pods
+            ),
+            (6000, 12 << 10, 2000, 1536, 2)
+        );
+        assert_eq!(
+            c.held_back
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .len(),
+            2
+        );
+        assert_eq!(
+            room.nodes,
+            [
+                NodeRoom {
+                    node: "worker-a".into(),
+                    free_cpu_millis: 3500,
+                    free_memory_bytes: 7680 << 20,
+                },
+                NodeRoom {
+                    node: "worker-b".into(),
+                    free_cpu_millis: 500,
+                    free_memory_bytes: 3 << 30,
+                },
+            ]
+        );
+        assert_eq!(room.freest().unwrap().node, "worker-a");
+        assert!(room.fits_a_node(3500, 7 << 30));
+        assert!(
+            !room.fits_a_node(3600, 1 << 30),
+            "4 CPU free in all, 3500m at most on one node"
+        );
+        assert_eq!(
+            room.free_words(),
+            "the schedulable nodes have 4 CPU and 10.5 GiB free in all, the freest, worker-a, 3500m CPU and 7.5 GiB"
+        );
+    }
+
+    /// A pod waits for a node when it is Pending with the scheduler's
+    /// `Unschedulable`; one being deleted, or Pending for another reason
+    /// (its image pulls), does not.
+    #[test]
+    fn the_pods_that_wait_for_a_node_are_read_with_the_scheduler_s_words() {
+        let unschedulable = json!({ "status": { "conditions": [{
+            "type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+            "message": "0/1 nodes are available: 1 Insufficient cpu. preemption: 0/1 nodes are available: 1 No preemption victims found for incoming pod.",
+        }] } });
+        let pods = vec![
+            pod("workers-a", "Pending", unschedulable.clone()),
+            pod(
+                "workers-b",
+                "Pending",
+                json!({ "status": { "conditions": [{ "type": "PodScheduled", "status": "True" }] } }),
+            ),
+            pod("workers-c", "Running", json!({})),
+            pod(
+                "workers-d",
+                "Pending",
+                json!({ "metadata": { "deletionTimestamp": "2026-12-11T09:00:00Z" }, "status": unschedulable["status"].clone() }),
+            ),
+        ];
+        assert_eq!(
+            unschedulable_of(&pods),
+            [Unscheduled {
+                pod: "workers-a".into(),
+                message: "0/1 nodes are available: 1 Insufficient cpu. preemption: 0/1 nodes are available: 1 No preemption victims found for incoming pod.".into(),
+            }]
+        );
     }
 }
