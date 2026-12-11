@@ -277,7 +277,7 @@ pub const TEAM_FULL_BODY: &str =
 /// [`DOOR_PREFIX`], which the door drops from every caller's request
 /// ([`CALLER_PREFIXES`]), from every agent's answer (`team_router_cluster`)
 /// and from all that a driver adds to an answer or to its refusal
-/// ([`mark_foreign_filter`]): only the door's own refusal carries it. One
+/// (`mark_foreign_filter`): only the door's own refusal carries it. One
 /// limit: a team's driver that adds headers to its answer for a request it
 /// allows can take the header off the door's refusal of that same request,
 /// or change its value; it cannot put it on any other answer.
@@ -447,7 +447,7 @@ pub const CALLER_PREFIXES: &[&str] = &["ate-", ENVOY_PREFIX, DOOR_PREFIX];
 /// The door's own headers: the route's mark, the status listener's, and the
 /// refusal's ([`REFUSAL_HEADER`]). The door drops them from a caller's
 /// request, from an agent's answer (`team_router_cluster`), and from what a
-/// driver adds to an answer or to its refusal ([`mark_foreign_filter`]).
+/// driver adds to an answer or to its refusal (`mark_foreign_filter`).
 pub const DOOR_PREFIX: &str = "tenir-door-";
 /// Envoy's own headers, which the door drops from a caller's request and
 /// from every answer to a caller, whoever set them: Agent Substrate's router
@@ -1031,10 +1031,10 @@ fn bootstrap() -> Value {
 /// What bounds memory is the shedding, not the cap on connections. The
 /// pod's limit is 512 MiB. An idle caller's connection costs Envoy its TLS
 /// session and connection state: CI's job `door` measures it on Envoy
-/// 1.39.5 under the pod's limit, with one worker (run 48842766909): 2,047
+/// 1.39.5 under the pod's limit, with two workers (run 48856501895): 2,047
 /// idle TLS connections grew Envoy's heap by 25.5 MB, about 12.5 KB each,
-/// and the container's memory from 28 MiB to 55 MiB, 10 % of the limit,
-/// about 14 KB each. A busy
+/// and the container's memory from 30 MiB to 57 MiB, 11 % of the limit,
+/// about 13.6 KB each. A busy
 /// HTTP/2 connection may hold far more. What a caller has sent that Envoy's
 /// codec holds unread, over all of the connection's streams, is bounded by
 /// the connection's window, [`CONNECTION_WINDOW_BYTES`], whatever each
@@ -1885,14 +1885,17 @@ fn router_cluster(team: &Name) -> String {
 /// as before, one burst's idle connections would have left the next burst a
 /// fraction of it. So `max_connections` is 2 × [`WORKERS`] × the budget.
 ///
-/// CI's job `door` shows it on Envoy 1.39.5 with one worker (run
-/// 48842766909): 80 of claims' requests at once (budget 32), to an agent
-/// that answers after 4 s, got 32 answers and 48 refusals, each refusal
-/// within 63 ms, and the router held 32 at once. Claims then kept 51
-/// connections open, 32 that served and 19 made for requests that were
-/// refused, of a limit of 64 that never bound. A second burst of 32 on one
-/// HTTP/2 connection was served whole, held by the router at once, on the
-/// idle connections, with no new one made. A burst of 100 on one
+/// CI's job `door` shows it on Envoy 1.39.5 with two workers (run
+/// 48856501895): 80 of claims' requests at once (budget 32), each on a
+/// connection of its own, to an agent that answers after 4 s, got 32
+/// answers and 48 refusals, each refusal within 82 ms, and the router held
+/// 32 at once. Claims then kept 54 connections open, 32 that served and the
+/// rest made for requests that were refused, of a limit of 128 that never
+/// bound; how many are made only to refuse varies with timing from run to
+/// run. A second burst of 32 on one HTTP/2 connection was served whole and
+/// held by the router at once: its worker's idle connections of the flood
+/// took most of it, and the door made 7 new ones for the rest, since the
+/// other worker's idle connections are not its own. A burst of 100 on one
 /// connection to growth (budget 80) got 80 answers and 20 refusals. Every
 /// idle connection was closed within the idle time.
 ///
