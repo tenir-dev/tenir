@@ -6,11 +6,11 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use k8s_openapi::api::core::v1::Pod;
 use tenir_keeper::checks::platform::{
     ArgsRolled, Bindings, InitState, JobState, LiveObject, PlatformChecks, PodAddress, PolicyRead,
     PoolState, Probe, PullWait, RollState, Workload,
 };
-use k8s_openapi::api::core::v1::Pod;
 use tenir_keeper::checks::probe::waiting_to_pull;
 use tenir_keeper::execute::Checker;
 use tenir_keeper::plan::{Inputs, plan};
@@ -2023,7 +2023,9 @@ fn pod_of(
 const TENIR: &str = "ghcr.io/tenir-dev/tenir:0.3.0";
 
 fn envoy(packs: &Index) -> String {
-    packs.get("door").unwrap().images["envoy"].as_str().to_owned()
+    packs.get("door").unwrap().images["envoy"]
+        .as_str()
+        .to_owned()
 }
 
 /// A pod of the door whose containers wait as `waiting` says.
@@ -2233,7 +2235,11 @@ fn runs_pods(driver_waits: bool) -> Vec<Pod> {
         "triage-28f1-x",
         serde_json::json!({ "app.kubernetes.io/name": "triage" }),
         &[("task", "ghcr.io/acme/triage:1.2.0")],
-        &[("task", "ImagePullBackOff", "Back-off pulling image \"ghcr.io/acme/triage:1.2.0\"")],
+        &[(
+            "task",
+            "ImagePullBackOff",
+            "Back-off pulling image \"ghcr.io/acme/triage:1.2.0\"",
+        )],
     );
     let driver = pod_of(
         "session-driver-0",
@@ -2313,7 +2319,10 @@ fn the_kubelet_s_message_is_cut_and_scrubbed() {
         "pull from https://registry.example/v2/x?token=…&x=… failed: Authorization: Bearer …"
     );
     let digest = format!("ghcr.io/tenir-dev/tenir@sha256:{}", "a".repeat(64));
-    assert_eq!(kubelet_message(&format!("{digest}: not found")), format!("{digest}: not found"));
+    assert_eq!(
+        kubelet_message(&format!("{digest}: not found")),
+        format!("{digest}: not found")
+    );
     assert_eq!(
         kubelet_message(&format!("token {} refused", "Zx9".repeat(12))),
         "token … refused"

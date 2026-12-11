@@ -612,7 +612,8 @@ fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity()
     // The container the check reads is the key relay's, which runs Tenir's
     // image; Envoy's is not read.
     let template = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/door/templates/door.yaml"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packs/door/templates/door.yaml"),
     )
     .unwrap();
     assert!(

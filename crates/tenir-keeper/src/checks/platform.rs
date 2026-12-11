@@ -583,11 +583,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
         Ok(if waits.is_empty() {
             PullRead::Clear
         } else {
-            PullRead::Waits(door_pull_wait_words(
-                namespace,
-                &secrets.join(", "),
-                &waits,
-            ))
+            PullRead::Waits(door_pull_wait_words(namespace, &secrets.join(", "), &waits))
         })
     }
 
@@ -603,7 +599,8 @@ impl<P: Probe + Sync> PlatformChecks<P> {
     ) -> Option<CheckRecord> {
         // A step without a pull check renders nothing and reads nothing.
         if !pack.checks.iter().any(|c| {
-            step.checks.contains(&c.id) && matches!(c.check, PlatformCheckKind::PullSecretMade { .. })
+            step.checks.contains(&c.id)
+                && matches!(c.check, PlatformCheckKind::PullSecretMade { .. })
         }) {
             return None;
         }
@@ -617,11 +614,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                 && let Ok(PullRead::Waits(words)) =
                     self.pull_read(namespace, service_account, container).await
             {
-                return Some(record(
-                    check.id.to_string(),
-                    CheckResult::Unknown,
-                    words,
-                ));
+                return Some(record(check.id.to_string(), CheckResult::Unknown, words));
             }
         }
         None
@@ -762,10 +755,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                 service_account,
                 container,
             } => (
-                match self
-                    .pull_read(namespace, service_account, container)
-                    .await
-                {
+                match self.pull_read(namespace, service_account, container).await {
                     Err(e) => record(name, Unknown, e),
                     Ok(PullRead::NoSecret) => record(
                         name,

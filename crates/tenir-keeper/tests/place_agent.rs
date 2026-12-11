@@ -1162,12 +1162,7 @@ impl tenir_keeper::execute::Checker for PullsStuck {
         Vec::new()
     }
 
-    async fn driver_pull_wait(
-        &self,
-        namespace: &str,
-        secret: &str,
-        image: &str,
-    ) -> Option<String> {
+    async fn driver_pull_wait(&self, namespace: &str, secret: &str, image: &str) -> Option<String> {
         self.asked.lock().unwrap().push(namespace.to_owned());
         self.stuck.iter().any(|n| n == namespace).then(|| {
             tenir_keeper::checks::platform::driver_pull_wait_words(

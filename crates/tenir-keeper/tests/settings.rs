@@ -2100,7 +2100,8 @@ impl Probe for Cluster {
         namespace: &str,
         account: &str,
     ) -> Result<Vec<String>, String> {
-        let named = (namespace, account) == ("tenir-door", "door") && self.pulls.lock().unwrap().secret;
+        let named =
+            (namespace, account) == ("tenir-door", "door") && self.pulls.lock().unwrap().secret;
         Ok(if named {
             vec!["acme-registry-pull".into()]
         } else {
@@ -2847,15 +2848,19 @@ async fn a_door_step_late_for_another_reason_names_the_pull_wait_in_its_evidence
         .map(|c| (c.name.as_str(), c.result, c.evidence.as_str()))
         .collect();
     assert!(
-        named.iter().any(|(name, result, evidence)| *name == "applied"
-            && *result == CheckResult::Failed
-            && evidence.contains("the application does not sync")),
+        named
+            .iter()
+            .any(|(name, result, evidence)| *name == "applied"
+                && *result == CheckResult::Failed
+                && evidence.contains("the application does not sync")),
         "{named:#?}"
     );
     assert!(
-        named.iter().any(|(name, result, evidence)| *name == "pull-secret"
-            && *result == CheckResult::Unknown
-            && format!("pull-secret: {evidence}") == door_waits()),
+        named
+            .iter()
+            .any(|(name, result, evidence)| *name == "pull-secret"
+                && *result == CheckResult::Unknown
+                && format!("pull-secret: {evidence}") == door_waits()),
         "{named:#?}"
     );
 }
