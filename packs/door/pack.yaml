@@ -79,7 +79,7 @@ checks:
   # itself once the Secret is there. Without a pull Secret it asks nothing.
   - id: pull-secret
     check:
-      pullSecretMade: { namespace: "{{ params.namespace }}", serviceAccount: door }
+      pullSecretMade: { namespace: "tenir-door", serviceAccount: door }
   # Every pod ready: Envoy serves its listeners. Readiness does not hang on an
   # issuer: cached keys still verify tokens while one cannot be reached.
   - id: ready
