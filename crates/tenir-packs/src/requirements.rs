@@ -223,6 +223,55 @@ pub fn platform_room<'a>(
     pool: Option<&PoolSize>,
     observed: &Observations,
 ) -> Finding {
+    let pool = match pool {
+        Some(size) => Pool::Charter(size),
+        None => Pool::Least,
+    };
+    summed(packs, there, pool, &[], observed)
+}
+
+/// The same sum for a plan, before its build opens: the rooms of the packs
+/// it installs, the worker pool as the plan sizes it, and `beside`, the
+/// pods it installs that no pack's `room` counts: the door's, and a session
+/// driver's for each team with an accepted agent
+/// ([`crate::sizing::agents_parts`]).
+pub fn planned_room<'a>(
+    packs: impl IntoIterator<Item = &'a Pack>,
+    there: &[&str],
+    pool: &PoolSize,
+    beside: &[Part],
+    observed: &Observations,
+) -> Finding {
+    summed(packs, there, Pool::Planned(pool), beside, observed)
+}
+
+/// Pods that the platform runs beside the packs' rooms and the worker
+/// pool, with what they request in all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    /// What they are, as the reason names them: `the door's 2 pods`.
+    pub what: String,
+    pub cpu_millis: u128,
+    pub memory_bytes: u128,
+}
+
+/// Where the worker pool that the room counts comes from.
+enum Pool<'p> {
+    /// From the charter's allocations, before any workload is accepted.
+    Charter(&'p PoolSize),
+    /// As a plan sizes it.
+    Planned(&'p PoolSize),
+    /// At its least, one worker for AX's canary.
+    Least,
+}
+
+fn summed<'a>(
+    packs: impl IntoIterator<Item = &'a Pack>,
+    there: &[&str],
+    pool: Pool<'_>,
+    beside: &[Part],
+    observed: &Observations,
+) -> Finding {
     let mut cpu_millis = 0;
     let mut memory_bytes = 0;
     let mut parts = Vec::new();
@@ -247,7 +296,10 @@ pub fn platform_room<'a>(
         }
     }
     let least = worker_pool([]);
-    let size = pool.unwrap_or(&least);
+    let size = match pool {
+        Pool::Charter(size) | Pool::Planned(size) => size,
+        Pool::Least => &least,
+    };
     let workers = u128::from(size.replicas);
     let (worker_cpu, worker_memory) = (size.cpu.millis(), size.memory.millis() / 1000);
     cpu_millis += workers * worker_cpu;
@@ -257,16 +309,32 @@ pub fn platform_room<'a>(
         cpu(workers * worker_cpu),
         memory(workers * worker_memory)
     );
-    parts.push(match pool {
-        Some(_) => format!(
-            "{spent} for the worker pool, {} worker{} of {} and {}, as the charter's allocations size it",
+    let workers = |by: &str| {
+        format!(
+            "{spent} for the worker pool, {} worker{} of {} and {}, as {by}",
             size.replicas,
             if size.replicas == 1 { "" } else { "s" },
             cpu(worker_cpu),
             memory(worker_memory)
-        ),
-        None => format!("{spent} for the worker pool at its least, one worker for AX's canary"),
+        )
+    };
+    parts.push(match pool {
+        Pool::Charter(_) => workers("the charter's allocations size it"),
+        Pool::Planned(_) => workers("the plan sizes it"),
+        Pool::Least => {
+            format!("{spent} for the worker pool at its least, one worker for AX's canary")
+        }
     });
+    for part in beside {
+        cpu_millis += part.cpu_millis;
+        memory_bytes += part.memory_bytes;
+        parts.push(format!(
+            "{} and {} for {}",
+            cpu(part.cpu_millis),
+            memory(part.memory_bytes),
+            part.what
+        ));
+    }
     if !sources.contains(&PLATFORM_SOURCE) {
         sources.push(PLATFORM_SOURCE);
     }
@@ -289,7 +357,7 @@ pub fn platform_room<'a>(
              agents with many small sessions need more workers",
         );
     }
-    if pool.is_none() {
+    if matches!(pool, Pool::Least) {
         reason.push_str(
             ". The charter's allocations add a worker for each run they allow at once: \
              give the charter with --charter to count them",

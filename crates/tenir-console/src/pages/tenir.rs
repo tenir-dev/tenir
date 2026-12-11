@@ -101,7 +101,9 @@ pub fn sentence(last: &Value, closed: &[Closed]) -> Sentence {
             field(last, "applied").chars().take(12).collect::<String>(),
             field(last, "why").trim_end_matches('.')
         ),
-        "awaitingSignIn" | "awaitingImages" => format!("Tenir waits: {}.", field(last, "why")),
+        "awaitingSignIn" | "awaitingImages" | "awaitingRoom" => {
+            format!("Tenir waits: {}.", field(last, "why"))
+        }
         "unnamed" => format!(
             "The Git host does not say yet who brought commit {} onto main, so Tenir asks again, and the cluster stays on {}.",
             field(last, "revision").chars().take(12).collect::<String>(),

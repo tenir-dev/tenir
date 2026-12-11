@@ -144,6 +144,77 @@ pub(crate) fn mebibytes(mib: u128) -> Quantity {
     Quantity::parse(&text).unwrap_or_else(|e| unreachable!("{text}: {e}"))
 }
 
+/// How many pods the door runs, and what each requests: Envoy's 100m and
+/// 128Mi and the key relay's 10m and 32Mi (`packs/door/templates/door.yaml`,
+/// which a test reads).
+pub const DOOR_PODS: u128 = 2;
+pub const DOOR_POD_CPU_MILLIS: u128 = 110;
+pub const DOOR_POD_MEMORY_MIB: u128 = 160;
+
+/// What the door and the teams' session drivers request, which no pack's
+/// `room` counts: the door's pods, and a session driver's two pods for each
+/// of `teams`, the teams with an accepted agent. The door counts only
+/// with a team.
+pub fn agents_parts<'a>(
+    teams: impl IntoIterator<Item = &'a tenir_record::Name>,
+) -> Vec<crate::requirements::Part> {
+    use crate::render::session_driver::{CPU_M, MEMORY_MI, REPLICAS};
+    const MIB: u128 = 1 << 20;
+    let pods = |n: u128, what: String, cpu: u128, mib: u128| crate::requirements::Part {
+        what: format!("{what}, {n} pods of {cpu}m and {mib}Mi"),
+        cpu_millis: n * cpu,
+        memory_bytes: n * mib * MIB,
+    };
+    let drivers: Vec<_> = teams
+        .into_iter()
+        .map(|team| {
+            pods(
+                u128::from(REPLICAS),
+                format!("{team}'s session driver"),
+                u128::from(CPU_M),
+                u128::from(MEMORY_MI),
+            )
+        })
+        .collect();
+    if drivers.is_empty() {
+        return drivers;
+    }
+    let mut parts = vec![pods(
+        DOOR_PODS,
+        "the door".to_owned(),
+        DOOR_POD_CPU_MILLIS,
+        DOOR_POD_MEMORY_MIB,
+    )];
+    parts.extend(drivers);
+    parts
+}
+
+/// The worker pool as a component's parameters size it, the pack's
+/// defaults for those not given: how many workers, and what each requests.
+/// Nothing when one cannot be read.
+pub fn pool_of(
+    component: &tenir_record::platform::Component,
+    pack: &crate::Pack,
+) -> Option<PoolSize> {
+    use tenir_record::platform::Parameter;
+    let value = |name: &str| match component.parameters.get(name) {
+        Some(Parameter::Text(text)) => Some(text.clone()),
+        Some(Parameter::Number(number)) => Some(number.to_string()),
+        Some(_) => None,
+        None => pack
+            .parameters
+            .iter()
+            .find(|p| p.name == name)
+            .and_then(|p| p.default.clone()),
+    };
+    Some(PoolSize {
+        replicas: value("size")?.parse().ok()?,
+        cpu: Quantity::parse(&value("workerCpu")?).ok()?,
+        memory: Quantity::parse(&value("workerMemory")?).ok()?,
+        estimated: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,5 +332,31 @@ mod tests {
     #[test]
     fn no_allocation_leaves_the_canary_s_worker() {
         assert_eq!(shown(&charter_pool([], None)), (1, "500m", "512Mi"));
+    }
+
+    /// The door's pods request what [`DOOR_POD_CPU_MILLIS`] and
+    /// [`DOOR_POD_MEMORY_MIB`] say, and there are [`DOOR_PODS`] of them.
+    #[test]
+    fn the_door_s_room_is_what_its_template_requests() {
+        let template = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../packs/door/templates/door.yaml"),
+        )
+        .unwrap();
+        let mut cpu = 0;
+        let mut mib = 0;
+        for line in template.lines() {
+            let Some(requests) = line.trim().strip_prefix("requests: { cpu: ") else {
+                continue;
+            };
+            let (c, rest) = requests.split_once("m, memory: ").unwrap();
+            cpu += c.parse::<u128>().unwrap();
+            mib += rest.trim_end_matches("Mi }").parse::<u128>().unwrap();
+        }
+        assert_eq!((cpu, mib), (DOOR_POD_CPU_MILLIS, DOOR_POD_MEMORY_MIB));
+        assert!(
+            template.contains(&format!("  replicas: {DOOR_PODS}\n")),
+            "the door's replicas"
+        );
     }
 }

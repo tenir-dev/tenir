@@ -105,6 +105,16 @@ pub enum Status {
         /// Which are missing, and how to copy them.
         why: String,
     },
+    /// The cluster has not the room for what the plan's build installs, so
+    /// the build does not open: the nodes' free CPU and memory, what the
+    /// plan counts, and the shortfall. The keeper reads the room again at
+    /// each tick, and opens the build once it is there.
+    AwaitingRoom {
+        /// The change that waits, such as `Build the platform on lab`.
+        change: String,
+        /// What was counted, and what the cluster has.
+        why: String,
+    },
     /// The Git host does not say yet who brought a commit onto main, so the
     /// gate has no verdict on it: the keeper asks again on the next tick,
     /// and the GitOps engine stays on the last commit that passed.

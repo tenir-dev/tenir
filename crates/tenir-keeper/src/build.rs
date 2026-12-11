@@ -227,9 +227,72 @@ where
         {
             return Ok(None);
         }
+        if let Some(waits) = self.room_waits(record, platform, &built).await {
+            return Ok(Some(waits));
+        }
         self.open_build(record, platform, &built, &plan.summary)
             .await
             .map(Some)
+    }
+
+    /// Whether the cluster has the room for what a build that serves agents
+    /// installs (design section 10, "Building the platform"): the sum that
+    /// `tenir preflight` judges, `platform/room`, of the packs' rooms and
+    /// the worker pool, here with the pool as the plan sizes it, the door's
+    /// pods and a session driver's two pods for each team with an accepted
+    /// agent. What is on the cluster already is left out, as preflight
+    /// leaves it out. The build does not open while the room is not there,
+    /// and the status says what was counted and what the cluster has. When
+    /// the room cannot be read, the build opens, as it did before. A build
+    /// without the door, of a platform of tasks alone, is not judged here:
+    /// preflight judges its room, as before.
+    async fn room_waits(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        built: &[Planned],
+    ) -> Option<Status> {
+        if !built.iter().any(|p| p.component.pack.as_str() == "door") {
+            return None;
+        }
+        let pool = built.iter().find_map(|p| {
+            let pack = self.packs.get(p.component.pack.as_str())?;
+            (pack.name.as_str() == "worker-pool")
+                .then(|| tenir_packs::sizing::pool_of(&p.component, pack))
+                .flatten()
+        })?;
+        let capacity = self.checker.capacity().await?;
+        let teams: BTreeSet<&Name> = record
+            .workloads
+            .iter()
+            .filter(|(_, dir)| crate::materialise::accepts_agent(dir))
+            .map(|(w, _)| &w.team)
+            .collect();
+        let there: Vec<&str> = platform
+            .components
+            .iter()
+            .filter(|c| !built.iter().any(|p| p.component.name == c.name))
+            .map(|c| c.pack.as_str())
+            .collect();
+        let finding = tenir_packs::planned_room(
+            built
+                .iter()
+                .filter_map(|p| self.packs.get(p.component.pack.as_str())),
+            &there,
+            &pool,
+            &tenir_packs::sizing::agents_parts(teams),
+            &tenir_packs::Observations {
+                capacity: Some(capacity),
+                ..tenir_packs::Observations::default()
+            },
+        );
+        (finding.status == tenir_packs::Status::NotMet).then(|| Status::AwaitingRoom {
+            change: format!("Build the platform on {}", self.cluster),
+            why: format!(
+                "the build does not open until the nodes have the room for what it installs: {}",
+                finding.reason
+            ),
+        })
     }
 
     /// Opens the build of `built` on `platform`, in one pull request.
