@@ -5,13 +5,26 @@
 //! `install`, and, when the person names a mirror, a check that the mirror
 //! holds every image this release runs. Onboarding copies nothing: copying
 //! into a mirror is the person's step, with `tenir copy-images` if they like.
-//! It reads as anyone, so it needs no credential of the person's; an image
-//! it cannot read from here is left for the cluster to pull with its own.
+//! It reads as anyone first, so it needs no credential of the person's. A
+//! mirror that asks for a sign-in is read on the cluster instead, as the
+//! keeper reads it: a Job of Tenir's image, which the cluster pulls from the
+//! mirror, reads the other images with the Secret the keeper reads the
+//! registry with, so no credential leaves the cluster.
+
+use std::path::Path;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tenir_oci::registry::{Access, CredentialSource, Probe};
+use tenir_oci::wrap::Endpoint;
 use tenir_packs::mirror;
 use tenir_record::values::{ImageRef, RegistryPath};
+
+use super::job::{self, End};
+
+/// How long the Job that reads the mirror may take, its image's pull
+/// included.
+const CHECK_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 /// What the step leaves for the step `install`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,8 +42,42 @@ pub struct Inputs<'a> {
     pub repository: &'a str,
     /// The mirror the charter names, which every pack image is pulled from.
     pub mirror: Option<&'a str>,
+    /// Where the mirror is read when this machine cannot read it.
+    pub cluster: Option<Cluster<'a>>,
     /// Says what it reads, as it goes.
-    pub say: &'a dyn Fn(&str),
+    pub say: &'a (dyn Fn(&str) + Sync),
+}
+
+/// The cluster, through the person's context, and what its Job reads the
+/// mirror with: what the keeper reads it with.
+pub struct Cluster<'a> {
+    pub context: &'a str,
+    pub kubeconfig: Option<&'a Path>,
+    /// The read Secret, else the push Secret, as the keeper takes them.
+    pub read_secret: &'a str,
+    /// The Secret kubelet pulls Tenir's image with, when the charter names
+    /// one.
+    pub pull_secret: Option<&'a str>,
+    /// Where the Job reaches a registry when not at its own name.
+    pub endpoints: &'a [Endpoint],
+}
+
+/// What `tenir held-images` found, as it prints it: how many images the
+/// registry holds, those it lacks, and those it could not be asked about.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Held {
+    pub there: usize,
+    #[serde(default)]
+    pub missing: Vec<String>,
+    #[serde(default)]
+    pub unread: Vec<Unread>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unread {
+    pub image: String,
+    pub why: String,
 }
 
 /// How the step ended, for the run.
@@ -150,7 +197,10 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<Ended> {
         match &found {
             Seen::There { .. } => {}
             Seen::Missing => missing.push(image.clone()),
-            Seen::Unread(why) => unread.push(format!("{image} ({why})")),
+            Seen::Unread(why) => unread.push(Unread {
+                image: image.clone(),
+                why: why.clone(),
+            }),
         }
         if *image == tenir {
             tenir_seen = found;
@@ -162,14 +212,170 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<Ended> {
         Seen::Unread(_) if tenir != published => Some(seen(&published).await),
         _ => None,
     };
-    Ok(ended(
-        &registry,
+    let tenir_image = pinned_in_mirror(&tenir, &tenir_seen, published_seen.as_ref());
+    let all = wanted.len();
+    if !missing.is_empty() || unread.is_empty() {
+        return Ok(ended(
+            &registry,
+            inputs.repository,
+            all,
+            &missing,
+            &[],
+            tenir_image,
+        ));
+    }
+    let Some(cluster) = &inputs.cluster else {
+        return Ok(ended(
+            &registry,
+            inputs.repository,
+            all,
+            &[],
+            &unread,
+            tenir_image,
+        ));
+    };
+    // The Job runs Tenir's own image, so its pod's pull reads that one.
+    let images: Vec<String> = unread
+        .into_iter()
+        .map(|unread| unread.image)
+        .filter(|image| *image != tenir)
+        .collect();
+    on_cluster(inputs, cluster, &registry, all, &images, tenir_image).await
+}
+
+/// Reads `images` in the mirror on the cluster, with a Job of Tenir's image
+/// as `tenir_image` names it in the mirror: a pod that cannot pull it is the
+/// first thing the step waits for.
+async fn on_cluster(
+    inputs: &Inputs<'_>,
+    cluster: &Cluster<'_>,
+    registry: &RegistryPath,
+    all: usize,
+    images: &[String],
+    tenir_image: String,
+) -> anyhow::Result<Ended> {
+    let say = inputs.say;
+    let secret = cluster.read_secret;
+    say(&format!(
+        "this machine may not read the mirror {registry}, so the cluster reads it: a Job of Tenir's image {tenir_image}, pulled from the mirror, reads {} images there with the Secret {secret}",
+        images.len()
+    ));
+    let mut args = vec![
+        "held-images".to_owned(),
+        "--registry-config".to_owned(),
+        job::CREDENTIAL_FILE.to_owned(),
+    ];
+    for endpoint in cluster.endpoints {
+        args.push("--endpoint".to_owned());
+        args.push(endpoint.to_string());
+    }
+    args.extend(images.iter().cloned());
+    let spec = job::Spec {
+        what: "images",
+        image: &tenir_image,
+        args,
+        secret,
+        pull_secret: cluster.pull_secret,
+        limit: CHECK_LIMIT,
+    };
+    let ran = job::run(
+        &spec,
+        cluster.kubeconfig,
+        cluster.context,
+        &|name, namespace| {
+            say(&format!("the Job {name} in {namespace} reads the mirror"));
+        },
+    )
+    .await?;
+    let (name, namespace) = (&ran.name, &ran.namespace);
+    let log = match ran.end {
+        End::NotPulled(why) => {
+            return Ok(Ended::Waits(format!(
+                "The cluster could not pull Tenir's own image {tenir_image} from the mirror {registry} for the Job {name} in {namespace}: {why}. If the mirror lacks it, copy the images this release runs there, with credentials of yours that may push to it, such as with `{}`. If it holds it, set the cluster's nodes up to pull from the mirror, or name the Secret they pull Tenir's image with in --pull-secret. Then run tenir onboard again",
+                copy_command(registry, inputs.repository)
+            )));
+        }
+        End::Ran {
+            succeeded: true,
+            log,
+        } => log,
+        End::Ran {
+            succeeded: false,
+            log,
+        } => anyhow::bail!(
+            "the Job {name} in {namespace} did not read the mirror {registry}{}: run tenir onboard again once it can",
+            job::tail(&log)
+                .map(|last| format!(", and its log ends: {last}"))
+                .unwrap_or_default()
+        ),
+    };
+    let Some(held) = log
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str::<Held>(line).ok())
+    else {
+        anyhow::bail!(
+            "the Job {name} in {namespace} said nothing of the mirror {registry}{}: run tenir onboard again",
+            job::tail(&log)
+                .map(|last| format!(", and its log ends: {last}"))
+                .unwrap_or_default()
+        );
+    };
+    Ok(checked(
+        registry,
         inputs.repository,
-        wanted.len(),
-        &missing,
-        &unread,
-        pinned_in_mirror(&tenir, &tenir_seen, published_seen.as_ref()),
+        all,
+        secret,
+        &held,
+        tenir_image,
     ))
+}
+
+/// The step's end, from what the Job found with `secret`.
+fn checked(
+    registry: &RegistryPath,
+    repository: &str,
+    all: usize,
+    secret: &str,
+    held: &Held,
+    tenir_image: String,
+) -> Ended {
+    if !held.missing.is_empty() {
+        return ended(registry, repository, all, &held.missing, &[], tenir_image);
+    }
+    if !held.unread.is_empty() {
+        return Ended::Waits(format!(
+            "The Secret {secret} could not read {} of the {all} images this release runs in the mirror {registry}, on the cluster: {}. The keeper reads the mirror with it, and waits for every image it cannot read, so give it credentials that may read the mirror, then run tenir onboard again",
+            held.unread.len(),
+            said(&held.unread)
+        ));
+    }
+    Ended::Done {
+        note: format!(
+            "all {all} images are in the mirror {registry}, as the cluster reads it with the Secret {secret}; {}",
+            tenir_said(&tenir_image)
+        ),
+        made: Made { tenir_image },
+    }
+}
+
+/// The command that copies the release's images into `registry`.
+fn copy_command(registry: &RegistryPath, repository: &str) -> String {
+    let from = if repository == mirror::TENIR_REPOSITORY {
+        String::new()
+    } else {
+        format!(" --image-repository {repository}")
+    };
+    format!("tenir copy-images --to {registry}{from}")
+}
+
+/// Images that could not be read, each with why.
+fn said(unread: &[Unread]) -> String {
+    unread
+        .iter()
+        .map(|unread| format!("{} ({})", unread.image, unread.why))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The step's end, from what the mirror holds.
@@ -178,19 +384,15 @@ fn ended(
     repository: &str,
     all: usize,
     missing: &[String],
-    unread: &[String],
+    unread: &[Unread],
     tenir_image: String,
 ) -> Ended {
     if !missing.is_empty() {
-        let from = if repository == mirror::TENIR_REPOSITORY {
-            String::new()
-        } else {
-            format!(" --image-repository {repository}")
-        };
         return Ended::Waits(format!(
-            "{} of {all} images this release runs are not in the mirror {registry}, which the charter has the cluster pull them from: {}. Copy them there, with credentials of yours that may push to it, such as with `tenir copy-images --to {registry}{from}`, then run tenir onboard again",
+            "{} of {all} images this release runs are not in the mirror {registry}, which the charter has the cluster pull them from: {}. Copy them there, with credentials of yours that may push to it, such as with `{}`, then run tenir onboard again",
             missing.len(),
-            missing.join(", ")
+            missing.join(", "),
+            copy_command(registry, repository)
         ));
     }
     let tenir = tenir_said(&tenir_image);
@@ -200,7 +402,7 @@ fn ended(
         format!(
             "{} of {all} images could not be read from here, which says nothing of the cluster, whose nodes pull them as they are set up to: {}; {tenir}",
             unread.len(),
-            unread.join(", ")
+            said(unread)
         )
     };
     Ended::Done {
@@ -238,13 +440,16 @@ mod tests {
     }
 
     #[test]
-    fn images_it_cannot_read_from_here_are_left_to_the_cluster() {
+    fn images_no_cluster_can_read_are_left_to_the_nodes() {
         let ended = ended(
             &mirror(),
             "registry.example.com/acme/builds/tenir",
             3,
             &[],
-            &["registry.example.com/acme/mirror/redis@sha256:1 (sign-in)".to_owned()],
+            &[Unread {
+                image: "registry.example.com/acme/mirror/redis@sha256:1".to_owned(),
+                why: "sign-in".to_owned(),
+            }],
             "registry.example.com/acme/mirror/tenir:0.8.2".to_owned(),
         );
         let Ended::Done { made, note } = ended else {
@@ -255,6 +460,100 @@ mod tests {
             "registry.example.com/acme/mirror/tenir:0.8.2"
         );
         assert!(note.contains("says nothing of the cluster"), "{note}");
+    }
+
+    const PINNED: &str = "registry.example.com/acme/mirror/tenir:0.8.3@sha256:1";
+
+    #[test]
+    fn a_mirror_the_cluster_finds_lacking_waits_for_the_person_s_copy() {
+        let held = Held {
+            there: 1,
+            missing: vec!["registry.example.com/acme/mirror/redis@sha256:2".to_owned()],
+            unread: Vec::new(),
+        };
+        let ended = checked(
+            &mirror(),
+            mirror::TENIR_REPOSITORY,
+            3,
+            "tenir-registry-read",
+            &held,
+            PINNED.to_owned(),
+        );
+        let Ended::Waits(why) = ended else {
+            panic!("{ended:?}")
+        };
+        assert!(why.starts_with("1 of 3 images"), "{why}");
+        assert!(
+            why.contains("`tenir copy-images --to registry.example.com/acme/mirror`"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_secret_that_cannot_read_the_mirror_waits_as_the_keeper_would() {
+        let held = Held {
+            there: 1,
+            missing: Vec::new(),
+            unread: vec![Unread {
+                image: "registry.example.com/acme/mirror/redis@sha256:2".to_owned(),
+                why: "Not authorized".to_owned(),
+            }],
+        };
+        let ended = checked(
+            &mirror(),
+            mirror::TENIR_REPOSITORY,
+            3,
+            "tenir-registry-read",
+            &held,
+            PINNED.to_owned(),
+        );
+        let Ended::Waits(why) = ended else {
+            panic!("{ended:?}")
+        };
+        assert!(
+            why.starts_with("The Secret tenir-registry-read could not read 1 of the 3 images"),
+            "{why}"
+        );
+        assert!(
+            why.contains("registry.example.com/acme/mirror/redis@sha256:2 (Not authorized)"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_mirror_the_cluster_reads_whole_is_done() {
+        let held = Held {
+            there: 2,
+            ..Held::default()
+        };
+        let ended = checked(
+            &mirror(),
+            mirror::TENIR_REPOSITORY,
+            3,
+            "tenir-registry-read",
+            &held,
+            PINNED.to_owned(),
+        );
+        let Ended::Done { made, note } = ended else {
+            panic!("{ended:?}")
+        };
+        assert_eq!(made.tenir_image, PINNED);
+        assert_eq!(
+            note,
+            format!(
+                "all 3 images are in the mirror registry.example.com/acme/mirror, as the cluster reads it with the Secret tenir-registry-read; Tenir's own is {PINNED}"
+            )
+        );
+    }
+
+    #[test]
+    fn what_held_images_prints_reads_back() {
+        let line = r#"{"there":20,"missing":["r/a@sha256:1"],"unread":[{"image":"r/b@sha256:2","why":"401"}]}"#;
+        let held: Held = serde_json::from_str(line).expect("held");
+        assert_eq!(held.there, 20);
+        assert_eq!(held.missing, ["r/a@sha256:1"]);
+        assert_eq!(held.unread[0].why, "401");
+        assert_eq!(serde_json::to_string(&held).expect("JSON"), line);
     }
 
     #[test]

@@ -69,7 +69,12 @@
 # Or --stand-ins, with which the test makes them itself in Docker, by
 # suite/onboard/stand-ins.sh: the kind cluster tenir-any-test, the registry
 # tenir-any-registry that takes a push only with credentials, and the S3
-# store tenir-any-s3, all taken down after the run.
+# store tenir-any-s3, all taken down after the run. With
+# TENIR_ANY_REGISTRY_PRIVATE=1, the registry takes a read only with
+# credentials too, as a private mirror does, and the nodes' kubelet signs in
+# to it: tenir onboard then reads the mirror on the cluster, with the Secret
+# the keeper reads it with. Atelet does not sign in, so such a run goes as
+# far as the step install.
 #
 #   --until <step>   ends once tenir onboard has done the step, and gives no
 #                    approval: the run passes when the step is done

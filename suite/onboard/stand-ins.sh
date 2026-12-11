@@ -14,7 +14,13 @@
 #                       Substrate's atelet pulls without credentials. The
 #                       registry's path is localhost:<port>/tenir here, and
 #                       the node's containerd reaches it by its name on the
-#                       network
+#                       network. With TENIR_ANY_REGISTRY_PRIVATE=1, a read
+#                       needs the credentials too, as a private registry's
+#                       does, such as an Artifact Registry repository, and
+#                       the node's kubelet signs in with them through a
+#                       credential provider; atelet does not, since the
+#                       charter names no provider, so a run with it goes as
+#                       far as the step install
 #   tenir-any-s3        an S3-compatible store (RustFS) with one bucket,
 #                       which the cluster reaches by its name on the network
 #
@@ -50,6 +56,7 @@
 # mode 600. In the environment, optionally:
 #   TENIR_ANY_REGISTRY_PORT   the registry's port on this machine [5021]
 #   TENIR_ANY_S3_PORT         the store's port on this machine [9021]
+#   TENIR_ANY_REGISTRY_PRIVATE  1 for a registry that anyone may not read
 set -euo pipefail
 
 cluster=tenir-any-test
@@ -328,10 +335,11 @@ cluster_up() {
 secret() { openssl rand -hex 16; }
 
 up() {
-  local dir=$1 node
+  local dir=$1 node private=${TENIR_ANY_REGISTRY_PRIVATE:-} reads
+  [[ -z ${private} || ${private} == 1 ]] || die "TENIR_ANY_REGISTRY_PRIVATE is 1 or empty, not ${private}"
   mkdir -p "${dir}" && chmod 700 "${dir}"
   dir=$(cd "${dir}" && pwd)
-  check_tools kubectl curl openssl
+  if [[ -n ${private} ]]; then check_tools kubectl curl openssl python3; else check_tools kubectl curl openssl; fi
   for name in "${registry}" "${store}" "${s3}"; do
     free_name container "${name}" || die "a container ${name} is there already: suite/onboard/stand-ins.sh down removes it"
   done
@@ -354,6 +362,16 @@ up() {
   # Pulls of /v2/'s manifests and blobs need no credentials; a write does,
   # and so does /v2/ itself, so that a client with credentials learns from
   # its first call to send them, and one without them goes on unsigned.
+  # In a private registry every call needs them.
+  if [[ -n ${private} ]]; then
+    reads="auth_basic \"${registry}\";
+    auth_basic_user_file /etc/nginx/htpasswd;"
+  else
+    reads="limit_except GET HEAD {
+      auth_basic \"${registry}\";
+      auth_basic_user_file /etc/nginx/htpasswd;
+    }"
+  fi
   cat >"${files}/nginx.conf" <<EOF
 server {
   listen 5000;
@@ -369,19 +387,23 @@ server {
     proxy_pass http://${store}:5000;
   }
   location /v2/ {
-    limit_except GET HEAD {
-      auth_basic "${registry}";
-      auth_basic_user_file /etc/nginx/htpasswd;
-    }
+    ${reads}
     proxy_pass http://${store}:5000;
   }
 }
 EOF
-  kind_config >"${files}/kind.yaml"
+  if [[ -n ${private} ]]; then
+    rm -rf "${files}/node-credentials"
+    node_credentials "${files}/node-credentials" "localhost:${registry_port}/tenir" "${dir}/registry-auth.json"
+    say "each node's kubelet signs in to localhost:${registry_port}: ${provider_config}, and ${provider} in ${provider_bins}"
+    kind_config "${files}/node-credentials" >"${files}/kind.yaml"
+  else
+    kind_config >"${files}/kind.yaml"
+  fi
 
   say "the Docker network ${network}"
   docker network create "${network}" >/dev/null
-  say "the registry ${registry} on localhost:${registry_port}, with credentials to push"
+  say "the registry ${registry} on localhost:${registry_port}, with credentials to push${private:+ and to read}"
   docker run -d --name "${store}" --network "${network}" --restart unless-stopped "${registry_image}" >/dev/null
   docker create --name "${registry}" --network "${network}" --restart unless-stopped \
     -p "127.0.0.1:${registry_port}:5000" "${nginx_image}" >/dev/null
