@@ -255,7 +255,7 @@ fn init_states(pods: &[Pod], container: &str) -> Vec<InitState> {
 /// with `ErrImagePull` or `ImagePullBackOff`: pods that ended or are being
 /// deleted are left out. The image is the one the pod's spec names, which
 /// the renderer wrote; the kubelet's message is kept as it is.
-pub(crate) fn pull_waits(pods: &[Pod]) -> Vec<PullWait> {
+pub fn waiting_to_pull(pods: &[Pod]) -> Vec<PullWait> {
     let mut out = Vec::new();
     for pod in pods
         .iter()
@@ -1014,7 +1014,7 @@ impl Probe for KubeProbe {
             .list_in::<Pod>(namespace, &params)
             .await
             .map_err(text)?;
-        Ok(pull_waits(&pods.items))
+        Ok(waiting_to_pull(&pods.items))
     }
 
     async fn bundle_changed(&self, signer: &str) -> Result<Option<jiff::Timestamp>, String> {
@@ -1366,6 +1366,129 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    /// A pod of the door, from its status as Kubernetes gives it.
+    fn pod(name: &str, phase: &str, extra: Value) -> Pod {
+        let mut pod = json!({
+            "metadata": { "name": name },
+            "spec": {
+                "initContainers": [{ "name": "wait-for-keys", "image": "ghcr.io/tenir-dev/tenir:0.8.2@sha256:aaaa" }],
+                "containers": [
+                    { "name": "envoy", "image": "ghcr.io/agent-substrate/substrate/envoy-dataplane:v1.0.1" },
+                    { "name": "key-relay", "image": "ghcr.io/tenir-dev/tenir:0.8.2@sha256:aaaa" },
+                ],
+            },
+            "status": { "phase": phase },
+        });
+        merge(&mut pod, extra);
+        serde_json::from_value(pod).unwrap()
+    }
+
+    fn merge(into: &mut Value, from: Value) {
+        match (into, from) {
+            (Value::Object(into), Value::Object(from)) => {
+                for (k, v) in from {
+                    merge(into.entry(k).or_insert(Value::Null), v);
+                }
+            }
+            (into, from) => *into = from,
+        }
+    }
+
+    fn waiting(name: &str, reason: &str, message: &str) -> Value {
+        json!({
+            "name": name,
+            "image": "status-image",
+            "imageID": "",
+            "ready": false,
+            "restartCount": 0,
+            "state": { "waiting": { "reason": reason, "message": message } },
+        })
+    }
+
+    fn running(name: &str) -> Value {
+        json!({
+            "name": name,
+            "image": "status-image",
+            "imageID": "",
+            "ready": true,
+            "restartCount": 0,
+            "state": { "running": {} },
+        })
+    }
+
+    /// Only the two reasons of a pull count, in init containers too; pods
+    /// that ended or are being deleted are left out; the image is the one
+    /// the spec names, and the kubelet's message is kept.
+    #[test]
+    fn the_containers_that_wait_to_pull_are_read_from_the_pods() {
+        let pods = vec![
+            pod(
+                "door-a",
+                "Pending",
+                json!({ "status": { "containerStatuses": [
+                    running("envoy"),
+                    waiting("key-relay", "ImagePullBackOff", "Back-off pulling image"),
+                ] } }),
+            ),
+            pod(
+                "door-b",
+                "Pending",
+                json!({ "status": { "initContainerStatuses": [
+                    waiting("wait-for-keys", "ErrImagePull", "401 Unauthorized"),
+                ] } }),
+            ),
+            // Waits for another reason.
+            pod(
+                "door-c",
+                "Pending",
+                json!({ "status": { "containerStatuses": [
+                    waiting("key-relay", "CrashLoopBackOff", "back-off 5m0s"),
+                    waiting("envoy", "CreateContainerConfigError", "secret not found"),
+                ] } }),
+            ),
+            // Ended.
+            pod(
+                "door-d",
+                "Failed",
+                json!({ "status": { "containerStatuses": [
+                    waiting("key-relay", "ErrImagePull", "not found"),
+                ] } }),
+            ),
+            // Being deleted.
+            pod(
+                "door-e",
+                "Pending",
+                json!({
+                    "metadata": { "deletionTimestamp": "2026-12-11T10:00:00Z" },
+                    "status": { "containerStatuses": [
+                        waiting("key-relay", "ErrImagePull", "not found"),
+                    ] },
+                }),
+            ),
+            // No status yet.
+            serde_json::from_value(json!({ "metadata": { "name": "door-f" } })).unwrap(),
+        ];
+        assert_eq!(
+            waiting_to_pull(&pods),
+            vec![
+                PullWait {
+                    pod: "door-a".into(),
+                    container: "key-relay".into(),
+                    image: "ghcr.io/tenir-dev/tenir:0.8.2@sha256:aaaa".into(),
+                    reason: "ImagePullBackOff".into(),
+                    message: "Back-off pulling image".into(),
+                },
+                PullWait {
+                    pod: "door-b".into(),
+                    container: "wait-for-keys".into(),
+                    image: "ghcr.io/tenir-dev/tenir:0.8.2@sha256:aaaa".into(),
+                    reason: "ErrImagePull".into(),
+                    message: "401 Unauthorized".into(),
+                },
+            ]
+        );
+    }
 
     /// A CA certificate for the issuer test: nothing is signed with it,
     /// since the test's issuer never answers TLS.

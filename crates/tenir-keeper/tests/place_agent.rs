@@ -1162,17 +1162,23 @@ impl tenir_keeper::execute::Checker for PullsStuck {
         Vec::new()
     }
 
-    async fn pull_wait(&self, namespace: &str, secret: &str) -> Option<String> {
+    async fn driver_pull_wait(
+        &self,
+        namespace: &str,
+        secret: &str,
+        image: &str,
+    ) -> Option<String> {
         self.asked.lock().unwrap().push(namespace.to_owned());
         self.stuck.iter().any(|n| n == namespace).then(|| {
-            tenir_keeper::checks::platform::pull_secret_words(
+            tenir_keeper::checks::platform::driver_pull_wait_words(
                 namespace,
                 secret,
                 &[tenir_keeper::checks::platform::PullWait {
                     pod: "session-driver-0".into(),
-                    container: "driver".into(),
-                    image: KEEPER_IMAGE.into(),
+                    container: "session-driver".into(),
+                    image: image.into(),
                     reason: "ErrImagePull".into(),
+                    message: "401 Unauthorized".into(),
                 }],
             )
         })
@@ -1232,14 +1238,20 @@ async fn a_pull_secret_missing_in_a_team_s_runs_namespace_is_said_in_its_agents_
             .unwrap_or_else(|| panic!("{agent}: {said:#?}"));
         assert_eq!(
             words,
-            "its team's session driver cannot pull the image in namespace tenir-runs-growth: session-driver-0 (driver, ghcr.io/tenir-dev/tenir:0.8.2: ErrImagePull). The charter's registry.pullSecret names the Secret acme-registry-pull: the user makes it in namespace tenir-runs-growth, and Tenir writes none; the pull is retried by itself once it is there"
+            "its team's session driver waits until its pods can pull Tenir's image: pod session-driver-0 (session-driver) in namespace tenir-runs-growth cannot pull ghcr.io/tenir-dev/tenir:0.8.2: 401 Unauthorized. The charter's registry.pullSecret names the Secret acme-registry-pull: if it is not in namespace tenir-runs-growth, the user makes it there (Tenir writes none); the pull is retried by itself"
         );
     }
     assert!(!said.contains_key(&workload("claims/intake")), "{said:#?}");
-    // One look for each team, not for each agent.
-    let mut asked = asked;
-    asked.dedup();
-    assert!(asked.contains(&"tenir-runs-claims".to_owned()), "{asked:?}");
+    // One look for each team, not for each agent, in each of the two ticks.
+    assert_eq!(
+        asked,
+        [
+            "tenir-runs-claims",
+            "tenir-runs-growth",
+            "tenir-runs-claims",
+            "tenir-runs-growth"
+        ],
+    );
 }
 
 #[tokio::test]

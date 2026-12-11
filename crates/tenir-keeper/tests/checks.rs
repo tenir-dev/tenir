@@ -10,6 +10,8 @@ use tenir_keeper::checks::platform::{
     ArgsRolled, Bindings, InitState, JobState, LiveObject, PlatformChecks, PodAddress, PolicyRead,
     PoolState, Probe, PullWait, RollState, Workload,
 };
+use k8s_openapi::api::core::v1::Pod;
+use tenir_keeper::checks::probe::waiting_to_pull;
 use tenir_keeper::execute::Checker;
 use tenir_keeper::plan::{Inputs, plan};
 use tenir_packs::Index;
@@ -107,8 +109,11 @@ struct Fake {
     pods: Vec<DoorPod>,
     /// The pull Secrets that ServiceAccounts name, by namespace and account.
     pull_secrets: BTreeMap<(String, String), Vec<String>>,
-    /// The pods that wait to pull their image, by namespace.
-    pull_waits: BTreeMap<String, Vec<PullWait>>,
+    /// The pods of a namespace as Kubernetes gives them, read for their
+    /// pulls by the probe's own reading, after the label selector.
+    namespace_pods: BTreeMap<String, Vec<Pod>>,
+    /// The label selectors the pods were listed with.
+    listed: Mutex<Vec<(String, Option<String>)>>,
     asked: Mutex<Vec<String>>,
 }
 
@@ -220,7 +225,8 @@ impl Fake {
             egress_started: None,
             pods: Vec::new(),
             pull_secrets: BTreeMap::new(),
-            pull_waits: BTreeMap::new(),
+            namespace_pods: BTreeMap::new(),
+            listed: Mutex::new(Vec::new()),
             asked: Mutex::new(Vec::new()),
         }
     }
@@ -312,8 +318,33 @@ impl Probe for Fake {
             .cloned()
             .unwrap_or_default())
     }
-    async fn pull_waits(&self, namespace: &str) -> Result<Vec<PullWait>, String> {
-        Ok(self.pull_waits.get(namespace).cloned().unwrap_or_default())
+    async fn pull_waits(
+        &self,
+        namespace: &str,
+        selector: Option<&str>,
+    ) -> Result<Vec<PullWait>, String> {
+        self.listed
+            .lock()
+            .unwrap()
+            .push((namespace.to_owned(), selector.map(str::to_owned)));
+        let pods: Vec<Pod> = self
+            .namespace_pods
+            .get(namespace)
+            .into_iter()
+            .flatten()
+            .filter(|pod| {
+                selector.is_none_or(|selector| {
+                    let (key, value) = selector.split_once('=').unwrap();
+                    pod.metadata
+                        .labels
+                        .as_ref()
+                        .and_then(|l| l.get(key))
+                        .is_some_and(|v| v == value)
+                })
+            })
+            .cloned()
+            .collect();
+        Ok(waiting_to_pull(&pods))
     }
     async fn trust_bundles(&self, _: &str) -> Result<usize, String> {
         Ok(1)
@@ -1955,28 +1986,89 @@ async fn door_install(packs: &Index, record: &Snapshot, fake: Fake) -> Vec<Check
     checks(fake).check(&lab(), component, pack, step).await
 }
 
-fn waiting_to_pull() -> PullWait {
-    PullWait {
-        pod: "door-7d9f-a".into(),
-        container: "relay".into(),
-        image: "ghcr.io/tenir-dev/tenir:0.3.0".into(),
-        reason: "ImagePullBackOff".into(),
-    }
+/// The kubelet's message for a pull that the registry refused.
+const UNAUTHORIZED: &str = "failed to pull and unpack image \"ghcr.io/tenir-dev/tenir:0.3.0\": failed to resolve reference \"ghcr.io/tenir-dev/tenir:0.3.0\": failed to authorize: failed to fetch oauth token: unexpected status from GET request to https://robot:s3cr3t@ghcr.io/token?scope=repository%3Atenir%3Apull&service=ghcr.io: 401 Unauthorized";
+
+/// A pod as Kubernetes gives it, with `labels`, its containers by name and
+/// image, and the statuses of those that wait, by name, reason and message.
+fn pod_of(
+    name: &str,
+    labels: serde_json::Value,
+    containers: &[(&str, &str)],
+    waiting: &[(&str, &str, &str)],
+) -> Pod {
+    let statuses: Vec<serde_json::Value> = containers
+        .iter()
+        .map(|(container, image)| {
+            let state = match waiting.iter().find(|(c, _, _)| c == container) {
+                Some((_, reason, message)) => {
+                    serde_json::json!({ "waiting": { "reason": reason, "message": message } })
+                }
+                None => serde_json::json!({ "running": {} }),
+            };
+            serde_json::json!({
+                "name": container, "image": image, "imageID": "",
+                "ready": state.get("running").is_some(), "restartCount": 0, "state": state,
+            })
+        })
+        .collect();
+    serde_json::from_value(serde_json::json!({
+        "metadata": { "name": name, "labels": labels },
+        "spec": { "containers": containers.iter().map(|(c, i)| serde_json::json!({ "name": c, "image": i })).collect::<Vec<_>>() },
+        "status": { "phase": "Pending", "containerStatuses": statuses },
+    }))
+    .unwrap()
 }
 
-#[tokio::test]
-async fn a_pull_secret_the_user_has_not_made_in_the_door_s_namespace_is_said_and_waited_for() {
-    let packs = Index::builtin().unwrap();
-    let (record, mut fake) = with_a_door(&packs);
+const TENIR: &str = "ghcr.io/tenir-dev/tenir:0.3.0";
+
+fn envoy(packs: &Index) -> String {
+    packs.get("door").unwrap().images["envoy"].as_str().to_owned()
+}
+
+/// A pod of the door whose containers wait as `waiting` says.
+fn door_pod(packs: &Index, name: &str, waiting: &[(&str, &str, &str)]) -> Pod {
+    let envoy = envoy(packs);
+    pod_of(
+        name,
+        serde_json::json!({ "app.kubernetes.io/name": "door" }),
+        &[("envoy", envoy.as_str()), ("key-relay", TENIR)],
+        waiting,
+    )
+}
+
+/// The door's account names the charter's pull Secret, and `pods` run in
+/// its namespace.
+fn door_with_pods(packs: &Index, pods: Vec<Pod>) -> (Snapshot, Fake) {
+    let (record, mut fake) = with_a_door(packs);
     fake.pull_secrets.insert(
         ("tenir-door".into(), "door".into()),
         vec!["acme-registry-pull".into()],
     );
-    fake.pull_waits
-        .insert("tenir-door".into(), vec![waiting_to_pull()]);
+    fake.namespace_pods.insert("tenir-door".into(), pods);
+    (record, fake)
+}
+
+/// What an operator reads while the door's relay cannot pull: the pod, the
+/// image, the kubelet's message scrubbed of the URL's credentials and the
+/// query's values, the Secret the charter names, and that the user makes
+/// it only if it is not there.
+const DOOR_WAITS: &str = "waits until no pod of tenir-door waits to pull Tenir's image: pod door-7d9f-a (key-relay) in namespace tenir-door cannot pull ghcr.io/tenir-dev/tenir:0.3.0: failed to pull and unpack image \"ghcr.io/tenir-dev/tenir:0.3.0\": failed to resolve reference \"ghcr.io/tenir-dev/tenir:0.3.0\": failed to authorize: failed to fetch oauth token: unexpected status from GET request to https://ghcr.io/token?scope=…&service=… 401 Unauthorized. The charter's registry.pullSecret names the Secret acme-registry-pull: if it is not in namespace tenir-door, the user makes it there (Tenir writes none); the pull is retried by itself";
+
+#[tokio::test]
+async fn a_pull_secret_the_user_has_not_made_in_the_door_s_namespace_is_said_and_waited_for() {
+    let packs = Index::builtin().unwrap();
+    let (record, fake) = door_with_pods(
+        &packs,
+        vec![door_pod(
+            &packs,
+            "door-7d9f-a",
+            &[("key-relay", "ErrImagePull", UNAUTHORIZED)],
+        )],
+    );
     let row = door_install(&packs, &record, fake).await;
     // The check comes before `ready`, and what comes after it is not asked
-    // while the user has yet to make the Secret.
+    // while the pull waits.
     assert_eq!(row.len(), 1, "{row:#?}");
     assert_eq!(row[0].name, "pull-secret");
     assert_eq!(
@@ -1984,21 +2076,111 @@ async fn a_pull_secret_the_user_has_not_made_in_the_door_s_namespace_is_said_and
         CheckResult::Unknown,
         "a wait, not a failure of the step"
     );
+    assert_eq!(row[0].evidence, DOOR_WAITS);
+}
+
+/// The same wait, asked while the GitOps engine does not yet report the
+/// step applied: the record the keeper makes the step's status with.
+#[tokio::test]
+async fn the_door_s_pull_wait_is_found_before_the_step_is_applied() {
+    let packs = Index::builtin().unwrap();
+    let (record, fake) = door_with_pods(
+        &packs,
+        vec![door_pod(
+            &packs,
+            "door-7d9f-a",
+            &[("key-relay", "ErrImagePull", UNAUTHORIZED)],
+        )],
+    );
+    let component = record.platforms[&lab()].component("door").unwrap();
+    let pack = packs.get("door").unwrap();
+    let step = pack.steps.install.first().unwrap();
+    let wait = checks(fake)
+        .step_pull_wait(&lab(), component, pack, step)
+        .await
+        .expect("a wait");
+    assert_eq!(
+        (wait.name.as_str(), wait.result, wait.evidence.as_str()),
+        ("pull-secret", CheckResult::Unknown, DOOR_WAITS)
+    );
+}
+
+/// An upgrade of the door: the old pods still serve, a new one cannot pull
+/// the new release's image. The same words, the same wait.
+#[tokio::test]
+async fn an_upgrade_s_new_door_pod_that_cannot_pull_is_said_while_old_pods_serve() {
+    let packs = Index::builtin().unwrap();
+    let (record, fake) = door_with_pods(
+        &packs,
+        vec![
+            door_pod(&packs, "door-5c8d-a", &[]),
+            door_pod(&packs, "door-5c8d-b", &[]),
+            door_pod(
+                &packs,
+                "door-7d9f-a",
+                &[("key-relay", "ErrImagePull", UNAUTHORIZED)],
+            ),
+        ],
+    );
+    let component = record.platforms[&lab()].component("door").unwrap();
+    let pack = packs.get("door").unwrap();
+    let step = pack
+        .steps
+        .upgrade
+        .iter()
+        .find(|s| s.id.as_str() == "door")
+        .unwrap();
+    let checker = checks(fake);
+    let wait = checker
+        .step_pull_wait(&lab(), component, pack, step)
+        .await
+        .expect("a wait");
+    assert_eq!(wait.evidence, DOOR_WAITS);
+    let row = checker.check(&lab(), component, pack, step).await;
+    assert_eq!(
+        row.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        ["pull-secret"]
+    );
+    assert_eq!(row[0].evidence, DOOR_WAITS);
+}
+
+/// Envoy's image comes from where the release pins it, or the charter's
+/// mirror: a door pod whose Envoy cannot pull is no wait for the user's
+/// pull Secret, and is left to `ready` and the engine's words.
+#[tokio::test]
+async fn a_door_pod_whose_envoy_cannot_pull_says_nothing_of_the_pull_secret() {
+    let packs = Index::builtin().unwrap();
+    let (record, fake) = door_with_pods(
+        &packs,
+        vec![door_pod(
+            &packs,
+            "door-7d9f-a",
+            &[("envoy", "ImagePullBackOff", "Back-off pulling image")],
+        )],
+    );
+    let component = record.platforms[&lab()].component("door").unwrap();
+    let pack = packs.get("door").unwrap();
+    let step = pack.steps.install.first().unwrap();
+    let checker = checks(fake);
+    assert_eq!(
+        checker.step_pull_wait(&lab(), component, pack, step).await,
+        None
+    );
+    let row = checker.check(&lab(), component, pack, step).await;
+    assert_eq!(row[0].name, "pull-secret");
+    assert_eq!(row[0].result, CheckResult::Passed, "{}", row[0].evidence);
     assert_eq!(
         row[0].evidence,
-        "cannot pull the image in namespace tenir-door: door-7d9f-a (relay, ghcr.io/tenir-dev/tenir:0.3.0: ImagePullBackOff). The charter's registry.pullSecret names the Secret acme-registry-pull: the user makes it in namespace tenir-door, and Tenir writes none; the pull is retried by itself once it is there"
+        "no key-relay container of tenir-door waits to pull its image"
     );
+    assert_eq!(row.len(), 5, "the other checks are asked: {row:#?}");
 }
 
 #[tokio::test]
 async fn once_the_user_has_made_the_pull_secret_the_door_s_install_goes_on() {
     let packs = Index::builtin().unwrap();
-    let (record, mut fake) = with_a_door(&packs);
-    fake.pull_secrets.insert(
-        ("tenir-door".into(), "door".into()),
-        vec!["acme-registry-pull".into()],
-    );
     // The kubelet retried the pull: no pod waits to pull any more.
+    let (record, fake) = door_with_pods(&packs, vec![door_pod(&packs, "door-7d9f-a", &[])]);
     let row = door_install(&packs, &record, fake).await;
     let names: Vec<&str> = row.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(
@@ -2008,16 +2190,136 @@ async fn once_the_user_has_made_the_pull_secret_the_door_s_install_goes_on() {
     assert_eq!(failing(&row), Vec::<(String, String)>::new());
 }
 
+/// Without a pull Secret in the charter, the check reads the door's account
+/// and lists no pods.
 #[tokio::test]
-async fn with_no_pull_secret_in_the_charter_the_door_asks_nothing_of_the_cluster() {
+async fn with_no_pull_secret_in_the_charter_the_door_lists_no_pods() {
     let packs = Index::builtin().unwrap();
     let (record, mut fake) = with_a_door(&packs);
     // Pods that wait for another reason are no pull Secret's wait.
-    fake.pull_waits
-        .insert("tenir-door".into(), vec![waiting_to_pull()]);
-    let row = door_install(&packs, &record, fake).await;
+    fake.namespace_pods.insert(
+        "tenir-door".into(),
+        vec![door_pod(
+            &packs,
+            "door-7d9f-a",
+            &[("key-relay", "ErrImagePull", "not found")],
+        )],
+    );
+    let checker = checks(fake);
+    let platform = &record.platforms[&lab()];
+    let component = platform.component("door").unwrap();
+    let pack = packs.get("door").unwrap();
+    let step = pack.steps.install.first().unwrap();
+    let row = checker.check(&lab(), component, pack, step).await;
     assert_eq!(row[0].name, "pull-secret");
     assert_eq!(row[0].result, CheckResult::Passed, "{}", row[0].evidence);
     assert_eq!(row[0].evidence, "tenir-door/door names no pull Secret");
     assert_eq!(row.len(), 5, "{row:#?}");
+    assert_eq!(
+        checker.step_pull_wait(&lab(), component, pack, step).await,
+        None
+    );
+    assert!(
+        checker.probe.listed.lock().unwrap().is_empty(),
+        "no pod is listed"
+    );
+}
+
+/// A team's runs namespace: the session driver's pod, by its label, and a
+/// task's pod of the team, which runs its owner's image.
+fn runs_pods(driver_waits: bool) -> Vec<Pod> {
+    use tenir_packs::render::session_driver::{NAME, POD_LABEL};
+    let task = pod_of(
+        "triage-28f1-x",
+        serde_json::json!({ "app.kubernetes.io/name": "triage" }),
+        &[("task", "ghcr.io/acme/triage:1.2.0")],
+        &[("task", "ImagePullBackOff", "Back-off pulling image \"ghcr.io/acme/triage:1.2.0\"")],
+    );
+    let driver = pod_of(
+        "session-driver-0",
+        serde_json::json!({ POD_LABEL: NAME }),
+        &[(NAME, TENIR)],
+        if driver_waits {
+            &[(NAME, "ErrImagePull", "manifest unknown")]
+        } else {
+            &[]
+        },
+    );
+    vec![task, driver]
+}
+
+/// A task's pod that cannot pull its owner's image says nothing in an
+/// agent's status: only the driver's pods, and Tenir's image, are read.
+#[tokio::test]
+async fn a_task_s_pod_that_cannot_pull_is_not_said_as_the_session_driver_s() {
+    let packs = Index::builtin().unwrap();
+    let mut fake = Fake::healthy(&packs);
+    fake.namespace_pods
+        .insert("tenir-runs-growth".into(), runs_pods(false));
+    let checker = checks(fake);
+    assert_eq!(
+        checker
+            .driver_pull_wait("tenir-runs-growth", "acme-registry-pull", TENIR)
+            .await,
+        None
+    );
+    assert_eq!(
+        *checker.probe.listed.lock().unwrap(),
+        [(
+            "tenir-runs-growth".to_owned(),
+            Some("app.kubernetes.io/name=session-driver".to_owned())
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_session_driver_that_cannot_pull_tenir_s_image_is_said() {
+    let packs = Index::builtin().unwrap();
+    let mut fake = Fake::healthy(&packs);
+    fake.namespace_pods
+        .insert("tenir-runs-growth".into(), runs_pods(true));
+    let checker = checks(fake);
+    assert_eq!(
+        checker
+            .driver_pull_wait("tenir-runs-growth", "acme-registry-pull", TENIR)
+            .await
+            .as_deref(),
+        Some(
+            "its team's session driver waits until its pods can pull Tenir's image: pod session-driver-0 (session-driver) in namespace tenir-runs-growth cannot pull ghcr.io/tenir-dev/tenir:0.3.0: manifest unknown. The charter's registry.pullSecret names the Secret acme-registry-pull: if it is not in namespace tenir-runs-growth, the user makes it there (Tenir writes none); the pull is retried by itself"
+        )
+    );
+    // A driver rendered with another image than Tenir's is not said.
+    assert_eq!(
+        checker
+            .driver_pull_wait(
+                "tenir-runs-growth",
+                "acme-registry-pull",
+                "ghcr.io/tenir-dev/tenir:0.4.0"
+            )
+            .await,
+        None
+    );
+}
+
+/// The kubelet's message is cut, kept on one line, and nothing in it that
+/// could carry a credential is said.
+#[test]
+fn the_kubelet_s_message_is_cut_and_scrubbed() {
+    use tenir_keeper::checks::platform::kubelet_message;
+    assert_eq!(
+        kubelet_message(
+            "pull from https://user:p4ss@registry.example/v2/x?token=abc&x=1 failed:\n Authorization: Bearer eyJhbGciOi.payload.sig"
+        ),
+        "pull from https://registry.example/v2/x?token=…&x=… failed: Authorization: Bearer …"
+    );
+    let digest = format!("ghcr.io/tenir-dev/tenir@sha256:{}", "a".repeat(64));
+    assert_eq!(kubelet_message(&format!("{digest}: not found")), format!("{digest}: not found"));
+    assert_eq!(
+        kubelet_message(&format!("token {} refused", "Zx9".repeat(12))),
+        "token … refused"
+    );
+    let long = "x ".repeat(400);
+    let cut = kubelet_message(&long);
+    assert_eq!(cut.chars().count(), 301, "{cut}");
+    assert!(cut.ends_with('…'));
 }
