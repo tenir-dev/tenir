@@ -2299,10 +2299,87 @@ else
   wait_growth healthy 15 || fail "real driver: 127.0.0.3 is not healthy 15 s after the real server started"
   echo "growth's host: $(growth_flags); the server's health answers: $(real_state '.health_serving') SERVING, $(real_state '.health_not_serving') NOT_SERVING"
 
-  echo "-- real driver: a listed caller calls twice with one Tenir-Session"
-  expect 200 "real driver: helpdesk, session one, first" -H "Authorization: Bearer ${listed_pod}" \
-    -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  echo "-- real driver: a connection with no stream on it while the first request's agent answers, and the door's pings close nothing"
+  # A worker of Envoy's opens its access-log stream to a driver at its first
+  # log line, and logs a request when it completes. So from a worker's first
+  # question to the driver until that request's log line, the connection
+  # that carried the question carries no stream, and the door pings it every
+  # 3 s (design 19.9); so does any connection whose log stream ended, until
+  # the next line. Design 19.9 asks the driver to take the door's pings on a
+  # connection with no stream: a gRPC server with grpc-go's default
+  # enforcement answers them with GOAWAY too_many_pings. Growth's stand-in
+  # stopped, and its connections went with it (open 0 above): the real
+  # server's first request opens the first connection to it, and its agent
+  # answers after ${slow_ms} ms. Envoy's readouts, for the cluster, all its
+  # workers: upstream_cx_active, the connections open; upstream_rq_active,
+  # the streams open on them (a question is one, a worker's log stream one);
+  # upstream_cx_destroy_remote, connections the driver's side closed;
+  # upstream_cx_close_notify, those closed on a GOAWAY; http2.keepalive_timeout,
+  # those closed for a PING unanswered within 2 s. Envoy counts no PING it
+  # sent: that the door pings is the keepalive case's, above. Every half
+  # second of the hold, from half a second after the router got the request
+  # to half a second before its agent answers, at least one connection is
+  # open and no stream is: every open connection has no stream. Over the
+  # hold, none is closed by the server, by a GOAWAY or for a PING; the
+  # request then answers 200 and its log line reaches the driver.
+  remote_closed() { stat_of cluster.driver_growth.upstream_cx_destroy_remote; }
+  local_closed() { stat_of cluster.driver_growth.upstream_cx_destroy_local; }
+  goaways() { stat_of cluster.driver_growth.upstream_cx_close_notify; }
+  ping_timeouts() { stat_of cluster.driver_growth.http2.keepalive_timeout; }
+  open_now() { stat_of cluster.driver_growth.upstream_cx_active; }
+  streams_now() { stat_of cluster.driver_growth.upstream_rq_active; }
+  made_so_far() { stat_of cluster.driver_growth.upstream_cx_total; }
+  # Every half second until the file $1 exists: the time, the connections
+  # open and the streams open, from one read of Envoy's counts.
+  growth_samples() {
+    while [[ ! -e "$1" ]]; do
+      admin /stats | awk -F': ' -v t="$(now_ms)" '
+        $1 == "cluster.driver_growth.upstream_cx_active" { c = $2 }
+        $1 == "cluster.driver_growth.upstream_rq_active" { r = $2 }
+        END { print t, c + 0, r + 0 }'
+      sleep 0.5
+    done
+  }
+  slow_ms=9000
+  echo "real driver: before the first request, growth's connections: $(growth_cx)"
+  [[ "$(open_now)" -eq 0 ]] ||
+    fail "real driver: a connection to growth's driver was open before its first request: the hold may show none fresh"
+  closed_before=$(remote_closed)
+  goaways_before=$(goaways)
+  timeouts_before=$(ping_timeouts)
+  logged_before=$(real_state '.log_lines')
+  rm -f "${work}/held-answered"
+  growth_samples "${work}/held-answered" >"${real}/held-samples.txt" &
+  sampler_pid=$!
+  expect 200 "real driver: helpdesk, session one, first, its agent answering after ${slow_ms} ms" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: one" -H "x-test-slow: ${slow_ms}" \
+    "${door}/growth/release-helper/whoami"
+  touch "${work}/held-answered"
+  wait "${sampler_pid}"
   first_target=$(echoed '.headers["ate-target-actor"][0]')
+  held_from=$(echoed '.ms')
+  held=$(awk -v a="$((held_from + 500))" -v b="$((held_from + slow_ms - 500))" '
+    $1 >= a && $1 <= b { n++; if (n == 1) { first = $1; open = $2 } last = $1
+      if ($2 < open) open = $2; if ($3 > streams) streams = $3 }
+    END { printf "%d %d %d %d\n", n, last - first, open, streams }' "${real}/held-samples.txt")
+  read -r held_readings held_span held_fewest_open held_most_streams <<<"${held}"
+  closed=$(($(remote_closed) - ${closed_before:-0}))
+  goaway_closed=$(($(goaways) - ${goaways_before:-0}))
+  echo "real driver: during the hold, ${held_readings} reading(s) over ${held_span} ms: at least" \
+    "${held_fewest_open} connection(s) open and at most ${held_most_streams} stream(s); over it ${closed} closed by" \
+    "the server, ${goaway_closed} on a GOAWAY, ping timeouts ${timeouts_before:-0} -> $(ping_timeouts)"
+  [[ "${held_readings}" -ge 10 && "${held_span}" -ge 7000 ]] ||
+    fail "real driver: ${held_readings} reading(s) over ${held_span} ms of the hold: too few to cover two pings"
+  [[ "${held_fewest_open}" -ge 1 ]] || fail "real driver: no connection to the real driver was open through the hold"
+  [[ "${held_most_streams}" -eq 0 ]] ||
+    fail "real driver: a stream was open during the hold: the connection did not go without one"
+  [[ "${closed}" -eq 0 && "${goaway_closed}" -eq 0 ]] ||
+    fail "real driver: the real server closed a connection with no stream that the door pinged"
+  [[ "$(ping_timeouts)" == "${timeouts_before}" ]] || fail "real driver: a ping to the real server went unanswered"
+  wait_state ".log_lines > ${logged_before:-0}" 5 || fail "real driver: the held request's log line did not reach the driver"
+  echo "real driver: its log line arrived; growth's connections after it: $(growth_cx)"
+
+  echo "-- real driver: a listed caller calls twice with one Tenir-Session"
   expect 200 "real driver: helpdesk, session one, again" -H "Authorization: Bearer ${listed_pod}" \
     -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
   again_target=$(echoed '.headers["ate-target-actor"][0]')
@@ -2360,26 +2437,16 @@ else
   [[ "$(real_state '.unmatched')" -eq "${refused_sent}" ]] ||
     fail "real driver: $(real_state '.unmatched') log lines matched no request, not the ${refused_sent} refused"
 
-  echo "-- real driver: the door's pings close nothing, and no connection to it is left without a stream"
-  # The door pings each connection to a driver every 3 s (design 19.9). Each
-  # of Envoy's workers that asked the driver keeps a connection to it, and
-  # its access-log stream on that connection while the driver serves, so a
-  # connection to a serving driver carries a stream. The real server is left
+  echo "-- real driver: the door's pings close nothing on connections that carry the log streams"
+  # The door pings each connection to a driver every 3 s (design 19.9). By
+  # now each of Envoy's workers that asked the driver has logged a request,
+  # so its connection carries its access-log stream; the first case of the
+  # real driver showed a connection with no stream. The real server is left
   # 20 s with the door up, about six PINGs on each connection; only the
   # health checks, on their own connection, reach it. Each second Envoy's
   # readouts must show a connection open and at least as many streams open
   # as connections; over the wait none made, none closed by the server, no
-  # PING unanswered. The case after the switch shows the other half: once
-  # the driver stops serving and ends its streams, Envoy closes the idle
-  # connections itself at the failed health check, so no connection to a
-  # driver stays without a stream past one check.
-  remote_closed() { stat_of cluster.driver_growth.upstream_cx_destroy_remote; }
-  local_closed() { stat_of cluster.driver_growth.upstream_cx_destroy_local; }
-  goaways() { stat_of cluster.driver_growth.upstream_cx_close_notify; }
-  ping_timeouts() { stat_of cluster.driver_growth.http2.keepalive_timeout; }
-  open_now() { stat_of cluster.driver_growth.upstream_cx_active; }
-  streams_now() { stat_of cluster.driver_growth.upstream_rq_active; }
-  made_so_far() { stat_of cluster.driver_growth.upstream_cx_total; }
+  # PING unanswered.
   closed_before=$(remote_closed)
   timeouts_before=$(ping_timeouts)
   made_before=$(made_so_far)
@@ -2403,7 +2470,7 @@ else
   [[ "$(real_state '.checks')" == "${asked}" ]] || fail "real driver: the idle wait was not idle"
   [[ "${fewest_open:-0}" -ge 1 ]] || fail "real driver: no connection to the real driver was open through the wait"
   [[ "${fewest_spare}" -ge 0 ]] ||
-    fail "real driver: fewer streams than connections at a reading: a connection to the serving driver had no stream, and this case does not check its pings"
+    fail "real driver: fewer streams than connections at a reading: a worker's log stream ended while the driver served"
   [[ "${made}" -eq 0 ]] || fail "real driver: ${made} new connection(s) made during the idle wait"
   [[ "${closed}" -eq 0 ]] || fail "real driver: the real server closed ${closed} connection(s) the door pinged"
   [[ "$(ping_timeouts)" == "${timeouts_before}" ]] || fail "real driver: a ping to the real server went unanswered"
@@ -2465,7 +2532,7 @@ else
   echo "real driver: after it stepped down, growth's connections: $(growth_cx); the door closed" \
     "$(($(local_closed) - ${local_before:-0})) of the ${open_serving:-0} open ${closed_at:+within ${closed_at} ms of the switch}," \
     "the server $(($(remote_closed) - ${remote_before:-0})), by GOAWAY $(($(goaways) - ${goaways_before:-0}))"
-  [[ -n "${closed_at}" ]] || fail "real driver: a connection to the stepped-down driver stayed open, with no stream: its pings are not checked"
+  [[ -n "${closed_at}" ]] || fail "real driver: a connection to the stepped-down driver stayed open after its log streams ended"
   [[ "$(($(local_closed) - ${local_before:-0}))" -eq "${open_serving:-0}" ]] ||
     fail "real driver: the door did not close the connections to the stepped-down driver itself"
   [[ "$(remote_closed)" == "${remote_before}" && "$(goaways)" == "${goaways_before}" ]] ||
