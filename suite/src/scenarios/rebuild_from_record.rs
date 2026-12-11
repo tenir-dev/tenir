@@ -243,6 +243,7 @@ async fn rebuild_and_check(
             substrate: None,
         },
         cluster: &rebuilt,
+        api: crate::substrate::Api::default(),
     };
     match probe.canary().await {
         Ok(Ok(evidence)) => println!("  canary-task: {evidence}"),

@@ -1,0 +1,1547 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The first real answer from an agent: an accepted agent, the notes sample,
+//! is placed on a platform Tenir builds from a record that holds it, with
+//! nothing done by hand, and callers in the cluster reach it through the door
+//! on a real Agent Substrate.
+//!
+//! The record holds a charter that lets growth run agents and lets the pods
+//! of `agent-callers` call them, and `growth/notes`, accepted, with no trial
+//! run (an agent's proof is a later slice). Ops make the registry's two
+//! Secrets in `tenir-system`, as onboarding asks, and approve what waits for
+//! them. Then the keeper builds Agent Substrate, the worker pool and the
+//! door, and no AX, places the agent with its team's session driver, and its
+//! platform checks pass. Then, from pods that call the door's address over
+//! TLS with the cluster's trust bundle and a projected token for the door's
+//! audience, as an owner's caller does (design 6.1, 6.2):
+//!
+//! - a listed caller writes a note and reads it back in one session: one
+//!   actor on Agent Substrate, read from Substrate;
+//! - a second listed caller with the same session name gets an actor of its
+//!   own, and neither reads the other's note;
+//! - an account the agent does not list gets 403, a request without a token
+//!   401, and no third actor exists.
+//!
+//! It also keeps what the findings register waits to see on a cluster: the
+//! template as Substrate holds it beside the one the driver sent (S22), the
+//! non-root sample's port and kept directory (A1), the driver's pods, their
+//! certificates, its lease and its log, the door's readouts of the driver,
+//! what the cluster's network plugin does with the driver's network policy,
+//! the pull Secret (B6), and the keeper's checks of a platform with agents
+//! (P4). Everything it saw goes under `agent-first/` in the suite's work
+//! directory, which the suite workflow keeps as the artifact `agent-first`,
+//! once no token, key or Secret value is found in it.
+//!
+//! The door's key relay and the session driver run Tenir's image as the
+//! platform names it. The suite runs the keeper in its own process, so the
+//! platform has no `tenir` component, and names the image of the release the
+//! `tenir` pack pins: the suite loads this checkout's image into the nodes
+//! under that name before the build, as a release of this checkout would
+//! publish it.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, ensure};
+use serde_json::Value;
+use tempfile::TempDir;
+use tenir_cluster::Reader;
+use tenir_record::agent::AgentFile;
+use tenir_record::changelog::CheckResult;
+
+use super::common::{self, lab};
+use super::task::{image, image_from, root, run as command};
+use crate::cluster::Cluster;
+use crate::keeper::drive;
+use crate::substrate::Api;
+
+const TEAM: &str = "growth";
+const AGENT: &str = "notes";
+const RUNS: &str = "tenir-runs-growth";
+const DOOR: &str = "tenir-door";
+const CALLERS: &str = "agent-callers";
+const SESSION: &str = "s1";
+/// The door's address, as an owner's caller names it (design 6.1).
+const DOOR_URL: &str = "https://agents.tenir-door.svc";
+/// The audience of a caller's token (design 19.6).
+const DOOR_AUDIENCE: &str = "https://agents.tenir-door.svc";
+/// The lease the team's session drivers hold.
+const LEASE: &str = "tenir-session-driver";
+/// The base of the callers' image: the one Tenir's own image starts from.
+const ALPINE: &str =
+    "alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf";
+
+pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
+    let trace = Trace::start(cluster)?;
+    let outcome = scenario(cluster, &trace).await;
+    if let Err(e) = &outcome {
+        trace.say(format!("FAILED: {e:#}"));
+    }
+    trace.collect(cluster);
+    let clean = trace.check_secrets();
+    outcome?;
+    clean
+}
+
+/// What the scenario saw, under `<work>/agent-first`.
+struct Trace {
+    dir: PathBuf,
+    record: Mutex<Option<(PathBuf, TempDir)>>,
+    lines: Mutex<Vec<String>>,
+}
+
+impl Trace {
+    fn start(cluster: &Cluster) -> anyhow::Result<Self> {
+        let dir = cluster.work.join("agent-first");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir,
+            record: Mutex::new(None),
+            lines: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// A line of the scenario's own output, printed and kept, with the
+    /// runner's time.
+    fn say(&self, line: impl Into<String>) {
+        let line = line.into();
+        println!("  {line}");
+        let at = jiff::Timestamp::now().strftime("%H:%M:%S%.3f");
+        let mut lines = self.lines.lock().unwrap_or_else(|p| p.into_inner());
+        lines.push(format!("{at} {line}"));
+        let _ = std::fs::write(self.dir.join("summary.txt"), lines.join("\n") + "\n");
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let file = self.dir.join(path);
+        if let Some(parent) = file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(&file, text) {
+            println!("  could not keep {path}: {e}");
+        }
+    }
+
+    /// What kubectl printed, or why it printed nothing, kept at `path`.
+    fn kubectl(&self, cluster: &Cluster, path: &str, args: &[&str]) {
+        let text = match cluster.kubectl(args) {
+            Ok(out) => out,
+            Err(e) => format!("kubectl {}: {e:#}\n", args.join(" ")),
+        };
+        self.write(path, &text);
+    }
+
+    /// Everything the cluster and the record hold that the artifact keeps:
+    /// called on success and on failure alike.
+    fn collect(&self, cluster: &Cluster) {
+        for namespace in [DOOR, RUNS, "tenir-system", "ate-system"] {
+            let pods = cluster
+                .kubectl(&[
+                    "-n",
+                    namespace,
+                    "get",
+                    "pods",
+                    "-o",
+                    "jsonpath={range .items[*]}{.metadata.name} {.status.containerStatuses[*].restartCount}{\"\\n\"}{end}",
+                ])
+                .unwrap_or_default();
+            for line in pods.lines() {
+                let mut parts = line.split_whitespace();
+                let Some(pod) = parts.next() else { continue };
+                self.kubectl(
+                    cluster,
+                    &format!("logs/{namespace}/{pod}.log"),
+                    &[
+                        "-n",
+                        namespace,
+                        "logs",
+                        pod,
+                        "--all-containers",
+                        "--prefix",
+                        "--timestamps",
+                    ],
+                );
+                if parts.any(|n| n != "0") {
+                    self.kubectl(
+                        cluster,
+                        &format!("logs/{namespace}/{pod}.previous.log"),
+                        &[
+                            "-n",
+                            namespace,
+                            "logs",
+                            pod,
+                            "--all-containers",
+                            "--prefix",
+                            "--timestamps",
+                            "--previous",
+                        ],
+                    );
+                }
+            }
+        }
+        for namespace in [RUNS, DOOR, CALLERS] {
+            self.kubectl(
+                cluster,
+                &format!("events/{namespace}.yaml"),
+                &["-n", namespace, "get", "events", "-o", "yaml"],
+            );
+        }
+        // What Tenir rendered there, as the cluster holds it. No Secret is
+        // read: the kinds are named, and the root CA's ConfigMap that every
+        // namespace has is left out.
+        for namespace in [RUNS, DOOR] {
+            self.kubectl(
+                cluster,
+                &format!("rendered/{namespace}.yaml"),
+                &[
+                    "-n",
+                    namespace,
+                    "get",
+                    "namespace,deployments,services,serviceaccounts,roles,rolebindings,networkpolicies,poddisruptionbudgets,resourcequotas,leases",
+                    "-o",
+                    "yaml",
+                ],
+            );
+            self.kubectl(
+                cluster,
+                &format!("rendered/{namespace}-pods.yaml"),
+                &["-n", namespace, "get", "pods", "-o", "yaml"],
+            );
+            let maps = cluster
+                .kubectl(&[
+                    "-n",
+                    namespace,
+                    "get",
+                    "configmaps",
+                    "-o",
+                    "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}",
+                ])
+                .unwrap_or_default();
+            for map in maps.lines().filter(|m| *m != "kube-root-ca.crt") {
+                self.kubectl(
+                    cluster,
+                    &format!("rendered/{namespace}-configmap-{map}.yaml"),
+                    &["-n", namespace, "get", "configmap", map, "-o", "yaml"],
+                );
+            }
+        }
+        self.kubectl(
+            cluster,
+            "rendered/namespace-tenir-door.yaml",
+            &["get", "namespace", DOOR, "-o", "yaml"],
+        );
+        self.kubectl(
+            cluster,
+            "cluster/pods.txt",
+            &["get", "pods", "-A", "-o", "wide"],
+        );
+        self.kubectl(
+            cluster,
+            "cluster/nodes.txt",
+            &["get", "nodes", "-o", "wide"],
+        );
+        self.kubectl(
+            cluster,
+            "cluster/argo-cd-applications.yaml",
+            &["-n", "argocd", "get", "applications", "-o", "yaml"],
+        );
+        let record = self.record.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((bare, _)) = record.as_ref() {
+            let git = |args: &[&str]| {
+                Command::new("git")
+                    .arg("-C")
+                    .arg(bare)
+                    .args(args)
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_else(|e| format!("git {}: {e}", args.join(" ")))
+            };
+            self.write(
+                "record/log.txt",
+                &git(&["log", "--stat", "--format=fuller", "main"]),
+            );
+            self.write(
+                "record/agent-and-platform-changes.patch",
+                &git(&[
+                    "log",
+                    "-p",
+                    "--format=fuller",
+                    "main",
+                    "--",
+                    "charter",
+                    "workloads",
+                    "changelog",
+                    "platform/lab/platform.yaml",
+                    "platform/lab/apps",
+                    "platform/lab/system/door",
+                    "platform/lab/system/tenir-runs-growth",
+                ]),
+            );
+        }
+    }
+
+    /// No token, key or Secret value in what is kept: Tenir's secret filter
+    /// finds nothing, and no JSON Web Token or private key shows. A finding
+    /// fails the scenario, and the workflow keeps nothing.
+    fn check_secrets(&self) -> anyhow::Result<()> {
+        let mut found: Vec<String> = match crate::logs::check(&self.dir) {
+            Ok(findings) => findings
+                .into_iter()
+                .map(|f| format!("{}: {}", f.file.display(), f.rule))
+                .collect(),
+            Err(e) => vec![format!("the filter could not read the traces: {e:#}")],
+        };
+        let mut files = Vec::new();
+        walk(&self.dir, &mut files);
+        for file in files {
+            let text =
+                String::from_utf8_lossy(&std::fs::read(&file).unwrap_or_default()).into_owned();
+            if text.contains("PRIVATE KEY-----") {
+                found.push(format!("{}: a private key", file.display()));
+            }
+            if looks_like_a_jwt(&text) {
+                found.push(format!("{}: a JSON Web Token", file.display()));
+            }
+        }
+        let verdict = if found.is_empty() {
+            "no token, key or Secret value: Tenir's secret filter (tenir-suite --check-logs) found nothing, and no JSON Web Token or private key shows\n".to_owned()
+        } else {
+            format!("FOUND, so nothing is kept:\n{}\n", found.join("\n"))
+        };
+        self.write("SECRETS-CHECK.txt", &verdict);
+        println!("  the traces' check for secrets: {}", verdict.trim());
+        ensure!(found.is_empty(), "the traces hold secrets: {found:?}");
+        Ok(())
+    }
+}
+
+fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk(&path, files);
+        } else {
+            files.push(path);
+        }
+    }
+}
+
+/// Whether the text holds what looks like a signed JSON Web Token: three
+/// base64url parts, the first a JSON header.
+fn looks_like_a_jwt(text: &str) -> bool {
+    text.match_indices("eyJ").any(|(at, _)| {
+        let token: String = text[at..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .collect();
+        let parts: Vec<&str> = token.split('.').collect();
+        parts.len() >= 3 && parts.iter().take(3).all(|p| p.len() >= 8)
+    })
+}
+
+/// One HTTP exchange through the door, from a pod.
+#[derive(Debug, Clone)]
+struct Answer {
+    status: u16,
+    seconds: f64,
+    headers: String,
+    body: String,
+}
+
+/// A caller pod in `agent-callers`.
+struct Caller<'a> {
+    cluster: &'a Cluster,
+    pod: &'static str,
+}
+
+impl Caller<'_> {
+    /// Runs a script in the pod and gives what it printed.
+    fn sh(&self, script: &str) -> anyhow::Result<String> {
+        self.cluster.kubectl(&[
+            "-n", CALLERS, "exec", self.pod, "-c", "caller", "--", "sh", "-c", script,
+        ])
+    }
+
+    /// One request to the door, as the pod's own client sends it: its
+    /// projected token for the door's audience unless `token` is false, the
+    /// session, and the cluster's trust bundle for the door's certificate.
+    /// The token never leaves the pod: the script reads it there, and curl
+    /// prints the answer's headers alone.
+    fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        token: bool,
+    ) -> anyhow::Result<Answer> {
+        let mut script = String::from(
+            "d=$(mktemp -d); set -- --silent --show-error --max-time 70 --cacert /run/door/ca.pem -o \"$d/body\" -D \"$d/head\" -w '%{http_code} %{time_total}'",
+        );
+        script.push_str(&format!(" -X {method} -H 'Tenir-Session: {SESSION}'"));
+        if token {
+            script.push_str("; set -- \"$@\" -H \"Authorization: Bearer $(cat /run/door/token)\"");
+        }
+        if let Some(body) = body {
+            ensure!(!body.contains('\''), "a body with a quote");
+            script.push_str(&format!(
+                "; set -- \"$@\" -H 'Content-Type: text/plain' --data-binary '{body}'"
+            ));
+        }
+        script.push_str(&format!(
+            "; out=$(curl \"$@\" '{DOOR_URL}{path}'); rc=$?; echo \"CURL $rc $out\"; echo HEAD; cat \"$d/head\" 2>/dev/null; echo BODY; cat \"$d/body\" 2>/dev/null"
+        ));
+        let out = self.sh(&script)?;
+        let (first, rest) = out.split_once('\n').unwrap_or((&out, ""));
+        let mut words = first.split_whitespace();
+        ensure!(words.next() == Some("CURL"), "not curl's line: {first}");
+        let rc: i32 = words.next().unwrap_or("-1").parse().unwrap_or(-1);
+        let status: u16 = words.next().unwrap_or("0").parse().unwrap_or(0);
+        let seconds: f64 = words.next().unwrap_or("0").parse().unwrap_or(0.0);
+        let (head, body) = rest
+            .strip_prefix("HEAD\n")
+            .unwrap_or(rest)
+            .split_once("BODY\n")
+            .unwrap_or((rest, ""));
+        ensure!(rc == 0, "curl from {} ended with {rc}: {rest}", self.pod);
+        Ok(Answer {
+            status,
+            seconds,
+            headers: head.replace('\r', ""),
+            body: body.to_owned(),
+        })
+    }
+
+    /// Whether a TCP connection from the pod reaches `address`: curl's exit
+    /// code and HTTP status, within five seconds.
+    fn reach(&self, url: &str) -> anyhow::Result<(i32, String)> {
+        let out = self.sh(&format!(
+            "code=$(curl -sk -o /dev/null -w '%{{http_code}}' --max-time 5 '{url}'); echo \"$? $code\""
+        ))?;
+        let mut words = out.split_whitespace();
+        let rc = words.next().unwrap_or("-1").parse().unwrap_or(-1);
+        Ok((rc, words.next().unwrap_or_default().to_owned()))
+    }
+}
+
+/// The calls, numbered, each kept as a file of its own.
+struct Calls<'t> {
+    trace: &'t Trace,
+    n: usize,
+}
+
+impl Calls<'_> {
+    /// A call, retried while the router answers that the session is still
+    /// resuming, as design 6.5 tells a caller of a new session to do. Each
+    /// try is kept. Gives the last answer and the time of all tries.
+    fn make(
+        &mut self,
+        what: &str,
+        caller: &Caller<'_>,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        token: bool,
+    ) -> anyhow::Result<(Answer, f64)> {
+        self.n += 1;
+        let mut kept = format!(
+            "request: {method} {DOOR_URL}{path}\nfrom: the pod {CALLERS}/{pod}, service account {pod}\nheaders: Tenir-Session: {SESSION}{auth}{kind}\nbody: {body}\ntrust: the live ClusterTrustBundle of {signer}, projected into the pod\n",
+            pod = caller.pod,
+            auth = if token {
+                format!(
+                    "; Authorization: Bearer <the pod's projected token for {DOOR_AUDIENCE}, read in the pod and not kept>"
+                )
+            } else {
+                "; no Authorization".into()
+            },
+            kind = if body.is_some() {
+                "; Content-Type: text/plain"
+            } else {
+                ""
+            },
+            body = body.unwrap_or("(none)"),
+            signer = crate::substrate::SERVICEDNS_SIGNER,
+        );
+        let started = Instant::now();
+        let mut last = None;
+        for attempt in 1..=6 {
+            let at = jiff::Timestamp::now();
+            let answer = caller.call(method, path, body, token)?;
+            kept.push_str(&format!(
+                "\n-- try {attempt}, sent {at}: status {}, {:.3} s (curl's time_total)\nanswer's headers:\n{}answer's body:\n{}\n",
+                answer.status, answer.seconds, answer.headers, answer.body
+            ));
+            let resuming = answer.status == 503 && answer.body.contains("still resuming");
+            last = Some(answer);
+            if !resuming {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let all = started.elapsed().as_secs_f64();
+        let answer = last.context("no try")?;
+        kept.push_str(&format!(
+            "\nin all: {all:.3} s from the first try to the last answer (kubectl exec included)\n"
+        ));
+        let name = format!(
+            "calls/{:02}-{}.txt",
+            self.n,
+            what.replace(|c: char| !c.is_ascii_alphanumeric(), "-")
+        );
+        self.trace.write(&name, &kept);
+        self.trace.say(format!(
+            "call {} ({what}): {method} {path} from {}: {} in {:.3} s{}",
+            self.n,
+            caller.pod,
+            answer.status,
+            answer.seconds,
+            if (all - answer.seconds).abs() > 2.0 {
+                format!(", {all:.1} s with its tries")
+            } else {
+                String::new()
+            }
+        ));
+        Ok((answer, all))
+    }
+}
+
+async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
+    // The images: the sample agent, and the callers' client.
+    let notes = image(AGENT, &root().join("fixtures/agents/notes"), &[])?;
+    let client = image_from(
+        "door-caller",
+        ALPINE,
+        "RUN apk add --no-cache curl ca-certificates",
+    )?;
+    trace.say(format!("the sample agent's image: {notes}"));
+    trace.say(format!("the callers' image: {client}"));
+    let config: Value = serde_json::from_str(&command("crane", &["config", &notes])?)?;
+    let user = config["config"]["User"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    trace.say(format!(
+        "A1: the sample's image runs as user {user:?}, exposes {}, and keeps {}",
+        config["config"]["ExposedPorts"], config["config"]["Volumes"]
+    ));
+    ensure!(
+        !user.is_empty() && !user.starts_with('0') && user != "root",
+        "the sample runs as root: {user:?}"
+    );
+
+    let tenir = provide_tenir_image(cluster, trace)?;
+
+    // The record: the charter and growth/notes, accepted, naming the image
+    // pushed in this run.
+    let mut files = common::agent_first_files()?;
+    let workload = "workloads/growth/notes/workload.yaml".to_owned();
+    let text = String::from_utf8(
+        files
+            .get(&workload)
+            .cloned()
+            .flatten()
+            .context("the fixture's workload")?,
+    )?;
+    let named: String = text
+        .lines()
+        .map(|l| {
+            if l.starts_with("image: ") {
+                format!("image: {notes}")
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    files.insert(workload, Some(named.into_bytes()));
+    let (record, inputs) =
+        common::prepare_from(cluster, files, true, common::ArgoImages::Installed)?;
+    registry_secrets(cluster)?;
+    trace.say("ops made tenir-registry-push and tenir-registry-pull in tenir-system, as onboarding asks, and nowhere else");
+
+    // The keeper builds and places, with nothing done by hand; ops approve
+    // what waits for them.
+    let reader: &'static Reader = Box::leak(Box::new(cluster.keeper_reader().await?));
+    let (keeper, bare, dir) = common::keeper(cluster, reader, record, inputs)?;
+    *trace.record.lock().unwrap_or_else(|p| p.into_inner()) = Some((bare.clone(), dir));
+    let build = Instant::now();
+    let opened = drive(&keeper, cluster, "avery", Duration::from_secs(5400)).await?;
+    for title in &opened {
+        trace.say(format!("the keeper opened: {title}"));
+    }
+    rolled_out(cluster, DOOR, "door")?;
+    rolled_out(cluster, RUNS, "session-driver")?;
+    let built = build.elapsed();
+    trace.say(format!(
+        "the platform was built and notes placed, the door and the driver ready, in {} s (the runner's time), {} pull requests",
+        built.as_secs(),
+        opened.len()
+    ));
+    crate::keeper::waited_for_ops(&|title| {
+        common::a_build_step_for_ops(title) || title == "Place growth/notes on lab"
+    })?;
+    ensure!(
+        opened.iter().any(|t| t == "Place growth/notes on lab"),
+        "the keeper opened no change that places notes: {opened:?}"
+    );
+
+    // The platform: Agent Substrate, the worker pool and the door, and no AX.
+    let head = common::head_record(&bare)?;
+    let platform = head
+        .platforms
+        .get(&lab())
+        .context("the record has no platform")?;
+    let packs: Vec<&str> = platform
+        .components
+        .iter()
+        .map(|c| c.pack.as_str())
+        .collect();
+    trace.say(format!("the platform's components: {packs:?}"));
+    for pack in ["agent-substrate", "worker-pool", "door"] {
+        ensure!(
+            packs.contains(&pack),
+            "no {pack} on the platform: {packs:?}"
+        );
+    }
+    ensure!(
+        !packs.contains(&"ax"),
+        "AX is on a platform with agents only"
+    );
+    let ax = cluster.kubectl(&[
+        "get",
+        "namespace",
+        "ax-system",
+        "--ignore-not-found",
+        "-o",
+        "name",
+    ])?;
+    ensure!(ax.trim().is_empty(), "the cluster has AX's namespace: {ax}");
+    trace.say("no AX: not in the record, and no ax-system namespace");
+    let placed: Vec<String> = platform
+        .agents
+        .iter()
+        .map(|a| a.workload.to_string())
+        .collect();
+    ensure!(placed == ["growth/notes"], "placed agents: {placed:?}");
+
+    // The keeper's checks: each step's, from the changelog, and the
+    // platform's as it looks at it now.
+    keeper_checks(trace, &head);
+    let checks = keeper.checker.platform(&head, &lab(), &keeper.packs).await;
+    let mut lines = Vec::new();
+    for check in &checks {
+        lines.push(format!(
+            "{} {:?}: {}",
+            check.name, check.result, check.evidence
+        ));
+    }
+    trace.write("keeper/platform-checks.txt", &(lines.join("\n") + "\n"));
+    for line in &lines {
+        trace.say(format!("platform check {line}"));
+    }
+    let failed: Vec<&String> = checks
+        .iter()
+        .zip(&lines)
+        .filter(|(c, _)| c.result != CheckResult::Passed)
+        .map(|(_, l)| l)
+        .collect();
+    ensure!(
+        failed.is_empty(),
+        "the keeper's platform checks do not all pass: {failed:?}"
+    );
+    for wanted in [
+        "router-identities",
+        "access-policies",
+        "issuer-keys",
+        "egress-trust",
+    ] {
+        ensure!(
+            checks
+                .iter()
+                .any(|c| c.name.ends_with(&format!("/{wanted}"))),
+            "P4: the keeper did not look at {wanted}"
+        );
+    }
+    trace.say("P4: the router's argument as its pods run it, a viewer's read of the access policies, the issuer's path and the trust bundle's writer, each passed as the keeper's checks read them on this cluster");
+
+    // The session driver: two replicas, one leading, admitted and given
+    // their certificates.
+    let leader = driver_pods(cluster, trace, &tenir)?;
+
+    // The callers: two the agent lists, and one it does not.
+    callers(cluster, &client)?;
+    trace.say(format!(
+        "callers in {CALLERS}: caller-a and caller-b, which notes lists, and stranger, which it does not"
+    ));
+    let a = Caller {
+        cluster,
+        pod: "caller-a",
+    };
+    let b = Caller {
+        cluster,
+        pod: "caller-b",
+    };
+    let stranger = Caller {
+        cluster,
+        pod: "stranger",
+    };
+    let api = Api::default();
+    let mut calls = Calls { trace, n: 0 };
+    let base = format!("/{TEAM}/{AGENT}");
+
+    // caller-a writes and reads back, in one session.
+    let note_a = "a note of caller-a in session s1";
+    let (first, first_all) = calls.make(
+        "caller-a writes a note",
+        &a,
+        "POST",
+        &format!("{base}/notes"),
+        Some(note_a),
+        true,
+    )?;
+    ensure!(
+        first.status == 201,
+        "caller-a's note: {} {}",
+        first.status,
+        first.body
+    );
+    let one = actors(cluster, &api, trace, "after caller-a's first call").await?;
+    ensure!(
+        one.len() == 1,
+        "after caller-a's first call, Substrate holds {} actors: {one:?}",
+        one.len()
+    );
+    let (second, _) = calls.make(
+        "caller-a reads its notes",
+        &a,
+        "GET",
+        &format!("{base}/notes"),
+        None,
+        true,
+    )?;
+    ensure!(
+        second.status == 200,
+        "caller-a's read: {} {}",
+        second.status,
+        second.body
+    );
+    ensure!(
+        notes_of(&second.body)? == [note_a],
+        "caller-a read {:?}",
+        second.body
+    );
+    let still = actors(cluster, &api, trace, "after caller-a's second call").await?;
+    ensure!(
+        still == one,
+        "caller-a's second call reached another actor: {still:?}, before {one:?}"
+    );
+    trace.say(format!(
+        "caller-a: two answers (201 to the write, 200 to the read), one actor {}, and the second call read what the first wrote",
+        one[0]
+    ));
+    trace.say(format!(
+        "A1: notes, running as user {user}, bound port 80 (it answered both calls) and wrote its kept directory /data (the note came back)"
+    ));
+    trace.say(format!(
+        "times: first call {:.3} s ({first_all:.1} s with its tries), second call {:.3} s (the runner's)",
+        first.seconds, second.seconds
+    ));
+
+    // S22: the template as Substrate holds it, beside the one the driver sent.
+    let template = template_read_back(cluster, &api, trace).await?;
+
+    // caller-b, the same session name: an actor of its own.
+    let note_b = "a note of caller-b in session s1";
+    let (empty, _) = calls.make(
+        "caller-b reads with the same session name",
+        &b,
+        "GET",
+        &format!("{base}/notes"),
+        None,
+        true,
+    )?;
+    ensure!(
+        empty.status == 200,
+        "caller-b's first read: {} {}",
+        empty.status,
+        empty.body
+    );
+    ensure!(
+        notes_of(&empty.body)?.is_empty(),
+        "caller-b read caller-a's notes: {}",
+        empty.body
+    );
+    let (wrote, _) = calls.make(
+        "caller-b writes a note",
+        &b,
+        "POST",
+        &format!("{base}/notes"),
+        Some(note_b),
+        true,
+    )?;
+    ensure!(
+        wrote.status == 201,
+        "caller-b's note: {} {}",
+        wrote.status,
+        wrote.body
+    );
+    let (read_b, _) = calls.make(
+        "caller-b reads its notes",
+        &b,
+        "GET",
+        &format!("{base}/notes"),
+        None,
+        true,
+    )?;
+    ensure!(
+        read_b.status == 200 && notes_of(&read_b.body)? == [note_b],
+        "caller-b read {:?}",
+        read_b.body
+    );
+    let (read_a, _) = calls.make(
+        "caller-a reads its notes again",
+        &a,
+        "GET",
+        &format!("{base}/notes"),
+        None,
+        true,
+    )?;
+    ensure!(
+        read_a.status == 200 && notes_of(&read_a.body)? == [note_a],
+        "caller-a read {:?}",
+        read_a.body
+    );
+    let two = actors(cluster, &api, trace, "after caller-b's calls").await?;
+    ensure!(
+        two.len() == 2 && two.contains(&one[0]),
+        "after caller-b's calls, Substrate holds {two:?}"
+    );
+    trace.say(format!(
+        "caller-b, with the same session name, has an actor of its own: {two:?}; neither read the other's note"
+    ));
+
+    // An account the agent does not list, and a request without a token.
+    let (refused, _) = calls.make(
+        "stranger, not listed, calls",
+        &stranger,
+        "GET",
+        &format!("{base}/notes"),
+        None,
+        true,
+    )?;
+    ensure!(
+        refused.status == 403,
+        "stranger got {} {}",
+        refused.status,
+        refused.body
+    );
+    let (anonymous, _) = calls.make(
+        "caller-a without a token",
+        &a,
+        "GET",
+        &format!("{base}/notes"),
+        None,
+        false,
+    )?;
+    ensure!(
+        anonymous.status == 401,
+        "a request without a token got {} {}",
+        anonymous.status,
+        anonymous.body
+    );
+    let after = actors(cluster, &api, trace, "after the refusals").await?;
+    ensure!(
+        after == two,
+        "the refusals changed the actors: {after:?}, before {two:?}"
+    );
+    trace.say("stranger got 403 and a request without a token 401, and no third actor exists");
+
+    // S22, on the driver's next passes: the version is still usable.
+    still_usable(cluster, &api, trace, &template).await?;
+
+    // The door finds the leader, and what the network plugin does.
+    door_readouts(cluster, trace, &client, &leader).await?;
+    network_policies(cluster, trace, &a, &leader)?;
+    driver_log(cluster, trace)?;
+    pull_secret(cluster, trace)?;
+    Ok(())
+}
+
+/// Tenir's image as a platform without the `tenir` component names it: the
+/// release the `tenir` pack pins. This checkout's image is loaded into every
+/// node under that name, so the door's key relay and the session driver run
+/// this checkout, as they would run the release built from it.
+fn provide_tenir_image(cluster: &Cluster, trace: &Trace) -> anyhow::Result<String> {
+    let packs = common::packs()?;
+    let named = tenir_packs::mirror::tenir_image(&packs, tenir_packs::mirror::TENIR_REPOSITORY)
+        .context("the tenir pack pins no release")?;
+    let built = std::env::var("TENIR_SUITE_IMAGE").context("TENIR_SUITE_IMAGE is not set")?;
+    command("docker", &["pull", "--quiet", &built])?;
+    command("docker", &["tag", &built, &named])?;
+    let nodes = cluster.kubectl(&["get", "nodes", "-o", "jsonpath={.items[*].metadata.name}"])?;
+    for node in nodes.split_whitespace() {
+        let mut save = Command::new("docker")
+            .args(["save", &named])
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("docker save")?;
+        let import = Command::new("docker")
+            .args([
+                "exec",
+                "-i",
+                node,
+                "ctr",
+                "--namespace=k8s.io",
+                "images",
+                "import",
+                "--all-platforms",
+                "--digests",
+                "-",
+            ])
+            .stdin(save.stdout.take().context("docker save's output")?)
+            .output()
+            .context("ctr images import")?;
+        let saved = save.wait()?;
+        ensure!(
+            saved.success() && import.status.success(),
+            "loading {named} into {node}: {}",
+            String::from_utf8_lossy(&import.stderr)
+        );
+    }
+    trace.say(format!(
+        "this checkout's image, {built}, is loaded into the nodes as {named}, the image a platform without the tenir component names for the key relay and the driver"
+    ));
+    Ok(named)
+}
+
+const APPLY: [&str; 5] = ["apply", "--server-side", "--force-conflicts", "-f", "-"];
+
+/// The registry's Secrets in `tenir-system`, as ops make them before the
+/// build. The kind registry asks nobody to sign in, so they hold no
+/// credentials.
+fn registry_secrets(cluster: &Cluster) -> anyhow::Result<()> {
+    for name in ["tenir-registry-push", "tenir-registry-pull"] {
+        let secret = format!(
+            "apiVersion: v1\nkind: Secret\nmetadata: {{ name: {name}, namespace: tenir-system }}\ntype: kubernetes.io/dockerconfigjson\nstringData: {{ .dockerconfigjson: '{{\"auths\":{{}}}}' }}\n"
+        );
+        cluster.kubectl_with(&APPLY, Some(secret.as_bytes()))?;
+    }
+    Ok(())
+}
+
+fn rolled_out(cluster: &Cluster, namespace: &str, deployment: &str) -> anyhow::Result<()> {
+    let target = format!("deployment/{deployment}");
+    let status = [
+        "-n",
+        namespace,
+        "rollout",
+        "status",
+        &target,
+        "--timeout=10m",
+    ];
+    if cluster.kubectl(&status).is_err() {
+        std::thread::sleep(Duration::from_secs(10));
+        cluster.kubectl(&status)?;
+    }
+    Ok(())
+}
+
+/// Each step's checks, from the changelog of the build and the placement.
+fn keeper_checks(trace: &Trace, head: &tenir_record::Snapshot) {
+    let mut out = String::new();
+    for ((cluster, id), entry) in &head.changelog {
+        out.push_str(&format!("== {cluster}/{id}: {:?}\n", entry.outcome));
+        for step in &entry.steps {
+            out.push_str(&format!("  {}\n", step.summary));
+            for check in &step.checks {
+                out.push_str(&format!(
+                    "    {} {:?}: {}\n",
+                    check.name, check.result, check.evidence
+                ));
+            }
+        }
+    }
+    trace.write("keeper/step-checks.txt", &out);
+}
+
+/// The two driver pods: ready, admitted at the namespace's pod security
+/// level, each with its serving certificate and both trust bundles, and one
+/// leading. Gives the leader's pod and its address.
+fn driver_pods(cluster: &Cluster, trace: &Trace, tenir: &str) -> anyhow::Result<(String, String)> {
+    let level = cluster.kubectl(&[
+        "get",
+        "namespace",
+        RUNS,
+        "-o",
+        "jsonpath={.metadata.labels.pod-security\\.kubernetes\\.io/enforce}",
+    ])?;
+    let pods: Value = serde_json::from_str(&cluster.kubectl(&[
+        "-n",
+        RUNS,
+        "get",
+        "pods",
+        "-l",
+        "app.kubernetes.io/name=session-driver",
+        "-o",
+        "json",
+    ])?)?;
+    let mut ready = Vec::new();
+    for pod in pods["items"].as_array().into_iter().flatten() {
+        let name = pod["metadata"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let is_ready = pod["status"]["conditions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|c| c["type"] == "Ready" && c["status"] == "True");
+        let image = pod["spec"]["containers"][0]["image"]
+            .as_str()
+            .unwrap_or_default();
+        ensure!(image == tenir, "{name} runs {image}, not {tenir}");
+        if is_ready {
+            let files = cluster.kubectl(&[
+                "-n",
+                RUNS,
+                "exec",
+                &name,
+                "--",
+                "ls",
+                "/run/session-driver/serving",
+                "/run/servicedns-ca",
+                "/run/podidentity-ca",
+                "/var/run/secrets/ateapi",
+            ])?;
+            ensure!(
+                files.contains("credential-bundle.pem")
+                    && files.matches("trust-bundle.pem").count() == 2
+                    && files.contains("token"),
+                "{name}'s projected files: {files}"
+            );
+            trace.say(format!(
+                "driver pod {name}: ready, admitted under pod security {level:?}, with its serving certificate and both trust bundles: {}",
+                files.split_whitespace().collect::<Vec<_>>().join(" ")
+            ));
+            let ip = pod["status"]["podIP"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            ready.push((name, ip));
+        }
+    }
+    ensure!(
+        ready.len() == 2,
+        "{} driver pods are ready, not 2",
+        ready.len()
+    );
+    let holder = cluster.kubectl(&[
+        "-n",
+        RUNS,
+        "get",
+        "lease",
+        LEASE,
+        "-o",
+        "jsonpath={.spec.holderIdentity}",
+    ])?;
+    let leader = ready
+        .iter()
+        .find(|(name, _)| *name == holder.trim())
+        .cloned()
+        .with_context(|| format!("the lease's holder {holder:?} is not a ready driver pod"))?;
+    trace.say(format!("the lease {LEASE} is held by {}", leader.0));
+    Ok(leader)
+}
+
+/// The callers' namespace, accounts and pods: each pod mounts a projected
+/// token for the door's audience and the cluster's trust bundle of the
+/// signer that signs the door's certificate, and nothing else.
+fn callers(cluster: &Cluster, client: &str) -> anyhow::Result<()> {
+    let mut manifest =
+        format!("apiVersion: v1\nkind: Namespace\nmetadata: {{ name: {CALLERS} }}\n");
+    for account in ["caller-a", "caller-b", "stranger"] {
+        manifest.push_str(&format!(
+            "---\napiVersion: v1\nkind: ServiceAccount\nmetadata: {{ name: {account}, namespace: {CALLERS} }}\n---
+apiVersion: v1
+kind: Pod
+metadata: {{ name: {account}, namespace: {CALLERS}, labels: {{ app: door-caller }} }}
+spec:
+  serviceAccountName: {account}
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 1
+  securityContext: {{ runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {{ type: RuntimeDefault }} }}
+  containers:
+  - name: caller
+    image: {client}
+    command: [sleep, \"86400\"]
+    securityContext: {{ allowPrivilegeEscalation: false, readOnlyRootFilesystem: false, capabilities: {{ drop: [ALL] }} }}
+    volumeMounts: [{{ name: door, mountPath: /run/door, readOnly: true }}]
+  volumes:
+  - name: door
+    projected:
+      sources:
+      - serviceAccountToken: {{ audience: \"{DOOR_AUDIENCE}\", expirationSeconds: 3600, path: token }}
+      - clusterTrustBundle:
+          signerName: {signer}
+          labelSelector: {{ matchLabels: {{ podcert.ate.dev/canarying: live }} }}
+          path: ca.pem
+",
+            signer = crate::substrate::SERVICEDNS_SIGNER,
+        ));
+    }
+    cluster.kubectl_with(&APPLY, Some(manifest.as_bytes()))?;
+    cluster.kubectl(&[
+        "-n",
+        CALLERS,
+        "wait",
+        "--for=condition=Ready",
+        "pod",
+        "--all",
+        "--timeout=5m",
+    ])?;
+    Ok(())
+}
+
+/// The notes in a `GET /notes` answer.
+fn notes_of(body: &str) -> anyhow::Result<Vec<String>> {
+    serde_json::from_str(body.trim()).with_context(|| format!("not a list of notes: {body:?}"))
+}
+
+/// The actors of growth's atespace, as Agent Substrate lists them to the
+/// keeper, a global viewer: their names, each kept whole.
+async fn actors(
+    cluster: &Cluster,
+    api: &Api,
+    trace: &Trace,
+    when: &str,
+) -> anyhow::Result<Vec<String>> {
+    let control = api.control(cluster).await?;
+    let listed = control.list_actors(TEAM).await?;
+    let mut names: Vec<String> = listed
+        .iter()
+        .filter_map(|a| a.metadata.as_ref().map(|m| m.name.clone()))
+        .collect();
+    names.sort();
+    let file = format!(
+        "substrate/actors-{}.txt",
+        when.replace(|c: char| !c.is_ascii_alphanumeric(), "-")
+    );
+    trace.write(
+        &file,
+        &format!("{when}: {} actors in {TEAM}\n{listed:#?}\n", listed.len()),
+    );
+    for name in &names {
+        ensure!(
+            name.starts_with(&format!("{AGENT}--")),
+            "an actor of growth that is not a session of notes: {name}"
+        );
+    }
+    Ok(names)
+}
+
+/// The template the driver created, read back from Agent Substrate whole,
+/// and compared with the one the agent's file holds as the driver compares
+/// them. Gives the template's name.
+async fn template_read_back(cluster: &Cluster, api: &Api, trace: &Trace) -> anyhow::Result<String> {
+    let text = cluster.kubectl(&[
+        "-n",
+        RUNS,
+        "get",
+        "configmap",
+        AGENT,
+        "-o",
+        "jsonpath={.data.agent\\.yaml}",
+    ])?;
+    let file = AgentFile::read(&text).map_err(|e| anyhow::anyhow!("the agent's file: {e:?}"))?;
+    ensure!(
+        file.templates.len() == 1,
+        "the agent's file holds {} templates",
+        file.templates.len()
+    );
+    let sent = &file.templates[0];
+    let want = tenir_sessions::convert::template(&sent.template)
+        .map_err(|e| anyhow::anyhow!("the file's template does not convert: {e}"))?;
+    let control = api.control(cluster).await?;
+    let held = control.get_template(TEAM, &sent.name).await?;
+    let all = control.list_templates(TEAM).await?;
+    let differs = tenir_sessions::convert::differs(&want, &held);
+    trace.write(
+        "substrate/template-sent.txt",
+        &format!(
+            "The template the agent's file holds, as the driver sends it ({}):\n\n{}\n\nAs Substrate's message:\n{want:#?}\n",
+            sent.name,
+            serde_saphyr::to_string(&sent.template).unwrap_or_default()
+        ),
+    );
+    trace.write(
+        "substrate/template-held.txt",
+        &format!(
+            "The template as Agent Substrate returns it to the keeper's read:\n{held:#?}\n\nEvery template of {TEAM}: {}\n\nThe driver's comparison of the two: {}\n",
+            all.len(),
+            differs.as_deref().unwrap_or("the same")
+        ),
+    );
+    trace.say(format!(
+        "S22: Substrate holds the template {} whole (kept), and the driver's comparison with what it sent finds {}",
+        sent.name,
+        differs.as_deref().unwrap_or("no difference")
+    ));
+    ensure!(
+        differs.is_none(),
+        "S22: Substrate holds another template than the driver sent: {differs:?}"
+    );
+    ensure!(all.len() == 1, "S22: growth has {} templates", all.len());
+    Ok(sent.name.clone())
+}
+
+/// After the driver's next passes, the version is still usable: no
+/// `VersionUnusable` Event and no second template.
+async fn still_usable(
+    cluster: &Cluster,
+    api: &Api,
+    trace: &Trace,
+    template: &str,
+) -> anyhow::Result<()> {
+    // The driver makes a pass every 30 seconds.
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    let events: Value =
+        serde_json::from_str(&cluster.kubectl(&["-n", RUNS, "get", "events", "-o", "json"])?)?;
+    let unusable: Vec<String> = events["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["reason"] == "VersionUnusable")
+        .map(|e| e["message"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    let control = api.control(cluster).await?;
+    let all: Vec<String> = control
+        .list_templates(TEAM)
+        .await?
+        .iter()
+        .filter_map(|t| t.metadata.as_ref().map(|m| m.name.clone()))
+        .collect();
+    trace.say(format!(
+        "S22, two passes of the driver later: VersionUnusable Events {unusable:?}, templates of {TEAM} {all:?}"
+    ));
+    ensure!(
+        unusable.is_empty(),
+        "S22: the driver calls the version unusable: {unusable:?}"
+    );
+    ensure!(
+        all == [template],
+        "S22: the templates of {TEAM} are {all:?}"
+    );
+    Ok(())
+}
+
+/// Each door pod's readouts: `/routes/<version>` and `/loaded` on its
+/// status listener, and its Envoy's own view of the driver's replicas and
+/// of the access log, read on its admin socket from a container added to
+/// the pod for that alone. The leader alone is healthy in every door pod.
+async fn door_readouts(
+    cluster: &Cluster,
+    trace: &Trace,
+    client: &str,
+    leader: &(String, String),
+) -> anyhow::Result<()> {
+    let version = cluster.kubectl(&[
+        "-n",
+        DOOR,
+        "get",
+        "configmap",
+        "door-config",
+        "-o",
+        "jsonpath={.data.routes-version}",
+    ])?;
+    let pods = cluster.kubectl(&[
+        "-n",
+        DOOR,
+        "get",
+        "pods",
+        "-l",
+        "app.kubernetes.io/name=door",
+        "-o",
+        "jsonpath={.items[*].metadata.name}",
+    ])?;
+    for pod in pods.split_whitespace() {
+        let mut readouts = BTreeMap::new();
+        for path in [format!("/routes/{}", version.trim()), "/loaded".to_owned()] {
+            let got =
+                crate::substrate::pod_get(cluster, DOOR, pod, 8090, "door-status", &path).await?;
+            readouts.insert(path, format!("{got:?}"));
+        }
+        let patch = format!(
+            r#"{{"spec":{{"ephemeralContainers":[{{"name":"readout","image":"{client}","command":["sleep","7200"],"targetContainerName":"envoy","securityContext":{{"runAsNonRoot":true,"runAsUser":65532,"allowPrivilegeEscalation":false,"capabilities":{{"drop":["ALL"]}},"seccompProfile":{{"type":"RuntimeDefault"}}}},"volumeMounts":[{{"name":"admin","mountPath":"/run/door/admin"}}]}}]}}}}"#
+        );
+        let has = cluster.kubectl(&[
+            "-n",
+            DOOR,
+            "get",
+            "pod",
+            pod,
+            "-o",
+            "jsonpath={.spec.ephemeralContainers[*].name}",
+        ])?;
+        if !has.contains("readout") {
+            cluster.kubectl(&[
+                "-n",
+                DOOR,
+                "patch",
+                "pod",
+                pod,
+                "--subresource=ephemeralcontainers",
+                "--type=strategic",
+                "-p",
+                &patch,
+            ])?;
+        }
+        let mut running = false;
+        for _ in 0..60 {
+            let state = cluster.kubectl(&[
+                "-n",
+                DOOR,
+                "get",
+                "pod",
+                pod,
+                "-o",
+                "jsonpath={.status.ephemeralContainerStatuses[?(@.name==\"readout\")].state.running.startedAt}",
+            ])?;
+            if !state.trim().is_empty() {
+                running = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        ensure!(running, "the readout container in {pod} did not start");
+        let admin = |path: &str, filter: Option<&str>| {
+            let mut args = vec![
+                "-n",
+                DOOR,
+                "exec",
+                pod,
+                "-c",
+                "readout",
+                "--",
+                "curl",
+                "-sS",
+                "--max-time",
+                "10",
+                "--unix-socket",
+                "/run/door/admin/admin.sock",
+            ];
+            let data;
+            if let Some(filter) = filter {
+                data = format!("filter={filter}");
+                args.extend(["-G", "--data-urlencode", data.as_str()]);
+            }
+            let url = format!("http://admin{path}");
+            args.push(&url);
+            cluster.kubectl(&args).unwrap_or_else(|e| format!("{e:#}"))
+        };
+        let clusters = admin("/clusters", None);
+        let stats = admin(
+            "/stats",
+            Some("access_log|driver_growth|ext_authz|http\\.agents\\."),
+        );
+        let listeners = admin("/listeners", None);
+        trace.write(
+            &format!("door/{pod}.txt"),
+            &format!(
+                "The door pod {pod}.\n\nIts status listener (8090), as the keeper reads it:\n{readouts:#?}\n\nIts Envoy's /clusters:\n{clusters}\n\nIts Envoy's /stats for the driver's cluster, the authorisation filter and the access log (the access log is a gRPC stream to the driver, which keeps no record of its entries; these are Envoy's counts of it):\n{stats}\n\nIts listeners:\n{listeners}\n"
+            ),
+        );
+        let hosts: Vec<&str> = clusters
+            .lines()
+            .filter(|l| l.starts_with("driver_growth::") && l.contains("::health_flags::"))
+            .collect();
+        let healthy: Vec<&&str> = hosts.iter().filter(|l| l.ends_with("::healthy")).collect();
+        trace.say(format!(
+            "door pod {pod}: the driver's replicas as its Envoy sees them: {hosts:?}"
+        ));
+        ensure!(
+            hosts.len() == 2,
+            "{pod} holds {} replicas of the driver",
+            hosts.len()
+        );
+        ensure!(
+            healthy.len() == 1 && healthy[0].contains(&leader.1),
+            "{pod}: the healthy replica is not the leader {} at {}: {hosts:?}",
+            leader.0,
+            leader.1
+        );
+        for (path, got) in &readouts {
+            ensure!(got.starts_with("Ok((200"), "{pod} {path}: {got}");
+        }
+    }
+    trace.say(format!(
+        "every door pod holds the routes of version {} and its last files loaded, and finds the leader {} alone healthy on 9001",
+        version.trim(),
+        leader.0
+    ));
+    Ok(())
+}
+
+/// What the cluster's network plugin does with the policies: from a caller
+/// pod, the driver's 9001 and 8080, and as a control the door's status
+/// port, which admits Tenir's namespace alone. Asserted only where the
+/// plugin enforces policies.
+fn network_policies(
+    cluster: &Cluster,
+    trace: &Trace,
+    from: &Caller<'_>,
+    leader: &(String, String),
+) -> anyhow::Result<()> {
+    let plugins = cluster.kubectl(&[
+        "-n",
+        "kube-system",
+        "get",
+        "daemonsets",
+        "-o",
+        "jsonpath={range .items[*]}{.metadata.name}={.spec.template.spec.containers[*].image}{\"; \"}{end}",
+    ])?;
+    let host = |ip: &str| {
+        if ip.contains(':') {
+            format!("[{ip}]")
+        } else {
+            ip.to_owned()
+        }
+    };
+    let door_ip = cluster.kubectl(&[
+        "-n",
+        DOOR,
+        "get",
+        "pods",
+        "-l",
+        "app.kubernetes.io/name=door",
+        "-o",
+        "jsonpath={.items[0].status.podIP}",
+    ])?;
+    let control = from.reach(&format!("http://{}:8090/loaded", host(door_ip.trim())))?;
+    let probes = from.reach(&format!("http://{}:8080/healthz", host(&leader.1)))?;
+    let door_port = from.reach(&format!("https://{}:9001/", host(&leader.1)))?;
+    // curl: 28 is a timeout, 7 a refused connection; anything else reached
+    // the port.
+    let blocked = |(rc, _): &(i32, String)| *rc == 28 || *rc == 7;
+    let enforced = blocked(&control);
+    let said = format!(
+        "network plugin: {plugins} From caller-a: the door's status port 8090 (admits tenir-system alone) {control:?}, the driver's 8080 {probes:?}, its 9001 {door_port:?} (curl's exit code and status; 28 a timeout, 7 refused)"
+    );
+    trace.write("network-policies.txt", &(said.clone() + "\n"));
+    trace.say(said);
+    if enforced {
+        ensure!(
+            blocked(&probes) && blocked(&door_port),
+            "the plugin enforces policies, and a pod that is not the door reached the driver: 8080 {probes:?}, 9001 {door_port:?}"
+        );
+        trace.say("the plugin enforces network policies: a pod that is not the door reaches neither the driver's 9001 nor its 8080");
+    } else {
+        trace.say("the plugin does not enforce network policies here (the control reached the door's status port), so what they keep out is not asserted on this cluster");
+    }
+    Ok(())
+}
+
+/// No "forbidden" in the driver's log or in the Events of its namespace.
+fn driver_log(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
+    let log = cluster.kubectl(&[
+        "-n",
+        RUNS,
+        "logs",
+        "-l",
+        "app.kubernetes.io/name=session-driver",
+        "--all-containers",
+        "--prefix",
+        "--tail=-1",
+    ])?;
+    let events = cluster.kubectl(&["-n", RUNS, "get", "events", "-o", "yaml"])?;
+    let forbidden: Vec<&str> = log
+        .lines()
+        .chain(events.lines())
+        .filter(|l| l.to_lowercase().contains("forbidden"))
+        .collect();
+    trace.say(format!(
+        "the driver's log: {} lines, of which say \"forbidden\": {forbidden:?}; Events of {RUNS} likewise",
+        log.lines().count()
+    ));
+    ensure!(
+        forbidden.is_empty(),
+        "\"forbidden\" in the driver's log or Events: {forbidden:?}"
+    );
+    Ok(())
+}
+
+/// B6: the accounts that run Tenir's image outside its namespace name the
+/// charter's pull Secret, which ops made in tenir-system alone; what the
+/// kubelet said of it.
+fn pull_secret(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
+    let mut said = Vec::new();
+    for (namespace, account) in [(DOOR, "door"), (RUNS, "session-driver")] {
+        let named = cluster.kubectl(&[
+            "-n",
+            namespace,
+            "get",
+            "serviceaccount",
+            account,
+            "-o",
+            "jsonpath={.imagePullSecrets[*].name}",
+        ])?;
+        let there = cluster.kubectl(&[
+            "-n",
+            namespace,
+            "get",
+            "secret",
+            "tenir-registry-pull",
+            "--ignore-not-found",
+            "-o",
+            "name",
+        ])?;
+        let events = cluster.kubectl(&[
+            "-n",
+            namespace,
+            "get",
+            "events",
+            "--field-selector",
+            "reason=FailedToRetrieveImagePullSecret",
+            "-o",
+            "jsonpath={range .items[*]}{.involvedObject.name}: {.message}{\"\\n\"}{end}",
+        ])?;
+        said.push(format!(
+            "{namespace}/{account} names {named:?}; the Secret is {} in {namespace}; the kubelet's FailedToRetrieveImagePullSecret Events: {:?}",
+            if there.trim().is_empty() { "not" } else { "" },
+            events.lines().collect::<Vec<_>>()
+        ));
+    }
+    let text = format!(
+        "{}\nThe kind registry needs no sign-in, so the pods pulled without the Secret; no step waited for it in {DOOR} or {RUNS}. Tenir's own image was loaded into the nodes before the build, so the kubelet pulled only the door's Envoy image from the registry.\n",
+        said.join("\n")
+    );
+    trace.write("pull-secret.txt", &text);
+    for line in text.lines() {
+        trace.say(format!("B6: {line}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_a_jwt;
+
+    #[test]
+    fn a_token_is_seen_and_a_digest_is_not() {
+        // A made-up token's shape, split so that secret scanners skip it.
+        let token = concat!(
+            "eyJhbGciOiJSUzI1NiJ9",
+            ".",
+            "eyJzdWIiOiJ4In0",
+            ".",
+            "c2lnbmF0dXJlLXg"
+        );
+        assert!(looks_like_a_jwt(&format!("Bearer {token}\n")));
+        assert!(!looks_like_a_jwt("image: localhost:5001/notes@sha256:abc"));
+        assert!(!looks_like_a_jwt("eyJ alone"));
+    }
+}

@@ -4,6 +4,7 @@
 //! The scenarios, by name.
 
 mod adopt_existing;
+mod agent_first;
 mod argo_cd_reads;
 mod build_fails_midway;
 mod build_from_empty;
@@ -55,6 +56,7 @@ pub const ALL: &[&str] = &[
     "remove-tenir",
     "rebuild-from-record",
     "engine-eval",
+    "agent-first",
 ];
 
 pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
@@ -80,6 +82,7 @@ pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
         "upgrade" => upgrade::run(cluster).await,
         "rebuild-from-record" => rebuild_from_record::run_scenario(cluster).await,
         "engine-eval" => engine_eval::run(cluster).await,
+        "agent-first" => agent_first::run(cluster).await,
         // Not among ALL: it needs a person in a Slack channel.
         "slack-live" => slack_live::run(cluster).await,
         // Not among ALL, so that a full run needs no Chrome: a release's

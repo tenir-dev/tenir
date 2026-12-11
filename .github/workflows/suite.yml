@@ -89,6 +89,31 @@ jobs:
         run: |
           read -r -a chosen <<< "${SCENARIOS}"
           suite/run.sh "${chosen[@]}"
+      # agent-first keeps what it saw under suite/.tmp/agent-first, whether
+      # it passed or failed: each call through the door, the actors and the
+      # template as Agent Substrate returns them, the pods' logs, the door's
+      # readouts, the Events, what Tenir rendered, the keeper's checks and the
+      # record's commits. They are kept as the artifact agent-first only when
+      # Tenir's secret filter finds nothing in them and no JSON Web Token or
+      # private key shows; the scenario checks the same before it ends. No
+      # other scenario writes there, so nothing changes for them.
+      - name: The traces of agent-first, checked for secrets
+        id: agent-first-traces
+        if: always() && inputs.candidate == '' && hashFiles('suite/.tmp/agent-first/summary.txt') != ''
+        run: |
+          target="$(cargo metadata --format-version 1 --no-deps --quiet | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)"
+          "${target}/suite/tenir-suite" --check-logs suite/.tmp/agent-first
+          if grep -rlE 'PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}' suite/.tmp/agent-first; then
+            echo "::error title=agent-first::a token or a key in the traces; nothing is kept"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.agent-first-traces.outcome == 'success'
+        with:
+          name: agent-first
+          path: suite/.tmp/agent-first
+          retention-days: 30
+          if-no-files-found: error
       # A rehearsal that passed ends with 3: it is no acceptance, and no
       # failure either.
       - name: The candidate's acceptance, its cluster half

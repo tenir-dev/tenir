@@ -15,6 +15,7 @@ mod record;
 mod scenarios;
 mod standin;
 mod standin_github;
+mod substrate;
 
 use std::process::ExitCode;
 

@@ -1,0 +1,40 @@
+# The suite's charter for agent-first: growth may run agents, and the pods of
+# the namespace agent-callers may call them through the door. The registry is
+# the kind cluster's, named with its Secrets: ops make tenir-registry-push and
+# tenir-registry-pull in tenir-system before the build, as onboarding asks;
+# the kind registry asks nobody to sign in. Snapshots go to the suite's S3
+# store, which suite/cluster/up.sh starts on the cluster's Docker network.
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams:
+    growth: [alice, bob]
+mayRun:
+  - { type: agent, sandbox: gvisor }
+allocations:
+  growth: { cpu: "1", memory: 1Gi, atOnce: 3, sessions: 10 }
+  draft: { cpu: 250m, memory: 256Mi, atOnce: 1, expiresAfter: 72h }
+callers:
+  growth:
+    namespaces: [agent-callers]
+registry:
+  wraps: localhost:5001/tenir
+  mirror: localhost:5001/tenir
+  pushSecret: tenir-registry-push
+  pullSecret: tenir-registry-pull
+snapshotStorage: { endpoint: "http://tenir-any-s3:9000", bucket: tenir-suite-snapshots, region: us-east-1 }
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask
+notify:
+  ops: tenir-notify-ops
