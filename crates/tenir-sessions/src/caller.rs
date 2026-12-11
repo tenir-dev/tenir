@@ -35,6 +35,23 @@
 //! - **The API server's issuer names a pod.** The subject is
 //!   `system:serviceaccount:<namespace>:<account>`, and the caller is
 //!   `pod:<namespace>/<account>`.
+//!
+//! **A token's life is bounded here** (design 6.2, register S45 b). The door
+//! checks a token's expiry and asks nobody whether its pod or account still
+//! exists, so what bounds a stolen token is its own life, which for a pod's
+//! token the requester chose. The driver reads it from the same verified
+//! claims, `exp` less `iat`:
+//!
+//! - **A pod's token** lives at most [`POD_TOKEN_LONGEST_SECONDS`], one hour,
+//!   the kubelet's default for a projected token, and is bound to a pod: its
+//!   claims carry `kubernetes.io.pod`, with the pod's `name` and `uid`, as
+//!   every projected token does. A token made for an account by hand, with
+//!   no pod, is refused, and so is one that lacks `iat` or `exp`.
+//! - **An actor's token** lives at most [`ACTOR_TOKEN_LONGEST_SECONDS`]: the
+//!   egress rule Tenir renders for the door asks Agent Substrate's gateway
+//!   for 900 s (`ACTOR_TOKEN_SECONDS` in `tenir-packs`' door render), and
+//!   Substrate's tokens carry `iat` and `exp` (`MintActorJwtResponse`). Its
+//!   `nbf` is five minutes before `iat`, so `iat`, not `nbf`, is read.
 
 use std::fmt;
 
@@ -52,6 +69,14 @@ pub const POD_CLAIMS: &str = "pod_claims";
 /// The key under which the door hands the driver the claims of a token from
 /// Agent Substrate's issuer: an actor.
 pub const ACTOR_CLAIMS: &str = "actor_claims";
+
+/// The longest life of a pod's token the driver takes, `exp` less `iat`, in
+/// seconds: the kubelet's default for a projected token.
+pub const POD_TOKEN_LONGEST_SECONDS: i64 = 3600;
+
+/// The longest life of an actor's token the driver takes, `exp` less `iat`,
+/// in seconds: what the egress rule Tenir renders for the door asks for.
+pub const ACTOR_TOKEN_LONGEST_SECONDS: i64 = 900;
 
 /// Which issuer's verified claims the door handed over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -160,16 +185,56 @@ impl fmt::Display for CallerKind {
     }
 }
 
-/// What the door handed the driver about one request: the subject of each
-/// issuer's verified claims, under that issuer's key ([`POD_CLAIMS`],
-/// [`ACTOR_CLAIMS`]), each present or absent. The server fills it from the
-/// door's metadata alone, never from the request's headers.
+/// What the door handed the driver about one request: the claims the driver
+/// reads of each issuer's verified token, under that issuer's key
+/// ([`POD_CLAIMS`], [`ACTOR_CLAIMS`]), each present or absent. The server
+/// fills it from the door's metadata alone, never from the request's
+/// headers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DoorClaims<'a> {
-    /// The `sub` claim under [`POD_CLAIMS`]: the API server's issuer.
-    pub pod: Option<&'a str>,
-    /// The `sub` claim under [`ACTOR_CLAIMS`]: Agent Substrate's issuer.
-    pub actor: Option<&'a str>,
+    /// Under [`POD_CLAIMS`]: the API server's issuer.
+    pub pod: Option<TokenClaims<'a>>,
+    /// Under [`ACTOR_CLAIMS`]: Agent Substrate's issuer.
+    pub actor: Option<TokenClaims<'a>>,
+}
+
+/// The claims of one verified token that the driver reads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenClaims<'a> {
+    /// `sub`.
+    pub sub: &'a str,
+    /// `iat`, when it is a whole number.
+    pub iat: Option<i64>,
+    /// `exp`, when it is a whole number.
+    pub exp: Option<i64>,
+    /// Whether `kubernetes.io.pod` names a pod, with a `name` and a `uid`
+    /// that are not empty: a projected token's binding to its pod.
+    pub pod_bound: bool,
+}
+
+#[cfg(test)]
+impl<'a> TokenClaims<'a> {
+    /// A pod's projected token for `sub`, as the kubelet asks for it by
+    /// default: one hour, bound to its pod.
+    pub(crate) fn projected(sub: &'a str) -> Self {
+        Self {
+            sub,
+            iat: Some(1_796_949_610),
+            exp: Some(1_796_949_610 + POD_TOKEN_LONGEST_SECONDS),
+            pod_bound: true,
+        }
+    }
+
+    /// An actor's token for `sub`, as Agent Substrate's gateway mints it for
+    /// the rule Tenir renders: 900 s.
+    pub(crate) fn minted(sub: &'a str) -> Self {
+        Self {
+            sub,
+            iat: Some(1_796_949_610),
+            exp: Some(1_796_949_610 + ACTOR_TOKEN_LONGEST_SECONDS),
+            pod_bound: false,
+        }
+    }
 }
 
 /// A caller whose token the door verified.
@@ -191,13 +256,19 @@ impl VerifiedCaller {
     /// claims give the caller. Claims under both keys are refused, since one
     /// request carries one token, and so is a request with neither, which
     /// the door should not have passed on. Each refusal names its rule.
+    ///
+    /// The token's life and binding are judged after its subject (the
+    /// module's "A token's life is bounded here").
     pub fn from_door(claims: DoorClaims<'_>) -> Result<Self, Refusal> {
-        match (claims.pod, claims.actor) {
-            (Some(subject), None) => Self::from_claims(Issuer::ApiServer, subject),
-            (None, Some(subject)) => Self::from_claims(Issuer::Substrate, subject),
-            (Some(_), Some(_)) => Err(Refusal::BothIssuers),
-            (None, None) => Err(Refusal::NoIssuer),
-        }
+        let (issuer, token) = match (claims.pod, claims.actor) {
+            (Some(token), None) => (Issuer::ApiServer, token),
+            (None, Some(token)) => (Issuer::Substrate, token),
+            (Some(_), Some(_)) => return Err(Refusal::BothIssuers),
+            (None, None) => return Err(Refusal::NoIssuer),
+        };
+        let caller = Self::from_claims(issuer, token.sub)?;
+        life(issuer, &token)?;
+        Ok(caller)
     }
 
     /// The caller that `subject`, a verified claim of `issuer`'s token, names.
@@ -251,6 +322,30 @@ impl VerifiedCaller {
     pub fn kind(&self) -> CallerKind {
         self.kind
     }
+}
+
+/// Whether `token`, of `issuer`, lives no longer than the driver takes, and
+/// a pod's is bound to a pod.
+fn life(issuer: Issuer, token: &TokenClaims<'_>) -> Result<(), Refusal> {
+    let (Some(iat), Some(exp)) = (token.iat, token.exp) else {
+        return Err(Refusal::TokenLifeUnknown { issuer });
+    };
+    let most = match issuer {
+        Issuer::ApiServer => POD_TOKEN_LONGEST_SECONDS,
+        Issuer::Substrate => ACTOR_TOKEN_LONGEST_SECONDS,
+    };
+    let lives = exp.saturating_sub(iat);
+    if lives > most {
+        return Err(Refusal::TokenLivesTooLong {
+            issuer,
+            lives,
+            most,
+        });
+    }
+    if issuer == Issuer::ApiServer && !token.pod_bound {
+        return Err(Refusal::NotBoundToAPod);
+    }
+    Ok(())
 }
 
 impl fmt::Display for VerifiedCaller {
@@ -415,7 +510,7 @@ mod tests {
         let from = |claims| VerifiedCaller::from_door(claims).map(|c| (c.to_string(), c.kind()));
         assert_eq!(
             from(DoorClaims {
-                pod: Some(pod),
+                pod: Some(TokenClaims::projected(pod)),
                 actor: None
             }),
             Ok(("pod:support/helpdesk".to_owned(), CallerKind::Pod))
@@ -423,7 +518,7 @@ mod tests {
         assert_eq!(
             from(DoorClaims {
                 pod: None,
-                actor: Some(actor)
+                actor: Some(TokenClaims::minted(actor))
             }),
             Ok(("growth/nightly".to_owned(), CallerKind::Run))
         );
@@ -431,8 +526,8 @@ mod tests {
         // whichever subject either holds.
         assert_eq!(
             from(DoorClaims {
-                pod: Some(pod),
-                actor: Some(actor)
+                pod: Some(TokenClaims::projected(pod)),
+                actor: Some(TokenClaims::minted(actor))
             }),
             Err(Refusal::BothIssuers)
         );
@@ -440,7 +535,7 @@ mod tests {
         // A subject under the other issuer's key is read by that key's rules.
         assert!(matches!(
             from(DoorClaims {
-                pod: Some(actor),
+                pod: Some(TokenClaims::projected(actor)),
                 actor: None
             }),
             Err(Refusal::NotASubject {
@@ -451,13 +546,129 @@ mod tests {
         assert!(matches!(
             from(DoorClaims {
                 pod: None,
-                actor: Some(pod)
+                actor: Some(TokenClaims::minted(pod))
             }),
             Err(Refusal::NotASubject {
                 issuer: Issuer::Substrate,
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn a_pod_s_token_that_lives_over_an_hour_lacks_its_times_or_is_bound_to_no_pod_is_refused() {
+        let pod = "system:serviceaccount:support:helpdesk";
+        let from = |token| {
+            VerifiedCaller::from_door(DoorClaims {
+                pod: Some(token),
+                actor: None,
+            })
+            .map(|c| c.to_string())
+        };
+        // The kubelet's default, and less.
+        let kubelet = TokenClaims::projected(pod);
+        assert_eq!(from(kubelet), Ok("pod:support/helpdesk".to_owned()));
+        let ten_minutes = TokenClaims {
+            exp: kubelet.iat.map(|t| t + 600),
+            ..kubelet
+        };
+        assert!(from(ten_minutes).is_ok());
+        // A second more than an hour, and a year, as `kubectl create token
+        // --duration` or a long expirationSeconds gives.
+        for lives in [POD_TOKEN_LONGEST_SECONDS + 1, 365 * 24 * 3600] {
+            let long = TokenClaims {
+                exp: kubelet.iat.map(|t| t + lives),
+                ..kubelet
+            };
+            let refused = from(long).unwrap_err();
+            assert_eq!(
+                refused,
+                Refusal::TokenLivesTooLong {
+                    issuer: Issuer::ApiServer,
+                    lives,
+                    most: 3600
+                }
+            );
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "the API server's token lives {lives} s from its issue, and the door takes one that lives at most 3600 s: mount a projected service account token for the door's audience in the calling pod, with the default life (expirationSeconds 3600 or less)"
+                )
+            );
+        }
+        // No pod: a token made for the account by hand.
+        let unbound = TokenClaims {
+            pod_bound: false,
+            ..kubelet
+        };
+        let refused = from(unbound).unwrap_err();
+        assert_eq!(refused, Refusal::NotBoundToAPod);
+        assert_eq!(
+            refused.to_string(),
+            "the API server's token is bound to no pod, and the door takes a pod's token alone: mount a projected service account token for the door's audience in the calling pod, with the default life, and do not send a token made for an account by hand"
+        );
+        // No iat, or no exp.
+        for token in [
+            TokenClaims {
+                iat: None,
+                ..kubelet
+            },
+            TokenClaims {
+                exp: None,
+                ..kubelet
+            },
+        ] {
+            let refused = from(token).unwrap_err();
+            assert_eq!(
+                refused,
+                Refusal::TokenLifeUnknown {
+                    issuer: Issuer::ApiServer
+                }
+            );
+            assert!(refused.to_string().contains("iat and exp"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn an_actor_s_token_is_held_to_the_life_tenir_s_rule_asks_for() {
+        let actor = "actor/growth/nightly--20261120t070003-7f3a";
+        let from = |token| {
+            VerifiedCaller::from_door(DoorClaims {
+                pod: None,
+                actor: Some(token),
+            })
+            .map(|c| c.to_string())
+        };
+        let minted = TokenClaims::minted(actor);
+        assert_eq!(from(minted), Ok("growth/nightly".to_owned()));
+        // An actor's token is bound to its actor by its subject, not a pod.
+        assert!(!minted.pod_bound);
+        let long = TokenClaims {
+            exp: minted.iat.map(|t| t + 3600),
+            ..minted
+        };
+        let refused = from(long).unwrap_err();
+        assert_eq!(
+            refused,
+            Refusal::TokenLivesTooLong {
+                issuer: Issuer::Substrate,
+                lives: 3600,
+                most: 900
+            }
+        );
+        assert_eq!(
+            refused.to_string(),
+            "Agent Substrate's token lives 3600 s from its issue, and the door takes one that lives at most 900 s: the egress rule Tenir renders for the door asks for 900 s"
+        );
+        assert_eq!(
+            from(TokenClaims {
+                iat: None,
+                ..minted
+            }),
+            Err(Refusal::TokenLifeUnknown {
+                issuer: Issuer::Substrate
+            })
+        );
     }
 
     #[test]

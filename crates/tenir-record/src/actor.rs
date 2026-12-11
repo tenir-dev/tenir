@@ -21,6 +21,18 @@ use crate::name::Name;
 /// What separates the workload's name from the suffix.
 pub const SEPARATOR: &str = "--";
 
+/// The atespace where every team's trial runs live: the keeper's trials put
+/// their tasks, gateways and workspaces there.
+pub const TRIAL_ATESPACE: &str = "tenir-trial";
+
+/// Every atespace that Tenir names itself rather than after a team. A team
+/// that has an agent gets an atespace named after it, and its session driver
+/// edits that atespace and reads each actor there as its team's workload; so
+/// the gate refuses an agent of a team named like one of these (register
+/// G11). The packs that write such an atespace's access policy name it in
+/// their templates too.
+pub const TENIR_ATESPACES: &[&str] = &[TRIAL_ATESPACE];
+
 /// A run's id: its start time and four hexadecimal digits, as
 /// `20261120t070003-7f3a`.
 pub const RUN_ID_LEN: usize = 20;

@@ -18,7 +18,7 @@ use tenir_record::agent::{
 use tenir_record::values::{Duration, ImageRef, Quantity};
 
 use crate::ask::{Ask, Route};
-use crate::caller::{DoorClaims, VerifiedCaller};
+use crate::caller::{DoorClaims, TokenClaims, VerifiedCaller};
 use crate::config::{self, AGENT_LABEL, DATA_KEY};
 
 /// The team of the tests, which is its atespace.
@@ -198,7 +198,9 @@ pub(crate) fn verified(caller: &Caller) -> VerifiedCaller {
             w.team, w.name
         )),
         Caller::Pod { namespace, account } => VerifiedCaller::from_door(DoorClaims {
-            pod: Some(&format!("system:serviceaccount:{namespace}:{account}")),
+            pod: Some(TokenClaims::projected(&format!(
+                "system:serviceaccount:{namespace}:{account}"
+            ))),
             actor: None,
         })
         .unwrap(),
@@ -209,7 +211,7 @@ pub(crate) fn verified(caller: &Caller) -> VerifiedCaller {
 pub(crate) fn from_actor(subject: &str) -> VerifiedCaller {
     VerifiedCaller::from_door(DoorClaims {
         pod: None,
-        actor: Some(subject),
+        actor: Some(TokenClaims::minted(subject)),
     })
     .unwrap()
 }
