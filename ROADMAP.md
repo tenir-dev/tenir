@@ -10,7 +10,7 @@ Where Tenir is going, in order. Plans change when users ask for something else.
 
 ## Next
 
-- **A first production-like cluster:** more than one node, with a private registry and a real snapshot store. Tenir has run on two nodes of GKE, with a private registry. Its snapshots have been written only to a small S3-compatible store in the cluster, on one node; a provider's bucket is not proven yet ([#184](https://github.com/tenir-dev/tenir/issues/184)).
+- **A first production-like cluster:** more than one node, with a private registry and a real snapshot store. Tenir has run on two nodes of GKE, with a private registry. Snapshots have been written only on a cluster of one node, to a small S3-compatible store inside it; a provider's bucket is not proven yet ([#184](https://github.com/tenir-dev/tenir/issues/184)).
 - **Agents as long-running services** on Agent Substrate, not only as tasks.
 
 ## Later

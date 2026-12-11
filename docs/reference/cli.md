@@ -1,6 +1,6 @@
 # The `tenir` command line
 
-This page lists every `tenir` command, with its purpose, its usage line, its flags and one example. The overview lists them under the headings that `tenir --help` does, in the order you meet them. It is for anyone who runs Tenir by hand: ops setting up a cluster, a team declaring a workload, or someone reading what the gate runs.
+This page lists every `tenir` command, with its purpose, its usage line, its flags and one example. The overview groups them under the same headings as `tenir --help`, in the order you meet them. It is for anyone who runs Tenir by hand: ops setting up a cluster, a team declaring a workload, or someone reading what the gate runs.
 
 The text here follows `tenir <command> --help` for Tenir 0.8.2. When the two differ, `--help` is right for the binary you have.
 
@@ -946,7 +946,7 @@ Print this message or the help of the given subcommand(s).
 tenir help [COMMAND]...
 ```
 
-`tenir help <command>` prints the same as `tenir <command> --help`, which ends with an example for the commands people run. Every command also takes `-h` for a shorter summary.
+`tenir help <command>` prints the same as `tenir <command> --help`. For the commands under Every day and Ops, and for `onboard`, `preflight`, `login` and `install`, that help ends with an example. Every command also takes `-h` for a shorter summary.
 
 ```bash
 tenir help install

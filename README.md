@@ -151,7 +151,7 @@ Rust is pinned in [`rust-toolchain.toml`](rust-toolchain.toml); `rustup` picks i
 | `tenir hold`, `tenir release`, `tenir pin` | Stops every change, lets Tenir change the cluster again, keeps a component at a version. Ops only. |
 | `tenir verify` | The gate: checks a change to a record repository against its charter. |
 
-`tenir --help` lists the commands in the order you meet them, and `tenir help <command>` gives a command's flags and an example. The [CLI reference](docs/reference/cli.md) has every command and flag.
+`tenir --help` lists the commands in the order you meet them, and `tenir help <command>` gives a command's flags, with an example for most. The [CLI reference](docs/reference/cli.md) has every command and flag.
 
 ## 📍 Project status
 

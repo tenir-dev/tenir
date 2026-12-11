@@ -6,13 +6,13 @@ Tenir keeps a cluster's agent platform; it does not run the work. Removing it st
 
 ## With one command
 
-On a cluster that `tenir onboard` set up, `tenir onboard down` deletes what this page's commands delete, through the context that onboarding was given. It asks first, unless you pass `--yes`. It leaves one thing ([#298](https://github.com/tenir-dev/tenir/issues/298)): the Role and RoleBinding `tenir-keeper-pin` in `argocd`, which the third command of step 1 below removes.
+On a cluster that `tenir onboard` set up, `tenir onboard down` deletes what the commands on this page delete, except the Role and the RoleBinding `tenir-keeper-pin` in `argocd` ([#298](https://github.com/tenir-dev/tenir/issues/298)): the third command of step 1 below removes those. It goes through the context that onboarding was given, and asks first unless you pass `--yes`.
 
 ```bash
 tenir onboard down
 ```
 
-To see each command, or on a cluster that was set up by hand, print them and run them yourself.
+To see each command first, or on a cluster that was set up by hand, print the commands and run them yourself.
 
 ## Print the commands
 
@@ -45,8 +45,8 @@ kubectl delete clusterrolebinding,clusterrole tenir-reader --ignore-not-found
 
 What each step deletes:
 
-1. **Argo CD's applications for the record**, `tenir-system` and `tenir-apps`, and their projects, then the Role and RoleBinding `tenir-keeper-pin`, which let the keeper patch those two applications. Argo CD then stops applying the record. The applications carry no finalizer, so deleting them leaves the objects they applied as they are. This step comes first: while Argo CD applies the record, it would put the keeper back.
-2. **The keeper**: its namespace, `tenir-system`, with its Deployment, settings, Secrets and accounts. Then its cluster-wide reader, `tenir-reader`. The registry's Secrets that you made in `tenir-system` go with the namespace, whether you run these commands or `tenir onboard down`: make them again before you install Tenir again.
+1. **Argo CD's applications for the record**, `tenir-system` and `tenir-apps`, and their projects. Argo CD then stops applying the record. The applications carry no finalizer, so deleting them leaves the objects they applied as they are. This step comes first: while Argo CD applies the record, it would put the keeper back. Its third command deletes the Role and the RoleBinding `tenir-keeper-pin`, which let the keeper patch those two applications.
+2. **The keeper**: its namespace, `tenir-system`, with its Deployment, settings, Secrets and accounts. Then its cluster-wide reader, `tenir-reader`. The registry's Secrets that you made in `tenir-system` go with the namespace, whether you run these commands or `tenir onboard down`: make them again before you put Tenir back.
 
 ## What stays
 
