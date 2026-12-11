@@ -8,7 +8,8 @@
 //	    N requests at once, each on a connection of its own, over HTTP/1.1:
 //	    each request's status, how long it took, the start of its body,
 //	    whether its answer carried a header of Envoy's, and its retry-after,
-//	    tenir-door-refusal and location.
+//	    tenir-door-refusal and location; and in "door" every value of every
+//	    tenir-door-* header and of the marker x-test-refusal-sent-by-driver.
 //	standin streams --addr <host:port> --ca <pem> --path <path> --token <jwt> --streams N [--header k:v]… --out <file>
 //	    one HTTP/2 connection, by prior knowledge when the door offers no
 //	    ALPN, that opens N streams at once, without waiting for any: the
@@ -130,6 +131,19 @@ func refusalOf(get func(string) string) refusal {
 	return refusal{RetryAfter: get("retry-after"), Refusal: get("tenir-door-refusal"), Location: get("location")}
 }
 
+// doorHeaders is every value of every header of the door's in an answer,
+// and of the stand-in driver's marker that it forged one.
+func doorHeaders(h http.Header) map[string][]string {
+	found := map[string][]string{}
+	for name, values := range h {
+		name = strings.ToLower(name)
+		if strings.HasPrefix(name, "tenir-door-") || name == "x-test-refusal-sent-by-driver" {
+			found[name] = values
+		}
+	}
+	return found
+}
+
 func head(b []byte) string {
 	if len(b) > 200 {
 		b = b[:200]
@@ -148,12 +162,13 @@ func load(args []string) {
 	flags.Var(&headers, "header", "a request header, name:value")
 	_ = flags.Parse(args)
 	type result struct {
-		Status  int      `json:"status"`
-		Started int64    `json:"started"`
-		Ms      int64    `json:"ms"`
-		Body    string   `json:"body"`
-		Envoy   []string `json:"envoy,omitempty"`
-		Error   string   `json:"error,omitempty"`
+		Status  int                 `json:"status"`
+		Started int64               `json:"started"`
+		Ms      int64               `json:"ms"`
+		Body    string              `json:"body"`
+		Envoy   []string            `json:"envoy,omitempty"`
+		Door    map[string][]string `json:"door,omitempty"`
+		Error   string              `json:"error,omitempty"`
 		refusal
 	}
 	results := make([]result, *count)
@@ -190,6 +205,7 @@ func load(args []string) {
 				r.Status = response.StatusCode
 				r.Body = head(body)
 				r.Envoy = envoyHeaders(response.Header)
+				r.Door = doorHeaders(response.Header)
 				r.refusal = refusalOf(response.Header.Get)
 			}
 			r.Ms = nowMs() - began

@@ -85,9 +85,11 @@
 // `tenir-door-refusal: team-full`, `retry-after: 1` and the marker
 // `x-test-refusal-sent-by-agent: 1`; with `driver`, the driver's answer,
 // an allow and a refusal alike, adds `tenir-door-refusal: team-full` and the
-// marker `x-test-refusal-sent-by-driver: 1`. The door removes the first and
-// not the markers, so a marker that reached the caller shows that the
-// header was sent with it.
+// marker `x-test-refusal-sent-by-driver: 1`; with `driver:<value>`, the
+// driver's answer adds `tenir-door-refusal: <value>`, another header of the
+// door's, `tenir-door-from-the-driver: 1`, and the same marker. The door
+// removes the first and not the markers, so a marker that reached the caller
+// shows that the header was sent with it.
 //
 // It writes each check it got to <out>/checks.jsonl, with the request's
 // headers, path, context extensions and metadata, and each access log
@@ -353,9 +355,15 @@ func (s *authServer) Check(ctx context.Context, req *auth.CheckRequest) (*auth.C
 		header("x-envoy-from-the-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
 		header("x-test-envoy-sent-by-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
 	}
-	if req.GetAttributes().GetRequest().GetHttp().GetHeaders()["x-test-forge-refusal"] == "driver" {
+	forge := req.GetAttributes().GetRequest().GetHttp().GetHeaders()["x-test-forge-refusal"]
+	if forge == "driver" {
 		added = append(added,
 			header("tenir-door-refusal", "team-full", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
+			header("x-test-refusal-sent-by-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD))
+	} else if value, ok := strings.CutPrefix(forge, "driver:"); ok {
+		added = append(added,
+			header("tenir-door-refusal", value, core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
+			header("tenir-door-from-the-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
 			header("x-test-refusal-sent-by-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD))
 	}
 	if req.GetAttributes().GetRequest().GetHttp().GetHeaders()["x-test-set-cookie"] != "" {

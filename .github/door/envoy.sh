@@ -1200,6 +1200,41 @@ else
     fail "second burst: the door made ${made} new connection(s) to the router, so no idle one of the flood served"
 fi
 
+echo "-- 1c. a driver that forges on the requests it allows, during a flood that fills claims' budget"
+# The one limit on the refusal's header (door.rs, REFUSAL_HEADER): on the
+# door's refusal of a request that the team's own driver allowed, what the
+# driver added to its allow reaches the caller, and no filter of the door's
+# drops it. Claims' stand-in driver allows every request of a second flood
+# and adds tenir-door-refusal: forged-by-the-driver, tenir-door-from-the-driver:
+# 1 and its marker to each. The job records what the door's refusals then
+# carry of the door's headers; nothing else of them changes: Envoy's 503,
+# the door's sentence, retry-after: 1, no location, no header of Envoy's.
+# The agent's answers carry the marker and no header of the door's.
+"${work}/standin" load --url "${door}/claims/triage-helper/whoami" --token "${pod}" --ca "${pki}/ca.pem" \
+  --count "${flood}" --header "x-test-answer: own" --header "x-test-slow: 4000" \
+  --header "x-test-forge-refusal: driver:forged-by-the-driver" \
+  --out "${bounds}/forged-flood.json" 2>"${bounds}/forged-flood.log" ||
+  fail "forged flood: the claims client failed: $(cat "${bounds}/forged-flood.log")"
+echo "forged flood: claims' ${flood} requests: $(summary "${bounds}/forged-flood.json")"
+door_refusal='select(.status == 503 and (.body | startswith("this team'"'"'s agents hold as many requests"))
+  and .retry_after == "1" and ((.location // "") == "") and ((.envoy // []) | length) == 0)'
+agent_forged='select(.status == 200 and ((.retry_after // "") == "") and ((.envoy // []) | length) == 0
+  and ((.door // {}) | keys | map(select(startswith("tenir-door-"))) | length) == 0
+  and ((.door // {})["x-test-refusal-sent-by-driver"] // [] | length) > 0)'
+forged_served=$(jq "[.[] | ${agent_forged}] | length" "${bounds}/forged-flood.json")
+forged_full=$(jq "[.[] | ${door_refusal}] | length" "${bounds}/forged-flood.json")
+echo "forged flood: ${forged_served} answers of the agent with the driver's marker and no header of the door's," \
+  "${forged_full} refusals for a full budget"
+echo "forged flood: the door's refusals carried, of the door's headers and the driver's marker:" \
+  "$(jq -c "[.[] | ${door_refusal} | (.door // {})] | group_by(.) | map({headers: .[0], refusals: length})" \
+    "${bounds}/forged-flood.json")"
+[[ "$((forged_served + forged_full))" -eq "${flood}" ]] ||
+  fail "forged flood: answers other than the agent's 200 with the marker alone and the door's 503 for a full budget"
+[[ "${forged_served}" -ge "${claims_budget}" && "${forged_served}" -le "$((claims_budget + race))" ]] ||
+  fail "forged flood: ${forged_served} served of ${flood}, not ${claims_budget} (up to ${race} more)"
+[[ "${forged_full}" -ge 1 ]] || fail "forged flood: no refusal for a full budget, so the case shows nothing"
+drained claims "${claims_budget}" "${claims_cx}" "forged flood, after it" after-forged-flood
+
 echo "-- 2. a caller's HTTP/2 connection carries at most ${cap_streams} requests at once"
 # The door offers no ALPN: a caller speaks HTTP/2 to it by prior knowledge,
 # and Envoy's codec tells it by the preface. The client opens every stream at
