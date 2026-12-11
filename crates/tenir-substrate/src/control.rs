@@ -130,7 +130,7 @@ pub enum Error {
 
 impl Error {
     fn from_status(call: &'static str, status: Status) -> Self {
-        let message = format!("{call}: {}", status.message());
+        let message = format!("{call}: {}", described(&status));
         match status.code() {
             Code::NotFound => Error::NotFound(message),
             Code::AlreadyExists => Error::AlreadyExists(message),
@@ -143,7 +143,7 @@ impl Error {
             code => Error::Other {
                 call,
                 code,
-                message: status.message().to_owned(),
+                message: described(&status),
             },
         }
     }
@@ -164,6 +164,23 @@ impl Error {
             _ => false,
         }
     }
+}
+
+/// A status's message with the chain of what caused it: a connection that
+/// failed is `transport error` to tonic, and only its source says why (suite
+/// run 48752027952: the session driver logged `transport error` alone).
+fn described(status: &Status) -> String {
+    let mut text = status.message().to_owned();
+    let mut cause = std::error::Error::source(status);
+    while let Some(error) = cause {
+        let said = error.to_string();
+        if !text.ends_with(&said) {
+            text.push_str(": ");
+            text.push_str(&said);
+        }
+        cause = error.source();
+    }
+    text
 }
 
 /// Whether a call may be made again after an answer that can come after
