@@ -85,6 +85,10 @@ pub enum Refusal {
     /// request carries one token.
     #[error("the door handed over claims of both issuers, and a request carries one token")]
     BothIssuers,
+    /// The door handed the driver an issuer's claims with no subject, or
+    /// one that is not a string: a token with no `sub` names nobody.
+    #[error("the door handed over claims of {issuer} with no subject")]
+    NoSubject { issuer: Issuer },
     /// The door handed the driver no issuer's claims.
     #[error(
         "the door handed over no issuer's claims, and the driver admits only a verified caller"

@@ -4055,10 +4055,13 @@ name = "tenir-sessions"
 version = "0.8.2"
 dependencies = [
  "futures",
+ "hyper-util",
  "k8s-openapi",
  "kube",
  "prost",
  "prost-types",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -4069,8 +4072,13 @@ dependencies = [
  "tenir-substrate",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tower",
  "wiremock",
+ "x509-parser",
 ]
 
 [[package]]

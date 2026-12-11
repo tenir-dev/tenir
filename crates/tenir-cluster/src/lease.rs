@@ -46,6 +46,25 @@ pub enum Taken {
     ByOther { holder: String },
 }
 
+/// The lease as read, for a judge of its freshness.
+fn seen(config: &LeaseConfig, current: &Lease, spec: &LeaseSpec) -> Seen {
+    Seen {
+        holder: spec.holder_identity.clone().unwrap_or_default(),
+        version: current
+            .metadata
+            .resource_version
+            .clone()
+            .unwrap_or_default(),
+        duration: Duration::from_secs(
+            u64::try_from(
+                spec.lease_duration_seconds
+                    .unwrap_or_else(|| seconds(config.duration)),
+            )
+            .unwrap_or(0),
+        ),
+    }
+}
+
 impl Writer {
     /// Takes the lease, or renews it if this holder has it already. A lease
     /// that its holder stopped renewing for longer than its duration is
@@ -81,23 +100,30 @@ impl Writer {
         fresh: impl FnOnce(&Seen) -> bool,
     ) -> Result<Taken, Error> {
         self.take_with(config, now, |current, spec| {
-            fresh(&Seen {
-                holder: spec.holder_identity.clone().unwrap_or_default(),
-                version: current
-                    .metadata
-                    .resource_version
-                    .clone()
-                    .unwrap_or_default(),
-                duration: Duration::from_secs(
-                    u64::try_from(
-                        spec.lease_duration_seconds
-                            .unwrap_or_else(|| seconds(config.duration)),
-                    )
-                    .unwrap_or(0),
-                ),
-            })
+            fresh(&seen(config, current, spec))
         })
         .await
+    }
+
+    /// Who holds the lease, when another holder does and `fresh` judges its
+    /// lease to hold, as [`Writer::take_lease_judged`] would judge it: a
+    /// read, and no write. `None` when nobody holds it, its holder stopped
+    /// renewing it, or it is this holder's. For a replica that may look at
+    /// the lease but not take it.
+    pub async fn look_at_lease_judged(
+        &self,
+        config: &LeaseConfig,
+        fresh: impl FnOnce(&Seen) -> bool,
+    ) -> Result<Option<String>, Error> {
+        self.check(&config.namespace)?;
+        let leases: Api<Lease> = Api::namespaced(self.client.clone(), &config.namespace);
+        let Some(current) = leases.get_opt(&config.name).await? else {
+            return Ok(None);
+        };
+        let spec = current.spec.clone().unwrap_or_default();
+        let holder = spec.holder_identity.clone().unwrap_or_default();
+        let other = !holder.is_empty() && holder != config.holder;
+        Ok((other && fresh(&seen(config, &current, &spec))).then_some(holder))
     }
 
     /// The take of both: `fresh` says whether another holder's lease, as
