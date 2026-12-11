@@ -993,6 +993,26 @@ pub fn name_agent_waits(
     }
 }
 
+/// Brings what the views say of the agents from `old`, what the placing
+/// step said when the views were made, to `new`, what it says now: the
+/// views are made before the placing step of the same tick, so an agent's
+/// status says placed at the tick the keeper goes idle, not one later.
+pub fn rename_agent_waits(
+    views: &mut [WorkloadView],
+    old: &std::collections::BTreeMap<tenir_record::values::WorkloadRef, String>,
+    new: &std::collections::BTreeMap<tenir_record::values::WorkloadRef, String>,
+) {
+    for (workload, why) in old {
+        let name = workload.to_string();
+        if let Some(view) = views.iter_mut().find(|v| v.workload == name)
+            && let Some(base) = view.because.strip_suffix(&format!(": {why}"))
+        {
+            view.because = base.to_owned();
+        }
+    }
+    name_agent_waits(views, new);
+}
+
 /// The platform's components, with the reasons they are there.
 pub fn component_views(
     record: &tenir_record::Snapshot,

@@ -2447,6 +2447,11 @@ where
                         // it: until then the keeper is not idle.
                         let serving = self.served(&record, &platform, &mut said).await;
                         if let Ok(mut agents) = self.agents_said.lock() {
+                            if let Ok(mut views) = self.views.lock()
+                                && let Some(views) = views.as_mut()
+                            {
+                                state::rename_agent_waits(&mut views.workloads, &agents, &said);
+                            }
                             *agents = said;
                         }
                         placing.or(serving)
