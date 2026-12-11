@@ -1725,6 +1725,12 @@ door_driver="${DOOR_DRIVER:-${root}/target/debug/examples/door-driver}"
 growth_flags() {
   admin /clusters | awk -F'::' '$1 == "driver_growth" && $2 == "127.0.0.3:9001" && $3 == "health_flags" { print $4 }'
 }
+# Envoy's counts of the connections to growth's driver (the health checks'
+# own connections are not among them): made, open, closed by the remote
+# side, and of those, closed with a stream on them.
+growth_cx() {
+  echo "made $(stat_of cluster.driver_growth.upstream_cx_total), open $(stat_of cluster.driver_growth.upstream_cx_active), closed by the remote side $(stat_of cluster.driver_growth.upstream_cx_destroy_remote), of which with a stream on them $(stat_of cluster.driver_growth.upstream_cx_destroy_remote_with_active_rq)"
+}
 # A number from the real server's state, by a jq expression.
 real_state() { jq -r "$1" "${real}/state.json" 2>/dev/null; }
 # Waits for `growth_flags` to be healthy, or not, for $2 seconds.
@@ -1753,8 +1759,14 @@ wait_state() {
 if [[ ! -x "${door_driver}" ]]; then
   fail "real driver: no door-driver example at ${door_driver}"
 else
+  # The stand-in's connections that carry a stream (the access-log stream,
+  # and a question in flight if any) are counted as closed by the remote
+  # side when it stops: the counts before and after say how many.
+  echo "real driver: growth's connections before its stand-in stops: $(growth_cx)"
   kill "${replica_pid[driver-growth]}" 2>/dev/null
   wait "${replica_pid[driver-growth]}" 2>/dev/null
+  sleep 1
+  echo "real driver: growth's connections after its stand-in stopped: $(growth_cx)"
   cat "${pki}/driver-growth.key" "${pki}/driver-growth.pem" >"${work}/driver-growth-bundle.pem"
   "${door_driver}" --listen 127.0.0.3:9001 --team growth \
     --agent "${root}/fixtures/agents/files/release-helper.yaml" \
@@ -1836,16 +1848,32 @@ else
   echo "-- real driver: the door's pings on an idle connection close nothing"
   # The door pings each connection to a driver every 3 s (design 19.9); the
   # real server must answer them on a connection with no stream and close
-  # none. The real server is left idle for 11 s with the door up: only the
-  # health checks, on their own connection, reach it.
+  # none. The real server is left idle for 20 s with the door up, about six
+  # PINGs on each connection: only the health checks, on their own
+  # connection, reach it. At least two connections stay open through the
+  # wait (the access-log stream's carries a stream; the others carry
+  # none), and none has to be made again.
   remote_closed() { stat_of cluster.driver_growth.upstream_cx_destroy_remote; }
   ping_timeouts() { stat_of cluster.driver_growth.http2.keepalive_timeout; }
+  open_now() { stat_of cluster.driver_growth.upstream_cx_active; }
+  made_so_far() { stat_of cluster.driver_growth.upstream_cx_total; }
   closed_before=$(remote_closed)
   timeouts_before=$(ping_timeouts)
+  made_before=$(made_so_far)
   asked=$(real_state '.checks')
-  sleep 11
+  echo "real driver: before the idle wait, growth's connections: $(growth_cx)"
+  fewest_open=$(open_now)
+  for _ in $(seq 1 20); do
+    sleep 1
+    open=$(open_now)
+    [[ "${open:-0}" -lt "${fewest_open:-0}" ]] && fewest_open=${open:-0}
+  done
   [[ "$(real_state '.checks')" == "${asked}" ]] || fail "real driver: the idle wait was not idle"
-  echo "real driver: after 11 s idle, connections to growth's driver closed by the remote side ${closed_before:-0} -> $(remote_closed), ping timeouts ${timeouts_before:-0} -> $(ping_timeouts), open now $(stat_of cluster.driver_growth.upstream_cx_active)"
+  echo "real driver: after 20 s idle, growth's connections: $(growth_cx); ping timeouts ${timeouts_before:-0} -> $(ping_timeouts), at least ${fewest_open:-0} open through the wait"
+  [[ "${fewest_open:-0}" -ge 2 ]] ||
+    fail "real driver: ${fewest_open:-0} connection(s) open at some point of the wait, not at least 2 for the pings"
+  [[ "$(made_so_far)" == "${made_before}" ]] ||
+    fail "real driver: $(($(made_so_far) - ${made_before:-0})) new connection(s) made during the idle wait"
   [[ "$(remote_closed)" == "${closed_before}" ]] ||
     fail "real driver: the real server closed $(($(remote_closed) - ${closed_before:-0})) idle connection(s) the door pinged"
   [[ "$(ping_timeouts)" == "${timeouts_before}" ]] ||

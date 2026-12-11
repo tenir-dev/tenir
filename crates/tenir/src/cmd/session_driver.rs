@@ -258,8 +258,14 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
             .await
             .context("the cluster, from inside")?;
         let reader = Reader::in_cluster().context("the cluster, from inside")?;
+        let tls = Arc::new(Tls::new(TlsFiles {
+            bundle: args.serving_bundle.clone(),
+            client_ca: args.door_ca_file.clone(),
+            client_identity: args.door_identity.clone(),
+        }));
+        let port = DoorPort::new(tls.clone());
         let lease = KubeLease::new(writer.clone(), &namespace, &args.lease, &holder, timing);
-        let leadership = Arc::new(Leadership::new(lease, timing));
+        let leadership = Arc::new(leadership(lease, timing, &port));
         // Events, written by the replica that acts alone (S18).
         let events = {
             let leadership = leadership.clone();
@@ -271,12 +277,6 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
                 move || leadership.acting(),
             )
         };
-        let tls = Arc::new(Tls::new(TlsFiles {
-            bundle: args.serving_bundle.clone(),
-            client_ca: args.door_ca_file.clone(),
-            client_identity: args.door_identity.clone(),
-        }));
-        let port = DoorPort::new(tls.clone());
         let listener = bind_probes(args.probes)
             .await
             .with_context(|| format!("listening for the probes on {}", args.probes))?;
@@ -298,32 +298,81 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
             tls,
             std::future::pending(),
         ));
-        let (stop, watch) = DoorWatch::new(door, port, super::stopped());
         eprintln!(
-            "tenir session-driver {} serves team {team} from {namespace}, a pass every {}s, the door on {}",
+            "tenir session-driver {} serves team {team} from {namespace}, a pass every {}s, the door on {}, a lease of {}s whose lead is {} ms",
             env!("CARGO_PKG_VERSION"),
             args.tick,
-            args.door_listen
+            args.door_listen,
+            args.lease_seconds,
+            timing.serve_lead.as_millis()
         );
+        if let Some(short) = short_lead(timing) {
+            eprintln!("tenir session-driver: {short}");
+        }
         let mut said = Said::default();
-        service
-            .run(
-                Duration::from_secs(args.tick),
-                stop,
-                |tick| match tick {
-                    Ok(tick) => said.tick(&tick),
-                    Err(e) => said.line(format!("a pass failed: {e}")),
-                },
-                |e| eprintln!("tenir session-driver: the lease: {e}"),
-            )
-            .await;
-        eprintln!("tenir session-driver: stopped, and gave the lease back");
-        // The door's port refuses every question from the stop on, and its
-        // log streams ended within a tenth of a second of it.
-        probes.abort();
-        watch.end()
+        run_beside_the_door(door, port, super::stopped(), |stop| async {
+            service
+                .run(
+                    Duration::from_secs(args.tick),
+                    stop,
+                    |tick| match tick {
+                        Ok(tick) => said.tick(&tick),
+                        Err(e) => said.line(format!("a pass failed: {e}")),
+                    },
+                    |e| eprintln!("tenir session-driver: the lease: {e}"),
+                )
+                .await;
+            eprintln!("tenir session-driver: stopped, and gave the lease back");
+            // The door's port refuses every question from the stop on, and
+            // its log streams ended within a tenth of a second of it.
+            probes.abort();
+        })
+        .await
     })?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// This replica's lease loop (design 19.9): it takes the lease only while
+/// its port for the door can serve, and only looks while it cannot. A
+/// replica that already leads keeps renewing whatever the port says: a
+/// later reload that fails keeps the files in use, and a server that ends
+/// stops the run ([`DoorWatch`]).
+fn leadership<L: Lease>(lease: L, timing: Timing, port: &DoorPort) -> Leadership<L> {
+    let port = port.clone();
+    Leadership::new(lease, timing).taking_only_while(move || port.can_serve())
+}
+
+/// What the start says when the lease's lead is under the door's bound,
+/// `DRIVER_SERVE_LEAD_MS`: a lease under 15 s.
+fn short_lead(timing: Timing) -> Option<String> {
+    let bound = Duration::from_millis(DRIVER_SERVE_LEAD_MS);
+    (timing.serve_lead < bound).then(|| {
+        format!(
+            "a lease of {}s gives a lead of {} ms, under the door's {} ms: at the edge of a lost lease the door may still send questions this replica refuses; never two replicas acting",
+            timing.duration.as_secs(),
+            timing.serve_lead.as_millis(),
+            DRIVER_SERVE_LEAD_MS
+        )
+    })
+}
+
+/// The command's wiring of the door's server and the lease's loop: `run`
+/// is given the watch's stop ([`DoorWatch`]), which ends on `stopped` or
+/// when the door's server ends; once `run` is done, the server is stopped,
+/// and the result is an error when the server had ended first.
+async fn run_beside_the_door<E, F>(
+    door: JoinHandle<Result<(), E>>,
+    port: DoorPort,
+    stopped: impl Future<Output = ()> + 'static,
+    run: impl FnOnce(Pin<Box<dyn Future<Output = ()>>>) -> F,
+) -> anyhow::Result<()>
+where
+    E: std::fmt::Display + Send + 'static,
+    F: Future<Output = ()>,
+{
+    let (stop, watch) = DoorWatch::new(door, port, stopped);
+    run(Box::pin(stop)).await;
+    watch.end()
 }
 
 /// The door's port, as the readiness probe sees it: it can serve once its
@@ -1526,13 +1575,15 @@ mod tests {
     }
 
     /// S41 a (design 19.9): when the door's server ends while the replica
-    /// runs, whether it returns or panics, the replica stops acting, hands
-    /// the lease back, and its run ends in an error, so the process exits
-    /// non-zero; the door's port no longer counts as able to serve. The run
-    /// is the lease's own loop, which `Service::run` drives in the command:
-    /// a `Service` needs Substrate, so this test cannot build one, and a
-    /// server that fails with a transport error mid-run cannot be made
-    /// here; a task that returns and one that panics stand in for it.
+    /// runs, whether it returns or panics, the command's wiring
+    /// ([`run_beside_the_door`]) stops the run by the watch's stop: the
+    /// replica stops acting and hands the lease back, and the result is an
+    /// error, so the process exits non-zero; the door's port no longer
+    /// counts as able to serve. SIGTERM never comes (`pending`), so a wiring
+    /// that gave the run the plain stop would never end, and one that
+    /// dropped the watch's result would be `Ok`. The run is the lease's own
+    /// loop, which `Service::run` drives in the command: a `Service` needs
+    /// Substrate, so this test cannot build one.
     #[tokio::test]
     async fn a_door_server_that_ends_gives_the_lease_back_and_fails_the_run() {
         use tenir_sessions::leader::memory::Memory;
@@ -1540,47 +1591,177 @@ mod tests {
         for (how, said) in [("returns", "returned"), ("panics", "panicked")] {
             let store = Memory::new();
             let timing = Timing::default();
-            let a = Arc::new(Leadership::new(
+            let port = port_that_serves();
+            let a = Arc::new(leadership(
                 store.holder("driver-a", timing.duration),
                 timing,
+                &port,
             ));
             let door = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 assert!(how != "panics", "the door's server panics, as a test");
                 Ok::<(), String>(())
             });
-            let port = port_that_serves();
-            let (stop, watch) = DoorWatch::new(door, port.clone(), std::future::pending());
-            let running = tokio::spawn({
+            let wired = run_beside_the_door(door, port.clone(), std::future::pending(), |stop| {
                 let a = a.clone();
                 async move { a.run(stop, |_| {}).await }
             });
-            a.first_look().await;
-            assert!(a.acting(), "{how}: it leads");
-            assert_eq!(store.holder_now().as_deref(), Some("driver-a"), "{how}");
-            assert!(port.can_serve(), "{how}");
-            tokio::time::timeout(Duration::from_secs(10), running)
-                .await
+            let leads = async {
+                a.first_look().await;
+                assert!(a.acting(), "{how}: it leads");
+                assert_eq!(store.holder_now().as_deref(), Some("driver-a"), "{how}");
+                assert!(port.can_serve(), "{how}");
+            };
+            let (ended, ()) =
+                tokio::join!(tokio::time::timeout(Duration::from_secs(10), wired), leads);
+            let failed = ended
                 .unwrap_or_else(|_| panic!("{how}: the run did not stop"))
-                .unwrap();
+                .unwrap_err()
+                .to_string();
             assert!(!a.acting() && !a.serving(), "{how}: it stopped acting");
             assert_eq!(store.holder_now(), None, "{how}: the lease is handed back");
             assert!(!port.can_serve(), "{how}: the port no longer serves");
-            let failed = watch.end().unwrap_err().to_string();
             assert!(failed.contains(said), "{how}: {failed}");
             assert!(failed.contains("gave the lease back"), "{how}: {failed}");
         }
     }
 
-    /// A stop by SIGTERM while the door's server runs is no error, and
-    /// stops the server.
+    /// A stop by SIGTERM while the door's server runs, through the
+    /// command's wiring: the run stops, hands the lease back, and the
+    /// result is no error; the server is stopped.
     #[tokio::test]
     async fn a_stop_while_the_door_s_server_runs_is_no_error() {
-        let door = tokio::spawn(std::future::pending::<Result<(), String>>());
+        use tenir_sessions::leader::memory::Memory;
+
+        let store = Memory::new();
+        let timing = Timing::default();
         let port = port_that_serves();
-        let (stop, watch) = DoorWatch::new(door, port, async {});
-        stop.await;
-        watch.end().unwrap();
+        let a = Arc::new(leadership(
+            store.holder("driver-a", timing.duration),
+            timing,
+            &port,
+        ));
+        let door = tokio::spawn(std::future::pending::<Result<(), String>>());
+        let server = door.abort_handle();
+        let (term, termed) = oneshot::channel::<()>();
+        let stopped = async {
+            let _ = termed.await;
+        };
+        let wired = run_beside_the_door(door, port, stopped, |stop| {
+            let a = a.clone();
+            async move { a.run(stop, |_| {}).await }
+        });
+        let leads = async {
+            a.first_look().await;
+            assert!(a.acting());
+            term.send(()).unwrap();
+        };
+        let (ended, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(10), wired), leads);
+        ended.expect("the run stops").expect("a stop is no error");
+        assert!(!a.acting());
+        assert_eq!(store.holder_now(), None, "the lease is handed back");
+        tokio::task::yield_now().await;
+        assert!(server.is_finished(), "the server is stopped");
+    }
+
+    /// S41 a (design 19.9): a replica whose port for the door cannot serve
+    /// does not take the lease. Two replicas race for a free lease; A has
+    /// no usable files, and though it looks first it never holds the lease,
+    /// and is ready by its looks (the probes' other rule still makes it
+    /// unready); B takes it. Once A's files can be used, it takes a lease
+    /// that is free. In real time: a replica that does not act looks every
+    /// second.
+    #[tokio::test]
+    async fn a_replica_whose_door_port_cannot_serve_does_not_take_the_lease() {
+        use tenir_sessions::leader::memory::Memory;
+
+        let store = Memory::new();
+        let timing = Timing::default();
+        let dir = tempfile::tempdir().unwrap();
+        let files = door_files(dir.path());
+        let good = std::fs::read(&files.bundle).unwrap();
+        std::fs::write(&files.bundle, "not a bundle").unwrap();
+        let tls = Arc::new(Tls::new(files.clone()));
+        assert!(tls.reload().is_err());
+        let a_port = DoorPort::new(tls.clone());
+        let a = Arc::new(leadership(
+            store.holder("driver-a", timing.duration),
+            timing,
+            &a_port,
+        ));
+        let b = Arc::new(leadership(
+            store.holder("driver-b", timing.duration),
+            timing,
+            &port_that_serves(),
+        ));
+        let run = |l: Arc<Leadership<tenir_sessions::leader::memory::MemoryLease>>| {
+            let (stop, stopped) = oneshot::channel::<()>();
+            let running = tokio::spawn(async move {
+                l.run(
+                    async {
+                        let _ = stopped.await;
+                    },
+                    |e| panic!("the lease: {e}"),
+                )
+                .await;
+            });
+            (stop, running)
+        };
+        let (stop_a, running_a) = run(a.clone());
+        a.first_look().await;
+        let (stop_b, running_b) = run(b.clone());
+        b.first_look().await;
+        assert!(b.acting(), "B takes the free lease at its first look");
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!a.acting(), "A never takes the lease");
+            assert!(a.ready(), "A still looks, with an answer");
+        }
+        assert!(b.acting());
+        assert_eq!(store.holder_now().as_deref(), Some("driver-b"));
+        stop_b.send(()).unwrap();
+        running_b.await.unwrap();
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!a.acting(), "A takes no lease handed back");
+        }
+        assert!(store.holder_now().is_none(), "a free lease stays free");
+        std::fs::write(&files.bundle, &good).unwrap();
+        assert!(tls.reload().unwrap());
+        for _ in 0..30 {
+            if a.acting() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(a.acting(), "its files can be used: it takes the free lease");
+        assert_eq!(store.holder_now().as_deref(), Some("driver-a"));
+        stop_a.send(()).unwrap();
+        running_a.await.unwrap();
+    }
+
+    /// The start says the lead, and a lease under 15 s says on its own line
+    /// that its lead is under the door's bound, and what that costs.
+    #[test]
+    fn a_lease_under_15_s_says_its_lead_is_under_the_door_s() {
+        let timing = |seconds: &str| {
+            Cli::try_parse_from([
+                "session-driver",
+                "--team",
+                "growth",
+                "--lease-seconds",
+                seconds,
+            ])
+            .unwrap()
+            .args
+            .timing()
+        };
+        assert_eq!(short_lead(timing("15")), None);
+        assert_eq!(short_lead(timing("60")), None);
+        let six = short_lead(timing("6")).expect("a 6 s lease's lead is short");
+        assert!(six.contains("lead of 800 ms"), "{six}");
+        assert!(six.contains(&format!("{DRIVER_SERVE_LEAD_MS} ms")), "{six}");
+        assert!(six.contains("never two replicas acting"), "{six}");
     }
 
     #[test]
