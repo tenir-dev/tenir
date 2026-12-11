@@ -429,9 +429,10 @@ no_envoy_header() {
   envoy_checked=$((envoy_checked + 1))
   [[ -z "${found}" ]] || fail "$1: the caller got ${found}"
   # The door's refusal for a full budget is the only answer with its
-  # header and retry-after: no driver's answer, the redirect it turns into
-  # a 403 among them, and no agent's.
-  found=$(grep -iE '^(tenir-door-refusal|retry-after):' "${work}/head" | tr -d '\r' | tr '\n' ' ')
+  # header: no driver's answer, the redirect it turns into a 403 among
+  # them, and no agent's. A driver's own retry-after reaches the caller
+  # (its "Substrate is busy" sends one), so only the header is the door's.
+  found=$(grep -iE '^tenir-door-refusal:' "${work}/head" | tr -d '\r' | tr '\n' ' ')
   [[ -z "${found}" ]] || fail "$1: an answer that is no full budget's refusal carried ${found}"
   if grep -qi '^x-test-envoy-sent-by-agent:' "${work}/head"; then envoy_from_agent=$((envoy_from_agent + 1)); fi
   if grep -qi '^x-test-envoy-sent-by-driver:' "${work}/head"; then envoy_from_driver=$((envoy_from_driver + 1)); fi
@@ -1075,30 +1076,36 @@ done
 # A team's cluster towards the router, as Envoy reads it: its connections
 # open, its requests in flight and waiting, and what is left of each bound.
 readouts() {
-  admin /stats | grep -E "^cluster\.router_$1\.(upstream_cx_active|upstream_cx_total|upstream_cx_idle_timeout|upstream_rq_active|upstream_rq_pending_active|circuit_breakers\.default\.remaining_(cx|rq|pending)):"
+  admin /stats | grep -E "^cluster\.router_$1\.(upstream_cx_active|upstream_cx_total|upstream_cx_overflow|upstream_cx_idle_timeout|upstream_rq_active|upstream_rq_pending_active|circuit_breakers\.default\.remaining_(cx|rq|pending)):"
 }
 readout() { awk -F': ' -v k="cluster.router_$1.$2" '$1 == k { print $2 }' "$3"; }
 # Once a case's requests are answered, the team holds none in flight and
-# none waiting, its whole budget is left, and the connections it keeps open
-# leave room for a whole budget of new ones.
+# none waiting, and its whole budget is left. Its connections stay open,
+# idle, for the next burst: a request that finds one takes it, and the
+# door makes one only for a request that waits. The limit on connections
+# never bound (upstream_cx_overflow stays 0): it is what the requests in
+# flight and waiting can open, and the readouts add up to it.
 drained() {
   local team="$1" budget="$2" limit="$3" name="$4" file="${bounds}/readouts-$5.txt"
   sleep 0.5
   readouts "${team}" >"${file}"
-  local cx rq pending left_cx left_rq left_pending
+  local cx rq pending left_cx left_rq left_pending overflow
   cx=$(readout "${team}" upstream_cx_active "${file}")
+  overflow=$(readout "${team}" upstream_cx_overflow "${file}")
   rq=$(readout "${team}" upstream_rq_active "${file}")
   pending=$(readout "${team}" upstream_rq_pending_active "${file}")
   left_cx=$(readout "${team}" circuit_breakers.default.remaining_cx "${file}")
   left_rq=$(readout "${team}" circuit_breakers.default.remaining_rq "${file}")
   left_pending=$(readout "${team}" circuit_breakers.default.remaining_pending "${file}")
   echo "${name}: router_${team} holds ${cx} connection(s) open, ${rq} request(s) in flight and ${pending} waiting;" \
-    "left: remaining_cx ${left_cx} of ${limit}, remaining_rq ${left_rq} and remaining_pending ${left_pending} of ${budget}"
+    "left: remaining_cx ${left_cx} of ${limit}, remaining_rq ${left_rq} and remaining_pending ${left_pending} of ${budget};" \
+    "the limit on connections bound ${overflow} time(s)"
   [[ "${rq}" -eq 0 && "${pending}" -eq 0 ]] || fail "${name}: router_${team} still holds requests"
   [[ "${left_rq}" -eq "${budget}" && "${left_pending}" -eq "${budget}" ]] ||
     fail "${name}: router_${team} has less than its budget left"
-  [[ "$((cx + left_cx))" -eq "${limit}" && "${left_cx}" -ge "${budget}" ]] ||
-    fail "${name}: router_${team}'s open connections leave room for ${left_cx} new ones, not a whole budget"
+  [[ "$((cx + left_cx))" -eq "${limit}" ]] ||
+    fail "${name}: router_${team} holds ${cx} connections and has ${left_cx} left, not ${limit} together"
+  [[ "${overflow}" -eq 0 ]] || fail "${name}: router_${team}'s limit on connections bound ${overflow} time(s)"
 }
 drained claims "${claims_budget}" "${claims_cx}" "budget, after the flood" after-flood
 
@@ -2250,9 +2257,11 @@ else
   # real server must answer them on a connection with no stream and close
   # none. The real server is left idle for 20 s with the door up, about six
   # PINGs on each connection: only the health checks, on their own
-  # connection, reach it. At least two connections stay open through the
-  # wait (the access-log stream's carries a stream; the others carry
-  # none), and none has to be made again.
+  # connection, reach it. Each of Envoy's workers keeps its connection open
+  # through the wait, and none has to be made again. With more than one
+  # worker, at least two stay open: the access-log stream's carries a
+  # stream, the others carry none. With one worker, its one connection
+  # carries the access-log stream and the questions alike.
   remote_closed() { stat_of cluster.driver_growth.upstream_cx_destroy_remote; }
   ping_timeouts() { stat_of cluster.driver_growth.http2.keepalive_timeout; }
   open_now() { stat_of cluster.driver_growth.upstream_cx_active; }
@@ -2270,8 +2279,9 @@ else
   done
   [[ "$(real_state '.checks')" == "${asked}" ]] || fail "real driver: the idle wait was not idle"
   echo "real driver: after 20 s idle, growth's connections: $(growth_cx); ping timeouts ${timeouts_before:-0} -> $(ping_timeouts), at least ${fewest_open:-0} open through the wait"
-  [[ "${fewest_open:-0}" -ge 2 ]] ||
-    fail "real driver: ${fewest_open:-0} connection(s) open at some point of the wait, not at least 2 for the pings"
+  need_open=$((workers > 1 ? 2 : 1))
+  [[ "${fewest_open:-0}" -ge "${need_open}" ]] ||
+    fail "real driver: ${fewest_open:-0} connection(s) open at some point of the wait, not at least ${need_open} for the pings"
   [[ "$(made_so_far)" == "${made_before}" ]] ||
     fail "real driver: $(($(made_so_far) - ${made_before:-0})) new connection(s) made during the idle wait"
   [[ "$(remote_closed)" == "${closed_before}" ]] ||
