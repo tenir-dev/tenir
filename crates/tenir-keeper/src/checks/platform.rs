@@ -264,7 +264,9 @@ fn scrubbed(raw: &str) -> String {
         regex::Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]*@").expect("the pattern")
     });
     static QUERY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"([?&][^=&\s#]+=)[^&\s#]*").expect("the pattern")
+        // A value ends before a colon or a comma that ends its word: the
+        // runtime's `<url>: 401 Unauthorized` keeps its colon.
+        regex::Regex::new(r"([?&][^=&\s#]+=)(?:[^&\s#]*[^&\s#:,;])?").expect("the pattern")
     });
     static SCHEME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9+/=._~-]{8,}").expect("the pattern")
@@ -288,18 +290,23 @@ fn scrubbed(raw: &str) -> String {
 }
 
 /// The kubelet's message about a pull, fit to be said: scrubbed as
-/// [`scrubbed`] says, and at most its last 300 characters. The runtime
-/// names the image, often more than once, before the cause: the cause is
-/// at the end, and the image is said beside it.
+/// [`scrubbed`] says, and at most its last 300 characters, from the start
+/// of a word. The runtime names the image, often more than once, before
+/// the cause: the cause is at the end, and the image is said beside it.
 pub fn kubelet_message(raw: &str) -> String {
     let line = scrubbed(raw);
     let count = line.chars().count();
     if count <= KUBELET_MESSAGE_CHARS {
         return line;
     }
-    let mut cut = String::from("…");
-    cut.extend(line.chars().skip(count - KUBELET_MESSAGE_CHARS));
-    cut
+    let start = count - KUBELET_MESSAGE_CHARS;
+    let tail: String = line.chars().skip(start).collect();
+    let at_a_word = line.chars().nth(start - 1) == Some(' ');
+    let tail = match tail.split_once(' ') {
+        Some((_, word_on)) if !at_a_word && !word_on.is_empty() => word_on,
+        _ => tail.as_str(),
+    };
+    format!("…{tail}")
 }
 
 /// What an operator reads where pods wait to pull Tenir's image and the
