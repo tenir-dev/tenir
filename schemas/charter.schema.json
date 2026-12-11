@@ -608,7 +608,7 @@
           ]
         },
         "pullSecret": {
-          "description": "The Secret that Tenir's service accounts name for kubelet's pulls.\nWithout it, the nodes pull as they are set up to.\nWith agents, the user makes this Secret in `tenir-door` and in each\nteam's `tenir-runs-<team>` too, since the door's key relay and each\nteam's session driver run Tenir's image there; Tenir writes none and\ncopies none, and says where one is missing.",
+          "description": "The Secret that Tenir's service accounts name for kubelet's pulls.\nWithout it, the nodes pull as they are set up to.\nWith agents, the user makes this Secret in `tenir-door` and in each\nteam's `tenir-runs-<team>` too, since the door's key relay and each\nteam's session driver run Tenir's image there; Tenir writes none and\ncopies none, and says where a pod cannot pull Tenir's image.",
           "anyOf": [
             {
               "$ref": "#/$defs/Name"

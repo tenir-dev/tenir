@@ -326,7 +326,7 @@ pub struct Registry {
     /// With agents, the user makes this Secret in `tenir-door` and in each
     /// team's `tenir-runs-<team>` too, since the door's key relay and each
     /// team's session driver run Tenir's image there; Tenir writes none and
-    /// copies none, and says where one is missing.
+    /// copies none, and says where a pod cannot pull Tenir's image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_secret: Option<Name>,
 }
