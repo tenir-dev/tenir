@@ -234,14 +234,14 @@
       "type": "object",
       "properties": {
         "files": {
-          "description": "The directories that survive a suspend, a new version, a replaced\nworker and a Substrate upgrade. Nothing else does.",
+          "description": "The directories that are to survive a suspend, a new version, a\nreplaced worker and a Substrate upgrade. Nothing else is to. Not\nbuilt yet: nothing suspends a session or saves its files, so kept\nfiles do not survive a worker's end.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/KeptDir"
           }
         },
         "saveEvery": {
-          "description": "How often a session that never goes idle is saved: a suspend that\nwaits until its files are in storage.",
+          "description": "How often a session that never goes idle is to be saved: a suspend\nthat waits until its files are in storage. Accepted and not acted on\nyet.",
           "anyOf": [
             {
               "$ref": "#/$defs/Duration"
@@ -491,7 +491,7 @@
       "type": "string"
     },
     "Serve": {
-      "description": "How an agent is called and kept running. Without `per`, one actor serves\neach session.",
+      "description": "How an agent is called and kept running. Without `per`, one actor serves\neach session.\n\nWhat this release does with an agent: Tenir places an accepted agent and\nits team's session driver, and a caller that the agent lists reaches it\nthrough the door, one actor for each session. It does not yet draft an\nagent, run a trial of one, place a new version over a placed agent, take\none off, or suspend, save, expire or end a session. So `suspendAfter`,\n`resumeWithin`, `sessions.expireAfter` and `moveEveryone`, here, and\n`saveEvery`, under `keep`, are accepted and not acted on yet. A change of\na placed agent's `callers`, its reach or its `atOnce` passes the gate and\ndoes not take effect: the placed ones stay in force.",
       "type": "object",
       "properties": {
         "answerWithin": {
@@ -513,7 +513,7 @@
           }
         },
         "moveEveryone": {
-          "description": "Marks this version \"move everyone\": each session moves to it at its\nnext suspend, instead of finishing on the version it started on. It\nkeeps the same files as the version it replaces. The mark holds for\nthe version it came with and for no later one: a later version that\ncarries it still is refused, and one without it moves nobody.",
+          "description": "Marks this version \"move everyone\": each session is to move to it at\nits next suspend, instead of finishing on the version it started on.\nAccepted and not acted on yet: no new version is placed over a placed\nagent. It keeps the same files as the version it replaces. The mark\nholds for the version it came with and for no later one: a later\nversion that carries it still is refused, and one without it moves\nnobody.",
           "type": "boolean"
         },
         "per": {
@@ -533,7 +533,7 @@
           ]
         },
         "resumeWithin": {
-          "description": "How soon a suspended session answers again, at most 8 seconds.",
+          "description": "How soon a suspended session answers again, at most 8 seconds.\nAccepted and not acted on yet: no session is suspended.",
           "anyOf": [
             {
               "$ref": "#/$defs/Duration"
@@ -555,7 +555,7 @@
           ]
         },
         "suspendAfter": {
-          "description": "How long a session goes without a request in flight before it is\nsuspended.",
+          "description": "How long a session goes without a request in flight before it is\nsuspended. Accepted and not acted on yet: Tenir suspends no idle\nsession.",
           "anyOf": [
             {
               "$ref": "#/$defs/Duration"
@@ -580,7 +580,7 @@
       "type": "object",
       "properties": {
         "expireAfter": {
-          "description": "How long a session that gets no request is kept before it is deleted\nwith its files. Without it, 7 days.",
+          "description": "How long a session that gets no request is kept before it is to be\ndeleted with its files. Without it, 7 days. Accepted and not acted\non yet: Tenir expires no session.",
           "anyOf": [
             {
               "$ref": "#/$defs/Duration"
