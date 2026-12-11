@@ -367,7 +367,8 @@ mod tests {
                 .unwrap()
         };
         // (name, CPU in millicores, memory in MiB) of each pod.
-        let mut pods: Vec<(&str, Vec<(String, u128, u128)>)> = Vec::new();
+        type Pods = Vec<(String, u128, u128)>;
+        let mut pods: Vec<(&str, Pods)> = Vec::new();
         for pack in ["ax", "tenir"] {
             let mut found = Vec::new();
             let dir = root.join("packs").join(pack).join("templates");
