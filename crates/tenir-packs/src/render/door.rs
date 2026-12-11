@@ -999,9 +999,10 @@ fn bootstrap() -> Value {
 /// What bounds memory is the shedding, not the cap on connections. The
 /// pod's limit is 512 MiB. An idle caller's connection costs Envoy its TLS
 /// session and connection state: CI's job `door` measures it on Envoy
-/// 1.39.5 under the pod's limit (run 48825580491): 2,047 idle TLS
-/// connections grew Envoy's heap by 25.6 MB, about 12.5 KB each, and the
-/// container's memory from 32 MiB to 60 MiB, 11 % of the limit. A busy
+/// 1.39.5 under the pod's limit, with one worker (run 48842766909): 2,047
+/// idle TLS connections grew Envoy's heap by 25.5 MB, about 12.5 KB each,
+/// and the container's memory from 28 MiB to 55 MiB, 10 % of the limit,
+/// about 14 KB each. A busy
 /// HTTP/2 connection may hold far more: it carries up to
 /// [`STREAMS_PER_CONNECTION`] streams, and each may hold its window,
 /// [`STREAM_WINDOW_BYTES`], in Envoy's codec and up to
@@ -1753,6 +1754,17 @@ fn router_cluster(team: &Name) -> String {
 /// [`ROUTER_IDLE_CONNECTION`] passes: had the connections been the budget,
 /// as before, one burst's idle connections would have left the next burst a
 /// fraction of it. So `max_connections` is 2 × [`WORKERS`] × the budget.
+///
+/// CI's job `door` shows it on Envoy 1.39.5 with one worker (run
+/// 48842766909): 80 of claims' requests at once (budget 32), to an agent
+/// that answers after 4 s, got 32 answers and 48 refusals, each refusal
+/// within 63 ms, and the router held 32 at once. Claims then kept 51
+/// connections open, 32 that served and 19 made for requests that were
+/// refused, of a limit of 64 that never bound. A second burst of 32 on one
+/// HTTP/2 connection was served whole, held by the router at once, on the
+/// idle connections, with no new one made. A burst of 100 on one
+/// connection to growth (budget 80) got 80 answers and 20 refusals. Every
+/// idle connection was closed within the idle time.
 ///
 /// No route of the door retries, and a caller's `x-envoy-retry-on` goes at
 /// the edge, so no retry is ever in flight: `max_retries` is 0. The
