@@ -5478,7 +5478,8 @@ async fn the_step_images_waits_for_the_person_to_copy_what_the_mirror_lacks() {
 }
 
 /// A mirror that asks this machine for a sign-in is the cluster's to read:
-/// the step goes on, and says it could not read it.
+/// the step goes on, and says it could not read it. Tenir's image is pinned
+/// by the digest its release publishes, which the copy keeps.
 #[tokio::test]
 async fn a_mirror_that_asks_for_a_sign_in_is_left_to_the_cluster() {
     let images = Images::with_mirror(Source::Serves, asking_registry().await).await;
@@ -5493,8 +5494,14 @@ async fn a_mirror_that_asks_for_a_sign_in_is_left_to_the_cluster() {
     );
     assert_eq!(
         state["images"]["tenirImage"],
-        format!("{}/tenir:{}", images.at, env!("CARGO_PKG_VERSION")).as_str(),
-        "by its tag, which the cluster reads: {state:#}"
+        format!(
+            "{}/tenir:{}@{}",
+            images.at,
+            env!("CARGO_PKG_VERSION"),
+            tenir_digest()
+        )
+        .as_str(),
+        "by the published image's digest: {state:#}"
     );
 }
 
