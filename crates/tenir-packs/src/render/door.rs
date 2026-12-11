@@ -1796,10 +1796,7 @@ fn agent_routes(agent: &Agent) -> Vec<Value> {
     // What a wrong driver would let through on a reserved path.
     let refused = json!({ "status": 502, "body": { "inline_string": "the session driver answers this call itself\n" } });
     let to_router = |rewrite: Value| -> Value {
-        // TEMPORARY, to be reverted: every team's requests on one budget,
-        // claims', as one shared cluster had them.
-        let _ = router_cluster(team);
-        let mut route = json!({ "cluster": "router_claims", "timeout": timeout, "host_rewrite_literal": HOST });
+        let mut route = json!({ "cluster": router_cluster(team), "timeout": timeout, "host_rewrite_literal": HOST });
         for (key, value) in rewrite.as_object().into_iter().flatten() {
             route[key] = value.clone();
         }
