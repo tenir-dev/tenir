@@ -1035,16 +1035,16 @@ fn bootstrap() -> Value {
 /// idle TLS connections grew Envoy's heap by 25.5 MB, about 12.5 KB each,
 /// and the container's memory from 28 MiB to 55 MiB, 10 % of the limit,
 /// about 14 KB each. A busy
-/// HTTP/2 connection may hold far more: it carries up to
-/// [`STREAMS_PER_CONNECTION`] streams, and each may hold its window,
-/// [`STREAM_WINDOW_BYTES`], in Envoy's codec and up to
-/// [`BUFFER_LIMIT_BYTES`] in the connection manager, both of them soft
-/// limits that stop reading once passed, not caps. That is up to about
-/// 100 × (64 + 32) KiB, some 9 MiB, for one caller's connection, and 2,048
-/// such connections would take far more than the limit.
-/// [`CONNECTION_WINDOW_BYTES`] bounds what a caller has sent that the codec
-/// holds unread, not what its streams hold once read. So past what memory
-/// holds, the memory monitor sheds at [`SHED_AT`] before the kubelet kills
+/// HTTP/2 connection may hold far more. What a caller has sent that Envoy's
+/// codec holds unread, over all of the connection's streams, is bounded by
+/// the connection's window, [`CONNECTION_WINDOW_BYTES`], whatever each
+/// stream's window ([`STREAM_WINDOW_BYTES`]); what the codec has passed on
+/// is held by each of up to [`STREAMS_PER_CONNECTION`] streams, up to
+/// [`BUFFER_LIMIT_BYTES`] each in the connection manager, a soft limit that
+/// stops reading once passed, not a cap. That is about 100 × 32 KiB +
+/// 256 KiB, some 3.4 MiB, for one caller's connection, and 2,048 such
+/// connections, some 7 GiB, would take far more than the limit. So past
+/// what memory holds, the memory monitor sheds at [`SHED_AT`] before the kubelet kills
 /// the pod at 100 %, and the shedding refuses every team's new requests and
 /// connections alike, whichever team's callers filled the memory. A
 /// shedding pod stays ready, by choice (the module's doc says why).
@@ -1562,7 +1562,8 @@ fn drop_foreign_filter() -> Value {
         json!([{ "remove_on_match": { "key_matcher": { "prefix": DOOR_PREFIX } } }]),
         json!({ "not_matcher": { "single_predicate": {
             "input": answer_header(FOREIGN_MARK),
-            "value_match": { "safe_regex": { "regex": ".*" } },
+            // The matcher's own regex type requires its engine named.
+            "value_match": { "safe_regex": { "google_re2": {}, "regex": ".*" } },
         } } }),
     )
 }
@@ -1867,6 +1868,11 @@ fn router_cluster(team: &Name) -> String {
 ///   `upstream_rq_active_overflow`), and a waiting request is given a
 ///   connection as soon as one is made. Past the waiting room too, a request
 ///   is refused the same way (`upstream_rq_pending_overflow`).
+/// - A request that waits for its connection, and finds the requests in
+///   flight full once it is made, is refused then (`onUpstreamReady` attaches
+///   it through `attachStreamToClient`). So a burst past the budget may open
+///   up to a budget of extra connections to the router, made only to refuse;
+///   `max_connections` bounds them, and they close when idle.
 ///
 /// The connections are not part of the budget: `max_connections` is above
 /// anything the budget can open, so that it never binds. With an idle
@@ -3647,7 +3653,7 @@ mod tests {
         );
         assert_eq!(
             skip["predicate"]["not_matcher"]["single_predicate"]["value_match"],
-            serde_json::json!({ "safe_regex": { "regex": ".*" } })
+            serde_json::json!({ "safe_regex": { "google_re2": {}, "regex": ".*" } })
         );
         let position = |name: &str| filters.iter().position(|f| f["name"] == name).unwrap();
         for team in ["claims", "growth"] {
