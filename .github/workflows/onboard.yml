@@ -50,6 +50,11 @@ on:
         description: The step of tenir onboard the run ends after, before the approvals.
         required: false
         default: preflight
+      private-registry:
+        description: A stand-in registry that anyone may not read, as a private mirror is, which the nodes' kubelet signs in to. Goes as far as install.
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -124,6 +129,7 @@ jobs:
           TENIR_ONBOARD_LOGS: ${{ runner.temp }}/onboard-logs
           RECORD: ${{ inputs.record }}
           UNTIL: ${{ inputs.until }}
+          TENIR_ANY_REGISTRY_PRIVATE: ${{ inputs.private-registry && '1' || '' }}
         run: |
           mkdir -p "${TENIR_ONBOARD_LOGS}"
           suite/onboard.sh --reset "${RECORD}" --stand-ins --until "${UNTIL}" > "${TENIR_ONBOARD_LOGS}/output.txt" 2>&1

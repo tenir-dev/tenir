@@ -12,6 +12,7 @@ pub mod engine_job;
 pub mod ensure_secret;
 pub mod follows;
 pub mod forward;
+pub mod held_images;
 pub mod init;
 pub mod install;
 pub mod keeper;

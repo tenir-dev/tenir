@@ -93,6 +93,10 @@ enum Command {
     /// starts on the cluster.
     #[command(hide = true)]
     SampleImage(cmd::sample_image::SampleImage),
+    /// Say whether a registry holds images; run by the Job that onboarding
+    /// starts on the cluster to check a mirror with the read Secret.
+    #[command(hide = true)]
+    HeldImages(cmd::held_images::HeldImages),
     /// Run a workload's task once; run by the workload's Job.
     #[command(hide = true)]
     RunDriver(cmd::run_driver::RunDriver),
@@ -157,6 +161,7 @@ fn main() -> ExitCode {
         Some(Command::Starts(args)) => cmd::starts::run(&args),
         Some(Command::Wrap(args)) => cmd::wrap::run(&args),
         Some(Command::SampleImage(args)) => cmd::sample_image::run(&args),
+        Some(Command::HeldImages(args)) => cmd::held_images::run(&args),
         Some(Command::CopyImages(args)) => cmd::copy_images::run(&args),
         Some(Command::CheckWrap(args)) => cmd::wrap::run_check(&args),
         Some(Command::EnsureSecret(args)) => cmd::ensure_secret::run(&args),
