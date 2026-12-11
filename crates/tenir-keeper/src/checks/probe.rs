@@ -1327,6 +1327,50 @@ impl Probe for KubeProbe {
             .collect())
     }
 
+    /// As `tenir preflight` reads it: the nodes that take pods, with what
+    /// each can give, and what the pods that have not ended request.
+    async fn capacity(&self) -> Result<tenir_packs::requirements::Capacity, String> {
+        use tenir_cluster::collect::{RUNNING_PODS, node_info, requests};
+        let nodes: Vec<_> = self
+            .reader
+            .list::<k8s_openapi::api::core::v1::Node>(&ListParams::default())
+            .await
+            .map_err(|e| e.to_string())?
+            .items
+            .iter()
+            .map(node_info)
+            .collect();
+        let pods = self
+            .reader
+            .list::<Pod>(&ListParams::default().fields(RUNNING_PODS))
+            .await
+            .map_err(|e| e.to_string())?;
+        let requested = requests(&pods.items);
+        let taking = nodes.iter().filter(|n| n.schedulable);
+        Ok(tenir_packs::requirements::Capacity {
+            allocatable_cpu_millis: taking
+                .clone()
+                .map(|n| u128::from(n.allocatable_cpu_millis))
+                .sum(),
+            allocatable_memory_bytes: taking
+                .clone()
+                .map(|n| u128::from(n.allocatable_memory_bytes))
+                .sum(),
+            requested_cpu_millis: requested.cpu_millis.into(),
+            requested_memory_bytes: requested.memory_bytes.into(),
+            taking_pods: taking.count(),
+            held_back: nodes
+                .iter()
+                .filter(|n| !n.schedulable)
+                .map(|n| tenir_packs::requirements::HeldBack {
+                    node: n.name.clone(),
+                    cordoned: n.cordoned,
+                    taints: n.taints.clone(),
+                })
+                .collect(),
+        })
+    }
+
     async fn rolls(&self, to: &str) -> Result<Vec<(String, RollState)>, String> {
         // The pack `to` names, without its release: a pool that rolled for
         // another release of it is not there yet.

@@ -569,6 +569,14 @@ pub(super) fn config_of(platform: &Platform, packs: &Index) -> Config {
     config
 }
 
+/// The version of the routes that `platform` renders, which the door's
+/// ConfigMap holds under [`ROUTES_VERSION_KEY`] once it is applied: what
+/// every door pod holds when it serves the record's placed agents. Empty
+/// without a door. The keeper waits for it before it calls an agent placed.
+pub fn routes_version(platform: &Platform, packs: &Index) -> String {
+    config_of(platform, packs).routes_version
+}
+
 /// What the door's pack renders its objects from.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Config {

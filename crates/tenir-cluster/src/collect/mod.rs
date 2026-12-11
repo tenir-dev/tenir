@@ -199,7 +199,8 @@ pub struct Image {
 const POD_SECURITY: &str = "pod-security.kubernetes.io/";
 const NODE_ROLE: &str = "node-role.kubernetes.io/";
 const DEFAULT_CLASS: &str = "storageclass.kubernetes.io/is-default-class";
-const RUNNING_PODS: &str = "status.phase!=Succeeded,status.phase!=Failed";
+/// The pods whose requests the scheduler still counts: those that have not ended.
+pub const RUNNING_PODS: &str = "status.phase!=Succeeded,status.phase!=Failed";
 
 /// Reads the facts preflight needs, with a clock that tests can fix.
 pub struct Collector<'a> {
@@ -463,7 +464,7 @@ fn unread(error: &Error) -> String {
     }
 }
 
-fn node_info(node: &Node) -> NodeInfo {
+pub fn node_info(node: &Node) -> NodeInfo {
     let spec = node.spec.clone().unwrap_or_default();
     let status = node.status.clone().unwrap_or_default();
     let info = status.node_info.unwrap_or_default();
@@ -507,7 +508,7 @@ fn node_info(node: &Node) -> NodeInfo {
 
 /// The scheduler's view of a pod: its containers' requests summed, or its
 /// largest init container's when that is more, plus its overhead.
-fn requests(pods: &[Pod]) -> Requests {
+pub fn requests(pods: &[Pod]) -> Requests {
     let mut total = Requests::default();
     for pod in pods {
         let Some(spec) = &pod.spec else { continue };

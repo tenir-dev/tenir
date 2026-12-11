@@ -585,6 +585,13 @@ pub trait Probe {
         &self,
         to: &str,
     ) -> impl Future<Output = Result<Vec<(String, RollState)>, String>> + Send;
+    /// The nodes' room, as `tenir preflight` reads it: what the nodes that
+    /// take pods can give, and what the pods that run request already.
+    fn capacity(
+        &self,
+    ) -> impl Future<Output = Result<tenir_packs::requirements::Capacity, String>> + Send {
+        async { Err("this probe reads no room".to_owned()) }
+    }
 }
 
 pub struct PlatformChecks<P> {
@@ -967,8 +974,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                             *port,
                             path,
                             loaded,
-                            config_map,
-                            key,
+                            &format!("{config_map}'s {key}"),
                             version.trim(),
                         )
                         .await
@@ -1281,8 +1287,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
         port: u16,
         path: &str,
         loaded: &str,
-        config_map: &str,
-        key: &str,
+        what: &str,
         version: &str,
     ) -> CheckRecord {
         use CheckResult::{Failed, Passed, Unknown};
@@ -1296,7 +1301,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
             return record(
                 name,
                 Failed,
-                format!("no pod is behind {behind}, so none holds {config_map}'s {key}, {version}"),
+                format!("no pod is behind {behind}, so none holds {what}, {version}"),
             );
         }
         let host = format!("{service}.{namespace}.svc");
@@ -1360,7 +1365,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                 name,
                 Failed,
                 format!(
-                    "{} of the {} pods behind {behind} {} {config_map}'s {key}, {version}: {}",
+                    "{} of the {} pods behind {behind} {} {what}, {version}: {}",
                     not.len(),
                     pods.len(),
                     if not.len() == 1 {
@@ -1378,7 +1383,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                 name,
                 Passed,
                 format!(
-                    "each of the {} pods behind {behind} answered 200 on {at}, and its Envoy applied the listeners and clusters of {version} whole ({loaded}): {} hold {config_map}'s {key}",
+                    "each of the {} pods behind {behind} answered 200 on {at}, and its Envoy applied the listeners and clusters of {version} whole ({loaded}): {} hold {what}",
                     pods.len(),
                     holding.join(", ")
                 ),
@@ -2035,6 +2040,101 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
         step: &Step,
     ) -> Option<CheckRecord> {
         self.pull_waiting(cluster, component, pack, step).await
+    }
+
+    /// The door pack's own `routes` check, asked for `version`, the version
+    /// of the record's head, with no tries again: the keeper asks at its
+    /// next tick.
+    async fn door_holds(
+        &self,
+        cluster: &Name,
+        door: &Component,
+        pack: &Pack,
+        version: &str,
+    ) -> Option<CheckRecord> {
+        let checks = render::checks(cluster, door, pack).ok()?;
+        let check = checks
+            .iter()
+            .find(|c| matches!(c.check, PlatformCheckKind::RoutesHeld { .. }))?;
+        let PlatformCheckKind::RoutesHeld {
+            namespace,
+            service,
+            port,
+            path,
+            loaded,
+            ..
+        } = &check.check
+        else {
+            return None;
+        };
+        Some(
+            self.held(
+                format!("{}/{}", door.name, check.id),
+                namespace,
+                service,
+                *port,
+                path,
+                loaded,
+                "the routes of the record's head",
+                version,
+            )
+            .await,
+        )
+    }
+
+    async fn driver_holds(
+        &self,
+        namespace: &str,
+        config_map: &str,
+        file: &str,
+    ) -> Option<CheckRecord> {
+        use CheckResult::{Failed, Passed, Unknown};
+        let name = "session-driver/file".to_owned();
+        let what = format!("ConfigMap {namespace}/{config_map}");
+        let key = tenir_record::agent::file::DATA_KEY;
+        match self.probe.config_value(namespace, config_map, key).await {
+            Err(e) => return Some(record(name, Unknown, e)),
+            Ok(None) => {
+                return Some(record(name, Failed, format!("{what} has no {key} yet")));
+            }
+            Ok(Some(held)) if held != file => {
+                return Some(record(
+                    name,
+                    Failed,
+                    format!("{what} does not hold the file of the record's head yet"),
+                ));
+            }
+            Ok(Some(_)) => {}
+        }
+        let driver = render::session_driver::NAME;
+        let deployment = format!("Deployment {namespace}/{driver}");
+        Some(
+            match self
+                .probe
+                .workload(WorkloadKind::Deployment, namespace, driver)
+                .await
+            {
+                Ok(Some(w)) if w.wanted > 0 && w.ready >= w.wanted => record(
+                    name,
+                    Passed,
+                    format!(
+                        "{what} holds the file of the record's head, and {deployment} has {} of {} ready",
+                        w.ready, w.wanted
+                    ),
+                ),
+                Ok(Some(w)) => record(
+                    name,
+                    Failed,
+                    format!("{deployment}: {} of {} ready", w.ready, w.wanted),
+                ),
+                Ok(None) => record(name, Failed, format!("{deployment} does not exist")),
+                Err(e) => record(name, Unknown, e),
+            },
+        )
+    }
+
+    async fn capacity(&self) -> Option<tenir_packs::requirements::Capacity> {
+        self.probe.capacity().await.ok()
     }
 
     /// Only the session driver's pods, by its label, and only their

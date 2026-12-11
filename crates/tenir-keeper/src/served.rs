@@ -1,0 +1,269 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A placed agent is placed once the door serves it (design 19.13). When
+//! the change that places an agent merges, Argo CD still has to apply the
+//! door's ConfigMap and the agent's, the kubelet to project the door's into
+//! each door pod, Envoy to load it, and the team's session driver to read
+//! the agent's ConfigMap at its next pass. Until then a caller is refused:
+//! on a real cluster both door pods answered 404 for a new agent's routes
+//! when the placement merged, and one still 24 seconds later.
+//!
+//! So after a placement, the keeper is not idle, and the agent's status
+//! says that it waits for the door and which pod lags, until both hold:
+//!
+//! - every pod behind the door's status Service holds the routes of the
+//!   version the record's head renders: the door pack's check `routes`,
+//!   asked for that version rather than for the one the door's ConfigMap
+//!   holds now, which lags while Argo CD has not applied the change;
+//! - the agent's ConfigMap in its team's runs namespace holds the file the
+//!   record's head renders, the team's session driver is ready, and both
+//!   have held for one pass of the driver ([`DRIVER_PASS`]). Nothing on the
+//!   cluster says that the driver has read a file: it keeps its files in
+//!   memory and writes an Event only when it cannot take one. It reads
+//!   every ConfigMap of its agents once a pass, its standby too, so a
+//!   ConfigMap that has held the file, with the driver ready, for one pass
+//!   has been read.
+//!
+//! What this keeper saw serve is kept, so a platform whose agents are
+//! served is not read again until the record renders other routes or
+//! another file. A platform with no agent placed is not read at all.
+//!
+//! The wait has an end, as a step's time to apply has: `apply_within` from
+//! when this keeper first saw the agent wait, a cache that a restart
+//! empties, which only makes the wait start again, as the door's wait on
+//! Agent Substrate's router does. Past it, the keeper says that the door
+//! did not serve the agent in time, names the pod that lags, and tells ops
+//! once; it is still not idle, and it says placed as soon as the door
+//! serves the agent. No decision is opened: a placement has no undo until
+//! retiring is built.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use serde_json::Value;
+use tenir_cluster::gitops::GitOpsEngine;
+use tenir_githost::GitHost;
+use tenir_record::changelog::{CheckRecord, CheckResult};
+use tenir_record::platform::Platform;
+use tenir_record::values::{Timestamp, WorkloadRef};
+use tenir_record::{Crew, Snapshot};
+
+use crate::execute::Checker;
+use crate::{Keeper, RecordSource, Status, now, past};
+
+/// How long a team's session driver goes between two reads of its agents'
+/// ConfigMaps: the default of `tenir session-driver --tick`, which the
+/// renderer does not set.
+pub const DRIVER_PASS: Duration = Duration::from_secs(30);
+
+/// What this keeper saw of the door and the drivers serving the placed
+/// agents.
+#[derive(Debug, Default)]
+pub struct Serving {
+    /// The routes version every door pod was seen to hold.
+    door: Option<String>,
+    /// By agent: the file its ConfigMap was first seen to hold, with the
+    /// driver ready, and when.
+    files: BTreeMap<WorkloadRef, (String, Timestamp)>,
+    /// By agent: when this keeper first saw it wait for the door.
+    since: BTreeMap<WorkloadRef, Timestamp>,
+    /// The agents whose late wait ops were told of, with the routes
+    /// version it was.
+    told: BTreeSet<(WorkloadRef, String)>,
+}
+
+/// The file that the record's head renders for a placed agent: the key
+/// `agent.yaml` of its ConfigMap under `apps/`. Nothing when the record does
+/// not hold it.
+fn rendered_file(
+    record: &Snapshot,
+    cluster: &tenir_record::Name,
+    agent: &WorkloadRef,
+) -> Option<String> {
+    let path = format!("platform/{cluster}/apps/{}/{}.yaml", agent.team, agent.name);
+    let text = std::str::from_utf8(record.files.get(&path)?).ok()?;
+    let documents: Vec<Value> = serde_saphyr::from_multiple(text).ok()?;
+    documents
+        .iter()
+        .filter(|d| d["kind"] == "ConfigMap")
+        .find_map(|d| d["data"][tenir_record::agent::file::DATA_KEY].as_str())
+        .map(str::to_owned)
+}
+
+/// What an agent waits for, from what lags.
+fn lagging(door: Option<&CheckRecord>, driver: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(door) = door {
+        parts.push(match door.result {
+            CheckResult::Unknown => format!(
+                "whether the door's pods hold its routes is not known: {}",
+                door.evidence
+            ),
+            _ => door.evidence.clone(),
+        });
+    }
+    if let Some(driver) = driver {
+        parts.push(driver.to_owned());
+    }
+    parts.join("; ")
+}
+
+impl<H, S, G, C> Keeper<H, S, G, C>
+where
+    H: GitHost + Sync,
+    S: RecordSource + Sync,
+    G: GitOpsEngine + Sync,
+    C: Checker + Sync,
+{
+    /// Whether the door serves every agent placed on `platform`. Says in
+    /// `said`, for each, that the door serves it or what it waits for, and
+    /// gives the keeper's status for the first that waits: a placement that
+    /// is not served yet keeps the keeper from going idle. Nothing for a
+    /// platform with no agent placed, which is not read, and nothing said
+    /// for a checker that does not ask the cluster.
+    pub(crate) async fn served(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        said: &mut BTreeMap<WorkloadRef, String>,
+    ) -> Option<Status> {
+        if platform.agents.is_empty() {
+            return None;
+        }
+        // An agent is placed only on a platform with the door, and a change
+        // of the door is checked by its own steps.
+        let door = platform
+            .components
+            .iter()
+            .find(|c| c.pack.as_str() == "door" && c.change.is_none())?;
+        let pack = self.packs.get(door.pack.as_str())?;
+        let version = tenir_packs::render::door::routes_version(platform, &self.packs);
+        if version.is_empty() {
+            return None;
+        }
+        let known = self
+            .serving
+            .lock()
+            .ok()
+            .and_then(|s| s.door.clone())
+            .is_some_and(|held| held == version);
+        let door_lags = if known {
+            None
+        } else {
+            match self
+                .checker
+                .door_holds(&self.cluster, door, pack, &version)
+                .await
+            {
+                // A checker that does not ask: nothing to say.
+                None => return None,
+                Some(found) if found.result == CheckResult::Passed => {
+                    if let Ok(mut serving) = self.serving.lock() {
+                        serving.door = Some(version.clone());
+                    }
+                    None
+                }
+                Some(found) => Some(found),
+            }
+        };
+        let checked = now();
+        let mut status = None;
+        for placed in &platform.agents {
+            let agent = &placed.workload;
+            let Some(file) = rendered_file(record, &self.cluster, agent) else {
+                continue;
+            };
+            let seen = self
+                .serving
+                .lock()
+                .ok()
+                .and_then(|s| s.files.get(agent).cloned())
+                .filter(|(held, _)| *held == file);
+            let read = seen
+                .as_ref()
+                .is_some_and(|(_, at)| past(*at, self.driver_pass, checked));
+            let driver_lags = if read {
+                None
+            } else {
+                let namespace = tenir_packs::render::runs_namespace(&agent.team);
+                match self
+                    .checker
+                    .driver_holds(&namespace, agent.name.as_str(), &file)
+                    .await
+                {
+                    None => None,
+                    Some(found) if found.result == CheckResult::Passed => {
+                        let at = seen.map_or(checked, |(_, at)| at);
+                        if let Ok(mut serving) = self.serving.lock() {
+                            serving.files.insert(agent.clone(), (file.clone(), at));
+                        }
+                        (!past(at, self.driver_pass, checked)).then(|| {
+                            format!(
+                                "its team's session driver reads its file at its next pass: {}, since {at}, and the driver reads its agents' ConfigMaps every {} s",
+                                found.evidence,
+                                self.driver_pass.as_secs()
+                            )
+                        })
+                    }
+                    Some(found) => {
+                        if let Ok(mut serving) = self.serving.lock() {
+                            serving.files.remove(agent);
+                        }
+                        Some(found.evidence)
+                    }
+                }
+            };
+            if door_lags.is_none() && driver_lags.is_none() {
+                if let Ok(mut serving) = self.serving.lock() {
+                    serving.since.remove(agent);
+                    serving.told.retain(|(a, _)| a != agent);
+                }
+                said.entry(agent.clone()).or_insert_with(|| {
+                    format!(
+                        "the door serves it: every door pod holds the routes of the record's head, {version}, and its team's session driver has had its file for a pass"
+                    )
+                });
+                continue;
+            }
+            let lag = lagging(door_lags.as_ref(), driver_lags.as_deref());
+            let since = self
+                .serving
+                .lock()
+                .ok()
+                .map(|mut s| *s.since.entry(agent.clone()).or_insert(checked))
+                .unwrap_or(checked);
+            let why = if past(since, self.apply_within, checked) {
+                let minutes = self.apply_within.as_secs() / 60;
+                let first = self
+                    .serving
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut s| s.told.insert((agent.clone(), version.clone())));
+                if first {
+                    let line = format!(
+                        "{agent} is placed on {}, and the door has not served it for {minutes} minutes: {lag}",
+                        self.cluster
+                    );
+                    let link = self
+                        .notifier
+                        .as_ref()
+                        .map(|n| n.workload(agent))
+                        .unwrap_or_default();
+                    self.tell(record, &Crew::Ops, &line, link).await;
+                }
+                format!(
+                    "the door did not serve it within {minutes}m of {since}, when the keeper first saw it wait, and ops are told: {lag}"
+                )
+            } else {
+                format!("it waits for the door to serve it: {lag}")
+            };
+            said.entry(agent.clone()).or_insert_with(|| why.clone());
+            status.get_or_insert(Status::Materialising {
+                workload: agent.to_string(),
+                why,
+            });
+        }
+        status
+    }
+}

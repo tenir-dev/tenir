@@ -672,10 +672,9 @@ pub fn workload_views(
     let agent_on = |w: &WorkloadRef| {
         platform.and_then(|p| p.agents.iter().find(|placed| &placed.workload == w))
     };
-    // What a placed agent's status says: true of it today (design 19.13).
-    let serving = format!(
-        "placed on {cluster}: its file and its team's session driver are on the platform, and the door refuses its requests until the driver answers the door, which a later release builds"
-    );
+    // What a placed agent's status says (design 19.13). The keeper adds
+    // whether the door serves it, or what it waits for ([`crate::served`]).
+    let serving = format!("placed on {cluster}");
     // Why an accepted agent is where it is: placed as accepted, placed as
     // accepted before, or not placed yet.
     let agent_words = |w: &WorkloadRef, dir: &tenir_record::snapshot::WorkloadDir| match agent_on(w)

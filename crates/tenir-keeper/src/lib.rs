@@ -39,6 +39,7 @@ pub mod repair;
 pub mod run;
 pub mod runs;
 pub mod self_update;
+pub mod served;
 pub mod sign_in;
 pub mod state;
 pub mod trial;
@@ -223,6 +224,14 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// from the merge again, and a step whose pods still roll then can be
     /// late on its first tick.
     pull_waited: Mutex<BTreeMap<(Id, String), Timestamp>>,
+    /// How long a team's session driver goes between two reads of its
+    /// agents' ConfigMaps: a placed agent is said to be placed only once its
+    /// ConfigMap has held its file, with the driver ready, for this long
+    /// ([`served`]).
+    pub driver_pass: std::time::Duration,
+    /// What this keeper saw serve the placed agents ([`served`]): a cache
+    /// that a restart empties, which only makes it ask the cluster again.
+    serving: Mutex<served::Serving>,
     pub checker: C,
     pub inputs: Inputs,
     /// Brings AX's objects to the record after each merge, when set.
@@ -257,7 +266,8 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// The engine's reading of why each unmet workload's run failed.
     likely: Mutex<BTreeMap<tenir_record::values::WorkloadRef, String>>,
     /// Why each accepted agent is not placed as accepted, from the last
-    /// placing: what it waits for, or why it cannot be rendered.
+    /// placing: what it waits for, or why it cannot be rendered; and for a
+    /// placed agent, whether the door serves it or what it waits for.
     agents_said: Mutex<BTreeMap<tenir_record::values::WorkloadRef, String>>,
     /// Tells the crews when a decision opens or a promise becomes unmet.
     pub notifier: Option<Arc<notify::Notifier>>,
@@ -351,6 +361,8 @@ impl<H, S> Keeper<H, S> {
             router_within: ROUTER_WITHIN,
             router_since: Mutex::new(BTreeMap::new()),
             pull_waited: Mutex::new(BTreeMap::new()),
+            driver_pass: served::DRIVER_PASS,
+            serving: Mutex::new(served::Serving::default()),
             checker: NoChecks,
             inputs: Inputs {
                 keeper_image: format!("ghcr.io/tenir-dev/tenir:{}", env!("CARGO_PKG_VERSION")),
@@ -417,6 +429,8 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             router_within: self.router_within,
             router_since: self.router_since,
             pull_waited: self.pull_waited,
+            driver_pass: self.driver_pass,
+            serving: self.serving,
             checker,
             inputs,
             ax: self.ax,
@@ -617,7 +631,9 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
 
     /// The declarations picked up since this was last asked.
     /// What the placing step said, at the last tick that reached it, of
-    /// each agent that is not placed as accepted: why it waits or failed.
+    /// each agent that is not placed as accepted: why it waits or failed;
+    /// and of each placed agent, whether the door serves it or what it
+    /// waits for ([`served`]).
     pub fn agents_said(&self) -> BTreeMap<tenir_record::values::WorkloadRef, String> {
         self.agents_said
             .lock()
@@ -2427,10 +2443,13 @@ where
                         )
                         .await?;
                         self.name_pull_waits(&record, &platform, &mut said).await;
+                        // A placed agent is placed once the door serves
+                        // it: until then the keeper is not idle.
+                        let serving = self.served(&record, &platform, &mut said).await;
                         if let Ok(mut agents) = self.agents_said.lock() {
                             *agents = said;
                         }
-                        placing
+                        placing.or(serving)
                     }
                     None => None,
                 };
