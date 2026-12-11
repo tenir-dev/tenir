@@ -113,9 +113,22 @@ pub trait Checker {
         async { None }
     }
 
-    /// The nodes' room: what they can give pods, and what pods request
-    /// already. Nothing when it could not be read.
-    fn capacity(&self) -> impl Future<Output = Option<tenir_packs::requirements::Capacity>> + Send {
+    /// The nodes' room: what the schedulable nodes can give pods, less what
+    /// the pods bound to them request. Nothing when it could not be read.
+    fn capacity(&self) -> impl Future<Output = Option<crate::checks::platform::Room>> + Send {
+        async { None }
+    }
+
+    /// Whether a pod of the step waits for a node: its record, `Failed`,
+    /// with the scheduler's message for one such pod and the nodes' room
+    /// beside it. Nothing when no pod waits, or when it is not asked.
+    fn unschedulable(
+        &self,
+        _cluster: &Name,
+        _component: &Component,
+        _pack: &Pack,
+        _step: &Step,
+    ) -> impl Future<Output = Option<CheckRecord>> + Send {
         async { None }
     }
 

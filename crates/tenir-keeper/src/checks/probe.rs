@@ -29,8 +29,8 @@ use tenir_record::values::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::platform::{
-    ArgsRolled, Bindings, InitState, JobState, LiveObject, PodAddress, PolicyRead, PoolState,
-    Probe, PullWait, RollState, Workload,
+    ArgsRolled, Bindings, InitState, JobState, LiveObject, NodeRoom, PodAddress, PolicyRead,
+    PoolState, Probe, PullWait, RollState, Room, Unscheduled, Workload,
 };
 
 /// The canary task: a command in AX's default task image.
@@ -247,6 +247,91 @@ fn init_states(pods: &[Pod], container: &str) -> Vec<InitState> {
                 .and_then(|c| c.state.as_ref()?.terminated.as_ref())
                 .and_then(|t| t.finished_at.as_ref())
                 .and_then(at),
+        })
+        .collect()
+}
+
+/// The room the scheduler has, from the nodes and the pods that have not
+/// ended: each schedulable node's allocatable (not cordoned, no `NoSchedule`
+/// or `NoExecute` taint), less the requests of the pods bound to it
+/// (`spec.nodeName`). A pod on a cordoned or tainted node, such as a
+/// control plane's static pods or a tainted pool's DaemonSets, and a pod
+/// that waits for a node, count against nothing: the scheduler cannot use
+/// that room, and a pod with no node takes none yet.
+pub fn room_of(nodes: &[k8s_openapi::api::core::v1::Node], pods: &[Pod]) -> Room {
+    use tenir_cluster::collect::{node_info, requests};
+    use tenir_packs::requirements::{Capacity, HeldBack};
+    let nodes: Vec<_> = nodes.iter().map(node_info).collect();
+    let mut by_node: Vec<NodeRoom> = Vec::new();
+    let (mut cpu, mut memory, mut used_cpu, mut used_memory) = (0u128, 0u128, 0u128, 0u128);
+    for node in nodes.iter().filter(|n| n.schedulable) {
+        let bound: Vec<Pod> = pods
+            .iter()
+            .filter(|p| {
+                p.spec
+                    .as_ref()
+                    .and_then(|s| s.node_name.as_deref())
+                    .is_some_and(|n| n == node.name)
+            })
+            .cloned()
+            .collect();
+        let used = requests(&bound);
+        let (node_cpu, node_memory) = (
+            u128::from(node.allocatable_cpu_millis),
+            u128::from(node.allocatable_memory_bytes),
+        );
+        let (pods_cpu, pods_memory) = (u128::from(used.cpu_millis), u128::from(used.memory_bytes));
+        cpu += node_cpu;
+        memory += node_memory;
+        used_cpu += pods_cpu;
+        used_memory += pods_memory;
+        by_node.push(NodeRoom {
+            node: node.name.clone(),
+            free_cpu_millis: node_cpu.saturating_sub(pods_cpu),
+            free_memory_bytes: node_memory.saturating_sub(pods_memory),
+        });
+    }
+    Room {
+        capacity: Capacity {
+            allocatable_cpu_millis: cpu,
+            allocatable_memory_bytes: memory,
+            requested_cpu_millis: used_cpu,
+            requested_memory_bytes: used_memory,
+            taking_pods: by_node.len(),
+            held_back: nodes
+                .iter()
+                .filter(|n| !n.schedulable)
+                .map(|n| HeldBack {
+                    node: n.name.clone(),
+                    cordoned: n.cordoned,
+                    taints: n.taints.clone(),
+                })
+                .collect(),
+        },
+        nodes: by_node,
+    }
+}
+
+/// The pods that wait for a node: `Pending`, not being deleted, with the
+/// condition `PodScheduled` false for `Unschedulable`, each with the
+/// scheduler's message.
+pub fn unschedulable_of(pods: &[Pod]) -> Vec<Unscheduled> {
+    pods.iter()
+        .filter(|p| p.metadata.deletion_timestamp.is_none())
+        .filter_map(|p| {
+            let status = p.status.as_ref()?;
+            if status.phase.as_deref() != Some("Pending") {
+                return None;
+            }
+            let condition = status.conditions.iter().flatten().find(|c| {
+                c.type_ == "PodScheduled"
+                    && c.status == "False"
+                    && c.reason.as_deref() == Some("Unschedulable")
+            })?;
+            Some(Unscheduled {
+                pod: p.metadata.name.clone().unwrap_or_default(),
+                message: condition.message.clone().unwrap_or_default(),
+            })
         })
         .collect()
 }
@@ -1327,48 +1412,29 @@ impl Probe for KubeProbe {
             .collect())
     }
 
-    /// As `tenir preflight` reads it: the nodes that take pods, with what
-    /// each can give, and what the pods that have not ended request.
-    async fn capacity(&self) -> Result<tenir_packs::requirements::Capacity, String> {
-        use tenir_cluster::collect::{RUNNING_PODS, node_info, requests};
-        let nodes: Vec<_> = self
+    /// The nodes and the pods that have not ended, read whole, judged by
+    /// [`room_of`].
+    async fn capacity(&self) -> Result<Room, String> {
+        let nodes = self
             .reader
             .list::<k8s_openapi::api::core::v1::Node>(&ListParams::default())
             .await
-            .map_err(|e| e.to_string())?
-            .items
-            .iter()
-            .map(node_info)
-            .collect();
+            .map_err(|e| e.to_string())?;
         let pods = self
             .reader
-            .list::<Pod>(&ListParams::default().fields(RUNNING_PODS))
+            .list::<Pod>(&ListParams::default().fields(tenir_cluster::collect::RUNNING_PODS))
             .await
             .map_err(|e| e.to_string())?;
-        let requested = requests(&pods.items);
-        let taking = nodes.iter().filter(|n| n.schedulable);
-        Ok(tenir_packs::requirements::Capacity {
-            allocatable_cpu_millis: taking
-                .clone()
-                .map(|n| u128::from(n.allocatable_cpu_millis))
-                .sum(),
-            allocatable_memory_bytes: taking
-                .clone()
-                .map(|n| u128::from(n.allocatable_memory_bytes))
-                .sum(),
-            requested_cpu_millis: requested.cpu_millis.into(),
-            requested_memory_bytes: requested.memory_bytes.into(),
-            taking_pods: taking.count(),
-            held_back: nodes
-                .iter()
-                .filter(|n| !n.schedulable)
-                .map(|n| tenir_packs::requirements::HeldBack {
-                    node: n.name.clone(),
-                    cordoned: n.cordoned,
-                    taints: n.taints.clone(),
-                })
-                .collect(),
-        })
+        Ok(room_of(&nodes.items, &pods.items))
+    }
+
+    async fn unschedulable(&self, namespace: &str) -> Result<Vec<Unscheduled>, String> {
+        let pods = self
+            .reader
+            .list_in::<Pod>(namespace, &ListParams::default())
+            .await
+            .map_err(text)?;
+        Ok(unschedulable_of(&pods.items))
     }
 
     async fn rolls(&self, to: &str) -> Result<Vec<(String, RollState)>, String> {

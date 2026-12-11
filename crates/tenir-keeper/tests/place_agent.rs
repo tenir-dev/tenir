@@ -1701,14 +1701,15 @@ async fn a_platform_with_tasks_only_reads_neither_the_door_nor_a_driver() {
     assert!(keeper.agents_said().is_empty());
 }
 
-/// A checker that asks nothing but the nodes' room, which it gives as one
-/// node whose free CPU and memory a test sets.
-struct Room {
-    free_cpu_millis: u128,
-    free_memory_mib: u128,
+/// A checker that asks nothing but the nodes' room, which it gives as a
+/// test sets it, and counts how often it was asked.
+#[derive(Default)]
+struct Roomy {
+    room: Option<tenir_keeper::checks::platform::Room>,
+    asked: std::sync::atomic::AtomicUsize,
 }
 
-impl tenir_keeper::execute::Checker for Room {
+impl tenir_keeper::execute::Checker for Roomy {
     async fn check(
         &self,
         _: &Name,
@@ -1719,78 +1720,207 @@ impl tenir_keeper::execute::Checker for Room {
         Vec::new()
     }
 
-    async fn capacity(&self) -> Option<tenir_packs::requirements::Capacity> {
-        Some(tenir_packs::requirements::Capacity {
-            // What a kind node's own pods request, as on the suite's.
-            allocatable_cpu_millis: self.free_cpu_millis + 950,
-            allocatable_memory_bytes: (self.free_memory_mib + 512) << 20,
-            requested_cpu_millis: 950,
-            requested_memory_bytes: 512 << 20,
-            taking_pods: 1,
-            held_back: Vec::new(),
-        })
+    async fn capacity(&self) -> Option<tenir_keeper::checks::platform::Room> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.room.clone()
     }
 }
 
-/// The fixture before its first build: Argo CD and Tenir alone, as
-/// `tenir install` applied them, and its three agents accepted.
-fn before_the_build() -> Snapshot {
-    let record = fixture();
+/// Schedulable nodes, each named and with the CPU and memory it has free
+/// beside what a kind node's own pods request, as on the suite's.
+fn nodes(free: &[(&str, u128, u128)]) -> tenir_keeper::checks::platform::Room {
+    use tenir_keeper::checks::platform::{NodeRoom, Room};
+    let (cpu, mib) = free
+        .iter()
+        .fold((0, 0), |(c, m), (_, cpu, mib)| (c + cpu, m + mib));
+    let n = free.len() as u128;
+    Room {
+        capacity: tenir_packs::requirements::Capacity {
+            allocatable_cpu_millis: cpu + 950 * n,
+            allocatable_memory_bytes: (mib + 512 * n) << 20,
+            requested_cpu_millis: 950 * n,
+            requested_memory_bytes: (512 * n) << 20,
+            taking_pods: free.len(),
+            held_back: Vec::new(),
+        },
+        nodes: free
+            .iter()
+            .map(|(node, cpu, mib)| NodeRoom {
+                node: (*node).to_owned(),
+                free_cpu_millis: *cpu,
+                free_memory_bytes: mib << 20,
+            })
+            .collect(),
+    }
+}
+
+/// `record` before its first build: Argo CD and Tenir alone, as `tenir
+/// install` applied them.
+fn before_the_build_of(record: &Snapshot) -> Snapshot {
     let mut platform = record.platforms[&lab()].clone();
     platform
         .components
         .retain(|c| ["argo-cd", "tenir"].contains(&c.pack.as_str()));
     platform.agents.clear();
     platform.workloads.clear();
-    let files =
-        tenir_keeper::execute::platform_files(&record, &lab(), &packs(), &platform).unwrap();
-    with(&record, &files)
+    let files = tenir_keeper::execute::platform_files(record, &lab(), &packs(), &platform).unwrap();
+    with(record, &files)
 }
 
-async fn first_tick(room: Room) -> (TempDir, Status) {
-    let record = before_the_build();
+/// The fixture before its first build, its three agents accepted.
+fn before_the_build() -> Snapshot {
+    before_the_build_of(&fixture())
+}
+
+/// What the first tick over `record` did, with `room` as the nodes' room:
+/// its status, the body of the pull request it opened, and what the
+/// keeper's status says of the room.
+struct First {
+    status: Status,
+    body: String,
+    room: Option<String>,
+    asked: usize,
+}
+
+async fn first_tick_of(record: &Snapshot, inputs: Inputs, room: Roomy) -> First {
     assert!(tenir_charter::build::empty(record.platforms.get(&lab())));
     let dir = TempDir::new().unwrap();
-    let keeper = keeper(host(&dir, &record)).with(tenir_keeper::NoEngine, room, inputs());
+    let keeper = keeper(host(&dir, record)).with(tenir_keeper::NoEngine, room, inputs);
     let status = keeper.tick().await;
-    (dir, status)
-}
-
-#[tokio::test]
-async fn a_build_does_not_open_on_a_cluster_with_room_for_agent_substrate_and_not_for_the_pool() {
-    // 3 CPU free: Agent Substrate's 2310m fits, its worker pool does not.
-    let (dir, status) = first_tick(Room {
-        free_cpu_millis: 3000,
-        free_memory_mib: 12 << 10,
-    })
-    .await;
-    assert_eq!(pulls(&dir), 0, "no pull request opened");
-    let Status::AwaitingRoom { change, why } = &status else {
+    let Status::Opened { change, .. } = &status else {
         panic!("{status:?}");
     };
-    assert_eq!(change, "Build the platform on lab");
-    assert_eq!(
-        why,
-        "the build does not open until the nodes have the room for what it installs: \
+    assert_eq!(pulls(&dir), 1);
+    let pull: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("pulls").join(format!("{change}.json"))).unwrap(),
+    )
+    .unwrap();
+    First {
+        body: pull["body"].as_str().unwrap().to_owned(),
+        room: keeper.room_said(),
+        asked: keeper
+            .checker
+            .asked
+            .load(std::sync::atomic::Ordering::SeqCst),
+        status,
+    }
+}
+
+async fn first_tick(room: Option<tenir_keeper::checks::platform::Room>) -> First {
+    first_tick_of(
+        &before_the_build(),
+        inputs(),
+        Roomy {
+            room,
+            ..Roomy::default()
+        },
+    )
+    .await
+}
+
+/// What the build's change says of the room, after its first paragraph.
+fn room_paragraph(body: &str) -> Option<&str> {
+    let (_, after) = body.split_once("## Room\n\n")?;
+    Some(after.split_once("\n\n").map_or(after, |(room, _)| room))
+}
+
+const GOES_ON: &str = "The build goes on all the same: a cluster may add nodes on demand, and this count cannot know that every pod fits one node. A step whose pods cannot be scheduled says so, with the scheduler's words and the nodes' room.";
+
+/// Room is said, and is no gate (design section 10): on a cluster that
+/// seems too small, the build opens, and its change and the keeper's
+/// status carry the count.
+#[tokio::test]
+async fn a_build_opens_on_a_cluster_that_seems_too_small_and_its_change_carries_the_count() {
+    // 3 CPU free: Agent Substrate's 2310m fits, its worker pool does not.
+    let first = first_tick(Some(nodes(&[("kind-control-plane", 3000, 12 << 10)]))).await;
+    let Status::Opened { title, .. } = &first.status else {
+        panic!("{:?}", first.status);
+    };
+    assert!(title.starts_with("Build the platform on lab"), "{title}");
+    let words = format!(
+        "The cluster seems to lack the room for what this build installs: \
          only 3 CPU and 12.0 GiB are free, the platform needs 29180m CPU and 49.8 GiB besides \
          tenir, which is there already: 2310m CPU and 1.8 GiB for agent-substrate, 26250m CPU \
          and 47.25 GiB for the worker pool, 21 workers of 1250m CPU and 2.25 GiB, as the plan \
          sizes it, 220m CPU and 320 MiB for the door, 2 pods of 110m and 160Mi, 200m CPU and \
          256 MiB for the session driver of team claims, 2 pods of 100m and 128Mi, and 200m CPU \
-         and 256 MiB for the session driver of team growth, 2 pods of 100m and 128Mi"
+         and 256 MiB for the session driver of team growth, 2 pods of 100m and 128Mi. \
+         One worker of the pool, the largest pod it installs, asks 1250m CPU and 2.25 GiB, and \
+         the freest node, kind-control-plane, has 3 CPU and 12.0 GiB free. {GOES_ON}"
+    );
+    assert_eq!(
+        room_paragraph(&first.body),
+        Some(words.as_str()),
+        "{}",
+        first.body
+    );
+    assert_eq!(first.room.as_deref(), Some(words.as_str()));
+}
+
+/// The sum fits, and one worker fits no node: said, with the freest node.
+#[tokio::test]
+async fn a_worker_that_fits_no_node_is_said_though_the_sum_fits() {
+    let many: Vec<(String, u128, u128)> = (0..40)
+        .map(|i| (format!("node-{i:02}"), 1000, 4 << 10))
+        .collect();
+    let many: Vec<(&str, u128, u128)> = many.iter().map(|(n, c, m)| (n.as_str(), *c, *m)).collect();
+    let first = first_tick(Some(nodes(&many))).await;
+    let words = room_paragraph(&first.body).expect("the room is said");
+    assert!(
+        words.starts_with(
+            "The cluster seems to lack the room for what this build installs: 40 CPU and 160.0 GiB are free, the platform needs 29180m CPU and 49.8 GiB"
+        ),
+        "{words}"
+    );
+    assert!(
+        words.ends_with(&format!(
+            "One worker of the pool, the largest pod it installs, asks 1250m CPU and 2.25 GiB, which fits no node: the freest, node-39, has 1 CPU and 4.0 GiB free. {GOES_ON}"
+        )),
+        "{words}"
     );
 }
 
+/// With room, and when the room cannot be read, nothing is said of it, and
+/// the change is the same, byte for byte.
 #[tokio::test]
-async fn a_build_opens_on_a_cluster_with_room_for_all_it_installs() {
-    let (dir, status) = first_tick(Room {
-        free_cpu_millis: 40_000,
-        free_memory_mib: 64 << 10,
-    })
+async fn nothing_is_said_of_room_when_there_is_room_or_when_it_cannot_be_read() {
+    let roomy = first_tick(Some(nodes(&[("kind-control-plane", 40_000, 64 << 10)]))).await;
+    let unread = first_tick(None).await;
+    for first in [&roomy, &unread] {
+        assert_eq!(room_paragraph(&first.body), None, "{}", first.body);
+        assert_eq!(first.room, None);
+        assert_eq!(first.asked, 1);
+    }
+    assert_eq!(roomy.body, unread.body);
+    assert_eq!(roomy.status, unread.status);
+}
+
+/// A platform of tasks alone: the room is not read, and its build's change
+/// and the keeper's status are byte for byte what they are on a cluster
+/// whose room cannot be read, which is what they were before.
+#[tokio::test]
+async fn a_tasks_only_build_s_change_and_status_are_as_before_whatever_the_room() {
+    let (record, errors) = Snapshot::from_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/materialised"),
+    )
+    .expect("readable");
+    assert!(errors.is_empty(), "{errors:#?}");
+    let record = before_the_build_of(&record);
+    let tiny = first_tick_of(
+        &record,
+        inputs(),
+        Roomy {
+            room: Some(nodes(&[("kind-control-plane", 100, 128)])),
+            ..Roomy::default()
+        },
+    )
     .await;
-    let Status::Opened { title, .. } = &status else {
-        panic!("{status:?}");
-    };
-    assert!(title.starts_with("Build the platform on lab"), "{title}");
-    assert_eq!(pulls(&dir), 1);
+    let unread = first_tick_of(&record, inputs(), Roomy::default()).await;
+    assert_eq!(tiny.asked, 0, "the room is not read");
+    assert_eq!(tiny.room, None);
+    assert_eq!(room_paragraph(&tiny.body), None, "{}", tiny.body);
+    assert_eq!(tiny.body, unread.body);
+    assert_eq!(tiny.status, unread.status);
+    let json = serde_json::to_string(&tiny.status).unwrap();
+    assert!(!json.contains("room"), "{json}");
 }

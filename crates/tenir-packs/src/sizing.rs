@@ -152,10 +152,11 @@ pub const DOOR_POD_CPU_MILLIS: u128 = 110;
 pub const DOOR_POD_MEMORY_MIB: u128 = 160;
 
 /// What the door and the teams' session drivers request, which no pack's
-/// `room` counts: the door's pods, and a session driver's two pods for each
-/// of `teams`, the teams with an accepted agent. The door counts only
-/// with a team.
+/// `room` counts: the door's pods when `door`, the door being in the build,
+/// and a session driver's two pods for each of `teams`, the teams with an
+/// accepted agent.
 pub fn agents_parts<'a>(
+    door: bool,
     teams: impl IntoIterator<Item = &'a tenir_record::Name>,
 ) -> Vec<crate::requirements::Part> {
     use crate::render::session_driver::{CPU_M, MEMORY_MI, REPLICAS};
@@ -176,15 +177,15 @@ pub fn agents_parts<'a>(
             )
         })
         .collect();
-    if drivers.is_empty() {
-        return drivers;
+    let mut parts = Vec::new();
+    if door {
+        parts.push(pods(
+            DOOR_PODS,
+            "the door".to_owned(),
+            DOOR_POD_CPU_MILLIS,
+            DOOR_POD_MEMORY_MIB,
+        ));
     }
-    let mut parts = vec![pods(
-        DOOR_PODS,
-        "the door".to_owned(),
-        DOOR_POD_CPU_MILLIS,
-        DOOR_POD_MEMORY_MIB,
-    )];
     parts.extend(drivers);
     parts
 }

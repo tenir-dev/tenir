@@ -229,6 +229,10 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// ConfigMap has held its file, with the driver ready, for this long
     /// ([`served`]).
     pub driver_pass: std::time::Duration,
+    /// What the build under way said of the room when it opened, by its
+    /// entry, while the cluster seemed to lack it: kept until that entry
+    /// closes ([`Self::room_said`]).
+    room_said: Mutex<Option<(Id, String)>>,
     /// What this keeper saw serve the placed agents ([`served`]): a cache
     /// that a restart empties, which only makes it ask the cluster again.
     serving: Mutex<served::Serving>,
@@ -362,6 +366,7 @@ impl<H, S> Keeper<H, S> {
             router_since: Mutex::new(BTreeMap::new()),
             pull_waited: Mutex::new(BTreeMap::new()),
             driver_pass: served::DRIVER_PASS,
+            room_said: Mutex::new(None),
             serving: Mutex::new(served::Serving::default()),
             checker: NoChecks,
             inputs: Inputs {
@@ -430,6 +435,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             router_since: self.router_since,
             pull_waited: self.pull_waited,
             driver_pass: self.driver_pass,
+            room_said: self.room_said,
             serving: self.serving,
             checker,
             inputs,
@@ -639,6 +645,17 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             .lock()
             .map(|said| said.clone())
             .unwrap_or_default()
+    }
+
+    /// What the build under way said of the room when it opened, while the
+    /// cluster seemed to lack it (design section 10, "Room is said, and is
+    /// no gate"); nothing once its entry has closed, and nothing for a
+    /// build that had the room, could not read it, or has no door.
+    pub fn room_said(&self) -> Option<String> {
+        self.room_said
+            .lock()
+            .ok()
+            .and_then(|said| said.as_ref().map(|(_, words)| words.clone()))
     }
 
     /// What the last tick saw of the workloads and the platform, once.
@@ -2015,6 +2032,17 @@ where
     async fn observe(&self, record: &Snapshot) {
         if let Ok(mut last) = self.record.lock() {
             *last = Some(Arc::new(record.clone()));
+        }
+        // The room's words last while their build is under way.
+        if let Ok(mut said) = self.room_said.lock()
+            && said.as_ref().is_some_and(|(id, _)| {
+                record
+                    .changelog
+                    .get(&(self.cluster.clone(), id.clone()))
+                    .is_some_and(|entry| entry.outcome.is_some())
+            })
+        {
+            *said = None;
         }
         let Ok(changes) = self.open_now().await else {
             return;

@@ -722,7 +722,8 @@ fn room(
     (Status::NotMet, format!("only {free}, {needs}{also}"))
 }
 
-fn cpu(millis: u128) -> String {
+/// CPU as the room's words say it: `3 CPU`, or `3050m CPU`.
+pub fn cpu(millis: u128) -> String {
     if millis.is_multiple_of(1000) {
         format!("{} CPU", millis / 1000)
     } else {
@@ -730,7 +731,8 @@ fn cpu(millis: u128) -> String {
     }
 }
 
-fn memory(bytes: u128) -> String {
+/// Memory as the room's words say it: `320 MiB`, `2.25 GiB` or `4.8 GiB`.
+pub fn memory(bytes: u128) -> String {
     const MIB: u128 = 1 << 20;
     const GIB: u128 = 1 << 30;
     let gib = bytes as f64 / GIB as f64;
@@ -1708,7 +1710,7 @@ mod tests {
             estimated: false,
         };
         let growth = Name::new("growth").unwrap();
-        let beside = crate::sizing::agents_parts([&growth]);
+        let beside = crate::sizing::agents_parts(true, [&growth]);
         let built: Vec<&Pack> = packs
             .iter()
             .filter(|p| ["agent-substrate", "argo-cd", "tenir"].contains(&p.name.as_str()))
@@ -1734,7 +1736,14 @@ mod tests {
              and 128Mi"
         );
         assert_eq!(judged(free(5_230, 8 << 10)).status, Status::Met);
-        // No team with an agent: neither the door nor a driver.
-        assert!(crate::sizing::agents_parts([]).is_empty());
+        // No team with an agent: the door alone, when it is in the build
+        // (review finding 8), and nothing without it.
+        let door = crate::sizing::agents_parts(true, []);
+        assert_eq!(
+            door.iter().map(|p| p.cpu_millis).collect::<Vec<_>>(),
+            [220],
+            "{door:?}"
+        );
+        assert!(crate::sizing::agents_parts(false, []).is_empty());
     }
 }

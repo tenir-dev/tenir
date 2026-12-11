@@ -585,13 +585,93 @@ pub trait Probe {
         &self,
         to: &str,
     ) -> impl Future<Output = Result<Vec<(String, RollState)>, String>> + Send;
-    /// The nodes' room, as `tenir preflight` reads it: what the nodes that
-    /// take pods can give, and what the pods that run request already.
-    fn capacity(
-        &self,
-    ) -> impl Future<Output = Result<tenir_packs::requirements::Capacity, String>> + Send {
+    /// The nodes' room ([`Room`]): what the schedulable nodes can give
+    /// pods, less what the pods bound to them request.
+    fn capacity(&self) -> impl Future<Output = Result<Room, String>> + Send {
         async { Err("this probe reads no room".to_owned()) }
     }
+    /// The pods of `namespace` that wait for a node: `Pending`, with the
+    /// scheduler's condition `PodScheduled` false for `Unschedulable`, each
+    /// with the scheduler's message. Pods being deleted are left out.
+    fn unschedulable(
+        &self,
+        namespace: &str,
+    ) -> impl Future<Output = Result<Vec<Unscheduled>, String>> + Send {
+        let _ = namespace;
+        async { Ok(Vec::new()) }
+    }
+}
+
+/// The room the scheduler has for new pods: the schedulable nodes'
+/// allocatable CPU and memory, less the requests of the pods bound to those
+/// nodes. A pod bound to a cordoned or tainted node, and a pod that waits
+/// for a node, counts against nothing.
+#[derive(Debug, Clone)]
+pub struct Room {
+    /// Summed over the schedulable nodes, as `tenir_packs` judges it.
+    pub capacity: tenir_packs::requirements::Capacity,
+    /// Each schedulable node, with what it has free.
+    pub nodes: Vec<NodeRoom>,
+}
+
+/// What one schedulable node has free for new pods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeRoom {
+    pub node: String,
+    pub free_cpu_millis: u128,
+    pub free_memory_bytes: u128,
+}
+
+impl Room {
+    /// The node with the most CPU free, then the most memory.
+    pub fn freest(&self) -> Option<&NodeRoom> {
+        self.nodes
+            .iter()
+            .max_by_key(|n| (n.free_cpu_millis, n.free_memory_bytes))
+    }
+
+    /// Whether some node has `cpu_millis` and `memory_bytes` free.
+    pub fn fits_a_node(&self, cpu_millis: u128, memory_bytes: u128) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| n.free_cpu_millis >= cpu_millis && n.free_memory_bytes >= memory_bytes)
+    }
+
+    /// What the schedulable nodes have free, in all and on the freest:
+    /// `the schedulable nodes have 3050m CPU and 8.0 GiB free in all, the
+    /// freest, kind-control-plane, 3050m CPU and 8.0 GiB`.
+    pub fn free_words(&self) -> String {
+        use tenir_packs::requirements::{cpu, memory};
+        let c = &self.capacity;
+        let all = format!(
+            "{} and {}",
+            cpu(c
+                .allocatable_cpu_millis
+                .saturating_sub(c.requested_cpu_millis)),
+            memory(
+                c.allocatable_memory_bytes
+                    .saturating_sub(c.requested_memory_bytes)
+            )
+        );
+        match self.freest() {
+            None => "no node takes new pods".to_owned(),
+            Some(n) => format!(
+                "the schedulable nodes have {all} free in all, the freest, {}, {} and {}",
+                n.node,
+                cpu(n.free_cpu_millis),
+                memory(n.free_memory_bytes)
+            ),
+        }
+    }
+}
+
+/// A pod that waits for a node, with the scheduler's message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unscheduled {
+    pub pod: String,
+    /// The scheduler's message, such as `0/1 nodes are available: 1
+    /// Insufficient cpu. preemption: …`.
+    pub message: String,
 }
 
 pub struct PlatformChecks<P> {
@@ -2133,8 +2213,57 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
         )
     }
 
-    async fn capacity(&self) -> Option<tenir_packs::requirements::Capacity> {
+    async fn capacity(&self) -> Option<Room> {
         self.probe.capacity().await.ok()
+    }
+
+    /// The first pod of the step's namespaces that waits for a node, with
+    /// the scheduler's message and the nodes' room beside it.
+    async fn unschedulable(
+        &self,
+        cluster: &Name,
+        component: &Component,
+        pack: &Pack,
+        step: &Step,
+    ) -> Option<CheckRecord> {
+        let checks = render::checks(cluster, component, pack).ok()?;
+        let mut namespaces: Vec<&str> = Vec::new();
+        for check in checks.iter().filter(|c| step.checks.contains(&c.id)) {
+            let namespace = match &check.check {
+                PlatformCheckKind::Ready { namespace, .. }
+                | PlatformCheckKind::JobComplete { namespace, .. } => namespace.as_str(),
+                _ => continue,
+            };
+            if !namespaces.contains(&namespace) {
+                namespaces.push(namespace);
+            }
+        }
+        for namespace in namespaces {
+            let Ok(waiting) = self.probe.unschedulable(namespace).await else {
+                continue;
+            };
+            let Some(first) = waiting.first() else {
+                continue;
+            };
+            let room = match self.probe.capacity().await {
+                Ok(room) => room.free_words(),
+                Err(e) => format!("the nodes' room could not be read: {e}"),
+            };
+            let more = match waiting.len() {
+                1 => String::new(),
+                n => format!(" ({} more of the namespace's pods wait for a node)", n - 1),
+            };
+            return Some(record(
+                "scheduled".to_owned(),
+                CheckResult::Failed,
+                format!(
+                    "pod {namespace}/{} cannot be scheduled{more}: the scheduler says {}; {room}",
+                    first.pod,
+                    kubelet_message(&first.message)
+                ),
+            ));
+        }
+        None
     }
 
     /// Only the session driver's pods, by its label, and only their

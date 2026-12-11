@@ -137,6 +137,7 @@ pub async fn run<H, S, G, C, L, F>(
         shared
             .record_sign_in(keeper.sign_in.as_ref().and_then(|s| s.missing()))
             .await;
+        shared.record_room(keeper.room_said()).await;
         if let Some(synced) = keeper.last_ax_sync() {
             shared.record_ax(synced).await;
         }
@@ -604,7 +605,6 @@ async fn metrics(State(shared): State<Shared>) -> impl IntoResponse {
         Status::Unnamed { .. } => "unnamed",
         Status::AwaitingSignIn { .. } => "awaiting_sign_in",
         Status::AwaitingImages { .. } => "awaiting_images",
-        Status::AwaitingRoom { .. } => "awaiting_room",
         Status::Foreign { .. } => "foreign",
         Status::Failed { .. } => "failed",
     };

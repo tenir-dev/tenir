@@ -105,16 +105,6 @@ pub enum Status {
         /// Which are missing, and how to copy them.
         why: String,
     },
-    /// The cluster has not the room for what the plan's build installs, so
-    /// the build does not open: the nodes' free CPU and memory, what the
-    /// plan counts, and the shortfall. The keeper reads the room again at
-    /// each tick, and opens the build once it is there.
-    AwaitingRoom {
-        /// The change that waits, such as `Build the platform on lab`.
-        change: String,
-        /// What was counted, and what the cluster has.
-        why: String,
-    },
     /// The Git host does not say yet who brought a commit onto main, so the
     /// gate has no verdict on it: the keeper asks again on the next tick,
     /// and the GitOps engine stays on the last commit that passed.
@@ -234,6 +224,12 @@ pub struct Report {
     /// RFC 3339, while GitHub says the rate limit of Tenir's app is reached.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github_waits_until: Option<String>,
+    /// What the build under way said of the room when it opened, while the
+    /// cluster seemed to lack it (design section 10, "Room is said, and is
+    /// no gate"): what was counted, what the schedulable nodes have free,
+    /// and that the build went on. Kept until the build's entry closes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
     /// Where that wait is read, from the keeper's GitHub client.
     #[serde(skip)]
     pub github: Option<tenir_githost::github::RateLimit>,
@@ -322,6 +318,7 @@ impl Shared {
             record: None,
             registry_unread: None,
             github_waits_until: None,
+            room: None,
             github: None,
         })))
     }
@@ -329,6 +326,11 @@ impl Shared {
     /// Reads the keeper's wait for GitHub's reset from its client.
     pub async fn watch_github(&self, rate_limit: tenir_githost::github::RateLimit) {
         self.0.write().await.github = Some(rate_limit);
+    }
+
+    /// Keeps what the build under way said of the room.
+    pub async fn record_room(&self, room: Option<String>) {
+        self.0.write().await.room = room;
     }
 
     /// Keeps what is missing for the keeper to read the registry.

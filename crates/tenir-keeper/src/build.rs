@@ -227,31 +227,31 @@ where
         {
             return Ok(None);
         }
-        if let Some(waits) = self.room_waits(record, platform, &built).await {
-            return Ok(Some(waits));
-        }
-        self.open_build(record, platform, &built, &plan.summary)
+        let room = self.room_words(record, platform, &built).await;
+        self.open_build(record, platform, &built, &plan.summary, room)
             .await
             .map(Some)
     }
 
-    /// Whether the cluster has the room for what a build that serves agents
-    /// installs (design section 10, "Building the platform"): the sum that
-    /// `tenir preflight` judges, `platform/room`, of the packs' rooms and
-    /// the worker pool, here with the pool as the plan sizes it, the door's
-    /// pods and a session driver's two pods for each team with an accepted
-    /// agent. What is on the cluster already is left out, as preflight
-    /// leaves it out. The build does not open while the room is not there,
-    /// and the status says what was counted and what the cluster has. When
-    /// the room cannot be read, the build opens, as it did before. A build
-    /// without the door, of a platform of tasks alone, is not judged here:
-    /// preflight judges its room, as before.
-    async fn room_waits(
+    /// What the build's change and the keeper's status say of the room, when
+    /// the cluster seems to lack it for what a build that serves agents
+    /// installs (design section 10, "Room is said, and is no gate"). The
+    /// count is the sum that `tenir preflight` judges, `platform/room`: the
+    /// packs' rooms, the worker pool as the plan sizes it, the door's pods
+    /// and a session driver's two pods for each team with an accepted agent,
+    /// against what the schedulable nodes have free; what runs already is
+    /// left out. Beside it, the largest pod the build installs, one worker
+    /// of the pool, against the freest node. The build opens all the same: a
+    /// cluster may add nodes on demand, and the count cannot know that every
+    /// pod fits one node. Nothing when there is room, when the room cannot be
+    /// read, and for a build without the door, of a platform of tasks alone.
+    async fn room_words(
         &self,
         record: &Snapshot,
         platform: &Platform,
         built: &[Planned],
-    ) -> Option<Status> {
+    ) -> Option<String> {
+        use tenir_packs::requirements::{cpu, memory};
         if !built.iter().any(|p| p.component.pack.as_str() == "door") {
             return None;
         }
@@ -261,7 +261,7 @@ where
                 .then(|| tenir_packs::sizing::pool_of(&p.component, pack))
                 .flatten()
         })?;
-        let capacity = self.checker.capacity().await?;
+        let room = self.checker.capacity().await?;
         let teams: BTreeSet<&Name> = record
             .workloads
             .iter()
@@ -281,19 +281,42 @@ where
                 .filter_map(|p| self.packs.get(p.component.pack.as_str())),
             &there,
             &pool,
-            &tenir_packs::sizing::agents_parts(teams),
+            &tenir_packs::sizing::agents_parts(true, teams),
             &tenir_packs::Observations {
-                capacity: Some(capacity),
+                capacity: Some(room.capacity.clone()),
                 ..tenir_packs::Observations::default()
             },
         );
-        (finding.status == tenir_packs::Status::NotMet).then(|| Status::AwaitingRoom {
-            change: format!("Build the platform on {}", self.cluster),
-            why: format!(
-                "the build does not open until the nodes have the room for what it installs: {}",
-                finding.reason
+        let (worker_cpu, worker_memory) = (pool.cpu.millis(), pool.memory.millis() / 1000);
+        let fits = room.fits_a_node(worker_cpu, worker_memory);
+        match finding.status {
+            tenir_packs::Status::NotMet => {}
+            tenir_packs::Status::Met if !fits => {}
+            _ => return None,
+        }
+        let largest = format!(
+            "One worker of the pool, the largest pod it installs, asks {} and {}",
+            cpu(worker_cpu),
+            memory(worker_memory)
+        );
+        let node = match room.freest() {
+            None => format!("{largest}, and no node takes new pods"),
+            Some(n) => format!(
+                "{largest}, {} {}, has {} and {} free",
+                if fits {
+                    "and the freest node,"
+                } else {
+                    "which fits no node: the freest,"
+                },
+                n.node,
+                cpu(n.free_cpu_millis),
+                memory(n.free_memory_bytes)
             ),
-        })
+        };
+        Some(format!(
+            "The cluster seems to lack the room for what this build installs: {}. {node}. The build goes on all the same: a cluster may add nodes on demand, and this count cannot know that every pod fits one node. A step whose pods cannot be scheduled says so, with the scheduler's words and the nodes' room.",
+            finding.reason
+        ))
     }
 
     /// Opens the build of `built` on `platform`, in one pull request.
@@ -303,6 +326,7 @@ where
         platform: &Platform,
         built: &[Planned],
         summary: &[String],
+        room: Option<String>,
     ) -> Result<Status, Error> {
         let release = self_update::this_release(&self.packs);
         let id = execute::entry_id(record, &self.cluster, &stem(&self.cluster, &release));
@@ -377,7 +401,11 @@ where
             entry.summary,
             built.len()
         );
-        let body = self.build_body(record, &next, built, summary, &id);
+        let body = self.build_body(record, &next, built, summary, &id, room.as_deref());
+        // The keeper's status says it while this build is under way.
+        if let (Some(words), Ok(mut said)) = (room, self.room_said.lock()) {
+            *said = Some((id.clone(), words));
+        }
         self.open(
             record,
             Transition {
@@ -478,6 +506,7 @@ where
         built: &[Planned],
         summary: &[String],
         id: &Id,
+        room: Option<&str>,
     ) -> String {
         let cluster = &self.cluster;
         let entry = self.build_entry(record, built, now());
@@ -487,6 +516,9 @@ where
             entry.steps.len(),
             built.len()
         );
+        if let Some(room) = room {
+            out.push_str(&format!("## Room\n\n{room}\n\n"));
+        }
         out.push_str("## The steps, in the build's order\n\n");
         let mut probe = record.clone();
         probe.platforms.insert(cluster.clone(), next.clone());
@@ -809,13 +841,29 @@ where
             }
             if !past_wave(step.wave) {
                 let checked = now();
+                // In a build that serves agents, a pod of the step that
+                // waits for a node says so, with the scheduler's words and
+                // the nodes' room (design section 10, "Room is said, and is
+                // no gate"). A build of a platform of tasks alone reads
+                // nothing more.
+                let unscheduled = if steps.iter().any(|s| s.component.pack.as_str() == "door") {
+                    self.checker
+                        .unschedulable(&self.cluster, &step.component, step.pack, step.step)
+                        .await
+                } else {
+                    None
+                };
                 if !past(since, self.apply_within, checked) {
+                    let waits = format!(
+                        "{}: Argo CD has not finished the step's wave {} yet",
+                        step.id, step.wave
+                    );
                     return Ok(Status::Applying {
                         revision: head.0.clone(),
-                        why: format!(
-                            "{}: Argo CD has not finished the step's wave {} yet",
-                            step.id, step.wave
-                        ),
+                        why: match &unscheduled {
+                            Some(found) => format!("{waits}: {}", found.evidence),
+                            None => waits,
+                        },
                     });
                 }
                 let mut checks = vec![CheckRecord {
@@ -829,6 +877,7 @@ where
                         self.apply_within.as_secs() / 60
                     ),
                 }];
+                checks.extend(unscheduled);
                 checks.extend(self.tries(step).await);
                 return self
                     .undo_build(record, platform, build, entry, &steps, index, checks, head)
@@ -851,6 +900,15 @@ where
                     .await,
             );
             if checks.iter().any(|c| c.result == CheckResult::Failed) {
+                // As above: a pod of the step that waits for a node, in a
+                // build that serves agents.
+                if steps.iter().any(|s| s.component.pack.as_str() == "door") {
+                    checks.extend(
+                        self.checker
+                            .unschedulable(&self.cluster, &step.component, step.pack, step.step)
+                            .await,
+                    );
+                }
                 return self
                     .undo_build(record, platform, build, entry, &steps, index, checks, head)
                     .await;
