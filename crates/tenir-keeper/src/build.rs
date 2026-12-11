@@ -242,11 +242,11 @@ where
     /// against what the schedulable nodes have free; what runs already is
     /// left out. Beside it, each single pod that one node must hold, one
     /// worker of the pool and each pack's largest pod as its `room` says,
-    /// against the freest node: the largest is named, and each that fits
-    /// no node. The build opens all the same: a cluster may add
-    /// nodes on demand, and the count cannot know that every pod fits one
-    /// node. Nothing when there is room, when the room cannot be
-    /// read, and for a build without the door, of a platform of tasks alone.
+    /// against the freest node: the largest is named, and each that fits no
+    /// node. The build opens all the same: a cluster may add nodes on
+    /// demand, and the count cannot know that every pod fits one node.
+    /// Nothing when there is room, when the room cannot be read, and for a
+    /// build without the door, of a platform of tasks alone.
     async fn room_words(
         &self,
         record: &Snapshot,
@@ -354,9 +354,14 @@ where
                 if unfit.is_empty() {
                     format!("{largest}; the freest node, {free}")
                 } else {
+                    let named = match unfit.split_last() {
+                        Some((last, rest)) if !rest.is_empty() => {
+                            format!("{} and {last}", rest.join(", "))
+                        }
+                        _ => unfit.join(""),
+                    };
                     format!(
-                        "{largest}. Of the pods it installs, {} {} no node: the freest, {free}",
-                        unfit.join(" and "),
+                        "{largest}. Of the pods it installs, {named} {} no node: the freest, {free}",
                         if unfit.len() == 1 { "fits" } else { "fit" }
                     )
                 }
@@ -465,9 +470,9 @@ where
                 },
             )
             .await;
-        // The keeper's status says it while this build is under way: once
-        // its change is open, and as this tick read the room, which a build
-        // that has the room, or whose room cannot be read, clears.
+        // The keeper's status says it while this build is under way, once
+        // its change is open: what this build read of the room, so a build
+        // that has the room, or whose room cannot be read, clears it.
         if let Ok(status) = &opened
             && !matches!(status, Status::Declined { .. })
             && let Ok(mut said) = self.room_said.lock()
