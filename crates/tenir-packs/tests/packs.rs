@@ -417,8 +417,9 @@ fn a_door_with_no_agent_admits_only_the_keeper_to_its_status_and_answers_404_to_
 }
 
 /// The door's namespace is fixed (design 19.6): the host, the tokens'
-/// audience, the router's identity and the egress rule all name it, so a
-/// platform file that sets one gets no door nothing can reach.
+/// audience, the router's identity and the egress rule all name it, so the
+/// renderer refuses a door that sets one. The test sets the parameter on the
+/// record in memory, as a platform file would, and renders.
 #[test]
 fn a_platform_file_cannot_set_the_door_s_namespace() {
     let case = "door-without-agents";
@@ -440,7 +441,10 @@ fn a_platform_file_cannot_set_the_door_s_namespace() {
     let refused = render(&record, &lab, &packs, &ArgoCd)
         .expect_err("a door with a namespace of its own is refused");
     let text = format!("{refused:#?}");
-    assert!(text.contains("namespace"), "{text}");
+    assert!(
+        text.contains("parameters.namespace: is not one of the door pack's parameters"),
+        "{text}"
+    );
     assert_eq!(tenir_packs::render::door::NAMESPACE, "tenir-door");
 }
 
