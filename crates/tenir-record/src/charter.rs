@@ -323,6 +323,13 @@ pub struct Registry {
     pub read_secret: Option<Name>,
     /// The Secret that Tenir's service accounts name for kubelet's pulls.
     /// Without it, the nodes pull as they are set up to.
+    /// With agents, the user makes this Secret in `tenir-door` and in each
+    /// team's `tenir-runs-<team>` too, since the door's key relay and each
+    /// team's session driver run Tenir's image there; Tenir writes none and
+    /// copies none, and says where a pod cannot pull Tenir's image.
+    /// A failed step's evidence can hold the kubelet's message about such a
+    /// pull, with the image and the registry's answer, scrubbed of
+    /// credentials, and that evidence is written into the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_secret: Option<Name>,
 }

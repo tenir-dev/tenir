@@ -51,6 +51,38 @@ pub trait Checker {
         async { Vec::new() }
     }
 
+    /// The step's pull check, where a pod of the step waits to pull Tenir's
+    /// image under a pull Secret that the charter names: its record, with
+    /// the kubelet's cause. `Unknown` while the registry refuses the caller
+    /// or the cause is not known yet: the words say the Secret, the
+    /// namespace and that the user makes it there, and the step waits on it
+    /// and is not late meanwhile. `Failed` for any other cause: the step's
+    /// time runs as for any step. Asked while the step is not yet applied
+    /// and healthy, as its other checks are not. Nothing when the step has
+    /// no such check, when no pod waits, or when the cluster could not be
+    /// read.
+    fn step_pull_wait(
+        &self,
+        _cluster: &Name,
+        _component: &Component,
+        _pack: &Pack,
+        _step: &Step,
+    ) -> impl Future<Output = Option<CheckRecord>> + Send {
+        async { None }
+    }
+
+    /// What an operator reads when the session driver's pods in `namespace`
+    /// wait to pull `image`, Tenir's image, and the charter names the pull
+    /// Secret `secret` for it. Nothing when no such pod waits.
+    fn driver_pull_wait(
+        &self,
+        _namespace: &str,
+        _secret: &str,
+        _image: &str,
+    ) -> impl Future<Output = Option<String>> + Send {
+        async { None }
+    }
+
     fn survey(
         &self,
         _cluster: &Name,

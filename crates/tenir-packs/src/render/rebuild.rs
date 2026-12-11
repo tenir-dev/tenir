@@ -323,6 +323,7 @@ fn wait(check: &PlatformCheckKind) -> Option<String> {
         | PlatformCheckKind::AccessPolicies { .. }
         | PlatformCheckKind::IssuerKeys { .. }
         | PlatformCheckKind::BundleMerged { .. }
+        | PlatformCheckKind::PullSecretMade { .. }
         | PlatformCheckKind::CanaryTask => None,
     }
 }
