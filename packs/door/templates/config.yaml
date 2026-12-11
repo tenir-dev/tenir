@@ -7,7 +7,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: door-config
-  namespace: {{ params.namespace }}
+  namespace: tenir-door
   labels:
     app.kubernetes.io/name: door
     app.kubernetes.io/managed-by: tenir
