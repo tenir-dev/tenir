@@ -13,6 +13,7 @@ data:
         pipe:
           mode: 384
           path: /run/door/admin/admin.sock
+      ignore_global_conn_limit: true
     dynamic_resources:
       cds_config:
         path_config_source:
@@ -35,47 +36,35 @@ data:
     node:
       cluster: tenir-door
       id: door
+    overload_manager:
+      actions:
+      - name: envoy.overload_actions.shrink_heap
+        triggers:
+        - name: envoy.resource_monitors.cgroup_memory
+          threshold:
+            value: 0.9
+      - name: envoy.overload_actions.stop_accepting_requests
+        triggers:
+        - name: envoy.resource_monitors.cgroup_memory
+          threshold:
+            value: 0.95
+      loadshed_points:
+      - name: envoy.load_shed_points.tcp_listener_accept
+        triggers:
+        - name: envoy.resource_monitors.cgroup_memory
+          threshold:
+            value: 0.95
+      refresh_interval: 0.25s
+      resource_monitors:
+      - name: envoy.resource_monitors.global_downstream_max_connections
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
+          max_active_downstream_connections: 2048
+      - name: envoy.resource_monitors.cgroup_memory
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.resource_monitors.cgroup_memory.v3.CgroupMemoryConfig
   cds.yaml: |
     resources:
-    - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
-      connect_timeout: 5s
-      load_assignment:
-        cluster_name: router
-        endpoints:
-        - lb_endpoints:
-          - endpoint:
-              address:
-                socket_address:
-                  address: atenet-router.ate-system.svc
-                  port_value: 443
-      name: router
-      transport_socket:
-        name: envoy.transport_sockets.tls
-        typed_config:
-          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
-          common_tls_context:
-            tls_certificate_sds_secret_configs:
-            - name: client
-              sds_config:
-                path_config_source:
-                  path: /etc/door/sds-client.yaml
-                  watched_directory:
-                    path: /etc/door
-                resource_api_version: V3
-            validation_context:
-              match_typed_subject_alt_names:
-              - matcher:
-                  exact: atenet-router.ate-system.svc
-                san_type: DNS
-              trusted_ca:
-                filename: /run/door/servicedns-ca/trust-bundle.pem
-          sni: atenet-router.ate-system.svc
-      type: STRICT_DNS
-      typed_extension_protocol_options:
-        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
-          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
-          explicit_http_config:
-            http_protocol_options: {}
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       connect_timeout: 5s
       load_assignment:
@@ -135,7 +124,7 @@ data:
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       connect_timeout: 2s
       load_assignment:
-        cluster_name: routes-1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
+        cluster_name: routes-07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
         endpoints:
         - lb_endpoints:
           - endpoint:
@@ -143,7 +132,7 @@ data:
                 socket_address:
                   address: "127.0.0.1"
                   port_value: 8081
-      name: routes-1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
+      name: routes-07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
       type: STATIC
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       cluster_type:
@@ -212,6 +201,54 @@ data:
                 interval: 3s
                 timeout: 2s
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+      circuit_breakers:
+        thresholds:
+        - max_connections: 32
+          max_pending_requests: 32
+          max_requests: 32
+          max_retries: 0
+          priority: DEFAULT
+          track_remaining: true
+      connect_timeout: 5s
+      load_assignment:
+        cluster_name: router_claims
+        endpoints:
+        - lb_endpoints:
+          - endpoint:
+              address:
+                socket_address:
+                  address: atenet-router.ate-system.svc
+                  port_value: 443
+      name: router_claims
+      per_connection_buffer_limit_bytes: 32768
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+          common_tls_context:
+            tls_certificate_sds_secret_configs:
+            - name: client
+              sds_config:
+                path_config_source:
+                  path: /etc/door/sds-client.yaml
+                  watched_directory:
+                    path: /etc/door
+                resource_api_version: V3
+            validation_context:
+              match_typed_subject_alt_names:
+              - matcher:
+                  exact: atenet-router.ate-system.svc
+                san_type: DNS
+              trusted_ca:
+                filename: /run/door/servicedns-ca/trust-bundle.pem
+          sni: atenet-router.ate-system.svc
+      type: STRICT_DNS
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http_protocol_options: {}
+    - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       cluster_type:
         name: envoy.clusters.dns
         typed_config:
@@ -277,7 +314,55 @@ data:
               connection_keepalive:
                 interval: 3s
                 timeout: 2s
-    version_info: 1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
+    - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
+      circuit_breakers:
+        thresholds:
+        - max_connections: 80
+          max_pending_requests: 80
+          max_requests: 80
+          max_retries: 0
+          priority: DEFAULT
+          track_remaining: true
+      connect_timeout: 5s
+      load_assignment:
+        cluster_name: router_growth
+        endpoints:
+        - lb_endpoints:
+          - endpoint:
+              address:
+                socket_address:
+                  address: atenet-router.ate-system.svc
+                  port_value: 443
+      name: router_growth
+      per_connection_buffer_limit_bytes: 32768
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+          common_tls_context:
+            tls_certificate_sds_secret_configs:
+            - name: client
+              sds_config:
+                path_config_source:
+                  path: /etc/door/sds-client.yaml
+                  watched_directory:
+                    path: /etc/door
+                resource_api_version: V3
+            validation_context:
+              match_typed_subject_alt_names:
+              - matcher:
+                  exact: atenet-router.ate-system.svc
+                san_type: DNS
+              trusted_ca:
+                filename: /run/door/servicedns-ca/trust-bundle.pem
+          sni: atenet-router.ate-system.svc
+      type: STRICT_DNS
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http_protocol_options: {}
+    version_info: 07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
   lds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.listener.v3.Listener
@@ -330,6 +415,7 @@ data:
             codec_type: AUTO
             common_http_protocol_options:
               headers_with_underscores_action: REJECT_REQUEST
+              idle_timeout: 60s
             early_header_mutation_extensions:
             - name: envoy.http.early_header_mutation.header_mutation
               typed_config:
@@ -352,6 +438,10 @@ data:
                 - remove: x-forwarded-port
                 - remove: cookie
             generate_request_id: true
+            http2_protocol_options:
+              initial_connection_window_size: 1048576
+              initial_stream_window_size: 65536
+              max_concurrent_streams: 100
             http_filters:
             - name: strip_caller_headers
               typed_config:
@@ -371,6 +461,9 @@ data:
                         prefix: tenir-door-
                   response_mutations:
                   - remove: set-cookie
+                  - remove_on_match:
+                      key_matcher:
+                        prefix: x-envoy-
             - name: drop_driver_location
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.common.matching.v3.ExtensionWithMatcher
@@ -532,6 +625,13 @@ data:
                     key: tenir-door-driver-redirect
                     value: driver
                 status_code: 403
+              - body:
+                  inline_string: |
+                    this team's agents hold as many requests as the door lets one team hold; try again later
+                filter:
+                  response_flag_filter:
+                    flags:
+                    - UO
             merge_slashes: true
             normalize_path: true
             path_with_escaped_slashes_action: REJECT_REQUEST
@@ -544,6 +644,7 @@ data:
                     path: /etc/door
                 resource_api_version: V3
               route_config_name: door_routes
+            request_headers_timeout: 5s
             stat_prefix: door
             stream_idle_timeout: 300s
             use_remote_address: true
@@ -561,12 +662,15 @@ data:
                     watched_directory:
                       path: /etc/door
                   resource_api_version: V3
+        transport_socket_connect_timeout: 5s
       name: door
+      per_connection_buffer_limit_bytes: 32768
     - "@type": type.googleapis.com/envoy.config.listener.v3.Listener
       address:
         socket_address:
           address: "0.0.0.0"
           port_value: 8081
+      bypass_overload_manager: true
       filter_chains:
       - filters:
         - name: envoy.filters.network.http_connection_manager
@@ -597,12 +701,14 @@ data:
                   match:
                     prefix: /
             stat_prefix: ready
+      ignore_global_conn_limit: true
       name: ready
     - "@type": type.googleapis.com/envoy.config.listener.v3.Listener
       address:
         socket_address:
           address: "0.0.0.0"
           port_value: 8090
+      bypass_overload_manager: true
       filter_chains:
       - filters:
         - name: envoy.filters.network.http_connection_manager
@@ -618,7 +724,7 @@ data:
                     append_action: OVERWRITE_IF_EXISTS_OR_ADD
                     header:
                       key: tenir-door-status
-                      value: 1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
+                      value: 07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
             http_filters:
             - name: envoy.filters.http.router
               typed_config:
@@ -633,8 +739,9 @@ data:
                 resource_api_version: V3
               route_config_name: door_routes
             stat_prefix: status
+      ignore_global_conn_limit: true
       name: status
-    version_info: 1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
+    version_info: 07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
   rds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
@@ -652,10 +759,10 @@ data:
             headers:
             - name: tenir-door-status
               string_match:
-                exact: 1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
-            path: /routes/1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
+                exact: 07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
+            path: /routes/07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
           route:
-            cluster: routes-1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
+            cluster: routes-07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
             prefix_rewrite: /ready
             timeout: 5s
           typed_per_filter_config:
@@ -764,7 +871,7 @@ data:
                 team: claims
           name: claims/triage-helper/_candidate
           route:
-            cluster: router
+            cluster: router_claims
             host_rewrite_literal: agents.tenir-door.svc
             regex_rewrite:
               pattern:
@@ -851,7 +958,7 @@ data:
                 team: claims
           name: claims/triage-helper
           route:
-            cluster: router
+            cluster: router_claims
             host_rewrite_literal: agents.tenir-door.svc
             prefix_rewrite: /
             timeout: 30s
@@ -925,7 +1032,7 @@ data:
                 team: growth
           name: growth/release-helper/_candidate
           route:
-            cluster: router
+            cluster: router_growth
             host_rewrite_literal: agents.tenir-door.svc
             regex_rewrite:
               pattern:
@@ -1012,7 +1119,7 @@ data:
                 team: growth
           name: growth/release-helper
           route:
-            cluster: router
+            cluster: router_growth
             host_rewrite_literal: agents.tenir-door.svc
             prefix_rewrite: /
             timeout: 120s
@@ -1049,9 +1156,9 @@ data:
           typed_per_filter_config:
             hold_to_team:
               "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
-    version_info: 1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
+    version_info: 07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
   routes-version: |
-    1968c9daffb9a8d91bd73b0fa620b357dace40dd214a7317e7688ee964c35e57
+    07bdd71093d075fcc8b960a9f6c1e5286ccb9fcec5b5e66253f9421ee434afa2
   sds-client.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret

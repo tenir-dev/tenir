@@ -108,6 +108,31 @@
 //! (design 19.4). The keeper asks the door's status listener
 //! ([`STATUS_PORT`]) which routes Envoy holds and whether each issuer's keys
 //! can be fetched (design 19.6).
+//!
+//! The door bounds what one caller and one team can take from the others
+//! (design 19.5), and CI's job `door` shows each bound on Envoy 1.39.5:
+//!
+//! - Each team's requests reach the router on a budget of the team's own
+//!   ([`team_budget`], [`team_router_cluster`]): a team whose agent answers
+//!   slowly fills its own, its callers get the door's 503 with
+//!   [`TEAM_FULL_BODY`], and other teams' requests go on.
+//! - A caller's HTTP/2 connection carries at most [`STREAMS_PER_CONNECTION`]
+//!   requests at once; a stream past it is refused by HTTP/2.
+//! - A request's headers arrive within [`REQUEST_HEADERS_WITHIN`], a TLS
+//!   handshake ends within [`HANDSHAKE_WITHIN`], and a connection with no
+//!   request in flight ends after [`IDLE_CONNECTION`].
+//! - One pod takes at most [`MAX_CONNECTIONS`] connections from callers, and
+//!   sheds new requests and connections before its memory limit, while its
+//!   readiness and status listeners go on answering ([`overload_manager`]).
+//! - No `x-envoy-*` header reaches a caller, whoever set it ([`ENVOY_PREFIX`]).
+//!
+//! What they do not stop: a caller that stays within them and still costs
+//! the door each request's token check and driver's question (no rate per
+//! caller, no token cache); many callers of one team together filling that
+//! team's budget for each other; a flood of connections that takes every
+//! connection a pod has for every team, up to the cap, until they idle out;
+//! and anything that reaches the router or an agent other than through the
+//! door.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -192,6 +217,71 @@ pub const DRIVER_DNS_REFRESH: &str = "2s";
 /// The API server's issuer, unless the pack's parameter says another.
 pub const DEFAULT_ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
 
+/// How many requests one running session of an agent can usefully have in
+/// flight at the router at once, for a team's budget ([`team_budget`]).
+pub const REQUESTS_PER_SESSION: u32 = 8;
+/// The least budget a team has towards the router: what a team whose agents
+/// run one or two sessions at once still gets, so that a small team is not
+/// starved by its own arithmetic.
+pub const TEAM_BUDGET_FLOOR: u32 = 32;
+/// The most budget a team has towards the router: Envoy's own default for
+/// one cluster's connections, waiting requests and requests in flight
+/// (<https://www.envoyproxy.io/docs/envoy/v1.39.5/api-v3/config/cluster/v3/circuit_breaker.proto>:
+/// "If not specified, the default is 1024"), which the one shared `router`
+/// cluster had for every team together before each team had its own.
+pub const TEAM_BUDGET_CEILING: u32 = 1024;
+/// What a caller gets when its team's budget towards the router is full:
+/// the door's own 503, at once, with this body. Other teams' requests are
+/// not touched: each team's budget is a cluster of its own.
+pub const TEAM_FULL_BODY: &str =
+    "this team's agents hold as many requests as the door lets one team hold; try again later\n";
+/// The most requests one caller's HTTP/2 connection carries at once
+/// (`max_concurrent_streams`). Envoy's default is 1024
+/// (<https://www.envoyproxy.io/docs/envoy/v1.39.5/api-v3/config/core/v3/protocol.proto>);
+/// its guide for an edge proxy says 100
+/// (<https://www.envoyproxy.io/docs/envoy/v1.39.5/configuration/best_practices/edge>).
+/// A caller that needs more opens another connection, which
+/// [`MAX_CONNECTIONS`] counts. A stream past the cap is refused by HTTP/2
+/// itself. An HTTP/1.1 connection carries one request at a time, so an
+/// HTTP/1.1 caller is bounded by its connections alone.
+pub const STREAMS_PER_CONNECTION: u32 = 100;
+/// HTTP/2's flow-control windows the door offers a caller: how much a
+/// caller may send before the door reads it, for one stream and for the
+/// whole connection. Envoy's defaults are 16 MiB and 24 MiB; its guide for an
+/// edge proxy says 64 KiB and 1 MiB.
+pub const STREAM_WINDOW_BYTES: u32 = 64 * 1024;
+pub const CONNECTION_WINDOW_BYTES: u32 = 1024 * 1024;
+/// The soft limit on what the door buffers for one connection, each way, a
+/// caller's and the router's alike: Envoy's default is 1 MiB, its guide for
+/// an edge proxy says 32 KiB
+/// (<https://www.envoyproxy.io/docs/envoy/v1.39.5/api-v3/config/listener/v3/listener.proto>,
+/// `per_connection_buffer_limit_bytes`).
+pub const BUFFER_LIMIT_BYTES: u32 = 32 * 1024;
+/// How long a caller has to send a request's headers once their first byte
+/// arrived (`request_headers_timeout`, off by default in Envoy). Within the
+/// cluster headers arrive in milliseconds; a caller that sends half of them
+/// and stops has its connection closed after this.
+pub const REQUEST_HEADERS_WITHIN: &str = "5s";
+/// How long a caller's TLS handshake may take (`transport_socket_connect_timeout`,
+/// none by default): a pod that opens a connection and sends nothing has it
+/// closed after this.
+pub const HANDSHAKE_WITHIN: &str = "5s";
+/// How long a caller's connection may stay open with no request in flight
+/// (`idle_timeout`, 1 hour by default in Envoy). An HTTP/2 connection is
+/// drained with GOAWAY first. A caller's client should keep its own idle
+/// time for a pooled connection under this, or retry a request it sent on a
+/// connection the door had just closed.
+pub const IDLE_CONNECTION: &str = "60s";
+/// The most connections one door pod takes from callers at once, on the
+/// agents' listener; the ready and status listeners are not refused at it
+/// ([`overload_manager`]).
+pub const MAX_CONNECTIONS: u32 = 2048;
+/// The share of the container's memory limit at which the door stops taking
+/// new requests and new connections, and before it the share at which it
+/// gives freed memory back ([`overload_manager`]).
+pub const SHED_AT: f64 = 0.95;
+pub const SHRINK_AT: f64 = 0.90;
+
 /// The namespace of Envoy's dynamic metadata that holds a verified token's
 /// claims, which the external authorisation sends the driver as its
 /// metadata context.
@@ -256,7 +346,14 @@ pub const CALLER_ADDRESS: &[&str] = &[
 /// door: Agent Substrate's (`ate-`, the target among them), Envoy's own
 /// (`x-envoy-`: a timeout, a retry, an original path) and the door's own
 /// (`tenir-door-`: the route's mark and the status listener's).
-pub const CALLER_PREFIXES: &[&str] = &["ate-", "x-envoy-", "tenir-door-"];
+pub const CALLER_PREFIXES: &[&str] = &["ate-", ENVOY_PREFIX, "tenir-door-"];
+/// Envoy's own headers, which the door drops from a caller's request and
+/// from every answer to a caller, whoever set them: Agent Substrate's router
+/// is an Envoy too, and its `x-envoy-upstream-service-time` would tell a
+/// caller how long the actor took, and so whether it was resumed. `server:
+/// envoy` stays: it names the door's software and no version, which every
+/// caller of the door knows from design 19.6 already.
+pub const ENVOY_PREFIX: &str = "x-envoy-";
 /// The namespace of a route's own metadata, `{team, route}`: the team whose
 /// driver gets the route's access log, and `serving` or `candidate`. It is
 /// configuration, which no request and no driver can change.
@@ -499,6 +596,11 @@ pub struct Agent {
     /// How long one answer may take, which the route's timeout is.
     pub answer_seconds: u64,
     pub callers: Vec<Caller>,
+    /// How many of its sessions may run at once (`atOnce`), and how many may
+    /// exist (`sessions.max`): together they bound its team's budget towards
+    /// the router ([`team_budget`]).
+    pub at_once: u32,
+    pub sessions_max: u32,
 }
 
 /// The placed agents of the platform, by team and name, as their placement
@@ -521,6 +623,8 @@ pub fn agents(platform: &Platform) -> Vec<Agent> {
                     d.seconds().min(ANSWER_LIMIT_SECONDS)
                 }),
             callers: placed.serve.callers.clone(),
+            at_once: placed.allocation.at_once,
+            sessions_max: placed.serve.sessions_max(),
         })
         .collect();
     agents.sort_by(|a, b| (&a.team, &a.name).cmp(&(&b.team, &b.name)));
@@ -597,6 +701,15 @@ pub struct Config {
 /// `issuer` the API server's issuer of service account tokens.
 pub fn config(agents: &[Agent], substrate: &str, issuer: &str) -> Config {
     let teams: BTreeSet<&Name> = agents.iter().map(|a| &a.team).collect();
+    let budgets: BTreeMap<&Name, u32> = teams
+        .iter()
+        .map(|team| {
+            (
+                *team,
+                team_budget(agents.iter().filter(|a| &a.team == *team)),
+            )
+        })
+        .collect();
     // The three files a request depends on, each with its mark of
     // `version` ([`STATUS_PORT`]).
     let render = |version: &str| {
@@ -605,7 +718,7 @@ pub fn config(agents: &[Agent], substrate: &str, issuer: &str) -> Config {
                 "lds.yaml",
                 yaml(&listeners(&teams, issuer, substrate, version)),
             ),
-            ("cds.yaml", yaml(&clusters(&teams, substrate, version))),
+            ("cds.yaml", yaml(&clusters(&budgets, substrate, version))),
             ("rds.yaml", yaml(&routes(agents, substrate, version))),
         ]
     };
@@ -757,7 +870,12 @@ fn bootstrap() -> Value {
         "node": { "id": ACCOUNT, "cluster": NAMESPACE },
         // Envoy's admin interface is a Unix socket that only Envoy's
         // container mounts, not a port on the loopback the key relay shares.
-        "admin": { "address": { "pipe": { "path": ADMIN_SOCKET, "mode": 0o600 } } },
+        // The status listener's `/loaded` reads it, so it is not refused at
+        // the cap of connections either.
+        "admin": {
+            "address": { "pipe": { "path": ADMIN_SOCKET, "mode": 0o600 } },
+            "ignore_global_conn_limit": true,
+        },
         "layered_runtime": { "layers": [{
             "name": "static",
             "static_layer": {
@@ -769,6 +887,73 @@ fn bootstrap() -> Value {
             "lds_config": file_source("lds.yaml"),
             "cds_config": file_source("cds.yaml"),
         },
+        "overload_manager": overload_manager(),
+    })
+}
+
+/// The door's bound on connections, and how it sheds before the kubelet
+/// kills it (design 19.5), in Envoy's overload manager
+/// (<https://www.envoyproxy.io/docs/envoy/v1.39.5/configuration/operations/overload_manager/overload_manager>):
+///
+/// - **Connections.** The monitor `global_downstream_max_connections` refuses
+///   a caller's connection past [`MAX_CONNECTIONS`] on the agents' listener:
+///   Envoy closes it as soon as it accepts it. The ready and status
+///   listeners, and the admin socket, opt out (`ignore_global_conn_limit`):
+///   their connections count, and are never refused, so the kubelet's probe
+///   and the keeper's checks are answered at the cap. Requests on the
+///   connections the door holds go on. Envoy's documentation: "Listeners can
+///   opt out of this global connection limit by setting
+///   Listener.ignore_global_conn_limit to true ... Note that connections to
+///   listeners that opt out are still tracked and count towards the global
+///   limit."
+/// - **Memory.** The monitor `cgroup_memory` reads the container's own
+///   memory and limit from its cgroup, which is what the kubelet kills it
+///   by, and Envoy 1.39 has it: "reports memory pressure as a ratio of
+///   current memory usage to the memory limit". At [`SHRINK_AT`] Envoy gives
+///   freed memory back to the system (`shrink_heap`); at [`SHED_AT`] it
+///   answers a new request with its own 503 (`stop_accepting_requests`) and
+///   closes a new connection (`tcp_listener_accept`). The ready and status
+///   listeners bypass both (`bypass_overload_manager`). The heap monitor,
+///   `fixed_heap`, was not taken: it counts Envoy's heap alone against a
+///   number the render would have to guess, while the cgroup's figure is the
+///   one that ends the pod.
+///
+/// The arithmetic of [`MAX_CONNECTIONS`]: the pod's limit is 512 MiB. One
+/// caller's connection costs Envoy its TLS session and HTTP/2 state, and at
+/// most [`BUFFER_LIMIT_BYTES`] of buffer each way before the door stops
+/// reading: about 128 KiB at its worst with no request on it, so 2,048
+/// connections take at most 256 MiB, half the limit, and leave the other
+/// half for Envoy itself and for the requests in flight. A connection's
+/// requests' headers are bounded by Envoy's own limit on their size and by
+/// [`STREAMS_PER_CONNECTION`]; past what memory holds, the memory monitor
+/// sheds before the kubelet kills the pod.
+fn overload_manager() -> Value {
+    let memory = "envoy.resource_monitors.cgroup_memory";
+    let at = |name: &str, value: f64| json!({ "name": name, "triggers": [{ "name": memory, "threshold": { "value": value } }] });
+    json!({
+        "refresh_interval": "0.25s",
+        "resource_monitors": [
+            {
+                "name": "envoy.resource_monitors.global_downstream_max_connections",
+                "typed_config": {
+                    "@type": format!("{TYPE_URL}/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig"),
+                    "max_active_downstream_connections": MAX_CONNECTIONS,
+                },
+            },
+            {
+                "name": memory,
+                "typed_config": {
+                    "@type": format!("{TYPE_URL}/envoy.extensions.resource_monitors.cgroup_memory.v3.CgroupMemoryConfig"),
+                },
+            },
+        ],
+        "actions": [
+            at("envoy.overload_actions.shrink_heap", SHRINK_AT),
+            at("envoy.overload_actions.stop_accepting_requests", SHED_AT),
+        ],
+        "loadshed_points": [
+            at("envoy.load_shed_points.tcp_listener_accept", SHED_AT),
+        ],
     })
 }
 
@@ -847,8 +1032,9 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
         // A token in the query is no way in, and goes nowhere: the
         // parameter goes before the token filter reads the request.
         // The first filter is the last to see an answer: it drops
-        // `set-cookie` from every answer, the agent's, the driver's, and the
-        // refusals of the filters after it.
+        // `set-cookie` and every `x-envoy-*` header from every answer, the
+        // agent's and the router's, the driver's, and the refusals of the
+        // filters after it.
         json!({
             "name": STRIP_FILTER,
             "typed_config": {
@@ -856,7 +1042,10 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
                 "mutations": {
                     "request_mutations": strip_caller_prefixes(),
                     "query_parameter_mutations": [{ "remove": TOKEN_QUERY }],
-                    "response_mutations": [{ "remove": SET_COOKIE }],
+                    "response_mutations": [
+                        { "remove": SET_COOKIE },
+                        { "remove_on_match": { "key_matcher": { "prefix": ENVOY_PREFIX } } },
+                    ],
                 },
             },
         }),
@@ -995,7 +1184,13 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
                 "@type": format!("{TYPE_URL}/envoy.config.listener.v3.Listener"),
                 "name": "door",
                 "address": { "socket_address": { "address": "0.0.0.0", "port_value": 8443 } },
+                // What the door buffers for one caller's connection, each
+                // way, before it stops reading.
+                "per_connection_buffer_limit_bytes": BUFFER_LIMIT_BYTES,
                 "filter_chains": [{
+                    // A caller that opens a connection and never finishes
+                    // its TLS handshake has it closed.
+                    "transport_socket_connect_timeout": HANDSHAKE_WITHIN,
                     "transport_socket": {
                         "name": "envoy.transport_sockets.tls",
                         "typed_config": {
@@ -1012,6 +1207,17 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
                             "stat_prefix": "door",
                             "codec_type": "AUTO",
                             "stream_idle_timeout": format!("{ANSWER_LIMIT_SECONDS}s"),
+                            // A request's headers arrive in time, or its
+                            // connection is closed.
+                            "request_headers_timeout": REQUEST_HEADERS_WITHIN,
+                            // A caller's HTTP/2 connection carries a bounded
+                            // number of requests at once, and may send only
+                            // so much before the door reads it.
+                            "http2_protocol_options": {
+                                "max_concurrent_streams": STREAMS_PER_CONNECTION,
+                                "initial_stream_window_size": STREAM_WINDOW_BYTES,
+                                "initial_connection_window_size": CONNECTION_WINDOW_BYTES,
+                            },
                             // The door is the edge: the caller's address is
                             // the peer's, and external, so its request id is
                             // replaced by the door's own and no header of its
@@ -1024,7 +1230,11 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
                             "internal_address_config": { "unix_sockets": false, "cidr_ranges": [{ "address_prefix": "255.255.255.255", "prefix_len": 32 }] },
                             "generate_request_id": true,
                             "preserve_external_request_id": false,
-                            "common_http_protocol_options": { "headers_with_underscores_action": "REJECT_REQUEST" },
+                            // A connection with no request in flight ends.
+                            "common_http_protocol_options": {
+                                "headers_with_underscores_action": "REJECT_REQUEST",
+                                "idle_timeout": IDLE_CONNECTION,
+                            },
                             "early_header_mutation_extensions": early_mutation(edge_mutations()),
                             // One spelling of a path, so that a route's
                             // prefix and the `_tenir` lock see what the
@@ -1034,7 +1244,7 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
                             "merge_slashes": true,
                             "path_with_escaped_slashes_action": "REJECT_REQUEST",
                             "rds": { "route_config_name": "door_routes", "config_source": file_source("rds.yaml") },
-                            "local_reply_config": driver_redirect_to_refusal(),
+                            "local_reply_config": local_replies(),
                             "access_log": access_log,
                             "http_filters": filters,
                         },
@@ -1062,7 +1272,7 @@ fn driver_redirect_to_refusal() -> Value {
             "value": { "default_value": value, "runtime_key": format!("door.driver_redirect.{key}") },
         } } })
     };
-    json!({ "mappers": [{
+    json!({
         "filter": { "and_filter": { "filters": [
             { "response_flag_filter": { "flags": ["UAEX"] } },
             status("GE", 300, "lowest"),
@@ -1073,7 +1283,23 @@ fn driver_redirect_to_refusal() -> Value {
             "header": { "key": DRIVER_REDIRECT_MARK, "value": "driver" },
             "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
         }],
-    }] })
+    })
+}
+
+/// The connection manager's mapping of the door's own replies, in order:
+/// a driver's redirect becomes a refusal ([`driver_redirect_to_refusal`]),
+/// and a request refused because its team's budget towards the router is
+/// full (response flag `UO`, upstream overflow) gets [`TEAM_FULL_BODY`] with
+/// Envoy's own 503 ([`team_router_cluster`]). Every other local reply is as
+/// Envoy makes it.
+fn local_replies() -> Value {
+    json!({ "mappers": [
+        driver_redirect_to_refusal(),
+        {
+            "filter": { "response_flag_filter": { "flags": ["UO"] } },
+            "body": { "inline_string": TEAM_FULL_BODY },
+        },
+    ] })
 }
 
 /// The filter that removes `location`, and the mark, from a driver's
@@ -1138,6 +1364,11 @@ fn ready_listener() -> Value {
         "@type": format!("{TYPE_URL}/envoy.config.listener.v3.Listener"),
         "name": "ready",
         "address": { "socket_address": { "address": "0.0.0.0", "port_value": READY_PORT } },
+        // The kubelet's probe and the keeper's checks are answered while the
+        // agents' listener is at its cap of connections, and while the door
+        // sheds requests for memory ([`overload_manager`]).
+        "ignore_global_conn_limit": true,
+        "bypass_overload_manager": true,
         "filter_chains": [{
             "filters": [{
                 "name": "envoy.filters.network.http_connection_manager",
@@ -1178,6 +1409,11 @@ fn status_listener(version: &str) -> Value {
         "@type": format!("{TYPE_URL}/envoy.config.listener.v3.Listener"),
         "name": "status",
         "address": { "socket_address": { "address": "0.0.0.0", "port_value": STATUS_PORT } },
+        // The kubelet's probe and the keeper's checks are answered while the
+        // agents' listener is at its cap of connections, and while the door
+        // sheds requests for memory ([`overload_manager`]).
+        "ignore_global_conn_limit": true,
+        "bypass_overload_manager": true,
         "filter_chains": [{
             "filters": [{
                 "name": "envoy.filters.network.http_connection_manager",
@@ -1343,12 +1579,91 @@ fn version_cluster(version: &str) -> String {
     format!("routes-{version}")
 }
 
-fn clusters(teams: &BTreeSet<&Name>, substrate: &str, version: &str) -> Value {
+/// A team's budget towards Agent Substrate's router: how many of the team's
+/// requests may be in flight there at once, and, as many again, how many may
+/// wait for one of those to finish (design 19.5).
+///
+/// One running session of an agent can usefully have
+/// [`REQUESTS_PER_SESSION`] (8) requests in flight; at most `atOnce` of its
+/// sessions run at once, and never more than `sessions.max` exist. A request
+/// for a session that is not running waits at the router for one to be
+/// resumed, so more than that in flight buys a team nothing. A team's budget
+/// is the sum over its agents of 8 × min(`atOnce`, `sessions.max`), at least
+/// [`TEAM_BUDGET_FLOOR`] (32) and at most [`TEAM_BUDGET_CEILING`] (1024).
+/// With the packs fixture's two teams: claims, one agent with `atOnce` 4,
+/// 8 × 4 = 32; growth, one agent with `atOnce` 10 and `sessions.max` 100,
+/// 8 × 10 = 80.
+pub fn team_budget<'a>(agents: impl IntoIterator<Item = &'a Agent>) -> u32 {
+    let wanted: u64 = agents
+        .into_iter()
+        .map(|a| u64::from(REQUESTS_PER_SESSION) * u64::from(a.at_once.min(a.sessions_max)))
+        .sum();
+    u32::try_from(wanted)
+        .unwrap_or(u32::MAX)
+        .clamp(TEAM_BUDGET_FLOOR, TEAM_BUDGET_CEILING)
+}
+
+/// The name of a team's cluster towards Agent Substrate's router.
+fn router_cluster(team: &Name) -> String {
+    format!("router_{team}")
+}
+
+/// A team's own cluster towards Agent Substrate's router: the router's one
+/// address, over mTLS with the door's pod certificate, as every team's
+/// cluster, so that the router admits the door as it did before, by the
+/// door's SPIFFE identity (design 19.6). What differs is the budget: each
+/// team's requests count against its own thresholds, and a team whose agent
+/// answers slowly fills its own and no other's.
+///
+/// The router is called over HTTP/1.1, one request on a connection at a
+/// time, so the cluster's connections, its requests in flight and its
+/// requests waiting for a connection are each the team's budget,
+/// [`team_budget`]:
+///
+/// - Up to the budget, a request goes to the router at once, on a
+///   connection of the team's own.
+/// - Past it, a request waits for one of the team's requests to finish, up
+///   to the budget again, and for no longer than its route's timeout. A
+///   connection still being made counts as waiting, so a burst on a cold
+///   cluster may be refused sooner.
+/// - Past both, the caller gets the door's 503 at once, with
+///   [`TEAM_FULL_BODY`] ([`local_replies`]), and the router sees nothing of
+///   it.
+///
+/// Envoy counts the thresholds across all its worker threads, and may let a
+/// race pass one or two over
+/// (<https://www.envoyproxy.io/docs/envoy/v1.39.5/intro/arch_overview/upstream/circuit_breaking>).
+/// No route of the door retries, and a caller's `x-envoy-retry-on` goes at
+/// the edge, so no retry is ever in flight: `max_retries` is 0. The
+/// readouts `circuit_breakers.default.remaining_*` say how much of each is
+/// left. The cluster buffers at most [`BUFFER_LIMIT_BYTES`] of an answer
+/// for each connection before it waits for the caller to read it.
+///
+/// A new agent of the team, or a change of an agent's `atOnce` or
+/// `sessions.max`, changes the team's budget and so this cluster, and no
+/// other. Envoy warms the new one beside the old: "For updated clusters, the
+/// old cluster will continue to exist and serve traffic. When the new
+/// cluster has been warmed, it will be atomically swapped with the old
+/// cluster such that no traffic interruptions take place"
+/// (<https://www.envoyproxy.io/docs/envoy/v1.39.5/intro/arch_overview/upstream/cluster_manager>).
+fn team_router_cluster(team: &Name, budget: u32, router: &str) -> Value {
+    let mut cluster = tls_cluster(&router_cluster(team), router, 443, true, false);
+    cluster["circuit_breakers"] = json!({ "thresholds": [{
+        "priority": "DEFAULT",
+        "max_connections": budget,
+        "max_pending_requests": budget,
+        "max_requests": budget,
+        "max_retries": 0,
+        "track_remaining": true,
+    }] });
+    cluster["per_connection_buffer_limit_bytes"] = json!(BUFFER_LIMIT_BYTES);
+    cluster
+}
+
+fn clusters(budgets: &BTreeMap<&Name, u32>, substrate: &str, version: &str) -> Value {
     let router = format!("atenet-router.{substrate}.svc");
     let idp = format!("idp.{substrate}.svc");
     let mut resources = vec![
-        // Agent Substrate's router, over mTLS with the door's pod certificate.
-        tls_cluster("router", &router, 443, true, false),
         // Agent Substrate's issuer of actor tokens publishes its keys itself.
         tls_cluster("idp", &idp, 443, false, false),
         // The key relay beside Envoy, on the pod's loopback address: the API
@@ -1396,9 +1711,12 @@ fn clusters(teams: &BTreeSet<&Name>, substrate: &str, version: &str) -> Value {
     ];
     // A team's session driver answers the door's questions and receives its
     // access log, on its one port, with the door's certificate: at the
-    // replica that leads, which the door finds itself (design 19.9).
-    for team in teams {
+    // replica that leads, which the door finds itself (design 19.9). Each
+    // team's requests go to Agent Substrate's router on a budget of the
+    // team's own.
+    for (team, budget) in budgets {
         resources.push(leader_cluster(team));
+        resources.push(team_router_cluster(team, *budget, &router));
     }
     // The version of the file, which Envoy's readout
     // `cluster_manager.cds.version_text` takes once it applied every cluster
@@ -1478,8 +1796,7 @@ fn agent_routes(agent: &Agent) -> Vec<Value> {
     // What a wrong driver would let through on a reserved path.
     let refused = json!({ "status": 502, "body": { "inline_string": "the session driver answers this call itself\n" } });
     let to_router = |rewrite: Value| -> Value {
-        let mut route =
-            json!({ "cluster": "router", "timeout": timeout, "host_rewrite_literal": HOST });
+        let mut route = json!({ "cluster": router_cluster(team), "timeout": timeout, "host_rewrite_literal": HOST });
         for (key, value) in rewrite.as_object().into_iter().flatten() {
             route[key] = value.clone();
         }
@@ -1630,6 +1947,8 @@ mod tests {
             name: Name::new(name).unwrap(),
             answer_seconds: seconds,
             callers: callers.iter().map(|c| Caller::parse(c).unwrap()).collect(),
+            at_once: 4,
+            sessions_max: 100,
         }
     }
 
@@ -1785,7 +2104,12 @@ mod tests {
             ("/growth/second-agent/x", "30s"),
         ] {
             let route = pick(&routes, path);
-            assert_eq!(route["route"]["cluster"], "router");
+            let team = path.split('/').nth(1).unwrap();
+            assert_eq!(
+                route["route"]["cluster"],
+                format!("router_{team}"),
+                "the team's own budget"
+            );
             assert_eq!(
                 route["route"]["timeout"], timeout,
                 "the agent's answer time"
@@ -1810,7 +2134,12 @@ mod tests {
             for version in ["v1", "v1a2b3c4d", "0", &"a".repeat(63)] {
                 let path = format!("/{agent}/_candidate/{version}/chat?x=1");
                 let route = pick(&routes, &path);
-                assert_eq!(route["route"]["cluster"], "router", "{path}");
+                let team = agent.split('/').next().unwrap();
+                assert_eq!(
+                    route["route"]["cluster"],
+                    format!("router_{team}"),
+                    "{path}"
+                );
                 assert_eq!(route["route"]["timeout"], timeout);
                 assert_eq!(rewritten(route, &path), "/chat?x=1", "{path}");
                 assert_eq!(mark(route), format!("{agent}/_candidate"));
@@ -1876,7 +2205,12 @@ mod tests {
                 format!("/{agent}/_tenir-notes/y"),
                 format!("/{agent}/_candidate/v1/_tenirx"),
             ] {
-                assert_eq!(pick(&routes, &path)["route"]["cluster"], "router", "{path}");
+                let team = agent.split('/').next().unwrap();
+                assert_eq!(
+                    pick(&routes, &path)["route"]["cluster"],
+                    format!("router_{team}"),
+                    "{path}"
+                );
             }
         }
     }
@@ -2076,12 +2410,15 @@ mod tests {
             serde_json::json!([{ "remove": "access_token" }]),
             "a token in the query is dropped before the token filter reads the request"
         );
-        // No cookie passes the door in an answer: the first filter is the
-        // last to see one, an agent's, a driver's or a refusal of a filter
-        // after it.
+        // No cookie and no header of Envoy's passes the door in an answer:
+        // the first filter is the last to see one, an agent's, a driver's or
+        // a refusal of a filter after it.
         assert_eq!(
             strip["typed_config"]["mutations"]["response_mutations"],
-            serde_json::json!([{ "remove": "set-cookie" }])
+            serde_json::json!([
+                { "remove": "set-cookie" },
+                { "remove_on_match": { "key_matcher": { "prefix": "x-envoy-" } } },
+            ])
         );
         assert_eq!(
             named(&filters, "envoy.filters.http.router")["typed_config"]["suppress_envoy_headers"],
@@ -2482,8 +2819,8 @@ mod tests {
             .clone();
         assert_eq!(
             mappers.len(),
-            1,
-            "one mapping, and every other local reply as it was"
+            2,
+            "a driver's redirect, a full team's budget, and every other local reply as it was"
         );
         let mapper = &mappers[0];
         assert_eq!(
@@ -2803,16 +3140,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_router_is_called_over_mtls_with_the_door_s_pod_certificate() {
-        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
-        let clusters = resources(&config, "cds.yaml");
-        let router = named(&clusters, "router");
+    /// A team's cluster towards the router: the router's one address, the
+    /// door's pod certificate, and the router's exact name, as the one shared
+    /// cluster had them, so that the router admits the door as before.
+    fn the_router_s_endpoint_and_identity(router: &Value) {
         let endpoint = &router["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"]
             ["socket_address"];
         assert_eq!(endpoint["address"], "atenet-router.ate-system.svc");
         assert_eq!(endpoint["port_value"], 443);
-        let tls = &router["transport_socket"]["typed_config"]["common_tls_context"];
+        assert_eq!(router["type"], "STRICT_DNS");
+        let tls = &router["transport_socket"]["typed_config"];
+        assert_eq!(tls["sni"], "atenet-router.ate-system.svc");
+        let tls = &tls["common_tls_context"];
         assert_eq!(
             tls["tls_certificate_sds_secret_configs"][0]["name"],
             "client"
@@ -2828,6 +3167,214 @@ mod tests {
         assert_eq!(
             tls["validation_context"]["trusted_ca"]["filename"],
             TRUST_BUNDLE
+        );
+        assert_eq!(
+            router["typed_extension_protocol_options"]["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
+                ["explicit_http_config"],
+            serde_json::json!({ "http_protocol_options": {} }),
+            "HTTP/1.1, one request on a connection at a time"
+        );
+    }
+
+    #[test]
+    fn a_team_s_budget_is_eight_requests_for_each_session_that_may_run_within_a_floor_and_a_ceiling()
+     {
+        let sized = |at_once: u32, sessions_max: u32| Agent {
+            at_once,
+            sessions_max,
+            ..agent("growth", "release-helper", 60, &[])
+        };
+        // 8 × min(atOnce, sessions.max), summed over the team's agents.
+        assert_eq!(team_budget(&[sized(10, 100)]), 80);
+        assert_eq!(team_budget(&[sized(10, 100), sized(6, 100)]), 128);
+        assert_eq!(
+            team_budget(&[sized(20, 5)]),
+            40,
+            "no more sessions run than exist"
+        );
+        // A small team gets the floor, a large one the ceiling.
+        assert_eq!(team_budget(&[sized(1, 100)]), TEAM_BUDGET_FLOOR);
+        assert_eq!(team_budget(&[sized(1000, 1000)]), TEAM_BUDGET_CEILING);
+        assert_eq!(
+            team_budget(&[sized(u32::MAX, u32::MAX), sized(u32::MAX, u32::MAX)]),
+            TEAM_BUDGET_CEILING
+        );
+        assert_eq!(team_budget(&[]), TEAM_BUDGET_FLOOR);
+    }
+
+    #[test]
+    fn each_team_s_requests_go_to_the_router_on_a_budget_of_its_own() {
+        let mut agents = two();
+        agents[1].at_once = 10;
+        let config = config(&agents, "ate-system", DEFAULT_ISSUER);
+        let clusters = resources(&config, "cds.yaml");
+        for (team, budget) in [("claims", 32), ("growth", 8 * 10 + 8 * 4)] {
+            let cluster = named(&clusters, &format!("router_{team}"));
+            assert_eq!(
+                cluster["circuit_breakers"],
+                serde_json::json!({ "thresholds": [{
+                    "priority": "DEFAULT",
+                    "max_connections": budget,
+                    "max_pending_requests": budget,
+                    "max_requests": budget,
+                    "max_retries": 0,
+                    "track_remaining": true,
+                }] }),
+                "{team}"
+            );
+            assert_eq!(cluster["per_connection_buffer_limit_bytes"], 32768);
+        }
+        // Every route of a team's agents, the candidate's too, goes to the
+        // team's own cluster, and no route retries.
+        for route in all_routes(&config) {
+            let Some(to) = route.get("route") else {
+                continue;
+            };
+            let cluster = to["cluster"].as_str().unwrap();
+            if !cluster.starts_with("router_") {
+                continue;
+            }
+            let team = route["metadata"]["filter_metadata"][ROUTE_METADATA]["team"]
+                .as_str()
+                .unwrap();
+            assert_eq!(cluster, format!("router_{team}"), "{route}");
+            assert!(to.get("retry_policy").is_none(), "{route}");
+        }
+        // A request refused at a full budget gets the door's own 503, with
+        // a sentence of its own.
+        let mappers = manager(&config)["local_reply_config"]["mappers"].clone();
+        assert_eq!(
+            mappers[1],
+            serde_json::json!({
+                "filter": { "response_flag_filter": { "flags": ["UO"] } },
+                "body": { "inline_string": TEAM_FULL_BODY },
+            })
+        );
+        assert!(mappers[1].get("status_code").is_none(), "Envoy's own 503");
+    }
+
+    #[test]
+    fn a_caller_s_connection_carries_a_bounded_number_of_requests_and_ends_when_it_stalls() {
+        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
+        let door = named(&resources(&config, "lds.yaml"), "door").clone();
+        assert_eq!(door["per_connection_buffer_limit_bytes"], 32768);
+        assert_eq!(
+            door["filter_chains"][0]["transport_socket_connect_timeout"],
+            "5s"
+        );
+        let manager = manager(&config);
+        assert_eq!(
+            manager["http2_protocol_options"],
+            serde_json::json!({
+                "max_concurrent_streams": 100,
+                "initial_stream_window_size": 65536,
+                "initial_connection_window_size": 1048576,
+            })
+        );
+        assert_eq!(manager["request_headers_timeout"], "5s");
+        assert_eq!(
+            manager["common_http_protocol_options"]["idle_timeout"],
+            "60s"
+        );
+        // What stays: a stream may wait for an agent's answer as long as the
+        // longest answer time.
+        assert_eq!(manager["stream_idle_timeout"], "300s");
+        assert_eq!(
+            manager["common_http_protocol_options"]["headers_with_underscores_action"],
+            "REJECT_REQUEST"
+        );
+    }
+
+    #[test]
+    fn no_envoy_header_reaches_a_caller_whoever_set_it() {
+        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
+        let filters = http_filters(&config);
+        // The first filter sees every answer last: an agent's, a driver's,
+        // and the door's own refusals.
+        assert_eq!(filters[0]["name"], STRIP_FILTER);
+        assert_eq!(
+            filters[0]["typed_config"]["mutations"]["response_mutations"],
+            serde_json::json!([
+                { "remove": "set-cookie" },
+                { "remove_on_match": { "key_matcher": { "prefix": "x-envoy-" } } },
+            ])
+        );
+        assert!(CALLER_PREFIXES.contains(&ENVOY_PREFIX));
+    }
+
+    #[test]
+    fn the_door_takes_a_bounded_number_of_connections_and_sheds_before_it_dies() {
+        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
+        let bootstrap = file(&config, "bootstrap.yaml");
+        let overload = &bootstrap["overload_manager"];
+        assert_eq!(
+            overload["resource_monitors"][0],
+            serde_json::json!({
+                "name": "envoy.resource_monitors.global_downstream_max_connections",
+                "typed_config": {
+                    "@type": "type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig",
+                    "max_active_downstream_connections": 2048,
+                },
+            })
+        );
+        assert_eq!(
+            overload["resource_monitors"][1]["name"],
+            "envoy.resource_monitors.cgroup_memory"
+        );
+        let trigger = |list: &str, name: &str| -> f64 {
+            let entry = overload[list]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["name"] == name)
+                .unwrap_or_else(|| panic!("no {name}"));
+            assert_eq!(
+                entry["triggers"][0]["name"],
+                "envoy.resource_monitors.cgroup_memory"
+            );
+            entry["triggers"][0]["threshold"]["value"].as_f64().unwrap()
+        };
+        assert_eq!(
+            trigger("actions", "envoy.overload_actions.shrink_heap"),
+            0.90
+        );
+        assert_eq!(
+            trigger("actions", "envoy.overload_actions.stop_accepting_requests"),
+            0.95
+        );
+        assert_eq!(
+            trigger(
+                "loadshed_points",
+                "envoy.load_shed_points.tcp_listener_accept"
+            ),
+            0.95
+        );
+        // The kubelet's probe, the keeper's checks, and the admin socket the
+        // status listener reads, are answered at the cap and while the door
+        // sheds; the agents' listener alone is refused.
+        assert_eq!(bootstrap["admin"]["ignore_global_conn_limit"], true);
+        let listeners = resources(&config, "lds.yaml");
+        for name in ["ready", "status"] {
+            let listener = named(&listeners, name);
+            assert_eq!(listener["ignore_global_conn_limit"], true, "{name}");
+            assert_eq!(listener["bypass_overload_manager"], true, "{name}");
+        }
+        let door = named(&listeners, "door");
+        assert!(door.get("ignore_global_conn_limit").is_none());
+        assert!(door.get("bypass_overload_manager").is_none());
+    }
+
+    #[test]
+    fn the_router_is_called_over_mtls_with_the_door_s_pod_certificate() {
+        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
+        let clusters = resources(&config, "cds.yaml");
+        for team in ["claims", "growth"] {
+            let router = named(&clusters, &format!("router_{team}"));
+            the_router_s_endpoint_and_identity(router);
+        }
+        assert!(
+            clusters.iter().all(|c| c["name"] != "router"),
+            "no cluster shared by every team"
         );
         let idp = named(&clusters, "idp");
         assert!(
@@ -2984,7 +3531,6 @@ mod tests {
         assert_eq!(
             names,
             [
-                "router",
                 "idp",
                 "key_relay",
                 "admin",
@@ -3034,10 +3580,11 @@ mod tests {
             assert!(text.ends_with('\n'), "{name}");
             let _: Value = serde_saphyr::from_str(text).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
-        // A new agent changes the routes, and of the listeners and the
-        // clusters only their marks of the version, unless it brings a
-        // team: the door's own listener and every other cluster stay as
-        // they were, so Envoy replaces neither.
+        // A new agent changes the routes, of the listeners and the clusters
+        // their marks of the version, and its team's budget, unless it
+        // brings a team: the door's own listener and every other cluster
+        // stay as they were, so Envoy replaces neither. Its team's cluster
+        // towards the router changes in its thresholds alone.
         let mut more = two();
         more.push(agent("growth", "third-agent", 30, &[]));
         let c = config(&more, "ate-system", DEFAULT_ISSUER);
@@ -3048,11 +3595,20 @@ mod tests {
                 resources(config, file)
                     .into_iter()
                     .filter(|r| !r["name"].as_str().unwrap().starts_with(unmarked))
+                    .filter(|r| r["name"] != "router_growth")
                     .collect()
             };
             assert_eq!(rest(&a), rest(&c), "{file}");
             assert_ne!(a.files[file], c.files[file], "{file} carries the version");
         }
+        let growth = |config: &Config| {
+            let mut cluster = named(&resources(config, "cds.yaml"), "router_growth").clone();
+            let thresholds = cluster["circuit_breakers"]["thresholds"][0]["max_requests"].clone();
+            cluster.as_object_mut().unwrap().remove("circuit_breakers");
+            (cluster, thresholds)
+        };
+        assert_eq!(growth(&a).0, growth(&c).0);
+        assert_eq!((growth(&a).1, growth(&c).1), (json!(64), json!(96)));
         assert_eq!(a.files["bootstrap.yaml"], c.files["bootstrap.yaml"]);
     }
 
