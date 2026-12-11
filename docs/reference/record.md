@@ -456,7 +456,7 @@ One of: `Workload`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `agents` | list of `WorkloadRef` | no | Agents this workload may call, as `team/name`. Each of them lists this workload among its callers. |
+| `agents` | list of `WorkloadRef` | no | Agents this workload may call, as `team/name`. Each of them lists this workload among its callers. For an agent, a call to another agent is accepted and not yet shown to work. |
 | `hosts` | list of `Host` | no |  |
 | `model` | `Name` | no | The model credential, by name, out of those the charter gives the team. |
 | `repositories` | list of `GitUrl` | no |  |
@@ -483,7 +483,7 @@ One of: `task` or `agent`.
 | `request` | `Request` | no | The request of an agent's scenario that has one request and no steps. |
 | `runs` | integer | no | How many times the scenario runs. Without it, the workload's pass rule gives the number. |
 | `settings` | map of string | no | Environment variables for the run of a task. |
-| `steps` | list of `Step` | no | The requests of an agent's scenario, and the suspends between them. Every run is a fresh session, and its steps go to that one session in order. |
+| `steps` | list of `Step` | no | The requests of an agent's scenario, and the suspends between them. Every run is a fresh session, and its steps go to that one session in order. Not run yet: Tenir runs no trial or proof of an agent, so its scenario's requests and suspend steps are accepted and not run. |
 | `version` | `Version` | yes |  |
 
 ### `AnswerCheck`
@@ -521,7 +521,7 @@ One of: `Scenario`.
 
 ### `Step`
 
-One step of an agent's scenario: a request with the check on its answer, or a suspend. A suspend step suspends the session and resumes it on the next request, which proves that what the agent keeps survives a suspend.
+One step of an agent's scenario: a request with the check on its answer, or a suspend. A suspend step suspends the session and resumes it on the next request, which proves that what the agent keeps survives a suspend. Not run yet: Tenir runs no trial or proof of an agent, so an agent's scenario, its requests and its suspend steps are accepted and not run.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -981,7 +981,7 @@ One of: `v1alpha1`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `agents` | list of `WorkloadRef` | no | Agents this workload may call, as `team/name`. Each of them lists this workload among its callers. |
+| `agents` | list of `WorkloadRef` | no | Agents this workload may call, as `team/name`. Each of them lists this workload among its callers. For an agent, a call to another agent is accepted and not yet shown to work. |
 | `hosts` | list of `Host` | no |  |
 | `model` | `Name` | no | The model credential, by name, out of those the charter gives the team. |
 | `repositories` | list of `GitUrl` | no |  |

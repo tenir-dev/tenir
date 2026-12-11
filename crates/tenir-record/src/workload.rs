@@ -308,7 +308,8 @@ pub struct WorkloadReach {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repositories: Vec<GitUrl>,
     /// Agents this workload may call, as `team/name`. Each of them lists
-    /// this workload among its callers.
+    /// this workload among its callers. For an agent, a call to another
+    /// agent is accepted and not yet shown to work.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<WorkloadRef>,
 }

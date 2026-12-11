@@ -486,7 +486,7 @@ async fn an_agent_has_a_page_and_the_workload_list_names_it() {
     }
     assert!(
         read.contains(
-            "It is not placed yet. Tenir places an agent once it is complete and accepted."
+            "It is not placed yet. Tenir places an agent once it is complete and accepted, and once what it needs is installed: `tenir status` says what it waits for."
         ),
         "{read}"
     );
@@ -503,6 +503,37 @@ async fn an_agent_has_a_page_and_the_workload_list_names_it() {
     let (status, _, read) = page(&world, "alice", "/").await;
     assert_eq!(status, StatusCode::OK, "{read}");
     assert!(read.contains("release-helper"), "{read}");
+}
+
+#[tokio::test]
+async fn a_placed_agent_says_the_platform_file_lists_it() {
+    let agent = WorkloadView {
+        workload: "growth/release-helper".into(),
+        state: WorkloadState::Kept,
+        because: "its scenarios passed: remember: 4 of 5 runs passed, 4 needed".into(),
+        card: Vec::new(),
+        change: None,
+        decisions: Vec::new(),
+    };
+    let keeper = standin::serve_record(
+        runs(),
+        Views {
+            matters: Vec::new(),
+            decisions: Vec::new(),
+            workloads: vec![agent],
+            ..views()
+        },
+        "fixtures/records/trees/agents-placed",
+    )
+    .await;
+    let world = world_at(&keeper, false).await;
+    let (status, _, read) = page(&world, "alice", "/workloads/growth/release-helper").await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert!(
+        read.contains("It is placed: the platform file lists it."),
+        "{read}"
+    );
+    assert!(!read.contains("It is not placed yet."), "{read}");
 }
 
 #[tokio::test]

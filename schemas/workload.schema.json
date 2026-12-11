@@ -417,7 +417,7 @@
       "type": "object",
       "properties": {
         "agents": {
-          "description": "Agents this workload may call, as `team/name`. Each of them lists\nthis workload among its callers.",
+          "description": "Agents this workload may call, as `team/name`. Each of them lists\nthis workload among its callers. For an agent, a call to another\nagent is accepted and not yet shown to work.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/WorkloadRef"
