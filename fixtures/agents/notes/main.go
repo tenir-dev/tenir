@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -65,6 +66,9 @@ type store struct {
 	id     string
 	starts int
 	began  time.Time
+	// process is chosen at this process's start and kept nowhere, so two
+	// answers that carry the same one came from one process.
+	process string
 }
 
 // openStore starts a process against dir: it makes the directory, reads the
@@ -75,6 +79,11 @@ func openStore(dir string) (*store, error) {
 		return nil, err
 	}
 	s := &store{dir: dir, began: time.Now()}
+	var p [16]byte
+	if _, err := rand.Read(p[:]); err != nil {
+		return nil, err
+	}
+	s.process = hex.EncodeToString(p[:])
 
 	notes, good, err := readNotes(filepath.Join(dir, "notes.jsonl"))
 	if err != nil {
@@ -265,6 +274,36 @@ func methods(w http.ResponseWriter, r *http.Request, allowed ...string) bool {
 	return false
 }
 
+// self is what the process says of itself: the id chosen at its start, the
+// user and group it runs as, and its kept directory's owner and mode, and
+// whether it can make a file there.
+func (s *store) self() map[string]any {
+	dir := map[string]any{"path": s.dir}
+	if info, err := os.Stat(s.dir); err != nil {
+		dir["error"] = err.Error()
+	} else {
+		dir["mode"] = fmt.Sprintf("%04o", info.Mode().Perm())
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			dir["uid"] = st.Uid
+			dir["gid"] = st.Gid
+		}
+	}
+	dir["writable"] = true
+	if f, err := os.CreateTemp(s.dir, ".writable-*"); err != nil {
+		dir["writable"] = false
+		dir["error"] = err.Error()
+	} else {
+		f.Close()
+		os.Remove(f.Name())
+	}
+	return map[string]any{
+		"process": s.process,
+		"uid":     os.Getuid(),
+		"gid":     os.Getgid(),
+		"dir":     dir,
+	}
+}
+
 // handler answers the paths of the README. It reads nothing from a
 // request's headers.
 func (s *store) handler() http.Handler {
@@ -337,6 +376,11 @@ func (s *store) handler() http.Handler {
 			"uptime_seconds": time.Since(s.began).Seconds(),
 			"hostname":       host,
 		})
+	})
+	mux.HandleFunc("/process", func(w http.ResponseWriter, r *http.Request) {
+		if methods(w, r, "GET") {
+			writeJSON(w, http.StatusOK, s.self())
+		}
 	})
 	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
 		if !methods(w, r, "GET") {

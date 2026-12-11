@@ -99,6 +99,12 @@ test "$(curl -s -o /dev/null -w '%{http_code}' "${notes_url}/nothing-here")" = 4
 # process in the container, as the host lists them, not the image's label.
 uids="$(docker top "${tag}-notes" -eo pid,uid | awk 'NR > 1 { print $2 }' | sort -u)"
 [[ "${uids}" == '10001' ]] || { echo "the notes agent runs as uid(s): ${uids}" >&2; exit 1; }
+# And as the process itself says: its uid and gid, and its kept directory,
+# owned by it and writable, on /process.
+self="$(curl -fsS "${notes_url}/process")"
+echo "the notes agent says of itself: ${self}"
+jq -e '.uid == 10001 and .gid == 10001 and .dir.path == "/data" and .dir.uid == 10001 and .dir.writable == true and (.process | length) == 32' \
+  <<<"${self}" >/dev/null || { echo "the notes agent's own answer on /process: ${self}" >&2; exit 1; }
 
 # The container becomes healthy by its own health check, which asks the ready
 # path (the image's interval is 10 s).
