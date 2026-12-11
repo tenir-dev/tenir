@@ -12,6 +12,7 @@ metadata:
     argocd.argoproj.io/sync-wave: "100000"
   labels:
     app.kubernetes.io/managed-by: tenir
+    ate.dev/api-access: "true"
     pod-security.kubernetes.io/enforce: restricted
     tenir.dev/team: growth
   name: tenir-runs-growth

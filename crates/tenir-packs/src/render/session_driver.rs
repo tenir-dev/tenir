@@ -57,6 +57,14 @@ pub const QUOTA_PODS: u64 = REPLICAS as u64 + 1;
 
 /// The name of a team's quota, a task team's and an agent team's alike.
 pub const QUOTA: &str = "tenir-runs";
+/// The label of a namespace whose pods Agent Substrate's own network policy
+/// lets reach its API (`manifests/ate-install/ate-system-networkpolicies.yaml`
+/// in v1.0.1, `ate-api-server`: the control plane's pods and pods of
+/// namespaces labelled so, worker pods excepted). A team's runs namespace
+/// holds its session driver, which calls the API, so a team with agents has
+/// it; the API still authenticates and authorises every call. Without it the
+/// driver's every call ended in `transport error` (suite run 48752027952).
+pub const API_ACCESS: (&str, &str) = ("ate.dev/api-access", "true");
 
 /// Where the pod mounts the token for Agent Substrate's API, and the trust
 /// bundle that its certificate is verified against: the command's defaults
@@ -140,6 +148,7 @@ fn pod_labels() -> Value {
 pub fn namespace(team: &Name) -> Vec<Map<String, Value>> {
     let mut labels = managed(team);
     labels["pod-security.kubernetes.io/enforce"] = json!("restricted");
+    labels[API_ACCESS.0] = json!(API_ACCESS.1);
     vec![
         object(json!({
             "apiVersion": "v1",

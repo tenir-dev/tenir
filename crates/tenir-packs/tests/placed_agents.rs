@@ -908,3 +908,48 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
         assert_eq!(rendered(&record), tree, "its file {what}");
     }
 }
+
+/// Each `tenir-runs-<team>` Namespace in the tree, by name, with its labels.
+fn runs_namespaces(tree: &Generated) -> BTreeMap<String, Value> {
+    let mut found = BTreeMap::new();
+    for file in paths(tree) {
+        if !file.ends_with(".yaml") {
+            continue;
+        }
+        for object in objects(tree, &file) {
+            let name = object["metadata"]["name"].as_str().unwrap_or_default();
+            if object["kind"] == "Namespace" && name.starts_with("tenir-runs-") {
+                found.insert(name.to_owned(), object["metadata"]["labels"].clone());
+            }
+        }
+    }
+    found
+}
+
+/// Suite run 48752027952: Agent Substrate's own network policy admits to its
+/// API only its control plane and pods of namespaces labelled
+/// `ate.dev/api-access: "true"`, and every call of the session driver ended
+/// in `transport error`. A team with an agent has the label on its runs
+/// namespace, whether the team has tasks too or not; a team with tasks
+/// alone does not.
+#[test]
+fn a_team_with_an_agent_may_reach_agent_substrate_s_api_and_a_task_team_may_not() {
+    let without = runs_namespaces(&rendered(&files("materialised", &|_| {})));
+    assert!(!without.is_empty(), "the fixture has a task team");
+    for (name, labels) in &without {
+        assert!(
+            labels.get("ate.dev/api-access").is_none(),
+            "{name}: {labels:?}"
+        );
+    }
+    let with = runs_namespaces(&rendered(&placed(&[
+        RELEASE_HELPER,
+        ("claims/intake", INTAKE),
+    ])));
+    for team in ["tenir-runs-growth", "tenir-runs-claims"] {
+        let labels = with
+            .get(team)
+            .unwrap_or_else(|| panic!("{team}: {with:#?}"));
+        assert_eq!(labels["ate.dev/api-access"], "true", "{team}: {labels:?}");
+    }
+}
