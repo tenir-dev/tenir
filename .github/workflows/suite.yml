@@ -93,16 +93,20 @@ jobs:
       # it passed or failed: each call through the door, the actors and the
       # template as Agent Substrate returns them, the pods' logs, the door's
       # readouts, the Events, what Tenir rendered, the keeper's checks and the
-      # record's commits. They are kept as the artifact agent-first only when
-      # Tenir's secret filter finds nothing in them and no JSON Web Token or
-      # private key shows; the scenario checks the same before it ends. No
-      # other scenario writes there, so nothing changes for them.
+      # record's commits. The scenario masks, where it stands, each value
+      # Tenir's secret filter finds there that is not a file's name, and each
+      # JSON Web Token's shape, and lists them by file, line and rule in
+      # SECRETS-CHECK.txt; this step masks again (the scenario may have
+      # stopped before it could) and checks what is left. They are kept as
+      # the artifact agent-first only when nothing is. No other scenario
+      # writes there, so nothing changes for them.
       - name: The traces of agent-first, checked for secrets
         id: agent-first-traces
         if: always() && inputs.candidate == '' && hashFiles('suite/.tmp/agent-first/summary.txt') != ''
         run: |
           target="$(cargo metadata --format-version 1 --no-deps --quiet | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)"
-          "${target}/suite/tenir-suite" --check-logs suite/.tmp/agent-first
+          "${target}/suite/tenir-suite" --mask-traces suite/.tmp/agent-first
+          "${target}/suite/tenir-suite" --check-traces suite/.tmp/agent-first
           if grep -rlE 'PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}' suite/.tmp/agent-first; then
             echo "::error title=agent-first::a token or a key in the traces; nothing is kept"
             exit 1

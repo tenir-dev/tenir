@@ -7,30 +7,276 @@
 
 use std::path::{Path, PathBuf};
 
-/// One secret the filter found in one file.
+/// One secret the filter found in one file: where, by which rule, and the
+/// line as the filter leaves it, with the value replaced by its marker, so
+/// that a finding can be read without printing the secret.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Finding {
     pub file: PathBuf,
     pub rule: String,
+    /// The line's number, counted from 1.
+    pub line: usize,
+    /// The line, the value masked, cut to 240 characters.
+    pub masked: String,
+}
+
+impl std::fmt::Display for Finding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{}: {}: {}",
+            self.file.display(),
+            self.line,
+            self.rule,
+            self.masked
+        )
+    }
 }
 
 /// Every finding in every file under `dir`, in the order of the files' paths.
 pub fn check(dir: &Path) -> anyhow::Result<Vec<Finding>> {
+    Ok(scan(dir)?.into_iter().map(|(finding, _)| finding).collect())
+}
+
+/// What a finding is, as far as the suite can tell without printing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A file's name or path, such as `credentialBundlePath:
+    /// credential-bundle.pem`: gitleaks' `generic-api-key` matches a field
+    /// named like a key or a credential whatever it holds.
+    FileName,
+    /// Anything else: treated as a secret.
+    Value,
+}
+
+/// Every finding of every file under `dir`, with what it is.
+fn scan(dir: &Path) -> anyhow::Result<Vec<(Finding, Kind)>> {
     let mut files = Vec::new();
     walk(dir, &mut files)?;
     files.sort();
-    let mut findings = Vec::new();
+    let mut all = Vec::new();
     for file in files {
         let bytes = std::fs::read(&file)?;
         let text = String::from_utf8_lossy(&bytes);
-        for found in tenir_secrets::filter(&text).findings {
-            findings.push(Finding {
-                file: file.clone(),
-                rule: found.rule,
+        all.extend(findings(&file, &text));
+    }
+    Ok(all)
+}
+
+/// The findings of one text, one for each line that holds a marker in the
+/// redacted text: the same secret on several lines is reported on each.
+fn findings(file: &Path, text: &str) -> Vec<(Finding, Kind)> {
+    let filtered = tenir_secrets::filter(text);
+    if filtered.findings.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let redacted: Vec<&str> = filtered.text.lines().collect();
+    // A secret over several lines (a private key) leaves the lines out of
+    // step: then nothing is read as a file's name.
+    let aligned = lines.len() == redacted.len();
+    let mut out = Vec::new();
+    for (n, line) in redacted.iter().enumerate() {
+        for found in &filtered.findings {
+            if line.contains(&found.marker) {
+                let kind = if aligned
+                    && found.rule == "generic-api-key"
+                    && value(lines[n], line).is_some_and(is_a_file_name)
+                {
+                    Kind::FileName
+                } else {
+                    Kind::Value
+                };
+                out.push((
+                    Finding {
+                        file: file.to_owned(),
+                        rule: found.rule.clone(),
+                        line: n + 1,
+                        masked: shown(line),
+                    },
+                    kind,
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// The value a line's one marker stands for: what the original line has
+/// between the redacted line's text before the marker and after it. None
+/// when the line has more than one marker.
+fn value<'a>(original: &'a str, redacted: &str) -> Option<&'a str> {
+    let start = redacted.find("[REDACTED_SECRET:")?;
+    let end = start + redacted[start..].find(']')? + 1;
+    if redacted[end..].contains("[REDACTED_SECRET:") {
+        return None;
+    }
+    let (before, after) = (&redacted[..start], &redacted[end..]);
+    if !original.starts_with(before) || !original.ends_with(after) {
+        return None;
+    }
+    original.get(before.len()..original.len().checked_sub(after.len())?)
+}
+
+/// A file's name or path: words of lower-case letters, digits, `-` and `_`,
+/// joined by `/` and ending in a certificate's, a key file's, a socket's or
+/// a configuration file's extension. A random value has upper-case letters
+/// or no such ending; the file's content is not in the name.
+fn is_a_file_name(value: &str) -> bool {
+    let value = value.trim_matches(|c| c == '"' || c == '\'');
+    let Some((stem, extension)) = value.rsplit_once('.') else {
+        return false;
+    };
+    ["pem", "crt", "key", "sock", "json", "yaml", "txt"].contains(&extension)
+        && !stem.is_empty()
+        && stem.split('/').enumerate().all(|(i, part)| {
+            (i == 0 && part.is_empty())
+                || (!part.is_empty()
+                    && part.chars().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'
+                    }))
+        })
+}
+
+/// What [`mask`] did to one file.
+pub struct Masked {
+    pub file: PathBuf,
+    /// Each finding, with whether it was masked (a value) or kept (a file's
+    /// name).
+    pub findings: Vec<(Finding, Kind)>,
+    /// Lines that held a JSON Web Token's shape, masked.
+    pub tokens: Vec<usize>,
+    /// The whole file was replaced by its redacted text: a secret over
+    /// several lines.
+    pub whole: bool,
+}
+
+/// Masks, in every file under `dir`, each value that Tenir's secret filter
+/// finds and that is not a file's name, and each JSON Web Token's shape, in
+/// place; gives what it did. After it, [`check_traces`] finds nothing that
+/// was there.
+pub fn mask(dir: &Path) -> anyhow::Result<Vec<Masked>> {
+    let mut files = Vec::new();
+    walk(dir, &mut files)?;
+    files.sort();
+    let mut done = Vec::new();
+    for file in files {
+        let bytes = std::fs::read(&file)?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let found = findings(&file, &text);
+        let filtered = tenir_secrets::filter(&text);
+        let lines: Vec<&str> = text.lines().collect();
+        let redacted: Vec<&str> = filtered.text.lines().collect();
+        let whole = !found.is_empty() && lines.len() != redacted.len();
+        let mut tokens = Vec::new();
+        let mut out = Vec::with_capacity(lines.len());
+        if whole {
+            out.extend(redacted.iter().map(|l| (*l).to_owned()));
+        } else {
+            for (n, line) in lines.iter().enumerate() {
+                let masked_here = found
+                    .iter()
+                    .any(|(f, kind)| f.line == n + 1 && *kind == Kind::Value);
+                let mut kept = if masked_here {
+                    redacted[n].to_owned()
+                } else {
+                    (*line).to_owned()
+                };
+                if looks_like_a_jwt(&kept) {
+                    kept = mask_jwts(&kept);
+                    tokens.push(n + 1);
+                }
+                out.push(kept);
+            }
+        }
+        let changed = whole || !tokens.is_empty() || found.iter().any(|(_, k)| *k == Kind::Value);
+        if changed {
+            let mut written = out.join("\n");
+            if text.ends_with('\n') {
+                written.push('\n');
+            }
+            std::fs::write(&file, written)?;
+        }
+        if !found.is_empty() || !tokens.is_empty() {
+            done.push(Masked {
+                file,
+                findings: found,
+                tokens,
+                whole,
             });
         }
     }
-    Ok(findings)
+    Ok(done)
+}
+
+/// What stays in traces that [`mask`] went through: the filter's findings
+/// that are not a file's name, JSON Web Tokens' shapes and private keys.
+/// Each is a reason to keep nothing.
+pub fn check_traces(dir: &Path) -> anyhow::Result<Vec<String>> {
+    let mut left: Vec<String> = scan(dir)?
+        .into_iter()
+        .filter(|(_, kind)| *kind == Kind::Value)
+        .map(|(finding, _)| finding.to_string())
+        .collect();
+    let mut files = Vec::new();
+    walk(dir, &mut files)?;
+    files.sort();
+    for file in files {
+        let text = String::from_utf8_lossy(&std::fs::read(&file)?).into_owned();
+        for (n, line) in text.lines().enumerate() {
+            if line.contains("PRIVATE KEY-----") {
+                left.push(format!("{}:{}: a private key", file.display(), n + 1));
+            }
+            if looks_like_a_jwt(line) {
+                left.push(format!("{}:{}: a JSON Web Token", file.display(), n + 1));
+            }
+        }
+    }
+    Ok(left)
+}
+
+/// Whether the text holds what looks like a signed JSON Web Token: three
+/// base64url parts, the first a JSON header.
+pub fn looks_like_a_jwt(text: &str) -> bool {
+    jwt_spans(text).next().is_some()
+}
+
+fn jwt_spans(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    text.match_indices("eyJ").filter_map(|(at, _)| {
+        let len: usize = text[at..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .map(char::len_utf8)
+            .sum();
+        let token = &text[at..at + len];
+        let parts: Vec<&str> = token.split('.').collect();
+        (parts.len() >= 3 && parts.iter().take(3).all(|p| p.len() >= 8)).then_some((at, at + len))
+    })
+}
+
+fn mask_jwts(line: &str) -> String {
+    let mut out = String::new();
+    let mut from = 0;
+    for (start, end) in jwt_spans(line).collect::<Vec<_>>() {
+        if start < from {
+            continue;
+        }
+        out.push_str(&line[from..start]);
+        out.push_str("[MASKED_JSON_WEB_TOKEN]");
+        from = end;
+    }
+    out.push_str(&line[from..]);
+    out
+}
+
+/// A redacted line as it may be printed: cut to 240 characters, and not at
+/// all when what is left of it still has a token's or a key's shape.
+fn shown(line: &str) -> String {
+    if line.contains("eyJ") || line.contains("PRIVATE KEY") {
+        "(not shown: the rest of the line has a token's or a key's shape)".to_owned()
+    } else {
+        line.chars().take(240).collect()
+    }
 }
 
 fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> anyhow::Result<()> {
@@ -48,6 +294,72 @@ fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Suite run 48688791646 kept nothing: gitleaks' generic-api-key matched
+    /// the door's and the driver's `credentialBundlePath: credential-bundle.pem`
+    /// and `filename: /run/door/client/credential-bundle.pem`.
+    #[test]
+    fn a_file_name_is_kept_and_a_value_beside_it_is_masked() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // A fake key, split so that secret scanners skip it.
+        let key = concat!("Zq8vN3", "xR7tY2", "mK9pL4", "wB6cH1");
+        let file = dir.path().join("door.yaml");
+        let text = format!(
+            "    credentialBundlePath: credential-bundle.pem\n    filename: /run/door/client/credential-bundle.pem\n    api_key: {key}\nend\n"
+        );
+        std::fs::write(&file, &text).unwrap();
+        assert!(check(dir.path()).unwrap().len() >= 3);
+
+        let masked = mask(dir.path()).unwrap();
+        assert_eq!(masked.len(), 1);
+        let kinds: Vec<(usize, Kind)> = masked[0]
+            .findings
+            .iter()
+            .map(|(f, k)| (f.line, *k))
+            .collect();
+        assert_eq!(
+            kinds,
+            [(1, Kind::FileName), (2, Kind::FileName), (3, Kind::Value)]
+        );
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert!(after.contains("credentialBundlePath: credential-bundle.pem\n"));
+        assert!(after.contains("/run/door/client/credential-bundle.pem\n"));
+        assert!(!after.contains(key), "{after}");
+        assert!(after.ends_with("end\n"));
+        assert!(check_traces(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_token_is_masked_and_a_digest_is_not() {
+        // A made-up token's shape, split so that secret scanners skip it.
+        let token = concat!(
+            "eyJhbGciOiJSUzI1NiJ9",
+            ".",
+            "eyJzdWIiOiJ4In0",
+            ".",
+            "c2lnbmF0dXJlLXg"
+        );
+        assert!(looks_like_a_jwt(&format!("Bearer {token}\n")));
+        assert!(!looks_like_a_jwt("image: localhost:5001/notes@sha256:abc"));
+        assert!(!looks_like_a_jwt("eyJ alone"));
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("pod.log");
+        std::fs::write(&file, format!("got Bearer {token} ok\n")).unwrap();
+        assert!(!check_traces(dir.path()).unwrap().is_empty());
+        mask(dir.path()).unwrap();
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert!(!after.contains(token), "{after}");
+        assert!(check_traces(dir.path()).unwrap().is_empty(), "{after}");
+    }
+
+    #[test]
+    fn a_random_value_with_an_extension_is_no_file_name() {
+        assert!(is_a_file_name("credential-bundle.pem"));
+        assert!(is_a_file_name("/run/door/client/credential-bundle.pem"));
+        assert!(!is_a_file_name("Zq8vN3xR7tY2.pem"));
+        assert!(!is_a_file_name("zq8vn3xr7ty2mk9p"));
+        assert!(!is_a_file_name("/run/../x.pem"));
+    }
 
     #[test]
     fn a_clean_log_has_no_finding() {
@@ -68,5 +380,12 @@ mod tests {
         let findings = check(dir.path()).unwrap();
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].file, leaked);
+        assert_eq!(findings[0].line, 1);
+        assert!(!findings[0].masked.contains(token), "{findings:?}");
+        assert!(
+            findings[0]
+                .masked
+                .starts_with("GITHUB_TOKEN=[REDACTED_SECRET:")
+        );
     }
 }

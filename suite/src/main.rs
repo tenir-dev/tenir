@@ -48,7 +48,65 @@ async fn main() -> ExitCode {
             }
             Ok(findings) => {
                 for found in &findings {
-                    println!("SECRET {}: {}", found.file.display(), found.rule);
+                    println!("SECRET {found}");
+                }
+                ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("{e:#}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    // `--mask-traces <dir>`: masks in agent-first's traces what the secret
+    // filter finds that is not a file's name, and every JSON Web Token's
+    // shape, and says where, by file, line and rule.
+    if std::env::args().nth(1).as_deref() == Some("--mask-traces") {
+        let Some(dir) = std::env::args().nth(2) else {
+            eprintln!("usage: tenir-suite --mask-traces <dir>");
+            return ExitCode::from(2);
+        };
+        return match logs::mask(std::path::Path::new(&dir)) {
+            Ok(masked) => {
+                for file in &masked {
+                    for (found, kind) in &file.findings {
+                        let what = match kind {
+                            logs::Kind::FileName => "KEPT, a file's name:",
+                            logs::Kind::Value => "MASKED:",
+                        };
+                        println!("{what} {found}");
+                    }
+                    for line in &file.tokens {
+                        println!(
+                            "MASKED: {}:{line}: a JSON Web Token's shape",
+                            file.file.display()
+                        );
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e:#}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    // `--check-traces <dir>`: agent-first's traces, after the scenario
+    // masked what the filter finds there, are kept only when nothing is left
+    // but a file's name. Every other caller uses `--check-logs`.
+    if std::env::args().nth(1).as_deref() == Some("--check-traces") {
+        let Some(dir) = std::env::args().nth(2) else {
+            eprintln!("usage: tenir-suite --check-traces <dir>");
+            return ExitCode::from(2);
+        };
+        return match logs::check_traces(std::path::Path::new(&dir)) {
+            Ok(left) if left.is_empty() => {
+                println!("no secret in the traces under {dir}");
+                ExitCode::SUCCESS
+            }
+            Ok(left) => {
+                for found in &left {
+                    println!("SECRET {found}");
                 }
                 ExitCode::FAILURE
             }

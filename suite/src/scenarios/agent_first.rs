@@ -41,7 +41,7 @@
 //! publish it.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -285,63 +285,64 @@ impl Trace {
         }
     }
 
-    /// No token, key or Secret value in what is kept: Tenir's secret filter
-    /// finds nothing, and no JSON Web Token or private key shows. A finding
-    /// fails the scenario, and the workflow keeps nothing.
+    /// No token, key or Secret value in what is kept. Each value that
+    /// Tenir's secret filter finds is masked where it stands, except a file's
+    /// name (gitleaks' `generic-api-key` matches `credentialBundlePath:
+    /// credential-bundle.pem`), and so is each JSON Web Token's shape; each
+    /// is listed in `SECRETS-CHECK.txt` by file, line and rule, its value
+    /// masked. Then the check runs again over what is left, as the workflow
+    /// runs it before it uploads: anything left fails the scenario, and the
+    /// workflow keeps nothing.
     fn check_secrets(&self) -> anyhow::Result<()> {
-        let mut found: Vec<String> = match crate::logs::check(&self.dir) {
-            Ok(findings) => findings
-                .into_iter()
-                .map(|f| format!("{}: {}", f.file.display(), f.rule))
-                .collect(),
-            Err(e) => vec![format!("the filter could not read the traces: {e:#}")],
-        };
-        let mut files = Vec::new();
-        walk(&self.dir, &mut files);
-        for file in files {
-            let text =
-                String::from_utf8_lossy(&std::fs::read(&file).unwrap_or_default()).into_owned();
-            if text.contains("PRIVATE KEY-----") {
-                found.push(format!("{}: a private key", file.display()));
+        let mut report = String::new();
+        match crate::logs::mask(&self.dir) {
+            Ok(masked) => {
+                for file in &masked {
+                    if file.whole {
+                        report.push_str(&format!(
+                            "{}: a secret over several lines: the whole file is kept as the filter redacts it\n",
+                            file.file.display()
+                        ));
+                    }
+                    for (finding, kind) in &file.findings {
+                        report.push_str(&format!(
+                            "{} {finding}\n",
+                            match kind {
+                                crate::logs::Kind::FileName => "KEPT, a file's name:",
+                                crate::logs::Kind::Value => "MASKED:",
+                            }
+                        ));
+                    }
+                    for line in &file.tokens {
+                        report.push_str(&format!(
+                            "MASKED: {}:{line}: a JSON Web Token's shape\n",
+                            file.file.display()
+                        ));
+                    }
+                }
             }
-            if looks_like_a_jwt(&text) {
-                found.push(format!("{}: a JSON Web Token", file.display()));
-            }
+            Err(e) => report.push_str(&format!("the traces could not be masked: {e:#}\n")),
         }
-        let verdict = if found.is_empty() {
-            "no token, key or Secret value: Tenir's secret filter (tenir-suite --check-logs) found nothing, and no JSON Web Token or private key shows\n".to_owned()
+        let left = crate::logs::check_traces(&self.dir)
+            .unwrap_or_else(|e| vec![format!("the check could not read the traces: {e:#}")]);
+        let verdict = if left.is_empty() {
+            "nothing left: after the masking above, Tenir's secret filter finds no value that is not a file's name, and no JSON Web Token or private key shows (tenir-suite --check-traces)\n".to_owned()
         } else {
-            format!("FOUND, so nothing is kept:\n{}\n", found.join("\n"))
+            format!("FOUND, so nothing is kept:\n{}\n", left.join("\n"))
         };
-        self.write("SECRETS-CHECK.txt", &verdict);
-        println!("  the traces' check for secrets: {}", verdict.trim());
-        ensure!(found.is_empty(), "the traces hold secrets: {found:?}");
+        let report = if report.is_empty() {
+            "the filter found nothing to mask\n".to_owned()
+        } else {
+            report
+        };
+        self.write("SECRETS-CHECK.txt", &format!("{report}\n{verdict}"));
+        println!(
+            "  the traces' check for secrets:\n{report}  {}",
+            verdict.trim()
+        );
+        ensure!(left.is_empty(), "the traces hold secrets: {left:?}");
         Ok(())
     }
-}
-
-fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            walk(&path, files);
-        } else {
-            files.push(path);
-        }
-    }
-}
-
-/// Whether the text holds what looks like a signed JSON Web Token: three
-/// base64url parts, the first a JSON header.
-fn looks_like_a_jwt(text: &str) -> bool {
-    text.match_indices("eyJ").any(|(at, _)| {
-        let token: String = text[at..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            .collect();
-        let parts: Vec<&str> = token.split('.').collect();
-        parts.len() >= 3 && parts.iter().take(3).all(|p| p.len() >= 8)
-    })
 }
 
 /// One HTTP exchange through the door, from a pod.
@@ -1524,24 +1525,4 @@ fn pull_secret(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         trace.say(format!("B6: {line}"));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::looks_like_a_jwt;
-
-    #[test]
-    fn a_token_is_seen_and_a_digest_is_not() {
-        // A made-up token's shape, split so that secret scanners skip it.
-        let token = concat!(
-            "eyJhbGciOiJSUzI1NiJ9",
-            ".",
-            "eyJzdWIiOiJ4In0",
-            ".",
-            "c2lnbmF0dXJlLXg"
-        );
-        assert!(looks_like_a_jwt(&format!("Bearer {token}\n")));
-        assert!(!looks_like_a_jwt("image: localhost:5001/notes@sha256:abc"));
-        assert!(!looks_like_a_jwt("eyJ alone"));
-    }
 }
