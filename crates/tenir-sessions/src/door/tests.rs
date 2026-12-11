@@ -1320,3 +1320,157 @@ async fn stopping_the_server_s_task_stops_its_accept_and_reload_tasks() {
         "the port still accepts with no server"
     );
 }
+
+/// `notes` with `atOnce` of `at_once`, and `sessions.max` of 200.
+fn at_once(at_once: u32) -> DriverFile {
+    let mut f = notes_file();
+    f.settings.at_once = at_once;
+    read(&f)
+}
+
+/// The team's scenario account, which alone calls the candidate route.
+const SCENARIO_POD: &str = "system:serviceaccount:tenir-runs-growth:tenir-scenario";
+
+/// A candidate session `session` of `notes` on `v2`.
+fn candidate(session: &str) -> CheckRequest {
+    question(
+        "growth/notes/_candidate",
+        "/growth/notes/_candidate/v2/x",
+        Claims::Pod(SCENARIO_POD),
+        &[(SESSION_HEADER, session)],
+    )
+}
+
+/// What a caller reads when `notes` runs `n` sessions, its `atOnce`.
+fn at_once_words(n: u32) -> String {
+    format!(
+        "notes runs as many sessions as it may at once ({n}, its atOnce): a new session is refused until one of its sessions ends; try again later\n"
+    )
+}
+
+#[tokio::test]
+async fn the_at_once_th_session_is_made_and_the_next_is_503_with_retry_after_and_no_actor() {
+    let r = rig_with(at_once(2)).await;
+    for s in ["one", "two"] {
+        let answer = r.ask(serving("x", Claims::Pod(LISTED_POD), Some(s))).await;
+        assert!(target(&answer).is_some(), "{s}: {answer:?}");
+    }
+    assert_eq!(r.fake.count("CreateActor"), 2);
+    let (status, body, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("three")))
+            .await,
+    );
+    assert_eq!((status, retry.as_deref()), (503, Some("30")));
+    assert_eq!(body, at_once_words(2));
+    // Another listed caller's new session too: the bound is the agent's.
+    let (status, body, _) = refusal(
+        &r.ask(serving("x", Claims::Actor(LISTED_ACTOR), Some("one")))
+            .await,
+    );
+    assert_eq!((status, body), (503, at_once_words(2)));
+    assert_eq!(
+        r.fake.count("CreateActor"),
+        2,
+        "no actor for a refused session"
+    );
+}
+
+#[tokio::test]
+async fn a_session_that_exists_answers_while_its_agent_runs_all_it_may() {
+    let r = rig_with(at_once(1)).await;
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let actor = r.actor_of(&q);
+    assert!(target(&r.ask(q).await).is_some());
+    assert_eq!(
+        refusal(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
+                .await
+        )
+        .0,
+        503
+    );
+    // From memory.
+    let again = r
+        .ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+        .await;
+    assert_eq!(target(&again), Some(format!("growth/{actor}")));
+    // And found by a server that does not hold it in memory, as after a
+    // restart of the server.
+    let fresh = Door::new(r.driver.clone(), Arc::new(Fixed::of([at_once(1)])));
+    let found = fresh
+        .decide(&serving("x", Claims::Pod(LISTED_POD), Some("one")))
+        .await;
+    assert_eq!(found, Decision::Allowed { actor });
+    assert_eq!(r.fake.count("CreateActor"), 1);
+}
+
+#[tokio::test]
+async fn candidate_sessions_take_room_from_at_once_and_a_delete_gives_it_back() {
+    let r = rig_with(at_once(2)).await;
+    let p = target(&r.ask(candidate("p")).await).unwrap();
+    assert!(
+        target(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+                .await
+        )
+        .is_some()
+    );
+    // Both kinds are refused now.
+    let (status, body, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
+            .await,
+    );
+    assert_eq!(
+        (status, body.as_str(), retry.as_deref()),
+        (503, at_once_words(2).as_str(), Some("30"))
+    );
+    assert_eq!(refusal(&r.ask(candidate("q")).await).0, 503);
+    assert_eq!(r.fake.count("CreateActor"), 2);
+    // The driver's own delete of the candidate gives its place back.
+    let p = p.strip_prefix("growth/").unwrap();
+    assert_eq!(
+        r.driver.delete_candidate(&at_once(2), p).await.unwrap(),
+        crate::driver::Deleted::Now
+    );
+    assert!(
+        target(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
+                .await
+        )
+        .is_some()
+    );
+    assert_eq!(r.fake.count("CreateActor"), 3);
+}
+
+#[tokio::test]
+async fn two_new_sessions_that_race_for_the_last_place_make_one_actor() {
+    let r = rig_with(at_once(2)).await;
+    assert!(
+        target(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+                .await
+        )
+        .is_some()
+    );
+    r.fake.delay("CreateActor", Duration::from_millis(300));
+    let channel = r.channel().await;
+    let asks = [
+        serving("x", Claims::Pod(LISTED_POD), Some("a")),
+        serving("x", Claims::Actor(LISTED_ACTOR), Some("b")),
+    ]
+    .map(|q| {
+        let mut client = AuthorizationClient::new(channel.clone());
+        async move { client.check(q).await.unwrap().into_inner() }
+    });
+    let answers = futures::future::join_all(asks).await;
+    let allowed = answers.iter().filter(|a| target(a).is_some()).count();
+    assert_eq!(allowed, 1, "{answers:?}");
+    let refused: Vec<_> = answers
+        .iter()
+        .filter(|a| target(a).is_none())
+        .map(refusal)
+        .collect();
+    assert_eq!(refused[0].0, 503, "{refused:?}");
+    assert_eq!(refused[0].2.as_deref(), Some("30"));
+    assert_eq!(r.fake.count("CreateActor"), 2);
+}

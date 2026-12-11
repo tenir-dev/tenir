@@ -147,6 +147,10 @@ pub enum Answer {
     BadRequest,
     /// The agent has `sessions.max` serving sessions: 429, with the reason.
     Full,
+    /// The agent runs `atOnce` sessions, serving and candidate together:
+    /// 503 with the reason and `Retry-After` (design 6.4 step 3). Where
+    /// [`Answer::Full`] holds too, that is the answer.
+    AtOnce,
     /// The candidate route names a version the agent's file does not hold, or
     /// the agent is retiring and opens no new session: 404.
     NotFound,
@@ -169,7 +173,7 @@ impl Answer {
             Answer::BadRequest => 400,
             Answer::Full => 429,
             Answer::NotFound => 404,
-            Answer::VersionUnusable | Answer::TryLater => 503,
+            Answer::VersionUnusable | Answer::TryLater | Answer::AtOnce => 503,
             Answer::Fault => 500,
         }
     }
@@ -185,6 +189,12 @@ pub enum OpenError {
     /// The agent has as many serving sessions as `sessions.max`.
     #[error("{agent} has {max} sessions, which is as many as its settings allow")]
     Full { agent: String, max: u32 },
+    /// The agent has `atOnce` sessions, serving and candidate together, and
+    /// none can make room until the driver suspends idle sessions (S44).
+    #[error(
+        "{agent} runs as many sessions as it may at once ({at_once}, its atOnce): a new session is refused until one of its sessions ends; try again later"
+    )]
+    AtOnce { agent: String, at_once: u32 },
     /// The candidate route names a version the file does not hold.
     #[error("{agent} has no version {version}")]
     NoSuchVersion { agent: String, version: String },
@@ -215,6 +225,7 @@ impl OpenError {
             OpenError::Refused(_) => Answer::Refuse,
             OpenError::BadRequest(_) => Answer::BadRequest,
             OpenError::Full { .. } => Answer::Full,
+            OpenError::AtOnce { .. } => Answer::AtOnce,
             OpenError::NoSuchVersion { .. } | OpenError::Retiring { .. } => Answer::NotFound,
             OpenError::VersionUnusable { .. } => Answer::VersionUnusable,
             OpenError::Later(_) => Answer::TryLater,

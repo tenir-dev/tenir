@@ -68,6 +68,7 @@
 //! | No `Tenir-Session`, a header the agent does not take, a bad name | 400 ([`Answer::BadRequest`]) | why | `content-type` |
 //! | `_tenir/` | 501 | not built yet | `content-type` |
 //! | `sessions.max` | 429 ([`Answer::Full`]) | why | `content-type` |
+//! | `atOnce`: a new session of an agent whose sessions, serving and candidate, number `atOnce` | 503 ([`Answer::AtOnce`]) | why | `Retry-After` ([`AT_ONCE_RETRY_AFTER_SECONDS`]), `content-type` |
 //! | A version the file does not hold, a retiring agent | 404 ([`Answer::NotFound`]) | why | `content-type` |
 //! | A version that cannot be used | 503 ([`Answer::VersionUnusable`]) | why | `content-type` |
 //! | Substrate unreachable or busy, the lease lost, a session between two states | 503 ([`Answer::TryLater`]) | why | `Retry-After`, `content-type` |
@@ -120,18 +121,29 @@
 //! Substrate (a find, at least one `GetActor`), and nothing remembers a name
 //! that was not found. So a caller the agent lists can make the driver ask
 //! Substrate once for every request it sends with a new session name, an
-//! agent at `sessions.max` included (each then ends in 429). That is bounded
+//! agent at `sessions.max` or `atOnce` included (each then ends in 429 or
+//! 503). The sessions it can make are bounded by `atOnce` (S44). That is bounded
 //! by the caller's own request rate; the opens it starts are bounded by the sessions' count and the client's
 //! requests in flight to Substrate. Envoy gives up a question after its
 //! 3 s and drops the find with it.
 //!
+//! # `atOnce` at run time
+//!
+//! Until the driver suspends idle sessions, no running session can make
+//! room, so [`Driver::open_session`] refuses a new session once the agent
+//! has `atOnce` sessions, serving and candidate together, with 503 and
+//! `Retry-After` (design 6.4 step 3, S44); a session that exists is answered
+//! as before. The count is the driver's, under the agent's lock (see
+//! [`Driver::open_session`]), so two opens that race for the last place make
+//! one session.
+//!
 //! # Not here
 //!
-//! `atOnce` at run time (suspending the quietest running session for a
-//! suspended one, design 6.4 step 3), `Tenir-Session-Restored` after a
-//! revert (step 4), and reverts: this server never calls [`Driver::revert`]
-//! (see `Door::logged`, where it will). The idle suspend that will read the requests in
-//! flight is a later slice too.
+//! Suspending the quietest running session for a suspended one (design 6.4
+//! step 3), `Tenir-Session-Restored` after a revert (step 4), and reverts:
+//! this server never calls [`Driver::revert`] (see `Door::logged`, where it
+//! will). The idle suspend that will read the requests in flight is a later
+//! slice too.
 
 pub mod envoy;
 pub mod tls;
@@ -185,6 +197,10 @@ pub const REQUEST_ID_HEADER: &str = "x-request-id";
 /// What a refusal of a passing condition asks the caller to wait, in
 /// seconds: about the time a new leader takes to be found by the door.
 pub const RETRY_AFTER_SECONDS: u64 = 2;
+/// What a refusal for `atOnce` asks the caller to wait, in seconds: no
+/// session makes room within seconds until idle sessions are suspended, and
+/// a pass, which sees sessions others ended, comes every 30 s by default.
+pub const AT_ONCE_RETRY_AFTER_SECONDS: u64 = 30;
 /// How often an access-log stream looks whether this replica still serves:
 /// a stream ends within this of the replica no longer serving (design 19.9
 /// asks for about 100 ms).
@@ -442,13 +458,15 @@ impl Refused {
     }
 
     /// The refusal of a typed failure: its [`Answer`]'s status, its words,
-    /// and `Retry-After` for a passing condition alone.
+    /// and `Retry-After` for a passing condition and for `atOnce` alone.
     fn of(e: &OpenError) -> Self {
         let answer = e.answer();
         let mut refused = Self::new(answer.status(), e.to_string());
-        if answer == Answer::TryLater {
-            refused.retry_after = Some(RETRY_AFTER_SECONDS);
-        }
+        refused.retry_after = match answer {
+            Answer::TryLater => Some(RETRY_AFTER_SECONDS),
+            Answer::AtOnce => Some(AT_ONCE_RETRY_AFTER_SECONDS),
+            _ => None,
+        };
         refused
     }
 }

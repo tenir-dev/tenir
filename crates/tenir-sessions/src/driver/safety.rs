@@ -436,12 +436,16 @@ async fn candidate_sessions_do_not_count_towards_the_cap() {
 }
 
 fn file_with_max(max: u32) -> DriverFile {
-    read(&agent_file(
+    let mut f = agent_file(
         "notes",
         &[("v1", &["/data"]), ("v2", &["/data"])],
         "v1",
         max,
-    ))
+    );
+    // These tests are about `sessions.max` and a pass, not `atOnce` (S44):
+    // it is never the lower bound here.
+    f.settings.at_once = f.settings.at_once.max(max);
+    read(&f)
 }
 
 #[tokio::test]
@@ -776,7 +780,7 @@ async fn a_new_session_is_counted_in_memory_and_the_list_is_the_truth_after_a_le
 
 /// The driver's count of `notes`' serving sessions, as it holds it now.
 fn held(r: &Rig) -> Option<usize> {
-    r.driver.counts().held.get("notes").copied()
+    r.driver.counts().held.get("notes").map(|h| h.serving)
 }
 
 /// S32 (review finding 1): a delete that races a pass. The pass stamps, the

@@ -435,10 +435,10 @@ pub struct Driver<L> {
     /// One lock for each agent, held while a session of it is made, repaired
     /// or undone. Only the replica that holds the lease opens sessions
     /// (design 19.9), so a lock in this process makes the check of
-    /// `sessions.max` and the create one step.
+    /// `sessions.max` and `atOnce` and the create one step.
     opening: std::sync::Mutex<BTreeMap<Name, Arc<tokio::sync::Mutex<()>>>>,
-    /// Each agent's serving sessions, counted in memory, so that opening a
-    /// session does not list the atespace (S30e).
+    /// Each agent's sessions, serving and candidate, counted in memory, so
+    /// that opening a session does not list the atespace (S30e, S44).
     counts: std::sync::Mutex<Counts>,
     /// The suspends under way and just ended (S28).
     suspends: std::sync::Mutex<Suspends>,
@@ -476,8 +476,9 @@ struct RefusedTemplate {
     again: tokio::time::Instant,
 }
 
-/// The number of each agent's serving sessions, kept in memory so that an
-/// open checks `sessions.max` without listing the atespace's actors.
+/// The number of each agent's sessions, serving and candidate apart, kept in
+/// memory so that an open checks `sessions.max` (serving sessions) and
+/// `atOnce` (both kinds, S44) without listing the atespace's actors.
 ///
 /// **The list is the source of truth.** A count is taken from a list the
 /// first time an agent opens a session in a term of the lease
@@ -503,12 +504,46 @@ struct Counts {
     /// One more for each mark, so that a pass can tell whether its list is
     /// older than a change.
     changes: u64,
-    /// Serving sessions by agent.
-    held: BTreeMap<String, usize>,
+    /// Sessions by agent.
+    held: BTreeMap<String, Held>,
     /// The value of `changes` at each agent's last mark.
     marked: BTreeMap<String, u64>,
     /// Each agent's counted creates and deletes under way.
     pending: BTreeMap<String, usize>,
+}
+
+/// An agent's sessions that exist, of each kind: an actor being deleted is
+/// counted until it is gone, on the safe side.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Held {
+    serving: usize,
+    candidate: usize,
+}
+
+impl Held {
+    /// The sessions of both kinds: what `atOnce` bounds until the driver
+    /// suspends idle sessions (design 6.4 step 3, 19.10).
+    fn all(self) -> usize {
+        self.serving.saturating_add(self.candidate)
+    }
+
+    fn of_kind(&mut self, kind: Kind) -> &mut usize {
+        match kind {
+            Kind::Serving => &mut self.serving,
+            Kind::Candidate => &mut self.candidate,
+        }
+    }
+
+    /// `agent`'s sessions in `actors`.
+    fn listed(agent: &Name, actors: &[ate::Actor]) -> Self {
+        let mut held = Held::default();
+        for actor in actors {
+            if let Some(kind) = kind_of(agent, actor.name()) {
+                *held.of_kind(kind) += 1;
+            }
+        }
+        held
+    }
 }
 
 /// A counted create or delete of one of an agent's sessions, under way: it
@@ -523,11 +558,12 @@ struct Counting<'a> {
     counts: &'a std::sync::Mutex<Counts>,
     term: u64,
     agent: String,
+    kind: Kind,
     by: Option<isize>,
 }
 
 impl<'a> Counting<'a> {
-    fn start(counts: &'a std::sync::Mutex<Counts>, term: u64, agent: &str) -> Self {
+    fn start(counts: &'a std::sync::Mutex<Counts>, term: u64, agent: &str, kind: Kind) -> Self {
         counts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -536,11 +572,12 @@ impl<'a> Counting<'a> {
             counts,
             term,
             agent: agent.to_owned(),
+            kind,
             by: None,
         }
     }
 
-    /// The change ends: one serving session more (`Some(1)`), fewer
+    /// The change ends: one session of its kind more (`Some(1)`), fewer
     /// (`Some(-1)`), or nobody knows (`None`).
     fn ends(mut self, by: Option<isize>) {
         self.by = by;
@@ -549,10 +586,12 @@ impl<'a> Counting<'a> {
 
 impl Drop for Counting<'_> {
     fn drop(&mut self) {
-        self.counts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .end(self.term, &self.agent, self.by);
+        self.counts.lock().unwrap_or_else(|e| e.into_inner()).end(
+            self.term,
+            &self.agent,
+            self.kind,
+            self.by,
+        );
     }
 }
 
@@ -590,12 +629,12 @@ impl Counts {
         self.mark(agent);
     }
 
-    /// A counted change of `agent`'s sessions, started in `term`, ends: one
-    /// serving session more (`Some(1)`) or fewer (`Some(-1)`) when its count
-    /// is known, or an outcome nobody knows (`None`), which forgets the
-    /// count, so that the next open lists. A change of an older term moves
-    /// no count: the counts of a new term come from a list.
-    fn end(&mut self, term: u64, agent: &str, by: Option<isize>) {
+    /// A counted change of `agent`'s sessions of `kind`, started in `term`,
+    /// ends: one session more (`Some(1)`) or fewer (`Some(-1)`) when its
+    /// count is known, or an outcome nobody knows (`None`), which forgets the
+    /// agent's counts, so that the next open lists. A change of an older term
+    /// moves no count: the counts of a new term come from a list.
+    fn end(&mut self, term: u64, agent: &str, kind: Kind, by: Option<isize>) {
         if let Some(n) = self.pending.get_mut(agent) {
             *n = n.saturating_sub(1);
             if *n == 0 {
@@ -605,7 +644,8 @@ impl Counts {
         if self.term == term {
             match by {
                 Some(by) => {
-                    if let Some(n) = self.held.get_mut(agent) {
+                    if let Some(held) = self.held.get_mut(agent) {
+                        let n = held.of_kind(kind);
                         *n = n.saturating_add_signed(by);
                     }
                 }
@@ -722,7 +762,7 @@ impl<L: Lease> Driver<L> {
         }
     }
 
-    /// Sets every agent's count of serving sessions from `actors`, the
+    /// Sets every agent's counts of sessions from `actors`, the
     /// team's, as a pass listed them after it read `stamp`. The list is not
     /// used for an agent whose sessions this replica changed since `stamp`,
     /// or is changing now: the count it has follows that change. A list of
@@ -743,37 +783,31 @@ impl<L: Lease> Driver<L> {
         if counts.term != stamp.term {
             return;
         }
-        let mut listed: BTreeMap<String, usize> = BTreeMap::new();
+        let mut listed: BTreeMap<String, Held> = BTreeMap::new();
         for actor in actors {
-            if let Some((agent, Kind::Serving)) = agent_of(actor.name()) {
-                *listed.entry(agent.to_owned()).or_default() += 1;
+            if let Some((agent, kind)) = agent_of(actor.name()) {
+                *listed.entry(agent.to_owned()).or_default().of_kind(kind) += 1;
             }
         }
         let agents: BTreeSet<String> = counts.held.keys().chain(listed.keys()).cloned().collect();
         for agent in agents {
             if counts.listed_holds(&agent, stamp.changes) {
-                let n = listed.get(&agent).copied().unwrap_or(0);
-                counts.held.insert(agent, n);
+                let held = listed.get(&agent).copied().unwrap_or_default();
+                counts.held.insert(agent, held);
             }
         }
     }
 
-    /// `agent`'s serving sessions: from memory within a term, else from a
-    /// list of the atespace's actors, which then becomes the count. With the
-    /// agent's lock held.
-    async fn serving_count(&self, agent: &Name) -> Result<usize, Error> {
+    /// `agent`'s sessions of each kind: from memory within a term, else from
+    /// a list of the atespace's actors, which then becomes the count. With
+    /// the agent's lock held.
+    async fn held(&self, agent: &Name) -> Result<Held, Error> {
         let term = self.leadership.term();
-        if let Some(n) = self.counts().of(term).held.get(agent.as_str()) {
-            return Ok(*n);
+        if let Some(held) = self.counts().of(term).held.get(agent.as_str()) {
+            return Ok(*held);
         }
         let stamp = self.counts().of(term).changes;
-        let n = self
-            .control
-            .list_actors(&self.atespace)
-            .await?
-            .iter()
-            .filter(|a| kind_of(agent, a.name()) == Some(Kind::Serving))
-            .count();
+        let n = Held::listed(agent, &self.control.list_actors(&self.atespace).await?);
         let mut counts = self.counts();
         let counts = counts.of(term);
         // Nothing changed this agent's sessions while it listed, unless a
@@ -1055,28 +1089,44 @@ impl<L: Lease> Driver<L> {
     /// are not on the path of every request.
     ///
     /// A new session is refused when the agent is retiring, when the version
-    /// it would get cannot be used, and, on the serving route, when the agent
-    /// has `sessions.max` serving sessions. Candidate sessions do not count
-    /// (design 19.10). The count is of what Substrate holds, and it and the
-    /// create are one step: the agent's lock is held from the count until the
-    /// session is whole or undone.
+    /// it would get cannot be used, on the serving route when the agent has
+    /// `sessions.max` serving sessions (candidate sessions do not count,
+    /// design 19.10), and on either route when it has `atOnce` sessions,
+    /// serving and candidate together (S44): until the driver suspends idle
+    /// sessions, each session that exists may run, and the worker pool is
+    /// sized for `atOnce`. Where both bounds refuse, `sessions.max` is the
+    /// answer. The counts are of what Substrate holds, and they and the
+    /// create are one step: the agent's lock is held from the count until
+    /// the session is whole or undone, so two opens that race for the last
+    /// place make one session.
     ///
-    /// A session refused for `sessions.max` is written as a
-    /// `SessionRefused` Event on the agent's ConfigMap.
+    /// A session refused for either bound is written as a `SessionRefused`
+    /// Event on the agent's ConfigMap.
     pub async fn open_session(
         &self,
         agent: &DriverFile,
         ask: &Ask<'_>,
     ) -> Result<Opened, OpenError> {
         let opened = self.open(agent, ask).await;
-        if let Err(OpenError::Full { agent: name, max }) = &opened {
-            self.note(
+        match &opened {
+            Err(OpenError::Full { agent: name, max }) => self.note(
                 name,
                 Reason::SessionRefused,
                 format!(
                     "a new session of {name} was refused: it has {max} serving sessions, its sessions.max"
                 ),
-            );
+            ),
+            Err(OpenError::AtOnce {
+                agent: name,
+                at_once,
+            }) => self.note(
+                name,
+                Reason::SessionRefused,
+                format!(
+                    "a new session of {name} was refused: it has {at_once} sessions, serving and candidate, its atOnce, and until idle sessions are suspended none can make room"
+                ),
+            ),
+            _ => {}
         }
         opened
     }
@@ -1140,20 +1190,34 @@ impl<L: Lease> Driver<L> {
             });
         }
         let term = self.leadership.term();
+        let held = self.held(&agent.agent).await?;
+        let bound = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+        // `sessions.max` first (design 6.4, step 2 before step 3): it bounds
+        // the sessions that exist, which only an end frees, so where both
+        // refuse, 429 is the answer that stays true; `atOnce` bounds the
+        // sessions that run, which a suspend will free.
         if admitted.kind == Kind::Serving {
             let max = agent.settings.sessions.max;
-            let held = self.serving_count(&agent.agent).await?;
-            if held >= usize::try_from(max).unwrap_or(usize::MAX) {
+            if held.serving >= bound(max) {
                 return Err(OpenError::Full {
                     agent: agent.agent.as_str().to_owned(),
                     max,
                 });
             }
         }
+        // Until the driver suspends idle sessions, every session that exists
+        // may run, and none can make room: `atOnce` bounds them all, serving
+        // and candidate together (design 6.4 step 3, 19.10; S44).
+        let at_once = agent.settings.at_once;
+        if held.all() >= bound(at_once) {
+            return Err(OpenError::AtOnce {
+                agent: agent.agent.as_str().to_owned(),
+                at_once,
+            });
+        }
         let template = self.ready(agent, &admitted.version).await?;
         self.leadership.require()?;
-        let counting = (admitted.kind == Kind::Serving)
-            .then(|| Counting::start(&self.counts, term, agent.agent.as_str()));
+        let counting = Counting::start(&self.counts, term, agent.agent.as_str(), admitted.kind);
         let made = self
             .control
             .create_actor(&self.atespace, &admitted.actor, &template.name)
@@ -1161,12 +1225,10 @@ impl<L: Lease> Driver<L> {
         // The actor was not there when this looked, under the lock: a create
         // that answers, or a repeat that finds it, made one session more. An
         // answer that says neither leaves the count unknown.
-        if let Some(counting) = counting {
-            counting.ends(match &made {
-                Ok(_) | Err(ControlError::AlreadyExists(_)) => Some(1),
-                Err(_) => None,
-            });
-        }
+        counting.ends(match &made {
+            Ok(_) | Err(ControlError::AlreadyExists(_)) => Some(1),
+            Err(_) => None,
+        });
         match made {
             Ok(actor) => Ok((actor, true)),
             // A repeat of a create whose answer was lost, or the other
@@ -1415,11 +1477,8 @@ impl<L: Lease> Driver<L> {
             actor: actor.name().to_owned(),
         });
         let term = self.leadership.term();
-        let counted = match agent_of(actor.name()) {
-            Some((agent, Kind::Serving)) => Some(agent),
-            _ => None,
-        };
-        let counting = counted.map(|agent| Counting::start(&self.counts, term, agent));
+        let counting = agent_of(actor.name())
+            .map(|(agent, kind)| Counting::start(&self.counts, term, agent, kind));
         let done = self.delete_whole(actor).await;
         if let (Ok(Deleted::Now | Deleted::Deleting), Some((agent, _))) =
             (&done, agent_of(actor.name()))

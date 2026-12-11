@@ -1720,7 +1720,8 @@ echo "== the real session driver, for growth"
 # server of `tenir session-driver` with the stand-in Agent Substrate
 # (tenir-substrate's fake) and a lease kept in memory, serving the fixture
 # fixtures/agents/files/release-helper.yaml, whose callers are
-# support/nightly-triage and pod:support/helpdesk. Claims keeps its
+# support/nightly-triage and pod:support/helpdesk, with its atOnce set to 3
+# here, so that a case can fill it (S44). Claims keeps its
 # stand-ins. The server writes its counts to state.json every 100 ms, and
 # stops, as on SIGTERM, once its switch file says `stop`.
 real="${out}/real-driver-growth"
@@ -1772,8 +1773,9 @@ else
   sleep 1
   echo "real driver: growth's connections after its stand-in stopped: $(growth_cx)"
   cat "${pki}/driver-growth.key" "${pki}/driver-growth.pem" >"${work}/driver-growth-bundle.pem"
+  yq '.settings.atOnce = 3' "${root}/fixtures/agents/files/release-helper.yaml" >"${work}/release-helper.yaml"
   "${door_driver}" --listen 127.0.0.3:9001 --team growth \
-    --agent "${root}/fixtures/agents/files/release-helper.yaml" \
+    --agent "${work}/release-helper.yaml" \
     --bundle "${work}/driver-growth-bundle.pem" --client-ca "${pki}/ca.pem" \
     --state "${real}/state.json" --switch "${work}/switch-growth" >"${real}/driver.log" 2>&1 &
   pids+=($!)
@@ -1895,6 +1897,31 @@ else
   grep -q 'try again later' "${work}/body" || fail "real driver: the 503 is not the driver's"
   [[ "$(got_header retry-after)" == 2 ]] || fail "real driver: the driver's Retry-After did not reach the caller ($(got_header retry-after))"
   nothing_routed "${before}" "real driver: Substrate busy"
+
+  echo "-- real driver: atOnce, a new session past it gets 503 with Retry-After and no actor"
+  # release-helper runs with atOnce 3 here, and helpdesk's and
+  # nightly-triage's sessions "one" hold two places: helpdesk's session
+  # "two" takes the last, and "three" finds none. Until the driver suspends
+  # idle sessions, no running session can make room (design 6.4 step 3).
+  expect 200 "real driver: atOnce, helpdesk, session two, the last place" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: two" "${door}/growth/release-helper/whoami"
+  wait_state '.create_actor == 3' 2 || fail "real driver: atOnce: $(real_state '.create_actor') actors, not 3"
+  before=$(routed)
+  expect 503 "real driver: atOnce, helpdesk, session three, past atOnce" -D "${work}/head" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: three" "${door}/growth/release-helper/whoami"
+  echo "real driver: atOnce: retry-after '$(got_header retry-after)'"
+  grep -qF 'release-helper runs as many sessions as it may at once (3, its atOnce)' "${work}/body" ||
+    fail "real driver: atOnce: the 503 does not say the agent runs as many sessions as it may"
+  [[ "$(got_header retry-after)" == 30 ]] ||
+    fail "real driver: atOnce: Retry-After is '$(got_header retry-after)', not 30"
+  nothing_routed "${before}" "real driver: atOnce, past it"
+  sleep 0.3
+  [[ "$(real_state '.create_actor')" == 3 ]] ||
+    fail "real driver: atOnce: an actor was created past atOnce ($(real_state '.create_actor'))"
+  expect 200 "real driver: atOnce, helpdesk, session one, its agent full" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  [[ "$(echoed '.headers["ate-target-actor"][0]')" == "${first_target}" ]] ||
+    fail "real driver: atOnce: session one reached $(echoed '.headers["ate-target-actor"][0]'), not ${first_target}"
 
   echo "-- real driver: a client without the door's certificate cannot ask"
   grpc_probe() {
