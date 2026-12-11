@@ -115,24 +115,53 @@
 //! - Each team's requests reach the router on a budget of the team's own
 //!   ([`team_budget`], `team_router_cluster`): a team whose agent answers
 //!   slowly fills its own, its callers get the door's 503 with
-//!   [`TEAM_FULL_BODY`], and other teams' requests go on.
+//!   [`TEAM_FULL_BODY`], [`REFUSAL_HEADER`] and `retry-after`, and other
+//!   teams' requests go on.
 //! - A caller's HTTP/2 connection carries at most [`STREAMS_PER_CONNECTION`]
-//!   requests at once; a stream past it is refused by HTTP/2.
+//!   requests at once. An honest client queues its requests at that number,
+//!   which the door advertises; Envoy 1.39.5 ends the connection of a client
+//!   that opens more without waiting.
 //! - A request's headers arrive within [`REQUEST_HEADERS_WITHIN`], a TLS
 //!   handshake ends within [`HANDSHAKE_WITHIN`], and a connection with no
 //!   request in flight ends after [`IDLE_CONNECTION`].
 //! - One pod takes at most [`MAX_CONNECTIONS`] connections from callers, and
-//!   sheds new requests and connections before its memory limit, while its
-//!   readiness and status listeners go on answering (`overload_manager`).
+//!   sheds new requests and connections at [`SHED_AT`] of its memory limit,
+//!   while its readiness and status listeners go on answering
+//!   (`overload_manager`).
+//! - Envoy runs [`WORKERS`] worker thread, whatever the node's size, so that
+//!   its connection pools and its memory do not grow with the node's cores.
 //! - No `x-envoy-*` header reaches a caller, whoever set it ([`ENVOY_PREFIX`]).
 //!
-//! What they do not stop: a caller that stays within them and still costs
-//! the door each request's token check and driver's question (no rate per
-//! caller, no token cache); many callers of one team together filling that
-//! team's budget for each other; a flood of connections that takes every
-//! connection a pod has for every team, up to the cap, until they idle out;
-//! and anything that reaches the router or an agent other than through the
-//! door.
+//! What they do not stop:
+//!
+//! - A caller that stays within them and still costs the door each
+//!   request's token check and driver's question: no rate per caller, no
+//!   token cache.
+//! - Many callers of one team together filling that team's budget for each
+//!   other.
+//! - Connections that take every connection a pod has, for every team, up to
+//!   [`MAX_CONNECTIONS`]. No token is needed: any pod that reaches the door's
+//!   port can open them, and each one that sends a request a minute, refused
+//!   or not, never idles out. Network policy, which says who reaches the
+//!   port, is what bounds who can do it; a limit by source address is not
+//!   here.
+//! - Memory. The cap on connections does not bound it, since one HTTP/2
+//!   connection may hold far more than an idle one (`overload_manager`).
+//!   Shedding at [`SHED_AT`] does, and it refuses every team alike, not the
+//!   one whose callers filled the memory.
+//! - A pod that sheds stays ready, so the Service keeps sending it callers
+//!   that it refuses, by choice: readiness that followed memory would take a
+//!   pod out under a flood that reaches every pod alike, and with both pods
+//!   out the Service has no endpoint and every caller is refused, also once
+//!   the memory is freed and until the kubelet's next probe.
+//! - What all teams share. A team's budget is at most
+//!   [`TEAM_BUDGET_CEILING`], and the sum over teams grows with their number:
+//!   the router, the door's connections and its memory are shared, and a few
+//!   teams at the ceiling with slow agents can push the door towards
+//!   shedding, which refuses everyone. What bounds one team's budget below
+//!   the ceiling is its charter ([`team_budget`]).
+//! - Anything that reaches the router or an agent other than through the
+//!   door.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -231,26 +260,56 @@ pub const TEAM_BUDGET_FLOOR: u32 = 32;
 /// cluster had for every team together before each team had its own.
 pub const TEAM_BUDGET_CEILING: u32 = 1024;
 /// What a caller gets when its team's budget towards the router is full:
-/// the door's own 503, at once, with this body. Other teams' requests are
-/// not touched: each team's budget is a cluster of its own.
+/// the door's own 503, at once, with this body, [`REFUSAL_HEADER`] and
+/// `retry-after` ([`RETRY_AFTER_SECONDS`]). Other teams' requests are not
+/// touched: each team's budget is a cluster of its own.
 pub const TEAM_FULL_BODY: &str =
     "this team's agents hold as many requests as the door lets one team hold; try again later\n";
+/// The header that names the kind of a refusal the door makes itself, so
+/// that a caller tells it from a driver's answer, an agent's, or Envoy's 503
+/// when no replica serves, without reading the body. Its name begins with
+/// `tenir-door-`, which the door drops from every caller's request
+/// ([`CALLER_PREFIXES`]), so a caller cannot send it on to an agent; the
+/// door removes no header of that name from an answer. An agent's own
+/// answer could still carry it: what tells the door's refusal is the
+/// header with a 503 that came from no agent.
+pub const REFUSAL_HEADER: &str = "tenir-door-refusal";
+/// [`REFUSAL_HEADER`]'s value when a team's budget towards the router is
+/// full.
+pub const REFUSAL_TEAM_FULL: &str = "team-full";
+/// The `retry-after` of the door's 503 for a full budget, in seconds: the
+/// least HTTP can say (RFC 9110, 10.2.3: whole seconds). A team's request
+/// in flight is an agent's answer, which takes seconds; past the budget the
+/// door holds no request waiting for one to finish (`team_router_cluster`),
+/// so a client that waits one second asks again once, about when an answer
+/// may have freed a place, and not once more for every millisecond.
+pub const RETRY_AFTER_SECONDS: u32 = 1;
 /// The most requests one caller's HTTP/2 connection carries at once
-/// (`max_concurrent_streams`). Envoy's default is 1024
+/// (`max_concurrent_streams`), which the door advertises in its SETTINGS.
+/// Envoy's default is 1024
 /// (<https://www.envoyproxy.io/docs/envoy/v1.39.5/api-v3/config/core/v3/protocol.proto>);
 /// its guide for an edge proxy says 100
 /// (<https://www.envoyproxy.io/docs/envoy/v1.39.5/configuration/best_practices/edge>).
-/// A caller that needs more opens another connection, which
-/// [`MAX_CONNECTIONS`] counts. A stream past the cap is refused by HTTP/2
-/// itself. An HTTP/1.1 connection carries one request at a time, so an
-/// HTTP/1.1 caller is bounded by its connections alone.
+/// An honest client (Go's, gRPC's) queues its requests at this number, or
+/// opens another connection, which [`MAX_CONNECTIONS`] counts. A client
+/// that opens more streams without waiting loses its connection: Envoy
+/// 1.39.5 ends it as a protocol error, with every stream on it, as CI's job
+/// `door` shows (no stream answered and none reset; the readout
+/// `downstream_cx_protocol_error` grows). An HTTP/1.1 connection carries one
+/// request at a time, so an HTTP/1.1 caller is bounded by its connections
+/// alone.
 pub const STREAMS_PER_CONNECTION: u32 = 100;
 /// HTTP/2's flow-control windows the door offers a caller: how much a
-/// caller may send before the door reads it, for one stream and for the
-/// whole connection. Envoy's defaults are 16 MiB and 24 MiB; its guide for an
-/// edge proxy says 64 KiB and 1 MiB.
+/// caller may send before the door has taken it in, for one stream and for
+/// the whole connection, all its streams together. Envoy's defaults are
+/// 16 MiB and 24 MiB; its guide for an edge proxy says 64 KiB and 1 MiB. The
+/// stream's window is also the soft limit of what Envoy's codec buffers for
+/// one stream; the connection's bounds what a caller has sent that the
+/// codec holds unread, whatever the number of its streams. Its least value
+/// is 65,535 (`initial_connection_window_size`: "gte: 65535"); 256 KiB lets
+/// four streams fill their window at once.
 pub const STREAM_WINDOW_BYTES: u32 = 64 * 1024;
-pub const CONNECTION_WINDOW_BYTES: u32 = 1024 * 1024;
+pub const CONNECTION_WINDOW_BYTES: u32 = 256 * 1024;
 /// The soft limit on what the door buffers for one connection, each way, a
 /// caller's and the router's alike: Envoy's default is 1 MiB, its guide for
 /// an edge proxy says 32 KiB
@@ -281,6 +340,25 @@ pub const MAX_CONNECTIONS: u32 = 2048;
 /// gives freed memory back (`overload_manager`).
 pub const SHED_AT: f64 = 0.95;
 pub const SHRINK_AT: f64 = 0.90;
+/// How many worker threads Envoy runs (`--concurrency` in the door's
+/// Deployment, `packs/door/templates/door.yaml`). Envoy's default is one
+/// for each of the node's hardware threads
+/// (<https://www.envoyproxy.io/docs/envoy/v1.39.5/operations/cli>), and each
+/// worker has its own connection pools towards the router: on a node of 64
+/// cores the door's connections, and its memory, would be 64 workers' worth.
+/// The pod requests 100m of CPU, a tenth of a core, and one worker fits it.
+/// One worker also keeps each team's budget exact: Envoy counts the
+/// thresholds across workers, and one worker leaves no race between them.
+/// Agent Substrate's own Envoys (its router and egress gateway, v1.0.1) set
+/// no `--concurrency`, and run one worker per hardware thread.
+pub const WORKERS: u32 = 1;
+/// How long a team's connection to the router stays open with no request on
+/// it (`idle_timeout` of the cluster's `HttpProtocolOptions`, one hour by
+/// default in Envoy:
+/// <https://www.envoyproxy.io/docs/envoy/v1.39.5/api-v3/config/core/v3/protocol.proto>).
+/// A burst that follows another within it reuses its connections; past it
+/// the door holds none for a team that sends nothing.
+pub const ROUTER_IDLE_CONNECTION: &str = "10s";
 
 /// The namespace of Envoy's dynamic metadata that holds a verified token's
 /// claims, which the external authorisation sends the driver as its
@@ -918,19 +996,25 @@ fn bootstrap() -> Value {
 ///   number the render would have to guess, while the cgroup's figure is the
 ///   one that ends the pod.
 ///
-/// The arithmetic of [`MAX_CONNECTIONS`]: the pod's limit is 512 MiB. One
-/// caller's connection costs Envoy its TLS session and connection state, and
-/// at most [`BUFFER_LIMIT_BYTES`] of buffer each way before the door stops
-/// reading. CI's job `door` measures the first on Envoy 1.39.5 under the
-/// pod's limit (run 48825580491): 2,047 idle TLS connections grew Envoy's
-/// heap by 25.6 MB, about 12.5 KB each, and the container's memory from
-/// 32 MiB to 60 MiB, 11 % of the limit. With both buffers full, a
-/// connection costs about 12.5 + 2 × 32 = 77 KiB, so 2,048 of them take
-/// about 154 MiB, under a third of the limit, and leave the rest for Envoy
-/// itself (32 MiB idle) and for the requests in flight. A connection's
-/// requests' headers are bounded by Envoy's own limit on their size and by
-/// [`STREAMS_PER_CONNECTION`]; past what memory holds, the memory monitor
-/// sheds at 95 % before the kubelet kills the pod at 100 %.
+/// What bounds memory is the shedding, not the cap on connections. The
+/// pod's limit is 512 MiB. An idle caller's connection costs Envoy its TLS
+/// session and connection state: CI's job `door` measures it on Envoy
+/// 1.39.5 under the pod's limit (run 48825580491): 2,047 idle TLS
+/// connections grew Envoy's heap by 25.6 MB, about 12.5 KB each, and the
+/// container's memory from 32 MiB to 60 MiB, 11 % of the limit. A busy
+/// HTTP/2 connection may hold far more: it carries up to
+/// [`STREAMS_PER_CONNECTION`] streams, and each may hold its window,
+/// [`STREAM_WINDOW_BYTES`], in Envoy's codec and up to
+/// [`BUFFER_LIMIT_BYTES`] in the connection manager, both of them soft
+/// limits that stop reading once passed, not caps. That is up to about
+/// 100 × (64 + 32) KiB, some 9 MiB, for one caller's connection, and 2,048
+/// such connections would take far more than the limit.
+/// [`CONNECTION_WINDOW_BYTES`] bounds what a caller has sent that the codec
+/// holds unread, not what its streams hold once read. So past what memory
+/// holds, the memory monitor sheds at [`SHED_AT`] before the kubelet kills
+/// the pod at 100 %, and the shedding refuses every team's new requests and
+/// connections alike, whichever team's callers filled the memory. A
+/// shedding pod stays ready, by choice (the module's doc says why).
 fn overload_manager() -> Value {
     let memory = "envoy.resource_monitors.cgroup_memory";
     let at = |name: &str, value: f64| json!({ "name": name, "triggers": [{ "name": memory, "threshold": { "value": value } }] });
@@ -1293,15 +1377,24 @@ fn driver_redirect_to_refusal() -> Value {
 /// The connection manager's mapping of the door's own replies, in order:
 /// a driver's redirect becomes a refusal ([`driver_redirect_to_refusal`]),
 /// and a request refused because its team's budget towards the router is
-/// full (response flag `UO`, upstream overflow) gets [`TEAM_FULL_BODY`] with
-/// Envoy's own 503 (`team_router_cluster`). Every other local reply is as
-/// Envoy makes it.
+/// full (response flag `UO`, upstream overflow) gets [`TEAM_FULL_BODY`],
+/// [`REFUSAL_HEADER`] and `retry-after` with Envoy's own 503
+/// (`team_router_cluster`). Envoy applies the first mapper that matches, and
+/// the two match no reply in common: a driver's answer has the flag `UAEX`,
+/// and `UO` comes only from a team's budget, since the door's routes go
+/// only to the teams' clusters towards the router. Every other local reply
+/// is as Envoy makes it.
 fn local_replies() -> Value {
+    let add = |key: &str, value: &str| json!({ "header": { "key": key, "value": value }, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD" });
     json!({ "mappers": [
         driver_redirect_to_refusal(),
         {
             "filter": { "response_flag_filter": { "flags": ["UO"] } },
             "body": { "inline_string": TEAM_FULL_BODY },
+            "headers_to_add": [
+                add(REFUSAL_HEADER, REFUSAL_TEAM_FULL),
+                add("retry-after", &RETRY_AFTER_SECONDS.to_string()),
+            ],
         },
     ] })
 }
@@ -1585,7 +1678,7 @@ fn version_cluster(version: &str) -> String {
 
 /// A team's budget towards Agent Substrate's router: how many of the team's
 /// requests may be in flight there at once, and, as many again, how many may
-/// wait for one of those to finish (design 19.5).
+/// wait for their connection to the router to be made (design 19.5).
 ///
 /// One running session of an agent can usefully have
 /// [`REQUESTS_PER_SESSION`] (8) requests in flight; at most `atOnce` of its
@@ -1597,6 +1690,17 @@ fn version_cluster(version: &str) -> String {
 /// With the packs fixture's two teams: claims, one agent with `atOnce` 4,
 /// 8 × 4 = 32; growth, one agent with `atOnce` 10 and `sessions.max` 100,
 /// 8 × 10 = 80.
+///
+/// What bounds it below the ceiling is the team's charter, which the gate
+/// reads (`tenir-charter`, `evaluate.rs`): an agent's `atOnce` sessions,
+/// each at the agent's CPU and memory, must fit the team's allocation of CPU
+/// and memory beside the team's other workloads, and its `sessions.max`,
+/// with the team's other agents', must fit the team's cap of sessions when
+/// the charter sets one. A team whose allocation lets it run 128 sessions
+/// at once reaches the ceiling. Nothing bounds the sum over teams: each
+/// team's budget is its own, and with many teams their budgets together can
+/// pass what the router, the door's connections and its memory hold, all of
+/// which every team shares (the module's doc).
 pub fn team_budget<'a>(agents: impl IntoIterator<Item = &'a Agent>) -> u32 {
     let wanted: u64 = agents
         .into_iter()
@@ -1620,23 +1724,36 @@ fn router_cluster(team: &Name) -> String {
 /// answers slowly fills its own and no other's.
 ///
 /// The router is called over HTTP/1.1, one request on a connection at a
-/// time, so the cluster's connections, its requests in flight and its
-/// requests waiting for a connection are each the team's budget,
-/// [`team_budget`]:
+/// time. The budget is two thresholds, each [`team_budget`]:
 ///
-/// - Up to the budget, a request goes to the router at once, on a
-///   connection of the team's own.
-/// - Past it, a request waits for one of the team's requests to finish, up
-///   to the budget again, and for no longer than its route's timeout. A
-///   connection still being made counts as waiting, so a burst on a cold
-///   cluster may be refused sooner.
-/// - Past both, the caller gets the door's 503 at once, with
-///   [`TEAM_FULL_BODY`] (`local_replies`), and the router sees nothing of
-///   it.
+/// - `max_requests`, the team's requests in flight at the router. Up to it,
+///   a request goes to the router at once, on a connection of the team's own
+///   that is idle or that the door makes for it.
+/// - `max_pending_requests`, the team's requests waiting for their
+///   connection to be made. A burst up to the budget from one caller, on a
+///   cluster with no connection open, waits there for its connections and
+///   is served whole.
+/// - Past the requests in flight, a request is refused at once, with the
+///   door's 503, [`TEAM_FULL_BODY`], [`REFUSAL_HEADER`] and `retry-after`
+///   (`local_replies`), and the router sees nothing of it. It does not wait
+///   for one of the team's requests to finish: Envoy 1.39.5 refuses a
+///   request that finds a connection ready while `max_requests` is full
+///   (`ConnPoolImplBase::attachStreamToClient`, readout
+///   `upstream_rq_active_overflow`), and a waiting request is given a
+///   connection as soon as one is made. Past the waiting room too, a request
+///   is refused the same way (`upstream_rq_pending_overflow`).
 ///
-/// Envoy counts the thresholds across all its worker threads, and may let a
-/// race pass one or two over
-/// (<https://www.envoyproxy.io/docs/envoy/v1.39.5/intro/arch_overview/upstream/circuit_breaking>).
+/// The connections are not part of the budget: `max_connections` is above
+/// anything the budget can open, so that it never binds. With an idle
+/// connection at hand a request takes it, and a connection is made only for
+/// a request that waits; so at any moment the team's connections are at
+/// most its requests in flight and its requests waiting, 2 × the budget, on
+/// each of Envoy's [`WORKERS`] workers, whose pools are their own. A worker
+/// keeps its idle connections, which no other worker can use, until
+/// [`ROUTER_IDLE_CONNECTION`] passes: had the connections been the budget,
+/// as before, one burst's idle connections would have left the next burst a
+/// fraction of it. So `max_connections` is 2 × [`WORKERS`] × the budget.
+///
 /// No route of the door retries, and a caller's `x-envoy-retry-on` goes at
 /// the edge, so no retry is ever in flight: `max_retries` is 0. The
 /// readouts `circuit_breakers.default.remaining_*` say how much of each is
@@ -1654,14 +1771,23 @@ fn team_router_cluster(team: &Name, budget: u32, router: &str) -> Value {
     let mut cluster = tls_cluster(&router_cluster(team), router, 443, true, false);
     cluster["circuit_breakers"] = json!({ "thresholds": [{
         "priority": "DEFAULT",
-        "max_connections": budget,
+        "max_connections": router_connections(budget),
         "max_pending_requests": budget,
         "max_requests": budget,
         "max_retries": 0,
         "track_remaining": true,
     }] });
+    cluster["typed_extension_protocol_options"]["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
+        ["common_http_protocol_options"] = json!({ "idle_timeout": ROUTER_IDLE_CONNECTION });
     cluster["per_connection_buffer_limit_bytes"] = json!(BUFFER_LIMIT_BYTES);
     cluster
+}
+
+/// The most connections a team's budget may hold to the router: its
+/// requests in flight and its requests waiting, on each worker
+/// (`team_router_cluster`).
+pub fn router_connections(budget: u32) -> u32 {
+    2 * WORKERS * budget
 }
 
 fn clusters(budgets: &BTreeMap<&Name, u32>, substrate: &str, version: &str) -> Value {
@@ -3218,16 +3344,25 @@ mod tests {
                 cluster["circuit_breakers"],
                 serde_json::json!({ "thresholds": [{
                     "priority": "DEFAULT",
-                    "max_connections": budget,
+                    "max_connections": 2 * budget,
                     "max_pending_requests": budget,
                     "max_requests": budget,
                     "max_retries": 0,
                     "track_remaining": true,
                 }] }),
-                "{team}"
+                "{team}: the connections never bind, with one worker"
             );
             assert_eq!(cluster["per_connection_buffer_limit_bytes"], 32768);
+            assert_eq!(
+                cluster["typed_extension_protocol_options"]["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
+                    ["common_http_protocol_options"],
+                serde_json::json!({ "idle_timeout": "10s" }),
+                "{team}: an idle connection to the router is not held for an hour"
+            );
         }
+        assert_eq!(WORKERS, 1);
+        assert_eq!(router_connections(32), 64);
+        assert_eq!(router_connections(TEAM_BUDGET_CEILING), 2048);
         // Every route of a team's agents, the candidate's too, goes to the
         // team's own cluster, and no route retries.
         for route in all_routes(&config) {
@@ -3252,7 +3387,39 @@ mod tests {
             serde_json::json!({
                 "filter": { "response_flag_filter": { "flags": ["UO"] } },
                 "body": { "inline_string": TEAM_FULL_BODY },
+                "headers_to_add": [
+                    { "header": { "key": "tenir-door-refusal", "value": "team-full" },
+                      "append_action": "OVERWRITE_IF_EXISTS_OR_ADD" },
+                    { "header": { "key": "retry-after", "value": "1" },
+                      "append_action": "OVERWRITE_IF_EXISTS_OR_ADD" },
+                ],
             })
+        );
+        // A caller cannot send the refusal's header on, and the door keeps
+        // it in its own answer: no mutation of an answer removes it.
+        assert!(REFUSAL_HEADER.starts_with("tenir-door-"));
+        assert!(CALLER_PREFIXES.contains(&"tenir-door-"));
+        let strip = &http_filters(&config)[0];
+        assert_eq!(strip["name"], STRIP_FILTER);
+        for removal in strip["typed_config"]["mutations"]["response_mutations"]
+            .as_array()
+            .unwrap()
+        {
+            let prefix = removal["remove_on_match"]["key_matcher"]["prefix"]
+                .as_str()
+                .unwrap_or("");
+            let name = removal["remove"].as_str().unwrap_or("");
+            assert!(
+                !REFUSAL_HEADER.starts_with(prefix) || prefix.is_empty(),
+                "{removal}"
+            );
+            assert_ne!(name, REFUSAL_HEADER);
+        }
+        // The driver's redirect mapper is first and matches the flag of a
+        // driver's answer alone.
+        assert_eq!(
+            mappers[0]["filter"]["and_filter"]["filters"][0],
+            serde_json::json!({ "response_flag_filter": { "flags": ["UAEX"] } })
         );
         assert!(mappers[1].get("status_code").is_none(), "Envoy's own 503");
     }
@@ -3272,7 +3439,7 @@ mod tests {
             serde_json::json!({
                 "max_concurrent_streams": 100,
                 "initial_stream_window_size": 65536,
-                "initial_connection_window_size": 1048576,
+                "initial_connection_window_size": 262144,
             })
         );
         assert_eq!(manager["request_headers_timeout"], "5s");

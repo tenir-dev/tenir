@@ -54,7 +54,10 @@ spec:
       containers:
         - name: envoy
           image: {{ images.envoy }}
-          command: [/usr/local/bin/envoy, -c, /etc/door/bootstrap.yaml, --log-level, info]
+          # One worker thread, whatever the node's cores: the pod requests a
+          # tenth of a core, and each worker would hold its own connections
+          # to the router (door.rs, WORKERS).
+          command: [/usr/local/bin/envoy, -c, /etc/door/bootstrap.yaml, --log-level, info, --concurrency, "1"]
           securityContext:
             allowPrivilegeEscalation: false
             runAsNonRoot: true

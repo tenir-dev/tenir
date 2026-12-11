@@ -303,10 +303,19 @@ limit=$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[] | s
   .resources.limits.memory' "${work}/door.yaml")
 [[ "${limit}" =~ ^[0-9]+Mi$ ]] || { echo "the envoy container's memory limit is ${limit}, not in Mi"; exit 1; }
 echo "the envoy container's memory limit: ${limit}"
+# And with the pod's own number of worker threads, whatever the runner's
+# cores: each worker has its own connections to the router.
+# shellcheck disable=SC2016 # yq's own variables
+workers=$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[] | select(.name == "envoy") |
+  .command as $c | ($c | to_entries | .[] | select(.value == "--concurrency") | .key) as $i | $c[$i + 1]' \
+  "${work}/door.yaml")
+[[ "${workers}" =~ ^[0-9]+$ ]] || { echo "the envoy container's --concurrency is '${workers}', not a number"; exit 1; }
+echo "the envoy container's worker threads: ${workers} (the runner has $(nproc) cores)"
 docker run -d --name door-envoy --network host --user 65532 --memory "${limit%Mi}m" --memory-swap "${limit%Mi}m" \
   "${hosts[@]}" "${mounts[@]}" \
   --entrypoint /usr/local/bin/envoy "${image}" \
-  -c /etc/door/bootstrap.yaml --log-level info --component-log-level config:debug,jwt:debug,ext_authz:debug,rbac:debug,hc:debug \
+  -c /etc/door/bootstrap.yaml --log-level info --concurrency "${workers}" \
+  --component-log-level config:debug,jwt:debug,ext_authz:debug,rbac:debug,hc:debug \
   >/dev/null
 admin() { sudo curl -s --unix-socket "${work}/admin/admin.sock" "http://localhost$1"; }
 # One of Envoy's statistics, by its full name, or nothing.
@@ -317,6 +326,9 @@ for _ in $(seq 1 30); do
 done
 echo "server: $(admin /ready)"
 [[ "$(admin /ready)" == "LIVE" ]] || fail "Envoy is not live"
+running=$(admin /server_info | jq -r '.command_line_options.concurrency')
+echo "Envoy runs ${running} worker thread(s)"
+[[ "${running}" == "${workers}" ]] || fail "Envoy runs ${running} workers, not the pod's ${workers}"
 
 echo "== what Envoy loaded"
 admin /stats | grep -E '^(listener_manager\.lds|cluster_manager\.cds|http\.[a-z_]+\.rds\.[a-z_]+)\.update_(success|rejected|failure)' |
@@ -416,6 +428,11 @@ no_envoy_header() {
   found=$(grep -i '^x-envoy-' "${work}/head" | tr -d '\r' | tr '\n' ' ')
   envoy_checked=$((envoy_checked + 1))
   [[ -z "${found}" ]] || fail "$1: the caller got ${found}"
+  # The door's refusal for a full budget is the only answer with its
+  # header and retry-after: no driver's answer, the redirect it turns into
+  # a 403 among them, and no agent's.
+  found=$(grep -iE '^(tenir-door-refusal|retry-after):' "${work}/head" | tr -d '\r' | tr '\n' ' ')
+  [[ -z "${found}" ]] || fail "$1: an answer that is no full budget's refusal carried ${found}"
   if grep -qi '^x-test-envoy-sent-by-agent:' "${work}/head"; then envoy_from_agent=$((envoy_from_agent + 1)); fi
   if grep -qi '^x-test-envoy-sent-by-driver:' "${work}/head"; then envoy_from_driver=$((envoy_from_driver + 1)); fi
 }
@@ -945,6 +962,10 @@ claims_budget=$(threshold claims max_requests)
 claims_waiting=$(threshold claims max_pending_requests)
 growth_budget=$(threshold growth max_requests)
 growth_waiting=$(threshold growth max_pending_requests)
+claims_cx=$(threshold claims max_connections)
+growth_cx=$(threshold growth max_connections)
+router_idle=$(jq -r '.resources[] | select(.name == "router_claims") | .typed_extension_protocol_options[]
+  | .common_http_protocol_options.idle_timeout' "${work}/cds.json")
 cap_streams=$(door_manager .http2_protocol_options.max_concurrent_streams)
 headers_within=$(door_manager .request_headers_timeout)
 idle_within=$(door_manager .common_http_protocol_options.idle_timeout)
@@ -954,13 +975,20 @@ cap_connections=$(jq -r '.overload_manager.resource_monitors[]
   | select(.name == "envoy.resource_monitors.global_downstream_max_connections")
   | .typed_config.max_active_downstream_connections' "${work}/bootstrap.json")
 echo "rendered: claims' budget ${claims_budget} in flight and ${claims_waiting} waiting, growth's ${growth_budget} and" \
-  "${growth_waiting}; ${cap_streams} streams on a connection; headers within ${headers_within}, a handshake within" \
+  "${growth_waiting}; connections to the router at most ${claims_cx} and ${growth_cx}, idle for ${router_idle};" \
+  "${cap_streams} streams on a connection; headers within ${headers_within}, a handshake within" \
   "${handshake_within}, idle for ${idle_within}; ${cap_connections} connections"
 for number in "${claims_budget}" "${claims_waiting}" "${growth_budget}" "${growth_waiting}" "${cap_streams}" \
-  "${cap_connections}"; do
+  "${cap_connections}" "${claims_cx}" "${growth_cx}"; do
   [[ "${number}" =~ ^[0-9]+$ ]] || fail "a bound is not rendered as a number: ${number}"
 done
-for duration in "${headers_within}" "${idle_within}" "${handshake_within}"; do
+# The connections never bind: each worker may hold a team's requests in
+# flight and its requests waiting for a connection, 2 x the budget.
+[[ "${claims_cx}" -eq "$((2 * workers * claims_budget))" && "${growth_cx}" -eq "$((2 * workers * growth_budget))" ]] ||
+  fail "the connections to the router are not 2 x ${workers} worker(s) x the budget"
+[[ "${claims_waiting}" -eq "${claims_budget}" && "${growth_waiting}" -eq "${growth_budget}" ]] ||
+  fail "a team's waiting room is not its budget"
+for duration in "${headers_within}" "${idle_within}" "${handshake_within}" "${router_idle}"; do
   [[ "${duration}" =~ ^[0-9]+s$ ]] || fail "a time bound is not rendered in whole seconds: ${duration}"
 done
 ms_of() { echo $((${1%s} * 1000)); }
@@ -1003,18 +1031,30 @@ summary() {
 }
 echo "budget: claims' ${flood} requests: $(summary "${bounds}/claims-flood.json")"
 echo "budget: growth's 20 requests meanwhile: $(summary "${bounds}/growth-meanwhile.json")"
-served=$(jq '[.[] | select(.status == 200)] | length' "${bounds}/claims-flood.json")
-full=$(jq --arg body "this team's agents hold as many requests" \
-  '[.[] | select(.status == 503 and (.body | startswith($body)))] | length' "${bounds}/claims-flood.json")
+# The door's refusal for a full budget, as a caller sees it: Envoy's 503,
+# the door's sentence, its header and retry-after, and no location (the
+# driver's redirect mapper, which turns a driver's 3xx into a 403 and marks
+# it, did not touch it). An answer of the agent carries none of them.
+team_full='select(.status == 503 and (.body | startswith("this team'"'"'s agents hold as many requests"))
+  and .refusal == "team-full" and .retry_after == "1" and ((.location // "") == ""))'
+plain_answer='select(.status == 200 and ((.refusal // "") == "") and ((.retry_after // "") == ""))'
+served=$(jq "[.[] | ${plain_answer}] | length" "${bounds}/claims-flood.json")
+full=$(jq "[.[] | ${team_full}] | length" "${bounds}/claims-flood.json")
 full_slowest=$(jq '[.[] | select(.status == 503) | .ms] | max // 0' "${bounds}/claims-flood.json")
 held_most=$(jq -s '[.[] | select(.team == "claims") | .inflight] | max' "${out}/router/router.jsonl")
 echo "budget: claims got ${served} answers and ${full} refusals for a full budget, each refusal within ${full_slowest} ms;" \
   "the router held at most ${held_most} of claims' requests at once (budget ${claims_budget})"
-[[ "$((served + full))" -eq "${flood}" ]] || fail "budget: claims got answers other than 200 and the full budget's 503"
-[[ "${full}" -ge "$((flood - claims_budget - claims_waiting))" && "${full}" -gt 0 ]] ||
-  fail "budget: ${full} refusals, fewer than the ${flood} requests past the budget and its waiting room"
+echo "budget: a refusal as the caller got it: $(jq -c "[.[] | select(.status == 503)][0] | {status, body, refusal, retry_after}" \
+  "${bounds}/claims-flood.json")"
+[[ "$((served + full))" -eq "${flood}" ]] ||
+  fail "budget: claims got answers other than 200 and the full budget's 503 with its header and retry-after"
+# Up to the budget a request goes to the router; past it, it is refused at
+# once and waits for no other to finish: the agent answers after four
+# seconds, and every request arrived within the first.
+[[ "${served}" -eq "${claims_budget}" && "${full}" -eq "$((flood - claims_budget))" ]] ||
+  fail "budget: ${served} served and ${full} refused of ${flood}, not ${claims_budget} and $((flood - claims_budget))"
 [[ "${full_slowest}" -le 1000 ]] || fail "budget: a refusal took ${full_slowest} ms, not at once"
-[[ "${held_most}" -le "${claims_budget}" ]] || fail "budget: the router held ${held_most} of claims' requests at once"
+[[ "${held_most}" -eq "${claims_budget}" ]] || fail "budget: the router held ${held_most} of claims' requests at once"
 growth_ok=$(jq '[.[] | select(.status == 200 and .ms <= 2000)] | length' "${bounds}/growth-meanwhile.json")
 held_until=$(jq '[.[] | select(.status == 200) | .started + .ms] | max' "${bounds}/claims-flood.json")
 echo "budget: growth's requests: ${growth_ok} of 20 answered 200 within 2 s, the last at $((growth_done - stalled_at)) ms;" \
@@ -1032,6 +1072,57 @@ for file in claims-flood growth-meanwhile; do
   [[ "$(jq '[.[] | select(.envoy)] | length' "${bounds}/${file}.json")" -eq 0 ]] ||
     fail "budget: an answer of ${file} carried a header of Envoy's"
 done
+# A team's cluster towards the router, as Envoy reads it: its connections
+# open, its requests in flight and waiting, and what is left of each bound.
+readouts() {
+  admin /stats | grep -E "^cluster\.router_$1\.(upstream_cx_active|upstream_cx_total|upstream_cx_idle_timeout|upstream_rq_active|upstream_rq_pending_active|circuit_breakers\.default\.remaining_(cx|rq|pending)):"
+}
+readout() { awk -F': ' -v k="cluster.router_$1.$2" '$1 == k { print $2 }' "$3"; }
+# Once a case's requests are answered, the team holds none in flight and
+# none waiting, its whole budget is left, and the connections it keeps open
+# leave room for a whole budget of new ones.
+drained() {
+  local team="$1" budget="$2" limit="$3" name="$4" file="${bounds}/readouts-$5.txt"
+  sleep 0.5
+  readouts "${team}" >"${file}"
+  local cx rq pending left_cx left_rq left_pending
+  cx=$(readout "${team}" upstream_cx_active "${file}")
+  rq=$(readout "${team}" upstream_rq_active "${file}")
+  pending=$(readout "${team}" upstream_rq_pending_active "${file}")
+  left_cx=$(readout "${team}" circuit_breakers.default.remaining_cx "${file}")
+  left_rq=$(readout "${team}" circuit_breakers.default.remaining_rq "${file}")
+  left_pending=$(readout "${team}" circuit_breakers.default.remaining_pending "${file}")
+  echo "${name}: router_${team} holds ${cx} connection(s) open, ${rq} request(s) in flight and ${pending} waiting;" \
+    "left: remaining_cx ${left_cx} of ${limit}, remaining_rq ${left_rq} and remaining_pending ${left_pending} of ${budget}"
+  [[ "${rq}" -eq 0 && "${pending}" -eq 0 ]] || fail "${name}: router_${team} still holds requests"
+  [[ "${left_rq}" -eq "${budget}" && "${left_pending}" -eq "${budget}" ]] ||
+    fail "${name}: router_${team} has less than its budget left"
+  [[ "$((cx + left_cx))" -eq "${limit}" && "${left_cx}" -ge "${budget}" ]] ||
+    fail "${name}: router_${team}'s open connections leave room for ${left_cx} new ones, not a whole budget"
+}
+drained claims "${claims_budget}" "${claims_cx}" "budget, after the flood" after-flood
+
+echo "-- 1b. a second burst of claims' whole budget, on one HTTP/2 connection, all held by the router at once"
+# Right after the first: claims' connections to the router from the flood
+# are still open, idle, within ${router_idle}.
+made_before=$(readout claims upstream_cx_total "${bounds}/readouts-after-flood.txt")
+burst_from=$(now_ms)
+"${work}/standin" streams --addr 127.0.0.1:8443 --ca "${pki}/ca.pem" --path /claims/triage-helper/whoami \
+  --token "${pod}" --streams "${claims_budget}" --header "x-test-answer: own" --header "x-test-slow: 2000" \
+  --out "${bounds}/second-burst.json" 2>"${bounds}/second-burst.log" ||
+  fail "second burst: the client failed: $(cat "${bounds}/second-burst.log")"
+echo "second burst: $(jq -c 'del(.answers)' "${bounds}/second-burst.json")"
+ok=$(jq "[.answers[] | ${plain_answer}] | length" "${bounds}/second-burst.json")
+refused=$(jq '[.answers[] | select(.status != 200)] | length' "${bounds}/second-burst.json")
+held=$(jq -s --argjson from "${burst_from}" '[.[] | select(.team == "claims" and .ms >= $from) | .inflight] | max // 0' \
+  "${out}/router/router.jsonl")
+drained claims "${claims_budget}" "${claims_cx}" "second burst, after it" after-second-burst
+made=$(($(readout claims upstream_cx_total "${bounds}/readouts-after-second-burst.txt") - made_before))
+echo "second burst: ${ok} of ${claims_budget} streams answered 200 and ${refused} otherwise; the router held ${held} of" \
+  "claims' requests at once; the door made ${made} new connection(s) to the router for it"
+[[ "${ok}" -eq "${claims_budget}" && "${refused}" -eq 0 ]] ||
+  fail "second burst: ${ok} of ${claims_budget} served, ${refused} refused, after the first burst had drained"
+[[ "${held}" -eq "${claims_budget}" ]] || fail "second burst: the router held ${held} of claims' requests at once, not ${claims_budget}"
 
 echo "-- 2. a caller's HTTP/2 connection carries at most ${cap_streams} requests at once"
 # The door offers no ALPN: a caller speaks HTTP/2 to it by prior knowledge,
@@ -1053,19 +1144,27 @@ streams_case() {
     "${door}/claims/triage-helper/whoami"
   wait "${pid}" || fail "${name}: the client failed: $(cat "${bounds}/${name}.log")"
   codec_stats >"${bounds}/${name}-codec-after.txt"
-  echo "${name}: $(jq -c . "${bounds}/${name}.json")"
+  echo "${name}: $(jq -c 'del(.answers)' "${bounds}/${name}.json")"
   echo "${name}: Envoy's codec readings that moved: $(diff "${bounds}/${name}-codec-before.txt" \
     "${bounds}/${name}-codec-after.txt" | grep '^>' | cut -c3- | tr '\n' ' ')"
 }
 streams_case streams-at-the-cap "${cap_streams}" 500
 advertised=$(jq '.max_concurrent_streams' "${bounds}/streams-at-the-cap.json")
 answered=$(jq '[.statuses[]] | add // 0' "${bounds}/streams-at-the-cap.json")
-answered_ok=$(jq '(.statuses["200"] // 0) + (.statuses["503"] // 0)' "${bounds}/streams-at-the-cap.json")
+served=$(jq "[.answers[] | ${plain_answer}] | length" "${bounds}/streams-at-the-cap.json")
+full=$(jq "[.answers[] | ${team_full}] | length" "${bounds}/streams-at-the-cap.json")
 echo "streams: the door advertised ${advertised}, and answered ${answered} of ${cap_streams} streams opened at once" \
-  "on one connection ($(jq -c .statuses "${bounds}/streams-at-the-cap.json"))"
+  "on one connection ($(jq -c .statuses "${bounds}/streams-at-the-cap.json")): ${served} served, ${full} refused for" \
+  "growth's full budget of ${growth_budget}"
 [[ "${advertised}" -eq "${cap_streams}" ]] || fail "streams: the door advertised ${advertised}, not ${cap_streams}"
 [[ "${answered}" -eq "${cap_streams}" ]] || fail "streams: ${answered} of ${cap_streams} streams at the cap were answered"
-[[ "${answered_ok}" -eq "${answered}" ]] || fail "streams: a stream got another answer than 200 or a full budget"
+# Growth's budget is less than the cap: of one caller's burst on a cold or
+# a warm cluster, its budget is served, each stream past it gets the door's
+# refusal, and nothing else.
+want=$((growth_budget < cap_streams ? growth_budget : cap_streams))
+[[ "${served}" -eq "${want}" && "${full}" -eq "$((cap_streams - want))" ]] ||
+  fail "streams: ${served} served and ${full} refused for a full budget, not ${want} and $((cap_streams - want))"
+drained growth "${growth_budget}" "${growth_cx}" "streams, after the cap" after-streams
 [[ "$(jq '.with_envoy_headers' "${bounds}/streams-at-the-cap.json")" -eq 0 ]] ||
   fail "streams: an answer carried a header of Envoy's"
 opened=$((cap_streams + 20))
@@ -1082,6 +1181,24 @@ echo "streams: of ${opened} streams opened at once, ${answered} were answered an
 # 1.39.5 ends the whole connection instead.
 [[ "${reset}" -ge "$((opened - cap_streams))" || ("${ended}" != "" && "${protocol_errors}" -ge 1) ]] ||
   fail "streams: the door neither reset the streams past its cap nor ended the connection"
+
+echo "-- the door closes a team's idle connections to the router after ${router_idle}"
+# Since the second burst, claims was asked once on another connection in
+# each streams case, which ended seconds ago.
+closed_idle=""
+idle_from=$(now_ms)
+for _ in $(seq 1 $((${router_idle%s} * 2 + 10))); do
+  readouts claims >"${bounds}/readouts-idle.txt"
+  if [[ "$(readout claims upstream_cx_active "${bounds}/readouts-idle.txt")" -eq 0 ]]; then
+    closed_idle="all closed $(($(now_ms) - idle_from)) ms after this check began"
+    break
+  fi
+  sleep 0.5
+done
+echo "idle: router_claims holds $(readout claims upstream_cx_active "${bounds}/readouts-idle.txt") connection(s);" \
+  "$(readout claims upstream_cx_idle_timeout "${bounds}/readouts-idle.txt") closed for their idle time; ${closed_idle:-not closed}"
+[[ -n "${closed_idle}" && "$(readout claims upstream_cx_idle_timeout "${bounds}/readouts-idle.txt")" -ge 1 ]] ||
+  fail "idle: claims' connections to the router were not closed for their idle time"
 
 echo "-- 4. the door takes at most ${cap_connections} connections, and its readiness and status go on answering"
 memory() { admin /memory | jq -c '{allocated: (.allocated | tonumber), heap_size: (.heap_size | tonumber)}'; }
@@ -1147,14 +1264,26 @@ wait "${half_pid}" "${idle_pid}" "${bare_pid}"
 for name in half-headers no-handshake idle; do
   echo "${name}: $(jq -c . "${bounds}/${name}.json" 2>/dev/null || cat "${bounds}/${name}.log")"
 done
+# A stalled connection ends at its bound. When the door answers first (the
+# half-headers' 408), the answer comes at the bound and the connection ends
+# up to one second later: Envoy waits that long for the caller to close
+# after an answer that closes the connection (the connection manager's
+# delayed_close_timeout, 1000 ms by default in 1.39.5), and this client
+# does not close. The margin is for the runner's scheduling.
 within() {
-  local name="$1" bound="$2" closed by
+  local name="$1" bound="$2" closed by answered
   closed=$(jq '.closed_after_ms' "${bounds}/${name}.json")
   by=$(jq '.closed_by_the_door' "${bounds}/${name}.json")
-  echo "${name}: closed by the door ${by}, ${closed} ms after it stalled (bound ${bound} ms)"
+  answered=$(jq '.answered_after_ms // empty' "${bounds}/${name}.json")
+  echo "${name}: closed by the door ${by}, ${closed} ms after it stalled (bound ${bound} ms)" \
+    "${answered:+, answered ${answered} ms after it stalled}"
   [[ "${by}" == true ]] || fail "${name}: the door did not close the connection"
-  [[ "${closed}" -ge "$((bound - 500))" && "${closed}" -le "$((bound + 2000))" ]] ||
-    fail "${name}: closed ${closed} ms after it stalled, not at the bound of ${bound} ms"
+  local at="${answered:-${closed}}" delayed=0
+  [[ -n "${answered}" ]] && delayed=1000
+  [[ "${at}" -ge "$((bound - 500))" && "${at}" -le "$((bound + 1000))" ]] ||
+    fail "${name}: ended ${at} ms after it stalled, not at the bound of ${bound} ms"
+  [[ "${closed}" -ge "${at}" && "${closed}" -le "$((at + delayed + 500))" ]] ||
+    fail "${name}: closed ${closed} ms after it stalled, ${at} ms after its answer"
 }
 within half-headers "$(ms_of "${headers_within}")"
 within no-handshake "$(ms_of "${handshake_within}")"

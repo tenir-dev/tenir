@@ -243,8 +243,15 @@ fn the_door_runs_agent_substrate_s_envoy_and_rolls_with_it() {
             "-c",
             "/etc/door/bootstrap.yaml",
             "--log-level",
-            "info"
-        ])
+            "info",
+            "--concurrency",
+            tenir_packs::render::door::WORKERS.to_string(),
+        ]),
+        "Envoy's workers are the render's number, not the node's cores"
+    );
+    assert_eq!(
+        container["resources"]["requests"]["cpu"], "100m",
+        "one worker fits the pod's request of CPU"
     );
     let signers: Vec<&str> = pod["spec"]["volumes"]
         .as_array()

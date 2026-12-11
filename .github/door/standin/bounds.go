@@ -6,16 +6,20 @@
 //
 //	standin load --url <url> --token <jwt> --ca <pem> --count N [--header k:v]… --out <file>
 //	    N requests at once, each on a connection of its own, over HTTP/1.1:
-//	    each request's status, how long it took, the start of its body, and
-//	    whether its answer carried a header of Envoy's.
+//	    each request's status, how long it took, the start of its body,
+//	    whether its answer carried a header of Envoy's, and its retry-after,
+//	    tenir-door-refusal and location.
 //	standin streams --addr <host:port> --ca <pem> --path <path> --token <jwt> --streams N [--header k:v]… --out <file>
 //	    one HTTP/2 connection, by prior knowledge when the door offers no
 //	    ALPN, that opens N streams at once, without waiting for any: the
 //	    door's SETTINGS_MAX_CONCURRENT_STREAMS, each stream's status, and each
-//	    reset by its error code.
+//	    reset by its error code; and each stream's answer in "answers": its
+//	    status, the start of its body, its retry-after, tenir-door-refusal and
+//	    location, and when it ended.
 //	standin hold --addr <host:port> [--tls] [--ca <pem>] [--send <text>] --limit <duration> --out <file>
 //	    one connection that sends --send (Go's quoted string syntax: \r\n),
-//	    or nothing, and waits: when the door closed it, and what it sent.
+//	    or nothing, and waits: when the door's answer began, if it sent one,
+//	    when the door closed the connection, and what it sent.
 //	standin conns --addr <host:port> --ca <pem> --count N --path <path> --token <jwt>
 //	    --status-url <url> --ready-url <url> --out <file> --release <file> --hold <duration>
 //	    N connections at once, held: how many the door took, and of those how
@@ -115,6 +119,17 @@ func envoyHeaders(h http.Header) []string {
 	return names
 }
 
+// refusal is what tells the door's own refusal in an answer's headers.
+type refusal struct {
+	RetryAfter string `json:"retry_after,omitempty"`
+	Refusal    string `json:"refusal,omitempty"`
+	Location   string `json:"location,omitempty"`
+}
+
+func refusalOf(get func(string) string) refusal {
+	return refusal{RetryAfter: get("retry-after"), Refusal: get("tenir-door-refusal"), Location: get("location")}
+}
+
 func head(b []byte) string {
 	if len(b) > 200 {
 		b = b[:200]
@@ -139,6 +154,7 @@ func load(args []string) {
 		Body    string   `json:"body"`
 		Envoy   []string `json:"envoy,omitempty"`
 		Error   string   `json:"error,omitempty"`
+		refusal
 	}
 	results := make([]result, *count)
 	start := make(chan struct{})
@@ -174,6 +190,7 @@ func load(args []string) {
 				r.Status = response.StatusCode
 				r.Body = head(body)
 				r.Envoy = envoyHeaders(response.Header)
+				r.refusal = refusalOf(response.Header.Get)
 			}
 			r.Ms = nowMs() - began
 			results[i] = r
@@ -243,6 +260,8 @@ func streams(args []string) {
 		Envoy  []string `json:"envoy,omitempty"`
 		Ended  bool     `json:"ended"`
 		Ms     int64    `json:"ms"`
+		Body   string   `json:"body,omitempty"`
+		refusal
 	}
 	var mu sync.Mutex
 	found := map[uint32]*stream{}
@@ -274,17 +293,23 @@ func streams(args []string) {
 				if status, err := strconv.Atoi(f.PseudoValue("status")); err == nil {
 					s.Status = status
 				}
+				fields := map[string]string{}
 				for _, field := range f.RegularFields() {
 					if strings.HasPrefix(field.Name, "x-envoy-") {
 						s.Envoy = append(s.Envoy, field.Name)
 					}
+					fields[field.Name] = field.Value
 				}
+				s.refusal = refusalOf(func(name string) string { return fields[name] })
 				if f.StreamEnded() {
 					s.Ended, s.Ms = true, nowMs()-began
 				}
 			case *http2.DataFrame:
+				s := get(f.StreamID)
+				if len(s.Body) < 200 {
+					s.Body = head(append([]byte(s.Body), f.Data()...))
+				}
 				if f.StreamEnded() {
-					s := get(f.StreamID)
 					s.Ended, s.Ms = true, nowMs()-began
 				}
 			case *http2.RSTStreamFrame:
@@ -346,8 +371,12 @@ func streams(args []string) {
 	defer mu.Unlock()
 	statuses, resets := map[string]int{}, map[string]int{}
 	envoy, unanswered := 0, 0
+	answers := []*stream{}
 	for i := 0; i < *count; i++ {
 		s := found[uint32(2*i+1)]
+		if s != nil {
+			answers = append(answers, s)
+		}
 		switch {
 		case s == nil:
 			unanswered++
@@ -364,7 +393,7 @@ func streams(args []string) {
 	}
 	writeJSON(*out, map[string]any{"alpn": negotiated, "max_concurrent_streams": maxStreams, "opened": *count, "statuses": statuses,
 		"resets": resets, "unanswered": unanswered, "goaway": goaway, "with_envoy_headers": envoy,
-		"read_error": readError, "frames": frames,
+		"read_error": readError, "frames": frames, "answers": answers,
 		"ms": nowMs() - began})
 }
 
@@ -401,7 +430,18 @@ func hold(args []string) {
 	}
 	sentAt := time.Now()
 	_ = conn.SetReadDeadline(began.Add(*limit))
-	got, err := io.ReadAll(conn)
+	// The door's answer, if it sends one, comes before it closes the
+	// connection, and Envoy may wait for the caller to close first (an
+	// HTTP/1.1 connection manager's delayed_close_timeout, one second by
+	// default): both moments are kept.
+	var first [1]byte
+	n, err := conn.Read(first[:])
+	var got []byte
+	if n > 0 {
+		result["answered_after_ms"] = time.Since(sentAt).Milliseconds()
+		rest, restErr := io.ReadAll(conn)
+		got, err = append(first[:n], rest...), restErr
+	}
 	result["received"] = head(got)
 	result["closed_after_ms"] = time.Since(sentAt).Milliseconds()
 	var timeout net.Error
