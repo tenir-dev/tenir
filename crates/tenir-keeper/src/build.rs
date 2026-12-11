@@ -240,10 +240,12 @@ where
     /// packs' rooms, the worker pool as the plan sizes it, the door's pods
     /// and a session driver's two pods for each team with an accepted agent,
     /// against what the schedulable nodes have free; what runs already is
-    /// left out. Beside it, the largest pod the build installs, one worker
-    /// of the pool, against the freest node. The build opens all the same: a
-    /// cluster may add nodes on demand, and the count cannot know that every
-    /// pod fits one node. Nothing when there is room, when the room cannot be
+    /// left out. Beside it, each single pod that one node must hold, one
+    /// worker of the pool and each pack's largest pod as its `room` says,
+    /// against the freest node: the largest is named, and each that fits
+    /// no node. The build opens all the same: a cluster may add
+    /// nodes on demand, and the count cannot know that every pod fits one
+    /// node. Nothing when there is room, when the room cannot be
     /// read, and for a build without the door, of a platform of tasks alone.
     async fn room_words(
         &self,
@@ -287,31 +289,78 @@ where
                 ..tenir_packs::Observations::default()
             },
         );
-        let (worker_cpu, worker_memory) = (pool.cpu.millis(), pool.memory.millis() / 1000);
-        let fits = room.fits_a_node(worker_cpu, worker_memory);
+        // The single pods that one node must hold: one worker of the pool,
+        // and the largest pod of each pack in the build, as its `room`
+        // says. The largest is named, and each that fits no node.
+        let mut pods = vec![(
+            "one worker of the pool".to_owned(),
+            pool.cpu.millis(),
+            pool.memory.millis() / 1000,
+        )];
+        for planned in built {
+            let Some(pack) = self.packs.get(planned.component.pack.as_str()) else {
+                continue;
+            };
+            if there.contains(&pack.name.as_str()) {
+                continue;
+            }
+            for requirement in &pack.requires {
+                if let tenir_packs::Check::Room {
+                    largest_pod: Some(pod),
+                    ..
+                } = &requirement.check
+                {
+                    pods.push((
+                        format!("{}'s pod {}", pack.name, pod.name),
+                        pod.cpu.millis(),
+                        pod.memory.millis() / 1000,
+                    ));
+                }
+            }
+        }
+        pods.sort_by_key(|(_, c, m)| std::cmp::Reverse((*c, *m)));
+        let unfit: Vec<&str> = pods
+            .iter()
+            .filter(|(_, c, m)| !room.fits_a_node(*c, *m))
+            .map(|(what, _, _)| what.as_str())
+            .collect();
         match finding.status {
             tenir_packs::Status::NotMet => {}
-            tenir_packs::Status::Met if !fits => {}
+            tenir_packs::Status::Met if !unfit.is_empty() => {}
             _ => return None,
         }
-        let largest = format!(
-            "One worker of the pool, the largest pod it installs, asks {} and {}",
-            cpu(worker_cpu),
-            memory(worker_memory)
-        );
+        let asks =
+            |(what, c, m): &(String, u128, u128)| format!("{what}, {} and {}", cpu(*c), memory(*m));
+        let most_cpu = &pods[0];
+        let most_memory = pods.iter().max_by_key(|(_, c, m)| (*m, *c))?;
+        let largest = if std::ptr::eq(most_cpu, most_memory) {
+            format!("The largest pod it installs is {}", asks(most_cpu))
+        } else {
+            format!(
+                "The pod it installs that asks the most CPU is {}, and the one that asks the most memory {}",
+                asks(most_cpu),
+                asks(most_memory)
+            )
+        };
         let node = match room.freest() {
-            None => format!("{largest}, and no node takes new pods"),
-            Some(n) => format!(
-                "{largest}, {} {}, has {} and {} free",
-                if fits {
-                    "and the freest node,"
+            None => format!("{largest}; no node takes new pods"),
+            Some(n) => {
+                let free = format!(
+                    "{}, has {} and {} free",
+                    n.node,
+                    cpu(n.free_cpu_millis),
+                    memory(n.free_memory_bytes)
+                );
+                if unfit.is_empty() {
+                    format!("{largest}; the freest node, {free}")
                 } else {
-                    "which fits no node: the freest,"
-                },
-                n.node,
-                cpu(n.free_cpu_millis),
-                memory(n.free_memory_bytes)
-            ),
+                    format!(
+                        "{largest}. Of the pods it installs, {} {} no node: the freest, {free}",
+                        unfit.join(" and "),
+                        if unfit.len() == 1 { "fits" } else { "fit" }
+                    )
+                }
+            }
         };
         Some(format!(
             "The cluster seems to lack the room for what this build installs: {}. {node}. The build goes on all the same: a cluster may add nodes on demand, and this count cannot know that every pod fits one node. A step whose pods cannot be scheduled says so, with the scheduler's words and the nodes' room.",
@@ -402,23 +451,30 @@ where
             built.len()
         );
         let body = self.build_body(record, &next, built, summary, &id, room.as_deref());
-        // The keeper's status says it while this build is under way.
-        if let (Some(words), Ok(mut said)) = (room, self.room_said.lock()) {
-            *said = Some((id.clone(), words));
+        let opened = self
+            .open(
+                record,
+                Transition {
+                    platform: next,
+                    entry: (id.clone(), entry),
+                    closes: None,
+                    decision: None,
+                    branch,
+                    title,
+                    body,
+                },
+            )
+            .await;
+        // The keeper's status says it while this build is under way: once
+        // its change is open, and as this tick read the room, which a build
+        // that has the room, or whose room cannot be read, clears.
+        if let Ok(status) = &opened
+            && !matches!(status, Status::Declined { .. })
+            && let Ok(mut said) = self.room_said.lock()
+        {
+            *said = room.map(|words| (id, words));
         }
-        self.open(
-            record,
-            Transition {
-                platform: next,
-                entry: (id, entry),
-                closes: None,
-                decision: None,
-                branch,
-                title,
-                body,
-            },
-        )
-        .await
+        opened
     }
 
     /// The build's changelog entry: one step for each install step of each

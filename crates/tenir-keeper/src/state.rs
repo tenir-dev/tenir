@@ -685,7 +685,7 @@ pub fn workload_views(
         platform.and_then(|p| p.agents.iter().find(|placed| &placed.workload == w))
     };
     // What a placed agent's status says (design 19.13). The keeper adds
-    // whether the door serves it, or what it waits for ([`crate::served`]).
+    // when the door was seen to serve it, or what it waits for ([`crate::served`]).
     let serving = format!("placed on {cluster}");
     // Why an accepted agent is where it is: placed as accepted, placed as
     // accepted before, or not placed yet.

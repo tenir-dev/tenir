@@ -279,7 +279,10 @@ fn summed<'a>(
     let mut left_out = Vec::new();
     for pack in packs {
         for requirement in &pack.requires {
-            let Check::Room { cpu: c, memory: m } = &requirement.check else {
+            let Check::Room {
+                cpu: c, memory: m, ..
+            } = &requirement.check
+            else {
                 continue;
             };
             if there.contains(&pack.name.as_str()) {
@@ -414,7 +417,9 @@ fn judge(check: &Check, claim: Option<&Claim>, observed: &Observations) -> (Stat
                 .to_owned(),
         ),
         Check::DefaultStorageClass => default_storage_class(claim, observed),
-        Check::Room { cpu: c, memory: m } => {
+        Check::Room {
+            cpu: c, memory: m, ..
+        } => {
             let (c, m) = (c.millis(), m.millis() / 1000);
             room(
                 c,
@@ -1249,6 +1254,7 @@ mod tests {
         let check = || Check::Room {
             cpu: quantity("1810m"),
             memory: quantity("2626Mi"),
+            largest_pod: None,
         };
         let with = |cpu_free: u128, memory_free_mib: u128| Observations {
             capacity: Some(Capacity {
@@ -1289,6 +1295,7 @@ mod tests {
         let check = || Check::Room {
             cpu: quantity("1810m"),
             memory: quantity("2626Mi"),
+            largest_pod: None,
         };
         let not_ready = HeldBack {
             node: "room-control-plane".into(),
@@ -1443,6 +1450,7 @@ mod tests {
         let alone = Check::Room {
             cpu: quantity("2310m"),
             memory: quantity("1824Mi"),
+            largest_pod: None,
         };
         assert_eq!(
             status(alone, &short).0,

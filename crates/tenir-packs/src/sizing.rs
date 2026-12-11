@@ -335,6 +335,104 @@ mod tests {
         assert_eq!(shown(&charter_pool([], None)), (1, "500m", "512Mi"));
     }
 
+    /// Each pack's `room` is the sum of what its own pods request, and its
+    /// `largestPod` the one of them that asks the most, as the pack's own
+    /// manifests say: the templates of AX and Tenir, one pod's containers
+    /// to a file, and for Agent Substrate, whose pods come from upstream's
+    /// manifests, the table of `docs/reference/upstream.md` that its
+    /// `room` cites.
+    #[test]
+    fn each_pack_s_largest_pod_is_what_its_own_manifests_request() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let index = crate::Index::builtin().unwrap();
+        let declared = |pack: &str| {
+            let pack = index.get(pack).unwrap();
+            pack.requires
+                .iter()
+                .find_map(|r| match &r.check {
+                    crate::Check::Room {
+                        cpu,
+                        memory,
+                        largest_pod: Some(pod),
+                    } => Some((
+                        (cpu.millis(), memory.millis() / 1000 / (1 << 20)),
+                        (
+                            pod.name.clone(),
+                            pod.cpu.millis(),
+                            pod.memory.millis() / 1000 / (1 << 20),
+                        ),
+                    )),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        // (name, CPU in millicores, memory in MiB) of each pod.
+        let mut pods: Vec<(&str, Vec<(String, u128, u128)>)> = Vec::new();
+        for pack in ["ax", "tenir"] {
+            let mut found = Vec::new();
+            let dir = root.join("packs").join(pack).join("templates");
+            for file in std::fs::read_dir(dir).unwrap() {
+                let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+                let (mut cpu, mut mib) = (0, 0);
+                for line in text.lines() {
+                    let Some(requests) = line.trim().strip_prefix("requests: { cpu: ") else {
+                        continue;
+                    };
+                    let (c, rest) = requests.split_once("m, memory: ").unwrap();
+                    cpu += c.parse::<u128>().unwrap();
+                    mib += rest.trim_end_matches("Mi }").parse::<u128>().unwrap();
+                }
+                if cpu == 0 && mib == 0 {
+                    continue;
+                }
+                let workload = text
+                    .split("\n---")
+                    .find(|d| d.contains("kind: Deployment") || d.contains("kind: StatefulSet"))
+                    .unwrap();
+                let name = workload
+                    .lines()
+                    .find_map(|l| l.strip_prefix("  name: "))
+                    .unwrap();
+                found.push((name.to_owned(), cpu, mib));
+            }
+            pods.push((pack, found));
+        }
+        let upstream = std::fs::read_to_string(root.join("docs/reference/upstream.md")).unwrap();
+        let table = upstream
+            .split("## Agent Substrate's requests as Tenir installs it")
+            .nth(1)
+            .and_then(|rest| rest.split("\n## ").next())
+            .unwrap();
+        let mut substrate = Vec::new();
+        for row in table.lines().filter(|l| l.starts_with("| `")) {
+            let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+            let (Some(cpu), Some(mib)) =
+                (cells[2].strip_suffix('m'), cells[3].strip_suffix(" MiB"))
+            else {
+                continue;
+            };
+            let name = cells[1].split('`').nth(1).unwrap();
+            substrate.push((name.to_owned(), cpu.parse().unwrap(), mib.parse().unwrap()));
+        }
+        pods.push(("agent-substrate", substrate));
+        for (pack, pods) in pods {
+            let (room, largest) = declared(pack);
+            let sum = pods
+                .iter()
+                .fold((0, 0), |(c, m), (_, cpu, mib)| (c + cpu, m + mib));
+            assert_eq!(sum, room, "{pack}'s room is its pods' sum: {pods:?}");
+            let most = pods
+                .iter()
+                .max_by_key(|(_, cpu, mib)| (*cpu, *mib))
+                .unwrap();
+            assert!(
+                pods.iter().all(|(_, _, mib)| mib <= &most.2),
+                "{pack}: one pod asks the most of both"
+            );
+            assert_eq!(largest, most.clone(), "{pack}'s largest pod");
+        }
+    }
+
     /// The door's pods request what [`DOOR_POD_CPU_MILLIS`] and
     /// [`DOOR_POD_MEMORY_MIB`] say, and there are [`DOOR_PODS`] of them.
     #[test]

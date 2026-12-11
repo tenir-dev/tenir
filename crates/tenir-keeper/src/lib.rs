@@ -229,9 +229,10 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// ConfigMap has held its file, with the driver ready, for two of these
     /// ([`served::DRIVER_WAIT`]).
     pub driver_pass: std::time::Duration,
-    /// What the build under way said of the room when it opened, by its
-    /// entry, while the cluster seemed to lack it: kept until that entry
-    /// closes ([`Self::room_said`]).
+    /// What the build under way said of the room, by its entry, while the
+    /// cluster seemed to lack it: kept until that entry closes, or until
+    /// neither the record nor an open change holds it
+    /// ([`Self::room_said`]).
     room_said: Mutex<Option<(Id, String)>>,
     /// What this keeper saw serve the placed agents ([`served`]): a cache
     /// that a restart empties, which only makes it ask the cluster again.
@@ -271,7 +272,7 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     likely: Mutex<BTreeMap<tenir_record::values::WorkloadRef, String>>,
     /// Why each accepted agent is not placed as accepted, from the last
     /// placing: what it waits for, or why it cannot be rendered; and for a
-    /// placed agent, whether the door serves it or what it waits for.
+    /// placed agent, when the door was seen to serve it or what it waits for.
     agents_said: Mutex<BTreeMap<tenir_record::values::WorkloadRef, String>>,
     /// What the last views said of each workload before the agents' words
     /// were added: the placing step of the same tick names its agents again
@@ -644,7 +645,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
     /// The declarations picked up since this was last asked.
     /// What the placing step said, at the last tick that reached it, of
     /// each agent that is not placed as accepted: why it waits or failed;
-    /// and of each placed agent, whether the door serves it or what it
+    /// and of each placed agent, when the door was seen to serve it or what it
     /// waits for ([`served`]).
     pub fn agents_said(&self) -> BTreeMap<tenir_record::values::WorkloadRef, String> {
         self.agents_said
@@ -655,8 +656,9 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
 
     /// What the build under way said of the room when it opened, while the
     /// cluster seemed to lack it (design section 10, "Room is said, and is
-    /// no gate"); nothing once its entry has closed, and nothing for a
-    /// build that had the room, could not read it, or has no door.
+    /// no gate"); nothing once its entry has closed or its change was
+    /// closed without a merge, and nothing for a build that had the room,
+    /// could not read it, or has no door.
     pub fn room_said(&self) -> Option<String> {
         self.room_said
             .lock()
@@ -2039,18 +2041,25 @@ where
         if let Ok(mut last) = self.record.lock() {
             *last = Some(Arc::new(record.clone()));
         }
-        // The room's words last while their build is under way.
+        let read = self.open_now().await;
+        // The room's words last while their build is under way: not once its
+        // entry has closed, nor when the record does not hold its entry and
+        // its change is not open, as when ops closed it without a merge.
         if let Ok(mut said) = self.room_said.lock()
             && said.as_ref().is_some_and(|(id, _)| {
-                record
-                    .changelog
-                    .get(&(self.cluster.clone(), id.clone()))
-                    .is_some_and(|entry| entry.outcome.is_some())
+                match record.changelog.get(&(self.cluster.clone(), id.clone())) {
+                    Some(entry) => entry.outcome.is_some(),
+                    // Before it merges, the build's one change is its own.
+                    None => read.as_ref().is_ok_and(|changes| {
+                        let branch = format!("{}{id}", self.branch_prefix);
+                        !changes.iter().any(|c| c.change.branch == branch)
+                    }),
+                }
             })
         {
             *said = None;
         }
-        let Ok(changes) = self.open_now().await else {
+        let Ok(changes) = read else {
             return;
         };
         let change_lines: Vec<state::ChangeLine> = changes

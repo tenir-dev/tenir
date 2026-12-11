@@ -29,21 +29,26 @@
 //! "Served" means seen served once for that agent, at its own placement:
 //! the file the record's head renders for it. Once seen, the agent stays
 //! served while only the routes' version moves, as it does when another
-//! agent is placed, and it is not read again until its own file changes. A
-//! door pod that restarts afterwards, or moves to a node where it has no
-//! routes for a while, is left to the door pack's own readiness and routes
-//! checks. A platform with no agent placed is not read at all.
+//! agent is placed, and it is not read again until its own file changes;
+//! its status says when the door was seen to serve it, not that it serves
+//! it now. A door pod that restarts afterwards, or moves to a node where it
+//! has no routes for a while, is left to the door pack's own readiness and
+//! routes checks. What this keeper saw is held in memory: after a restart
+//! of the keeper, each placed agent is looked at again, and waits two of
+//! the driver's passes again, as a new placement does. An agent whose
+//! rendered file the keeper cannot read waits, and its status says why. A
+//! platform with no agent placed is not read at all.
 //!
 //! The wait has an end, as a step's time to apply has: `apply_within` from
 //! when this keeper first saw that agent wait at its own placement, which
 //! another agent's placement does not move. Past it, the keeper says that
 //! the door did not serve the agent in time, names the pod that lags, and
-//! tells ops once for each run of the keeper: what this keeper saw is held
-//! in memory, and a restart starts the wait again, as the door's wait on
-//! Agent Substrate's router does. The words say "ops are told" only once a
-//! message went out; with no notifier, or when the post fails, they say
-//! that ops are not told and why, and a failed post is tried again at the
-//! next tick. The keeper is still not idle, and it says placed as soon as
+//! tells ops once for each run of the keeper: a restart starts the wait
+//! again, as the door's wait on Agent Substrate's router does. The words
+//! say "ops are told" only once a message went out; with no notifier they
+//! say that ops are not told and why. A post that fails is tried again at
+//! most once in `apply_within`, and the words say when it last failed and
+//! that it is tried again. The keeper is still not idle, and it says placed as soon as
 //! the door serves the agent. No decision is opened: a placement has no
 //! undo until retiring is built.
 
@@ -80,9 +85,9 @@ const _: () = assert!(DRIVER_WAIT == 2, "the agent's words say two passes");
 pub struct Serving {
     /// The routes version every door pod was seen to hold.
     door: Option<String>,
-    /// By agent: the file it was seen served at, its own placement, and the
-    /// routes version every door pod held then.
-    served: BTreeMap<WorkloadRef, (String, String)>,
+    /// By agent: the file it was seen served at, its own placement, the
+    /// routes version every door pod held then, and when.
+    served: BTreeMap<WorkloadRef, (String, String, Timestamp)>,
     /// By agent: the file its ConfigMap was first seen to hold, with the
     /// driver ready, and when.
     files: BTreeMap<WorkloadRef, (String, Timestamp)>,
@@ -91,24 +96,45 @@ pub struct Serving {
     since: BTreeMap<WorkloadRef, (String, Timestamp)>,
     /// By agent: the file at which ops were told of its late wait.
     told: BTreeMap<WorkloadRef, String>,
+    /// By agent: the file at which a post to ops about its late wait last
+    /// failed, when, and why.
+    tried: BTreeMap<WorkloadRef, (String, Timestamp, String)>,
+}
+
+/// Why ops were not told.
+enum Untold {
+    /// Nothing was posted: no notifier, charter or webhook.
+    Not(String),
+    /// The post failed.
+    Failed(String),
 }
 
 /// The file that the record's head renders for a placed agent: the key
-/// `agent.yaml` of its ConfigMap under `apps/`. Nothing when the record does
-/// not hold it.
+/// `agent.yaml` of its ConfigMap under `apps/`; else why it cannot be read.
 fn rendered_file(
     record: &Snapshot,
     cluster: &tenir_record::Name,
     agent: &WorkloadRef,
-) -> Option<String> {
+) -> Result<String, String> {
     let path = format!("platform/{cluster}/apps/{}/{}.yaml", agent.team, agent.name);
-    let text = std::str::from_utf8(record.files.get(&path)?).ok()?;
-    let documents: Vec<Value> = serde_saphyr::from_multiple(text).ok()?;
+    let bytes = record
+        .files
+        .get(&path)
+        .ok_or_else(|| format!("the record holds no {path}"))?;
+    let text = std::str::from_utf8(bytes).map_err(|_| format!("{path} is not UTF-8"))?;
+    let documents: Vec<Value> =
+        serde_saphyr::from_multiple(text).map_err(|e| format!("{path} does not parse: {e}"))?;
     documents
         .iter()
         .filter(|d| d["kind"] == "ConfigMap")
         .find_map(|d| d["data"][tenir_record::agent::file::DATA_KEY].as_str())
         .map(str::to_owned)
+        .ok_or_else(|| {
+            format!(
+                "{path} holds no ConfigMap with {}",
+                tenir_record::agent::file::DATA_KEY
+            )
+        })
 }
 
 /// What an agent waits for, from what lags.
@@ -136,8 +162,9 @@ where
     G: GitOpsEngine + Sync,
     C: Checker + Sync,
 {
-    /// Whether the door serves every agent placed on `platform`. Says in
-    /// `said`, for each, that the door serves it or what it waits for, and
+    /// Whether the door was seen to serve every agent placed on `platform`.
+    /// Says in `said`, for each, when the door was seen to serve it or what
+    /// it waits for, and
     /// gives the keeper's status for the first that waits: a placement that
     /// is not served yet keeps the keeper from going idle. An agent seen
     /// served at its own placement is not read again. Nothing for a
@@ -164,35 +191,49 @@ where
             return None;
         }
         let wait = self.driver_pass * DRIVER_WAIT;
-        let served = |at: &str| {
+        let served = |version: &str, seen: Timestamp| {
             format!(
-                "the door serves it: every door pod held the routes of {at}, which carry it, and its team's session driver has had time to read its file (two passes, {} s)",
+                "the door was seen to serve it at {seen}: every door pod held the routes of {version}, which carry it, and its team's session driver had had time to read its file (two passes, {} s); it is not read again until the agent's placement changes, or the keeper restarts, when it is looked at again and waits two passes",
                 wait.as_secs()
             )
         };
         // The agents not seen served at their own placement wait; the others
-        // are not read.
+        // are not read. One whose file cannot be read waits too, and says
+        // why.
         let mut waiting = Vec::new();
+        let mut status = None;
         for placed in &platform.agents {
             let agent = &placed.workload;
-            let Some(file) = rendered_file(record, &self.cluster, agent) else {
-                continue;
+            let file = match rendered_file(record, &self.cluster, agent) {
+                Ok(file) => file,
+                Err(why) => {
+                    let why = format!(
+                        "it waits, for the keeper cannot read the file the record's head renders for it: {why}"
+                    );
+                    said.entry(agent.clone()).or_insert_with(|| why.clone());
+                    status.get_or_insert(Status::Materialising {
+                        workload: agent.to_string(),
+                        why,
+                    });
+                    continue;
+                }
             };
             let seen = self
                 .serving
                 .lock()
                 .ok()
                 .and_then(|s| s.served.get(agent).cloned())
-                .filter(|(held, _)| *held == file);
+                .filter(|(held, _, _)| *held == file);
             match seen {
-                Some((_, at)) => {
-                    said.entry(agent.clone()).or_insert_with(|| served(&at));
+                Some((_, version, at)) => {
+                    said.entry(agent.clone())
+                        .or_insert_with(|| served(&version, at));
                 }
                 None => waiting.push((agent, file)),
             }
         }
         if waiting.is_empty() {
-            return None;
+            return status;
         }
         let known = self
             .serving
@@ -209,7 +250,7 @@ where
                 .await
             {
                 // A checker that does not ask: nothing to say.
-                None => return None,
+                None => return status,
                 Some(found) if found.result == CheckResult::Passed => {
                     if let Ok(mut serving) = self.serving.lock() {
                         serving.door = Some(version.clone());
@@ -220,7 +261,6 @@ where
             }
         };
         let checked = now();
-        let mut status = None;
         for (agent, file) in waiting {
             let seen = self
                 .serving
@@ -266,12 +306,13 @@ where
                 if let Ok(mut serving) = self.serving.lock() {
                     serving
                         .served
-                        .insert(agent.clone(), (file.clone(), version.clone()));
+                        .insert(agent.clone(), (file.clone(), version.clone(), checked));
                     serving.since.remove(agent);
                     serving.told.remove(agent);
+                    serving.tried.remove(agent);
                 }
                 said.entry(agent.clone())
-                    .or_insert_with(|| served(&version));
+                    .or_insert_with(|| served(&version, checked));
                 continue;
             }
             let lag = lagging(door_lags.as_ref(), driver_lags.as_deref());
@@ -294,13 +335,28 @@ where
                 .unwrap_or(checked);
             let why = if past(since, self.apply_within, checked) {
                 let minutes = self.apply_within.as_secs() / 60;
-                let told_before = self
+                let (told_before, tried) = self
                     .serving
                     .lock()
                     .ok()
-                    .is_some_and(|s| s.told.get(agent) == Some(&file));
-                let told = if told_before {
-                    Ok(())
+                    .map(|s| {
+                        (
+                            s.told.get(agent) == Some(&file),
+                            s.tried.get(agent).filter(|(f, _, _)| *f == file).cloned(),
+                        )
+                    })
+                    .unwrap_or_default();
+                let failed = |at: Timestamp, why: &str| {
+                    format!(
+                        "ops are not told: the post last failed at {at} ({why}), and it is tried again {minutes}m after that"
+                    )
+                };
+                let ops = if told_before {
+                    "ops are told".to_owned()
+                } else if let Some((_, at, why)) =
+                    tried.filter(|(_, at, _)| !past(*at, self.apply_within, checked))
+                {
+                    failed(at, &why)
                 } else {
                     let line = format!(
                         "{agent} is placed on {}, and the door has not served it for {minutes} minutes: {lag}",
@@ -312,16 +368,25 @@ where
                         .map(|n| n.workload(agent))
                         .unwrap_or_default();
                     let told = self.tell_ops(record, &line, link).await;
-                    if told.is_ok()
-                        && let Ok(mut serving) = self.serving.lock()
-                    {
-                        serving.told.insert(agent.clone(), file.clone());
+                    if let Ok(mut serving) = self.serving.lock() {
+                        match &told {
+                            Ok(()) => {
+                                serving.told.insert(agent.clone(), file.clone());
+                                serving.tried.remove(agent);
+                            }
+                            Err(Untold::Failed(why)) => {
+                                serving
+                                    .tried
+                                    .insert(agent.clone(), (file.clone(), checked, why.clone()));
+                            }
+                            Err(Untold::Not(_)) => {}
+                        }
                     }
-                    told
-                };
-                let ops = match told {
-                    Ok(()) => "ops are told".to_owned(),
-                    Err(why) => format!("ops are not told ({why})"),
+                    match told {
+                        Ok(()) => "ops are told".to_owned(),
+                        Err(Untold::Not(why)) => format!("ops are not told ({why})"),
+                        Err(Untold::Failed(why)) => failed(checked, &why),
+                    }
                 };
                 format!(
                     "the door did not serve it within {minutes}m of {since}, when the keeper first saw it wait, and {ops}: {lag}"
@@ -339,17 +404,62 @@ where
     }
 
     /// Posts `line` to ops: `Ok` once a message went out, else why not.
-    async fn tell_ops(&self, record: &Snapshot, line: &str, link: String) -> Result<(), String> {
+    async fn tell_ops(&self, record: &Snapshot, line: &str, link: String) -> Result<(), Untold> {
         let Some(notifier) = &self.notifier else {
-            return Err("the keeper has no notifier".to_owned());
+            return Err(Untold::Not("the keeper has no notifier".to_owned()));
         };
         let Some(charter) = record.charters.get(&self.cluster) else {
-            return Err(format!("the record holds no charter for {}", self.cluster));
+            return Err(Untold::Not(format!(
+                "the record holds no charter for {}",
+                self.cluster
+            )));
         };
         match notifier.post(charter, &Crew::Ops, line, &link).await {
             Ok(true) => Ok(()),
-            Ok(false) => Err("the charter names no webhook for ops".to_owned()),
-            Err(e) => Err(format!("the post failed, and is tried again: {e}")),
+            Ok(false) => Err(Untold::Not(
+                "the charter names no webhook for ops".to_owned(),
+            )),
+            Err(e) => Err(Untold::Failed(e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Why a placed agent's rendered file cannot be read, which its status
+    /// then says as a wait rather than passing it over (second review,
+    /// finding 8).
+    #[test]
+    fn a_rendered_file_that_cannot_be_read_says_why() {
+        let lab = tenir_record::Name::new("lab").unwrap();
+        let agent = WorkloadRef::parse("growth/notes").unwrap();
+        let path = "platform/lab/apps/growth/notes.yaml";
+        let of = |text: Option<&[u8]>| {
+            let files = text
+                .map(|t| (path.to_owned(), t.to_vec()))
+                .into_iter()
+                .collect();
+            let (record, _) = Snapshot::from_files(files);
+            rendered_file(&record, &lab, &agent)
+        };
+        assert_eq!(of(None), Err(format!("the record holds no {path}")));
+        assert_eq!(of(Some(b"\xff")), Err(format!("{path} is not UTF-8")));
+        let broken = of(Some(b"kind: ["));
+        assert!(
+            broken
+                .as_ref()
+                .is_err_and(|e| e.starts_with(&format!("{path} does not parse: "))),
+            "{broken:?}"
+        );
+        assert_eq!(
+            of(Some(b"kind: ConfigMap\ndata:\n  other.yaml: x\n")),
+            Err(format!("{path} holds no ConfigMap with agent.yaml"))
+        );
+        assert_eq!(
+            of(Some(b"kind: ConfigMap\ndata:\n  agent.yaml: x\n")),
+            Ok("x".to_owned())
+        );
     }
 }
