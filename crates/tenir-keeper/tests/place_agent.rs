@@ -1168,13 +1168,16 @@ impl tenir_keeper::execute::Checker for PullsStuck {
             tenir_keeper::checks::platform::driver_pull_wait_words(
                 namespace,
                 secret,
-                &[tenir_keeper::checks::platform::PullWait {
-                    pod: "session-driver-0".into(),
-                    container: "session-driver".into(),
-                    image: image.into(),
-                    reason: "ErrImagePull".into(),
-                    message: "401 Unauthorized".into(),
-                }],
+                &[(
+                    tenir_keeper::checks::platform::PullWait {
+                        pod: "session-driver-0".into(),
+                        container: "session-driver".into(),
+                        image: image.into(),
+                        reason: "ErrImagePull".into(),
+                        message: "401 Unauthorized".into(),
+                    },
+                    tenir_keeper::checks::platform::PullCause::Refused("401 Unauthorized".into()),
+                )],
             )
         })
     }

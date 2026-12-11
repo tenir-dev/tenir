@@ -252,8 +252,10 @@ fn init_states(pods: &[Pod], container: &str) -> Vec<InitState> {
 }
 
 /// The containers of the pods that run, init containers too, and that wait
-/// with `ErrImagePull` or `ImagePullBackOff`: pods that ended or are being
-/// deleted are left out. The image is the one the pod's spec names, which
+/// with `ErrImagePull`, `ImagePullBackOff`, or the reasons the kubelet gives
+/// a runtime's own failed pull (`RegistryUnavailable`, as CRI-O says a
+/// registry that refused the connection, and `SignatureValidationFailed`):
+/// pods that ended or are being deleted are left out. The image is the one the pod's spec names, which
 /// the renderer wrote; the kubelet's message is kept as it is.
 pub fn waiting_to_pull(pods: &[Pod]) -> Vec<PullWait> {
     let mut out = Vec::new();
@@ -285,7 +287,12 @@ pub fn waiting_to_pull(pods: &[Pod]) -> Vec<PullWait> {
                 .filter(|w| {
                     matches!(
                         w.reason.as_deref(),
-                        Some("ErrImagePull" | "ImagePullBackOff")
+                        Some(
+                            "ErrImagePull"
+                                | "ImagePullBackOff"
+                                | "RegistryUnavailable"
+                                | "SignatureValidationFailed"
+                        )
                     )
                 })
             else {
@@ -1417,7 +1424,7 @@ mod tests {
         })
     }
 
-    /// Only the two reasons of a pull count, in init containers too; pods
+    /// Only the reasons of a failed pull count, in init containers too; pods
     /// that ended or are being deleted are left out; the image is the one
     /// the spec names, and the kubelet's message is kept.
     #[test]
@@ -1468,6 +1475,14 @@ mod tests {
             ),
             // No status yet.
             serde_json::from_value(json!({ "metadata": { "name": "door-f" } })).unwrap(),
+            // CRI-O: the registry refused the connection.
+            pod(
+                "door-g",
+                "Pending",
+                json!({ "status": { "containerStatuses": [
+                    waiting("key-relay", "RegistryUnavailable", "image pull failed for x because the registry is unavailable: connection refused"),
+                ] } }),
+            ),
         ];
         assert_eq!(
             waiting_to_pull(&pods),
@@ -1485,6 +1500,13 @@ mod tests {
                     image: "ghcr.io/tenir-dev/tenir:0.8.2@sha256:aaaa".into(),
                     reason: "ErrImagePull".into(),
                     message: "401 Unauthorized".into(),
+                },
+                PullWait {
+                    pod: "door-g".into(),
+                    container: "key-relay".into(),
+                    image: "ghcr.io/tenir-dev/tenir:0.8.2@sha256:aaaa".into(),
+                    reason: "RegistryUnavailable".into(),
+                    message: "image pull failed for x because the registry is unavailable: connection refused".into(),
                 },
             ]
         );

@@ -213,11 +213,15 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// by the change's phase and version: a cache that a restart empties,
     /// which only makes the wait start again.
     router_since: Mutex<BTreeMap<String, Timestamp>>,
-    /// When this keeper last saw a step's pod wait to pull Tenir's image, by
-    /// the step's changelog entry and id: the step's time to apply runs
-    /// from then at the earliest, so the time it waited for the user's pull
-    /// Secret does not count. A cache that a restart empties, which only
-    /// gives back the time from the step's merge.
+    /// When this keeper last saw a step's pod wait to pull Tenir's image for
+    /// a cause a pull Secret answers, by the step's changelog entry and id:
+    /// the step's time to apply runs from then at the earliest, so the time
+    /// it waited for the user's pull Secret does not count. A cache that a
+    /// restart empties, which only gives back the time from the step's
+    /// merge: during a wait nothing is lost, since the wait is seen again on
+    /// the next tick, but a keeper restarted soon after a wait ended counts
+    /// from the merge again, and a step whose pods still roll then can be
+    /// late on its first tick.
     pull_waited: Mutex<BTreeMap<(Id, String), Timestamp>>,
     pub checker: C,
     pub inputs: Inputs,
@@ -4283,8 +4287,10 @@ where
     }
 
     /// The step under way's pull check, where a pod of the step waits to
-    /// pull Tenir's image: its record. The keeper keeps when it saw it,
-    /// so that the step's time to apply runs from then at the earliest.
+    /// pull Tenir's image: its record, `Unknown` while a pull Secret answers
+    /// the cause and `Failed` for any other. For the Secret, the keeper
+    /// keeps when it saw the wait, so that the step's time to apply runs
+    /// from then at the earliest; for another cause, the time runs.
     async fn pull_waiting(&self, component: &Component, change: &InChange) -> Option<CheckRecord> {
         let pack = self.packs.get(component.pack.as_str())?;
         let step = execute::phase_steps(pack, change.phase, &component.version)
@@ -4294,7 +4300,9 @@ where
             .checker
             .step_pull_wait(&self.cluster, component, pack, step)
             .await?;
-        if let Ok(mut waited) = self.pull_waited.lock() {
+        if wait.result != CheckResult::Failed
+            && let Ok(mut waited) = self.pull_waited.lock()
+        {
             waited.insert((change.entry.clone(), change.step.to_string()), now());
         }
         Some(wait)
@@ -4625,19 +4633,33 @@ where
             // when its change reached main.
             let why = applied.message.unwrap_or_else(|| "not applied yet".into());
             // A pod of the step that waits to pull Tenir's image under the
-            // charter's pull Secret keeps the step from being applied: the
-            // step waits until the pull succeeds, says why, and its time to
-            // apply does not run meanwhile (design 19.6).
-            if !pausing && let Some(wait) = self.pull_waiting(component, &change).await {
+            // charter's pull Secret keeps the step from being applied, and
+            // is said first, the engine's words after it. While the registry
+            // refuses the caller (or the cause is not known yet), the step
+            // waits until the pull succeeds and its time to apply does not
+            // run (design 19.6); for any other cause, the time runs.
+            let wait = if pausing {
+                None
+            } else {
+                self.pull_waiting(component, &change).await
+            };
+            let said = match &wait {
+                Some(w) => format!("{}: {}; the GitOps engine: {why}", w.name, w.evidence),
+                None => why.clone(),
+            };
+            if wait
+                .as_ref()
+                .is_some_and(|w| w.result != CheckResult::Failed)
+            {
                 return Ok(Status::Applying {
                     revision: head.0.clone(),
-                    why: format!("{}: {}", wait.name, wait.evidence),
+                    why: said,
                 });
             }
             let Some(since) = self.late(record, &change).await? else {
                 return Ok(Status::Applying {
                     revision: head.0.clone(),
-                    why,
+                    why: said,
                 });
             };
             checks.push(CheckRecord {
