@@ -2310,6 +2310,54 @@ else
   [[ "$(real_state '.unmatched')" -eq "${refused_sent}" ]] ||
     fail "real driver: $(real_state '.unmatched') log lines matched no request, not the ${refused_sent} refused"
 
+  echo "-- real driver: the door's pings close nothing, and no connection to it is left without a stream"
+  # The door pings each connection to a driver every 3 s (design 19.9). Each
+  # of Envoy's workers that asked the driver keeps a connection to it, and
+  # its access-log stream on that connection while the driver serves, so a
+  # connection to a serving driver carries a stream. The real server is left
+  # 20 s with the door up, about six PINGs on each connection; only the
+  # health checks, on their own connection, reach it. Each second Envoy's
+  # readouts must show a connection open and at least as many streams open
+  # as connections; over the wait none made, none closed by the server, no
+  # PING unanswered. The case after the switch shows the other half: once
+  # the driver stops serving and ends its streams, Envoy closes the idle
+  # connections itself at the failed health check, so no connection to a
+  # driver stays without a stream past one check.
+  remote_closed() { stat_of cluster.driver_growth.upstream_cx_destroy_remote; }
+  local_closed() { stat_of cluster.driver_growth.upstream_cx_destroy_local; }
+  goaways() { stat_of cluster.driver_growth.upstream_cx_close_notify; }
+  ping_timeouts() { stat_of cluster.driver_growth.http2.keepalive_timeout; }
+  open_now() { stat_of cluster.driver_growth.upstream_cx_active; }
+  streams_now() { stat_of cluster.driver_growth.upstream_rq_active; }
+  made_so_far() { stat_of cluster.driver_growth.upstream_cx_total; }
+  closed_before=$(remote_closed)
+  timeouts_before=$(ping_timeouts)
+  made_before=$(made_so_far)
+  asked=$(real_state '.checks')
+  echo "real driver: before the idle wait, growth's connections: $(growth_cx)"
+  fewest_open=$(open_now)
+  fewest_spare=$(($(streams_now) - fewest_open))
+  for _ in $(seq 1 20); do
+    sleep 1
+    open=$(open_now)
+    spare=$(($(streams_now) - ${open:-0}))
+    [[ "${open:-0}" -lt "${fewest_open:-0}" ]] && fewest_open=${open:-0}
+    [[ "${spare}" -lt "${fewest_spare}" ]] && fewest_spare=${spare}
+  done
+  made=$(($(made_so_far) - ${made_before:-0}))
+  closed=$(($(remote_closed) - ${closed_before:-0}))
+  echo "real driver: after 20 s idle, growth's connections: $(growth_cx)"
+  echo "real driver: through the 20 s, at least ${fewest_open:-0} connection(s) open, never fewer streams open than" \
+    "connections (fewest streams beyond them: ${fewest_spare}); ${made} made, ${closed} closed by the server," \
+    "ping timeouts ${timeouts_before:-0} -> $(ping_timeouts)"
+  [[ "$(real_state '.checks')" == "${asked}" ]] || fail "real driver: the idle wait was not idle"
+  [[ "${fewest_open:-0}" -ge 1 ]] || fail "real driver: no connection to the real driver was open through the wait"
+  [[ "${fewest_spare}" -ge 0 ]] ||
+    fail "real driver: fewer streams than connections at a reading: a connection to the serving driver had no stream, and this case does not check its pings"
+  [[ "${made}" -eq 0 ]] || fail "real driver: ${made} new connection(s) made during the idle wait"
+  [[ "${closed}" -eq 0 ]] || fail "real driver: the real server closed ${closed} connection(s) the door pinged"
+  [[ "$(ping_timeouts)" == "${timeouts_before}" ]] || fail "real driver: a ping to the real server went unanswered"
+
   echo "-- real driver: a refusal of the driver's with Retry-After reaches the caller"
   # Substrate answers UNAVAILABLE to every try of a find: the server's own
   # refusal of a passing condition, 503 with Retry-After (Answer::TryLater).
@@ -2345,12 +2393,33 @@ else
   # streams: Envoy counts them among the streams open.
   echo "real driver: growth's connections while it serves: $(growth_cx)"
   streams_serving=$(stat_of cluster.driver_growth.upstream_rq_active)
+  open_serving=$(open_now)
+  local_before=$(local_closed)
+  remote_before=$(remote_closed)
+  goaways_before=$(goaways)
   [[ "${streams_serving:-0}" -ge 1 ]] ||
     fail "real driver: Envoy counts ${streams_serving:-0} stream(s) open to the serving driver, not its access-log stream"
   stopped_at=$(now_ms)
   echo stop >"${work}/switch-growth"
   wait_growth unhealthy 5 || fail "real driver: 127.0.0.3 is still healthy 5 s after the server stopped serving"
   echo "real driver: unhealthy $(($(now_ms) - stopped_at)) ms after the switch; log streams ended: $(real_state '.streams_ended')"
+  # The driver ended its log streams, and Envoy 1.39.5 drains a host's
+  # connections when its health check fails (ClusterManagerImpl::
+  # onHostHealthFailure, DrainExistingConnections): it closes the idle ones
+  # itself, the server closes none and sends no GOAWAY.
+  closed_at=""
+  for _ in $(seq 1 50); do
+    [[ "$(open_now)" -eq 0 ]] && { closed_at=$(($(now_ms) - stopped_at)); break; }
+    sleep 0.1
+  done
+  echo "real driver: after it stepped down, growth's connections: $(growth_cx); the door closed" \
+    "$(($(local_closed) - ${local_before:-0})) of the ${open_serving:-0} open ${closed_at:+within ${closed_at} ms of the switch}," \
+    "the server $(($(remote_closed) - ${remote_before:-0})), by GOAWAY $(($(goaways) - ${goaways_before:-0}))"
+  [[ -n "${closed_at}" ]] || fail "real driver: a connection to the stepped-down driver stayed open, with no stream: its pings are not checked"
+  [[ "$(($(local_closed) - ${local_before:-0}))" -eq "${open_serving:-0}" ]] ||
+    fail "real driver: the door did not close the connections to the stepped-down driver itself"
+  [[ "$(remote_closed)" == "${remote_before}" && "$(goaways)" == "${goaways_before}" ]] ||
+    fail "real driver: the stepped-down driver closed a connection the door held"
   wait_state '.serving == false' 2 || fail "real driver: the server still says it serves"
   asked=$(real_state '.checks')
   before=$(routed)
@@ -2361,58 +2430,6 @@ else
   [[ "$(real_state '.checks')" == "${asked}" ]] || fail "real driver: a question reached the stopped server"
   [[ "$(real_state '.streams_ended')" -ge 1 ]] || fail "real driver: the access log's stream was not ended at the stop"
 
-  echo "-- real driver: the door's pings on a connection with no stream close nothing"
-  # Design 19.9: a driver accepts the door's PING every 3 s on a connection
-  # with no stream. A replica that does not lead is that case: once it
-  # stepped down it ended the access-log streams it held (above), no
-  # question reaches it, and the door keeps its connections to it, which
-  # now carry no stream. The real server is left 20 s with the door up,
-  # about six PINGs on each connection; only the health checks, on their
-  # own connection, reach it. Each second Envoy's readouts must show at
-  # least one connection open and no stream open, and over the wait no
-  # stream begun, no connection made and none closed by the server: so
-  # every connection open through the wait had no stream through it.
-  # A log line of the request just refused may still be on its way, as
-  # Envoy flushes the access log every second: the wait starts after it.
-  sleep 2
-  remote_closed() { stat_of cluster.driver_growth.upstream_cx_destroy_remote; }
-  ping_timeouts() { stat_of cluster.driver_growth.http2.keepalive_timeout; }
-  open_now() { stat_of cluster.driver_growth.upstream_cx_active; }
-  streams_now() { stat_of cluster.driver_growth.upstream_rq_active; }
-  made_so_far() { stat_of cluster.driver_growth.upstream_cx_total; }
-  begun_so_far() { stat_of cluster.driver_growth.upstream_rq_total; }
-  closed_before=$(remote_closed)
-  timeouts_before=$(ping_timeouts)
-  made_before=$(made_so_far)
-  begun_before=$(begun_so_far)
-  asked=$(real_state '.checks')
-  echo "real driver: before the wait with no stream, growth's connections: $(growth_cx)"
-  fewest_open=$(open_now)
-  most_streams=$(streams_now)
-  readings=0
-  for _ in $(seq 1 20); do
-    sleep 1
-    open=$(open_now)
-    streams=$(streams_now)
-    readings=$((readings + 1))
-    [[ "${open:-0}" -lt "${fewest_open:-0}" ]] && fewest_open=${open:-0}
-    [[ "${streams:-0}" -gt "${most_streams:-0}" ]] && most_streams=${streams:-0}
-  done
-  begun=$(($(begun_so_far) - ${begun_before:-0}))
-  made=$(($(made_so_far) - ${made_before:-0}))
-  closed=$(($(remote_closed) - ${closed_before:-0}))
-  echo "real driver: after 20 s, growth's connections: $(growth_cx)"
-  echo "real driver: through the 20 s after it stepped down, at least ${fewest_open:-0} connection(s) to the real driver" \
-    "stayed open with no stream on any: at most ${most_streams:-0} stream(s) open at ${readings} readings, ${begun} begun," \
-    "${made} connection(s) made, ${closed} closed by the server, ping timeouts ${timeouts_before:-0} -> $(ping_timeouts)"
-  [[ "$(real_state '.checks')" == "${asked}" ]] || fail "real driver: the wait with no stream was not idle"
-  [[ "${fewest_open:-0}" -ge 1 ]] ||
-    fail "real driver: no connection to the real driver was open through the wait, so none was pinged with no stream"
-  [[ "${most_streams:-0}" -eq 0 && "${begun}" -eq 0 ]] ||
-    fail "real driver: a connection carried a stream during the wait (${most_streams:-0} open at most, ${begun} begun), so the case shows no connection with none"
-  [[ "${made}" -eq 0 ]] || fail "real driver: ${made} new connection(s) made during the wait"
-  [[ "${closed}" -eq 0 ]] || fail "real driver: the real server closed ${closed} connection(s) the door pinged with no stream"
-  [[ "$(ping_timeouts)" == "${timeouts_before}" ]] || fail "real driver: a ping to the real server went unanswered"
   cp "${real}/state.json" "${real}/state-at-the-end.json"
   echo "real driver: its state at the end: $(cat "${real}/state-at-the-end.json")"
 fi
