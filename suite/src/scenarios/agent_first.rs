@@ -2,9 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The first real answer from an agent: an accepted agent, the notes sample,
-//! is placed on a platform Tenir builds from a record that holds it, with
-//! nothing done by hand, and callers in the cluster reach it through the door
-//! on a real Agent Substrate.
+//! is placed on a platform Tenir builds from a record that holds it, and
+//! callers in the cluster reach it through the door on a real Agent
+//! Substrate. Nothing is done by hand on the platform, but the suite does
+//! three things a real platform does not: the record is seeded with the
+//! agent already accepted, so it passes no gate and runs no trial; the
+//! agent's image is pulled from the suite's kind registry, over plain HTTP,
+//! by an address the suite writes into the record; and Tenir's image is
+//! loaded into the nodes rather than pulled (see the last paragraph).
 //!
 //! The record holds a charter that lets growth run agents and lets the pods
 //! of `agent-callers` call them, and `growth/notes`, accepted, with no trial
@@ -37,8 +42,20 @@
 //! platform names it. The suite runs the keeper in its own process, so the
 //! platform has no `tenir` component, and names the image of the release the
 //! `tenir` pack pins: the suite loads this checkout's image into the nodes
-//! under that name before the build, as a release of this checkout would
-//! publish it.
+//! under that tag before the build. So the answer holds for a release that
+//! carries this checkout, not for the release of that tag as published:
+//! 0.8.2's key relay asks the API server for the key set as
+//! `application/json`, which the API server refuses with 406 (suite run
+//! 48732380241), and its door then has no keys.
+//!
+//! The keeper's checks of the platform run the keeper's own code, but some
+//! of what they read goes through the suite's port-forwards rather than the
+//! network from the keeper's namespace: the door's status port (door/routes)
+//! and the issuer's keys (issuer-keys, by the suite's own HTTPS client), and
+//! Agent Substrate's API for the read of the access policies. The scenario's
+//! network tries show a pod of `tenir-system` reaching the door's status
+//! port; the keeper's own fetch of the issuer's keys from there is not
+//! shown.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -367,9 +384,11 @@ struct Answer {
     body: String,
 }
 
-/// A caller pod in `agent-callers`.
+/// A caller pod in `agent-callers`, or a pod that tries the network from
+/// another namespace.
 struct Caller<'a> {
     cluster: &'a Cluster,
+    namespace: &'static str,
     pod: &'static str,
 }
 
@@ -377,7 +396,16 @@ impl Caller<'_> {
     /// Runs a script in the pod and gives what it printed.
     fn sh(&self, script: &str) -> anyhow::Result<String> {
         self.cluster.kubectl(&[
-            "-n", CALLERS, "exec", self.pod, "-c", "caller", "--", "sh", "-c", script,
+            "-n",
+            self.namespace,
+            "exec",
+            self.pod,
+            "-c",
+            "caller",
+            "--",
+            "sh",
+            "-c",
+            script,
         ])
     }
 
@@ -539,7 +567,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         .unwrap_or_default()
         .to_owned();
     trace.say(format!(
-        "A1: the sample's image runs as user {user:?}, exposes {}, and keeps {}",
+        "the sample's image config names user {user:?}, exposes {}, and keeps {}",
         config["config"]["ExposedPorts"], config["config"]["Volumes"]
     ));
     ensure!(
@@ -562,7 +590,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let pulled = notes.replacen(&crate::images::registry(), &in_cluster_registry()?, 1);
     ensure!(pulled != notes, "{notes} is not in the suite's registry");
     trace.say(format!(
-        "the record names the sample's image as the cluster reaches it: {pulled}"
+        "the record names the sample's image as the cluster reaches it, an address the suite writes into the record, pulled over plain HTTP: {pulled}"
     ));
     let mut files = common::agent_first_files()?;
     let workload = "workloads/growth/notes/workload.yaml".to_owned();
@@ -622,6 +650,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         Some(ONE_STATUS),
     )
     .await?;
+    // The moment the keeper went idle: what a caller who acts on it meets is
+    // timed from here.
+    let idle = Instant::now();
     for title in &opened {
         trace.say(format!("the keeper opened: {title}"));
     }
@@ -698,10 +729,28 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // suite run 48744800991 neither door pod held them 38 s after the
     // placement merged. The checks are asked again every 10 s, for at most
     // ONE_STATUS, each failing round kept; every check must pass.
+    // How long after the keeper went idle every door pod held the routes:
+    // the first round whose door/routes check passed, and the last before
+    // it that failed (review finding 2: the keeper does not wait for them).
     let asked = Instant::now();
     let mut rounds = String::new();
+    let mut routes_failed_at: Option<f64> = None;
+    let mut routes_held_at: Option<f64> = None;
     let (checks, lines) = loop {
         let checks = keeper.checker.platform(&head, &lab(), &keeper.packs).await;
+        let at = idle.elapsed().as_secs_f64();
+        let routes: Vec<&CheckResult> = checks
+            .iter()
+            .filter(|c| c.name == "door/routes")
+            .map(|c| &c.result)
+            .collect();
+        if routes_held_at.is_none() {
+            if !routes.is_empty() && routes.iter().all(|r| **r == CheckResult::Passed) {
+                routes_held_at = Some(at);
+            } else {
+                routes_failed_at = Some(at);
+            }
+        }
         let lines: Vec<String> = checks
             .iter()
             .map(|c| format!("{} {:?}: {}", c.name, c.result, c.evidence))
@@ -735,6 +784,23 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     if !rounds.is_empty() {
         trace.write("keeper/platform-checks-before.txt", &rounds);
     }
+    let routes_line = match (routes_held_at, routes_failed_at) {
+        (Some(held), Some(failed)) => format!(
+            "the door's routes after the keeper went idle: door/routes failed at {failed:.0} s and passed at {held:.0} s (asked every 10 s, the runner's clock), so every door pod held the new routes between {failed:.0} and {held:.0} s after the keeper went idle; the keeper does not wait for them (review finding 2)"
+        ),
+        (Some(held), None) => format!(
+            "the door's routes after the keeper went idle: door/routes passed at its first asking, {held:.0} s after the keeper went idle (the runner's clock)"
+        ),
+        (None, _) => format!(
+            "the door's routes after the keeper went idle: door/routes had not passed {:.0} s after the keeper went idle",
+            idle.elapsed().as_secs_f64()
+        ),
+    };
+    trace.write(
+        "keeper/routes-after-idle.txt",
+        &(routes_line.clone() + "\n"),
+    );
+    trace.say(routes_line);
     trace.write("keeper/platform-checks.txt", &(lines.join("\n") + "\n"));
     for line in &lines {
         trace.say(format!("platform check {line}"));
@@ -762,7 +828,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             "P4: the keeper did not look at {wanted}"
         );
     }
-    trace.say("P4: the router's argument as its pods run it, a viewer's read of the access policies, the issuer's path and the trust bundle's writer, each passed as the keeper's checks read them on this cluster");
+    trace.say("P4: passed, by the keeper's own code against the cluster's API: the router's argument as its pods run it (router-identities) and the trust bundle's writer (egress-trust); by the keeper's own code with its own token, through the suite's port-forward to Agent Substrate's API: a viewer's read of the access policies (access-policies); through the suite's port-forwards: the issuer's keys, fetched by the suite's own HTTPS client verified by the servicedns trust bundle (issuer-keys), and each door pod's status port (door/routes). The network path from the keeper's own namespace to the issuer is not shown; to the door's status port, only by the network tries below");
 
     // The session driver: two replicas, one leading, admitted and given
     // their certificates.
@@ -775,14 +841,17 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     ));
     let a = Caller {
         cluster,
+        namespace: CALLERS,
         pod: "caller-a",
     };
     let b = Caller {
         cluster,
+        namespace: CALLERS,
         pod: "caller-b",
     };
     let stranger = Caller {
         cluster,
+        namespace: CALLERS,
         pod: "stranger",
     };
     let api = Api::default();
@@ -839,8 +908,61 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         "caller-a: two answers (201 to the write, 200 to the read), one actor {}, and the second call read what the first wrote",
         one[0]
     ));
+    // A1, from the actor itself: the user it runs as, its kept directory's
+    // owner and mode, and the id its process chose at start, asked twice in
+    // caller-a's session.
+    let mut answered = Vec::new();
+    for n in ["first", "second"] {
+        let (said, _) = calls.make(
+            &format!("caller-a asks the actor what it runs as, the {n} time"),
+            &a,
+            "GET",
+            &format!("{base}/process"),
+            None,
+            true,
+        )?;
+        ensure!(
+            said.status == 200,
+            "caller-a's /process: {} {}",
+            said.status,
+            said.body
+        );
+        let process: Value = serde_json::from_str(said.body.trim())
+            .with_context(|| format!("/process answered {:?}", said.body))?;
+        answered.push(process);
+    }
+    let (p1, p2) = (&answered[0], &answered[1]);
+    ensure!(
+        p1["uid"] == 10001 && p1["gid"] == 10001,
+        "A1: the actor runs as uid {} gid {}, not 10001",
+        p1["uid"],
+        p1["gid"]
+    );
+    ensure!(
+        p1["dir"]["path"] == "/data" && p1["dir"]["writable"] == true,
+        "A1: the actor cannot write its kept directory: {}",
+        p1["dir"]
+    );
+    ensure!(
+        p1["process"].as_str().is_some_and(|id| id.len() == 32) && p1["process"] == p2["process"],
+        "caller-a's two calls reached two processes: {} and {}",
+        p1["process"],
+        p2["process"]
+    );
+    let after_process = actors(cluster, &api, trace, "after caller-a's /process calls").await?;
+    ensure!(
+        after_process == one,
+        "caller-a's /process calls reached another actor: {after_process:?}, before {one:?}"
+    );
     trace.say(format!(
-        "A1: notes, running as user {user}, bound port 80 (it answered both calls) and wrote its kept directory /data (the note came back)"
+        "A1: the actor answered, on /process through the door, twice in caller-a's session: uid {} gid {}, its kept directory {} owned by {}:{} mode {} and writable by it, and process {} both times (one process); it bound port 80 and its note came back from /data (the image config names user {user})",
+        p1["uid"],
+        p1["gid"],
+        p1["dir"]["path"],
+        p1["dir"]["uid"],
+        p1["dir"]["gid"],
+        p1["dir"]["mode"],
+        p1["process"],
     ));
     trace.say(format!(
         "times: first call {:.3} s ({first_all:.1} s with its tries), second call {:.3} s (the runner's)",
@@ -961,7 +1083,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
 
     // The door finds the leader, and what the network plugin does.
     door_readouts(cluster, trace, &client, &leader).await?;
-    network_policies(cluster, trace, &a, &leader)?;
+    network_policies(cluster, trace, &a, &leader, &client)?;
     driver_log(cluster, trace)?;
     pull_secret(cluster, trace, &lines)?;
     Ok(())
@@ -1009,7 +1131,7 @@ fn provide_tenir_image(cluster: &Cluster, trace: &Trace) -> anyhow::Result<Strin
         );
     }
     trace.say(format!(
-        "this checkout's image, {built}, is loaded into the nodes as {named}, the image a platform without the tenir component names for the key relay and the driver"
+        "this checkout's image, {built}, is loaded into the nodes under the release's tag {named}, the image a platform without the tenir component names for the key relay and the driver: the key relay and the driver run this checkout, so the answer holds for a release that carries it, not for the published {named}, whose key relay asks for the key set as application/json and is refused 406 (suite run 48732380241)"
     ));
     Ok(named)
 }
@@ -1501,15 +1623,77 @@ async fn door_readouts(
     Ok(())
 }
 
-/// What the cluster's network plugin does with the policies: from a caller
-/// pod, the driver's 9001 and 8080, and as a control the door's status
-/// port, which admits Tenir's namespace alone. Asserted only where the
-/// plugin enforces policies.
+/// A pod in `namespace` with the callers' client and no token, to try the
+/// network from there: restricted pod security, and requests small enough
+/// for a team's runs namespace's quota.
+fn probe_pod<'a>(
+    cluster: &'a Cluster,
+    namespace: &'static str,
+    client: &str,
+) -> anyhow::Result<Caller<'a>> {
+    const POD: &str = "network-probe";
+    let manifest = format!(
+        "apiVersion: v1
+kind: Pod
+metadata: {{ name: {POD}, namespace: {namespace}, labels: {{ app: network-probe }} }}
+spec:
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 1
+  securityContext: {{ runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {{ type: RuntimeDefault }} }}
+  containers:
+  - name: caller
+    image: {client}
+    command: [sleep, \"86400\"]
+    resources: {{ requests: {{ cpu: 10m, memory: 16Mi }}, limits: {{ memory: 32Mi }} }}
+    securityContext: {{ allowPrivilegeEscalation: false, capabilities: {{ drop: [ALL] }} }}
+"
+    );
+    cluster.kubectl_with(&APPLY, Some(manifest.as_bytes()))?;
+    cluster.kubectl(&[
+        "-n",
+        namespace,
+        "wait",
+        "--for=condition=Ready",
+        &format!("pod/{POD}"),
+        "--timeout=3m",
+    ])?;
+    Ok(Caller {
+        cluster,
+        namespace,
+        pod: POD,
+    })
+}
+
+/// What a try of [`Caller::reach`] came to, in words: only a timeout is a
+/// connection a policy dropped; a refused one met a closed port.
+fn tried((rc, status): &(i32, String)) -> String {
+    match rc {
+        0 => format!("reached, HTTP {status}"),
+        28 => "timed out after 5 s (dropped)".to_owned(),
+        7 => "refused (a closed port, not a policy)".to_owned(),
+        other => format!("reached the port, then curl ended with {other} (HTTP {status})"),
+    }
+}
+
+/// What the cluster's network plugin does with the policies, as tried:
+///
+/// - from a pod in `tenir-system`, the keeper's namespace, which the door's
+///   policy admits to its status port 8090: the positive control, which
+///   must reach it;
+/// - from caller-a, in `agent-callers`, which the door's policy admits to
+///   8443 alone: the door's 8090, the driver's 8080 and its 9001;
+/// - from a pod inside `tenir-runs-growth`: the driver's 8080 and 9001,
+///   recorded and not asserted.
+///
+/// A timeout alone counts as blocked. The plugin is taken to enforce when
+/// the control reached 8090 and caller-a's try of it timed out; then
+/// caller-a's tries of the driver must time out too.
 fn network_policies(
     cluster: &Cluster,
     trace: &Trace,
     from: &Caller<'_>,
     leader: &(String, String),
+    client: &str,
 ) -> anyhow::Result<()> {
     let plugins = cluster.kubectl(&[
         "-n",
@@ -1536,26 +1720,89 @@ fn network_policies(
         "-o",
         "jsonpath={.items[0].status.podIP}",
     ])?;
-    let control = from.reach(&format!("http://{}:8090/loaded", host(door_ip.trim())))?;
-    let probes = from.reach(&format!("http://{}:8080/healthz", host(&leader.1)))?;
-    let door_port = from.reach(&format!("https://{}:9001/", host(&leader.1)))?;
-    // curl: 28 is a timeout, 7 a refused connection; anything else reached
-    // the port.
-    let blocked = |(rc, _): &(i32, String)| *rc == 28 || *rc == 7;
-    let enforced = blocked(&control);
-    let said = format!(
-        "network plugin: {plugins} From caller-a: the door's status port 8090 (admits tenir-system alone) {control:?}, the driver's 8080 {probes:?}, its 9001 {door_port:?} (curl's exit code and status; 28 a timeout, 7 refused)"
+    let status = format!("http://{}:8090/loaded", host(door_ip.trim()));
+    let probes = format!("http://{}:8080/healthz", host(&leader.1));
+    let grpc = format!("https://{}:9001/", host(&leader.1));
+    let mut lines = vec![format!("network plugin: {plugins}")];
+
+    let keeper_side = probe_pod(cluster, "tenir-system", client)?;
+    let control = keeper_side.reach(&status)?;
+    lines.push(format!(
+        "from a pod in tenir-system, which the door's policy admits to 8090: the door's status port {}",
+        tried(&control)
+    ));
+    let from_callers = from.reach(&status)?;
+    let to_probes = from.reach(&probes)?;
+    let to_grpc = from.reach(&grpc)?;
+    lines.push(format!(
+        "from caller-a in {CALLERS}, which the door's policy admits to 8443 alone: the door's status port 8090 {}; the driver's 8080 {}; its 9001 {}",
+        tried(&from_callers),
+        tried(&to_probes),
+        tried(&to_grpc)
+    ));
+    // The driver's policy selects its pods and admits pods of tenir-door
+    // alone, on 9001 (crates/tenir-packs/src/render/session_driver.rs), so
+    // a pod of the driver's own namespace is admitted on neither port
+    // (design 19.6: a network policy keeps other pods off 8080).
+    let inside = match probe_pod(cluster, RUNS, client) {
+        Ok(pod) => {
+            let line = format!(
+                "from a pod inside {RUNS}, which the driver's policy does not admit (it admits tenir-door alone, on 9001): the driver's 8080 {}; its 9001 {}",
+                tried(&pod.reach(&probes)?),
+                tried(&pod.reach(&grpc)?)
+            );
+            line
+        }
+        Err(e) => format!("from a pod inside {RUNS}: no pod could be made there: {e:#}"),
+    };
+    lines.push(inside);
+    let _ = cluster.kubectl(&[
+        "delete",
+        "pod",
+        "network-probe",
+        "-n",
+        "tenir-system",
+        "--wait=false",
+        "--ignore-not-found",
+    ]);
+    let _ = cluster.kubectl(&[
+        "delete",
+        "pod",
+        "network-probe",
+        "-n",
+        RUNS,
+        "--wait=false",
+        "--ignore-not-found",
+    ]);
+    trace.write("network-policies.txt", &(lines.join("\n") + "\n"));
+    for line in &lines {
+        trace.say(line);
+    }
+
+    ensure!(
+        control.0 == 0,
+        "the positive control: a pod in tenir-system did not reach the door's status port, which the door's policy admits it to: {}",
+        tried(&control)
     );
-    trace.write("network-policies.txt", &(said.clone() + "\n"));
-    trace.say(said);
-    if enforced {
-        ensure!(
-            blocked(&probes) && blocked(&door_port),
-            "the plugin enforces policies, and a pod that is not the door reached the driver: 8080 {probes:?}, 9001 {door_port:?}"
-        );
-        trace.say("the plugin enforces network policies: a pod that is not the door reaches neither the driver's 9001 nor its 8080");
-    } else {
-        trace.say("the plugin does not enforce network policies here (the control reached the door's status port), so what they keep out is not asserted on this cluster");
+    match from_callers.0 {
+        28 => {
+            ensure!(
+                to_probes.0 == 28 && to_grpc.0 == 28,
+                "the plugin enforces policies, and caller-a was not kept off the driver: 8080 {}, 9001 {}",
+                tried(&to_probes),
+                tried(&to_grpc)
+            );
+            trace.say(format!(
+                "the plugin enforces network policies, as tried: a pod in tenir-system reached the door's status port, and from caller-a in {CALLERS} the same port, the driver's 8080 and its 9001 each timed out"
+            ));
+        }
+        0 => trace.say(format!(
+            "the plugin does not enforce network policies here (caller-a in {CALLERS} reached the door's status port), so what they keep out is not asserted on this cluster"
+        )),
+        _ => anyhow::bail!(
+            "caller-a's try of the door's status port neither reached it nor timed out, so whether the plugin enforces is not known: {}",
+            tried(&from_callers)
+        ),
     }
     Ok(())
 }
