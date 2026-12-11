@@ -1707,3 +1707,73 @@ async fn opens_that_race_for_the_last_places_under_at_once_make_only_those() {
     assert_eq!(r.fake.count("ListActors"), 1, "{:?}", r.fake.calls());
     assert_eq!(standby.sessions(&agent.agent).await.unwrap().len(), 3);
 }
+
+/// S46 a: with the count known and full, a new session is refused after the
+/// one `GetActor` that finds no actor, by [`Driver::find_session`] and by
+/// [`Driver::open_session`] alike, and neither takes the agent's lock: the
+/// test holds it. A session whose actor is there but not whole is no new
+/// session: it is still made whole, under the lock, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_agent_refuses_a_new_session_before_its_lock_and_still_mends_a_half_made_one() {
+    let r = rig().await;
+    let agent = bounded(200, 1);
+    let c = caller("support/nightly-triage");
+    // "a", half made: its actor, without a policy.
+    r.fake
+        .fail("CreateActorEgressPolicy", Code::Unavailable, "no", 3);
+    r.fake.fail("DeleteActor", Code::Unavailable, "no", 3);
+    r.driver
+        .open_session(&agent, &session(&c, "a").ask())
+        .await
+        .unwrap_err();
+    assert_eq!(r.fake.actors(TEAM).len(), 1);
+    // A pass sets the count: one session, the agent's atOnce.
+    let stamp = r.driver.count_stamp();
+    let actors = r.driver.actors().await.unwrap();
+    r.driver.recount(stamp, &actors);
+    r.fake.forget_calls();
+    let held = r.driver.hold_lock(&agent.agent).await;
+    let b = session(&c, "b");
+    let found = r.driver.find_session(&agent, &b.ask()).await.unwrap_err();
+    assert!(
+        matches!(found, OpenError::AtOnce { at_once: 1, .. }),
+        "{found:?}"
+    );
+    let opened = tokio::time::timeout(
+        Duration::from_secs(5),
+        r.driver.open_session(&agent, &b.ask()),
+    )
+    .await
+    .expect("the open waited on the agent's lock")
+    .unwrap_err();
+    assert!(
+        matches!(opened, OpenError::AtOnce { at_once: 1, .. }),
+        "{opened:?}"
+    );
+    assert_eq!(
+        r.fake.calls(),
+        ["GetActor", "GetActor"],
+        "one read each, nothing else"
+    );
+    assert_eq!(
+        r.driver.lock_users(&agent.agent),
+        1,
+        "the test's guard alone"
+    );
+    drop(held);
+    // "a" is not whole: found as not there, and opened whole, not refused.
+    let a = session(&c, "a");
+    assert!(
+        r.driver
+            .find_session(&agent, &a.ask())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mended = r.driver.open_session(&agent, &a.ask()).await.unwrap();
+    assert_eq!(
+        (mended.created, mended.egress),
+        (false, EgressOutcome::Created)
+    );
+    assert_eq!(r.fake.count("CreateActor"), 0);
+}
