@@ -49,9 +49,10 @@
 //!   no pod, is refused, and so is one that lacks `iat` or `exp`.
 //! - **An actor's token** lives at most [`ACTOR_TOKEN_LONGEST_SECONDS`]: the
 //!   egress rule Tenir renders for the door asks Agent Substrate's gateway
-//!   for 900 s ([`tenir_packs::render::door::ACTOR_TOKEN_SECONDS`]), and
-//!   Substrate's tokens carry `iat` and `exp` (`MintActorJwtResponse`). Its
-//!   `nbf` is five minutes before `iat`, so `iat`, not `nbf`, is read.
+//!   for 900 s ([`tenir_record::actor::ACTOR_TOKEN_SECONDS`], which the
+//!   door's render writes), and Substrate's tokens carry `iat` and `exp`
+//!   (`MintActorJwtResponse`). Its `nbf` is five minutes before `iat`, so
+//!   `iat`, not `nbf`, is read.
 
 use std::fmt;
 
@@ -76,8 +77,8 @@ pub const POD_TOKEN_LONGEST_SECONDS: i64 = 3600;
 
 /// The longest life of an actor's token the driver takes, `exp` less `iat`,
 /// in seconds: what the egress rule Tenir renders for the door asks for, the
-/// render's own constant.
-pub const ACTOR_TOKEN_LONGEST_SECONDS: i64 = tenir_packs::render::door::ACTOR_TOKEN_SECONDS as i64;
+/// render's own constant, [`tenir_record::actor::ACTOR_TOKEN_SECONDS`].
+pub const ACTOR_TOKEN_LONGEST_SECONDS: i64 = tenir_record::actor::ACTOR_TOKEN_SECONDS as i64;
 
 /// Which issuer's verified claims the door handed over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

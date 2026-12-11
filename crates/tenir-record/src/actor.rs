@@ -25,6 +25,12 @@ pub const SEPARATOR: &str = "--";
 /// their tasks, gateways and workspaces there.
 pub const TRIAL_ATESPACE: &str = "tenir-trial";
 
+/// How long a lifetime, in seconds, the token Agent Substrate's egress mints
+/// for an actor that calls the door asks for: the door's render writes it in
+/// the egress rule, and the session driver refuses an actor's token that
+/// lives longer. One constant for both (register S46 d).
+pub const ACTOR_TOKEN_SECONDS: u32 = 900;
+
 /// The atespace where the keeper's canary task runs: Agent Substrate's own
 /// `default`.
 pub const CANARY_ATESPACE: &str = "default";
