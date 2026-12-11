@@ -680,13 +680,47 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // The keeper's checks: each step's, from the changelog, and the
     // platform's as it looks at it now.
     keeper_checks(trace, &head);
-    let checks = keeper.checker.platform(&head, &lab(), &keeper.packs).await;
-    let mut lines = Vec::new();
-    for check in &checks {
-        lines.push(format!(
-            "{} {:?}: {}",
-            check.name, check.result, check.evidence
+    // The door takes up the agent's routes when the kubelet has carried the
+    // changed ConfigMap into its pods and Envoy has reloaded its files: in
+    // suite run 48744800991 neither door pod held them 38 s after the
+    // placement merged. The checks are asked again every 10 s, for at most
+    // ONE_STATUS, each failing round kept; every check must pass.
+    let asked = Instant::now();
+    let mut rounds = String::new();
+    let (checks, lines) = loop {
+        let checks = keeper.checker.platform(&head, &lab(), &keeper.packs).await;
+        let lines: Vec<String> = checks
+            .iter()
+            .map(|c| format!("{} {:?}: {}", c.name, c.result, c.evidence))
+            .collect();
+        let passed = checks.iter().all(|c| c.result == CheckResult::Passed);
+        if passed || asked.elapsed() > ONE_STATUS {
+            break (checks, lines);
+        }
+        rounds.push_str(&format!(
+            "-- {:.0} s after the keeper went idle, not all passed:\n{}\n",
+            asked.elapsed().as_secs_f64(),
+            lines
+                .iter()
+                .zip(&checks)
+                .filter(|(_, c)| c.result != CheckResult::Passed)
+                .map(|(l, _)| l.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
         ));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    };
+    trace.say(format!(
+        "the keeper's platform checks, asked from the moment the keeper went idle: {} in {:.0} s",
+        if checks.iter().all(|c| c.result == CheckResult::Passed) {
+            "all passed"
+        } else {
+            "not all passed"
+        },
+        asked.elapsed().as_secs_f64()
+    ));
+    if !rounds.is_empty() {
+        trace.write("keeper/platform-checks-before.txt", &rounds);
     }
     trace.write("keeper/platform-checks.txt", &(lines.join("\n") + "\n"));
     for line in &lines {
