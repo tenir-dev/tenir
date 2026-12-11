@@ -48,8 +48,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, ensure};
 use serde_json::Value;
+use std::sync::Arc;
 use tempfile::TempDir;
-use tenir_cluster::Reader;
+
+use tenir_cluster::{Reader, Scope};
+use tenir_keeper::trial::{ClusterTrials, TrialSettings};
 use tenir_record::agent::AgentFile;
 use tenir_record::changelog::CheckResult;
 
@@ -578,7 +581,24 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // The keeper builds and places, with nothing done by hand; ops approve
     // what waits for them.
     let reader: &'static Reader = Box::leak(Box::new(cluster.keeper_reader().await?));
-    let (keeper, bare, dir) = common::keeper(cluster, reader, record, inputs)?;
+    let keeper_image = inputs.keeper_image.clone();
+    let (mut keeper, bare, dir) = common::keeper(cluster, reader, record, inputs)?;
+    // The keeper places workloads only with its trials, as it runs in the
+    // cluster (crates/tenir/src/cmd/keeper.rs): without them it never
+    // places anything (suite run 48738340341 built the platform and stood
+    // idle). An agent's image is run as it is, never wrapped, and this
+    // platform has no AX; the settings are a task scenario's.
+    let mut trial = TrialSettings::new(keeper_image, "http://ax-server.ax-system.svc:8080");
+    trial.job_endpoints = vec![
+        format!("{}=http://kind-registry:5000", crate::images::registry())
+            .parse()
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+    ];
+    keeper.trials = Some(Arc::new(ClusterTrials {
+        reader: reader.clone(),
+        writer: cluster.keeper_writer(Scope::tenir()).await?,
+        settings: trial,
+    }));
     *trace.record.lock().unwrap_or_else(|p| p.into_inner()) = Some((bare.clone(), dir));
     let build = Instant::now();
     let opened = drive_watched(
@@ -591,6 +611,16 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     .await?;
     for title in &opened {
         trace.say(format!("the keeper opened: {title}"));
+    }
+    if !opened.iter().any(|t| t == "Place growth/notes on lab") {
+        let said: Vec<String> = keeper
+            .agents_said()
+            .iter()
+            .map(|(w, why)| format!("{w}: {why}"))
+            .collect();
+        anyhow::bail!(
+            "the keeper went idle and opened no change that places notes; what it says of each agent: {said:?}"
+        );
     }
     rolled_out(cluster, DOOR, "door")?;
     rolled_out(cluster, RUNS, "session-driver")?;
