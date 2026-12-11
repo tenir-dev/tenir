@@ -76,6 +76,13 @@ use ate::control_client::ControlClient;
 /// The one egress policy that an actor has is named `default`.
 pub const EGRESS_POLICY: &str = "default";
 
+/// The global access policy and an atespace's are singletons named
+/// `default`: Agent Substrate v1.0.1's API refuses a read of either with any
+/// other name, an empty one included (`name: Required value`), and the
+/// access Job that Tenir renders writes them under that name
+/// (`packs/agent-substrate/templates/access-policy.yaml`).
+pub const ACCESS_POLICY: &str = "default";
+
 /// What went wrong with a call. The variants are the answers that callers
 /// act on; the text says which call, and carries Substrate's own message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -981,7 +988,7 @@ impl Control {
         self.call("GetAtespaceAccessPolicy", self.limits.call, |mut c| {
             let request = ate::GetAtespaceAccessPolicyRequest {
                 atespace: Some(object("", atespace)),
-                name: "default".to_owned(),
+                name: ACCESS_POLICY.to_owned(),
             };
             async move { c.get_atespace_access_policy(request).await }
         })
@@ -993,8 +1000,10 @@ impl Control {
             "GetGlobalAccessPolicy",
             self.limits.call,
             |mut c| async move {
-                c.get_global_access_policy(ate::GetGlobalAccessPolicyRequest::default())
-                    .await
+                c.get_global_access_policy(ate::GetGlobalAccessPolicyRequest {
+                    name: ACCESS_POLICY.to_owned(),
+                })
+                .await
             },
         )
         .await

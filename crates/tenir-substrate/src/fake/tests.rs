@@ -1124,3 +1124,39 @@ async fn calls_in_the_server_at_once_are_counted() {
     assert_eq!(r.fake.in_server("GetActor"), 0);
     assert_eq!(r.fake.most_at_once("ListActors"), 0);
 }
+
+/// Suite run 48688791646: the real API refused the keeper's read of the
+/// global access policy, which named no policy, and the stand-in served it.
+#[tokio::test]
+async fn seen_a_policy_read_that_names_no_policy_is_refused_and_the_clients_read_names_default() {
+    let r = rig().await;
+    r.fake.set_global_policy(&[(
+        "roles/viewer",
+        &["system:serviceaccount:tenir-system:keeper"],
+    )]);
+    let mut raw = ate::control_client::ControlClient::connect(r._serving.uri.clone())
+        .await
+        .unwrap();
+    let refused = raw
+        .get_global_access_policy(ate::GetGlobalAccessPolicyRequest::default())
+        .await
+        .unwrap_err();
+    assert!(
+        refused.message().contains("name: Required value"),
+        "{refused:?}"
+    );
+    let refused = raw
+        .get_atespace_access_policy(ate::GetAtespaceAccessPolicyRequest {
+            atespace: Some(crate::control::object("", A)),
+            name: String::new(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        refused.message().contains("name: Required value"),
+        "{refused:?}"
+    );
+
+    let global = r.control.get_global_access_policy().await.unwrap();
+    assert_eq!(global.bindings[0].role, "roles/viewer");
+}
