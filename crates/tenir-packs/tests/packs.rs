@@ -556,11 +556,14 @@ fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity()
     assert_eq!(probe["path"], door::READY_PATH);
     assert_eq!(probe["port"], u64::from(door::READY_PORT));
     assert!(relay.get("readinessProbe").is_none());
-    // The pack proves its steps with every check it has: ready, the routes
-    // held, and both issuers' keys.
+    // The pack proves its steps with every check it has: the pull Secret
+    // that the user makes, ready, the routes held, and both issuers' keys.
     let pack = packs.get("door").unwrap();
     let ids: Vec<&str> = pack.checks.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(ids, ["ready", "routes", "pod-keys", "actor-keys"]);
+    assert_eq!(
+        ids,
+        ["pull-secret", "ready", "routes", "pod-keys", "actor-keys"]
+    );
     for step in pack.steps.install.iter().chain(&pack.steps.upgrade) {
         assert_eq!(
             step.checks.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
