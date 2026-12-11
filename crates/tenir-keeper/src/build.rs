@@ -268,10 +268,11 @@ where
             .filter(|(_, dir)| crate::materialise::accepts_agent(dir))
             .map(|(w, _)| &w.team)
             .collect();
+        // Argo CD and Tenir, as `tenir install` applied them, run already:
+        // the build holds them, and their pods' requests are the nodes'.
         let there: Vec<&str> = platform
             .components
             .iter()
-            .filter(|c| !built.iter().any(|p| p.component.name == c.name))
             .map(|c| c.pack.as_str())
             .collect();
         let finding = tenir_packs::planned_room(

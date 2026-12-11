@@ -170,7 +170,7 @@ pub fn agents_parts<'a>(
         .map(|team| {
             pods(
                 u128::from(REPLICAS),
-                format!("{team}'s session driver"),
+                format!("the session driver of team {team}"),
                 u128::from(CPU_M),
                 u128::from(MEMORY_MI),
             )

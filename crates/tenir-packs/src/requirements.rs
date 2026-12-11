@@ -1692,4 +1692,49 @@ mod tests {
         assert_eq!(unnamed, Status::Unknown);
         assert!(why.contains("--snapshot-setting"), "{why}");
     }
+
+    /// The suite's case, `agent-first` on one node of 4 CPUs, of which kind's
+    /// own pods request about 950m: Agent Substrate's room alone fits, and
+    /// the build that also installs the worker pool of five workers of
+    /// 500m and 512Mi, the door and growth's session driver does not.
+    /// Argo CD and Tenir run already.
+    #[test]
+    fn a_plan_s_room_counts_the_pool_as_planned_the_door_and_each_team_s_driver() {
+        let packs = release();
+        let pool = PoolSize {
+            replicas: 5,
+            cpu: tenir_record::values::Quantity::parse("500m").unwrap(),
+            memory: tenir_record::values::Quantity::parse("512Mi").unwrap(),
+            estimated: false,
+        };
+        let growth = Name::new("growth").unwrap();
+        let beside = crate::sizing::agents_parts([&growth]);
+        let built: Vec<&Pack> = packs
+            .iter()
+            .filter(|p| ["agent-substrate", "argo-cd", "tenir"].contains(&p.name.as_str()))
+            .collect();
+        let judged = |free| {
+            planned_room(
+                built.iter().copied(),
+                &["argo-cd", "tenir"],
+                &pool,
+                &beside,
+                &free,
+            )
+        };
+        let short = judged(free(3_050, 8 << 10));
+        assert_eq!(short.status, Status::NotMet);
+        assert_eq!(
+            short.reason,
+            "only 3050m CPU and 8.0 GiB are free, the platform needs 5230m CPU and 4.8 GiB \
+             besides tenir, which is there already: 2310m CPU and 1.8 GiB for agent-substrate, \
+             2500m CPU and 2.5 GiB for the worker pool, 5 workers of 500m CPU and 512 MiB, as \
+             the plan sizes it, 220m CPU and 320 MiB for the door, 2 pods of 110m and 160Mi, \
+             and 200m CPU and 256 MiB for the session driver of team growth, 2 pods of 100m \
+             and 128Mi"
+        );
+        assert_eq!(judged(free(5_230, 8 << 10)).status, Status::Met);
+        // No team with an agent: neither the door nor a driver.
+        assert!(crate::sizing::agents_parts([]).is_empty());
+    }
 }

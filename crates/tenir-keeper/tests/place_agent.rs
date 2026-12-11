@@ -1700,3 +1700,97 @@ async fn a_platform_with_tasks_only_reads_neither_the_door_nor_a_driver() {
     );
     assert!(keeper.agents_said().is_empty());
 }
+
+/// A checker that asks nothing but the nodes' room, which it gives as one
+/// node whose free CPU and memory a test sets.
+struct Room {
+    free_cpu_millis: u128,
+    free_memory_mib: u128,
+}
+
+impl tenir_keeper::execute::Checker for Room {
+    async fn check(
+        &self,
+        _: &Name,
+        _: &tenir_record::platform::Component,
+        _: &tenir_packs::model::Pack,
+        _: &tenir_packs::model::Step,
+    ) -> Vec<tenir_record::changelog::CheckRecord> {
+        Vec::new()
+    }
+
+    async fn capacity(&self) -> Option<tenir_packs::requirements::Capacity> {
+        Some(tenir_packs::requirements::Capacity {
+            // What a kind node's own pods request, as on the suite's.
+            allocatable_cpu_millis: self.free_cpu_millis + 950,
+            allocatable_memory_bytes: (self.free_memory_mib + 512) << 20,
+            requested_cpu_millis: 950,
+            requested_memory_bytes: 512 << 20,
+            taking_pods: 1,
+            held_back: Vec::new(),
+        })
+    }
+}
+
+/// The fixture before its first build: Argo CD and Tenir alone, as
+/// `tenir install` applied them, and its three agents accepted.
+fn before_the_build() -> Snapshot {
+    let record = fixture();
+    let mut platform = record.platforms[&lab()].clone();
+    platform
+        .components
+        .retain(|c| ["argo-cd", "tenir"].contains(&c.pack.as_str()));
+    platform.agents.clear();
+    platform.workloads.clear();
+    let files =
+        tenir_keeper::execute::platform_files(&record, &lab(), &packs(), &platform).unwrap();
+    with(&record, &files)
+}
+
+async fn first_tick(room: Room) -> (TempDir, Status) {
+    let record = before_the_build();
+    assert!(tenir_charter::build::empty(record.platforms.get(&lab())));
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper(host(&dir, &record)).with(tenir_keeper::NoEngine, room, inputs());
+    let status = keeper.tick().await;
+    (dir, status)
+}
+
+#[tokio::test]
+async fn a_build_does_not_open_on_a_cluster_with_room_for_agent_substrate_and_not_for_the_pool() {
+    // 3 CPU free: Agent Substrate's 2310m fits, its worker pool does not.
+    let (dir, status) = first_tick(Room {
+        free_cpu_millis: 3000,
+        free_memory_mib: 12 << 10,
+    })
+    .await;
+    assert_eq!(pulls(&dir), 0, "no pull request opened");
+    let Status::AwaitingRoom { change, why } = &status else {
+        panic!("{status:?}");
+    };
+    assert_eq!(change, "Build the platform on lab");
+    assert_eq!(
+        why,
+        "the build does not open until the nodes have the room for what it installs: \
+         only 3 CPU and 12.0 GiB are free, the platform needs 29180m CPU and 49.8 GiB besides \
+         tenir, which is there already: 2310m CPU and 1.8 GiB for agent-substrate, 26250m CPU \
+         and 47.25 GiB for the worker pool, 21 workers of 1250m CPU and 2.25 GiB, as the plan \
+         sizes it, 220m CPU and 320 MiB for the door, 2 pods of 110m and 160Mi, 200m CPU and \
+         256 MiB for the session driver of team claims, 2 pods of 100m and 128Mi, and 200m CPU \
+         and 256 MiB for the session driver of team growth, 2 pods of 100m and 128Mi"
+    );
+}
+
+#[tokio::test]
+async fn a_build_opens_on_a_cluster_with_room_for_all_it_installs() {
+    let (dir, status) = first_tick(Room {
+        free_cpu_millis: 40_000,
+        free_memory_mib: 64 << 10,
+    })
+    .await;
+    let Status::Opened { title, .. } = &status else {
+        panic!("{status:?}");
+    };
+    assert!(title.starts_with("Build the platform on lab"), "{title}");
+    assert_eq!(pulls(&dir), 1);
+}
