@@ -24,11 +24,11 @@ You need a Kubernetes cluster of your own, a registry of your own and a bucket f
 
 ```bash
 curl -fsSL https://dl.tenir.dev/install.sh | bash    # installs tenir, checked against the release's sums
-kubectl create namespace tenir-system                  # the registry's push credentials, in a Secret you make
-kubectl -n tenir-system create secret generic tenir-registry-push --type=kubernetes.io/dockerconfigjson \
-  --from-file=.dockerconfigjson=<Docker configuration>
-kubectl create namespace ate-system                    # the bucket's keys, in a Secret you make
-kubectl -n ate-system create secret generic snapshot-keys --from-env-file=<keys file>
+kubectl --context <yours> create namespace tenir-system   # the registry's push credentials, in a Secret you make
+kubectl --context <yours> -n tenir-system create secret generic tenir-registry-push \
+  --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=<Docker configuration>
+kubectl --context <yours> create namespace ate-system     # the bucket's keys, in a Secret you make
+kubectl --context <yours> -n ate-system create secret generic snapshot-keys --from-env-file=<keys file>
 tenir onboard --context <yours> --registry <yours> \
   --snapshot-setting storage.snapshotLocation=s3://<bucket>/ --snapshot-plugin-env ATE_STORAGE_BACKEND=s3 \
   --snapshot-plugin-env AWS_ENDPOINT_URL=<url> --snapshot-secret snapshot-keys
@@ -139,16 +139,19 @@ Rust is pinned in [`rust-toolchain.toml`](rust-toolchain.toml); `rustup` picks i
 | `tenir onboard` | Takes your own cluster, through a context of your kubeconfig, and a registry of yours to a task that Tenir keeps; `tenir onboard discover` first, which only reads. It creates no cluster and no registry. |
 | `tenir preflight` | Reads what a cluster offers and judges it against what every pack needs. |
 | `tenir init` | Writes the starting files of a record repository: the charter, the gate's workflow, code owners. |
-| `tenir install` | Prints the manifests that start Tenir on a cluster. |
+| `tenir install` | Prints the manifests that start Tenir on a cluster, or applies them; with `--uninstall`, prints how to remove Tenir. |
+| `tenir copy-images` | Copies every image the release runs into a registry of yours, by digest. |
+| `tenir login`, `tenir logout`, `tenir whoami` | Signs you in through Tenir's GitHub app, signs you out, says who is signed in. |
 | `tenir declare` | Declares an image as a team's workload, in a pull request in your name. |
 | `tenir accept` | Accepts a drafted workload: commits Tenir's draft to its pull request, then approves and merges it, in your name. |
 | `tenir status` | Shows the platform, or one workload's card, state, runs and decisions. |
 | `tenir run`, `tenir runs` | Starts a run on demand; lists a workload's recent runs. |
 | `tenir decide` | Answers a decision in your name. |
+| `tenir retire` | Retires a workload, in a pull request in your name; Tenir takes it off the platform. |
 | `tenir hold`, `tenir release`, `tenir pin` | Stops every change, lets Tenir change the cluster again, keeps a component at a version. Ops only. |
 | `tenir verify` | The gate: checks a change to a record repository against its charter. |
 
-The [CLI reference](docs/reference/cli.md) has every command and flag.
+`tenir --help` lists the commands in the order you meet them, and `tenir help <command>` gives a command's flags, with an example for most. The [CLI reference](docs/reference/cli.md) has every command and flag.
 
 ## 📍 Project status
 

@@ -1,6 +1,6 @@
 # The `tenir` command line
 
-This page lists every `tenir` command, in the order `tenir --help` gives them, with its purpose, its usage line, its flags and one example. It is for anyone who runs Tenir by hand: ops setting up a cluster, a team declaring a workload, or someone reading what the gate runs.
+This page lists every `tenir` command, with its purpose, its usage line, its flags and one example. The overview groups them under the same headings as `tenir --help`, in the order you meet them. It is for anyone who runs Tenir by hand: ops setting up a cluster, a team declaring a workload, or someone reading what the gate runs.
 
 The text here follows `tenir <command> --help` for Tenir 0.8.2. When the two differ, `--help` is right for the binary you have.
 
@@ -8,41 +8,68 @@ A command line that `tenir` cannot parse, such as an unknown flag or a missing a
 
 ## Overview
 
+### Start here
+
 | Command | What it does | Who may use it | Where it acts |
 | --- | --- | --- | --- |
-| [`accept`](#tenir-accept) | Commits Tenir's draft to a declaration's pull request, then approves and merges it | The workload's team | GitHub, in your name |
-| [`decide`](#tenir-decide) | Answers a decision | The crew that owns the decision | GitHub, in your name |
-| [`declare`](#tenir-declare) | Declares an image as a team's workload | The team | GitHub, in your name |
-| [`follows`](#tenir-follows) | Prints the release the gate judges a change with | Anyone; the gate's workflow runs it | A local clone of the record |
-| [`starts`](#tenir-starts) | Prints the commit each change under way began from | Anyone; the gate's workflow runs it | A local clone of the record |
-| [`init`](#tenir-init) | Writes the starting files of a record repository | Ops | A local directory |
-| [`install`](#tenir-install) | Prints the bootstrap manifests, or applies them, or prints how to remove Tenir | Ops | Prints only; with `--apply`, the cluster, with your kubeconfig's credentials |
-| [`hold`](#tenir-hold) | Stops every change Tenir makes to a cluster | Ops only | GitHub, in your name |
-| [`keeper`](#tenir-keeper) | Runs the keeper | The keeper's Deployment | Inside the cluster |
 | [`onboard`](#tenir-onboard) | Reads what GitHub, the cluster and the registry offer, and takes them to a task Tenir keeps | Whoever sets Tenir up on their own cluster | Reads only, for `discover`; the cluster, through your context |
-| [`pin`](#tenir-pin) | Keeps a component at a version | Ops only | GitHub, in your name |
 | [`preflight`](#tenir-preflight) | Judges what a cluster offers against what every pack needs | Ops | Reads the cluster |
-| [`release`](#tenir-release) | Lets Tenir change a held cluster again | Ops only | GitHub, in your name |
-| [`render`](#tenir-render) | Renders a cluster's generated tree from a record | Anyone | A local clone of the record |
-| [`retire`](#tenir-retire) | Retires a workload | The workload's team | GitHub, in your name |
 | [`login`](#tenir-login) | Signs you in through the `tenir` GitHub App | Anyone | GitHub |
 | [`logout`](#tenir-logout) | Removes the sign-in this machine keeps | Anyone | This machine |
 | [`whoami`](#tenir-whoami) | Says who this machine is signed in as | Anyone | This machine |
+
+### Every day
+
+| Command | What it does | Who may use it | Where it acts |
+| --- | --- | --- | --- |
+| [`declare`](#tenir-declare) | Declares an image as a team's workload | The team | GitHub, in your name |
+| [`accept`](#tenir-accept) | Commits Tenir's draft to a declaration's pull request, then approves and merges it | The workload's team | GitHub, in your name |
+| [`status`](#tenir-status) | Shows the platform, or one workload | Whoever can port-forward to the keeper | Through the keeper |
 | [`run`](#tenir-run) | Starts a run of a workload | Whoever can port-forward to the keeper | Through the keeper |
 | [`runs`](#tenir-runs) | Lists a workload's recent runs | Whoever can port-forward to the keeper | Through the keeper |
-| [`status`](#tenir-status) | Shows the platform, or one workload | Whoever can port-forward to the keeper | Through the keeper |
+| [`decide`](#tenir-decide) | Answers a decision | The crew that owns the decision | GitHub, in your name |
+| [`retire`](#tenir-retire) | Retires a workload | The workload's team | GitHub, in your name |
+
+### Ops
+
+| Command | What it does | Who may use it | Where it acts |
+| --- | --- | --- | --- |
+| [`hold`](#tenir-hold) | Stops every change Tenir makes to a cluster | Ops only | GitHub, in your name |
+| [`release`](#tenir-release) | Lets Tenir change a held cluster again | Ops only | GitHub, in your name |
+| [`pin`](#tenir-pin) | Keeps a component at a version | Ops only | GitHub, in your name |
+| [`copy-images`](#tenir-copy-images) | Copies every image this release runs into the charter's registry, by digest | Ops | Registries, with the credentials of a Docker configuration file |
+
+### The gate, and each step by hand
+
+| Command | What it does | Who may use it | Where it acts |
+| --- | --- | --- | --- |
+| [`init`](#tenir-init) | Writes the starting files of a record repository | Ops | A local directory |
+| [`install`](#tenir-install) | Prints the bootstrap manifests, or applies them, or prints how to remove Tenir | Ops | Prints only; with `--apply`, the cluster, with your kubeconfig's credentials |
 | [`verify`](#tenir-verify) | Checks a change against the charter: the gate | Anyone; the gate's workflow runs it | A local clone of the record |
+| [`render`](#tenir-render) | Renders a cluster's generated tree from a record | Anyone | A local clone of the record |
+| [`follows`](#tenir-follows) | Prints the release the gate judges a change with | Anyone; the gate's workflow runs it | A local clone of the record |
+| [`starts`](#tenir-starts) | Prints the commit each change under way began from | Anyone; the gate's workflow runs it | A local clone of the record |
+| [`wrap`](#tenir-wrap) | Appends the runner layer to an image and pushes it | The keeper's wrap Job | A registry |
+| [`check-wrap`](#tenir-check-wrap) | Checks a wrapped image against its original | Anyone | A registry |
+
+### Inside the cluster
+
+| Command | What it does | Who may use it | Where it acts |
+| --- | --- | --- | --- |
+| [`keeper`](#tenir-keeper) | Runs the keeper | The keeper's Deployment | Inside the cluster |
 | [`agent`](#tenir-agent) | Answers what people ask Tenir in Slack and in the console, with a model | The agent's Deployment | Inside the cluster |
 | [`slack`](#tenir-slack) | Runs Tenir's Slack process, or prints the manifest of Tenir's Slack app | The Slack process's Deployment; ops, for the manifest | Inside the cluster; prints only, for the manifest |
 | [`console`](#tenir-console) | Runs Tenir's console, the pages where people who can read the record sign in with GitHub | The console's Deployment | Inside the cluster |
-| [`wrap`](#tenir-wrap) | Appends the runner layer to an image and pushes it | The keeper's wrap Job | A registry |
-| [`check-wrap`](#tenir-check-wrap) | Checks a wrapped image against its original | Anyone | A registry |
-| [`copy-images`](#tenir-copy-images) | Copies every image this release runs into the charter's registry, by digest | Ops | Registries, with the credentials of a Docker configuration file |
+
+### Help
+
+| Command | What it does | Who may use it | Where it acts |
+| --- | --- | --- | --- |
 | [`help`](#tenir-help) | Prints help | Anyone | Prints only |
 
 For the commands that act in your name, "Who may use it" is what the charter allows: the CLI asks the charter before it opens anything, and the gate checks the same rules again on the pull request, so a command run by someone the charter does not name is refused. For the others, the column says who they are for; the charter does not govern them.
 
-`tenir` with no command prints its version, as `tenir --version` does:
+`tenir` with no command prints the same help as `tenir --help`: the commands under these headings, then where to start. `tenir --version` prints the version:
 
 ```console
 $ tenir --version
@@ -919,7 +946,7 @@ Print this message or the help of the given subcommand(s).
 tenir help [COMMAND]...
 ```
 
-`tenir help <command>` prints the same as `tenir <command> --help`. Every command also takes `-h` for a shorter summary.
+`tenir help <command>` prints the same as `tenir <command> --help`. For the commands under Every day and Ops, and for `onboard`, `preflight`, `login` and `install`, that help ends with an example. Every command also takes `-h` for a shorter summary.
 
 ```bash
 tenir help install
@@ -927,11 +954,12 @@ tenir help install
 
 ## Commands Tenir runs itself
 
-Four more commands are hidden from `tenir --help`. Tenir's own Jobs and pods run them; people do not.
+Five more commands are hidden from `tenir --help`. Tenir's own Jobs and pods run them; people do not.
 
 | Command | What runs it | What it does |
 | --- | --- | --- |
 | `tenir ensure-secret --namespace <NAMESPACE> --name <NAME> --key <KEY>` | A pack's Job, such as the AX pack's password Job | Creates a Secret with a random value under `<KEY>` when it is missing. |
+| `tenir sample-image --to <TO> --arch <ARCH> --registry-config <FILE> [OPTIONS]` | The Job that onboarding starts on the cluster | Makes Tenir's sample agent, `echo`, and pushes it to the registry with the Docker configuration it is given. |
 | `tenir run-driver --workload <WORKLOAD> --deadline <DEADLINE> [OPTIONS]` | A workload's run Job | Runs the workload's task once through AX, reads the runner's exit record from the task's log, writes the result onto the Job and deletes the task. |
 | `tenir restart-deployment --namespace <NAMESPACE> --name <NAME> --reason <REASON>` | The Job that follows a change of the credential provider's policy | Restarts a Deployment, stamping the reason on its pod template. |
 | `tenir engine-job --keeper <KEEPER> --job <JOB> --token <TOKEN> --key <KEY> --url <URL> --model <MODEL> [OPTIONS]` | A pod the keeper starts | Runs one engine job against the model, through OpenAI's API or Anthropic's, and hands its answer back to the keeper. |

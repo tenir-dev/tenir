@@ -1,6 +1,6 @@
 # Quickstart
 
-This page takes you from a Kubernetes cluster and a registry of your own to an agent that Tenir runs and keeps there. Tenir creates neither: it installs itself on your cluster through a context of your kubeconfig. One line installs `tenir`, and `tenir onboard` does the rest, with you or with your coding agent: you run two commands, answer its questions, and click four pages on GitHub. It is for someone trying Tenir for the first time; the [concepts](concepts.md) page has the words in one place.
+This page takes you from a Kubernetes cluster and a registry of your own to an agent that Tenir runs and keeps there. Tenir creates neither: it installs itself on your cluster through a context of your kubeconfig. One line installs `tenir`. You make the registry's Secret, and the bucket's when its store takes keys. `tenir onboard` does the rest, with you or with your coding agent: you answer its questions and click four pages on GitHub. It is for someone trying Tenir for the first time; the [concepts](concepts.md) page has the words in one place.
 
 To take each step yourself instead, follow [onboarding by hand](guides/onboarding-by-hand.md), which also says what `tenir onboard` does at each step.
 
