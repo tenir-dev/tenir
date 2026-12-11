@@ -1,5 +1,5 @@
 # One pull request defines a credential in the charter and declares the agent that reaches it. The gate reads the charter as the base has it
-# (spec 19.8): the base does not define growth-new, so the agent is refused and ops are told to define it first, in a pull request of its own.
+# (spec 19.8): the base does not define growth-new, so the agent is refused.
 # The charter change itself, by ops, is allowed. (Row T24.)
 base: agents
 author: avery

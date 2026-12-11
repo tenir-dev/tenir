@@ -158,6 +158,7 @@ fn lost(back: &Value, found: &Value, at: &str) -> Option<String> {
 
 /// The object as its Kubernetes type, written back: a field Kubernetes does
 /// not know, or one in the wrong place, is lost, and fails here.
+#[track_caller]
 fn typed<K: serde::de::DeserializeOwned + serde::Serialize>(found: &Value) -> K {
     let typed: K = serde_json::from_value(found.clone())
         .unwrap_or_else(|e| panic!("not a {}: {e}", std::any::type_name::<K>()));
