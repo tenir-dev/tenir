@@ -177,8 +177,8 @@ fn label(text: &str) -> Option<(String, String)> {
 }
 
 /// Makes the sample's image as its build file says and pushes it to
-/// `image`, with `credentials`: what the Job of [`job`] runs, through
-/// `tenir sample-image`.
+/// `image`, with `credentials`: what the Job that [`push`] starts runs,
+/// through `tenir sample-image`.
 pub async fn append_here(
     image: &str,
     architecture: &str,
@@ -263,7 +263,7 @@ async fn push(inputs: &Inputs<'_>, image: &str, architecture: &str) -> anyhow::R
         what: "sample",
         image: inputs.tenir_image,
         args,
-        secret: inputs.push_secret,
+        mounted: inputs.push_secret,
         pull_secret: inputs.pull_secret,
         limit: IMAGE_LIMIT,
     };

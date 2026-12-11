@@ -43,7 +43,7 @@ pub struct Spec<'a> {
     pub image: &'a str,
     pub args: Vec<String>,
     /// The Secret mounted as a Docker configuration, at [`CREDENTIAL_FILE`].
-    pub secret: &'a str,
+    pub mounted: &'a str,
     /// The Secret kubelet pulls Tenir's image with, when the charter names
     /// one.
     pub pull_secret: Option<&'a str>,
@@ -100,7 +100,7 @@ impl Spec<'_> {
                         "volumes": [{
                             "name": "registry",
                             "secret": {
-                                "secretName": self.secret,
+                                "secretName": self.mounted,
                                 "items": [{ "key": ".dockerconfigjson", "path": "config.json" }],
                                 "defaultMode": 0o440,
                             },
@@ -233,7 +233,7 @@ mod tests {
             what: "images",
             image: "registry.example.com/acme/mirror/tenir:0.8.3@sha256:1",
             args: vec!["held-images".to_owned()],
-            secret: "tenir-registry-read",
+            mounted: "tenir-registry-read",
             pull_secret: Some("tenir-registry-pull"),
             limit: Duration::from_secs(300),
         }

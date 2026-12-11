@@ -53,8 +53,9 @@ pub struct Inputs<'a> {
 pub struct Cluster<'a> {
     pub context: &'a str,
     pub kubeconfig: Option<&'a Path>,
-    /// The read Secret, else the push Secret, as the keeper takes them.
-    pub read_secret: &'a str,
+    /// The Secret the Job reads the mirror with: the read Secret, else the
+    /// push Secret, as the keeper takes them.
+    pub reader: &'a str,
     /// The Secret kubelet pulls Tenir's image with, when the charter names
     /// one.
     pub pull_secret: Option<&'a str>,
@@ -255,9 +256,9 @@ async fn on_cluster(
     tenir_image: String,
 ) -> anyhow::Result<Ended> {
     let say = inputs.say;
-    let secret = cluster.read_secret;
+    let reader = cluster.reader;
     say(&format!(
-        "this machine may not read the mirror {registry}, so the cluster reads it: a Job of Tenir's image {tenir_image}, pulled from the mirror, reads {} images there with the Secret {secret}",
+        "this machine may not read the mirror {registry}, so the cluster reads it: a Job of Tenir's image {tenir_image}, pulled from the mirror, reads {} images there with the Secret {reader}",
         images.len()
     ));
     let mut args = vec![
@@ -274,7 +275,7 @@ async fn on_cluster(
         what: "images",
         image: &tenir_image,
         args,
-        secret,
+        mounted: reader,
         pull_secret: cluster.pull_secret,
         limit: CHECK_LIMIT,
     };
@@ -325,18 +326,18 @@ async fn on_cluster(
         registry,
         inputs.repository,
         all,
-        secret,
+        reader,
         &held,
         tenir_image,
     ))
 }
 
-/// The step's end, from what the Job found with `secret`.
+/// The step's end, from what the Job found with the Secret `reader`.
 fn checked(
     registry: &RegistryPath,
     repository: &str,
     all: usize,
-    secret: &str,
+    reader: &str,
     held: &Held,
     tenir_image: String,
 ) -> Ended {
@@ -345,14 +346,14 @@ fn checked(
     }
     if !held.unread.is_empty() {
         return Ended::Waits(format!(
-            "The Secret {secret} could not read {} of the {all} images this release runs in the mirror {registry}, on the cluster: {}. The keeper reads the mirror with it, and waits for every image it cannot read, so give it credentials that may read the mirror, then run tenir onboard again",
+            "The Secret {reader} could not read {} of the {all} images this release runs in the mirror {registry}, on the cluster: {}. The keeper reads the mirror with it, and waits for every image it cannot read, so give it credentials that may read the mirror, then run tenir onboard again",
             held.unread.len(),
             said(&held.unread)
         ));
     }
     Ended::Done {
         note: format!(
-            "all {all} images are in the mirror {registry}, as the cluster reads it with the Secret {secret}; {}",
+            "all {all} images are in the mirror {registry}, as the cluster reads it with the Secret {reader}; {}",
             tenir_said(&tenir_image)
         ),
         made: Made { tenir_image },

@@ -591,7 +591,7 @@ impl Release<'_> {
         // the Secret the keeper reads it with: the read Secret, else the
         // push Secret.
         let named = Self::registry(state).ok();
-        let read_secret = named.as_ref().map(|r| {
+        let reader = named.as_ref().map(|r| {
             r.read_secret
                 .as_ref()
                 .unwrap_or(&r.push_secret)
@@ -611,11 +611,11 @@ impl Release<'_> {
             .chain(&self.env.sample_endpoints)
             .cloned()
             .collect();
-        let cluster = match (&context, &read_secret) {
-            (Some(context), Some(read_secret)) => Some(super::images::Cluster {
+        let cluster = match (&context, &reader) {
+            (Some(context), Some(reader)) => Some(super::images::Cluster {
                 context,
                 kubeconfig: kubeconfig.as_deref(),
-                read_secret,
+                reader,
                 pull_secret: pull_secret.as_deref(),
                 endpoints: &endpoints,
             }),
