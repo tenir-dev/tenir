@@ -281,8 +281,8 @@ From the release that places agents, `platform/<cluster>/platform.yaml` lists th
 
 From the release that places agents, a task's plain run is `<workload>--<run id>` in Agent Substrate, where earlier releases name it `<workload>-<run id>`.
 
-- **A roll back with a run in flight leaves that run's task behind.** The keeper of an earlier release does not read the new name as a run of the workload: it neither deletes the task as an earlier run's nor sweeps it if its driver was killed. The task stays in Agent Substrate, with its reach, until someone deletes it.
-- **So let the runs in flight end before you roll back.** A run's driver deletes its own task when it ends. A task left behind is deleted through AX, in the team's atespace.
+- **A roll back with a run in flight can leave that run's task behind.** It does when the run's driver does not end it (a run's driver deletes its own task when it ends). Tenir of an earlier release (its run driver and its keeper) does not read the new name as a run of the workload: it neither deletes the task as an earlier run's nor sweeps it if its driver was killed. The task stays in Agent Substrate, with its reach, until someone deletes it.
+- **So let the runs in flight end before you roll back.** To find a task left behind, look in AX for a task named `<workload>--<run id>` in the team's atespace (the team's name). It is deleted through AX; this guide gives no command for it.
 
 ## The gate's workflow
 
