@@ -246,7 +246,8 @@ func streams(args []string) {
 	}
 	var mu sync.Mutex
 	found := map[uint32]*stream{}
-	goaway := ""
+	goaway, readError := "", ""
+	frames := map[string]int{}
 	done := make(chan struct{})
 	began := nowMs()
 	go func() {
@@ -254,9 +255,13 @@ func streams(args []string) {
 		for {
 			frame, err := framer.ReadFrame()
 			if err != nil {
+				mu.Lock()
+				readError = err.Error()
+				mu.Unlock()
 				return
 			}
 			mu.Lock()
+			frames[frame.Header().Type.String()]++
 			get := func(id uint32) *stream {
 				if found[id] == nil {
 					found[id] = &stream{}
@@ -286,7 +291,7 @@ func streams(args []string) {
 				s := get(f.StreamID)
 				s.Reset, s.Ms = f.ErrCode.String(), nowMs()-began
 			case *http2.GoAwayFrame:
-				goaway = fmt.Sprintf("%s, last stream %d", f.ErrCode, f.LastStreamID)
+				goaway = fmt.Sprintf("%s, last stream %d, %q", f.ErrCode, f.LastStreamID, f.DebugData())
 			case *http2.PingFrame:
 				if !f.IsAck() {
 					writing.Lock()
@@ -359,6 +364,7 @@ func streams(args []string) {
 	}
 	writeJSON(*out, map[string]any{"alpn": negotiated, "max_concurrent_streams": maxStreams, "opened": *count, "statuses": statuses,
 		"resets": resets, "unanswered": unanswered, "goaway": goaway, "with_envoy_headers": envoy,
+		"read_error": readError, "frames": frames,
 		"ms": nowMs() - began})
 }
 

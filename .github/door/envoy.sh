@@ -1035,6 +1035,7 @@ done
 
 echo "-- 2. a caller's HTTP/2 connection carries at most ${cap_streams} requests at once"
 opened=$((cap_streams + 20))
+sudo curl -s -X POST --unix-socket "${work}/admin/admin.sock" "http://localhost/logging?http2=debug&connection=debug" >/dev/null
 "${work}/standin" streams --addr 127.0.0.1:8443 --ca "${pki}/ca.pem" --path /growth/release-helper/whoami \
   --token "${pod}" --streams "${opened}" --header "x-test-answer: own" --header "x-test-slow: 3000" \
   --out "${bounds}/streams.json" 2>"${bounds}/streams.log" &
@@ -1043,6 +1044,7 @@ sleep 1
 expect 200 "streams: another connection while one holds its streams" "${auth[@]}" -H "x-test-answer: own" \
   "${door}/claims/triage-helper/whoami"
 wait "${streams_pid}" || fail "streams: the client failed: $(cat "${bounds}/streams.log")"
+sudo curl -s -X POST --unix-socket "${work}/admin/admin.sock" "http://localhost/logging?http2=info&connection=info" >/dev/null
 echo "streams: $(jq -c . "${bounds}/streams.json")"
 advertised=$(jq '.max_concurrent_streams' "${bounds}/streams.json")
 answered=$(jq '[.statuses[]] | add // 0' "${bounds}/streams.json")
