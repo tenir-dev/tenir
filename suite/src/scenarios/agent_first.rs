@@ -963,7 +963,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     door_readouts(cluster, trace, &client, &leader).await?;
     network_policies(cluster, trace, &a, &leader)?;
     driver_log(cluster, trace)?;
-    pull_secret(cluster, trace)?;
+    pull_secret(cluster, trace, &lines)?;
     Ok(())
 }
 
@@ -1592,8 +1592,12 @@ fn driver_log(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
 /// B6: the accounts that run Tenir's image outside its namespace name the
 /// charter's pull Secret, which ops made in tenir-system alone; what the
 /// kubelet said of it.
-fn pull_secret(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
+fn pull_secret(cluster: &Cluster, trace: &Trace, checks: &[String]) -> anyhow::Result<()> {
     let mut said = Vec::new();
+    let door_check = checks
+        .iter()
+        .find(|l| l.starts_with("door/pull-secret "))
+        .context("the keeper has no door/pull-secret check")?;
     for (namespace, account) in [(DOOR, "door"), (RUNS, "session-driver")] {
         let named = cluster.kubectl(&[
             "-n",
@@ -1624,12 +1628,19 @@ fn pull_secret(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             "-o",
             "jsonpath={range .items[*]}{.involvedObject.name}: {.message}{\"\\n\"}{end}",
         ])?;
+        if namespace == DOOR && !named.trim().is_empty() {
+            ensure!(
+                !door_check.contains("names no pull Secret"),
+                "B6: the door's account names {named:?}, and the keeper's check says it names none: {door_check}"
+            );
+        }
         said.push(format!(
             "{namespace}/{account} names {named:?}; the Secret is {} in {namespace}; the kubelet's FailedToRetrieveImagePullSecret Events: {:?}",
             if there.trim().is_empty() { "not" } else { "" },
             events.lines().collect::<Vec<_>>()
         ));
     }
+    said.push(format!("the keeper's check: {door_check}"));
     let text = format!(
         "{}\nThe kind registry needs no sign-in, so the pods pulled without the Secret; no step waited for it in {DOOR} or {RUNS}. Tenir's own image was loaded into the nodes before the build, so the kubelet pulled only the door's Envoy image from the registry.\n",
         said.join("\n")

@@ -15,7 +15,7 @@ use tenir_githost::local::LocalHost;
 use tenir_githost::{ChangeRef, Gate};
 use tenir_keeper::checks::platform::{
     ArgsRolled, InitState, JobState, LiveObject, PodAddress, PolicyRead, PoolState, Probe,
-    RollState, Workload,
+    PullWait, RollState, Workload,
 };
 use tenir_keeper::checks::probe::{Canary, KubeProbe};
 use tenir_keeper::execute::Checker;
@@ -190,6 +190,23 @@ impl Probe for SuiteProbe<'_> {
     }
     async fn bundle_changed(&self, signer: &str) -> Result<Option<jiff::Timestamp>, String> {
         self.kube.bundle_changed(signer).await
+    }
+    /// As the keeper reads them, with its own account: without these the
+    /// door's `pull-secret` passed in suite run 48775606485 saying the door's
+    /// account names no pull Secret, which it does.
+    async fn account_pull_secrets(
+        &self,
+        namespace: &str,
+        account: &str,
+    ) -> Result<Vec<String>, String> {
+        self.kube.account_pull_secrets(namespace, account).await
+    }
+    async fn pull_waits(
+        &self,
+        namespace: &str,
+        selector: Option<&str>,
+    ) -> Result<Vec<PullWait>, String> {
+        self.kube.pull_waits(namespace, selector).await
     }
     async fn canary(&self) -> Result<Result<String, String>, String> {
         let forward = match self
