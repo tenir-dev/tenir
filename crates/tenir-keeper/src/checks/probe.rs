@@ -52,7 +52,7 @@ impl Canary {
     pub fn new(endpoint: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
-            atespace: "default".into(),
+            atespace: tenir_record::actor::CANARY_ATESPACE.into(),
             command: vec!["sh".into(), "-c".into(), "echo tenir-canary".into()],
             deadline: Duration::from_secs(180),
             cpu: "250m".into(),

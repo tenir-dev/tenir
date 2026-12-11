@@ -1,7 +1,9 @@
 # The rule of agent-team-named-like-tenir-s-trial-atespace is for agents
-# alone: a team named tenir-trial gets no atespace for its tasks, whose runs
-# go to the team's namespace, so its task is judged as any team's: here, as a
-# new team's task against the base's charter, which ops and the team approve.
+# alone. A team's tasks go to the atespace named after the team, so a team
+# named tenir-trial gets its tasks in the trial atespace, beside every team's
+# trials, as on main (register S46 (f)). Whether the name should be refused
+# for tasks too is open; until then its task is judged as any team's: here, as
+# a new team's task against the base's charter, which ops and the team approve.
 base: agents
 author: alice
 approvals: []

@@ -421,8 +421,9 @@ pub const ROUTES_VERSION_KEY: &str = "routes-version";
 pub const ADMIN_SOCKET: &str = "/run/door/admin/admin.sock";
 
 /// How long a lifetime an actor token asks for, in seconds. Egress mints it
-/// for 5 to 60 minutes and caches it.
-const ACTOR_TOKEN_SECONDS: u32 = 900;
+/// for 5 to 60 minutes and caches it. The session driver refuses an actor's
+/// token that lives longer (`tenir-sessions`' caller).
+pub const ACTOR_TOKEN_SECONDS: u32 = 900;
 
 /// The shape of a name ([`Name`]) and of an actor's name, as a regular
 /// expression, without its length: a bounded repetition such as `{0,61}`
