@@ -2488,9 +2488,7 @@ fn each_runtime_s_refusal_of_the_caller_is_told_from_other_pull_failures() {
         // CRI-O: no such tag, and no such host.
         (
             ghcr,
-            format!(
-                "rpc error: code = Unknown desc = reading manifest 0.3.0 in ghcr.io/tenir-dev/tenir: manifest unknown"
-            ),
+            "rpc error: code = Unknown desc = reading manifest 0.3.0 in ghcr.io/tenir-dev/tenir: manifest unknown".to_owned(),
         ),
         (
             ghcr,

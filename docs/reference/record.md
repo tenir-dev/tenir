@@ -207,7 +207,7 @@ The registry, as the user set it up: Tenir pushes what it builds there, with a S
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `mirror` | `RegistryPath` | no | Where every pack image is pulled from, under the digest the release pins. The user copies the images in, with `tenir copy-images` if they like. Without it, each image is pulled from where the release pins it. |
-| `pullSecret` | `Name` | no | The Secret that Tenir's service accounts name for kubelet's pulls. Without it, the nodes pull as they are set up to. With agents, the user makes this Secret in `tenir-door` and in each team's `tenir-runs-<team>` too, since the door's key relay and each team's session driver run Tenir's image there; Tenir writes none and copies none, and says where a pod cannot pull Tenir's image. |
+| `pullSecret` | `Name` | no | The Secret that Tenir's service accounts name for kubelet's pulls. Without it, the nodes pull as they are set up to. With agents, the user makes this Secret in `tenir-door` and in each team's `tenir-runs-<team>` too, since the door's key relay and each team's session driver run Tenir's image there; Tenir writes none and copies none, and says where a pod cannot pull Tenir's image. A failed step's evidence can hold the kubelet's message about such a pull, with the image and the registry's answer, scrubbed of credentials, and that evidence is written into the record. |
 | `pushSecret` | `Name` | yes | The Secret that the wrap Jobs push to `wraps` with. |
 | `readSecret` | `Name` | no | The Secret that the keeper reads `wraps`, the declared images and Tenir's releases with. Without it, `pushSecret`. |
 | `wraps` | `RegistryPath` | yes | Where Tenir pushes the images it builds: each team's wrapped image. |

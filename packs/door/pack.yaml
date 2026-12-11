@@ -78,8 +78,10 @@ checks:
   # the relay's container is read: Envoy's image comes from where the release
   # pins it, or the charter's mirror, and a pod whose Envoy cannot pull is
   # left to `ready`. The keeper asks this check before the step is applied
-  # and healthy too: the step waits on it, with no end of its own and without
-  # its time to apply running, and goes on by itself once the pull succeeds.
+  # and healthy too. While the registry refuses the caller the step waits on
+  # it, with no end of its own and without its time to apply running, and
+  # goes on by itself once the pull succeeds; for any other cause the check
+  # fails and the step's time runs.
   # It comes before `ready`. Without a pull Secret it lists no pods: it reads
   # the door's account alone.
   - id: pull-secret

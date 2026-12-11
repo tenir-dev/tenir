@@ -450,11 +450,16 @@ pub enum PlatformCheckKind {
     /// `registry.pullSecret`, which the user makes in this namespace and
     /// Tenir does not write. Only `container` is read, the one that runs
     /// Tenir's image: another image's pull is no business of that Secret.
-    /// A container that waits with `ErrImagePull` or `ImagePullBackOff` is
-    /// not a pass but a wait: the check is unknown, and says which Secret
-    /// the charter names, where, and the kubelet's own message. While the
-    /// step is not yet applied and healthy the keeper asks this check too,
-    /// and the step waits on it without its time running. An account that
+    /// A container whose pull failed is judged by the kubelet's cause. A
+    /// refusal of the caller (a `401`, `denied`, `no basic auth
+    /// credentials`, …), or a back-off whose cause was never seen, is not a
+    /// pass but a wait: the check is unknown, and says which Secret the
+    /// charter names, where, and the kubelet's cause. Any other cause (`not
+    /// found`, a registry that does not answer) fails the check, and its
+    /// words name no Secret as the fix. While the step is not yet applied
+    /// and healthy the keeper asks this check too: for a refusal the step
+    /// waits on it without its time running; for another cause the time
+    /// runs. An account that
     /// names no pull Secret lists no pods: the check reads the account
     /// alone. The kubelet retries the pull, so the check passes by itself
     /// once the pull succeeds. The keeper reads pods and accounts, which it
