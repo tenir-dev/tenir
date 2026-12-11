@@ -4,6 +4,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Fixed
+
+- **With a mirror that asks for a sign-in, the step `images` pins Tenir's own image by its digest again** ([#268](https://github.com/tenir-dev/tenir/issues/268)). 0.8.2 pinned it by its tag, `<mirror>/tenir:<version>`, when it could not read the mirror's copy, so the step `install` applied a keeper image named by a tag that can move. The step now pins the copy by the digest of the image the release publishes, which anyone may read and which `tenir copy-images` keeps, and by its tag only when neither can be read, which its note says.
+
 ### Changed
 
 - **The docs say what a run of the released 0.8.2 showed on two GKE nodes.** On 2026-12-10, `tenir onboard` 0.8.2 took a cluster of two `e2-standard-4` nodes to the sample task kept, with the registry's Secrets made with `kubectl` and the images copied with `tenir copy-images`. The GKE guide now gives that run's commands, output and times, where the platform's pods ran, and the database's volume on a StorageClass named with `--database-storage-class`. It says that Cloud Storage's S3 interface refused the snapshot uploads ([#184](https://github.com/tenir-dev/tenir/issues/184)), and that the step `images` cannot check a mirror that asks for a sign-in: it ends done, and pins Tenir's image by its tag, so the images are copied first ([#268](https://github.com/tenir-dev/tenir/issues/268)). The CLI reference and Upgrading say the same, and the README, the security model and the risks drop "one node" from what is not proven.

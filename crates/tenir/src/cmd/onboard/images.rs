@@ -18,7 +18,8 @@ use tenir_record::values::{ImageRef, RegistryPath};
 #[serde(rename_all = "camelCase")]
 pub struct Made {
     /// Tenir's own image, as `tenir install --image` takes it: pinned by
-    /// its digest when it could be read, else by the release's tag.
+    /// its digest, its copy's in the mirror or else the published image's,
+    /// and by the release's tag only when neither could be read.
     pub tenir_image: String,
 }
 
@@ -89,6 +90,26 @@ fn pinned(image: &str, seen: &Seen) -> String {
     }
 }
 
+/// Tenir's image in the mirror, pinned by the digest its copy there was
+/// read with, else by the digest of the image its release publishes:
+/// `tenir copy-images` copies that image under the digest the published tag
+/// names, so both name the same image. By its tag when neither was read.
+fn pinned_in_mirror(image: &str, in_mirror: &Seen, published: Option<&Seen>) -> String {
+    match (in_mirror, published) {
+        (Seen::There { .. }, _) | (_, None) => pinned(image, in_mirror),
+        (_, Some(published)) => pinned(image, published),
+    }
+}
+
+/// What the note says of Tenir's own image.
+fn tenir_said(tenir_image: &str) -> String {
+    if tenir_image.contains('@') {
+        format!("Tenir's own is {tenir_image}")
+    } else {
+        format!("Tenir's own is {tenir_image}, by its tag: its digest could not be read from here")
+    }
+}
+
 pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<Ended> {
     let packs = crate::cmd::packs()?;
     let Some(published) = mirror::tenir_image(&packs, inputs.repository) else {
@@ -101,7 +122,8 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<Ended> {
         let tenir_image = pinned(&published, &seen);
         return Ok(Ended::Done {
             note: format!(
-                "Tenir's own image is {tenir_image}; the cluster pulls every pack image from where the release pins it"
+                "{}; the cluster pulls every pack image from where the release pins it",
+                tenir_said(&tenir_image)
             ),
             made: Made { tenir_image },
         });
@@ -134,13 +156,19 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<Ended> {
             tenir_seen = found;
         }
     }
+    // A copy that could not be read is pinned by the digest of the image
+    // its release publishes, which anyone may read in Tenir's own repository.
+    let published_seen = match tenir_seen {
+        Seen::Unread(_) if tenir != published => Some(seen(&published).await),
+        _ => None,
+    };
     Ok(ended(
         &registry,
         inputs.repository,
         wanted.len(),
         &missing,
         &unread,
-        pinned(&tenir, &tenir_seen),
+        pinned_in_mirror(&tenir, &tenir_seen, published_seen.as_ref()),
     ))
 }
 
@@ -165,11 +193,12 @@ fn ended(
             missing.join(", ")
         ));
     }
+    let tenir = tenir_said(&tenir_image);
     let note = if unread.is_empty() {
-        format!("all {all} images are in the mirror {registry}; Tenir's own is {tenir_image}")
+        format!("all {all} images are in the mirror {registry}; {tenir}")
     } else {
         format!(
-            "{} of {all} images could not be read from here, which says nothing of the cluster, whose nodes pull them as they are set up to: {}; Tenir's own is {tenir_image}",
+            "{} of {all} images could not be read from here, which says nothing of the cluster, whose nodes pull them as they are set up to: {}; {tenir}",
             unread.len(),
             unread.join(", ")
         )
@@ -226,6 +255,37 @@ mod tests {
             "registry.example.com/acme/mirror/tenir:0.8.2"
         );
         assert!(note.contains("says nothing of the cluster"), "{note}");
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_read_is_pinned_by_the_published_image_s_digest() {
+        let copy = "registry.example.com/acme/mirror/tenir:0.8.2";
+        let published = Seen::There {
+            digest: "sha256:1".into(),
+        };
+        assert_eq!(
+            pinned_in_mirror(copy, &Seen::Unread("401".into()), Some(&published)),
+            "registry.example.com/acme/mirror/tenir:0.8.2@sha256:1"
+        );
+        // The copy's own digest, when it was read, is the one pinned.
+        assert_eq!(
+            pinned_in_mirror(
+                copy,
+                &Seen::There {
+                    digest: "sha256:2".into()
+                },
+                Some(&published)
+            ),
+            "registry.example.com/acme/mirror/tenir:0.8.2@sha256:2"
+        );
+        // Neither read: the tag, which the note says.
+        let by_tag = pinned_in_mirror(
+            copy,
+            &Seen::Unread("401".into()),
+            Some(&Seen::Unread("401".into())),
+        );
+        assert_eq!(by_tag, copy);
+        assert!(tenir_said(&by_tag).contains("by its tag"));
     }
 
     #[test]
