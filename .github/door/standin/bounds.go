@@ -9,19 +9,21 @@
 //	    each request's status, how long it took, the start of its body, and
 //	    whether its answer carried a header of Envoy's.
 //	standin streams --addr <host:port> --ca <pem> --path <path> --token <jwt> --streams N [--header k:v]… --out <file>
-//	    one HTTP/2 connection that opens N streams at once, without waiting
-//	    for any: the door's SETTINGS_MAX_CONCURRENT_STREAMS, each stream's
-//	    status, and each reset by its error code.
+//	    one HTTP/2 connection, by prior knowledge when the door offers no
+//	    ALPN, that opens N streams at once, without waiting for any: the
+//	    door's SETTINGS_MAX_CONCURRENT_STREAMS, each stream's status, and each
+//	    reset by its error code.
 //	standin hold --addr <host:port> [--tls] [--ca <pem>] [--send <text>] --limit <duration> --out <file>
 //	    one connection that sends --send (Go's quoted string syntax: \r\n),
 //	    or nothing, and waits: when the door closed it, and what it sent.
 //	standin conns --addr <host:port> --ca <pem> --count N --path <path> --token <jwt>
 //	    --status-url <url> --ready-url <url> --out <file> --release <file> --hold <duration>
-//	    N connections at once, held: how many the door took and how many it
-//	    closed at once; then, while they are held, a request on one it took,
-//	    a new connection, the status URL and the readiness URL. It writes
-//	    --out, and holds the connections until --release exists or --hold
-//	    has passed.
+//	    N connections at once, held: how many the door took, and of those how
+//	    many it closed, when and how; then, while they are held, a request on
+//	    one it took, a new connection, the status URL and the readiness URL.
+//	    It writes --out, holds the connections until --release exists or
+//	    --hold has passed, and writes what it then holds to
+//	    <--out without .json>-at-release.json.
 //
 // The door's name is always agents.tenir-door.svc, checked against --ca.
 package main
@@ -200,9 +202,9 @@ func streams(args []string) {
 		log.Fatal(err)
 	}
 	defer conn.Close()
-	if conn.ConnectionState().NegotiatedProtocol != "h2" {
-		log.Fatalf("the door chose %q, not h2", conn.ConnectionState().NegotiatedProtocol)
-	}
+	// The door offers no ALPN: a caller that speaks HTTP/2 to it does so by
+	// prior knowledge, and Envoy's codec tells it by the preface.
+	negotiated := conn.ConnectionState().NegotiatedProtocol
 	if _, err := io.WriteString(conn, http2.ClientPreface); err != nil {
 		log.Fatal(err)
 	}
@@ -355,7 +357,7 @@ func streams(args []string) {
 			envoy++
 		}
 	}
-	writeJSON(*out, map[string]any{"max_concurrent_streams": maxStreams, "opened": *count, "statuses": statuses,
+	writeJSON(*out, map[string]any{"alpn": negotiated, "max_concurrent_streams": maxStreams, "opened": *count, "statuses": statuses,
 		"resets": resets, "unanswered": unanswered, "goaway": goaway, "with_envoy_headers": envoy,
 		"ms": nowMs() - began})
 }
@@ -418,16 +420,24 @@ func conns(args []string) {
 	holdFor := flags.Duration("hold", 40*time.Second, "how long to hold at most")
 	_ = flags.Parse(args)
 	config := tlsTo(*ca, "http/1.1")
-	held := make([]*tls.Conn, *count)
-	failures := map[string]int{}
+	// One connection the door takes is kept for a request; every other one
+	// is read until the door closes it, which records when and how.
+	type watched struct {
+		conn   *tls.Conn
+		closed int64 // ms after its handshake, or -1 while open
+		why    string
+	}
 	var mu sync.Mutex
+	var all []*watched
+	var asking *tls.Conn
+	failures := map[string]int{}
 	var wg sync.WaitGroup
 	gate := make(chan struct{}, 64)
 	began := time.Now()
-	for i := range held {
+	for i := 0; i < *count; i++ {
 		wg.Add(1)
 		gate <- struct{}{}
-		go func(i int) {
+		go func() {
 			defer wg.Done()
 			defer func() { <-gate }()
 			dialer := &net.Dialer{Timeout: 10 * time.Second}
@@ -438,68 +448,87 @@ func conns(args []string) {
 				mu.Unlock()
 				return
 			}
-			held[i] = conn
-		}(i)
+			opened := time.Now()
+			mu.Lock()
+			if asking == nil {
+				asking = conn
+				mu.Unlock()
+				return
+			}
+			w := &watched{conn: conn, closed: -1}
+			all = append(all, w)
+			mu.Unlock()
+			go func() {
+				var one [1]byte
+				_, err := conn.Read(one[:])
+				mu.Lock()
+				w.closed = time.Since(opened).Milliseconds()
+				w.why = "data"
+				if err != nil {
+					w.why = shortError(err)
+				}
+				mu.Unlock()
+			}()
+		}()
 	}
 	wg.Wait()
 	opened := time.Since(began).Milliseconds()
-	// The door closes a connection past its cap as soon as it accepts it; a
-	// handshake that raced the close is found here.
 	time.Sleep(time.Second)
-	alive := []*tls.Conn{}
-	closedAfter := 0
-	for _, conn := range held {
-		if conn == nil {
-			continue
+	// What the door holds now, and what it closed, when and how.
+	tally := func() map[string]any {
+		mu.Lock()
+		defer mu.Unlock()
+		open, after := 0, []int64{}
+		why := map[string]int{}
+		for _, w := range all {
+			if w.closed < 0 {
+				open++
+				continue
+			}
+			after = append(after, w.closed)
+			why[w.why]++
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
-		var one [1]byte
-		_, err := conn.Read(one[:])
-		var timeout net.Error
-		if errors.As(err, &timeout) && timeout.Timeout() {
-			_ = conn.SetReadDeadline(time.Time{})
-			alive = append(alive, conn)
-		} else {
-			closedAfter++
-			_ = conn.Close()
+		if asking != nil {
+			open++
 		}
+		low, high := int64(-1), int64(-1)
+		for _, a := range after {
+			if low < 0 || a < low {
+				low = a
+			}
+			if a > high {
+				high = a
+			}
+		}
+		return map[string]any{"held": open, "closed_after_handshake": len(after), "closed_ms_lowest": low,
+			"closed_ms_highest": high, "closed_how": why}
 	}
-	result := map[string]any{"asked": *count, "held": len(alive), "refused_at_handshake": failures,
-		"closed_after_handshake": closedAfter, "open_ms": opened}
-	// A request on a connection the door holds.
-	if len(alive) > 0 {
-		conn := alive[0]
+	result := tally()
+	result["asked"], result["refused_at_handshake"], result["open_ms"] = *count, failures, opened
+	ask := func(conn *tls.Conn) string {
 		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		defer func() { _ = conn.SetDeadline(time.Time{}) }()
 		fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nx-test-answer: own\r\n\r\n",
 			*path, doorName, *token)
 		response, err := http.ReadResponse(bufio.NewReader(conn), nil)
 		if err != nil {
-			result["held_request"] = shortError(err)
-		} else {
-			_, _ = io.Copy(io.Discard, response.Body)
-			_ = response.Body.Close()
-			result["held_request"] = response.StatusCode
+			return "closed: " + shortError(err)
 		}
-		_ = conn.SetDeadline(time.Time{})
+		_, _ = io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+		return fmt.Sprintf("answered %d", response.StatusCode)
+	}
+	// A request on a connection the door holds.
+	if asking != nil {
+		result["held_request"] = ask(asking)
 	}
 	// A new connection, and a request on it if the door takes it.
-	{
-		dialer := &net.Dialer{Timeout: 5 * time.Second}
-		conn, err := tls.DialWithDialer(dialer, "tcp", *addr, config)
-		if err != nil {
-			result["new_connection"] = "refused: " + shortError(err)
-		} else {
-			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-			fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nx-test-answer: own\r\n\r\n",
-				*path, doorName, *token)
-			response, err := http.ReadResponse(bufio.NewReader(conn), nil)
-			if err != nil {
-				result["new_connection"] = "closed: " + shortError(err)
-			} else {
-				result["new_connection"] = fmt.Sprintf("answered %d", response.StatusCode)
-			}
-			_ = conn.Close()
-		}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	if conn, err := tls.DialWithDialer(dialer, "tcp", *addr, config); err != nil {
+		result["new_connection"] = "refused: " + shortError(err)
+	} else {
+		result["new_connection"] = ask(conn)
+		_ = conn.Close()
 	}
 	plain := &http.Client{Timeout: 5 * time.Second}
 	for key, url := range map[string]string{"status": *statusURL, "ready": *readyURL} {
@@ -520,8 +549,16 @@ func conns(args []string) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	for _, conn := range alive {
-		_ = conn.Close()
+	final := tally()
+	final["held_for_ms"] = time.Since(began).Milliseconds()
+	writeJSON(strings.TrimSuffix(*out, ".json")+"-at-release.json", final)
+	mu.Lock()
+	for _, w := range all {
+		_ = w.conn.Close()
+	}
+	mu.Unlock()
+	if asking != nil {
+		_ = asking.Close()
 	}
 }
 

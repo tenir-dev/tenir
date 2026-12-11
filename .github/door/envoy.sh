@@ -1048,7 +1048,7 @@ advertised=$(jq '.max_concurrent_streams' "${bounds}/streams.json")
 answered=$(jq '[.statuses[]] | add // 0' "${bounds}/streams.json")
 refused_streams=$(jq '.resets.REFUSED_STREAM // 0' "${bounds}/streams.json")
 answered_ok=$(jq '(.statuses["200"] // 0) + (.statuses["503"] // 0)' "${bounds}/streams.json")
-echo "streams: the door advertised ${advertised}; of ${opened} streams opened at once, ${answered} were answered and" \
+echo "streams: over ALPN '$(jq -r .alpn "${bounds}/streams.json")', the door advertised ${advertised}; of ${opened} streams opened at once, ${answered} were answered and" \
   "${refused_streams} refused with REFUSED_STREAM"
 [[ "${advertised}" -eq "${cap_streams}" ]] || fail "streams: the door advertised ${advertised}, not ${cap_streams}"
 [[ "${answered}" -le "${cap_streams}" ]] || fail "streams: ${answered} streams answered on one connection"
@@ -1066,9 +1066,12 @@ before_memory=$(memory)
 echo "connections: before, Envoy's memory ${before_memory}, the container's $(cgroup)"
 overload | tee "${bounds}/overload-before.txt"
 rm -f "${work}/release"
+# Envoy says, in its log, why it closes each connection, for this case alone.
+sudo curl -s -X POST --unix-socket "${work}/admin/admin.sock" \
+  "http://localhost/logging?connection=debug&conn_handler=debug" >/dev/null
 asked=$((cap_connections + 100))
 "${work}/standin" conns --addr 127.0.0.1:8443 --ca "${pki}/ca.pem" --count "${asked}" \
-  --path /growth/release-helper/whoami --token "${pod}" --status-url "http://127.0.0.1:8090/routes/${version}" \
+  --path /growth/release-helper/whoami --token "${pod}" --status-url http://127.0.0.1:8090/loaded \
   --ready-url http://127.0.0.1:8081/ready --out "${bounds}/connections.json" --release "${work}/release" --hold 40s \
   2>"${bounds}/connections.log" &
 conns_pid=$!
@@ -1081,11 +1084,16 @@ echo "connections: while held, Envoy's memory ${held_memory}, the container's $(
 overload | tee "${bounds}/overload-held.txt"
 admin /stats | grep -E '^listener\.0\.0\.0\.0_(8443|8090|8081)\.downstream_(cx_active|cx_total|global_cx_overflow|cx_overload_reject)' |
   tee "${bounds}/listeners-held.txt"
-expect 200 "connections: the keeper's check of the routes, at the cap" "http://127.0.0.1:8090/routes/${version}"
+# The cases above left Envoy on a later version of the files than
+# ${version}: the status listener's /loaded answers whatever it holds.
+expect 200 "connections: the keeper's check of what Envoy loaded, at the cap" http://127.0.0.1:8090/loaded
 expect 200 "connections: the kubelet's probe, at the cap" http://127.0.0.1:8081/ready
 touch "${work}/release"
 wait "${conns_pid}" || fail "connections: the client failed: $(cat "${bounds}/connections.log")"
+sudo curl -s -X POST --unix-socket "${work}/admin/admin.sock" \
+  "http://localhost/logging?connection=info&conn_handler=info" >/dev/null
 echo "connections: $(jq -c . "${bounds}/connections.json")"
+echo "connections: at release, $(jq -c . "${bounds}/connections-at-release.json")"
 held=$(jq '.held' "${bounds}/connections.json")
 pressure=$(awk -F': ' '$1 == "overload.envoy.resource_monitors.cgroup_memory.pressure" { print $2 }' "${bounds}/overload-held.txt")
 failed_reads=$(awk -F': ' '$1 == "overload.envoy.resource_monitors.cgroup_memory.failed_updates" { print $2 }' \
@@ -1098,8 +1106,10 @@ echo "connections: the door held ${held} of ${asked} and refused ${overflowed:-n
 [[ "${held}" -le "${cap_connections}" ]] || fail "connections: the door held ${held}, past its cap"
 # The stalled connections above, if still open, count too.
 [[ "${held}" -ge "$((cap_connections - 8))" ]] || fail "connections: the door held ${held}, well short of its cap"
+still=$(jq '.held' "${bounds}/connections-at-release.json")
+[[ "${still}" -ge "$((cap_connections - 8))" ]] || fail "connections: the door held ${still} at release, well short of its cap"
 [[ "${overflowed:-0}" -ge "$((asked - cap_connections))" ]] || fail "connections: Envoy refused ${overflowed:-0} at its cap"
-[[ "$(jq '.held_request' "${bounds}/connections.json")" == 200 ]] ||
+[[ "$(jq -r '.held_request' "${bounds}/connections.json")" == "answered 200" ]] ||
   fail "connections: a request on a connection the door held got $(jq '.held_request' "${bounds}/connections.json")"
 jq -e '.new_connection | test("^(refused|closed)")' "${bounds}/connections.json" >/dev/null ||
   fail "connections: a new connection at the cap was $(jq '.new_connection' "${bounds}/connections.json")"

@@ -113,7 +113,7 @@
 //! (design 19.5), and CI's job `door` shows each bound on Envoy 1.39.5:
 //!
 //! - Each team's requests reach the router on a budget of the team's own
-//!   ([`team_budget`], [`team_router_cluster`]): a team whose agent answers
+//!   ([`team_budget`], `team_router_cluster`): a team whose agent answers
 //!   slowly fills its own, its callers get the door's 503 with
 //!   [`TEAM_FULL_BODY`], and other teams' requests go on.
 //! - A caller's HTTP/2 connection carries at most [`STREAMS_PER_CONNECTION`]
@@ -123,7 +123,7 @@
 //!   request in flight ends after [`IDLE_CONNECTION`].
 //! - One pod takes at most [`MAX_CONNECTIONS`] connections from callers, and
 //!   sheds new requests and connections before its memory limit, while its
-//!   readiness and status listeners go on answering ([`overload_manager`]).
+//!   readiness and status listeners go on answering (`overload_manager`).
 //! - No `x-envoy-*` header reaches a caller, whoever set it ([`ENVOY_PREFIX`]).
 //!
 //! What they do not stop: a caller that stays within them and still costs
@@ -274,11 +274,11 @@ pub const HANDSHAKE_WITHIN: &str = "5s";
 pub const IDLE_CONNECTION: &str = "60s";
 /// The most connections one door pod takes from callers at once, on the
 /// agents' listener; the ready and status listeners are not refused at it
-/// ([`overload_manager`]).
+/// (`overload_manager`).
 pub const MAX_CONNECTIONS: u32 = 2048;
 /// The share of the container's memory limit at which the door stops taking
 /// new requests and new connections, and before it the share at which it
-/// gives freed memory back ([`overload_manager`]).
+/// gives freed memory back (`overload_manager`).
 pub const SHED_AT: f64 = 0.95;
 pub const SHRINK_AT: f64 = 0.90;
 
@@ -1290,7 +1290,7 @@ fn driver_redirect_to_refusal() -> Value {
 /// a driver's redirect becomes a refusal ([`driver_redirect_to_refusal`]),
 /// and a request refused because its team's budget towards the router is
 /// full (response flag `UO`, upstream overflow) gets [`TEAM_FULL_BODY`] with
-/// Envoy's own 503 ([`team_router_cluster`]). Every other local reply is as
+/// Envoy's own 503 (`team_router_cluster`). Every other local reply is as
 /// Envoy makes it.
 fn local_replies() -> Value {
     json!({ "mappers": [
@@ -1366,7 +1366,7 @@ fn ready_listener() -> Value {
         "address": { "socket_address": { "address": "0.0.0.0", "port_value": READY_PORT } },
         // The kubelet's probe and the keeper's checks are answered while the
         // agents' listener is at its cap of connections, and while the door
-        // sheds requests for memory ([`overload_manager`]).
+        // sheds requests for memory (`overload_manager`).
         "ignore_global_conn_limit": true,
         "bypass_overload_manager": true,
         "filter_chains": [{
@@ -1411,7 +1411,7 @@ fn status_listener(version: &str) -> Value {
         "address": { "socket_address": { "address": "0.0.0.0", "port_value": STATUS_PORT } },
         // The kubelet's probe and the keeper's checks are answered while the
         // agents' listener is at its cap of connections, and while the door
-        // sheds requests for memory ([`overload_manager`]).
+        // sheds requests for memory (`overload_manager`).
         "ignore_global_conn_limit": true,
         "bypass_overload_manager": true,
         "filter_chains": [{
@@ -1627,7 +1627,7 @@ fn router_cluster(team: &Name) -> String {
 ///   connection still being made counts as waiting, so a burst on a cold
 ///   cluster may be refused sooner.
 /// - Past both, the caller gets the door's 503 at once, with
-///   [`TEAM_FULL_BODY`] ([`local_replies`]), and the router sees nothing of
+///   [`TEAM_FULL_BODY`] (`local_replies`), and the router sees nothing of
 ///   it.
 ///
 /// Envoy counts the thresholds across all its worker threads, and may let a
