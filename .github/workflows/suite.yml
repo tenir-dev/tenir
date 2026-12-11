@@ -86,6 +86,10 @@ jobs:
         env:
           GOTOOLCHAIN: auto
           SCENARIOS: ${{ inputs.scenarios }}
+          # agent-first's platform needs more room than one node of this
+          # runner has: alone, it runs on two kind nodes
+          # (suite/cluster/substrate-nodes.patch). Every other run keeps one.
+          TENIR_SUITE_NODES: ${{ inputs.scenarios == 'agent-first' && '2' || '1' }}
         run: |
           read -r -a chosen <<< "${SCENARIOS}"
           suite/run.sh "${chosen[@]}"

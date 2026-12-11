@@ -55,9 +55,17 @@ fi
 # KIND_EXPERIMENTAL_DOCKER_NETWORK, and changes nothing without it.
 git -C "${substrate}" checkout --quiet -- hack/create-kind-cluster.sh
 git -C "${substrate}" apply "${here}/substrate-registry.patch"
+# TENIR_SUITE_NODES kind nodes in all, one when unset (substrate-nodes.patch).
+git -C "${substrate}" apply "${here}/substrate-nodes.patch"
 # The script's kind wrapper finds its tools from the working directory.
 (cd "${substrate}" && KIND_CLUSTER_NAME="${cluster}" hack/create-kind-cluster.sh)
 kubectl config use-context "kind-${cluster}" >/dev/null
+# kind keeps its control plane's taint once the cluster has workers; the
+# suite's pods may go on every node, as on the one node of a single-node
+# cluster.
+if [[ "${TENIR_SUITE_NODES:-1}" -gt 1 ]]; then
+  kubectl taint nodes --all node-role.kubernetes.io/control-plane- >/dev/null
+fi
 
 # Each kind node watches files for its kubelet and kube-proxy, and on one
 # Docker VM they share its inotify instances. Beside another cluster, kind's
