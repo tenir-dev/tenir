@@ -54,7 +54,7 @@ requires:
   - id: room
     source: "Tenir, docs/reference/upstream.md, Agent Substrate's requests as Tenir installs it"
     check:
-      room: { cpu: 2310m, memory: 1824Mi }
+      room: { cpu: 2310m, memory: 1824Mi, largestPod: { name: postgres, cpu: 2010m, memory: 1056Mi } }
   - id: snapshot-storage
     source: "Agent Substrate v1.0.1, docs/guides/operator-install.md, Settings: storage.*. Tenir, docs/reference/upstream.md, Snapshot storage"
     check: snapshotStorage

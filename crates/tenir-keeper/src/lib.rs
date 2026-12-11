@@ -39,6 +39,7 @@ pub mod repair;
 pub mod run;
 pub mod runs;
 pub mod self_update;
+pub mod served;
 pub mod sign_in;
 pub mod state;
 pub mod trial;
@@ -223,6 +224,19 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// from the merge again, and a step whose pods still roll then can be
     /// late on its first tick.
     pull_waited: Mutex<BTreeMap<(Id, String), Timestamp>>,
+    /// How long a team's session driver goes between two reads of its
+    /// agents' ConfigMaps: a placed agent is said to be placed only once its
+    /// ConfigMap has held its file, with the driver ready, for two of these
+    /// ([`served::DRIVER_WAIT`]).
+    pub driver_pass: std::time::Duration,
+    /// What the build under way said of the room, by its entry, while the
+    /// cluster seemed to lack it: kept until that entry closes, or until
+    /// neither the record nor an open change holds it
+    /// ([`Self::room_said`]).
+    room_said: Mutex<Option<(Id, String)>>,
+    /// What this keeper saw serve the placed agents ([`served`]): a cache
+    /// that a restart empties, which only makes it ask the cluster again.
+    serving: Mutex<served::Serving>,
     pub checker: C,
     pub inputs: Inputs,
     /// Brings AX's objects to the record after each merge, when set.
@@ -257,8 +271,13 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// The engine's reading of why each unmet workload's run failed.
     likely: Mutex<BTreeMap<tenir_record::values::WorkloadRef, String>>,
     /// Why each accepted agent is not placed as accepted, from the last
-    /// placing: what it waits for, or why it cannot be rendered.
+    /// placing: what it waits for, or why it cannot be rendered; and for a
+    /// placed agent, when the door was seen to serve it or what it waits for.
     agents_said: Mutex<BTreeMap<tenir_record::values::WorkloadRef, String>>,
+    /// What the last views said of each workload before the agents' words
+    /// were added: the placing step of the same tick names its agents again
+    /// on these ([`state::rename_agent_waits`]).
+    view_bases: Mutex<BTreeMap<String, String>>,
     /// Tells the crews when a decision opens or a promise becomes unmet.
     pub notifier: Option<Arc<notify::Notifier>>,
     /// Words drafts, explanations and decisions, and proposes patches; every
@@ -351,6 +370,9 @@ impl<H, S> Keeper<H, S> {
             router_within: ROUTER_WITHIN,
             router_since: Mutex::new(BTreeMap::new()),
             pull_waited: Mutex::new(BTreeMap::new()),
+            driver_pass: served::DRIVER_PASS,
+            room_said: Mutex::new(None),
+            serving: Mutex::new(served::Serving::default()),
             checker: NoChecks,
             inputs: Inputs {
                 keeper_image: format!("ghcr.io/tenir-dev/tenir:{}", env!("CARGO_PKG_VERSION")),
@@ -380,6 +402,7 @@ impl<H, S> Keeper<H, S> {
             matters: Mutex::new(matters::Memory::default()),
             likely: Mutex::new(BTreeMap::new()),
             agents_said: Mutex::new(BTreeMap::new()),
+            view_bases: Mutex::new(BTreeMap::new()),
             notifier: None,
             engine: Arc::new(tenir_engine::NoEngine),
             releases: None,
@@ -417,6 +440,9 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             router_within: self.router_within,
             router_since: self.router_since,
             pull_waited: self.pull_waited,
+            driver_pass: self.driver_pass,
+            room_said: self.room_said,
+            serving: self.serving,
             checker,
             inputs,
             ax: self.ax,
@@ -436,6 +462,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             matters: self.matters,
             likely: self.likely,
             agents_said: self.agents_said,
+            view_bases: self.view_bases,
             notifier: self.notifier,
             engine: self.engine,
             releases: self.releases,
@@ -617,12 +644,26 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
 
     /// The declarations picked up since this was last asked.
     /// What the placing step said, at the last tick that reached it, of
-    /// each agent that is not placed as accepted: why it waits or failed.
+    /// each agent that is not placed as accepted: why it waits or failed;
+    /// and of each placed agent, when the door was seen to serve it or what it
+    /// waits for ([`served`]).
     pub fn agents_said(&self) -> BTreeMap<tenir_record::values::WorkloadRef, String> {
         self.agents_said
             .lock()
             .map(|said| said.clone())
             .unwrap_or_default()
+    }
+
+    /// What the build under way said of the room when it opened, while the
+    /// cluster seemed to lack it (design section 10, "Room is said, and is
+    /// no gate"); nothing once its entry has closed or its change was
+    /// closed without a merge, and nothing for a build that had the room,
+    /// could not read it, or has no door.
+    pub fn room_said(&self) -> Option<String> {
+        self.room_said
+            .lock()
+            .ok()
+            .and_then(|said| said.as_ref().map(|(_, words)| words.clone()))
     }
 
     /// What the last tick saw of the workloads and the platform, once.
@@ -2000,7 +2041,25 @@ where
         if let Ok(mut last) = self.record.lock() {
             *last = Some(Arc::new(record.clone()));
         }
-        let Ok(changes) = self.open_now().await else {
+        let read = self.open_now().await;
+        // The room's words last while their build is under way: not once its
+        // entry has closed, nor when the record does not hold its entry and
+        // its change is not open, as when ops closed it without a merge.
+        if let Ok(mut said) = self.room_said.lock()
+            && said.as_ref().is_some_and(|(id, _)| {
+                match record.changelog.get(&(self.cluster.clone(), id.clone())) {
+                    Some(entry) => entry.outcome.is_some(),
+                    // Before it merges, the build's one change is its own.
+                    None => read.as_ref().is_ok_and(|changes| {
+                        let branch = format!("{}{id}", self.branch_prefix);
+                        !changes.iter().any(|c| c.change.branch == branch)
+                    }),
+                }
+            })
+        {
+            *said = None;
+        }
+        let Ok(changes) = read else {
             return;
         };
         let change_lines: Vec<state::ChangeLine> = changes
@@ -2142,6 +2201,12 @@ where
         let matters = self.matters(record, &runs, &waiting).await;
         let mut workloads = state::workload_views(record, &self.cluster, &open, &runs);
         state::name_placements(&mut workloads, record, &self.cluster, &placements);
+        if let Ok(mut bases) = self.view_bases.lock() {
+            *bases = workloads
+                .iter()
+                .map(|v| (v.workload.clone(), v.because.clone()))
+                .collect();
+        }
         if let Ok(said) = self.agents_said.lock() {
             state::name_agent_waits(&mut workloads, &said);
         }
@@ -2427,10 +2492,19 @@ where
                         )
                         .await?;
                         self.name_pull_waits(&record, &platform, &mut said).await;
+                        // A placed agent is placed once the door serves
+                        // it: until then the keeper is not idle.
+                        let serving = self.served(&record, &platform, &mut said).await;
                         if let Ok(mut agents) = self.agents_said.lock() {
+                            if let Ok(mut views) = self.views.lock()
+                                && let Some(views) = views.as_mut()
+                                && let Ok(bases) = self.view_bases.lock()
+                            {
+                                state::rename_agent_waits(&mut views.workloads, &bases, &said);
+                            }
                             *agents = said;
                         }
-                        placing
+                        placing.or(serving)
                     }
                     None => None,
                 };
