@@ -59,7 +59,7 @@ What each step deletes:
 - **The platform**: Agent Substrate, AX, the worker pool and the credential provider's policy, as the record last rendered them.
 - **The agents' parts, where a team has an agent placed.** They keep serving after the keeper is gone, as the scheduled runs do:
   - the door, in the namespace `tenir-door`: its Deployment `door` of two pods, its ConfigMap `door-config` with the routes, its Services `agents` and `door-status`, its service account, its disruption budget and its network policy. Callers inside the cluster reach the agents through it at `https://agents.tenir-door.svc/<team>/<agent>/`;
-  - each team's session driver, in the team's runs namespace: the Deployment `session-driver` of two pods, its headless Service, account, Role, RoleBinding, disruption budget and network policy, its Lease `tenir-session-driver`, the team's scenario account `tenir-scenario` and one ConfigMap for each agent, labelled `tenir.dev/agent`, which holds the agent's file;
+  - each team's session driver, in the team's runs namespace: the Deployment `session-driver` of two pods, its headless Service, account, Role, RoleBinding, disruption budget and network policy, its Lease `tenir-session-driver`, the team's scenario account `tenir-scenario` and one ConfigMap for each agent, labelled `tenir.dev/agent`, which holds the agent's file. For a team that has no task, Tenir also made the runs namespace itself and its quota `tenir-runs`;
   - each team's atespace in Agent Substrate, with its access policy and the actors of the agents' sessions.
 
   The door and the drivers need Agent Substrate and the worker pool, not the keeper. Argo CD no longer applies the record, so a change to an agent that is merged after the keeper is gone does not reach them.
@@ -76,7 +76,7 @@ What each step deletes:
 
 ## Taking the agents off
 
-Do this only when no caller needs the agents: the door stops answering them. Take the door first, then each team's driver.
+Do this after step 1 above: while Argo CD applies the record, it puts these objects back. And do it only when no caller needs the agents: the door stops answering them. Take the door first, then each team's driver.
 
 ```bash
 kubectl delete namespace tenir-door
@@ -91,7 +91,15 @@ kubectl -n tenir-runs-<team> delete configmap -l tenir.dev/agent
 kubectl -n tenir-runs-<team> delete serviceaccount tenir-scenario
 ```
 
-A team that has no scheduled run has nothing else in its runs namespace, and you may delete the namespace instead. One that has runs keeps it. Tenir prints no command for the team's atespace and the agents' actors in Agent Substrate; they stay until you remove them there or remove Agent Substrate.
+The runs namespace stays. It still holds any credential of the team that ops made there, its copy of the pull Secret and its quota `tenir-runs`, which still counts room for the driver's three pods. It also keeps the label that lets its pods reach Agent Substrate's API. Take the label off:
+
+```bash
+kubectl label namespace tenir-runs-<team> ate.dev/api-access-
+```
+
+Delete the namespace itself only when the team has no scheduled run and you no longer need its credentials.
+
+Tenir prints no command for what Agent Substrate holds. The team's atespace and the actors of the agents' sessions stay until you remove them there or remove Agent Substrate. Agent Substrate's router still admits the door's identity, `spiffe://cluster.local/ns/tenir-door/sa/door`, and each team's atespace still makes the account `session-driver` of the team's runs namespace its editor. Until you change that in Agent Substrate or remove it, let nobody make a namespace `tenir-door`, or an account `session-driver` in a runs namespace.
 
 ## What stops
 
