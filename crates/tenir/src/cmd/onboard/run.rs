@@ -146,10 +146,12 @@ fn keep_given(state: &mut State, chosen: &Chosen, context: &str, registry: &str)
         .clone_from(&chosen.database_volume);
 }
 
-/// Why the run waits when preflight finds requirements of the cluster not
-/// met: each one, and the command that says what each needs.
+/// Why the run waits when preflight finds `count` requirements of the
+/// cluster not met: each one, as `<pack>/<id>: <reason>`, and the command
+/// that says what each needs.
 fn not_met(
-    judged: &crate::cmd::preflight::Judged,
+    count: usize,
+    reasons: &[String],
     cluster: &str,
     context: &str,
     kubeconfig: Option<&std::path::Path>,
@@ -157,14 +159,12 @@ fn not_met(
     let kubeconfig = kubeconfig
         .map(|path| format!(" --kubeconfig {}", path.display()))
         .unwrap_or_default();
-    let reasons: Vec<&str> = judged
-        .not_met_reasons
+    let reasons: Vec<&str> = reasons
         .iter()
         .map(|reason| reason.trim_end_matches('.'))
         .collect();
     format!(
-        "tenir preflight finds {} requirement(s) of the cluster {cluster} not met, through the context {context}: {}; tenir preflight --context {context}{kubeconfig} says what each needs",
-        judged.not_met,
+        "tenir preflight finds {count} requirement(s) of the cluster {cluster} not met, through the context {context}: {}; tenir preflight --context {context}{kubeconfig} says what each needs",
         reasons.join("; ")
     )
 }
@@ -957,7 +957,8 @@ impl Release<'_> {
             // again.
             self.env.store.save(state)?;
             return Ok(Outcome::Waits(not_met(
-                &judged,
+                judged.not_met,
+                &judged.not_met_reasons,
                 &chosen.cluster,
                 &context,
                 chosen.kubeconfig.as_deref(),
@@ -1434,22 +1435,17 @@ mod tests {
 
     #[test]
     fn a_requirement_not_met_names_each_and_the_command_that_says_more() {
-        let judged = crate::cmd::preflight::Judged {
-            met: 7,
-            not_met: 2,
-            unknown: 3,
-            not_met_reasons: vec![
-                "agent-substrate/certificate-apis: certificates.k8s.io does not serve clustertrustbundles.".into(),
-                "worker-pool/memory: no node offers 8Gi.".into(),
-            ],
-        };
+        let reasons = [
+            "agent-substrate/certificate-apis: certificates.k8s.io does not serve clustertrustbundles.".to_owned(),
+            "worker-pool/memory: no node offers 8Gi.".to_owned(),
+        ];
         assert_eq!(
-            not_met(&judged, "lab", "gke-lab", None),
+            not_met(2, &reasons, "lab", "gke-lab", None),
             "tenir preflight finds 2 requirement(s) of the cluster lab not met, through the context gke-lab: agent-substrate/certificate-apis: certificates.k8s.io does not serve clustertrustbundles; worker-pool/memory: no node offers 8Gi; tenir preflight --context gke-lab says what each needs"
         );
         let kubeconfig = std::path::Path::new("/home/alice/.kube/lab");
         assert!(
-            not_met(&judged, "lab", "gke-lab", Some(kubeconfig)).ends_with(
+            not_met(2, &reasons, "lab", "gke-lab", Some(kubeconfig)).ends_with(
                 "tenir preflight --context gke-lab --kubeconfig /home/alice/.kube/lab says what each needs"
             )
         );
