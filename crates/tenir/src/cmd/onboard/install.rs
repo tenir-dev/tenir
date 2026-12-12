@@ -188,9 +188,70 @@ fn with_credentials(objects: Vec<Value>, inputs: &Inputs<'_>) -> anyhow::Result<
     Ok(with)
 }
 
+/// What `remove` deletes, in the order `tenir install --uninstall` prints
+/// it: Argo CD's applications and projects of the record, the keeper's
+/// grant in Argo CD's namespace, then the keeper's namespace and its
+/// cluster-wide reader. One list, so `down` and the printed commands
+/// cannot drift apart; a test pins it.
+fn removable<'a>(
+    argo: &'a str,
+    tenir: &'a str,
+) -> [(&'a str, &'a str, &'a str, Option<&'a str>, &'a str); 9] {
+    let argo_cd = "argoproj.io/v1alpha1";
+    let rbac = "rbac.authorization.k8s.io/v1";
+    [
+        (
+            argo_cd,
+            "Application",
+            "applications",
+            Some(argo),
+            "tenir-system",
+        ),
+        (
+            argo_cd,
+            "Application",
+            "applications",
+            Some(argo),
+            "tenir-apps",
+        ),
+        (
+            argo_cd,
+            "AppProject",
+            "appprojects",
+            Some(argo),
+            "tenir-system",
+        ),
+        (
+            argo_cd,
+            "AppProject",
+            "appprojects",
+            Some(argo),
+            "tenir-apps",
+        ),
+        (
+            rbac,
+            "RoleBinding",
+            "rolebindings",
+            Some(argo),
+            "tenir-keeper-pin",
+        ),
+        (rbac, "Role", "roles", Some(argo), "tenir-keeper-pin"),
+        ("v1", "Namespace", "namespaces", None, tenir),
+        (
+            rbac,
+            "ClusterRoleBinding",
+            "clusterrolebindings",
+            None,
+            "tenir-reader",
+        ),
+        (rbac, "ClusterRole", "clusterroles", None, "tenir-reader"),
+    ]
+}
+
 /// What `tenir install --uninstall` lists, deleted through the context, in
-/// its order: Argo CD's applications and projects of the record, then the
-/// keeper's namespace and its cluster-wide reader. What the record built
+/// its order: Argo CD's applications and projects of the record, the
+/// keeper's grant in Argo CD's namespace, then the keeper's namespace and
+/// its cluster-wide reader. What the record built
 /// stays, and so do the cluster and Argo CD. The objects deleted, by name.
 pub async fn remove(
     kubeconfig: Option<&Path>,
@@ -204,47 +265,7 @@ pub async fn remove(
     say(&format!(
         "removing what Tenir installed from {server}, through the context {context}"
     ));
-    let argo_cd = "argoproj.io/v1alpha1";
-    let rbac = "rbac.authorization.k8s.io/v1";
-    let objects: [(&str, &str, &str, Option<&str>, &str); 7] = [
-        (
-            argo_cd,
-            "Application",
-            "applications",
-            Some(&argo),
-            "tenir-system",
-        ),
-        (
-            argo_cd,
-            "Application",
-            "applications",
-            Some(&argo),
-            "tenir-apps",
-        ),
-        (
-            argo_cd,
-            "AppProject",
-            "appprojects",
-            Some(&argo),
-            "tenir-system",
-        ),
-        (
-            argo_cd,
-            "AppProject",
-            "appprojects",
-            Some(&argo),
-            "tenir-apps",
-        ),
-        ("v1", "Namespace", "namespaces", None, &tenir),
-        (
-            rbac,
-            "ClusterRoleBinding",
-            "clusterrolebindings",
-            None,
-            "tenir-reader",
-        ),
-        (rbac, "ClusterRole", "clusterroles", None, "tenir-reader"),
-    ];
+    let objects = removable(&argo, &tenir);
     let mut gone = Vec::new();
     for (api_version, kind, plural, namespace, name) in objects {
         if apply::delete(&client, api_version, kind, plural, namespace, name).await? {
@@ -310,6 +331,31 @@ mod tests {
             ..DeploymentStatus::default()
         });
         d
+    }
+
+    #[test]
+    fn down_removes_everything_uninstall_lists_including_the_keeper_pin_grant() {
+        let listed: Vec<String> = removable("argocd", "tenir-system")
+            .iter()
+            .map(|(_, kind, _, namespace, name)| match namespace {
+                Some(namespace) => format!("{kind} {namespace}/{name}"),
+                None => format!("{kind} {name}"),
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                "Application argocd/tenir-system",
+                "Application argocd/tenir-apps",
+                "AppProject argocd/tenir-system",
+                "AppProject argocd/tenir-apps",
+                "RoleBinding argocd/tenir-keeper-pin",
+                "Role argocd/tenir-keeper-pin",
+                "Namespace tenir-system",
+                "ClusterRoleBinding tenir-reader",
+                "ClusterRole tenir-reader",
+            ]
+        );
     }
 
     #[test]
