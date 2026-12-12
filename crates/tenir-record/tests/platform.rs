@@ -57,3 +57,116 @@ fn platform_files_load_and_fail_as_expected() {
     );
     assert!(building.components.iter().all(|c| c.change.is_none()));
 }
+
+/// The record's own rule says which change of a placed agent is a new
+/// version (design 19.13, register T28): callers, reach, `atOnce` and the
+/// other settings of `serve` are none; the image, the ready path, the
+/// limits and the kept directories are. A mixed change names only the part
+/// that makes a new version.
+#[test]
+fn a_placed_agent_s_change_is_a_new_version_only_by_the_record_s_own_rule() {
+    use tenir_record::platform::PlacedAgent;
+    use tenir_record::values::WorkloadRef;
+    use tenir_record::workload::Workload;
+
+    const ACCEPTED: &str = "kind: Workload
+version: v1alpha1
+type: agent
+team: growth
+image: ghcr.io/acme/agents/notes@sha256:4be1a3c5d7e9f0b2c4d6e8f1a3b5c7d9e0f2a4b6c8d0e1f3a5b7c9d1e3f5a7b9
+serve:
+  per: session
+  ready: /healthz
+  callers: [\"pod:helpdesk/web\", \"pod:helpdesk/bot\"]
+  resumeWithin: 5s
+keep: { files: [/data] }
+reach:
+  hosts: [api.github.com, example.com]
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 3 }
+";
+    let file = |edit: &dyn Fn(&str) -> String| -> Workload {
+        let text = edit(ACCEPTED);
+        tenir_record::from_yaml(&text).unwrap_or_else(|e| panic!("{text}\n{e:?}"))
+    };
+    let w = WorkloadRef::parse("growth/notes").unwrap();
+    let placed = PlacedAgent::of(&w, &file(&|t| t.to_owned()), None).unwrap();
+    let cases: [(&str, &dyn Fn(&str) -> String, Vec<&str>, Vec<&str>); 8] = [
+        (
+            "a dropped caller",
+            &|t| t.replace(", \"pod:helpdesk/bot\"", ""),
+            vec!["serve"],
+            vec![],
+        ),
+        (
+            "an added caller",
+            &|t| {
+                t.replace(
+                    "\"pod:helpdesk/bot\"",
+                    "\"pod:helpdesk/bot\", \"pod:helpdesk/ops\"",
+                )
+            },
+            vec!["serve"],
+            vec![],
+        ),
+        (
+            "a narrowed reach",
+            &|t| t.replace(", example.com", ""),
+            vec!["reach"],
+            vec![],
+        ),
+        (
+            "a lowered atOnce",
+            &|t| t.replace("atOnce: 3", "atOnce: 1"),
+            vec!["allocation"],
+            vec![],
+        ),
+        (
+            "a new image",
+            &|t| t.replace("@sha256:4be1", "@sha256:5be1"),
+            vec!["image"],
+            vec!["image"],
+        ),
+        (
+            "more CPU",
+            &|t| t.replace("cpu: 500m", "cpu: 750m"),
+            vec!["allocation"],
+            vec!["allocation"],
+        ),
+        (
+            "another ready path",
+            &|t| t.replace("ready: /healthz", "ready: /ready"),
+            vec!["serve"],
+            vec!["serve"],
+        ),
+        (
+            "a new image and a dropped caller",
+            &|t| {
+                t.replace("@sha256:4be1", "@sha256:5be1")
+                    .replace(", \"pod:helpdesk/bot\"", "")
+            },
+            vec!["image", "serve"],
+            vec!["image"],
+        ),
+    ];
+    for (what, edit, differs, new_version) in cases {
+        let accepted = file(edit);
+        assert_eq!(placed.differs(&accepted), differs, "{what}");
+        assert_eq!(placed.new_version(&accepted), new_version, "{what}");
+        assert_eq!(
+            placed.same_version(&accepted),
+            new_version.is_empty(),
+            "{what}"
+        );
+        assert_eq!(
+            placed.same_version(&accepted),
+            placed.form().same_session_version(&accepted),
+            "{what}: one rule"
+        );
+    }
+    // Kept directories in another order are the same ones.
+    let two = file(&|t| t.replace("files: [/data]", "files: [/data, /cache]"));
+    let placed_two = PlacedAgent::of(&w, &two, None).unwrap();
+    let swapped = file(&|t| t.replace("files: [/data]", "files: [/cache, /data]"));
+    assert_eq!(placed_two.new_version(&swapped), Vec::<&str>::new());
+    assert!(placed_two.same_version(&swapped));
+}

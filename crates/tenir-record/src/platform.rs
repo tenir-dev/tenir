@@ -78,8 +78,11 @@ pub struct Platform {
 /// (design 19.13). Its file, in a ConfigMap under `apps/`, the door's route
 /// to it, and its team's session driver under `system/` are rendered from
 /// this entry and the charter, never from the workload's file as it stands.
-/// So an owner's later change to the file, its retirement or its removal
-/// waits in the record until Tenir places the agent again.
+/// So an owner's later change to the file waits in the record until Tenir
+/// places the agent again: a change that is no new version, such as its
+/// callers, its reach or its `atOnce`, as soon as it is accepted; a new
+/// version, its retirement or its removal once versions and retiring are
+/// built.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PlacedAgent {
@@ -155,6 +158,44 @@ impl PlacedAgent {
             differs.push("allocation");
         }
         differs
+    }
+
+    /// Whether `accepted` is this agent changed in nothing that makes a new
+    /// session version, by the record's own rule,
+    /// [`Workload::same_session_version`]: the same image, ready path, CPU
+    /// and memory limits and kept directories. Then Tenir places the agent
+    /// again with `accepted`'s entry over this one, and its sessions stay on
+    /// the version they run: a change of its callers, its reach, its
+    /// `atOnce` or another setting of `serve` takes effect without versions
+    /// (design 19.13 holds a placed agent as placed only for a new version).
+    pub fn same_version(&self, accepted: &Workload) -> bool {
+        accepted.is_agent() && self.form().same_session_version(accepted)
+    }
+
+    /// The fields of `accepted` that make it a new session version of this
+    /// entry, by their names in the workload file: each field of
+    /// [`Self::differs`] taken alone from `accepted` into this entry's form,
+    /// and judged by [`Workload::same_session_version`]. Empty exactly when
+    /// [`Self::same_version`] holds, so that a status can say which part of
+    /// a mixed change waits for versions.
+    pub fn new_version(&self, accepted: &Workload) -> Vec<&'static str> {
+        let form = self.form();
+        self.differs(accepted)
+            .into_iter()
+            .filter(|field| {
+                let mut one = form.clone();
+                match *field {
+                    "image" => one.image = accepted.image.clone(),
+                    "serve" => one.serve = accepted.serve.clone(),
+                    "keep" => one.keep = accepted.keep.clone(),
+                    "reach" => one.reach = accepted.reach.clone(),
+                    "allocation" => one.allocation = accepted.allocation.clone(),
+                    // A file that is no agent's any more.
+                    _ => return true,
+                }
+                !form.same_session_version(&one)
+            })
+            .collect()
     }
 
     /// The agent's file as far as anything renders it: the accepted form

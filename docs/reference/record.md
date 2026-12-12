@@ -401,7 +401,7 @@ One of: string.
 
 ### `Serve`
 
-How an agent is called and kept running. Without `per`, one actor serves each session. What this release does with an agent: Tenir places an accepted agent and its team's session driver, and a caller that the agent lists reaches it through the door, one actor for each session. It does not yet draft an agent, run a trial of one, place a new version over a placed agent, take one off, or suspend, save, expire or end a session. So `suspendAfter`, `resumeWithin`, `sessions.expireAfter` and `moveEveryone`, here, and `saveEvery`, under `keep`, are accepted and not acted on yet. A change of a placed agent's `callers`, its reach or its `atOnce` passes the gate and does not take effect: the placed ones stay in force.
+How an agent is called and kept running. Without `per`, one actor serves each session. What this release does with an agent: Tenir places an accepted agent and its team's session driver, and a caller that the agent lists reaches it through the door, one actor for each session. It does not yet draft an agent, run a trial of one, place a new version over a placed agent, take one off, or suspend, save, expire or end a session. So `suspendAfter`, `resumeWithin`, `sessions.expireAfter` and `moveEveryone`, here, and `saveEvery`, under `keep`, are accepted and not acted on yet. A change of a placed agent's `callers`, its reach, its `atOnce` or another setting here other than `ready` is no new version: once it is accepted, Tenir places the agent again, and the change holds once the door serves the new placement and the team's session driver has read it. A change that also brings another image, ready path, limits or kept directories is a new version and waits whole, the placed callers and reach staying in force.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -898,7 +898,7 @@ A workload as it was materialised. Its objects under `system/`, `apps/` and `ax/
 
 ### `PlacedAgent`
 
-An agent as it was placed: everything of its accepted file that renders (design 19.13). Its file, in a ConfigMap under `apps/`, the door's route to it, and its team's session driver under `system/` are rendered from this entry and the charter, never from the workload's file as it stands. So an owner's later change to the file, its retirement or its removal waits in the record until Tenir places the agent again.
+An agent as it was placed: everything of its accepted file that renders (design 19.13). Its file, in a ConfigMap under `apps/`, the door's route to it, and its team's session driver under `system/` are rendered from this entry and the charter, never from the workload's file as it stands. So an owner's later change to the file waits in the record until Tenir places the agent again: a change that is no new version, such as its callers, its reach or its `atOnce`, as soon as it is accepted; a new version, its retirement or its removal once versions and retiring are built.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -928,7 +928,7 @@ One of: string.
 
 ### `Serve`
 
-How an agent is called and kept running. Without `per`, one actor serves each session. What this release does with an agent: Tenir places an accepted agent and its team's session driver, and a caller that the agent lists reaches it through the door, one actor for each session. It does not yet draft an agent, run a trial of one, place a new version over a placed agent, take one off, or suspend, save, expire or end a session. So `suspendAfter`, `resumeWithin`, `sessions.expireAfter` and `moveEveryone`, here, and `saveEvery`, under `keep`, are accepted and not acted on yet. A change of a placed agent's `callers`, its reach or its `atOnce` passes the gate and does not take effect: the placed ones stay in force.
+How an agent is called and kept running. Without `per`, one actor serves each session. What this release does with an agent: Tenir places an accepted agent and its team's session driver, and a caller that the agent lists reaches it through the door, one actor for each session. It does not yet draft an agent, run a trial of one, place a new version over a placed agent, take one off, or suspend, save, expire or end a session. So `suspendAfter`, `resumeWithin`, `sessions.expireAfter` and `moveEveryone`, here, and `saveEvery`, under `keep`, are accepted and not acted on yet. A change of a placed agent's `callers`, its reach, its `atOnce` or another setting here other than `ready` is no new version: once it is accepted, Tenir places the agent again, and the change holds once the door serves the new placement and the team's session driver has read it. A change that also brings another image, ready path, limits or kept directories is a new version and waits whole, the placed callers and reach staying in force.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
