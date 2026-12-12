@@ -954,13 +954,16 @@ tenir help install
 
 ## Commands Tenir runs itself
 
-Five more commands are hidden from `tenir --help`. Tenir's own Jobs and pods run them; people do not.
+Eight more commands are hidden from `tenir --help`. Tenir's own Jobs and pods run them; people do not.
 
 | Command | What runs it | What it does |
 | --- | --- | --- |
 | `tenir ensure-secret --namespace <NAMESPACE> --name <NAME> --key <KEY>` | A pack's Job, such as the AX pack's password Job | Creates a Secret with a random value under `<KEY>` when it is missing. |
 | `tenir sample-image --to <TO> --arch <ARCH> --registry-config <FILE> [OPTIONS]` | The Job that onboarding starts on the cluster | Makes Tenir's sample agent, `echo`, and pushes it to the registry with the Docker configuration it is given. |
+| `tenir held-images --registry-config <FILE> [OPTIONS] [IMAGES]...` | The Job that onboarding starts on the cluster to check a mirror with the read Secret | Says whether the registry holds the images it is given, each pinned by digest, reading with the Docker configuration it is given. |
 | `tenir run-driver --workload <WORKLOAD> --deadline <DEADLINE> [OPTIONS]` | A workload's run Job | Runs the workload's task once through AX, reads the runner's exit record from the task's log, writes the result onto the Job and deletes the task. |
+| `tenir session-driver --team <TEAM> [OPTIONS]` | The pods of a team's session driver | Creates the templates and sessions of the team's agents in Agent Substrate, and answers the door about each request for one of them. |
+| `tenir key-relay --issuer <ISSUER> [OPTIONS]` | The door's pods, beside Envoy | Serves the API server's signing keys to the door's Envoy on the pod's loopback address, and nothing else. |
 | `tenir restart-deployment --namespace <NAMESPACE> --name <NAME> --reason <REASON>` | The Job that follows a change of the credential provider's policy | Restarts a Deployment, stamping the reason on its pod template. |
 | `tenir engine-job --keeper <KEEPER> --job <JOB> --token <TOKEN> --key <KEY> --url <URL> --model <MODEL> [OPTIONS]` | A pod the keeper starts | Runs one engine job against the model, through OpenAI's API or Anthropic's, and hands its answer back to the keeper. |
 
