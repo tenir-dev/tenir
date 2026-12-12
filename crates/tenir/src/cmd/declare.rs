@@ -126,6 +126,12 @@ mod tests {
         let change =
             tenir_api::actions::declaration("ghcr.io/acme/notes-agent:1.0", &team, &name).unwrap();
         assert_eq!(change.branch, "declare/growth/notes");
+        // The draft comes as a card: Tenir pushes nothing onto the pull request.
+        assert!(
+            change.body.contains("posts its card here") && !change.body.contains("push"),
+            "{}",
+            change.body
+        );
         let text = String::from_utf8(
             change.files["workloads/growth/notes/workload.yaml"]
                 .clone()

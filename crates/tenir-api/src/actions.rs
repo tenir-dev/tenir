@@ -104,7 +104,7 @@ pub fn declaration(image: &str, team: &Name, name: &Name) -> anyhow::Result<NewC
         branch: format!("declare/{team}/{name}"),
         title: format!("Declare {team}/{name}"),
         body: format!(
-            "Declared with `tenir declare` from `{image}`. Tenir inspects the image, wraps it, runs it once and pushes the completed workload file here."
+            "Declared with `tenir declare` from `{image}`. Tenir inspects the image, wraps it, runs it once, then posts its card here with the drafted files, which `tenir accept` commits in your name."
         ),
         files: [(
             format!("workloads/{team}/{name}/workload.yaml"),
