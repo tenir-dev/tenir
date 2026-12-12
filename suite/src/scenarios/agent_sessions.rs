@@ -62,6 +62,28 @@ struct Session {
     name: String,
     uid: String,
     state: ate::ActorState,
+    /// Its `update_time`, when it has one.
+    updated: Option<jiff::Timestamp>,
+}
+
+impl Session {
+    fn of(a: &ate::Actor) -> Self {
+        Self {
+            name: a.name().to_owned(),
+            uid: a.uid().to_owned(),
+            state: a.state(),
+            updated: a
+                .metadata
+                .as_ref()
+                .and_then(|m| m.update_time.as_ref())
+                .and_then(|t| jiff::Timestamp::new(t.seconds, t.nanos).ok()),
+        }
+    }
+}
+
+/// An `update_time`, as the trace says it.
+fn said(t: Option<jiff::Timestamp>) -> String {
+    t.map_or_else(|| "none".to_owned(), |t| t.to_string())
 }
 
 /// The serving sessions of notes, as Agent Substrate lists them, kept in
@@ -80,11 +102,7 @@ async fn sessions(
         .iter()
         .filter(|a| a.name().starts_with(&serving) && !a.name().starts_with(&candidate))
         .filter(|a| a.state() != ate::ActorState::Deleting)
-        .map(|a| Session {
-            name: a.name().to_owned(),
-            uid: a.uid().to_owned(),
-            state: a.state(),
-        })
+        .map(Session::of)
         .collect();
     found.sort_by(|a, b| a.name.cmp(&b.name));
     trace.write(
@@ -115,11 +133,7 @@ async fn wait_for(
         let now: Vec<Session> = listed
             .iter()
             .filter(|a| a.state() != ate::ActorState::Deleting)
-            .map(|a| Session {
-                name: a.name().to_owned(),
-                uid: a.uid().to_owned(),
-                state: a.state(),
-            })
+            .map(Session::of)
             .collect();
         if done(&now) {
             let took = started.elapsed();
@@ -254,6 +268,26 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         written.elapsed() + Duration::from_secs(2) >= suspend_after,
         "life-1 was suspended {:.1} s after its last request, before suspendAfter",
         written.elapsed().as_secs_f64()
+    );
+    // The driver's expiry, after a restart or a change of leader, reads how
+    // long a session has been quiet from its update_time: a suspend must
+    // move it. Until a run shows it does, the driver counts no session
+    // quiet for longer than its own term (the floor in the door's server).
+    let suspended = sessions(cluster, &api, trace, "after life-1's idle suspend").await?;
+    let now_life = suspended
+        .iter()
+        .find(|s| s.uid == life.uid)
+        .context("life-1 is gone after its idle suspend")?;
+    trace.say(format!(
+        "UPDATE TIME: life-1's update_time read {} while it ran after the write, and {} after its idle suspend",
+        said(life.updated),
+        said(now_life.updated)
+    ));
+    ensure!(
+        matches!((life.updated, now_life.updated), (Some(was), Some(is)) if is > was),
+        "the idle suspend did not move life-1's update_time ({} before, {} after): the driver's expiry cannot count a session's quiet time from it",
+        said(life.updated),
+        said(now_life.updated)
     );
     let (read, resume) = calls.make_in(
         "life-1",

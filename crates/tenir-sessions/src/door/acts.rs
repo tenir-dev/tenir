@@ -47,7 +47,7 @@ use super::LOG_SLACK;
 use super::life::Busy;
 use super::{Door, Flight, Refused, SWEEP_IN_FLIGHT, Sentence, lock};
 use crate::ask::{Ask, OpenError, Route};
-use crate::driver::{Deleted, EndFor, Ended, Seen, SuspendFor, Suspended, candidate_expiry};
+use crate::driver::{Deleted, EndFor, Ended, Seen, SuspendFor, Suspended};
 use crate::leader::Lease;
 use crate::names::{Kind, agent_of};
 
@@ -431,16 +431,21 @@ impl<L: Lease> Door<L> {
     /// deleted. At most [`SWEEP_IN_FLIGHT`] at once. A replica that does not
     /// act does nothing.
     ///
-    /// A session's time without a request is what this server counted, and
-    /// for one it did not see in this term, the time since Agent Substrate
-    /// last changed it (its suspend: [`Seen::changed`]); the shorter of the
-    /// two is taken.
+    /// A session's time without a request is the shortest of what this
+    /// server counted, the time since Agent Substrate last changed it (its
+    /// suspend: [`Seen::changed`]), and the time since this replica started
+    /// to act ([`quiet_for`]).
     pub async fn sweep(&self) -> Swept {
         if !self.acting() || self.ensure_listed().await.is_err() {
             return Swept::default();
         }
         let now = Instant::now();
         let wall = SystemTime::now();
+        let term_age = self
+            .driver()
+            .leadership()
+            .term_since()
+            .map(|since| now.saturating_duration_since(since));
         let mut work = Vec::new();
         {
             let mut flight = lock(&self.inner.flight);
@@ -481,21 +486,15 @@ impl<L: Lease> Door<L> {
                 let Some((_, kind)) = agent_of(&actor) else {
                     continue;
                 };
+                let expire = Duration::from_secs(file.settings.sessions.expire_after.seconds());
                 let limit = match kind {
-                    Kind::Serving => file.settings.sessions.expire_after.seconds(),
-                    Kind::Candidate => candidate_expiry(&file).seconds(),
+                    Kind::Serving => expire,
+                    Kind::Candidate => (*lock(&self.inner.candidate_idle)).min(expire),
                 };
-                let by_substrate = seen.changed.and_then(|t| wall.duration_since(t).ok());
-                let by_memory = flight
-                    .actors
-                    .get(&actor)
-                    .map(|(_, last)| now.saturating_duration_since(*last));
-                let quiet = match (by_substrate, by_memory) {
-                    (Some(a), Some(b)) => a.min(b),
-                    (Some(a), None) | (None, Some(a)) => a,
-                    (None, None) => continue,
+                let Some(quiet) = quiet_for(&flight, &actor, &seen, term_age, now, wall) else {
+                    continue;
                 };
-                if quiet >= Duration::from_secs(limit) {
+                if quiet >= limit {
                     let marked = self.mark(&mut flight, &actor, Busy::Ending);
                     work.push(Work::Expire(file, actor, marked));
                 }
@@ -641,6 +640,50 @@ impl<L: Lease> Door<L> {
             Err(e) => Refused::fixed(Sentence::Fault, format!("ending the session failed: {e}")),
         }
     }
+}
+
+/// How long `actor`, listed as `seen`, has had no request, for its expiry:
+/// the shortest of the time since its last request ended here, the time
+/// since Agent Substrate last changed it, and `term_age`, the time since
+/// this replica started to act. `None` before this replica acts.
+///
+/// **The floor, `term_age`.** After a restart or a change of leader, this
+/// server's own count starts empty, and only Agent Substrate's
+/// `update_time` (or `create_time`, when it has none) says when a session
+/// last changed. That a suspend and a resume move `update_time` is what
+/// the proto's words suggest; no check has read it on a cluster. If they do
+/// not, a session that served requests minutes ago would read as quiet
+/// since its creation, and be deleted with its files at the new leader's
+/// first sweep; a Substrate clock behind this one would make every expiry
+/// early by the gap. So every session counts as having had a request when
+/// this replica started to act, as design section 7's restart row says of
+/// running sessions: a replica deletes nothing it has not itself watched
+/// for `expireAfter`. What must be seen before the floor goes: a run of
+/// the suite's `agent-sessions` on a real Agent Substrate that prints an
+/// actor's `update_time` before and after its idle suspend and finds that
+/// the suspend moved it (the scenario fails when it does not), and the
+/// same for a resume; and a bound on the gap between Agent Substrate's
+/// clock and the driver's.
+fn quiet_for(
+    flight: &Flight,
+    actor: &str,
+    seen: &Seen,
+    term_age: Option<Duration>,
+    now: Instant,
+    wall: SystemTime,
+) -> Option<Duration> {
+    let term_age = term_age?;
+    let by_substrate = seen.changed.and_then(|t| wall.duration_since(t).ok());
+    let by_memory = flight
+        .actors
+        .get(actor)
+        .map(|(_, last)| now.saturating_duration_since(*last));
+    Some(
+        [by_substrate, by_memory]
+            .into_iter()
+            .flatten()
+            .fold(term_age, Duration::min),
+    )
 }
 
 /// When a stamp was read.

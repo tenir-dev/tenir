@@ -673,6 +673,8 @@ struct Inner<L> {
     listing: tokio::sync::Mutex<()>,
     /// [`LOG_SLACK`], or less in a test.
     slack: Mutex<Duration>,
+    /// [`crate::CANDIDATE_IDLE`], or less in a test.
+    candidate_idle: Mutex<Duration>,
     counters: Counters,
     /// The task that hears the driver's news.
     news: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -822,6 +824,7 @@ impl<L: Lease> Door<L> {
             flight: Mutex::new(Flight::default()),
             listing: tokio::sync::Mutex::new(()),
             slack: Mutex::new(LOG_SLACK),
+            candidate_idle: Mutex::new(crate::driver::CANDIDATE_IDLE),
             counters: Counters::default(),
             news: Mutex::new(None),
         });
@@ -862,6 +865,13 @@ impl<L: Lease> Door<L> {
     #[cfg(test)]
     pub(crate) fn set_slack(&self, slack: Duration) {
         *lock(&self.inner.slack) = slack;
+    }
+
+    /// Another idle time for candidate sessions than
+    /// [`crate::CANDIDATE_IDLE`], for the tests that run in real time.
+    #[cfg(test)]
+    pub(crate) fn set_candidate_idle(&self, idle: Duration) {
+        *lock(&self.inner.candidate_idle) = idle;
     }
 
     fn driver(&self) -> &Driver<L> {

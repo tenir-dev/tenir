@@ -2034,6 +2034,7 @@ async fn a_session_idle_for_expire_after_is_deleted_and_its_name_opens_a_new_emp
 #[tokio::test]
 async fn a_candidate_session_expires_after_ten_idle_minutes_and_a_serving_one_keeps_expire_after() {
     let r = settled_rig(notes()).await;
+    r.door.set_candidate_idle(Duration::from_secs(1));
     // Both sessions were made an hour ago, and had no request since.
     r.fake
         .set_time(std::time::SystemTime::now() - Duration::from_secs(3600));
@@ -2064,6 +2065,38 @@ async fn a_candidate_session_expires_after_ten_idle_minutes_and_a_serving_one_ke
         r.fake.actor("growth", serving.actor.name()).is_some(),
         "a serving session keeps its expireAfter, 7 days"
     );
+}
+
+/// A replica that starts with old sessions whose `update_time` never moved
+/// (finding 1 of the review of #312): Substrate's times say an hour without
+/// a change, and the replica deletes nothing before it has itself watched
+/// for `expireAfter`.
+#[tokio::test]
+async fn a_new_replica_deletes_no_session_before_it_has_watched_it_for_expire_after() {
+    let file = quick(|f| f.settings.sessions.expire_after = every("2s"));
+    let r = rig_with(file.clone()).await;
+    r.fake
+        .set_time(std::time::SystemTime::now() - Duration::from_secs(3600));
+    let helpdesk = tenir_record::agent::Caller::parse("pod:support/helpdesk").unwrap();
+    let opened = r
+        .driver
+        .open_session(&file, &crate::testing::session(&helpdesk, "s").ask())
+        .await
+        .unwrap();
+    let actor = opened.actor.name().to_owned();
+    // A new replica, after a restart: its own lease, its own memory.
+    let lease = Memory::new();
+    let driver = Arc::new(driver_of(&r.control, &lease, "driver-b").await);
+    let door = Door::new(driver, Arc::new(Fixed::of([file])));
+    door.set_slack(Duration::ZERO);
+    assert_eq!(door.sweep().await, Swept::default(), "it has just started");
+    // Settled (the answer limit, 1 s, has passed), and not yet 2 s.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(door.sweep().await, Swept::default(), "watched for 1 s");
+    assert!(r.fake.actor("growth", &actor).is_some());
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(door.sweep().await.expired, vec![actor.clone()]);
+    assert!(r.fake.actor("growth", &actor).is_none());
 }
 
 #[tokio::test]

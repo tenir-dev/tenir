@@ -474,7 +474,11 @@ pub struct Seen {
     /// `create_time`): a create, a resume, a suspend. The proto calls it the
     /// time the resource was last updated; that a suspend moves it is
     /// assumed, not seen on a cluster (the checks saw the version move at
-    /// each transition, and read no time).
+    /// each transition, and read no time). The suite's `agent-sessions`
+    /// reads it before and after an idle suspend, and fails when the suspend
+    /// did not move it. Until a run has shown it, the door's expiry never
+    /// counts a session quiet for longer than this replica has acted (the
+    /// floor in `door::acts`).
     pub changed: Option<SystemTime>,
 }
 
