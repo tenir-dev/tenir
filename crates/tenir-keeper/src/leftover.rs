@@ -48,12 +48,13 @@ fn refused_commit(rest: &str) -> Option<&str> {
     (short.len() == SHORT && short.bytes().all(|b| b.is_ascii_hexdigit())).then_some(short)
 }
 
-/// The workload that the branch of a placement, a proof, a switch, a pause
-/// or a resume names.
-fn named_workload(rest: &str) -> Option<WorkloadRef> {
+/// The workload that the branch of a placement, a placement again, a
+/// proof, a switch, a pause or a resume names: `<kind>/<team>/<workload>`,
+/// with a suffix after a last dash for all but a pause and a resume.
+pub(crate) fn named_workload(rest: &str) -> Option<WorkloadRef> {
     let (kind, named) = rest.split_once('/')?;
     let named = match kind {
-        "place" | "prove" | "switch" => named.rsplit_once('-')?.0,
+        "place" | "place-again" | "prove" | "switch" => named.rsplit_once('-')?.0,
         "pause" | "resume" => named,
         _ => return None,
     };

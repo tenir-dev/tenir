@@ -2657,13 +2657,25 @@ async fn a_change_that_is_no_new_version_is_placed_again() {
             "{what}"
         );
 
+        // The keeper's whole tick, its clean-up of leftover changes
+        // included, with the door serving the placement as it was.
         let dir = TempDir::new().unwrap();
-        let host = host(&dir, &record);
-        let (status, said) = next_said(&host, &record).await;
-        let (number, title) = opened(status);
+        let door = Door::default();
+        door.holding(&routes(&record), &routes(&record));
+        door.files_of(&record);
+        let keeper = door_keeper(&dir, &record, &door);
+        let host = &keeper.host;
+        let status = keeper.tick().await;
+        let Status::Opened {
+            change: number,
+            title,
+        } = status
+        else {
+            panic!("{what}: {status:?}");
+        };
         assert_eq!(title, "Place growth/release-helper again on lab", "{what}");
         assert_eq!(
-            said.get(&helper),
+            keeper.agents_said().get(&helper),
             Some(&format!("Tenir places it again in #{number}")),
             "{what}"
         );
@@ -2678,7 +2690,7 @@ async fn a_change_that_is_no_new_version_is_placed_again() {
             change
                 .change
                 .branch
-                .starts_with("tenir/place/growth/release-helper-4be1a3c5d7e9-again-"),
+                .starts_with("tenir/place-again/growth/release-helper-"),
             "{}",
             change.change.branch
         );
@@ -2686,7 +2698,7 @@ async fn a_change_that_is_no_new_version_is_placed_again() {
         // placement of the file as it is now renders, with the time it was
         // first placed. The components stay as planned: the plan sizes the
         // pool for what is placed, and moves it in a change of its own.
-        let head = at(&host, &change.head.0);
+        let head = at(host, &change.head.0);
         let first = with(
             &record,
             &build(
@@ -2704,7 +2716,7 @@ async fn a_change_that_is_no_new_version_is_placed_again() {
             record.platforms[&lab()].components,
             "{what}"
         );
-        for path in paths(&host, number).await {
+        for path in paths(host, number).await {
             if path != "platform/lab/platform.yaml" {
                 assert!(head.files[&path] == first.files[&path], "{what}: {path}");
             }
@@ -2732,7 +2744,7 @@ async fn a_change_that_is_no_new_version_is_placed_again() {
         if what == "a lowered atOnce" {
             want.push("platform/lab/system/door/config.yaml");
         }
-        assert_eq!(paths(&host, number).await, want, "{what}");
+        assert_eq!(paths(host, number).await, want, "{what}");
 
         // The gate, as `tenir verify` runs it on Tenir's change.
         let report = tenir_packs::gate::judge(
@@ -2764,18 +2776,215 @@ async fn a_change_that_is_no_new_version_is_placed_again() {
             "{what}"
         );
 
-        // Merged, it is placed as accepted, and nothing more opens.
-        host.merge(&change.change).await.unwrap();
-        let merged = at(&host, "main");
-        let (status, said) = next_said(&host, &merged).await;
-        assert!(status.is_none(), "{what}: {status:?}");
-        assert!(said.is_empty(), "{what}: {said:?}");
+        // The keeper's next ticks: its clean-up leaves the change open, the
+        // change merges once its gate has passed, the agent waits for the
+        // door to serve the new placement, and then the keeper is idle and
+        // nothing more opens. A lowered atOnce is followed by the worker
+        // pool's own change, which the plan sizes for what is placed.
+        let mut merged = false;
+        let mut end = None;
+        for _ in 0..6 {
+            match keeper.tick().await {
+                Status::Merged { change, .. } if !merged => {
+                    assert_eq!(change, number, "{what}: the change the clean-up left open");
+                    merged = true;
+                }
+                Status::Materialising { workload, why }
+                    if merged
+                        && workload == "growth/release-helper"
+                        && why.starts_with("it waits for the door to serve it: ") =>
+                {
+                    let head = at(host, "main");
+                    door.holding(&routes(&head), &routes(&head));
+                    door.files_of(&head);
+                }
+                Status::Idle { .. } if merged => {
+                    end = Some("idle".to_owned());
+                    break;
+                }
+                Status::Opened { title, .. } if merged && !title.contains("release-helper") => {
+                    end = Some(title);
+                    break;
+                }
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+        if what == "a lowered atOnce" {
+            assert_eq!(
+                end.as_deref(),
+                Some("Change tenir-workers's settings on lab"),
+                "{what}"
+            );
+        } else {
+            assert_eq!(end.as_deref(), Some("idle"), "{what}");
+        }
+        let merged = at(host, "main");
+        assert!(
+            agent_placed_as_accepted(
+                &merged.platforms[&lab()].agents[2],
+                &merged.workloads[&helper].workload
+            ),
+            "{what}"
+        );
         assert_eq!(
             helper_says(&merged),
             "accepted; placed on lab; no check of it has passed yet",
             "{what}"
         );
     }
+}
+
+/// A host over `record` on which Tenir's changes wait for their gate until
+/// the flag returned is set; a person's pass at once.
+fn host_held(dir: &TempDir, record: &Snapshot) -> (LocalHost, Arc<std::sync::atomic::AtomicBool>) {
+    let pass = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate = pass.clone();
+    let files: Files = record
+        .files
+        .iter()
+        .map(|(path, bytes)| (path.clone(), Some(bytes.clone())))
+        .collect();
+    let host = LocalHost::create(
+        dir.path(),
+        &files,
+        "tenir[bot]",
+        Identity {
+            name: "tenir[bot]".into(),
+            email: "tenir@example.test".into(),
+        },
+        Box::new(move |input| {
+            if input.actor == "tenir[bot]" && !gate.load(std::sync::atomic::Ordering::SeqCst) {
+                Gate::Pending
+            } else {
+                Gate::Passed
+            }
+        }),
+    )
+    .unwrap();
+    (host, pass)
+}
+
+/// The owner's change of release-helper's file, as `edit` makes it from
+/// main, merges.
+async fn owner_merges(host: &LocalHost, edit: fn(&str) -> String) {
+    let path = "workloads/growth/release-helper/workload.yaml";
+    let now = edited(&at(host, "main"), edit);
+    owner_changes(
+        host,
+        Files::from([(path.to_owned(), Some(now.files[path].clone()))]),
+    )
+    .await;
+}
+
+/// The owner's change of `files` merges.
+async fn owner_changes(host: &LocalHost, files: Files) {
+    let owners = host
+        .open_change_as(
+            tenir_githost::NewChange {
+                branch: format!("owner/release-helper-{}", owner_branch(host).await),
+                title: "Change release-helper".into(),
+                body: String::new(),
+                files,
+            },
+            "alice",
+        )
+        .unwrap();
+    host.merge(&owners).await.unwrap();
+}
+
+/// How many pull requests are open, and their numbers.
+async fn open_numbers(host: &LocalHost) -> Vec<u64> {
+    host.all_open_changes()
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.change.number)
+        .collect()
+}
+
+/// A name for the owner's next branch.
+async fn owner_branch(host: &LocalHost) -> String {
+    let head = host.head().await.unwrap().0;
+    head[..12].to_owned()
+}
+
+/// What Tenir said on `number` when it closed it, if it did.
+async fn closed_saying(host: &LocalHost, number: u64) -> Option<String> {
+    host.comments(&tenir_githost::ChangeRef {
+        number,
+        branch: String::new(),
+    })
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|c| c.body)
+    .find(|b| b.starts_with(tenir_keeper::branch::CLOSED_BY_TENIR))
+}
+
+/// The keeper's clean-up of its leftover changes reads a placement again
+/// for the agent it places, which the record holds: over several ticks,
+/// while its gate waits, the change stays open, nothing else opens, and the
+/// status names it. Before, the clean-up read its branch as a workload
+/// named after the agent, its image and "again", which the record does not
+/// hold, closed it, and the next tick opened it again (suite run
+/// 49035508227).
+#[tokio::test]
+async fn the_clean_up_of_leftover_changes_leaves_an_open_placement_again_open() {
+    let record = placed_with_two_callers();
+    let dir = TempDir::new().unwrap();
+    let (host, _) = host_held(&dir, &record);
+    let keeper = keeper(host);
+    owner_merges(&keeper.host, NO_NEW_VERSION[0].1).await;
+    let status = keeper.tick().await;
+    let Status::Opened { change, title } = &status else {
+        panic!("{status:?}");
+    };
+    assert_eq!(title, "Place growth/release-helper again on lab");
+    for _ in 0..3 {
+        let status = keeper.tick().await;
+        assert!(
+            !matches!(status, Status::Opened { .. } | Status::Failed { .. }),
+            "{status:?}"
+        );
+        assert_eq!(open_numbers(&keeper.host).await, [*change]);
+        assert_eq!(closed_saying(&keeper.host, *change).await, None);
+        assert_eq!(
+            keeper.agents_said()[&workload("growth/release-helper")],
+            format!("Tenir places it again in #{change}")
+        );
+    }
+}
+
+/// The clean-up still withdraws a placement again whose agent the record
+/// no longer holds, as it withdraws a first placement's, and says why.
+#[tokio::test]
+async fn the_clean_up_of_leftover_changes_closes_a_placement_again_whose_agent_is_gone() {
+    let record = placed_with_two_callers();
+    let dir = TempDir::new().unwrap();
+    let (host, _) = host_held(&dir, &record);
+    let keeper = keeper(host);
+    owner_merges(&keeper.host, NO_NEW_VERSION[0].1).await;
+    let Status::Opened { change, .. } = keeper.tick().await else {
+        panic!("the change was to open");
+    };
+    // The owner takes the agent's files out of the record.
+    let gone: Files = record
+        .files
+        .keys()
+        .filter(|p| p.starts_with("workloads/growth/release-helper/"))
+        .map(|p| (p.clone(), None))
+        .collect();
+    owner_changes(&keeper.host, gone).await;
+    let status = keeper.tick().await;
+    assert!(!matches!(status, Status::Opened { .. }), "{status:?}");
+    assert!(open_numbers(&keeper.host).await.is_empty());
+    let said = closed_saying(&keeper.host, change)
+        .await
+        .unwrap_or_default();
+    assert!(
+        said.contains("It is about growth/release-helper, which the record no longer holds."),
+        "{said}"
+    );
 }
 
 /// A change placed again that a person closed is said, with the pull

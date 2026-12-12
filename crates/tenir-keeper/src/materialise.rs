@@ -211,9 +211,12 @@ pub fn branch(branch_prefix: &str, workload: &WorkloadRef, accepted: &Workload) 
 }
 
 /// The branch of the change that places `entry` again over the placed
-/// agent: one for each entry, so that a change a person closed does not
-/// hold back a later one, and none is the branch of the agent's first
-/// placement, which merged.
+/// agent: `place-again/<team>/<agent>-<hash>`, one for each entry, so that
+/// a change a person closed does not hold back a later one, and none is the
+/// branch of the agent's first placement, which merged. The hash is of the
+/// entry, its image included. The name reads as every branch about one
+/// workload does, `<kind>/<team>/<workload>-<suffix>`, so the keeper's
+/// clean-up of its leftover changes finds the agent it places.
 fn again_branch(branch_prefix: &str, entry: &PlacedAgent) -> String {
     use sha2::{Digest, Sha256};
     let form = PlacedAgent {
@@ -227,10 +230,8 @@ fn again_branch(branch_prefix: &str, entry: &PlacedAgent) -> String {
         .map(|b| format!("{b:02x}"))
         .collect();
     format!(
-        "{branch_prefix}place/{}/{}-{}-again-{hex}",
-        entry.workload.team,
-        entry.workload.name,
-        short(&entry.image)
+        "{branch_prefix}place-again/{}/{}-{hex}",
+        entry.workload.team, entry.workload.name
     )
 }
 
