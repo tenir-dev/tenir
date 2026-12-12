@@ -15,6 +15,7 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
   - The GKE guide no longer says that everything in it was tested: its way to snapshots on Cloud Storage was not.
   - The roadmap says two GKE nodes, and the docs index no longer counts seven decision records.
   - Onboarding by hand names its own read Secret, and the CLI reference lists the fifth hidden command, `sample-image`.
+- **A step of `tenir onboard` that fails says where the steps done are kept, and a requirement of the cluster not met waits on you** ([#284](https://github.com/tenir-dev/tenir/issues/284)). 0.8.2 told a failed step's error and nothing more, so a person who saw an error in the middle of onboarding could not tell whether to start over. Now, after the error, the run names the step that failed and the file that keeps the steps done, as a step that waits does, and a run again goes on from that step; with `--json`, `stopped.reason` is `failed`. The step `preflight` no longer fails on a requirement of the cluster that is not met: it waits on you with exit status 2, and names each requirement and `tenir preflight --context <context>`, which says what each needs. Its waits now keep every setting given, the nodes' image credential provider and the volume of Agent Substrate's database too, so the run again needs no flags.
 
 ### Changed
 

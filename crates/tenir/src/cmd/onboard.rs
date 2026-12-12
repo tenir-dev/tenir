@@ -288,9 +288,14 @@ pub fn run(args: &Onboard) -> anyhow::Result<ExitCode> {
         None => runtime.block_on(go(&args.options)),
     };
     Ok(ran.unwrap_or_else(|e| {
-        eprintln!("tenir: {}", shown::shown(&format!("{e:#}")));
+        tell_error(&format!("{e:#}"));
         failed()
     }))
+}
+
+/// Tells an error on the standard error, through the secret filter.
+fn tell_error(why: &str) {
+    eprintln!("tenir: {}", shown::shown(why));
 }
 
 /// Something failed.
@@ -1053,7 +1058,7 @@ struct Stopped {
     number: usize,
     by: By,
     what: String,
-    /// `not-built`, or `waits` for the person.
+    /// `not-built`, `failed`, or `waits` for the person.
     reason: &'static str,
     why: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1177,6 +1182,20 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
                 .cloned()
                 .collect(),
         }),
+        run::End::Failed { step, why } => {
+            // The error is told as any other is, and the run then says
+            // where it stopped.
+            tell_error(&why);
+            Some(Stopped {
+                step: step.id,
+                number: step.number,
+                by: step.by,
+                what: step.what.clone(),
+                reason: "failed",
+                why: shown::shown(&why),
+                fixes: Vec::new(),
+            })
+        }
     };
     let path = resolved.store.path(&resolved.cluster);
     let ran = Ran {
@@ -1214,6 +1233,11 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
                     let _ = writeln!(
                         out,
                         "  This release of tenir cannot run this step yet, so the run stops here, having changed nothing for it."
+                    );
+                } else if stopped.reason == "failed" {
+                    let _ = writeln!(
+                        out,
+                        "  It failed, with the error above. Once that is fixed, run tenir onboard again."
                     );
                 } else {
                     let _ = writeln!(out, "  It waits on you: {}.", stopped.why);
