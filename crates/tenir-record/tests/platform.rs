@@ -59,10 +59,11 @@ fn platform_files_load_and_fail_as_expected() {
 }
 
 /// The record's own rule says which change of a placed agent is a new
-/// version (design 19.13, register T28): callers, reach, `atOnce` and the
-/// other settings of `serve` are none; the image, the ready path, the
-/// limits and the kept directories are. A mixed change names only the part
-/// that makes a new version.
+/// version (design 19.13, register T28): callers, the hosts it reaches and
+/// `atOnce` are none; each field that reaches the actor template, the
+/// image, the ready path, the limits, the kept directories and the model,
+/// is one, by its name. A mixed change names only the part that makes a
+/// new version, and what else of it would be none alone.
 #[test]
 fn a_placed_agent_s_change_is_a_new_version_only_by_the_record_s_own_rule() {
     use tenir_record::platform::PlacedAgent;
@@ -96,7 +97,7 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 3 }
         Vec<&'a str>,
         Vec<&'a str>,
     );
-    let cases: [Case; 8] = [
+    let cases: [Case; 11] = [
         (
             "a dropped caller",
             &|t| t.replace(", \"pod:helpdesk/bot\"", ""),
@@ -136,13 +137,31 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 3 }
             "more CPU",
             &|t| t.replace("cpu: 500m", "cpu: 750m"),
             vec!["allocation"],
+            vec!["allocation.cpu"],
+        ),
+        (
+            "more memory",
+            &|t| t.replace("memory: 1Gi", "memory: 2Gi"),
             vec!["allocation"],
+            vec!["allocation.memory"],
         ),
         (
             "another ready path",
             &|t| t.replace("ready: /healthz", "ready: /ready"),
             vec!["serve"],
-            vec!["serve"],
+            vec!["serve.ready"],
+        ),
+        (
+            "another kept directory",
+            &|t| t.replace("files: [/data]", "files: [/state]"),
+            vec!["keep"],
+            vec!["keep.files"],
+        ),
+        (
+            "a model reached",
+            &|t| t.replace("reach:\n", "reach:\n  model: openai\n"),
+            vec!["reach"],
+            vec!["reach.model"],
         ),
         (
             "a new image and a dropped caller",
@@ -163,12 +182,28 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 3 }
             new_version.is_empty(),
             "{what}"
         );
-        assert_eq!(
-            placed.same_version(&accepted),
-            placed.form().same_session_version(&accepted),
-            "{what}: one rule"
-        );
+        // What the record counts as one session version holds whenever the
+        // agent is placed again.
+        if placed.same_version(&accepted) {
+            assert!(
+                placed.form().same_session_version(&accepted),
+                "{what}: within the record's session version"
+            );
+        }
     }
+    // A mixed change: what of it would be none alone.
+    let mixed = file(&|t| {
+        t.replace("cpu: 500m", "cpu: 750m")
+            .replace("atOnce: 3", "atOnce: 1")
+            .replace("reach:\n", "reach:\n  model: openai\n")
+    });
+    assert_eq!(
+        placed.new_version(&mixed),
+        ["allocation.cpu", "reach.model"]
+    );
+    assert_eq!(placed.besides_new_version(&mixed), ["allocation"]);
+    let cpu_alone = file(&|t| t.replace("cpu: 500m", "cpu: 750m"));
+    assert_eq!(placed.besides_new_version(&cpu_alone), Vec::<&str>::new());
     // Kept directories in another order are the same ones.
     let two = file(&|t| t.replace("files: [/data]", "files: [/data, /cache]"));
     let placed_two = PlacedAgent::of(&w, &two, None).unwrap();

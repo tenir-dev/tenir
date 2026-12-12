@@ -12,13 +12,13 @@
 //! puts a new version beside the running one, the new version is what it
 //! must carry as accepted.
 //!
-//! An agent placed again, over its entry in the base, must also be the
-//! same session version as that entry, by the record's own rule
-//! ([`tenir_record::platform::PlacedAgent::same_version`]): its callers, reach, `atOnce` and the
-//! other settings of `serve` may change, its image, ready path, limits and
-//! kept directories may not, since a new version placed over a placed agent
-//! would drop the version its sessions run on (design 19.13) until versions
-//! are built.
+//! An agent placed again, over its entry in the base, must also be no new
+//! version of that entry, by the record's own rule
+//! ([`tenir_record::platform::PlacedAgent::new_version`]): its callers, the
+//! hosts it reaches and its `atOnce` may change; no field that reaches its
+//! actor template may (its image, ready path, limits, kept directories and
+//! model), since a new version placed over a placed agent would drop the
+//! version its sessions run on (design 19.13) until versions are built.
 
 use tenir_record::platform::Placed;
 use tenir_record::workload::Completeness;
@@ -118,7 +118,7 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
             let was = before.and_then(|b| b.agents.iter().find(|a| a.workload == *w));
             if let Some(was) = was.filter(|was| !was.same_version(&entry.form())) {
                 wrong(format!(
-                    "places {w} again with another {} than it was placed with, which is a new version: until versions are built, a placed agent is placed again only for a change that is no new version, such as its callers, its reach or its atOnce",
+                    "places {w} again with another {} than it was placed with, which is a new version: until versions are built, a placed agent is placed again only for a change that is no new version, such as its callers, the hosts it reaches or its atOnce",
                     was.new_version(&entry.form()).join(", ")
                 ));
             }
@@ -327,7 +327,15 @@ mod tests {
                     f.allocation.as_mut().unwrap().cpu =
                         tenir_record::values::Quantity::parse("750m").unwrap();
                 },
-                "allocation",
+                "allocation.cpu",
+            ),
+            // Another model's credential can set another variable in the
+            // actor template, under the same version's name.
+            (
+                &|f: &mut Workload| {
+                    f.reach.model = Some(tenir_record::Name::new("another-model").unwrap());
+                },
+                "reach.model",
             ),
         ] {
             let errors = placements(&base, &again(edit));
@@ -335,7 +343,7 @@ mod tests {
             assert_eq!(
                 errors[0].message,
                 format!(
-                    "places growth/release-helper again with another {fields} than it was placed with, which is a new version: until versions are built, a placed agent is placed again only for a change that is no new version, such as its callers, its reach or its atOnce"
+                    "places growth/release-helper again with another {fields} than it was placed with, which is a new version: until versions are built, a placed agent is placed again only for a change that is no new version, such as its callers, the hosts it reaches or its atOnce"
                 )
             );
         }

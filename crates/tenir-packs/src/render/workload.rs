@@ -620,26 +620,7 @@ fn placed_agents(
     let mut teams: BTreeSet<&Name> = BTreeSet::new();
     for (i, placed) in platform.agents.iter().enumerate() {
         let (team, name) = (&placed.workload.team, &placed.workload.name);
-        let form = placed.form();
-        let workload = &form;
-        let version = match version_name(&placed.image).and_then(|v| {
-            tenir_record::agent::SessionVersion::of(workload, v, placed.image.clone())
-        }) {
-            Ok(version) => version,
-            Err(e) => {
-                errors.push(RenderError::new(at(i), e));
-                continue;
-            }
-        };
-        let live = version.name.clone();
-        let file = match agent::agent_file(
-            &placed.workload,
-            workload,
-            vec![version],
-            live,
-            charter,
-            false,
-        ) {
+        let file = match agent::placed_agent_file(placed, charter) {
             Ok(file) => file,
             Err(messages) => {
                 for message in messages {
@@ -662,7 +643,7 @@ fn placed_agents(
                 continue;
             }
         }
-        if workload.reach.model.is_some() {
+        if placed.reach.model.is_some() {
             found.model_teams.insert(team.clone());
         }
         teams.insert(team);

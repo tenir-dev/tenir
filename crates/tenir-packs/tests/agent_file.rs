@@ -495,3 +495,233 @@ fn a_team_whose_namespace_would_be_too_long_has_no_file() {
     let ok = name(&"t".repeat(52));
     assert!(runs_namespace(&ok).len() <= 63);
 }
+
+/// The record's rule that places an agent again, guarded where the template
+/// is built (register T28): for every change the rule lets through, the
+/// file that a placement of the accepted file renders holds the same
+/// versions under the same template names as the file its entry renders;
+/// for each change it refuses, the case says whether the template differs.
+/// A change the rule lets through that changes a template fails here,
+/// whatever field of the workload file or of the charter it comes from.
+#[test]
+fn an_agent_is_placed_again_only_when_its_templates_stay_the_same() {
+    use tenir_packs::render::agent::placed_agent_file;
+    use tenir_record::platform::{NEW_VERSION_FIELDS, PlacedAgent};
+
+    let snapshot = tree();
+    let (w, _) = release_helper(&snapshot);
+    let base =
+        String::from_utf8(snapshot.files["workloads/growth/release-helper/workload.yaml"].clone())
+            .unwrap();
+    // Models whose credentials set the same variable, another one, or none.
+    let mut charter = snapshot.charters[&name("lab")].clone();
+    for (model, env) in [
+        ("growth-openai-eu", Some("OPENAI_API_KEY")),
+        ("growth-anthropic", Some("ANTHROPIC_API_KEY")),
+        ("growth-plain", None),
+    ] {
+        charter.credentials.insert(name(model), credential(env));
+    }
+    let parse = |text: &str| -> Workload {
+        tenir_record::from_yaml(text).unwrap_or_else(|e| panic!("{text}\n{e:?}"))
+    };
+    let templates = |entry: &PlacedAgent| -> Vec<(String, String)> {
+        placed_agent_file(entry, &charter)
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .templates
+            .iter()
+            .map(|t| (t.version.to_string(), t.name.clone()))
+            .collect()
+    };
+    let entry = PlacedAgent::of(&w, &parse(&base), None).unwrap();
+    let before = templates(&entry);
+
+    // What the change is, its edit, the fields the rule names (none: it is
+    // placed again), and whether the template differs.
+    type Case = (
+        &'static str,
+        fn(&str) -> String,
+        &'static [&'static str],
+        bool,
+    );
+    let cases: &[Case] = &[
+        // Placed again.
+        (
+            "a dropped caller",
+            |t| t.replace(", \"pod:helpdesk/web\"", ""),
+            &[],
+            false,
+        ),
+        (
+            "an added caller",
+            |t| {
+                t.replace(
+                    "\"pod:helpdesk/web\"]",
+                    "\"pod:helpdesk/web\", \"pod:helpdesk/bot\"]",
+                )
+            },
+            &[],
+            false,
+        ),
+        (
+            "a narrowed reach",
+            |t| t.replace("  hosts: [api.github.com]\n", ""),
+            &[],
+            false,
+        ),
+        (
+            "another host",
+            |t| {
+                t.replace(
+                    "hosts: [api.github.com]",
+                    "hosts: [api.github.com, example.com]",
+                )
+            },
+            &[],
+            false,
+        ),
+        (
+            "an agent reached",
+            |t| {
+                t.replace(
+                    "  hosts: [api.github.com]\n",
+                    "  hosts: [api.github.com]\n  agents: [claims/intake]\n",
+                )
+            },
+            &[],
+            false,
+        ),
+        (
+            "a lowered atOnce",
+            |t| t.replace("atOnce: 10", "atOnce: 4"),
+            &[],
+            false,
+        ),
+        (
+            "a shorter answer time",
+            |t| t.replace("answerWithin: 2m", "answerWithin: 1m"),
+            &[],
+            false,
+        ),
+        (
+            "another resume time",
+            |t| t.replace("resumeWithin: 5s", "resumeWithin: 8s"),
+            &[],
+            false,
+        ),
+        (
+            "another suspend time",
+            |t| t.replace("suspendAfter: 10m", "suspendAfter: 5m"),
+            &[],
+            false,
+        ),
+        (
+            "other session limits",
+            |t| {
+                t.replace(
+                    "{ max: 100, expireAfter: 7d }",
+                    "{ max: 50, expireAfter: 1d }",
+                )
+            },
+            &[],
+            false,
+        ),
+        (
+            "another save time",
+            |t| t.replace("saveEvery: 1h", "saveEvery: 30m"),
+            &[],
+            false,
+        ),
+        (
+            "the same CPU written otherwise",
+            |t| t.replace("cpu: 500m", "cpu: 0.5"),
+            &[],
+            false,
+        ),
+        (
+            "the same memory written otherwise",
+            |t| t.replace("memory: 1Gi", "memory: 1024Mi"),
+            &[],
+            false,
+        ),
+        // A new version.
+        (
+            "a new image",
+            |t| t.replace("@sha256:4be1", "@sha256:5be1"),
+            &["image"],
+            true,
+        ),
+        (
+            "another ready path",
+            |t| t.replace("ready: /healthz", "ready: /ready"),
+            &["serve.ready"],
+            true,
+        ),
+        (
+            "more CPU",
+            |t| t.replace("cpu: 500m", "cpu: 750m"),
+            &["allocation.cpu"],
+            true,
+        ),
+        (
+            "more memory",
+            |t| t.replace("memory: 1Gi", "memory: 2Gi"),
+            &["allocation.memory"],
+            true,
+        ),
+        (
+            "another kept directory",
+            |t| t.replace("files: [/data]", "files: [/state]"),
+            &["keep.files"],
+            true,
+        ),
+        (
+            "a model whose credential sets another variable",
+            |t| t.replace("model: growth-openai", "model: growth-anthropic"),
+            &["reach.model"],
+            true,
+        ),
+        (
+            "a model whose credential sets none",
+            |t| t.replace("model: growth-openai", "model: growth-plain"),
+            &["reach.model"],
+            true,
+        ),
+        (
+            "no model",
+            |t| t.replace("  model: growth-openai\n", ""),
+            &["reach.model"],
+            true,
+        ),
+        // Refused though the template stays: the rule names the field and
+        // does not read the charter's credentials.
+        (
+            "a model whose credential sets the same variable",
+            |t| t.replace("model: growth-openai", "model: growth-openai-eu"),
+            &["reach.model"],
+            false,
+        ),
+    ];
+    let mut named = std::collections::BTreeSet::new();
+    for (what, edit, fields, template_differs) in cases {
+        let text = edit(&base);
+        assert_ne!(text, base, "{what}: the edit changes the file");
+        // A limit written otherwise is the same amount: the entry is the
+        // accepted file then, and the templates stay all the more.
+        let accepted = parse(&text);
+        assert_eq!(entry.new_version(&accepted), *fields, "{what}");
+        let after = templates(&PlacedAgent::of(&w, &accepted, None).unwrap());
+        if entry.same_version(&accepted) {
+            assert_eq!(after, before, "{what}: placed again, so its templates stay");
+        } else {
+            assert_eq!(
+                after != before,
+                *template_differs,
+                "{what}: {before:?} {after:?}"
+            );
+        }
+        named.extend(fields.iter().copied());
+    }
+    // Every field the rule names is shown here.
+    assert_eq!(named, NEW_VERSION_FIELDS.into_iter().collect());
+}

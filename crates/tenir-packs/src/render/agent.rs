@@ -33,13 +33,14 @@ use tenir_record::agent::{
     VersionTemplate,
 };
 use tenir_record::charter::{Charter, Credential};
+use tenir_record::platform::PlacedAgent;
 use tenir_record::values::WorkloadRef;
 use tenir_record::workload::Workload;
 use tenir_record::{Name, Validate};
 
 pub use tenir_record::agent::template::{SESSION_DIR, TRUST_DIR, TRUST_VOLUME};
 
-use super::workload::{credential_env, rule_hostnames, runs_namespace};
+use super::workload::{credential_env, rule_hostnames, runs_namespace, version_name};
 use super::{door, yaml};
 
 /// The port an agent serves on: the router sends every request to port 80.
@@ -295,6 +296,22 @@ pub fn agent_file(
     } else {
         Err(errors.iter().map(ToString::to_string).collect())
     }
+}
+
+/// The file of a placed agent, from its placement entry and the charter
+/// alone (design 19.13): its one live version is the image it was placed
+/// with, named by [`version_name`]. Placing an agent renders this, and so
+/// does placing it again.
+pub fn placed_agent_file(
+    placed: &PlacedAgent,
+    charter: &Charter,
+) -> Result<AgentFile, Vec<String>> {
+    let form = placed.form();
+    let version = version_name(&placed.image)
+        .and_then(|v| SessionVersion::of(&form, v, placed.image.clone()))
+        .map_err(|e| vec![e])?;
+    let live = version.name.clone();
+    agent_file(&placed.workload, &form, vec![version], live, charter, false)
 }
 
 /// A team's name that `tenir-runs-<team>` can be made of: a task's render

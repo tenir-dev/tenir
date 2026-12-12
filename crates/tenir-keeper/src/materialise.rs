@@ -49,13 +49,8 @@ pub const NEW_VERSION_WAITS: &str = "a new version waits for versions to be buil
 /// holds one, waits whole, and the words name the part that makes it a new
 /// version and what waits with it.
 pub fn agent_change(placed: &PlacedAgent, accepted: &Workload) -> String {
-    let differs = placed.differs(accepted);
     let version = placed.new_version(accepted);
-    let rest: Vec<&str> = differs
-        .iter()
-        .copied()
-        .filter(|f| !version.contains(f))
-        .collect();
+    let rest = placed.besides_new_version(accepted);
     match (version.is_empty(), rest.is_empty()) {
         (true, _) => format!(
             "its change of {} is no new version, so Tenir places it again; until that placement merges and the door serves it, the agent serves as it was placed before, with the callers, reach and atOnce placed then",
@@ -469,7 +464,7 @@ pub async fn materialise<H: GitHost + Sync>(
                 Some(fields) => (
                     format!("Place {workload} again on {cluster}"),
                     format!(
-                        "Tenir places the agent `{workload}` again, as it is now accepted. Its change of {fields} is no new version: its image `{}`, its ready path, its limits and its kept directories stay, so its sessions stay on the version they run. Its file under `apps/` and the door's files under `system/` come with it; the team's session driver takes the new file at its next pass, and the agent's callers, reach and `atOnce` then hold for every request and every session.",
+                        "Tenir places the agent `{workload}` again, as it is now accepted. Its change of {fields} is no new version: its image `{}`, its ready path, its limits, its kept directories and its model stay, so the template its sessions' actors name stays and its sessions stay on the version they run. Its file under `apps/` and the door's files under `system/` come with it; the team's session driver takes the new file at its next pass, and the agent's callers, reach and `atOnce` then hold for every request and every session.",
                         file.image
                     ),
                 ),

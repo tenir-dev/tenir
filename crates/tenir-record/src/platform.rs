@@ -80,9 +80,9 @@ pub struct Platform {
 /// this entry and the charter, never from the workload's file as it stands.
 /// So an owner's later change to the file waits in the record until Tenir
 /// places the agent again: a change that is no new version, such as its
-/// callers, its reach or its `atOnce`, as soon as it is accepted; a new
-/// version, its retirement or its removal once versions and retiring are
-/// built.
+/// callers, the hosts it reaches or its `atOnce`, as soon as it is accepted;
+/// a new version ([`PlacedAgent::new_version`]), its retirement or its
+/// removal once versions and retiring are built.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PlacedAgent {
@@ -106,6 +106,18 @@ pub struct PlacedAgent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placed_at: Option<Timestamp>,
 }
+
+/// The fields of an agent's file that make a new version of a placed agent,
+/// by their names in the workload file: [`PlacedAgent::new_version`] says
+/// why each is one. A change of any other field is placed again.
+pub const NEW_VERSION_FIELDS: [&str; 6] = [
+    "image",
+    "serve.ready",
+    "allocation.cpu",
+    "allocation.memory",
+    "keep.files",
+    "reach.model",
+];
 
 impl PlacedAgent {
     /// The entry for `accepted`, the file of `workload`, placed at `at`.
@@ -161,41 +173,80 @@ impl PlacedAgent {
     }
 
     /// Whether `accepted` is this agent changed in nothing that makes a new
-    /// session version, by the record's own rule,
-    /// [`Workload::same_session_version`]: the same image, ready path, CPU
-    /// and memory limits and kept directories. Then Tenir places the agent
-    /// again with `accepted`'s entry over this one, and its sessions stay on
-    /// the version they run: a change of its callers, its reach, its
-    /// `atOnce` or another setting of `serve` takes effect without versions
-    /// (design 19.13 holds a placed agent as placed only for a new version).
+    /// version: [`Self::new_version`] names no field. Then Tenir places the
+    /// agent again with `accepted`'s entry over this one, the template that
+    /// renders from it is the template this entry renders, and its sessions
+    /// stay on the version they run (design 19.13 holds a placed agent as
+    /// placed only for a new version).
     pub fn same_version(&self, accepted: &Workload) -> bool {
-        accepted.is_agent() && self.form().same_session_version(accepted)
+        self.new_version(accepted).is_empty()
     }
 
-    /// The fields of `accepted` that make it a new session version of this
-    /// entry, by their names in the workload file: each field of
-    /// [`Self::differs`] taken alone from `accepted` into this entry's form,
-    /// and judged by [`Workload::same_session_version`]. Empty exactly when
-    /// [`Self::same_version`] holds, so that a status can say which part of
-    /// a mixed change waits for versions.
+    /// The fields of `accepted` that make it a new version of this entry, by
+    /// their names in the workload file, in [`NEW_VERSION_FIELDS`]'s order;
+    /// `type` for a file that is no agent's any more.
+    ///
+    /// Each field that reaches the agent's actor template is one: `image`,
+    /// `serve.ready`, `allocation.cpu`, `allocation.memory`, `keep.files`
+    /// (as a set: the renderer sorts them) and `reach.model`, whose
+    /// credential's variable the template sets. A template's name is a hash
+    /// of all of it, and a version's name comes from its image alone, so a
+    /// change of any of them would put another template under the version
+    /// that running sessions' actors name. The charter's part, the
+    /// credential's `env`, reaches the template through `reach.model` alone:
+    /// the entry and the accepted file render with the same charter.
     pub fn new_version(&self, accepted: &Workload) -> Vec<&'static str> {
-        let form = self.form();
-        self.differs(accepted)
+        if !accepted.is_agent() {
+            return vec!["type"];
+        }
+        let serve = accepted.serve.as_ref();
+        let allocation = accepted.allocation.as_ref();
+        let files = |keep: Option<&Keep>| {
+            keep.map_or(&[][..], |k| k.files.as_slice())
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        };
+        let differs = [
+            self.image != accepted.image,
+            serve.and_then(|s| s.ready.as_ref()) != self.serve.ready.as_ref(),
+            allocation.map(|a| &a.cpu) != Some(&self.allocation.cpu),
+            allocation.map(|a| &a.memory) != Some(&self.allocation.memory),
+            files(accepted.keep.as_ref()) != files(self.keep.as_ref()),
+            accepted.reach.model != self.reach.model,
+        ];
+        NEW_VERSION_FIELDS
             .into_iter()
-            .filter(|field| {
-                let mut one = form.clone();
-                match *field {
-                    "image" => one.image = accepted.image.clone(),
-                    "serve" => one.serve = accepted.serve.clone(),
-                    "keep" => one.keep = accepted.keep.clone(),
-                    "reach" => one.reach = accepted.reach.clone(),
-                    "allocation" => one.allocation = accepted.allocation.clone(),
-                    // A file that is no agent's any more.
-                    _ => return true,
-                }
-                !form.same_session_version(&one)
-            })
+            .zip(differs)
+            .filter_map(|(field, differs)| differs.then_some(field))
             .collect()
+    }
+
+    /// The fields of [`Self::differs`] that still differ once the fields of
+    /// [`Self::new_version`] are taken as this entry holds them: what of a
+    /// change would be no new version alone, so that a status can say what
+    /// of a mixed change waits with the new version.
+    pub fn besides_new_version(&self, accepted: &Workload) -> Vec<&'static str> {
+        if !accepted.is_agent() {
+            return Vec::new();
+        }
+        let mut rest = accepted.clone();
+        rest.image = self.image.clone();
+        if let Some(serve) = rest.serve.as_mut() {
+            serve.ready = self.serve.ready.clone();
+        }
+        if let Some(allocation) = rest.allocation.as_mut() {
+            allocation.cpu = self.allocation.cpu.clone();
+            allocation.memory = self.allocation.memory.clone();
+        }
+        rest.reach.model = self.reach.model.clone();
+        let mut fields = self.differs(&rest);
+        // Kept directories: only what else of `keep` changed.
+        let save_every = |keep: Option<&Keep>| keep.and_then(|k| k.save_every.clone());
+        fields.retain(|f| {
+            *f != "keep" || save_every(rest.keep.as_ref()) != save_every(self.keep.as_ref())
+        });
+        fields
     }
 
     /// The agent's file as far as anything renders it: the accepted form
