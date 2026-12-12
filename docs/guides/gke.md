@@ -2,16 +2,16 @@
 
 This guide takes you from a Google Cloud project to a task that Tenir keeps on Google Kubernetes Engine (GKE), and then through an upgrade. It is for ops who want to try Tenir on GKE.
 
-Everything here was tested, once, on one cluster with one node. The commands and outputs are the ones from those runs, with names replaced by placeholders such as `<project>`. What was not tested is listed at the end.
+Everything here was tested, except where a section says it was not. Onboarding was run with the released `tenir` 0.8.2, on 2026-12-10, on a cluster of two nodes. The upgrade was run with test builds of Tenir, on 2026-12-04, on a cluster of one node. The commands and outputs are the ones from those runs, with names replaced by placeholders such as `<project>`. What was not tested is listed at the end.
 
 ## What was tested
 
 | What | In the test |
 | --- | --- |
-| The cluster | One Standard GKE cluster in one zone, with one `e2-standard-8` node (8 vCPUs, 32 GB, amd64), Kubernetes 1.37.2 |
-| The registry | One Artifact Registry repository, with one key that pushes and one that only reads |
-| The bucket for snapshots | RustFS, an S3-compatible store, run in the cluster over plain HTTP |
-| Onboarding | `tenir onboard` of a test build of Tenir, from the cluster with nothing of Tenir's on it to the sample task kept, in 12 minutes 42 seconds |
+| The cluster | One Standard GKE cluster in one zone, amd64. Onboarding: two `e2-standard-4` nodes (4 vCPUs and 16 GB each), Kubernetes 1.37.3. The upgrade: one `e2-standard-8` node (8 vCPUs, 32 GB), Kubernetes 1.37.2 |
+| The registry | One Artifact Registry repository, with one key that pushes and one that only reads. Onboarding named it as the registry and as the mirror |
+| The bucket for snapshots | Onboarding: a Cloud Storage bucket, through its S3 interface, which refused Agent Substrate's uploads ([#184](https://github.com/tenir-dev/tenir/issues/184)). The upgrade: RustFS, an S3-compatible store, run in the cluster over plain HTTP |
+| Onboarding | `tenir onboard` 0.8.2, from the cluster with nothing of Tenir's on it to the sample task kept, with the registry's Secrets made with `kubectl` and the images copied with `tenir copy-images` |
 | An upgrade | Agent Substrate from v1.0.0 to v1.0.1, with Tenir moving itself first, in 40 minutes |
 
 ## 1. Make the cluster and the registry
@@ -22,11 +22,11 @@ The tested setup was made with [OpenTofu](https://opentofu.org/). `gcloud` can m
 
 | Setting | Why |
 | --- | --- |
-| A Standard cluster, at Kubernetes 1.36 or 1.37 | Tenir's preflight checks this range for Agent Substrate. The test used `1.37.2-gke.1325000` on the Rapid channel, the only channel that offered 1.37 on 2026-12-02. GKE retires versions: if it refuses this one, take a newer 1.37. |
+| A Standard cluster, at Kubernetes 1.36 or 1.37 | Tenir's preflight checks this range for Agent Substrate. The test used `1.37.3-gke.1094000` on the Rapid channel, the only channel that offered 1.37 in December 2026; GKE no longer accepted the `1.37.2-gke.1325000` of an earlier run. GKE retires versions: if it refuses this one, take a newer 1.37. |
 | The beta APIs `certificates.k8s.io/v1beta1/clustertrustbundles` and `podcertificaterequests` | Agent Substrate issues its pods' certificates through them. |
 | Dataplane V2 (`ADVANCED_DATAPATH`) | It enforces network policies. A network policy is the only guard of AX's server. |
 | Workload Identity | Agent Substrate's node agent, `atelet`, signs in to the registry as its own Kubernetes service account. |
-| A node of about 8 vCPUs and 32 GB | The platform needs about 6 CPUs and 8 GiB free. The test used one `e2-standard-8`. |
+| About 8 vCPUs, on one node or more | The platform needs about 6 CPUs and 8 GiB free on all the nodes together, and one node with room for Agent Substrate's database, which asks 2010m CPU alone. The tests used one `e2-standard-8`, and two `e2-standard-4`. See [On two nodes](#on-two-nodes). |
 | `COS_CONTAINERD` nodes | The tested node image. Its kernel, 6.18, is new enough for Agent Substrate, which needs 6.7 or newer. |
 | `fs.inotify.max_user_instances` at 65536 and `fs.inotify.max_user_watches` at 1048576 | More than the node image's defaults, for the sandboxes. |
 
@@ -135,7 +135,7 @@ resource "google_container_cluster" "this" {
   release_channel {
     channel = "RAPID"
   }
-  min_master_version = "1.37.2-gke.1325000"
+  min_master_version = "1.37.3-gke.1094000"
 
   # Agent Substrate issues its pods' certificates through these.
   enable_k8s_beta_apis {
@@ -156,6 +156,7 @@ resource "google_container_cluster" "this" {
   logging_service    = "none"
   monitoring_service = "none"
 
+  # The onboarding test of 0.8.2 used 2 nodes of e2-standard-4.
   initial_node_count = 1
   node_config {
     machine_type    = "e2-standard-8"
@@ -281,7 +282,7 @@ You can choose the database's volume when you onboard, with two flags of `tenir 
 
 The charter keeps them in `databaseVolume: { size, storageClass }`. Agent Substrate's installer makes the volume once, on the platform's first build, so choose before then: an installed platform keeps its volume as it was made. `tenir preflight` judges the size you give, and checks that the cluster has the class you name.
 
-The test ran before these flags. Its region's SSD quota was 250 GB, so it made a StorageClass of `pd-standard` disks the default for the whole cluster, and took the default mark off GKE's own `standard-rwo`. This still works, and it changes the disks of AX's database too. To use SSD disks of 500 GiB instead, ask Google for a higher quota.
+The onboarding test of 0.8.2 used these flags. Its region's SSD quota was 250 GB, which two nodes' 100 GB disks nearly filled, so it made a StorageClass of `pd-standard` disks and named it with `--database-storage-class`: the database's volume was made from it, at 500Gi, and AX's from the default class. The upgrade's test ran before these flags. Its region's SSD quota was 250 GB too, so it made a StorageClass of `pd-standard` disks the default for the whole cluster, and took the default mark off GKE's own `standard-rwo`. This still works, and it changes the disks of AX's database too. To use SSD disks of 500 GiB instead, ask Google for a higher quota.
 
 ```bash
 kubectl apply -f - <<'YAML'
@@ -315,7 +316,7 @@ met      agent-substrate/default-storage-class: A volume of 100Gi will be claime
 
 ## 2. Choose a bucket for snapshots
 
-Agent Substrate saves sandbox snapshots in a bucket, through its object-store plugin; [its operator guide](https://github.com/agent-substrate/substrate/blob/v1.0.1/docs/guides/operator-install.md#snapshot-storage) says which stores it speaks. Tenir passes Agent Substrate's own settings on, under their own names, and the credential stays yours: an identity that Agent Substrate's pods run as, or a Secret you make in `ate-system`. Two ways to do it on GKE follow, as examples. The test ran the second, a store in the cluster over plain HTTP, in the form of 0.8.0 and 0.8.1; neither has run through the new settings yet.
+Agent Substrate saves sandbox snapshots in a bucket, through its object-store plugin; [its operator guide](https://github.com/agent-substrate/substrate/blob/v1.0.1/docs/guides/operator-install.md#snapshot-storage) says which stores it speaks. Tenir passes Agent Substrate's own settings on, under their own names, and the credential stays yours: an identity that Agent Substrate's pods run as, or a Secret you make in `ate-system`. Two ways to do it on GKE follow, as examples. The onboarding test of 0.8.2 ran the second through the new settings, with a Cloud Storage bucket through its S3 interface, and Cloud Storage refused the uploads ([#184](https://github.com/tenir-dev/tenir/issues/184)). The upgrade's test ran a store in the cluster over plain HTTP, in the form of 0.8.0 and 0.8.1. The first way has not run yet.
 
 ### Snapshots on GCS
 
@@ -346,7 +347,9 @@ This way has not been tried with Tenir yet.
 
 ### Snapshots in an S3 bucket
 
-Any bucket that speaks S3 and that the cluster reaches. The test ran its own store in the cluster: RustFS 1.0.7 in its own namespace, over plain HTTP, at `http://<service>.<namespace>.svc.cluster.local:9000`. Agent Substrate wrote its snapshots there and deleted them when the tasks ended. The test's store had no volume, so it kept nothing across a restart. That is fine for a test, and not for keeping snapshots.
+Any bucket that speaks S3 and that the cluster reaches, except, for now, Cloud Storage's S3 interface. The onboarding test of 0.8.2 gave a Cloud Storage bucket and its HMAC keys, with `AWS_ENDPOINT_URL=https://storage.googleapis.com`. Preflight was met, but the plugin's upload of the first snapshot got `403` from Cloud Storage, and Agent Substrate marked the snapshot's sandbox as crashed; the bucket stayed empty. The same keys put and deleted an object with the AWS CLI from a pod, so the keys and their rights were sound: the fault is in how the plugin signs its requests ([#184](https://github.com/tenir-dev/tenir/issues/184)). The task was still kept: its runs do not need a snapshot. For a bucket on Google Cloud, use [Snapshots on GCS](#snapshots-on-gcs) instead.
+
+The upgrade's test ran its own store in the cluster: RustFS 1.0.7 in its own namespace, over plain HTTP, at `http://<service>.<namespace>.svc.cluster.local:9000`. Agent Substrate wrote its snapshots there and deleted them when the tasks ended. The test's store had no volume, so it kept nothing across a restart. That is fine for a test, and not for keeping snapshots.
 
 S3 has no token for each actor: the plugin on every node reads the same key, so give it a key to this bucket alone. Write it to a file of two plain `NAME=value` lines, with no quotes and no `export`, readable by you alone, and make a Secret of it in `ate-system`:
 
@@ -417,7 +420,7 @@ Its context is `gke_<project>_<zone>_<cluster>`. `gcloud container clusters get-
 
 You also need what the [quickstart](../quickstart.md#what-you-need) lists for every cluster: `tenir`, a signed-in `gh`, and a GitHub account or organisation.
 
-The tested run was made with the flags of 0.8.1, which took the registry's files. In this release, you make the registry's Secrets and copy the images yourself, and onboarding names and checks them; the commands below do what the tested run did. First, the two Secrets in `tenir-system`, and the release's images in the Artifact Registry repository, which the nodes pull from with their own sign-in:
+Tenir reads no registry credential: you make the registry's Secrets and copy the images yourself, and onboarding names them. The commands below are the ones the tested run used, with `tenir` 0.8.2, except that its `<url>` was Cloud Storage's, `https://storage.googleapis.com`, without `AWS_S3_USE_PATH_STYLE`, and it added `--database-storage-class`. First, the two Secrets in `tenir-system`, and the release's images in the Artifact Registry repository, which the nodes pull from with their own sign-in. Copy the images before you onboard: onboarding cannot check a repository that asks for a sign-in, as the list below says.
 
 ```bash
 k="kubectl --kubeconfig kubeconfig --context gke_<project>_<zone>_<cluster>"
@@ -446,47 +449,68 @@ tenir onboard \
 
 - The `--snapshot-*` flags are the S3 bucket's from step 2. For a GCS bucket, give its four `--snapshot-setting` flags in their place.
 - The two `--image-credential-provider-*` paths are where a GKE node keeps its image sign-in settings and the program that signs in. Without them, `atelet` pulls the tasks' images without signing in, which a private repository refuses.
-- To give Agent Substrate's database a smaller disk, or one of another StorageClass, add `--database-volume-size` or `--database-storage-class`, as [a database disk the quota allows](#a-database-disk-the-quota-allows) says. The test did not.
-- `--mirror` has the cluster pull every pack image from the Artifact Registry repository, where `tenir copy-images` put them. Onboarding checks that each one is there, and copies nothing. On a machine that cannot reach where Tenir's images are published, add `--from-layouts <folder>` to `tenir copy-images`, a folder that holds the images as files, as [Releasing](../contributing/releasing.md#tenirs-images-as-files) says. The tested runs read them from such a folder.
-- The repository asks for a sign-in, so the step `gate` waits until you set the record's secret `TENIR_REGISTRY_AUTH` from `registry-read.json`, with the `gh secret set` command it prints. It holds read rights alone.
+- To give Agent Substrate's database a smaller disk, or one of another StorageClass, add `--database-volume-size` or `--database-storage-class`, as [a database disk the quota allows](#a-database-disk-the-quota-allows) says. The test added `--database-storage-class` with a class of `pd-standard` disks.
+- `--mirror` has the cluster pull every pack image from the Artifact Registry repository, where `tenir copy-images` put them. Onboarding copies nothing. In the test, 0.8.2 read the mirror as anyone, so it could not check the private repository: before the copy, the step `images` found that none of the 21 images could be read from this machine, ended done without waiting, and pinned Tenir's own image by its tag ([#268](https://github.com/tenir-dev/tenir/issues/268)). The step now reads such a mirror on the cluster, with the Secret of `--read-secret`, waits until it holds every image, and pins Tenir's own image by its digest. In the test, `tenir copy-images` copied the 21 images, 4.4 GB, in 10 minutes, Tenir's own last. On a machine that cannot reach where Tenir's images are published, add `--from-layouts <folder>` to `tenir copy-images`, a folder that holds the images as files, as [Releasing](../contributing/releasing.md#tenirs-images-as-files) says. The tested runs read them from such a folder.
+- The repository asks for a sign-in, so the step `gate` waits until you set the record's secret `TENIR_REGISTRY_AUTH` from `registry-read.json`, with the `gh secret set` command it prints. It holds read rights alone. The gate still pulls Tenir's own image from `ghcr.io/tenir-dev/tenir`, never from the mirror: the test's workflow log shows `docker pull` of `ghcr.io/tenir-dev/tenir:0.8.2`.
+- When a Secret it names is missing, the step `preflight` waits, and prints the `kubectl` commands that make it. In the test, with `tenir-registry-read` not made yet, it said, cut down:
+
+  ```text
+  It waits on you: The Secret tenir-registry-read for the registry <registry> is not in tenir-system yet. Tenir writes no registry credential: make it there, of type kubernetes.io/dockerconfigjson, ...
+  kubectl --kubeconfig kubeconfig --context <context> -n tenir-system create secret generic tenir-registry-read --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=<your Docker configuration>.
+  ```
+
+- The step `install` writes no registry Secret: in the test, `tenir-system` held `tenir-registry-push` and `tenir-registry-read` before it, and only `tenir-github-app` more after it. The step `sample` made `echo` with a Job in `tenir-system`, which pushed it with `tenir-registry-push` in 16 seconds; no registry credential reached the machine, and the state keeps the Secrets by their names alone.
 - [The reference](../reference/cli.md#tenir-onboard) has every flag.
 
 ### What you see and approve
 
 `tenir onboard` asks before its first change on each side: before it installs Tenir on the cluster, and before it creates the record repository on GitHub. On GitHub, you click four pages to make Tenir's two apps, as the [quickstart](../quickstart.md#what-you-will-click) says. Later it asks you twice, as ops: to approve the platform's first build, and to approve the sample task's placement. In the test, `--yes` and `--approve build,placement` gave these answers beforehand.
 
-These are lines from the tested run, cut down:
+These are lines from the tested run, cut down. It stopped three times before them, each time on purpose: for the read Secret, for the four clicks, and for `TENIR_REGISTRY_AUTH`.
 
 ```text
-12:30:12    5. done   Read the cluster tenir through its context, and judge what it offers against what this release's packs need, with the registry <registry>.
-12:30:33   12. done   Copy every image this release's packs pin into the cluster's registry, by digest.
-12:30:57   13. done   Install Tenir on the cluster tenir, as you, through the context <context>: Argo CD, the keeper and its Secrets. Then wait for the keeper.
-12:32:13   15. done   Build the sample agent echo, push it to the registry, declare it as team growth's workload, and accept it.
-12:32:48        #71 "Build the platform on tenir: 9 steps of 5 components" is open, and the gate judges it
-12:33:24        Approved #71 "Build the platform on tenir: 9 steps of 5 components" in your name, as ops.
-12:34:17        #71 "Build the platform on tenir: 9 steps of 5 components" passed the gate, and the keeper merges it
-12:38:06   16. done   Approve the platform's first build on tenir in your name, as ops, when its pull request is there; then wait until the build is done.
-12:38:59        #73 "Place growth/echo on tenir" is open, and the gate judges it
-12:39:37        Approved #73 "Place growth/echo on tenir" in your name, as ops.
-12:40:34   17. done   Approve the placement of growth/echo on tenir in your name, as ops, when its pull request is there; then wait until it is merged.
-12:42:44   18. done   Wait until growth/echo is kept: its scenario proven.
-12:42:44 Every step is done.
+12:59:25    5. done   Read the cluster gke through its context, and judge what it offers against what this release's packs need, with the registry <registry> and the Secrets you made for it.
+13:23:42   11. done   Pin Tenir's own image by its digest, and when you name a mirror, check that it holds every image this release's packs pin.
+13:35:38   12. done   Set up the gate on <owner>/<record>: ...
+13:36:19   13. done   Install Tenir on the cluster gke, as you, through the context <context>: Argo CD, the keeper and its Secrets. Then wait for the keeper.
+13:36:26        the Job tenir-sample-6c5mc in tenir-system makes it with Tenir's image and pushes it with the Secret tenir-registry-push
+13:38:04   15. done   Make the sample agent echo on the cluster, with a Job that pushes it to the registry with your push Secret, declare it as team growth's workload, and accept it.
+13:38:40        #3 "Build the platform on gke: 9 steps of 5 components" is open, and the gate judges it
+13:38:59        Approved #3 "Build the platform on gke: 9 steps of 5 components" in your name, as ops.
+13:44:10   16. done   Approve the platform's first build on gke in your name, as ops, when its pull request is there; then wait until the build is done.
+13:45:05        #5 "Place growth/echo on gke" is open, and the gate judges it
+13:45:25        Approved #5 "Place growth/echo on gke" in your name, as ops.
+13:46:40   17. done   Approve the placement of growth/echo on gke in your name, as ops, when its pull request is there; then wait until it is merged.
+13:48:29   18. done   Wait until growth/echo is kept: its scenario proven.
+13:48:29 Every step is done.
 ```
 
-That run's release tried the gate before it copied the images, so its numbers differ from a run now: the images are step 11, the gate step 12, and the install step 13 as before.
-
-Without `--approve`, it asks `Approve #71 "…" in your name, as ops?` at that point, and goes on once you answer yes.
+Without `--approve`, it asks `Approve #3 "…" in your name, as ops?` at that point, and goes on once you answer yes.
 
 ### How long it takes
 
-In the test, it took 12 minutes 42 seconds from the start to the task kept. The build's pull request opened after 2 minutes 40 seconds. Two things were already done before that run, so a first run takes longer:
+In the test, the run after the images were copied took 13 minutes 27 seconds to the task kept: the gate's check 26 seconds, the install 38 seconds, the build's pull request open 3 minutes 38 seconds after the start, the build 5 minutes 11 seconds from its approval, and the task kept 3 minutes 4 seconds after its placement was approved. Before that run, the copy of the images took 10 minutes, and the person's own steps took what they took: the Secrets, the four clicks and the secret `TENIR_REGISTRY_AUTH`.
 
-- the GitHub apps and the record repository were made in an earlier run;
-- the platform's images were in the registry from an earlier run. Only Tenir's own image was copied. A first run copies about 4.6 GB.
+Right after the step `kept`, `tenir status` still said `unmet  its scenarios have not run at <commit> yet`, for one tick of the keeper; from the next ticks on, it said `kept`.
 
 ### What preflight said
 
-`tenir preflight` reported `10 met, 0 not met, 2 unknown` on the tested cluster. The two it cannot know from the Kubernetes API are the feature gate `ClusterTrustBundleProjection` and the kernel's memory pressure counters (PSI). The run passed with both unknown.
+`tenir preflight` reported `10 met, 0 not met, 2 unknown` on both tested clusters. The two it cannot know from the Kubernetes API are the feature gate `ClusterTrustBundleProjection` and the kernel's memory pressure counters (PSI). The runs passed with both unknown; on the two nodes, a pod on each found `/proc/pressure/memory`. There, the room was met:
+
+```text
+met      platform/room: 6607m CPU and 24.9 GiB are free, the platform needs 3200m CPU and 3.2 GiB: 2310m CPU and 1.8 GiB for agent-substrate, 200m CPU and 384 MiB for ax, 190m CPU and 576 MiB for tenir, and 500m CPU and 512 MiB for the worker pool at its least, ...
+```
+
+### On two nodes
+
+Each `e2-standard-4` node had about 3.3 CPUs free: 3392m on one and 3203m on the other. That is less than the 4950m the platform asks for with `tenir onboard`'s charter, so the platform could not fit on one node, and its pods spread over both. After the build, `kubectl get pods -A -o wide` showed none Pending:
+
+| Node | The platform's pods there |
+| --- | --- |
+| The first | Agent Substrate's database `postgres-0`, one of its two API servers and `atelet`; AX's server; the pod certificate controller; one worker; four of Argo CD's seven pods |
+| The second | Agent Substrate's other API server, its controller, its two identity servers, its egress gateway, router and credential provider, and `atelet`; AX's database; two workers; the keeper; the install's Jobs; three of Argo CD's pods |
+
+`atelet` ran on both nodes, and on both it loaded the nodes' image credential provider (`Loaded image credential providers … providers: ["auth-provider-gcp"]`). Each pulled from the private repository through it (`Resolved image credentials from credential provider`): the first node AX's canary image, the second the sample's wrapped image, for its two runs. Preflight adds the nodes' room together, and does not check that one node has room for the database, which asks 2010m CPU alone; here each node had.
 
 ## 5. Upgrade
 
@@ -542,11 +566,13 @@ If a step fails, answering `retry` runs the step again: Tenir deletes its Jobs, 
 
 ## 6. What is not proven on GKE
 
-- More than one node.
+- More than two nodes, or nodes of other sizes.
+- A sandbox snapshotted on one node and resumed on another. In the test, no snapshot was written, since Cloud Storage refused the upload.
 - An upgrade that changes the database, as a minor release would. The tested upgrade was a patch release, so the schema stayed the same.
 - An undo or a restore. No step failed in the tested upgrade ([#193](https://github.com/tenir-dev/tenir/issues/193)).
 - A bucket of a real provider, over TLS. The tested store ran in the cluster over plain HTTP.
-- Snapshots through the charter's new settings, in either way of step 2.
+- Snapshots written through the charter's new settings. The S3 way of step 2 ran, with Cloud Storage's S3 interface, which refused the uploads ([#184](https://github.com/tenir-dev/tenir/issues/184)); the GCS way has not run.
+- The step `images` reading a private mirror on the cluster ([#268](https://github.com/tenir-dev/tenir/issues/268)): the tested 0.8.2 read it as anyone, so it could not check the Artifact Registry repository.
 - A Kubernetes other than GKE, on Google or anywhere else, apart from kind.
 
 ## Remove Tenir

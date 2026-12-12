@@ -587,9 +587,44 @@ impl Release<'_> {
             self.env.store.save(state)?;
         }
         let mirror = state.chosen.registry_names.mirror.clone();
+        // A mirror this machine may not read is read on the cluster, with
+        // the Secret the keeper reads it with: the read Secret, else the
+        // push Secret.
+        let named = Self::registry(state).ok();
+        let reader = named.as_ref().map(|r| {
+            r.read_secret
+                .as_ref()
+                .unwrap_or(&r.push_secret)
+                .as_str()
+                .to_owned()
+        });
+        let pull_secret = named
+            .as_ref()
+            .and_then(|r| r.pull_secret.as_ref().map(|p| p.as_str().to_owned()));
+        let context = state.chosen.context.clone();
+        let kubeconfig = state.chosen.kubeconfig.clone();
+        let endpoints: Vec<tenir_oci::Endpoint> = self
+            .plan
+            .chosen
+            .registry_endpoint
+            .iter()
+            .chain(&self.env.sample_endpoints)
+            .cloned()
+            .collect();
+        let cluster = match (&context, &reader) {
+            (Some(context), Some(reader)) => Some(super::images::Cluster {
+                context,
+                kubeconfig: kubeconfig.as_deref(),
+                reader,
+                pull_secret: pull_secret.as_deref(),
+                endpoints: &endpoints,
+            }),
+            _ => None,
+        };
         let inputs = super::images::Inputs {
             repository,
             mirror: mirror.as_deref(),
+            cluster,
             say: self.env.say,
         };
         Ok(match super::images::make(&inputs).await? {

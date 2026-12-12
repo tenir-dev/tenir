@@ -1,0 +1,53 @@
+---
+source: crates/tenir/tests/help.rs
+expression: "tenir(&[\"--help\"])"
+---
+Builds, runs and keeps an open platform for AI agents on Kubernetes
+
+Usage: tenir [COMMAND]
+
+Start here:
+  onboard      Take your own cluster and registry, with a signed-in gh, to a task that Tenir keeps; `discover` first, which only reads
+  preflight    Read what a cluster offers and judge it against what every pack needs
+  login        Sign in through the `tenir` GitHub App's device flow
+  logout       Sign out: remove the sign-in this machine keeps
+  whoami       Who this machine is signed in as
+
+Every day:
+  declare      Declare an image as a team's workload, in a pull request in your name
+  accept       Accept a drafted workload: commit Tenir's draft, approve and merge it, in your name
+  status       Show the platform, or one workload's card, state, runs and decisions, through the keeper
+  run          Start a run of a workload, through the keeper
+  runs         List a workload's recent runs and their results, through the keeper
+  decide       Answer a decision in your name, in a pull request of yours
+  retire       Retire a workload, in your name; Tenir takes it off the platform
+
+Ops:
+  hold         Stop every change Tenir makes to a cluster, in your name; ops only
+  release      Let Tenir change a held cluster again, in your name; ops only
+  pin          Keep a component at a version, in your name; ops only
+  copy-images  Copy every image this release runs into the charter's registry, by digest
+
+The gate, and each step by hand:
+  init         Write the starting files of a record repository
+  install      Print the bootstrap manifests that start Tenir on a cluster, or apply them
+  verify       Check a change to a record repository against its charter
+  render       Render a cluster's generated tree from a record
+  follows      The release the gate judges a change with: the newest of the one given and those the record's platform files name at each revision
+  starts       The commit each change under way began from, at a revision
+  wrap         Append the runner layer to an owner's image and push the result
+  check-wrap   Check that a wrapped image is its original plus exactly the runner layer
+
+Inside the cluster:
+  keeper       Run the keeper, inside the cluster
+  agent        Answer questions put to Tenir in Slack, with a model, inside the cluster
+  slack        Run Tenir's Slack process, inside the cluster; or print the manifest to create Tenir's Slack app from
+  console      Run Tenir's console, inside the cluster: the pages where whoever can read the record signs in with GitHub and sees what Tenir keeps
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+
+Start with `tenir onboard discover`: it only reads, and prints the plan.
+`tenir help <command>` shows a command's flags, and an example for most.
+The quickstart: https://github.com/tenir-dev/tenir/blob/main/docs/quickstart.md

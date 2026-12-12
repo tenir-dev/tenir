@@ -3877,8 +3877,11 @@ struct Sample {
 #[derive(Clone, Default)]
 struct Jobs(
     std::sync::Arc<std::sync::Mutex<Vec<JobRan>>>,
-    /// What the push Secret holds on the cluster: an empty Docker
+    /// What the mounted Secret holds on the cluster: an empty Docker
     /// configuration unless a test puts credentials in it.
+    std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// What kubelet says when a test has it fail to pull the Job's image:
+    /// the Job then never runs, and its pod waits.
     std::sync::Arc<std::sync::Mutex<Option<String>>>,
 );
 
@@ -3887,6 +3890,8 @@ struct JobRan {
     spec: Value,
     succeeded: bool,
     log: String,
+    /// Kubelet's message, when it could not pull the Job's image.
+    not_pulled: Option<String>,
 }
 
 impl Jobs {
@@ -3919,6 +3924,18 @@ impl wiremock::Respond for Jobs {
         match request.method.as_str() {
             "POST" if at.ends_with("/jobs") => {
                 let spec: Value = serde_json::from_slice(&request.body).expect("a Job");
+                if let Some(message) = self.2.lock().expect("the pull").clone() {
+                    ran.push(JobRan {
+                        spec,
+                        succeeded: false,
+                        log: String::new(),
+                        not_pulled: Some(message),
+                    });
+                    return ResponseTemplate::new(201).set_body_json(json!({
+                        "apiVersion": "batch/v1", "kind": "Job",
+                        "metadata": { "name": format!("tenir-sample-{}", ran.len()), "namespace": "tenir-system" },
+                    }));
+                }
                 let mut args: Vec<String> =
                     spec["spec"]["template"]["spec"]["containers"][0]["args"]
                         .as_array()
@@ -3955,6 +3972,7 @@ impl wiremock::Respond for Jobs {
                         String::from_utf8_lossy(&output.stdout),
                         String::from_utf8_lossy(&output.stderr)
                     ),
+                    not_pulled: None,
                 });
                 ResponseTemplate::new(201).set_body_json(json!({
                     "apiVersion": "batch/v1", "kind": "Job",
@@ -3966,7 +3984,9 @@ impl wiremock::Respond for Jobs {
                 let Some(job) = index(name).and_then(|i| ran.get(i)) else {
                     return ResponseTemplate::new(404);
                 };
-                let status = if job.succeeded {
+                let status = if job.not_pulled.is_some() {
+                    json!({ "active": 1 })
+                } else if job.succeeded {
                     json!({ "succeeded": 1 })
                 } else {
                     json!({ "failed": 1 })
@@ -3985,9 +4005,19 @@ impl wiremock::Respond for Jobs {
                     .map(|(_, v)| v.to_string())
                     .unwrap_or_default();
                 let job = selector.trim_start_matches("job-name=");
+                let mut pod = json!({ "metadata": { "name": format!("{job}-pod"), "namespace": "tenir-system" } });
+                if let Some(message) = index(job)
+                    .and_then(|i| ran.get(i))
+                    .and_then(|j| j.not_pulled.clone())
+                {
+                    pod["status"] = json!({ "containerStatuses": [{
+                        "name": "job", "image": "", "imageID": "", "ready": false, "restartCount": 0,
+                        "state": { "waiting": { "reason": "ErrImagePull", "message": message } },
+                    }] });
+                }
                 ResponseTemplate::new(200).set_body_json(json!({
                     "apiVersion": "v1", "kind": "PodList", "metadata": {},
-                    "items": [{ "metadata": { "name": format!("{job}-pod"), "namespace": "tenir-system" } }],
+                    "items": [pod],
                 }))
             }
             "GET" if at.ends_with("/log") => {
@@ -5325,18 +5355,6 @@ impl Images {
     }
 }
 
-/// A registry that asks for a sign-in for every image.
-async fn asking_registry() -> MockServer {
-    let server = MockServer::start().await;
-    Mock::given(wiremock::matchers::path_regex(r"^/v2/.*$"))
-        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
-            "errors": [{ "code": "UNAUTHORIZED", "message": "authentication required" }],
-        })))
-        .mount(&server)
-        .await;
-    server
-}
-
 #[tokio::test]
 async fn the_step_images_reads_the_mirror_for_every_image_of_the_release_and_pins_tenir_s_own() {
     let images = Images::new(Source::Serves).await;
@@ -5395,6 +5413,8 @@ async fn the_step_images_reads_the_mirror_for_every_image_of_the_release_and_pin
         .collect();
     assert!(looked_up.len() > 1, "{looked_up:?}");
     assert_eq!(asked, looked_up);
+    // A mirror anyone may read needs no Job on the cluster.
+    assert!(images.sample.jobs.ran().is_empty());
     // Onboarding copies nothing: it only read.
     assert!(
         requests
@@ -5477,25 +5497,198 @@ async fn the_step_images_waits_for_the_person_to_copy_what_the_mirror_lacks() {
     assert!(state.get("images").is_none(), "{state:#}");
 }
 
-/// A mirror that asks this machine for a sign-in is the cluster's to read:
-/// the step goes on, and says it could not read it.
+/// A mirror that asks for a sign-in: it answers only `reader`, and then
+/// holds every image of the release, or none.
+async fn signed_in_registry(holds: bool) -> MockServer {
+    let server = MockServer::start().await;
+    let signed = format!("Basic {}", base64_of("reader:token"));
+    let signed_in = || wiremock::matchers::header("Authorization", signed.as_str());
+    Mock::given(method("GET"))
+        .and(path("/v2/"))
+        .and(signed_in())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    if holds {
+        Mock::given(method("HEAD"))
+            .and(wiremock::matchers::path_regex(
+                r"^/v2/.+/manifests/sha256:[0-9a-f]{64}$",
+            ))
+            .and(signed_in())
+            .respond_with(Holding)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    } else {
+        Mock::given(wiremock::matchers::path_regex(r"^/v2/.+/manifests/.+$"))
+            .and(signed_in())
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "errors": [{ "code": "MANIFEST_UNKNOWN", "message": "manifest unknown" }],
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(wiremock::matchers::path_regex(r"^/v2/.*$"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .insert_header("WWW-Authenticate", r#"Basic realm="stand-in""#)
+                .set_body_json(json!({
+                    "errors": [{ "code": "UNAUTHORIZED", "message": "authentication required" }],
+                })),
+        )
+        .mount(&server)
+        .await;
+    server
+}
+
+impl Images {
+    /// The read Secret named, and holding `reader`'s credentials for the
+    /// mirror on the cluster.
+    fn read_secret_signs_in(&self) {
+        let at = self.at.clone();
+        self.sample.change_state(|state| {
+            state["chosen"]["registryNames"] =
+                json!({ "mirror": at, "read": "tenir-registry-read" });
+        });
+        let host = self.at.split('/').next().expect("a host").to_owned();
+        *self.sample.jobs.1.lock().expect("the Secret") =
+            Some(json!({ "auths": { host: { "auth": base64_of("reader:token") } } }).to_string());
+    }
+
+    /// Tenir's image in the mirror, pinned by its published digest.
+    fn pinned(&self) -> String {
+        format!(
+            "{}/tenir:{}@{}",
+            self.at,
+            env!("CARGO_PKG_VERSION"),
+            tenir_digest()
+        )
+    }
+}
+
+/// A mirror that asks this machine for a sign-in is read on the cluster, with
+/// the read Secret: a Job of Tenir's image, pulled from the mirror and pinned
+/// by the digest its release publishes, which the copy keeps.
 #[tokio::test]
-async fn a_mirror_that_asks_for_a_sign_in_is_left_to_the_cluster() {
-    let images = Images::with_mirror(Source::Serves, asking_registry().await).await;
+async fn a_mirror_that_asks_for_a_sign_in_is_read_on_the_cluster_with_the_read_secret() {
+    let images = Images::with_mirror(Source::Serves, signed_in_registry(true).await).await;
+    images.read_secret_signs_in();
     let output = images.run();
     let ran = parsed(&output);
     assert_eq!(output.status.code(), Some(0), "{ran:#}\n{}", both(&output));
     let state = images.sample.state();
+    let pinned = images.pinned();
+    assert_eq!(state["images"]["tenirImage"], pinned.as_str(), "{state:#}");
     let note = state["done"]["images"]["note"].as_str().unwrap_or_default();
     assert!(
-        note.contains("could not be read from here, which says nothing of the cluster"),
+        note.starts_with("all ")
+            && note.ends_with(&format!(
+                "images are in the mirror {}, as the cluster reads it with the Secret tenir-registry-read; Tenir's own is {pinned}",
+                images.at
+            )),
         "{note}"
     );
+    let jobs = images.sample.jobs.ran();
+    let [job] = &jobs[..] else {
+        panic!("one Job: {jobs:?}")
+    };
+    assert!(job.succeeded, "{}", job.log);
+    let pod = &job.spec["spec"]["template"]["spec"];
+    assert_eq!(pod["containers"][0]["image"], pinned.as_str());
+    assert_eq!(pod["automountServiceAccountToken"], false);
     assert_eq!(
-        state["images"]["tenirImage"],
-        format!("{}/tenir:{}", images.at, env!("CARGO_PKG_VERSION")).as_str(),
-        "by its tag, which the cluster reads: {state:#}"
+        pod["volumes"][0]["secret"]["secretName"],
+        "tenir-registry-read"
     );
+    let args: Vec<&str> = pod["containers"][0]["args"]
+        .as_array()
+        .expect("args")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(args[0], "held-images");
+    // Every pack image, by digest; Tenir's own is the Job's image.
+    let read: Vec<&&str> = args
+        .iter()
+        .filter(|a| a.starts_with(&format!("{}/", images.at)))
+        .collect();
+    assert!(read.len() > 1, "{args:?}");
+    assert!(read.iter().all(|a| a.contains("@sha256:")), "{args:?}");
+    assert!(!read.iter().any(|a| a.contains("/tenir:")), "{args:?}");
+    // This machine held no credential of the mirror's.
+    let requests = images.target.received_requests().await.expect("recorded");
+    assert!(
+        requests
+            .iter()
+            .all(|r| matches!(r.method.as_str(), "GET" | "HEAD")),
+        "onboarding copied nothing"
+    );
+}
+
+/// The cluster finds the mirror lacking: the step waits for the copy.
+#[tokio::test]
+async fn a_mirror_that_asks_for_a_sign_in_and_lacks_images_waits_for_the_copy() {
+    let images = Images::with_mirror(Source::Serves, signed_in_registry(false).await).await;
+    images.read_secret_signs_in();
+    let output = images.run();
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(2), "{ran:#}\n{}", both(&output));
+    assert_eq!(ran["stopped"]["step"], "images", "{ran:#}");
+    assert_eq!(ran["stopped"]["reason"], "waits", "{ran:#}");
+    let why = ran["stopped"]["why"].as_str().unwrap_or_default();
+    assert!(
+        why.contains("images this release runs are not in the mirror")
+            && why.contains(&format!(
+                "`tenir copy-images --to {} --image-repository {}`",
+                images.at, images.repository
+            )),
+        "{why}"
+    );
+    let state = images.sample.state();
+    assert!(state["done"].get("images").is_none(), "{state:#}");
+}
+
+/// A read Secret that cannot read the mirror: the keeper could not either,
+/// so the step waits, and names the Secret.
+#[tokio::test]
+async fn a_read_secret_that_cannot_read_the_mirror_waits() {
+    let images = Images::with_mirror(Source::Serves, signed_in_registry(true).await).await;
+    let output = images.run();
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(2), "{ran:#}\n{}", both(&output));
+    let why = ran["stopped"]["why"].as_str().unwrap_or_default();
+    assert!(
+        why.starts_with("The Secret tenir-registry-push could not read ")
+            && why.contains("give it credentials that may read the mirror"),
+        "{why}"
+    );
+}
+
+/// The cluster cannot pull Tenir's image from the mirror, which an empty
+/// mirror does first: the step waits, with kubelet's words and the copy.
+#[tokio::test]
+async fn a_mirror_the_cluster_cannot_pull_tenir_s_image_from_waits() {
+    let images = Images::with_mirror(Source::Serves, signed_in_registry(true).await).await;
+    images.read_secret_signs_in();
+    *images.sample.jobs.2.lock().expect("the pull") =
+        Some("failed to resolve reference: not found".to_owned());
+    let output = images.run();
+    let ran = parsed(&output);
+    assert_eq!(output.status.code(), Some(2), "{ran:#}\n{}", both(&output));
+    let why = ran["stopped"]["why"].as_str().unwrap_or_default();
+    assert!(
+        why.starts_with(&format!(
+            "The cluster could not pull Tenir's own image {} from the mirror {}",
+            images.pinned(),
+            images.at
+        )) && why.contains("ErrImagePull: failed to resolve reference: not found")
+            && why.contains("`tenir copy-images --to "),
+        "{why}"
+    );
+    let state = images.sample.state();
+    assert!(state["done"].get("images").is_none(), "{state:#}");
 }
 
 #[tokio::test]

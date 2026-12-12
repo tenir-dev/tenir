@@ -46,7 +46,7 @@ It took 131 seconds there.
 
 The keeper checks too. Before the first pull request of a component's move, it looks in your mirror for every image the plan pins, with the read credentials it reads the registry with already. While one is missing, or the registry does not answer for one, the keeper opens nothing. `tenir status` then says `waiting:`, names the missing images, and gives the `tenir copy-images` command that copies them. Once they are all there, the move starts on the next tick.
 
-Tenir's own move does not wait: the keeper found the new release's image in your mirror, and the `tenir` pack pins no other. If the copy failed part of the way, Tenir may still move itself; the next component's move then waits for its images. The first build is not held this way: `tenir onboard` copies the images before it installs.
+Tenir's own move does not wait: the keeper found the new release's image in your mirror, and the `tenir` pack pins no other. If the copy failed part of the way, Tenir may still move itself; the next component's move then waits for its images. The first build is not held this way: copy the images before you onboard. `tenir onboard` copies none, and checks a mirror only where it can read it as anyone.
 
 ## How Tenir moves itself
 
