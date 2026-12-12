@@ -4,9 +4,10 @@
 //! The run: the plan's steps in order, from where the state says it
 //! stopped. Each step that ends is recorded in the state at once, so a run
 //! killed after any step goes on from there. A step that waits on the
-//! person, or that this release cannot run, stops the run and says why.
+//! person, that this release cannot run, or that fails stops the run, and
+//! the run says which step it was.
 
-use super::plan::{Plan, Step, StepId};
+use super::plan::{Chosen, Plan, Step, StepId};
 use super::state::{State, Store};
 use tenir_record::charter::SnapshotStorage;
 
@@ -35,6 +36,12 @@ pub enum End {
     Until(StepId),
     NotBuilt(Box<Step>),
     Waits {
+        step: Box<Step>,
+        why: String,
+    },
+    /// The step failed, for this reason. The steps done before it stay
+    /// saved, and a run again goes on from it.
+    Failed {
         step: Box<Step>,
         why: String,
     },
@@ -79,7 +86,16 @@ pub async fn run_until(
         if !step.built {
             return Ok(End::NotBuilt(Box::new(step.clone())));
         }
-        match steps.run(step, state).await? {
+        let outcome = match steps.run(step, state).await {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                return Ok(End::Failed {
+                    step: Box::new(step.clone()),
+                    why: format!("{e:#}"),
+                });
+            }
+        };
+        match outcome {
             Outcome::Done(note) => {
                 state.mark_done(step.id, note);
                 store.save(state)?;
@@ -97,6 +113,60 @@ pub async fn run_until(
         Some(step) if state.is_done(step) => End::Until(step),
         _ => End::Kept,
     })
+}
+
+/// Keeps among the choices what was given for the cluster, so that a run
+/// again with no flags takes the same cluster and settings: the context,
+/// the kubeconfig, the registry, its mirror and its Secrets, the settings
+/// for snapshots, the nodes' image credential provider and the volume of
+/// Agent Substrate's database.
+fn keep_given(state: &mut State, chosen: &Chosen, context: &str, registry: &str) {
+    state.chosen.context = Some(context.to_owned());
+    state.chosen.kubeconfig.clone_from(&chosen.kubeconfig);
+    state.chosen.registry = Some(registry.to_owned());
+    state
+        .chosen
+        .registry_names
+        .clone_from(&chosen.registry_names);
+    state
+        .chosen
+        .snapshot_storage
+        .clone_from(&chosen.snapshot_storage);
+    // The settings replace the bucket that a state of 0.8.0 or 0.8.1 kept.
+    if state.chosen.snapshot_storage.is_some() {
+        state.chosen.snapshot = None;
+    }
+    state
+        .chosen
+        .image_credential_provider
+        .clone_from(&chosen.image_credential_provider);
+    state
+        .chosen
+        .database_volume
+        .clone_from(&chosen.database_volume);
+}
+
+/// Why the run waits when preflight finds requirements of the cluster not
+/// met: each one, and the command that says what each needs.
+fn not_met(
+    judged: &crate::cmd::preflight::Judged,
+    cluster: &str,
+    context: &str,
+    kubeconfig: Option<&std::path::Path>,
+) -> String {
+    let kubeconfig = kubeconfig
+        .map(|path| format!(" --kubeconfig {}", path.display()))
+        .unwrap_or_default();
+    let reasons: Vec<&str> = judged
+        .not_met_reasons
+        .iter()
+        .map(|reason| reason.trim_end_matches('.'))
+        .collect();
+    format!(
+        "tenir preflight finds {} requirement(s) of the cluster {cluster} not met, through the context {context}: {}; tenir preflight --context {context}{kubeconfig} says what each needs",
+        judged.not_met,
+        reasons.join("; ")
+    )
 }
 
 /// Which change the person agrees to, once, before onboarding makes it.
@@ -861,20 +931,7 @@ impl Release<'_> {
         if !waits.is_empty() {
             // What was given is kept, so that the run again that the wait
             // asks for, with no flags, takes the same cluster and settings.
-            state.chosen.context = Some(context.clone());
-            state.chosen.kubeconfig.clone_from(&chosen.kubeconfig);
-            state.chosen.registry = Some(registry.clone());
-            state
-                .chosen
-                .registry_names
-                .clone_from(&chosen.registry_names);
-            state
-                .chosen
-                .snapshot_storage
-                .clone_from(&chosen.snapshot_storage);
-            if state.chosen.snapshot_storage.is_some() {
-                state.chosen.snapshot = None;
-            }
+            keep_given(state, chosen, &context, &registry);
             self.env.store.save(state)?;
             return Ok(Outcome::Waits(waits.join("\n\n")));
         }
@@ -893,37 +950,19 @@ impl Release<'_> {
         )
         .await
         .map_err(|why| anyhow::anyhow!("tenir preflight could not read {context}: {why}"))?;
+        keep_given(state, chosen, &context, &registry);
         if judged.not_met > 0 {
-            anyhow::bail!(
-                "tenir preflight finds {} requirement(s) of the cluster {} not met, through the context {context}: {}",
-                judged.not_met,
-                chosen.cluster,
-                judged.not_met_reasons.join("; ")
-            );
+            // Meeting a requirement is the person's fix, as making a Secret
+            // is: the run waits for it, and a run again reads the cluster
+            // again.
+            self.env.store.save(state)?;
+            return Ok(Outcome::Waits(not_met(
+                &judged,
+                &chosen.cluster,
+                &context,
+                chosen.kubeconfig.as_deref(),
+            )));
         }
-        state.chosen.context = Some(context.clone());
-        state.chosen.kubeconfig.clone_from(&chosen.kubeconfig);
-        state.chosen.registry = Some(registry);
-        state
-            .chosen
-            .registry_names
-            .clone_from(&chosen.registry_names);
-        state
-            .chosen
-            .snapshot_storage
-            .clone_from(&chosen.snapshot_storage);
-        // The settings replace the bucket that a state of 0.8.0 or 0.8.1 kept.
-        if state.chosen.snapshot_storage.is_some() {
-            state.chosen.snapshot = None;
-        }
-        state
-            .chosen
-            .image_credential_provider
-            .clone_from(&chosen.image_credential_provider);
-        state
-            .chosen
-            .database_volume
-            .clone_from(&chosen.database_volume);
         Ok(Outcome::Done(Some(format!(
             "tenir preflight on {context}: {} met, 0 not met, {} unknown",
             judged.met, judged.unknown
@@ -1131,8 +1170,15 @@ mod tests {
                 die_at: Some(*killed_at),
             };
             let plan = plan_for(&state);
-            let died = run(&plan, &store, &mut state, &mut first, &mut |_| {}).await;
-            assert!(died.is_err(), "the first run dies at {killed_at}");
+            let died = run(&plan, &store, &mut state, &mut first, &mut |_| {})
+                .await
+                .expect("run");
+            // The run says which step failed, and why.
+            let End::Failed { step, why } = died else {
+                panic!("the first run fails at {killed_at}: {died:?}")
+            };
+            assert_eq!(step.id, *killed_at);
+            assert_eq!(why, format!("killed during {killed_at}"));
             assert_eq!(first.ran, all[..k]);
             // A new process: the state from the file alone, and a new plan.
             let mut state = store
@@ -1384,6 +1430,29 @@ mod tests {
         assert_eq!(state.chosen.team.as_deref(), Some("growth"));
         assert!(state.agreed.cluster.is_none(), "nothing was agreed");
         assert!(state.chosen.context.is_none(), "no context was read");
+    }
+
+    #[test]
+    fn a_requirement_not_met_names_each_and_the_command_that_says_more() {
+        let judged = crate::cmd::preflight::Judged {
+            met: 7,
+            not_met: 2,
+            unknown: 3,
+            not_met_reasons: vec![
+                "agent-substrate/certificate-apis: certificates.k8s.io does not serve clustertrustbundles.".into(),
+                "worker-pool/memory: no node offers 8Gi.".into(),
+            ],
+        };
+        assert_eq!(
+            not_met(&judged, "lab", "gke-lab", None),
+            "tenir preflight finds 2 requirement(s) of the cluster lab not met, through the context gke-lab: agent-substrate/certificate-apis: certificates.k8s.io does not serve clustertrustbundles; worker-pool/memory: no node offers 8Gi; tenir preflight --context gke-lab says what each needs"
+        );
+        let kubeconfig = std::path::Path::new("/home/alice/.kube/lab");
+        assert!(
+            not_met(&judged, "lab", "gke-lab", Some(kubeconfig)).ends_with(
+                "tenir preflight --context gke-lab --kubeconfig /home/alice/.kube/lab says what each needs"
+            )
+        );
     }
 
     #[test]

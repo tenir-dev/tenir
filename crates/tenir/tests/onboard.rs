@@ -13,6 +13,8 @@ mod support;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 use support::Served;
@@ -710,9 +712,118 @@ async fn without_a_context_the_kubeconfig_s_current_one_is_read() {
         "{}",
         both(&output)
     );
+    // The run says which step failed, and why.
+    let ran = parsed(&output);
+    assert_eq!(ran["stopped"]["step"], "preflight", "{ran:#}");
+    assert_eq!(ran["stopped"]["reason"], "failed", "{ran:#}");
+    assert!(
+        ran["stopped"]["why"]
+            .as_str()
+            .is_some_and(|why| why.contains("could not read minikube")),
+        "{ran:#}"
+    );
     assert!(own.host.state()["chosen"].get("context").is_none());
     // Named, the context is read, and the run goes on.
     own.read();
+}
+
+/// A step that fails tells its error, then says which step it was and where
+/// the steps done are kept, as a step that waits does.
+#[tokio::test]
+async fn a_step_that_fails_says_where_the_steps_done_are_kept() {
+    let own = Own::new().await;
+    let output = own
+        .host
+        .tenir(&["onboard", "--api", &own.api, "--registry", &own.registry]);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("tenir: tenir preflight could not read minikube: it does not answer"),
+        "{stderr}"
+    );
+    let printed = stdout(&output);
+    assert!(printed.contains(", preflight (by tenir): "), "{printed}");
+    assert!(
+        printed.contains(
+            "\n  It failed, with the error above. Once that is fixed, run tenir onboard again.\n"
+        ),
+        "{printed}"
+    );
+    let kept = own.host.machine.path("tenir/onboard/tenir.json");
+    assert!(
+        printed.ends_with(&format!(
+            "The steps done are kept in {}; tenir onboard goes on from there.\n",
+            kept.display()
+        )),
+        "{printed}"
+    );
+    // The steps before it are kept.
+    assert!(own.host.state()["done"]["team"].is_object());
+}
+
+/// A requirement of the cluster not met is the person's to meet: the step
+/// `preflight` waits on them, with exit status 2, and keeps what was given,
+/// so that a run again with no flags reads the cluster again.
+#[tokio::test]
+async fn a_requirement_not_met_waits_on_the_person() {
+    let own = Own::new().await;
+    // certificates.k8s.io serves certificate signing requests alone, while
+    // `lacking` holds. (A scoped mock of another priority cannot stand in:
+    // wiremock sorts its mocks by priority, and the guard's drop then
+    // takes another mock out.)
+    let lacking = Arc::new(AtomicBool::new(true));
+    let mut responses: Value = serde_json::from_str(RECORDED_CLUSTER).expect("recorded responses");
+    for at in [
+        "/apis/certificates.k8s.io/v1",
+        "/apis/certificates.k8s.io/v1beta1",
+    ] {
+        let served = responses[at].take();
+        let mut short = served.clone();
+        short["resources"]
+            .as_array_mut()
+            .expect("resources")
+            .retain(|r| r["name"] == "certificatesigningrequests");
+        let lacking = Arc::clone(&lacking);
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(move |_: &wiremock::Request| {
+                let list = if lacking.load(Ordering::SeqCst) {
+                    &short
+                } else {
+                    &served
+                };
+                ResponseTemplate::new(200).set_body_json(list)
+            })
+            .with_priority(1)
+            .mount(&own.cluster)
+            .await;
+    }
+    let output = own.run(&["--context", CONTEXT, "--registry", &own.registry]);
+    assert_eq!(output.status.code(), Some(2), "{}", both(&output));
+    let ran = parsed(&output);
+    assert_eq!(ran["stopped"]["step"], "preflight", "{ran:#}");
+    assert_eq!(ran["stopped"]["reason"], "waits", "{ran:#}");
+    let why = ran["stopped"]["why"].as_str().expect("why");
+    assert!(
+        why.contains(&format!(
+            "requirement(s) of the cluster tenir not met, through the context {CONTEXT}: "
+        )) && why.contains("agent-substrate/certificate-apis: ")
+            && why.ends_with(&format!(
+                "; tenir preflight --context {CONTEXT} says what each needs"
+            )),
+        "{why}"
+    );
+    let state = own.host.state();
+    assert!(state["done"].get("preflight").is_none(), "{state:#}");
+    assert_eq!(state["chosen"]["context"], CONTEXT, "{state:#}");
+    assert_eq!(state["chosen"]["registry"], own.registry.as_str());
+    // Once it is met, a run again with no flags reads the cluster through
+    // the context kept, and goes on.
+    lacking.store(false, Ordering::SeqCst);
+    let output = own.run(&[]);
+    let ran = parsed(&output);
+    assert_eq!(ids(&ran["done"]), ["preflight"], "{ran:#}");
+    assert_eq!(ran["stopped"]["step"], "record", "{ran:#}");
 }
 
 #[tokio::test]
