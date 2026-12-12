@@ -1,5 +1,5 @@
 # An accepted agent changes its model to one that the charter does not define, and its allocation: refused before ops are asked about the reach,
-# even with ops' approval. (Row T21.)
+# even with ops' approval.
 base: agents
 author: alice
 approvals: [avery]

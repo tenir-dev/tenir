@@ -413,7 +413,7 @@
       ]
     },
     "PlacedAgent": {
-      "description": "An agent as it was placed: everything of its accepted file that renders\n(design 19.13). Its file, in a ConfigMap under `apps/`, the door's route\nto it, and its team's session driver under `system/` are rendered from\nthis entry and the charter, never from the workload's file as it stands.\nSo an owner's later change to the file, its retirement or its removal\nwaits in the record until Tenir places the agent again.",
+      "description": "An agent as it was placed: everything of its accepted file that renders.\nIts file, in a ConfigMap under `apps/`, the door's route\nto it, and its team's session driver under `system/` are rendered from\nthis entry and the charter, never from the workload's file as it stands.\nSo an owner's later change to the file, its retirement or its removal\nwaits in the record until Tenir places the agent again.",
       "type": "object",
       "properties": {
         "allocation": {

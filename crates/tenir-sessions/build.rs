@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Generates the server and client stubs of the three gRPC services on the
-//! driver's port (design 19.6), with `tonic_build::manual`, for messages
+//! driver's port, with `tonic_build::manual`, for messages
 //! written by hand in `src/door/envoy.rs` with Envoy's and gRPC's field
 //! numbers: no `.proto` file is vendored and no protoc is needed.
 //!

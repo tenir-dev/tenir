@@ -880,7 +880,7 @@ async fn a_replica_that_does_not_act_refuses_every_question() {
     assert_eq!((status, retry.as_deref()), (503, Some("2")));
 }
 
-/// S39 e: a replica that stops acting while a question waits on Substrate
+/// A replica that stops acting while a question waits on Substrate
 /// refuses it, and does not count it in flight.
 #[tokio::test]
 async fn a_replica_that_stops_acting_during_an_open_refuses_the_question() {
@@ -904,7 +904,7 @@ async fn a_replica_that_stops_acting_during_an_open_refuses_the_question() {
     assert_eq!(r.door.stats().in_flight, 0);
 }
 
-/// S41 e: the second look at the lease, after a wait, is what refuses. The
+/// The second look at the lease, after a wait, is what refuses. The
 /// session exists and is not in memory, so the question finds it, and a
 /// find is a read: it answers whole whether the replica acts or not. The
 /// replica stops during the find, and only the look after it can refuse.
@@ -1341,7 +1341,7 @@ async fn a_rotated_certificate_is_used_from_the_next_connection() {
     let _ = &r.dir;
 }
 
-/// S41 g: aborting the task the server runs in stops its own tasks too, the
+/// Aborting the task the server runs in stops its own tasks too, the
 /// one that accepts connections and the one that reads the files again:
 /// both let go of the files, and the port refuses connections.
 #[tokio::test]
@@ -1508,7 +1508,7 @@ async fn candidate_sessions_take_room_from_at_once_and_a_delete_gives_it_back() 
     assert_eq!(r.fake.count("CreateActor"), 3);
 }
 
-/// S46 a: a full agent refuses a new session after the one read that finds
+/// A full agent refuses a new session after the one read that finds
 /// no such actor, before the agent's lock. A hundred new names, asked at once
 /// while the agent's lock is held elsewhere, are each refused after one
 /// `GetActor` and nothing else: no open starts, and nobody waits on the

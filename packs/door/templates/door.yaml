@@ -4,7 +4,7 @@ apiVersion: v1
 kind: ServiceAccount
 {%- if registry.pullSecret %}
 # The pull Secret the charter names for Tenir's image, which the key relay
-# runs (design 19.6). Tenir writes no Secret and copies none: the user makes
+# runs. Tenir writes no Secret and copies none: the user makes
 # it in this namespace, as in Tenir's own. The kubelet looks it up by name on
 # each pull, so a pod that started before it was there pulls once it is.
 imagePullSecrets:
@@ -103,7 +103,7 @@ spec:
         # ready while Envoy serves, and Envoy holds the keys it last fetched.
         # It stops after Envoy does: it waits a second longer than Envoy's
         # container before it ends, so that Envoy can fetch keys for as long
-        # as it serves (design 19.4). The wait is the kubelet's own sleep:
+        # as it serves. The wait is the kubelet's own sleep:
         # the image has no shell.
         - name: key-relay
           image: {{ door.relayImage }}

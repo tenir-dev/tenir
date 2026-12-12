@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The keeper places an accepted agent: one change for each agent, with its
-//! file and its team's session driver, and no image wrapped (design 19.13).
+//! file and its team's session driver, and no image wrapped.
 //! It places an agent only on a platform that can serve it, an agent that
 //! cannot be rendered costs itself alone, and a placed agent stays as placed
 //! until the slices for versions and for retiring are built. Nothing here
@@ -704,7 +704,7 @@ fn no_agents(charter: &str) -> String {
     )
 }
 
-/// The platform is planned for what is placed (design 19.13): ops stop
+/// The platform is planned for what is placed: ops stop
 /// allowing agents while accepted agents are placed, and the plan takes
 /// nothing off, not the door, a team's atespace, nor the door's identity on
 /// the router's list.
@@ -1852,7 +1852,7 @@ fn room_paragraph(body: &str) -> Option<&str> {
 
 const GOES_ON: &str = "The build goes on all the same: a cluster may add nodes on demand, and this count cannot know that every pod fits one node. A step whose pods cannot be scheduled says so, with the scheduler's words and the nodes' room.";
 
-/// Room is said, and is no gate (design section 10): on a cluster that
+/// Room is said, and is no gate: on a cluster that
 /// seems too small, the build opens, and its change and the keeper's
 /// status carry the count.
 #[tokio::test]
@@ -1909,8 +1909,8 @@ async fn a_worker_that_fits_no_node_is_said_though_the_sum_fits() {
 }
 
 /// The sum fits, and a worker fits a node, but Agent Substrate's database,
-/// the largest pod the build installs, fits none (second review, finding
-/// 1): said, by its name.
+/// the largest pod the build installs, fits none:
+/// said, by its name.
 #[tokio::test]
 async fn a_database_that_fits_no_node_is_said_though_a_worker_fits() {
     let many: Vec<(String, u128, u128)> = (0..40)
@@ -1943,7 +1943,7 @@ async fn nothing_is_said_of_room_when_there_is_room_or_when_it_cannot_be_read() 
     assert_eq!(roomy.status, unread.status);
 }
 
-/// The room's words do not outlive their build (second review, finding 2):
+/// The room's words do not outlive their build:
 /// they are what the build's change said when it opened, the room is not
 /// read again while that change waits, and they go when ops close the
 /// change without a merge, whose entry never reaches the record.
@@ -2027,7 +2027,7 @@ async fn a_tasks_only_build_s_change_and_status_are_as_before_whatever_the_room(
 }
 
 /// A step whose pods cannot be scheduled says so: the scheduler's words for
-/// one such pod, with the nodes' room beside them (design section 10). The
+/// one such pod, with the nodes' room beside them. The
 /// suite's case: the worker pool on one node of 4 CPUs.
 #[tokio::test]
 async fn a_step_whose_pods_wait_for_a_node_says_so_with_the_scheduler_s_words_and_the_room() {
@@ -2166,8 +2166,8 @@ async fn a_build_whose_pods_wait(
 }
 
 /// In a build that serves agents, a step that waits on its wave says which
-/// of its pods waits for a node, through the tick (second review, the
-/// tests): the status while it applies.
+/// of its pods waits for a node, through the tick: the status while it
+/// applies.
 #[tokio::test]
 async fn an_agents_build_s_step_whose_pod_waits_says_so_while_it_applies() {
     let (_dir, seen) = a_build_whose_pods_wait(std::time::Duration::from_secs(3600), 6).await;
@@ -2199,7 +2199,7 @@ async fn an_agents_build_s_step_whose_pod_waits_names_it_in_its_failure() {
     );
 }
 
-/// One agent's wait is its own (review finding 2): an agent seen served
+/// One agent's wait is its own: an agent seen served
 /// stays served when another agent's placement moves the routes' version,
 /// and the keeper's status names the agent that really waits.
 #[tokio::test]
@@ -2257,8 +2257,8 @@ async fn a_second_agent_placed_leaves_the_first_served_and_the_status_names_the_
 }
 
 /// Whether `said` is what the keeper says of an agent the door was seen to
-/// serve, with the routes `version`, and a driver pass of 0 s (design
-/// 19.13: served means seen served once).
+/// serve, with the routes `version`, and a driver pass of 0 s (served
+/// means seen served once).
 fn seen_served(said: &str, version: &str) -> bool {
     said.strip_prefix("the door was seen to serve it at ")
         .and_then(|rest| rest.split_once(": "))
@@ -2336,8 +2336,7 @@ async fn a_post_to_ops_that_goes_out_is_made_once() {
 }
 
 /// A post to ops that fails is tried again at most once in the time a step
-/// has to be applied, and the words say when it last failed (second
-/// review, finding 3).
+/// has to be applied, and the words say when it last failed.
 #[tokio::test]
 async fn a_failed_post_to_ops_is_tried_again_at_most_once_in_apply_within() {
     let (_dir, server, mut keeper) = told_ops(500).await;
@@ -2387,7 +2386,7 @@ async fn a_failed_post_to_ops_is_tried_again_at_most_once_in_apply_within() {
 
 /// What this keeper saw is in memory: after a restart, a placed agent the
 /// door was seen to serve is looked at again, and waits two of the driver's
-/// passes (second review, finding 7).
+/// passes.
 #[tokio::test]
 async fn after_a_restart_a_served_agent_is_looked_at_again_and_waits_two_passes() {
     let record = all_placed();
@@ -2412,7 +2411,7 @@ async fn after_a_restart_a_served_agent_is_looked_at_again_and_waits_two_passes(
     );
 }
 
-/// Each agent's wait runs from when it began (second review, the tests): an
+/// Each agent's wait runs from when it began: an
 /// agent that waited since the first tick is late, and one placed later,
 /// whose wait began at its placement, is not.
 #[tokio::test]
@@ -2469,7 +2468,7 @@ async fn each_agent_s_wait_runs_from_when_it_began() {
 }
 
 /// An agent whose own placement changes is not served any more at its new
-/// file: it is looked at again (second review, the tests).
+/// file: it is looked at again.
 #[tokio::test]
 async fn an_agent_whose_placement_changes_is_looked_at_again() {
     let record = all_placed();
@@ -2517,7 +2516,7 @@ async fn an_agent_whose_placement_changes_is_looked_at_again() {
 }
 
 /// The keeper's wait for the driver and the driver's own pass are one
-/// number (review finding 3): `tenir session-driver --tick` defaults to the
+/// number: `tenir session-driver --tick` defaults to the
 /// same constant, and the keeper waits two passes, 60 s.
 #[test]
 fn the_keeper_s_driver_pass_is_the_driver_s_tick() {

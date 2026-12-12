@@ -253,8 +253,7 @@ impl Judge<'_> {
             return self.decide(vec![self.ops_of_all("only ops add a charter")], "");
         }
         // Before asking ops what the gate would refuse anyway: the accepted
-        // agents whose file the new charter could no longer render (design
-        // 19.8).
+        // agents whose file the new charter could no longer render.
         if let Change::CharterChanged { .. } = c.change {
             let broken = self.agents_broken(cluster);
             if !broken.is_empty() {
@@ -339,7 +338,7 @@ impl Judge<'_> {
                 "an agent's name may not contain \"--\": its actors are named after it, as <agent>--<hash> ({w})"
             ));
         }
-        // A name that no draft mends either: the team's (register G11).
+        // A name that no draft mends either: the team's.
         if let Some(holds) = tenir_atespace(w.team.as_str()).filter(|_| workload.is_agent()) {
             return refused(format!(
                 "team {team} may not have an agent: a team that has agents gets an Agent Substrate atespace named after it, which its session driver edits, and {team} is an atespace Tenir names itself, {holds}. Ops can give the team another name in the charter",
@@ -367,7 +366,7 @@ impl Judge<'_> {
             return refused(why);
         }
         // Before ops are asked about the reach: no approval makes an agent's
-        // file render when its model's credential is not defined (row T21).
+        // file render when its model's credential is not defined.
         if let Some(why) = agent_credential_undefined(workload, charter) {
             return refused(why);
         }
@@ -428,8 +427,7 @@ impl Judge<'_> {
     }
 
     /// The accepted agents whose file a change of the charter would make
-    /// impossible to render, one entry for each agent with all its reasons
-    /// (design 5 and 19.8, rows T18 and T19).
+    /// impossible to render, one entry for each agent with all its reasons.
     ///
     /// `agent_file` reads one thing from the charter: the credential of the
     /// agent's model. So the gate refuses only for that: the credential's
@@ -466,7 +464,7 @@ impl Judge<'_> {
             }
             // The base lists every fault, a knock-on one too: a fault that the
             // base's missing credential only hid is not new when the head
-            // defines the credential again (row T21, finding 3).
+            // defines the credential again.
             let before = agent_charter_faults(base, w, workload, false);
             let new: Vec<String> = agent_charter_faults(head, w, workload, true)
                 .into_iter()
@@ -489,7 +487,7 @@ impl Judge<'_> {
     /// next changes.
     ///
     /// `resize` is whether the change touches the allocation alone, as the
-    /// keeper's own resize does (design 19.8).
+    /// keeper's own resize does.
     fn misplaced(
         &self,
         w: &WorkloadRef,
@@ -950,7 +948,7 @@ fn beyond_charter(
             Some(share) => {
                 // An agent's `atOnce` counts sessions, which are not runs: the
                 // charter's limit on runs at once counts a team's runs, and
-                // only a task is one (design 19.8).
+                // only a task is one.
                 let agent = workload.is_agent();
                 let runs = u128::from(a.at_once);
                 if a.cpu.millis() * runs > share.cpu.millis()

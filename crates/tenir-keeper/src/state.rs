@@ -225,8 +225,8 @@ pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github_waits_until: Option<String>,
     /// What the build under way said of the room when it opened, while the
-    /// cluster seemed to lack it (design section 10, "Room is said, and is
-    /// no gate"): what was counted, what the schedulable nodes have free,
+    /// cluster seemed to lack it (room is said, and is no gate): what was
+    /// counted, what the schedulable nodes have free,
     /// and that the build went on. Kept until the build's entry closes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room: Option<String>,
@@ -684,7 +684,7 @@ pub fn workload_views(
     let agent_on = |w: &WorkloadRef| {
         platform.and_then(|p| p.agents.iter().find(|placed| &placed.workload == w))
     };
-    // What a placed agent's status says (design 19.13). The keeper adds
+    // What a placed agent's status says. The keeper adds
     // when the door was seen to serve it, or what it waits for ([`crate::served`]).
     let serving = format!("placed on {cluster}");
     // Why an accepted agent is where it is: placed as accepted, placed as

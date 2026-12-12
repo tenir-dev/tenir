@@ -5,7 +5,7 @@
 //! replace workloads alone, so a change that does must carry each one as
 //! its accepted file says: for a task the same image, schedule, finish
 //! time, allocation and reach; for an agent everything of it that renders,
-//! its image, `serve`, `keep`, reach and allocation (design 19.13). Entries
+//! its image, `serve`, `keep`, reach and allocation. Entries
 //! the change leaves alone are not checked: an owner's later edit, retirement
 //! or removal of the workload's file waits there until Tenir places it again,
 //! since everything that renders comes from the entry. When a change only
@@ -242,8 +242,8 @@ mod tests {
     }
 
     /// A team's first agent is of the class `team` though the team has a
-    /// placed task, and its first task though it has a placed agent (design
-    /// 19.13): each brings accounts and rights of its own.
+    /// placed task, and its first task though it has a placed agent:
+    /// each brings accounts and rights of its own.
     #[test]
     fn a_team_s_first_agent_and_its_first_task_each_bring_a_team() {
         let placed_new_team = |base: &Snapshot, head: &Snapshot, name: &str| -> bool {

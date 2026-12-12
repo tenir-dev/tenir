@@ -4,7 +4,7 @@
 //! One pass of a team's session driver over its agents: while this replica
 //! holds the lease, read the agents' ConfigMaps, make sure Substrate holds
 //! the templates their files give, and bring every session's egress policy
-//! to its agent's rules (design 19.12), so that a changed reach, a narrowed
+//! to its agent's rules, so that a changed reach, a narrowed
 //! one included, holds for every session, running or suspended, within one
 //! pass. The `tenir session-driver` mode runs it every half minute, beside the
 //! loop that renews the lease.
@@ -23,8 +23,8 @@
 //! A pass changes nothing that is already as the files say, so it can run
 //! as often as it likes and after any handover.
 //!
-//! A ConfigMap whose file cannot be read does not drop its agent at once
-//! (design section 19.1): the driver goes on from the last file it read from
+//! A ConfigMap whose file cannot be read does not drop its agent at once:
+//! the driver goes on from the last file it read from
 //! that ConfigMap, and the pass reports the fault. After a restart it has no
 //! last file, and the agent is not served until a file can be read. The
 //! last file is kept by agent, not by ConfigMap: an agent stops being served
@@ -39,7 +39,7 @@
 //! window ([`crate::events`]), so a stale last file is reminded, not
 //! reported once.
 //!
-//! An agent has one ConfigMap (design section 19.1). When more than one
+//! An agent has one ConfigMap. When more than one
 //! names it, by its label or by the file it last gave, the driver takes none
 //! of their files as new: each is reported as refused, naming the others,
 //! and the agent goes on from the last file it was served from, as for a
@@ -371,7 +371,7 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
     /// first look at the lease. `on_tick` hears every pass, and
     /// `on_lease_error` every renewal that failed.
     ///
-    /// **A stop is seen at once** (design 19.9), not only between passes: a
+    /// **A stop is seen at once**, not only between passes: a
     /// pass in flight, a read that hangs included, is given up, which drops
     /// its calls. In this order: the replica stops acting, so readiness falls
     /// and every write of this replica still in flight is given up

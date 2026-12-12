@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The session driver's core (spec sections 5 to 7): what a team's driver
+//! The session driver's core: what a team's driver
 //! does in Agent Substrate for the agents that serve one actor per session
 //! or tenant.
 //!

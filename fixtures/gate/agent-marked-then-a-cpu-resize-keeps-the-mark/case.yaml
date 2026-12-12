@@ -1,4 +1,4 @@
-# release-helper's version is marked move everyone. Its CPU changes, which is a new version (design section 7: a resize of a session's limits is one), and it keeps the mark: it is refused, since the mark holds for the version it came with alone.
+# release-helper's version is marked move everyone. Its CPU changes, which is a new version (a resize of a session's limits is one), and it keeps the mark: it is refused, since the mark holds for the version it came with alone.
 base: agents-marked
 author: alice
 approvals: []

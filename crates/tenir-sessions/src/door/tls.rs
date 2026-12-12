@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The TLS of the driver's port (design 19.6): the pod's own certificate,
+//! The TLS of the driver's port: the pod's own certificate,
 //! and one client, the door.
 //!
 //! - **The server's certificate** is the credential bundle that the kubelet

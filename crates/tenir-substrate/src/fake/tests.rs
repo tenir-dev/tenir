@@ -1,10 +1,9 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The stand-in's own behaviours, each named for where it comes from: a cluster
-//! check (`c4_…`, from `docs/aegis/work/2026-12-05-agent-services/20-cluster-checks.md`
-//! and its traces), the proto (`proto_…`), or the stand-in's own choice
-//! (`assumed_…`). The table at the top of `fake.rs` says which is which.
+//! The stand-in's own behaviours, each named for where it comes from: what a
+//! real cluster was seen to do (`seen_…`), the proto (`proto_…`), or the
+//! stand-in's own choice (`assumed_…`). The table at the top of `fake.rs` says which is which.
 
 use std::time::Duration;
 
@@ -136,10 +135,10 @@ fn snapshot_states(actor: &ate::Actor) -> Vec<(i32, i32)> {
 const COMPLETED: i32 = ate::SnapshotStorageState::Completed as i32;
 const PENDING: i32 = ate::SnapshotStorageState::Pending as i32;
 
-// C4: the process exits.
+// Seen on a cluster: the process exits.
 
 #[tokio::test]
-async fn c4_a_process_that_exits_leaves_the_actor_running_and_a_request_gets_503() {
+async fn seen_a_process_that_exits_leaves_the_actor_running_and_a_request_gets_503() {
     let r = rig().await;
     r.actor("a1").await;
     r.running("a1", "saved", KEEP).await;
@@ -159,7 +158,7 @@ async fn c4_a_process_that_exits_leaves_the_actor_running_and_a_request_gets_503
 }
 
 #[tokio::test]
-async fn c4_a_revert_recovers_a_dead_process_to_the_last_durable_files() {
+async fn seen_a_revert_recovers_a_dead_process_to_the_last_durable_files() {
     let r = rig().await;
     r.actor("a1").await;
     r.running("a1", "saved", KEEP).await;
@@ -176,10 +175,10 @@ async fn c4_a_revert_recovers_a_dead_process_to_the_last_durable_files() {
     assert!(!files.contains_key("unsaved"));
 }
 
-// C4: memory kill and killed sandbox.
+// Seen on a cluster: memory kill and killed sandbox.
 
 #[tokio::test]
-async fn c4_a_memory_kill_is_seen_crashed_2_9_s_after_with_its_message_and_time() {
+async fn seen_a_memory_kill_is_seen_crashed_2_9_s_after_with_its_message_and_time() {
     let r = rig().await;
     r.actor("m1").await;
     r.running("m1", "saved", KEEP).await;
@@ -197,8 +196,8 @@ async fn c4_a_memory_kill_is_seen_crashed_2_9_s_after_with_its_message_and_time(
     assert_eq!(crash.crash_time, stamp(r.fake.now()));
     let answer = r.fake.request(A, "m1");
     assert_eq!(answer.status, 503);
-    // The router's text, as run 13 `checks-b/c04.log` line 124 has it: a
-    // colon after `got`, none after `want`.
+    // The router's text, as a cluster's trace has it: a colon after `got`,
+    // none after `want`.
     assert_eq!(
         answer.message,
         "actor growth/m1 unavailable: AssignWorker prerequisite not met for Actor: growth/m1 (got: ACTOR_STATE_CRASHED, want ACTOR_STATE_SUSPENDED)"
@@ -208,11 +207,11 @@ async fn c4_a_memory_kill_is_seen_crashed_2_9_s_after_with_its_message_and_time(
     assert_eq!(reverted.crash_message(), None);
 }
 
-/// C4 read a memory kill 2.9 s after it, polling every 2 to 3 s: with
+/// A cluster run read a memory kill 2.9 s after it, polling every 2 to 3 s: with
 /// [`Fake::report_crashes_after`] the actor reads `RUNNING` until the
-/// stand-in's clock has moved on by the time set (S28).
+/// stand-in's clock has moved on by the time set.
 #[tokio::test]
-async fn c4_a_crash_reported_late_reads_running_until_it_is_reported() {
+async fn seen_a_crash_reported_late_reads_running_until_it_is_reported() {
     let r = rig().await;
     r.actor("m1").await;
     r.running("m1", "saved", KEEP).await;
@@ -233,7 +232,7 @@ async fn c4_a_crash_reported_late_reads_running_until_it_is_reported() {
 }
 
 #[tokio::test]
-async fn c4_a_killed_sandbox_is_crashed_at_once_and_a_revert_loses_unsaved_files() {
+async fn seen_a_killed_sandbox_is_crashed_at_once_and_a_revert_loses_unsaved_files() {
     let r = rig().await;
     r.actor("k1").await;
     r.running("k1", "saved", KEEP).await;
@@ -252,8 +251,8 @@ async fn c4_a_killed_sandbox_is_crashed_at_once_and_a_revert_loses_unsaved_files
     assert!(files.contains_key("saved") && !files.contains_key("unsaved"));
 }
 
-// Reverts of a suspended actor: the proto's comment on `RevertActor`. C4 saw
-// reverts of running and crashed actors only.
+// Reverts of a suspended actor: the proto's comment on `RevertActor`. The cluster
+// runs saw reverts of running and crashed actors only.
 
 #[tokio::test]
 async fn proto_a_revert_of_a_suspended_actor_with_nothing_local_is_refused() {
@@ -297,13 +296,13 @@ async fn proto_a_revert_after_an_asynchronous_suspend_goes_back_to_the_durable_s
     );
 }
 
-// C5: a synchronous suspend returns when the snapshot is durable (run 13
-// `checks-a/c05.log` lines 21 to 52: after generation 2, only generation 2 is
-// listed, `COMPLETED`); an asynchronous one before (lines 69 to 127:
-// generation 2 `COMPLETED` and generation 3 `PENDING`).
+// Seen on a cluster: a synchronous suspend returns when the snapshot is
+// durable (after generation 2, only generation 2 is listed, `COMPLETED`); an
+// asynchronous one before (generation 2 `COMPLETED` and generation 3
+// `PENDING`).
 
 #[tokio::test]
-async fn c5_a_synchronous_suspend_is_durable_and_an_asynchronous_one_is_pending_until_it_ends() {
+async fn seen_a_synchronous_suspend_is_durable_and_an_asynchronous_one_is_pending_until_it_ends() {
     let r = rig().await;
     r.actor("a1").await;
     r.running("a1", "f", b"1").await;
@@ -328,7 +327,7 @@ async fn c5_a_synchronous_suspend_is_durable_and_an_asynchronous_one_is_pending_
     );
 
     assert!(r.fake.finish_upload(A, "a1"));
-    // Run 13 `checks-a/c05.log` line 128: once the upload has ended, the
+    // On a cluster, once the upload had ended, the
     // older durable snapshot (generation 2 there) is still listed, in this
     // order, both `COMPLETED`.
     let done = r.control.get_actor(A, "a1").await.unwrap();
@@ -337,7 +336,7 @@ async fn c5_a_synchronous_suspend_is_durable_and_an_asynchronous_one_is_pending_
 }
 
 #[tokio::test]
-async fn c5_the_snapshots_are_what_the_proto_exposes() {
+async fn seen_the_snapshots_are_what_the_proto_exposes() {
     let r = rig().await;
     r.actor("a1").await;
     r.running("a1", "f", b"1").await;
@@ -416,10 +415,10 @@ async fn assumed_the_stand_ins_last_save_is_the_durable_snapshots_capture_time()
     );
 }
 
-// C1: a suspend with no durable directory.
+// Seen on a cluster: a suspend with no durable directory.
 
 #[tokio::test]
-async fn c1_a_suspend_with_no_durable_directory_crashes_the_actor() {
+async fn seen_a_suspend_with_no_durable_directory_crashes_the_actor() {
     let r = rig().await;
     r.control
         .create_template(&template("bare", false, 400, 200 << 20))
@@ -437,10 +436,10 @@ async fn c1_a_suspend_with_no_durable_directory_crashes_the_actor() {
     assert_eq!(actor.state(), ate::ActorState::Crashed);
 }
 
-// C10: a worker's limits bound placement.
+// Seen on a cluster: a worker's limits bound placement.
 
 #[tokio::test]
-async fn c10_two_fit_the_third_gets_no_room_and_a_suspend_makes_room() {
+async fn seen_two_fit_the_third_gets_no_room_and_a_suspend_makes_room() {
     let r = rig().await;
     for n in ["a1", "a2", "a3"] {
         r.actor(n).await;
@@ -459,8 +458,8 @@ async fn c10_two_fit_the_third_gets_no_room_and_a_suspend_makes_room() {
         "actor growth/a3 unavailable: no worker has room for the actor"
     );
     assert_eq!(r.state("a3").await, ate::ActorState::Suspended);
-    // ASSUMED: the call's code. The router's 503 was seen (run 13
-    // `checks-b/c10.log` line 29); `ResumeActor` without room was not.
+    // ASSUMED: the call's code. The router's 503 was seen;
+    // `ResumeActor` without room was not.
     let refused = r.control.resume_actor(A, "a3").await.unwrap_err();
     assert!(matches!(refused, Error::Unavailable(_)), "{refused}");
 
@@ -469,8 +468,8 @@ async fn c10_two_fit_the_third_gets_no_room_and_a_suspend_makes_room() {
     assert_eq!((served.status, served.worker.as_deref()), (200, Some("w1")));
 }
 
-// From the proto (`WorkerResources.actors`): C10 filled the CPU and the memory,
-// not the count.
+// From the proto (`WorkerResources.actors`): the cluster run filled the CPU
+// and the memory, not the count.
 #[tokio::test]
 async fn proto_the_workers_actor_count_bounds_placement_too() {
     let r = rig().await;
@@ -483,10 +482,10 @@ async fn proto_the_workers_actor_count_bounds_placement_too() {
     assert_eq!(r.fake.request(A, "a2").status, 503);
 }
 
-// C6, C6b: a draining worker.
+// Seen on a cluster: a draining worker.
 
 #[tokio::test]
-async fn c6b_a_drained_worker_shows_draining_at_once_before_any_sigterm() {
+async fn seen_a_drained_worker_shows_draining_at_once_before_any_sigterm() {
     let r = rig().await;
     r.actor("a1").await;
     assert_eq!(r.fake.request(A, "a1").worker.as_deref(), Some("w1"));
@@ -502,7 +501,7 @@ async fn c6b_a_drained_worker_shows_draining_at_once_before_any_sigterm() {
 }
 
 // PROTO (`WorkerState`: a draining worker is "Not schedulable"). No trace shows
-// placement skipping it: in C6 and C6b the request that resumed elsewhere came
+// placement skipping it: in the runs of a worker's end, the request that resumed elsewhere came
 // after the old pod was gone.
 #[tokio::test]
 async fn proto_a_drained_worker_takes_no_new_actor() {
@@ -529,15 +528,15 @@ async fn assumed_a_running_actor_on_a_drained_worker_is_left_alone_and_answered_
     assert_eq!(r.fake.request(A, "a1").status, 200);
 }
 
-// After SIGTERM: run 13 `checks-c/c06.log` lines 28 to 34 (the `SUSPENDING`
-// reads at 28 to 30) and run 17 `checks-c/c06b.log` lines 43 to 57 (the run
-// without the hook: the failed suspend, the old pod gone +11.7 s). The driver's synchronous suspend fails
+// After SIGTERM, as cluster runs showed (the `SUSPENDING` reads, and the run
+// without the hook: the failed suspend, the old pod gone +11.7 s). The
+// driver's synchronous suspend fails
 // `UNAVAILABLE`; the actor is `SUSPENDING` and a request gets the router's
 // text with `got: ACTOR_STATE_SUSPENDING`; `CRASHED` is seen only after the old
-// pod is gone, six seconds and more later (`c06.log` line 46: 6 s; `c06b.log`
-// line 54: 11.7 s).
+// pod is gone, six seconds and more later (6 s in one run, 11.7 s in
+// another).
 #[tokio::test]
-async fn c6_after_sigterm_a_plain_images_synchronous_suspend_fails_and_the_actor_is_suspending_until_its_pod_is_gone()
+async fn seen_after_sigterm_a_plain_images_synchronous_suspend_fails_and_the_actor_is_suspending_until_its_pod_is_gone()
  {
     let r = rig().await;
     r.fake
@@ -549,8 +548,8 @@ async fn c6_after_sigterm_a_plain_images_synchronous_suspend_fails_and_the_actor
     r.fake.drain_worker("w1");
     r.fake.sigterm_worker("w1");
 
-    // Before the driver's suspend the actor still reads `RUNNING` (`c06.log`
-    // line 28, the state read). What a request gets in between was not seen.
+    // Before the driver's suspend the actor still reads `RUNNING`, as on a
+    // cluster. What a request gets in between was not seen.
     assert_eq!(r.state("a1").await, ate::ActorState::Running);
     let error = r
         .control
@@ -569,8 +568,8 @@ async fn c6_after_sigterm_a_plain_images_synchronous_suspend_fails_and_the_actor
         answer.message,
         "actor growth/a1 unavailable: AssignWorker prerequisite not met for Actor: growth/a1 (got: ACTOR_STATE_SUSPENDING, want ACTOR_STATE_SUSPENDED)"
     );
-    // The connection-termination text is C4's, for a process that exited: not
-    // C6's.
+    // The connection-termination text is for a process that exited, not for
+    // a worker's end.
     assert!(!answer.message.contains("connection termination"));
     // PROTO: a revert accepts crashed or running actors, and suspended ones
     // with a node-local snapshot: not a `SUSPENDING` one. The code is
@@ -619,12 +618,12 @@ async fn c6_after_sigterm_a_plain_images_synchronous_suspend_fails_and_the_actor
 }
 
 // After SIGTERM the first `SuspendActor` answers `UNAVAILABLE` and leaves the
-// actor `SUSPENDING`. The client does not retry `UNAVAILABLE` on a suspend
-// (S17): a retry would meet `SUSPENDING`, which neither a trace nor the proto
+// actor `SUSPENDING`. The client does not retry `UNAVAILABLE` on a suspend:
+// a retry would meet `SUSPENDING`, which neither a trace nor the proto
 // says what Substrate answers, and which the stand-in refuses loudly. The
 // caller sees the first call's `UNAVAILABLE`, and the actor `SUSPENDING`.
 #[tokio::test]
-async fn c6_the_client_does_not_retry_the_failed_suspend_and_the_actor_is_suspending() {
+async fn seen_the_client_does_not_retry_the_failed_suspend_and_the_actor_is_suspending() {
     let r = rig_retrying(4).await;
     r.actor("a1").await;
     r.running("a1", "saved", KEEP).await;
@@ -647,7 +646,7 @@ async fn c6_the_client_does_not_retry_the_failed_suspend_and_the_actor_is_suspen
 }
 
 #[tokio::test]
-async fn c6_a_process_that_ignores_sigterm_is_suspended_and_resumes_elsewhere_with_every_file() {
+async fn seen_a_process_that_ignores_sigterm_is_suspended_and_resumes_elsewhere_with_every_file() {
     let r = rig().await;
     r.fake
         .add_worker_sized("w2", ate::WorkerState::Active, 1000, 960 << 20, 1000);
@@ -667,7 +666,7 @@ async fn c6_a_process_that_ignores_sigterm_is_suspended_and_resumes_elsewhere_wi
 }
 
 #[tokio::test]
-async fn c6b_a_plain_image_suspended_before_sigterm_keeps_every_file() {
+async fn seen_a_plain_image_suspended_before_sigterm_keeps_every_file() {
     // The preStop hook holds SIGTERM back while the driver suspends.
     let r = rig().await;
     r.fake
@@ -689,7 +688,7 @@ async fn c6b_a_plain_image_suspended_before_sigterm_keeps_every_file() {
 }
 
 #[tokio::test]
-async fn c6_a_worker_removed_without_warning_crashes_its_actors_at_once() {
+async fn seen_a_worker_removed_without_warning_crashes_its_actors_at_once() {
     let r = rig().await;
     r.fake
         .add_worker_sized("w2", ate::WorkerState::Active, 1000, 960 << 20, 1000);
@@ -715,13 +714,13 @@ async fn c6_a_worker_removed_without_warning_crashes_its_actors_at_once() {
     assert!(files.contains_key("saved") && !files.contains_key("unsaved"));
 }
 
-// A resume through `ResumeActor`. C6 resumed through the router; C9 saw the
-// call itself answer ok (run 13 `checks-a/c09.log` lines 15 to 19), and the
-// proto says what it returns.
+// A resume through `ResumeActor`. One cluster run resumed through the
+// router, another saw the call itself answer ok, and the proto says what it
+// returns.
 
 #[tokio::test]
-async fn c9_and_proto_a_resume_call_restores_the_files_of_the_latest_snapshot_and_assigns_a_worker()
-{
+async fn seen_and_proto_a_resume_call_restores_the_files_of_the_latest_snapshot_and_assigns_a_worker()
+ {
     let r = rig().await;
     r.actor("a1").await;
     let resumed = r.control.resume_actor(A, "a1").await.unwrap();
@@ -765,8 +764,8 @@ async fn assumed_the_times_come_from_the_clock_the_test_sets() {
     );
 }
 
-// The node-local copy: the proto (`Snapshot.locality`). Run 13
-// `checks-a/c05.log` line 32 shows what was seen: a `SUSPENDED` actor's
+// The node-local copy: the proto (`Snapshot.locality`). What a cluster
+// showed: a `SUSPENDED` actor's
 // `COMPLETED` snapshot carries a `locality`. A detach was never run.
 
 #[tokio::test]
@@ -816,10 +815,9 @@ async fn proto_after_a_detach_a_suspended_actor_is_at_its_durable_snapshot_and_a
     assert!(r.fake.files(A, "a1").contains_key("saved"));
 }
 
-// Placement. C10 saw that a worker's limits bound it; C11 saw which worker an
-// actor got when several had room, and it was not first-fit (run 13
-// `checks-a/c11.log` lines 29 to 33). The stand-in's default is deterministic,
-// and a test that cares chooses.
+// Placement. A cluster showed that a worker's limits bound it, and which worker
+// an actor got when several had room: not first-fit. The stand-in's default is
+// deterministic, and a test that cares chooses.
 
 #[tokio::test]
 async fn assumed_a_test_chooses_the_worker_an_actor_lands_on() {
@@ -844,12 +842,11 @@ async fn assumed_a_test_chooses_the_worker_an_actor_lands_on() {
     assert_eq!(r.fake.request(A, "a3").status, 200);
 }
 
-// A failed resume: C1's control image (run 13 `checks-a/c01.log` lines 253 to
-// 264) never answered its wakeup probe, and the actor ended `CRASHED`. The
-// design's lifecycle has a row for it.
+// A failed resume: a control image on a cluster never answered its wakeup
+// probe, and the actor ended `CRASHED`.
 
 #[tokio::test]
-async fn c1_a_resume_that_fails_leaves_the_actor_crashed_and_c4s_revert_recovers_it() {
+async fn seen_a_resume_that_fails_leaves_the_actor_crashed_and_a_revert_recovers_it() {
     let r = rig().await;
     r.actor("a1").await;
     r.running("a1", "saved", KEEP).await;
@@ -866,12 +863,11 @@ async fn c1_a_resume_that_fails_leaves_the_actor_crashed_and_c4s_revert_recovers
     assert!(r.fake.files(A, "a1").contains_key("saved"));
 }
 
-// What a worker looks like: run 13 `checks-b/c10-workers-empty.json` (no
-// `allocated` on an empty worker) and `c04-e1-after.yaml` lines 50 to 57 (the
-// worker's name is its pod's UID, not the pod's name).
+// What a worker looks like on a cluster: no `allocated` on an empty worker,
+// and the worker's name is its pod's UID, not the pod's name.
 
 #[tokio::test]
-async fn c10_an_empty_worker_has_no_allocated_its_name_is_its_pods_uid_and_its_own_uid_differs() {
+async fn seen_an_empty_worker_has_no_allocated_its_name_is_its_pods_uid_and_its_own_uid_differs() {
     let r = rig().await;
     let empty = r.control.list_workers().await.unwrap().remove(0);
     assert_eq!(empty.status.as_ref().unwrap().allocated, None);

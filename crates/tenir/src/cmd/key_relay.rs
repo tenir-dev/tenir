@@ -1,14 +1,14 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `tenir key-relay`: the door's key relay (design 19.4). It runs beside
+//! `tenir key-relay`: the door's key relay. It runs beside
 //! Envoy in the door's own pod, fetches the API server's signing keys with
 //! the pod's own token, and serves them to Envoy on the pod's loopback
 //! address. It does that and nothing else:
 //!
 //! - It listens on a loopback address only, and a `--listen` that is not
 //!   loopback is refused at start. It answers one request: `GET` of exactly
-//!   `--path`. Anything else gets 404, as design 19.4 says: another path,
+//!   `--path`. Anything else gets 404: another path,
 //!   that path with a query string, another method. It proxies nothing: no
 //!   request that reaches it is passed on, and no part of one reaches the
 //!   API server.
@@ -42,8 +42,8 @@
 //! `--keep` of twice `--every` rides out one failed fetch, and a fetch that
 //! takes longer than the one before.
 //!
-//! **The command line is a contract with every later release** (design
-//! 19.4). The door's Deployment names this command with the arguments that
+//! **The command line is a contract with every later release**.
+//! The door's Deployment names this command with the arguments that
 //! the release which rendered it wrote
 //! (`tenir_packs::render::door::key_relay_args`). When Tenir updates itself,
 //! the relay's container gets the new image first and keeps the previous

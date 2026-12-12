@@ -304,7 +304,7 @@ async fn a_pass_stops_when_the_lease_runs_out_in_the_middle() {
         "todos was left for the replica that holds the lease"
     );
     // The create in flight when acting ended, at 2 s, was given up then, not
-    // answered at 30 (S2): it reached the server, and the stand-in drops a
+    // answered at 30: it reached the server, and the stand-in drops a
     // call its client gave up, so nothing was made. Agent Substrate may still carry such a call
     // out; the next leader's pass finds the template there or makes it.
     let given_up = tick.agents[0].templates.as_ref().unwrap_err();
@@ -317,7 +317,7 @@ async fn a_pass_stops_when_the_lease_runs_out_in_the_middle() {
     assert!(fake.templates("growth").is_empty());
 }
 
-/// S35 e: a pass that panics still hands the lease back, and the panic
+/// A pass that panics still hands the lease back, and the panic
 /// goes on after.
 #[tokio::test]
 async fn a_pass_that_panics_still_hands_the_lease_back() {
@@ -423,7 +423,7 @@ async fn a_standby_keeps_the_last_file_for_a_handover() {
     );
 }
 
-// ---- one ConfigMap for each agent (design 19.1) ----
+// ---- one ConfigMap for each agent ----
 
 /// A ConfigMap named `config_map` whose file is notes' with `versions`.
 fn notes_in(config_map: &str, versions: &[(&str, &[&str])]) -> Found {
@@ -550,7 +550,7 @@ async fn a_config_map_that_cannot_be_read_still_names_its_agent() {
     assert!(tick.refused[0].reason.contains("notes-copy"));
 }
 
-/// S12: a stop is seen at once, not only between passes. A pass whose read
+/// A stop is seen at once, not only between passes. A pass whose read
 /// hangs (here the team's `ListActors`, for a minute) is given up, the
 /// replica stops being ready and acting, and the lease goes back: all well
 /// within a pod's grace period, not after the read. The other replica then
@@ -616,9 +616,9 @@ async fn a_stop_during_a_hung_read_gives_the_pass_up_and_hands_the_lease_back() 
     assert!(other.leadership().acting());
 }
 
-// ---- S21 a: a renamed ConfigMap, and duplicates across a handover ----
+// ---- A renamed ConfigMap, and duplicates across a handover ----
 
-/// S21 a: the last file is kept by agent. A ConfigMap renamed to one whose
+/// The last file is kept by agent. A ConfigMap renamed to one whose
 /// file cannot be read yet keeps the agent on the deleted one's last file,
 /// and the new one is served once it can be read.
 #[tokio::test]
@@ -655,7 +655,7 @@ async fn a_config_map_renamed_to_an_unreadable_one_keeps_the_agent_on_the_last_f
     assert_eq!(tick.agents[0].config_map, "notes-renamed");
 }
 
-/// S21 a: a standby that read one ConfigMap for an agent, then sees a
+/// A standby that read one ConfigMap for an agent, then sees a
 /// second one name it, takes the lease: it serves the agent from its last
 /// file, and reports both ConfigMaps, as the leader before it did.
 #[tokio::test]
@@ -695,10 +695,10 @@ async fn duplicates_across_a_handover_leave_the_agent_on_the_last_file() {
     assert_eq!(r.fake.templates("growth").len(), 1, "nothing made for v2");
 }
 
-// ---- S18: the pass's Events ----
+// ---- The pass's Events ----
 
-/// S18: a pass writes a version that cannot be used, a template it
-/// created, a file it could not take (S21 f: again each window while it
+/// A pass writes a version that cannot be used, a template it
+/// created, a file it could not take (again each window while it
 /// lasts, so a stale last file is reminded), and the lease's taking. In
 /// real time, with a window of 200 ms.
 #[tokio::test]

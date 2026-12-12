@@ -16,7 +16,7 @@
 //! It answers the door on `--door-listen` (`[::]:9001`), gRPC over TLS, and
 //! nothing else: Envoy's external authorisation, its access log and gRPC's
 //! health check, which says whether this replica leads
-//! ([`tenir_sessions::door`], design 19.6 and 19.9). It serves with the
+//! ([`tenir_sessions::door`]). It serves with the
 //! pod's certificate from the `servicedns` signer (`--serving-bundle`,
 //! read again as the kubelet rotates it), and admits one client, the door's
 //! pod certificate, `--door-identity`, verified against the trust bundle of
@@ -24,25 +24,25 @@
 //! certificate can be read the port closes every connection, the log says
 //! why, and the replica is not ready; the rest of the driver goes on.
 //!
-//! **A replica whose port for the door cannot serve does not lead** (design
-//! 19.9). If the door's server ends while the process runs, whether it
+//! **A replica whose port for the door cannot serve does not lead**.
+//! If the door's server ends while the process runs, whether it
 //! returns, fails or panics, the replica stops acting, hands the lease back
 //! as a stop does, says why, and the process exits non-zero, so that the
 //! other replica takes over ([`DoorWatch`]).
 //!
 //! It serves its probes in plain HTTP on `--probes` (`[::]:8080`, which
 //! takes IPv4 and IPv6 alike; on a node without IPv6, `0.0.0.0:8080`), apart
-//! from the door's port, which serves Envoy alone (design 19.6). Every
+//! from the door's port, which serves Envoy alone. Every
 //! connection is accepted at once. When [`PROBE_CONNECTIONS`] are already
 //! open, the oldest that has sent nothing for [`PROBE_GRACE`] since it was
 //! accepted is closed, else the oldest, so a client that holds connections
 //! open sheds its own. A connection the kubelet has just opened has sent
 //! nothing until its request is read, and the grace keeps it from being
-//! the one shed in that moment (S39 b). A steady flood of new connections
+//! the one shed in that moment. A steady flood of new connections
 //! can still shed it; the network policy on this port is the defence
 //! against that, not this listener. Each is closed [`PROBE_TIME`] after it
 //! was accepted, so a client cannot starve the process of file descriptors
-//! or hold a request open. Neither probe says who leads (design 19.9):
+//! or hold a request open. Neither probe says who leads:
 //!
 //! - `GET /readyz`: 200 once a look of the loop that keeps the lease has
 //!   answered (this replica holds the lease, or another does) and the
@@ -99,7 +99,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-/// The lease's length by default, in seconds (design 19.9).
+/// The lease's length by default, in seconds.
 pub const LEASE_SECONDS: u32 = 15;
 
 /// How many connections the probes keep open at once. A further one is
@@ -143,9 +143,9 @@ pub struct SessionDriver {
     /// Required: two replicas under one name would both act.
     #[arg(long, env = "POD_NAME")]
     pub pod_name: Option<String>,
-    /// How long the lease lasts without a renewal, in seconds, 6 to 3600
-    /// (design 19.9: 15). It is renewed every third of that, and the driver
-    /// stops acting a third before it runs out. It stops answering the
+    /// How long the lease lasts without a renewal, in seconds, 6 to 3600.
+    /// It is renewed every third of that, and the driver stops acting
+    /// a third before it runs out. It stops answering the
     /// door's health check `SERVING` `DRIVER_SERVE_LEAD_MS` (2 s) before
     /// that with the default lease, the same share of any other: a shorter
     /// lease's lead is under what the door can go on believing, which costs
@@ -161,8 +161,8 @@ pub struct SessionDriver {
     /// Seconds between passes over the team's agents.
     #[arg(long, default_value_t = tenir_packs::render::session_driver::PASS_SECONDS)]
     pub tick: u64,
-    /// Where the door's port listens: gRPC over TLS, for Envoy alone
-    /// (design 19.6). `[::]` takes IPv4 too, and falls back to `0.0.0.0` on
+    /// Where the door's port listens: gRPC over TLS, for Envoy alone.
+    /// `[::]` takes IPv4 too, and falls back to `0.0.0.0` on
     /// a node without IPv6.
     #[arg(long, env = "TENIR_DOOR_LISTEN", default_value = "[::]:9001")]
     pub door_listen: SocketAddr,
@@ -266,7 +266,7 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
         let port = DoorPort::new(tls.clone());
         let lease = KubeLease::new(writer.clone(), &namespace, &args.lease, &holder, timing);
         let leadership = Arc::new(leadership(lease, timing, &port));
-        // Events, written by the replica that acts alone (S18).
+        // Events, written by the replica that acts alone.
         let events = {
             let leadership = leadership.clone();
             Events::new(
@@ -332,7 +332,7 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// This replica's lease loop (design 19.9): it takes the lease only while
+/// This replica's lease loop: it takes the lease only while
 /// its port for the door can serve, and only looks while it cannot. A
 /// replica that already leads keeps renewing whatever the port says: a
 /// later reload that fails keeps the files in use, and a server that ends
@@ -399,7 +399,7 @@ impl DoorPort {
     }
 }
 
-/// The watch on the door's server (design 19.9): its stop ends on
+/// The watch on the door's server: its stop ends on
 /// `stopped` (SIGTERM) or as soon as the server's task ends, however it
 /// ends, so that the loop that keeps the lease stops acting and hands the
 /// lease back as a stop does. [`DoorWatch::end`] then says why, and is an
@@ -469,7 +469,7 @@ impl DoorWatch {
 
 /// Where the driver's Kubernetes writer may act: its own namespace alone,
 /// the team's runs namespace that holds its lease and its agents'
-/// ConfigMaps (S11). A write anywhere else, Tenir's own namespace and
+/// ConfigMaps. A write anywhere else, Tenir's own namespace and
 /// another team's included, is refused before it is sent; the Role refuses
 /// it too.
 fn writer_scope(namespace: &str) -> Scope {
@@ -874,7 +874,7 @@ mod tests {
             a.ca_file,
             PathBuf::from("/run/servicedns-ca/trust-bundle.pem")
         );
-        // Design 19.9: 15 seconds, renewed every 5; the same as the
+        // 15 seconds, renewed every 5; the same as the
         // driver's own default.
         let timing = a.timing();
         assert_eq!(timing, Timing::default());
@@ -889,7 +889,7 @@ mod tests {
         assert_eq!(timing.attempt, Duration::from_millis(2500));
         assert_eq!(a.tick, 30);
         assert_eq!(a.probes, "[::]:8080".parse::<SocketAddr>().unwrap());
-        // The door's port, design 19.6, and the files the placement mounts:
+        // The door's port, and the files the placement mounts:
         // the pod's servicedns certificate, and the podidentity bundle that
         // the door's own certificate is issued under.
         assert_eq!(a.door_listen, "[::]:9001".parse::<SocketAddr>().unwrap());
@@ -941,7 +941,7 @@ mod tests {
             Duration::from_secs(render::LEASE_SECONDS)
         );
         assert_eq!(a.lease, render::LEASE_NAME, "the lease the Role names");
-        // The one client admitted: the door, in its fixed namespace (S41 b).
+        // The one client admitted: the door, in its fixed namespace.
         assert_eq!(a.door_identity, render::door_identity());
         assert_eq!(a.probes.port(), render::PROBES_PORT);
         // The stop is bounded by a third of the lease, within the grace period.
@@ -1059,7 +1059,7 @@ mod tests {
         );
     }
 
-    /// S35 g: `--lease-seconds` takes 6 to 3600 and refuses anything else,
+    /// `--lease-seconds` takes 6 to 3600 and refuses anything else,
     /// with the reason.
     #[test]
     fn the_lease_lasts_6_to_3600_seconds() {
@@ -1095,7 +1095,7 @@ mod tests {
         }
     }
 
-    /// S35 c: without a name of its own the replica does not start: two
+    /// Without a name of its own the replica does not start: two
     /// replicas under one holder name would both act.
     #[test]
     fn a_replica_without_its_pod_s_name_does_not_start() {
@@ -1117,7 +1117,7 @@ mod tests {
         assert_eq!(a.holder().unwrap(), "driver-7c9f-x2");
     }
 
-    /// S11: the driver's writer acts in its own namespace alone. A write of
+    /// The driver's writer acts in its own namespace alone. A write of
     /// the lease in Tenir's namespace or another team's is refused before
     /// any request leaves the process; one in its own namespace is sent.
     #[tokio::test]
@@ -1179,7 +1179,7 @@ mod tests {
         );
     }
 
-    /// S35 d: the probes listen on `[::]` and an IPv4 client reaches them as
+    /// The probes listen on `[::]` and an IPv4 client reaches them as
     /// an IPv6 one does. Where IPv6 is turned off on the loopback (by
     /// sysctl, as in many containers), `[::]` may still be bound but `[::1]`
     /// cannot be reached: then only IPv4 is asked, and the test says so.
@@ -1214,7 +1214,7 @@ mod tests {
         }
     }
 
-    /// S37 b: a client that holds as many idle connections as the probes
+    /// A client that holds as many idle connections as the probes
     /// keep, and re-opens each one as it is closed, does not keep the
     /// kubelet out. Every probe is answered within a second, at the real
     /// limits; the idle connections are the ones closed. In real time: the
@@ -1284,7 +1284,7 @@ mod tests {
         }
     }
 
-    /// S39 b: connections that each sent one byte fill the port, and a
+    /// Connections that each sent one byte fill the port, and a
     /// probe connects: its connection has sent nothing yet. When another
     /// connection comes before the probe's request is read, it is an old
     /// one-byte connection that is shed, not the probe's, which is still in
@@ -1358,7 +1358,7 @@ mod tests {
         }
     }
 
-    /// S35 d: each connection is closed after its time, whether it sent
+    /// Each connection is closed after its time, whether it sent
     /// anything or not. Here 500 ms, in real time.
     #[tokio::test]
     async fn the_probes_close_a_connection_after_its_time() {
@@ -1394,7 +1394,7 @@ mod tests {
         );
     }
 
-    /// S38 (design 19.9, changed): neither probe follows the lease. Both
+    /// Neither probe follows the lease. Both
     /// replicas are ready once their loops have looked at the lease, the
     /// standby too, and stay ready while the other leads or takes over;
     /// whether a replica leads is [`Leadership::serving`], which the door
@@ -1501,7 +1501,7 @@ mod tests {
         DoorPort::new(tls)
     }
 
-    /// S41 a (design 19.9): a replica whose port for the door has no
+    /// A replica whose port for the door has no
     /// certificate and trust bundle it could use is not ready, though it has
     /// read the lease, so a rollout that ships the fault stops before the
     /// old replicas go. Once the files can be used it is ready, and a later
@@ -1574,7 +1574,7 @@ mod tests {
         running.await.unwrap();
     }
 
-    /// S41 a (design 19.9): when the door's server ends while the replica
+    /// When the door's server ends while the replica
     /// runs, whether it returns or panics, the command's wiring
     /// ([`run_beside_the_door`]) stops the run by the watch's stop: the
     /// replica stops acting and hands the lease back, and the result is an
@@ -1664,7 +1664,7 @@ mod tests {
         assert!(server.is_finished(), "the server is stopped");
     }
 
-    /// S41 a (design 19.9): a replica whose port for the door cannot serve
+    /// A replica whose port for the door cannot serve
     /// does not take the lease. Two replicas race for a free lease; A has
     /// no usable files, and though it looks first it never holds the lease,
     /// and is ready by its looks (the probes' other rule still makes it

@@ -39,16 +39,16 @@ pub fn accepts_agent(dir: &WorkloadDir) -> bool {
 }
 
 /// What the status of a placed agent says when its owner changed it: until
-/// versions are built, the change waits in the record (design 19.13).
+/// versions are built, the change waits in the record.
 pub const NEW_VERSION_WAITS: &str = "a new version waits for versions to be built, so the agent stays placed as it was accepted before";
 
 /// What the status of a placed agent says when the record no longer accepts
-/// it as an agent: until retiring is built, it stays placed (design 19.13).
+/// it as an agent: until retiring is built, it stays placed.
 pub const REMOVAL_WAITS: &str =
     "its removal waits for retiring to be built, so the agent stays placed as it was accepted";
 
 /// Whether the placed agent is the accepted file: everything of it that
-/// renders, which the entry holds (design 19.13).
+/// renders, which the entry holds.
 pub fn agent_placed_as_accepted(placed: &PlacedAgent, accepted: &Workload) -> bool {
     placed.differs(accepted).is_empty()
 }
@@ -65,7 +65,7 @@ const AGENTS_NEED: [(&str, &str); 3] = [
 /// The changes of the plan that are still to come, by pack, with what each
 /// is: one that ops declined and that the plan still asks, or one
 /// that waits. An agent is not placed while one of the components it needs
-/// has one (design 19.13).
+/// has one.
 pub fn pending(
     record: &Snapshot,
     cluster: &Name,
@@ -102,8 +102,8 @@ pub fn pending(
 /// Why an accepted agent of `team` is not placed yet, if it waits: Tenir
 /// places an agent only on a platform that can serve it, with Agent
 /// Substrate, the team's atespace and its session driver as editor, the
-/// worker pool and the door installed, none declined and none waiting
-/// (design 19.13). `pending` is what [`pending`] gives.
+/// worker pool and the door installed, none declined and none waiting.
+/// `pending` is what [`pending`] gives.
 pub fn agent_waits(
     platform: &Platform,
     pending: &BTreeMap<String, String>,
@@ -215,7 +215,7 @@ fn ax_waits(platform: &Platform, packs: &tenir_packs::Index) -> Option<String> {
 /// agent that is not placed as accepted, why: the status of that agent.
 ///
 /// A placed agent stays as placed until the slices for versions and for
-/// retiring are built (design 19.13): a newly accepted form is not placed
+/// retiring are built: a newly accepted form is not placed
 /// over it, and it is not taken off.
 #[allow(clippy::too_many_arguments)]
 pub async fn materialise<H: GitHost + Sync>(
@@ -258,7 +258,7 @@ pub async fn materialise<H: GitHost + Sync>(
     let agents_allowed =
         charter.is_some_and(|c| c.may_run.iter().any(|m| m.kind == WorkloadType::Agent));
     // An entry already placed that no longer renders stops every change of
-    // the platform until it is mended (design 19.13): the failure is that
+    // the platform until it is mended: the failure is that
     // agent's, and an agent still to place waits for it.
     let mut unrendered: Option<(WorkloadRef, String)> = None;
     for (workload, file) in &accepted {

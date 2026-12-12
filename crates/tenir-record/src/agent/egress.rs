@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The rules of a session's egress policy, in the names of Agent Substrate's
-//! API as JSON, so that the rules of the spec's section 5 are written as they
-//! are there. Converting them to Substrate's own types is the session
-//! driver's work: this crate does not depend on the API.
+//! API as JSON, so that the rules read as they do in that API. Converting them
+//! to Substrate's own types is the session driver's work: this crate does not
+//! depend on the API.
 //!
 //! Unlike the rest of the agent's file, a rule refuses a field it does not
 //! know: ignoring an unknown effect would let a session reach more than the

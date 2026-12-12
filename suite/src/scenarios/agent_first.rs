@@ -13,13 +13,13 @@
 //!
 //! The record holds a charter that lets growth run agents and lets the pods
 //! of `agent-callers` call them, and `growth/notes`, accepted, with no trial
-//! run (an agent's proof is a later slice). Ops make the registry's two
+//! run (there is no proof run for an agent yet). Ops make the registry's two
 //! Secrets in `tenir-system`, as onboarding asks, and approve what waits for
 //! them. Then the keeper builds Agent Substrate, the worker pool and the
 //! door, and no AX, places the agent with its team's session driver, and its
 //! platform checks pass. Then, from pods that call the door's address over
 //! TLS with the cluster's trust bundle and a projected token for the door's
-//! audience, as an owner's caller does (design 6.1, 6.2):
+//! audience, as an owner's caller does:
 //!
 //! - a listed caller writes a note and reads it back in one session: one
 //!   actor on Agent Substrate, read from Substrate;
@@ -29,8 +29,8 @@
 //!   401, and no third actor exists.
 //!
 //! It also keeps what the findings register waits to see on a cluster: the
-//! template as Substrate holds it beside the one the driver sent (S22), the
-//! non-root sample's port and kept directory (A1), the driver's pods, their
+//! template as Substrate holds it beside the one the driver sent, the
+//! non-root sample's port and kept directory, the driver's pods, their
 //! certificates, its lease and its log, the door's readouts of the driver,
 //! what the cluster's network plugin does with the driver's network policy,
 //! the pull Secret (B6), and the keeper's checks of a platform with agents
@@ -85,9 +85,9 @@ const RUNS: &str = "tenir-runs-growth";
 const DOOR: &str = "tenir-door";
 const CALLERS: &str = "agent-callers";
 const SESSION: &str = "s1";
-/// The door's address, as an owner's caller names it (design 6.1).
+/// The door's address, as an owner's caller names it.
 const DOOR_URL: &str = "https://agents.tenir-door.svc";
-/// The audience of a caller's token (design 19.6).
+/// The audience of a caller's token.
 const DOOR_AUDIENCE: &str = "https://agents.tenir-door.svc";
 /// The lease the team's session drivers hold.
 const LEASE: &str = "tenir-session-driver";
@@ -479,7 +479,7 @@ struct Calls<'t> {
 
 impl Calls<'_> {
     /// A call, retried while the router answers that the session is still
-    /// resuming, as design 6.5 tells a caller of a new session to do. Each
+    /// resuming, as a caller of a new session is to do. Each
     /// try is kept. Gives the last answer and the time of all tries.
     fn make(
         &mut self,
@@ -732,7 +732,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // ONE_STATUS, each failing round kept; every check must pass.
     // How long after the keeper went idle every door pod held the routes:
     // the first round whose door/routes check passed, and the last before
-    // it that failed (review finding 2: the keeper does not wait for them).
+    // it that failed (the keeper does not wait for them).
     let asked = Instant::now();
     let mut rounds = String::new();
     let mut routes_failed_at: Option<f64> = None;
@@ -787,7 +787,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     }
     let routes_line = match (routes_held_at, routes_failed_at) {
         (Some(held), Some(failed)) => format!(
-            "the door's routes after the keeper went idle: door/routes failed at {failed:.0} s and passed at {held:.0} s (asked every 10 s, the runner's clock), so every door pod held the new routes between {failed:.0} and {held:.0} s after the keeper went idle; the keeper does not wait for them (review finding 2)"
+            "the door's routes after the keeper went idle: door/routes failed at {failed:.0} s and passed at {held:.0} s (asked every 10 s, the runner's clock), so every door pod held the new routes between {failed:.0} and {held:.0} s after the keeper went idle; the keeper does not wait for them"
         ),
         (Some(held), None) => format!(
             "the door's routes after the keeper went idle: door/routes passed at its first asking, {held:.0} s after the keeper went idle (the runner's clock)"
@@ -970,7 +970,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         first.seconds, second.seconds
     ));
 
-    // S22: the template as Substrate holds it, beside the one the driver sent.
+    // The template as Substrate holds it, beside the one the driver sent.
     let template = template_read_back(cluster, &api, trace).await?;
 
     // caller-b, the same session name: an actor of its own.
@@ -1079,7 +1079,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     );
     trace.say("stranger got 403 and a request without a token 401, and no third actor exists");
 
-    // S22, on the driver's next passes: the version is still usable.
+    // On the driver's next passes: the version is still usable.
     still_usable(cluster, &api, trace, &template).await?;
 
     // The door finds the leader, and what the network plugin does.
@@ -1425,15 +1425,15 @@ async fn template_read_back(cluster: &Cluster, api: &Api, trace: &Trace) -> anyh
         ),
     );
     trace.say(format!(
-        "S22: Substrate holds the template {} whole (kept), and the driver's comparison with what it sent finds {}",
+        "Substrate holds the template {} whole (kept), and the driver's comparison with what it sent finds {}",
         sent.name,
         differs.as_deref().unwrap_or("no difference")
     ));
     ensure!(
         differs.is_none(),
-        "S22: Substrate holds another template than the driver sent: {differs:?}"
+        "Substrate holds another template than the driver sent: {differs:?}"
     );
-    ensure!(all.len() == 1, "S22: growth has {} templates", all.len());
+    ensure!(all.len() == 1, "growth has {} templates", all.len());
     Ok(sent.name.clone())
 }
 
@@ -1464,16 +1464,13 @@ async fn still_usable(
         .filter_map(|t| t.metadata.as_ref().map(|m| m.name.clone()))
         .collect();
     trace.say(format!(
-        "S22, two passes of the driver later: VersionUnusable Events {unusable:?}, templates of {TEAM} {all:?}"
+        "two passes of the driver later: VersionUnusable Events {unusable:?}, templates of {TEAM} {all:?}"
     ));
     ensure!(
         unusable.is_empty(),
-        "S22: the driver calls the version unusable: {unusable:?}"
+        "the driver calls the version unusable: {unusable:?}"
     );
-    ensure!(
-        all == [template],
-        "S22: the templates of {TEAM} are {all:?}"
-    );
+    ensure!(all == [template], "the templates of {TEAM} are {all:?}");
     Ok(())
 }
 
@@ -1744,7 +1741,7 @@ fn network_policies(
     // The driver's policy selects its pods and admits pods of tenir-door
     // alone, on 9001 (crates/tenir-packs/src/render/session_driver.rs), so
     // a pod of the driver's own namespace is admitted on neither port
-    // (design 19.6: a network policy keeps other pods off 8080).
+    // (a network policy keeps other pods off 8080).
     let inside = match probe_pod(cluster, RUNS, client) {
         Ok(pod) => {
             let line = format!(

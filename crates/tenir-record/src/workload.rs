@@ -355,7 +355,7 @@ impl AskFirst {
     }
 
     /// What a workload of this type asks about when its file does not say:
-    /// a task's, and for an agent the list of design section 4: image,
+    /// a task's, and for an agent these: image,
     /// model, tools, hosts, agents and callers. An agent has no
     /// `repositories`: the first version checks none out for it.
     pub fn defaults_for(kind: WorkloadType) -> Vec<AskFirst> {

@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! An agent's file, whole (design sections 5, 19.1 and 19.2): what the
+//! An agent's file, whole: what the
 //! renderer writes into the agent's ConfigMap and the team's session driver
 //! reads.
 //!
@@ -12,11 +12,11 @@
 //!
 //! Every template has a durable directory. Agent Substrate cannot suspend an
 //! actor at `VOLUMES` fidelity that has none: its synchronous suspend fails
-//! with `no durable-dir volumes found` and the actor ends `CRASHED` (cluster
-//! check C1). An agent that keeps no files gets an empty one, at
+//! with `no durable-dir volumes found` and the actor ends `CRASHED`, as seen on a
+//! cluster. An agent that keeps no files gets an empty one, at
 //! [`SESSION_DIR`], so a template's volumes and mounts depend on `keep.files`
 //! alone, and a session can move to any version that keeps the same
-//! directories (C8). The kept directories are sorted by path first, so two
+//! directories. The kept directories are sorted by path first, so two
 //! versions that list the same ones in another order have the same volumes.
 
 use serde_json::{Map, Value, json};
@@ -75,7 +75,7 @@ pub fn durable_dirs(version: &SessionVersion) -> Vec<String> {
 ///
 /// `model` is the credential of the model the workload reaches, if it does.
 /// When the credential names an environment variable, the template sets it to
-/// the placeholder that a task's render gives it (design section 5). The
+/// the placeholder that a task's render gives it. The
 /// variables are in one order, sorted by name, which the record's strict read
 /// holds the file to.
 pub fn actor_template(
@@ -185,10 +185,10 @@ pub fn actor_template(
 /// * The model: an `https` rule for the credential's host, with the
 ///   credential put into its header from the team's Secret, the address that
 ///   a task's gateway gets for the same credential.
-/// * `reach.hosts`: one `tlsPassthrough` rule on port 443 (design section
-///   5). The model's host is left out, as it is for a task.
-/// * `reach.agents`: the door's rule, only when the workload names one
-///   (design 19.3): no other actor carries a token for the door.
+/// * `reach.hosts`: one `tlsPassthrough` rule on port 443.
+///   The model's host is left out, as it is for a task.
+/// * `reach.agents`: the door's rule, only when the workload names one:
+///   no other actor carries a token for the door.
 ///
 /// A task's tools are not rendered into its egress, and the record has no
 /// tools for an agent, so there is nothing to add for them.
@@ -308,7 +308,7 @@ fn team_fits(team: &Name) -> Result<(), String> {
     Ok(())
 }
 
-/// The ConfigMap of design 19.1: named after the agent, in the team's runs
+/// The agent's ConfigMap: named after the agent, in the team's runs
 /// namespace, labelled with the agent's name, holding the file as
 /// `agent.yaml`.
 pub fn config_map(team: &Name, file: &AgentFile) -> Result<Map<String, Value>, String> {

@@ -3,7 +3,7 @@
 
 //! What the driver reads about its team's agents: one ConfigMap for each
 //! agent in the team's runs namespace, labelled `tenir.dev/agent: <agent>`,
-//! whose key `agent.yaml` is the agent's file (design section 19.1).
+//! whose key `agent.yaml` is the agent's file.
 //!
 //! The file's type is the record's own, [`tenir_record::agent::AgentFile`],
 //! so the renderer and the driver compile against the same fields. The
@@ -27,7 +27,7 @@ use tenir_record::parse::FieldError;
 use crate::Error;
 
 /// The label that marks a ConfigMap as an agent's, and the key of its
-/// document: the record's own, which the renderer writes (design 19.1).
+/// document: the record's own, which the renderer writes.
 pub use tenir_record::agent::file::{AGENT_LABEL, DATA_KEY};
 
 /// An agent's file, and the ConfigMap it was read from.

@@ -423,7 +423,7 @@ fn a_door_with_no_agent_admits_only_the_keeper_to_its_status_and_answers_404_to_
     );
 }
 
-/// The door's namespace is fixed (design 19.6): the host, the tokens'
+/// The door's namespace is fixed: the host, the tokens'
 /// audience, the router's identity and the egress rule all name it, so the
 /// renderer refuses a door that sets one. The test sets the parameter on the
 /// record in memory, as a platform file would, and renders.
@@ -532,7 +532,7 @@ fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity()
     );
     assert_eq!(sources[1]["configMap"]["name"], "kube-root-ca.crt");
     assert_eq!(sources.len(), 2);
-    // The relay stops after Envoy (design 19.4): a second longer wait
+    // The relay stops after Envoy: a second longer wait
     // before it ends, the kubelet's own sleep, since the image has no shell.
     assert_eq!(
         relay["lifecycle"]["preStop"],
@@ -1225,8 +1225,7 @@ fn a_worker_pool_for_each_sizing_case() {
     insta::assert_snapshot!(rendered("worker-pool/several").to_text());
 }
 
-/// What a pool with a drain hook renders (design section 10, the worker pool;
-/// review finding P2): the hook's objects, each as the Kubernetes kind it
+/// What a pool with a drain hook renders: the hook's objects, each as the Kubernetes kind it
 /// claims, with the Job's pod template as Kubernetes wants it.
 #[test]
 fn a_pool_with_a_drain_hook_renders_objects_kubernetes_accepts() {
@@ -3055,8 +3054,8 @@ fn pack_images_come_from_the_mirror_alone() {
 /// accounts in `tenir-system` name the charter's pull secret, and the door's
 /// key relay runs the image the keeper runs.
 ///
-/// The door's account, in `tenir-door`, names the charter's pull Secret too
-/// (design 19.6): the key relay runs Tenir's image. Tenir copies no Secret
+/// The door's account, in `tenir-door`, names the charter's pull Secret too:
+/// the key relay runs Tenir's image. Tenir copies no Secret
 /// there; the user makes it in `tenir-door` as in Tenir's own namespace.
 /// Without a pull Secret in the charter, the account names none.
 #[test]

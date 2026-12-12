@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The renderer's agent file (design 19.1 to 19.3): the template built once,
+//! The renderer's agent file: the template built once,
 //! the egress rules from the reach, and the whole file from the record.
 
 use std::path::{Path, PathBuf};
@@ -308,7 +308,7 @@ fn a_memory_limit_is_whole_bytes_above_zero_and_never_rounded() {
         "{forgot}"
     );
     // The hint only for a number small enough that mebibytes were plainly
-    // meant (row T17): a byte short of 1 MiB, a float and a large value in
+    // meant: a byte short of 1 MiB, a float and a large value in
     // thousandths get the byte count and the rule.
     let under = memory_bytes(&quantity("1048575")).unwrap_err();
     assert!(

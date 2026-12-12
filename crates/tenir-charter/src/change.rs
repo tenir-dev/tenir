@@ -570,7 +570,7 @@ fn platform_changes(
     let (bw, hw) = (placed(b), placed(h));
     // An agent is placed as a task is. A team's first agent is of the class
     // `team` even when the team has a placed task, and its first task even
-    // when it has a placed agent (design 19.13): each brings accounts and
+    // when it has a placed agent: each brings accounts and
     // rights of its own, the session driver's for an agent, the run
     // driver's and AX's for a task.
     let placed_agents = |p: Option<&Platform>| -> BTreeMap<WorkloadRef, PlacedAgent> {

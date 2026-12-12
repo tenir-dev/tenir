@@ -1,5 +1,5 @@
 # Ops change growth-openai to read its key from SSL_CERT_FILE, which the platform sets for every agent. Two accepted agents reach it: the
-# gate refuses the change, names each of them and the rule, and asks ops nothing. (Row T21.)
+# gate refuses the change, names each of them and the rule, and asks ops nothing.
 base: agents-accepted
 author: avery
 approvals: []

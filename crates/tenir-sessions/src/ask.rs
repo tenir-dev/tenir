@@ -1,8 +1,8 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! What the door asks the driver about a request, and the driver's verdicts
-//! (design 6.3, 6.4, 19.3 and 19.10). The authorisation server builds an
+//! What the door asks the driver about a request, and the driver's verdicts.
+//! The authorisation server builds an
 //! [`Ask`] from the door's verified claims and the request's headers, and
 //! calls [`crate::Driver::admit`], [`crate::Driver::find_session`] or
 //! [`crate::Driver::open_session`] with it. Every way they can fail is an
@@ -11,7 +11,7 @@
 //! The rules, in the order the driver applies them:
 //!
 //! 1. **The route.** The candidate route is the team's scenario account's,
-//!    and the scenario account calls nothing else (design 19.10): anyone else
+//!    and the scenario account calls nothing else: anyone else
 //!    on the candidate route, and the scenario account on the serving route,
 //!    is refused. On the candidate route the version must be one the agent's
 //!    file holds.
@@ -31,7 +31,7 @@
 //! scenario can call the agents its task reaches. The actor it reaches does
 //! not: the caller's kind goes into the session's hash
 //! ([`crate::names::actor_name`]), so a proof never shares a session or a
-//! tenant with real runs (design 19.3).
+//! tenant with real runs.
 
 use std::fmt;
 
@@ -89,8 +89,7 @@ pub enum Refusal {
     /// one that is not a string: a token with no `sub` names nobody.
     #[error("the door handed over claims of {issuer} with no subject")]
     NoSubject { issuer: Issuer },
-    /// The token's claims lack `iat` or `exp`, so its life is not known
-    /// (design 6.2).
+    /// The token's claims lack `iat` or `exp`, so its life is not known.
     #[error(
         "{issuer}'s token does not say when it was issued and when it expires (iat and exp), and the door takes a token whose life it can bound{}",
         remedy(*issuer)
@@ -183,7 +182,7 @@ pub enum Answer {
     /// The agent has `sessions.max` serving sessions: 429, with the reason.
     Full,
     /// The agent runs `atOnce` sessions, serving and candidate together:
-    /// 503 with the reason and `Retry-After` (design 6.4 step 3). Where
+    /// 503 with the reason and `Retry-After`. Where
     /// [`Answer::Full`] holds too, that is the answer.
     AtOnce,
     /// The candidate route names a version the agent's file does not hold, or
@@ -225,7 +224,7 @@ pub enum OpenError {
     #[error("{agent} has {max} sessions, which is as many as its settings allow")]
     Full { agent: String, max: u32 },
     /// The agent has `atOnce` sessions, serving and candidate together, and
-    /// none can make room until the driver suspends idle sessions (S44).
+    /// none can make room until the driver suspends idle sessions.
     #[error(
         "{agent} runs as many sessions as it may at once ({at_once}, its atOnce): a new session is refused until one of its sessions ends; try again later"
     )]

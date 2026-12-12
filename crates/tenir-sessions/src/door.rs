@@ -1,9 +1,8 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The driver's answer to the door (design 6.4, 19.3, 19.5, 19.6, 19.9 and
-//! 19.10): the gRPC server on the driver's one port, 9001, over TLS
-//! ([`tls`]), which serves three services and nothing else.
+//! The driver's answer to the door: the gRPC server on the driver's one port,
+//! 9001, over TLS ([`tls`]), which serves three services and nothing else.
 //!
 //! - **Envoy's external authorisation** (`envoy.service.auth.v3.Authorization`):
 //!   may this caller call, and which actor serves it.
@@ -21,7 +20,7 @@
 //!
 //! 1. **Not acting: refuse.** A replica that does not act answers every
 //!    question 503 with `Retry-After`, whatever the door believes about who
-//!    leads (S39 e). It looks again after anything that waits: a find, an
+//!    leads. It looks again after anything that waits: a find, an
 //!    open, the lock of a session.
 //! 2. **Whose route.** The team and the agent come from the route the door
 //!    puts in the check's context (`route`: `<team>/<agent>`, or
@@ -35,9 +34,9 @@
 //!    the door puts in the check's metadata under [`crate::POD_CLAIMS`] or
 //!    [`crate::ACTOR_CLAIMS`], and nothing else: exactly one issuer's key, whose
 //!    claims carry a `sub`. Both keys, neither, or a key whose claims carry no
-//!    `sub` are refused, 403 (S33 e, N1, N3). So is a token that lives longer
+//!    `sub` are refused, 403. So is a token that lives longer
 //!    than its issuer's bound or does not say how long, and a pod's token
-//!    bound to no pod (design 6.2, S45 b; [`crate::caller`]). No header and no token is read
+//!    bound to no pod ([`crate::caller`]). No header and no token is read
 //!    for identity: the door sends neither `authorization` nor a cookie.
 //! 4. **Which session.** `Tenir-Session` and `Tenir-Tenant`, through
 //!    [`Ask`].
@@ -77,7 +76,7 @@
 //! | A fault of the driver or of Substrate's answer | 500 ([`Answer::Fault`]) | a fixed sentence ([`Sentence`]) | `content-type` |
 //!
 //! A fixed sentence names the request's id, the door's `x-request-id`, and
-//! the driver's log holds the cause under the same id (design 19.5, S45 c):
+//! the driver's log holds the cause under the same id:
 //! the cause may hold Agent Substrate's error text, which no caller reads.
 //!
 //! # Envoy's deadline
@@ -107,7 +106,7 @@
 //!   person with `kubectl`) is still answered from memory until the next
 //!   pass lists the team's actors without it: up to one pass, `--tick`
 //!   (30 s by default). Until then the door sends its requests to an actor
-//!   that is gone, and the router refuses them. A later slice may drop the
+//!   that is gone, and the router refuses them. A later release may drop the
 //!   entry when the access log shows the router's 404 or 503 for that actor.
 //! - **The opens under way**, one lock for each session being opened:
 //!   removed when its open ends, so bounded by the opens in flight.
@@ -128,7 +127,7 @@
 //! that was not found. So a caller the agent lists can make the driver ask
 //! Substrate once for every request it sends with a new session name, an
 //! agent at `sessions.max` or `atOnce` included (each then ends in 429 or
-//! 503). The sessions it can make are bounded by `atOnce` (S44). That is bounded
+//! 503). The sessions it can make are bounded by `atOnce`. That is bounded
 //! by the caller's own request rate; the opens it starts are bounded by the sessions' count and the client's
 //! requests in flight to Substrate. Envoy gives up a question after its
 //! 3 s and drops the find with it.
@@ -138,21 +137,21 @@
 //! Until the driver suspends idle sessions, no running session can make
 //! room, so [`Driver::open_session`] refuses a new session once the agent
 //! has `atOnce` sessions, serving and candidate together, with 503 and
-//! `Retry-After` (design 6.4 step 3, S44); a session that exists is answered
+//! `Retry-After`; a session that exists is answered
 //! as before. The count is the driver's, under the agent's lock (see
 //! [`Driver::open_session`]), so two opens that race for the last place make
 //! one session. When the driver already knows the agent is full, a new
 //! session is refused by [`Driver::find_session`], after its one `GetActor`,
-//! and this server starts no open for it (S46 a): a caller that sends new
+//! and this server starts no open for it: a caller that sends new
 //! names to a full agent queues nothing on the agent's lock.
 //!
 //! # Not here
 //!
-//! Suspending the quietest running session for a suspended one (design 6.4
-//! step 3), `Tenir-Session-Restored` after a revert (step 4), and reverts:
+//! Suspending the quietest running session for a suspended one,
+//! `Tenir-Session-Restored` after a revert, and reverts:
 //! this server never calls [`Driver::revert`] (see `Door::logged`, where it
-//! will). The idle suspend that will read the requests in flight is a later
-//! slice too.
+//! will). The idle suspend that will read the requests in flight is not
+//! built yet either.
 
 pub mod envoy;
 pub mod tls;
@@ -211,8 +210,8 @@ pub const RETRY_AFTER_SECONDS: u64 = 2;
 /// a pass, which sees sessions others ended, comes every 30 s by default.
 pub const AT_ONCE_RETRY_AFTER_SECONDS: u64 = 30;
 /// How often an access-log stream looks whether this replica still serves:
-/// a stream ends within this of the replica no longer serving (design 19.9
-/// asks for about 100 ms).
+/// a stream ends within this of the replica no longer serving (about
+/// 100 ms is the aim).
 pub const STREAM_LOOK: Duration = Duration::from_millis(50);
 /// How long a client has to finish its TLS handshake.
 pub const HANDSHAKE_TIME: Duration = Duration::from_secs(10);
@@ -355,7 +354,7 @@ struct Open {
     until: Instant,
 }
 
-/// The requests in flight, for each actor (design 6.4, 19.5): one more when
+/// The requests in flight, for each actor: one more when
 /// a question is allowed, one fewer when its log line arrives, matched by
 /// the request id the door makes. A request whose line never comes is given
 /// up after the route's answer limit and [`LOG_SLACK`]. A line for a request
@@ -453,8 +452,8 @@ pub struct Refused {
     pub cause: Option<(Sentence, String)>,
 }
 
-/// The kinds of refusal whose words are a fixed sentence, not their cause
-/// (design 19.5, register S45 c): a cause may hold Agent Substrate's error
+/// The kinds of refusal whose words are a fixed sentence, not their cause:
+/// a cause may hold Agent Substrate's error
 /// text, a holder's pod name or a panic's message, which no caller reads.
 /// The caller gets the sentence, with the request's id when the door gave
 /// one; the driver's log gets the cause, with the same id.
@@ -804,8 +803,7 @@ impl<L: Lease> Door<L> {
 
     /// Since when `actor` has had no request in flight: `None` while it has
     /// one. A replica that took the lease treats every session as having
-    /// had a request when its term began (design section 7, the last row of
-    /// the first table), since the requests the previous leader let through
+    /// had a request when its term began, since the requests the previous leader let through
     /// may still be in flight: so the answer is never earlier than that.
     pub fn quiet_since(&self, actor: &str) -> Option<Instant> {
         let mut flight = lock(&self.inner.flight);
@@ -1135,11 +1133,10 @@ impl<L: Lease> Door<L> {
             } else {
                 flight.end(id, now);
             }
-            // Here a later slice reverts a session whose line is
+            // Here the server is to revert a session whose line is
             // `503 … connection termination` from an actor Substrate still
-            // calls running (design section 7, C4). This server never calls
-            // `Driver::revert`. When it does, it holds the three rules of
-            // register S40 (d):
+            // calls running. This server never calls `Driver::revert`.
+            // When it does, it holds three rules:
             //
             // 1. It never asks a revert again for a connection termination
             //    whose first ask came back `Reverted::Suspending` or
@@ -1161,7 +1158,7 @@ impl<L: Lease> Door<L> {
     ///
     /// The tasks that accept connections and read the files again end with
     /// this future, however it ends: when `stop` ends, when the server
-    /// fails, and when the task it runs in is aborted or dropped (S41 g).
+    /// fails, and when the task it runs in is aborted or dropped.
     /// The listener goes with them, so a port whose server is gone refuses
     /// connections instead of finishing handshakes that nobody serves.
     pub async fn serve(
@@ -1261,8 +1258,7 @@ impl<L: Lease> Authorization for Door<L> {
 impl<L: Lease> AccessLogService for Door<L> {
     /// Taken only while this replica serves, and ended within
     /// [`STREAM_LOOK`] of its no longer serving: Envoy keeps a stream on the
-    /// replica it opened it on, and opens the next on the leader (design
-    /// 19.9).
+    /// replica it opened it on, and opens the next on the leader.
     async fn stream_access_logs(
         &self,
         request: Request<Streaming<envoy::StreamAccessLogsMessage>>,
