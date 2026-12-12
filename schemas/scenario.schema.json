@@ -4,7 +4,15 @@
   "type": "object",
   "properties": {
     "check": {
-      "$ref": "#/$defs/Check"
+      "description": "How a run of a task is judged, or the answer to an agent's single\nrequest. An agent's steps carry a check each.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Check"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "goal": {
       "description": "What the agent is asked to achieve.",
@@ -12,6 +20,17 @@
     },
     "kind": {
       "$ref": "#/$defs/ScenarioKind"
+    },
+    "request": {
+      "description": "The request of an agent's scenario that has one request and no\nsteps.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Request"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "runs": {
       "description": "How many times the scenario runs. Without it, the workload's pass\nrule gives the number.",
@@ -23,10 +42,17 @@
       "minimum": 0
     },
     "settings": {
-      "description": "Environment variables for the run.",
+      "description": "Environment variables for the run of a task.",
       "type": "object",
       "additionalProperties": {
         "type": "string"
+      }
+    },
+    "steps": {
+      "description": "The requests of an agent's scenario, and the suspends between them.\nEvery run is a fresh session, and its steps go to that one session in\norder. Not run yet: Tenir runs no trial or proof of an agent, so its\nscenario's requests and suspend steps are accepted and not run.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Step"
       }
     },
     "version": {
@@ -37,10 +63,33 @@
   "required": [
     "kind",
     "version",
-    "goal",
-    "check"
+    "goal"
   ],
   "$defs": {
+    "AnswerCheck": {
+      "description": "What an answer must look like.",
+      "type": "object",
+      "properties": {
+        "body": {
+          "description": "A regular expression that the answer's body must match.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "The HTTP status of the answer.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "status"
+      ]
+    },
     "Check": {
       "description": "How a run of the scenario is judged. Exactly one.",
       "oneOf": [
@@ -88,7 +137,56 @@
           "required": [
             "command"
           ]
+        },
+        {
+          "description": "The answer to an agent's request.",
+          "type": "object",
+          "properties": {
+            "answer": {
+              "$ref": "#/$defs/AnswerCheck"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "answer"
+          ]
         }
+      ]
+    },
+    "Method": {
+      "type": "string",
+      "enum": [
+        "GET",
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE"
+      ]
+    },
+    "Request": {
+      "description": "One request to an agent's session.",
+      "type": "object",
+      "properties": {
+        "body": {
+          "description": "The request's body.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "method": {
+          "description": "The HTTP method. Without it, `GET`.",
+          "$ref": "#/$defs/Method",
+          "default": "GET"
+        },
+        "path": {
+          "description": "The path on the agent's server.",
+          "$ref": "#/$defs/UrlPath"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path"
       ]
     },
     "ScenarioKind": {
@@ -96,6 +194,43 @@
       "enum": [
         "Scenario"
       ]
+    },
+    "Step": {
+      "description": "One step of an agent's scenario: a request with the check on its answer,\nor a suspend. A suspend step suspends the session and resumes it on the\nnext request, which proves that what the agent keeps survives a suspend.\nNot run yet: Tenir runs no trial or proof of an agent, so an agent's\nscenario, its requests and its suspend steps are accepted and not run.",
+      "type": "object",
+      "properties": {
+        "check": {
+          "description": "The check on the answer to `request`: `answer`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Check"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "request": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Request"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "suspend": {
+          "description": "Suspends the session. A step has either `request` or `suspend`.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "UrlPath": {
+      "description": "A path on the agent's HTTP server, such as /healthz.",
+      "type": "string",
+      "pattern": "^/[!-~]*$"
     },
     "Version": {
       "description": "The version of every record file. A change to the shape of a file after\nthe first tagged release comes with a new version and a migration note.",

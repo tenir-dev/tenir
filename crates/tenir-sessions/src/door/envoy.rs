@@ -1,0 +1,291 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The messages of the three services on the driver's port, written by hand
+//! with the field numbers of Envoy's API (`envoy/service/auth/v3`,
+//! `envoy/service/accesslog/v3`, `envoy/data/accesslog/v3`,
+//! `envoy/config/core/v3`, `envoy/type/v3`, Apache License 2.0) and of
+//! gRPC's health protocol (`grpc/health/v1/health.proto`, Apache License
+//! 2.0), and the stubs `build.rs` generates for them.
+//!
+//! Only the fields the driver reads or writes are here. Protobuf skips a
+//! field a message does not declare, so what Envoy sends beyond them costs
+//! nothing, and what the driver sends is what it declares. The numbers were
+//! taken from the generated code of `go-control-plane` v1.40.0, the module
+//! the door's stand-ins in CI are built with, and CI's job `door` holds them:
+//! the real Envoy asks this server there, and each field below is one its
+//! cases read or answer with.
+//!
+//! | Message | Fields, by number |
+//! | --- | --- |
+//! | `CheckRequest` | `attributes` 1 |
+//! | `AttributeContext` | `request` 4, `context_extensions` 10, `metadata_context` 11 |
+//! | `AttributeContext.Request` | `http` 2 |
+//! | `AttributeContext.HttpRequest` | `id` 1, `method` 2, `headers` 3, `path` 4 |
+//! | `config.core.v3.Metadata` | `filter_metadata` 1 |
+//! | `CheckResponse` | `status` 1, `denied_response` 2, `ok_response` 3 |
+//! | `DeniedHttpResponse` | `status` 1, `headers` 2, `body` 3 |
+//! | `OkHttpResponse` | `headers` 2 |
+//! | `config.core.v3.HeaderValueOption` | `header` 1, `append_action` 3 |
+//! | `config.core.v3.HeaderValue` | `key` 1, `value` 2 |
+//! | `type.v3.HttpStatus` | `code` 1 |
+//! | `google.rpc.Status` | `code` 1, `message` 2 |
+//! | `StreamAccessLogsMessage` | `identifier` 1, `http_logs` 2 |
+//! | `StreamAccessLogsMessage.Identifier` | `log_name` 2 |
+//! | `StreamAccessLogsMessage.HTTPAccessLogEntries` | `log_entry` 1 |
+//! | `data.accesslog.v3.HTTPAccessLogEntry` | `common_properties` 1, `request` 3, `response` 4 |
+//! | `data.accesslog.v3.AccessLogCommon` | `route_name` 19 |
+//! | `data.accesslog.v3.HTTPRequestProperties` | `path` 5, `request_id` 9, `request_headers` 13 |
+//! | `data.accesslog.v3.HTTPResponseProperties` | `response_code` 1 (`UInt32Value`) |
+//! | `grpc.health.v1.HealthCheckRequest` | `service` 1 |
+//! | `grpc.health.v1.HealthCheckResponse` | `status` 1 |
+
+use std::collections::HashMap;
+
+/// `envoy.service.auth.v3.CheckRequest`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CheckRequest {
+    #[prost(message, optional, tag = "1")]
+    pub attributes: Option<AttributeContext>,
+}
+
+/// `envoy.service.auth.v3.AttributeContext`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AttributeContext {
+    #[prost(message, optional, tag = "4")]
+    pub request: Option<Request>,
+    /// What the route sets in `check_settings.context_extensions`: the door
+    /// puts the route's mark under `route`.
+    #[prost(map = "string, string", tag = "10")]
+    pub context_extensions: HashMap<String, String>,
+    /// The dynamic metadata the filter is told to send: the door sends the
+    /// JWT filter's, which holds the verified claims.
+    #[prost(message, optional, tag = "11")]
+    pub metadata_context: Option<Metadata>,
+}
+
+/// `envoy.service.auth.v3.AttributeContext.Request`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Request {
+    #[prost(message, optional, tag = "2")]
+    pub http: Option<HttpRequest>,
+}
+
+/// `envoy.service.auth.v3.AttributeContext.HttpRequest`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct HttpRequest {
+    /// The request's id, which is its `x-request-id`.
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(string, tag = "2")]
+    pub method: String,
+    /// The request's headers, names in lower case; a repeated header's values
+    /// joined by commas.
+    #[prost(map = "string, string", tag = "3")]
+    pub headers: HashMap<String, String>,
+    /// The request's path, with its query string.
+    #[prost(string, tag = "4")]
+    pub path: String,
+}
+
+/// `envoy.config.core.v3.Metadata`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Metadata {
+    #[prost(map = "string, message", tag = "1")]
+    pub filter_metadata: HashMap<String, prost_types::Struct>,
+}
+
+/// `envoy.service.auth.v3.CheckResponse`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CheckResponse {
+    #[prost(message, optional, tag = "1")]
+    pub status: Option<RpcStatus>,
+    #[prost(oneof = "HttpResponse", tags = "2, 3")]
+    pub http_response: Option<HttpResponse>,
+}
+
+/// `CheckResponse.http_response`.
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum HttpResponse {
+    #[prost(message, tag = "2")]
+    DeniedResponse(DeniedHttpResponse),
+    #[prost(message, tag = "3")]
+    OkResponse(OkHttpResponse),
+}
+
+/// `envoy.service.auth.v3.DeniedHttpResponse`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DeniedHttpResponse {
+    #[prost(message, optional, tag = "1")]
+    pub status: Option<HttpStatus>,
+    #[prost(message, repeated, tag = "2")]
+    pub headers: Vec<HeaderValueOption>,
+    #[prost(string, tag = "3")]
+    pub body: String,
+}
+
+/// `envoy.service.auth.v3.OkHttpResponse`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct OkHttpResponse {
+    /// The request headers to set. The door lets `ate-target-actor` alone
+    /// through and refuses an answer that sets another.
+    #[prost(message, repeated, tag = "2")]
+    pub headers: Vec<HeaderValueOption>,
+}
+
+/// `envoy.config.core.v3.HeaderValueOption`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct HeaderValueOption {
+    #[prost(message, optional, tag = "1")]
+    pub header: Option<HeaderValue>,
+    /// `HeaderAppendAction`: [`OVERWRITE_IF_EXISTS_OR_ADD`].
+    #[prost(int32, tag = "3")]
+    pub append_action: i32,
+}
+
+/// `HeaderValueOption.HeaderAppendAction.OVERWRITE_IF_EXISTS_OR_ADD`.
+pub const OVERWRITE_IF_EXISTS_OR_ADD: i32 = 2;
+
+/// `envoy.config.core.v3.HeaderValue`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct HeaderValue {
+    #[prost(string, tag = "1")]
+    pub key: String,
+    #[prost(string, tag = "2")]
+    pub value: String,
+}
+
+/// `envoy.type.v3.HttpStatus`: the code is the HTTP status itself.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct HttpStatus {
+    #[prost(int32, tag = "1")]
+    pub code: i32,
+}
+
+/// `google.rpc.Status`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RpcStatus {
+    #[prost(int32, tag = "1")]
+    pub code: i32,
+    #[prost(string, tag = "2")]
+    pub message: String,
+}
+
+/// `google.rpc.Code.OK` and `PERMISSION_DENIED`: any code but OK is a
+/// refusal, whose status, headers and body are the denied response's.
+pub const RPC_OK: i32 = 0;
+pub const RPC_PERMISSION_DENIED: i32 = 7;
+
+/// `envoy.service.accesslog.v3.StreamAccessLogsMessage`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct StreamAccessLogsMessage {
+    /// Sent on the first message of a stream alone.
+    #[prost(message, optional, tag = "1")]
+    pub identifier: Option<Identifier>,
+    /// The other member of the oneof, `tcp_logs` (3), is not declared: the
+    /// door sends HTTP logs alone.
+    #[prost(message, optional, tag = "2")]
+    pub http_logs: Option<HttpAccessLogEntries>,
+}
+
+/// `StreamAccessLogsMessage.Identifier`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Identifier {
+    #[prost(string, tag = "2")]
+    pub log_name: String,
+}
+
+/// `StreamAccessLogsMessage.HTTPAccessLogEntries`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct HttpAccessLogEntries {
+    #[prost(message, repeated, tag = "1")]
+    pub log_entry: Vec<HttpAccessLogEntry>,
+}
+
+/// `envoy.data.accesslog.v3.HTTPAccessLogEntry`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct HttpAccessLogEntry {
+    #[prost(message, optional, tag = "1")]
+    pub common_properties: Option<AccessLogCommon>,
+    #[prost(message, optional, tag = "3")]
+    pub request: Option<HttpRequestProperties>,
+    #[prost(message, optional, tag = "4")]
+    pub response: Option<HttpResponseProperties>,
+}
+
+/// `envoy.data.accesslog.v3.AccessLogCommon`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct AccessLogCommon {
+    /// The route's name: `<team>/<agent>`, or the candidate route's.
+    #[prost(string, tag = "19")]
+    pub route_name: String,
+}
+
+/// `envoy.data.accesslog.v3.HTTPRequestProperties`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct HttpRequestProperties {
+    #[prost(string, tag = "5")]
+    pub path: String,
+    /// The request's `x-request-id`, which the door makes.
+    #[prost(string, tag = "9")]
+    pub request_id: String,
+    /// The headers the door's access log names:
+    /// `tenir-session` and `ate-target-actor`.
+    #[prost(map = "string, string", tag = "13")]
+    pub request_headers: HashMap<String, String>,
+}
+
+/// `envoy.data.accesslog.v3.HTTPResponseProperties`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct HttpResponseProperties {
+    /// A `google.protobuf.UInt32Value`.
+    #[prost(message, optional, tag = "1")]
+    pub response_code: Option<u32>,
+}
+
+/// `envoy.service.accesslog.v3.StreamAccessLogsResponse`: empty.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct StreamAccessLogsResponse {}
+
+/// `grpc.health.v1.HealthCheckRequest`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct HealthCheckRequest {
+    #[prost(string, tag = "1")]
+    pub service: String,
+}
+
+/// `grpc.health.v1.HealthCheckResponse`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct HealthCheckResponse {
+    /// `ServingStatus`: [`SERVING`] or [`NOT_SERVING`].
+    #[prost(int32, tag = "1")]
+    pub status: i32,
+}
+
+/// `HealthCheckResponse.ServingStatus`.
+pub const SERVING: i32 = 1;
+pub const NOT_SERVING: i32 = 2;
+
+/// The stubs of `envoy.service.auth.v3.Authorization`.
+#[allow(clippy::all, clippy::pedantic, missing_docs)]
+pub mod authorization {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/envoy.service.auth.v3.Authorization.rs"
+    ));
+}
+
+/// The stubs of `envoy.service.accesslog.v3.AccessLogService`.
+#[allow(clippy::all, clippy::pedantic, missing_docs)]
+pub mod access_log {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/envoy.service.accesslog.v3.AccessLogService.rs"
+    ));
+}
+
+/// The stubs of `grpc.health.v1.Health`, `Check` alone.
+#[allow(clippy::all, clippy::pedantic, missing_docs)]
+pub mod health {
+    include!(concat!(env!("OUT_DIR"), "/grpc.health.v1.Health.rs"));
+}

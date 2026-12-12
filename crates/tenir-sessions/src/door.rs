@@ -1,0 +1,1372 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The driver's answer to the door (design 6.4, 19.3, 19.5, 19.6, 19.9 and
+//! 19.10): the gRPC server on the driver's one port, 9001, over TLS
+//! ([`tls`]), which serves three services and nothing else.
+//!
+//! - **Envoy's external authorisation** (`envoy.service.auth.v3.Authorization`):
+//!   may this caller call, and which actor serves it.
+//! - **Envoy's gRPC access log** (`envoy.service.accesslog.v3.AccessLogService`):
+//!   each finished request of the team's routes, from which the driver counts
+//!   the requests in flight for each actor.
+//! - **gRPC's health check** (`grpc.health.v1.Health/Check`) for
+//!   [`DRIVER_HEALTH_SERVICE`]: whether this replica leads. The door sends
+//!   its questions and its log only to a replica that answers `SERVING`.
+//!
+//! Envoy's messages are written by hand in [`envoy`], with Envoy's field
+//! numbers, and the stubs are generated for them by `build.rs`.
+//!
+//! # The answer to a question, in order
+//!
+//! 1. **Not acting: refuse.** A replica that does not act answers every
+//!    question 503 with `Retry-After`, whatever the door believes about who
+//!    leads (S39 e). It looks again after anything that waits: a find, an
+//!    open, the lock of a session.
+//! 2. **Whose route.** The team and the agent come from the route the door
+//!    puts in the check's context (`route`: `<team>/<agent>`, or
+//!    `<team>/<agent>/_candidate`), never from a header or the path. A route
+//!    of another team is refused (403); an agent this driver does not hold is
+//!    404, or 503 with `Retry-After` before the driver has read its agents
+//!    once. The candidate route's version is the path's segment after
+//!    `_candidate/`, which the door's route requires; the agent's file must
+//!    hold it ([`Driver::admit`]).
+//! 3. **Who asks.** [`VerifiedCaller::from_door`], from the verified claims
+//!    the door puts in the check's metadata under [`crate::POD_CLAIMS`] or
+//!    [`crate::ACTOR_CLAIMS`], and nothing else: exactly one issuer's key, whose
+//!    claims carry a `sub`. Both keys, neither, or a key whose claims carry no
+//!    `sub` are refused, 403 (S33 e, N1, N3). So is a token that lives longer
+//!    than its issuer's bound or does not say how long, and a pod's token
+//!    bound to no pod (design 6.2, S45 b; [`crate::caller`]). No header and no token is read
+//!    for identity: the door sends neither `authorization` nor a cookie.
+//! 4. **Which session.** `Tenir-Session` and `Tenir-Tenant`, through
+//!    [`Ask`].
+//! 5. **Paths under `_tenir/`**, the driver's own calls (ending a session, a
+//!    scenario's suspend), are not built yet: 501, with words that say so.
+//!    They never get `ate-target-actor`. The path's segment is compared in
+//!    any case and with `%XX` decoded, as the door's own route matches it.
+//! 6. **May it call, and the actor.** [`Driver::admit`]. A session this
+//!    server found whole, in this term of the lease, is answered from memory
+//!    with no call to Substrate. Any other is looked for with
+//!    [`Driver::find_session`], and kept when found whole; a session that is
+//!    not there is opened with [`Driver::open_session`], one open at a time
+//!    for one session, so that a caller's ten requests for a new session
+//!    make one actor.
+//! 7. **The answer.** Allowed: the one request header
+//!    `ate-target-actor: <atespace>/<actor>`, and nothing else on the
+//!    request or the response. Refused: the status, the body and, for 503
+//!    of a passing condition, `Retry-After`, which [`Answer`] gives for each
+//!    typed refusal, never a redirect. An error of the driver's own is a
+//!    refusal: a task that fails or panics is 500, and a handler that panics
+//!    fails the gRPC call, which the door answers 503 (`status_on_error`).
+//!
+//! | When | Status | Body | Headers |
+//! | --- | --- | --- | --- |
+//! | Allowed | (the door passes it on) | | request: `ate-target-actor` |
+//! | Not acting | 503 | this replica does not lead | `Retry-After`, `content-type` |
+//! | Another team's route, no route, a path not under the route | 403 | why | `content-type` |
+//! | An agent the driver does not hold | 404 (503 and `Retry-After` before its first read) | why | `content-type` |
+//! | A caller refused: both keys, neither, no `sub`, not a subject, not listed, the candidate route | 403 ([`Answer::Refuse`]) | the rule | `content-type` |
+//! | No `Tenir-Session`, a header the agent does not take, a bad name | 400 ([`Answer::BadRequest`]) | why | `content-type` |
+//! | `_tenir/` | 501 | not built yet | `content-type` |
+//! | `sessions.max` | 429 ([`Answer::Full`]) | why | `content-type` |
+//! | `atOnce`: a new session of an agent whose sessions, serving and candidate, number `atOnce` | 503 ([`Answer::AtOnce`]) | why | `Retry-After` ([`AT_ONCE_RETRY_AFTER_SECONDS`]), `content-type` |
+//! | A version the file does not hold, a retiring agent | 404 ([`Answer::NotFound`]) | why | `content-type` |
+//! | A version that cannot be used | 503 ([`Answer::VersionUnusable`]) | a fixed sentence ([`Sentence`]) | `content-type` |
+//! | Substrate unreachable or busy, the lease lost, a session between two states | 503 ([`Answer::TryLater`]) | a fixed sentence ([`Sentence`]) | `Retry-After`, `content-type` |
+//! | A fault of the driver or of Substrate's answer | 500 ([`Answer::Fault`]) | a fixed sentence ([`Sentence`]) | `content-type` |
+//!
+//! A fixed sentence names the request's id, the door's `x-request-id`, and
+//! the driver's log holds the cause under the same id (design 19.5, S45 c):
+//! the cause may hold Agent Substrate's error text, which no caller reads.
+//!
+//! # Envoy's deadline
+//!
+//! The door gives up on a question after its filter's timeout, 3 s
+//! (`DRIVER_ANSWER_TIMEOUT` in the door's render), and refuses the request
+//! 503 (`status_on_error`). An open that takes longer goes on: it runs in a
+//! task of its own, which the handler only waits for, so Envoy dropping the
+//! handler drops the wait and not the open. When the open ends the session
+//! is kept as found, so the caller's retry is answered from memory. So a
+//! caller of a new session that is slow to make sees one 503 and gets the
+//! session on its retry; the design tells callers of a new session to
+//! retry on 503 (section 6.5).
+//!
+//! # What the server keeps in memory, and what bounds it
+//!
+//! - **The sessions found whole**, by actor, with the term of the lease they
+//!   were found in and when. An entry is used only in that term: a change of
+//!   leader, even back to this replica, drops them all. An entry is dropped
+//!   when this driver starts to delete its actor ([`SessionNews::Deleting`]),
+//!   when a pass's list, read after the entry was made, no longer holds the
+//!   actor ([`SessionNews::Listed`]), and all of them when the news channel
+//!   fell behind. They are bounded by the team's sessions that exist, which
+//!   a pass's list prunes to, plus those opened within one pass; past
+//!   [`KNOWN_MOST`] they are all dropped, which costs one find each.
+//! - **A session deleted by anyone but this driver** (Substrate itself, a
+//!   person with `kubectl`) is still answered from memory until the next
+//!   pass lists the team's actors without it: up to one pass, `--tick`
+//!   (30 s by default). Until then the door sends its requests to an actor
+//!   that is gone, and the router refuses them. A later slice may drop the
+//!   entry when the access log shows the router's 404 or 503 for that actor.
+//! - **The opens under way**, one lock for each session being opened:
+//!   removed when its open ends, so bounded by the opens in flight.
+//! - **The requests in flight**: see [`Door::in_flight`].
+//!   Bounded by the requests allowed within one answer limit, and by
+//!   [`IN_FLIGHT_MOST`], past which the oldest is given up. They are not
+//!   reset at a new term of the lease: a request this replica allowed in an
+//!   earlier term stays counted until its log line comes or its answer limit
+//!   and [`LOG_SLACK`] pass (up to 305 s), even if its line went to the
+//!   other replica meanwhile. That is the safe side: a session counted busy
+//!   for a while longer is suspended later, never while a request is still
+//!   being answered.
+//!
+//! # What a listed caller can cost
+//!
+//! Every question for a session this server does not hold in memory asks
+//! Substrate (a find, at least one `GetActor`), and nothing remembers a name
+//! that was not found. So a caller the agent lists can make the driver ask
+//! Substrate once for every request it sends with a new session name, an
+//! agent at `sessions.max` or `atOnce` included (each then ends in 429 or
+//! 503). The sessions it can make are bounded by `atOnce` (S44). That is bounded
+//! by the caller's own request rate; the opens it starts are bounded by the sessions' count and the client's
+//! requests in flight to Substrate. Envoy gives up a question after its
+//! 3 s and drops the find with it.
+//!
+//! # `atOnce` at run time
+//!
+//! Until the driver suspends idle sessions, no running session can make
+//! room, so [`Driver::open_session`] refuses a new session once the agent
+//! has `atOnce` sessions, serving and candidate together, with 503 and
+//! `Retry-After` (design 6.4 step 3, S44); a session that exists is answered
+//! as before. The count is the driver's, under the agent's lock (see
+//! [`Driver::open_session`]), so two opens that race for the last place make
+//! one session. When the driver already knows the agent is full, a new
+//! session is refused by [`Driver::find_session`], after its one `GetActor`,
+//! and this server starts no open for it (S46 a): a caller that sends new
+//! names to a full agent queues nothing on the agent's lock.
+//!
+//! # Not here
+//!
+//! Suspending the quietest running session for a suspended one (design 6.4
+//! step 3), `Tenir-Session-Restored` after a revert (step 4), and reverts:
+//! this server never calls [`Driver::revert`] (see `Door::logged`, where it
+//! will). The idle suspend that will read the requests in flight is a later
+//! slice too.
+
+pub mod envoy;
+pub mod tls;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use tenir_record::Name;
+use tenir_record::agent::{ANSWER_LIMIT_SECONDS, DRIVER_HEALTH_SERVICE, DriverFile};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::Instant;
+use tonic::{Request, Response, Status, Streaming};
+
+use crate::ask::{Answer, Ask, OpenError, Refusal, Route};
+use crate::caller::{DoorClaims, Issuer, TokenClaims, VerifiedCaller};
+use crate::driver::{Driver, SessionNews};
+use crate::leader::Lease;
+use envoy::access_log::access_log_service_server::{AccessLogService, AccessLogServiceServer};
+use envoy::authorization::authorization_server::{Authorization, AuthorizationServer};
+use envoy::health::health_server::{Health, HealthServer};
+use tls::Tls;
+
+/// The namespace of Envoy's dynamic metadata that holds a verified token's
+/// claims, as the door's render names it.
+pub const CLAIMS_NAMESPACE: &str = "envoy.filters.http.jwt_authn";
+/// The key of the check's context that names the route: `<team>/<agent>`, or
+/// `<team>/<agent>/_candidate`.
+pub const ROUTE_CONTEXT: &str = "route";
+/// The path segment of the candidate route.
+pub const CANDIDATE: &str = "_candidate";
+/// The path segment of the driver's own calls.
+pub const RESERVED: &str = "_tenir";
+/// The one header an allowed answer sets.
+pub const TARGET_HEADER: &str = "ate-target-actor";
+/// The headers that name a session and a tenant.
+pub const SESSION_HEADER: &str = "tenir-session";
+pub const TENANT_HEADER: &str = "tenir-tenant";
+/// The header the door makes its own request id in.
+pub const REQUEST_ID_HEADER: &str = "x-request-id";
+
+/// What a refusal of a passing condition asks the caller to wait, in
+/// seconds: about the time a new leader takes to be found by the door.
+pub const RETRY_AFTER_SECONDS: u64 = 2;
+/// What a refusal for `atOnce` asks the caller to wait, in seconds: no
+/// session makes room within seconds until idle sessions are suspended, and
+/// a pass, which sees sessions others ended, comes every 30 s by default.
+pub const AT_ONCE_RETRY_AFTER_SECONDS: u64 = 30;
+/// How often an access-log stream looks whether this replica still serves:
+/// a stream ends within this of the replica no longer serving (design 19.9
+/// asks for about 100 ms).
+pub const STREAM_LOOK: Duration = Duration::from_millis(50);
+/// How long a client has to finish its TLS handshake.
+pub const HANDSHAKE_TIME: Duration = Duration::from_secs(10);
+/// How many sessions found whole the server keeps before it drops them all.
+pub const KNOWN_MOST: usize = 100_000;
+/// How many requests in flight the server keeps before it gives up the
+/// oldest.
+pub const IN_FLIGHT_MOST: usize = 100_000;
+/// How long after a route's answer limit a request still counted in flight
+/// is given up: the time its log line takes to arrive.
+pub const LOG_SLACK: Duration = Duration::from_secs(5);
+
+/// The agents a driver serves, as the server asks for them.
+pub trait Agents: Send + Sync + 'static {
+    /// The file `agent` is served from, if the driver holds one.
+    fn agent(&self, agent: &Name) -> Option<Arc<DriverFile>>;
+    /// Whether the driver has read its agents once since it started: before
+    /// that, an agent it does not hold may be one it has not read yet.
+    fn read_once(&self) -> bool;
+}
+
+/// A fixed set of agents, for a harness and the tests.
+#[derive(Debug, Clone, Default)]
+pub struct Fixed(pub BTreeMap<Name, Arc<DriverFile>>);
+
+impl Fixed {
+    pub fn of(files: impl IntoIterator<Item = DriverFile>) -> Self {
+        Self(
+            files
+                .into_iter()
+                .map(|f| (f.agent.clone(), Arc::new(f)))
+                .collect(),
+        )
+    }
+}
+
+impl Agents for Fixed {
+    fn agent(&self, agent: &Name) -> Option<Arc<DriverFile>> {
+        self.0.get(agent).cloned()
+    }
+
+    fn read_once(&self) -> bool {
+        true
+    }
+}
+
+/// What the server has done since it started, for a harness, the tests and
+/// a log line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Questions answered.
+    pub checks: u64,
+    /// Of which allowed.
+    pub allowed: u64,
+    /// Of which answered from memory, with no call to Substrate.
+    pub from_memory: u64,
+    /// Sessions opened by this server (found by the open or made by it).
+    pub opened: u64,
+    /// Access-log lines received.
+    pub log_lines: u64,
+    /// Lines that matched no request in flight.
+    pub unmatched: u64,
+    /// Requests given up as in flight after their answer limit.
+    pub given_up: u64,
+    /// Requests in flight now.
+    pub in_flight: u64,
+    /// The most requests in flight at once since the server started.
+    pub peak_in_flight: u64,
+    /// Access-log streams ended because this replica no longer serves.
+    pub streams_ended: u64,
+    /// Health checks answered `SERVING`, and `NOT_SERVING`.
+    pub health_serving: u64,
+    pub health_not_serving: u64,
+}
+
+#[derive(Default)]
+struct Counters {
+    checks: AtomicU64,
+    allowed: AtomicU64,
+    from_memory: AtomicU64,
+    opened: AtomicU64,
+    log_lines: AtomicU64,
+    streams_ended: AtomicU64,
+    health_serving: AtomicU64,
+    health_not_serving: AtomicU64,
+}
+
+fn bump(counter: &AtomicU64) {
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The sessions this server found whole, in one term of the lease.
+#[derive(Default)]
+struct Known {
+    term: u64,
+    /// Each actor, and when it was found.
+    sessions: HashMap<String, Instant>,
+}
+
+impl Known {
+    /// The entries of `term`: those of an older term are dropped.
+    fn of(&mut self, term: u64) -> &mut Self {
+        if self.term != term {
+            self.term = term;
+            self.sessions.clear();
+        }
+        self
+    }
+
+    fn holds(&mut self, term: u64, actor: &str) -> bool {
+        self.of(term).sessions.contains_key(actor)
+    }
+
+    /// Keeps `actor`, found whole in `term` at `at`. A finding of an older
+    /// term is not kept: the other replica may have acted since.
+    fn keep(&mut self, term: u64, actor: &str, at: Instant) {
+        if term < self.term {
+            return;
+        }
+        let known = self.of(term);
+        if known.sessions.len() >= KNOWN_MOST {
+            known.sessions.clear();
+        }
+        known.sessions.insert(actor.to_owned(), at);
+    }
+
+    /// A pass of `term` listed `actors` after `since`: an entry made before
+    /// `since` whose actor the list lacks is gone.
+    fn listed(&mut self, term: u64, since: Instant, actors: &BTreeSet<String>) {
+        if term == self.term {
+            self.sessions
+                .retain(|actor, at| *at >= since || actors.contains(actor));
+        }
+    }
+}
+
+/// One request in flight.
+struct Open {
+    actor: String,
+    until: Instant,
+}
+
+/// The requests in flight, for each actor (design 6.4, 19.5): one more when
+/// a question is allowed, one fewer when its log line arrives, matched by
+/// the request id the door makes. A request whose line never comes is given
+/// up after the route's answer limit and [`LOG_SLACK`]. A line for a request
+/// this replica never allowed (another replica's, a refused request's) is
+/// counted as unmatched and changes nothing.
+#[derive(Default)]
+struct Flight {
+    open: HashMap<String, Open>,
+    /// The same requests, by when each is given up.
+    expiry: BTreeSet<(Instant, String)>,
+    /// Each actor's requests in flight, and when one last started or ended.
+    actors: HashMap<String, (usize, Instant)>,
+    unmatched: u64,
+    given_up: u64,
+    /// The most requests in flight at once.
+    peak: usize,
+}
+
+impl Flight {
+    fn start(&mut self, id: &str, actor: &str, now: Instant, limit: Duration) {
+        self.expire(now);
+        if self.open.contains_key(id) {
+            return;
+        }
+        if self.open.len() >= IN_FLIGHT_MOST
+            && let Some((_, oldest)) = self.expiry.first().cloned()
+        {
+            self.end_of(&oldest, now);
+            self.given_up += 1;
+        }
+        let until = now + limit;
+        self.open.insert(
+            id.to_owned(),
+            Open {
+                actor: actor.to_owned(),
+                until,
+            },
+        );
+        self.expiry.insert((until, id.to_owned()));
+        self.peak = self.peak.max(self.open.len());
+        let entry = self.actors.entry(actor.to_owned()).or_insert((0, now));
+        entry.0 += 1;
+        entry.1 = now;
+    }
+
+    /// The request `id` ended: false when it was not in flight here.
+    fn end_of(&mut self, id: &str, now: Instant) -> bool {
+        let Some(open) = self.open.remove(id) else {
+            return false;
+        };
+        self.expiry.remove(&(open.until, id.to_owned()));
+        if let Some(entry) = self.actors.get_mut(&open.actor) {
+            entry.0 = entry.0.saturating_sub(1);
+            entry.1 = now;
+        }
+        true
+    }
+
+    fn end(&mut self, id: &str, now: Instant) {
+        if !self.end_of(id, now) {
+            self.unmatched += 1;
+        }
+        self.expire(now);
+    }
+
+    /// Gives up the requests whose answer limit has passed.
+    fn expire(&mut self, now: Instant) {
+        while let Some((until, id)) = self.expiry.first().cloned() {
+            if until > now {
+                break;
+            }
+            self.end_of(&id, now);
+            self.given_up += 1;
+        }
+    }
+
+    /// A pass listed `actors`: an actor with nothing in flight that the
+    /// list lacks is forgotten.
+    fn listed(&mut self, actors: &BTreeSet<String>) {
+        self.actors
+            .retain(|actor, (open, _)| *open > 0 || actors.contains(actor));
+    }
+}
+
+/// A refusal, as the door gets it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub status: u16,
+    pub body: String,
+    /// `Retry-After`, in seconds.
+    pub retry_after: Option<u64>,
+    /// For a refusal that says a fixed sentence ([`Sentence`]): the cause,
+    /// which goes to the driver's log with the request's id and never to
+    /// the caller.
+    pub cause: Option<(Sentence, String)>,
+}
+
+/// The kinds of refusal whose words are a fixed sentence, not their cause
+/// (design 19.5, register S45 c): a cause may hold Agent Substrate's error
+/// text, a holder's pod name or a panic's message, which no caller reads.
+/// The caller gets the sentence, with the request's id when the door gave
+/// one; the driver's log gets the cause, with the same id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sentence {
+    /// A fault of the driver or of Substrate's answer: 500.
+    Fault,
+    /// A passing condition: 503 with `Retry-After`.
+    Later,
+    /// A version that cannot be used: 503 without `Retry-After`; its owner
+    /// reads why in the agent's `VersionUnusable` Event.
+    VersionUnusable,
+}
+
+impl Sentence {
+    /// What the caller reads, for `team`'s driver and the request `id`.
+    pub fn sentence(self, team: &str, id: &str) -> String {
+        let id = if id.is_empty() {
+            "; the driver's log has the cause".to_owned()
+        } else {
+            format!("; the driver's log has the cause under the request id {id}")
+        };
+        match self {
+            Sentence::Fault => format!("{team}'s session driver could not answer this request{id}"),
+            Sentence::Later => {
+                format!("{team}'s session driver cannot answer now: try again later{id}")
+            }
+            Sentence::VersionUnusable => format!(
+                "the version this agent gives new sessions cannot be used now, and its owner sees why in the agent's events{id}"
+            ),
+        }
+    }
+}
+
+impl Refused {
+    fn new(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: body.into(),
+            retry_after: None,
+            cause: None,
+        }
+    }
+
+    fn later(body: impl Into<String>) -> Self {
+        Self {
+            status: 503,
+            body: body.into(),
+            retry_after: Some(RETRY_AFTER_SECONDS),
+            cause: None,
+        }
+    }
+
+    /// A refusal of `kind` for `cause`: its words are written when the
+    /// request's id is known ([`Door::decide`]).
+    fn fixed(kind: Sentence, cause: String) -> Self {
+        let (status, retry_after) = match kind {
+            Sentence::Fault => (500, None),
+            Sentence::Later => (503, Some(RETRY_AFTER_SECONDS)),
+            Sentence::VersionUnusable => (503, None),
+        };
+        Self {
+            status,
+            body: String::new(),
+            retry_after,
+            cause: Some((kind, cause)),
+        }
+    }
+
+    /// The refusal of a typed failure: its [`Answer`]'s status, its words or
+    /// a fixed sentence, and `Retry-After` for a passing condition and for
+    /// `atOnce` alone.
+    fn of(e: &OpenError) -> Self {
+        let answer = e.answer();
+        let sentence = match answer {
+            Answer::Fault => Some(Sentence::Fault),
+            Answer::TryLater => Some(Sentence::Later),
+            Answer::VersionUnusable => Some(Sentence::VersionUnusable),
+            _ => None,
+        };
+        if let Some(kind) = sentence {
+            return Self::fixed(kind, e.to_string());
+        }
+        let mut refused = Self::new(answer.status(), e.to_string());
+        if answer == Answer::AtOnce {
+            refused.retry_after = Some(AT_ONCE_RETRY_AFTER_SECONDS);
+        }
+        refused
+    }
+}
+
+impl From<Refusal> for Refused {
+    fn from(r: Refusal) -> Self {
+        Self::of(&OpenError::Refused(r))
+    }
+}
+
+impl From<OpenError> for Refused {
+    fn from(e: OpenError) -> Self {
+        Self::of(&e)
+    }
+}
+
+/// The answer the server decided on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// Allowed, to this actor of the team's atespace.
+    Allowed {
+        actor: String,
+    },
+    Refused(Refused),
+}
+
+/// The server on the driver's port. Clones share everything.
+pub struct Door<L> {
+    inner: Arc<Inner<L>>,
+}
+
+impl<L> Clone for Door<L> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+struct Inner<L> {
+    driver: Arc<Driver<L>>,
+    agents: Arc<dyn Agents>,
+    known: Mutex<Known>,
+    /// One lock for each session being opened, by actor.
+    opening: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    flight: Mutex<Flight>,
+    counters: Counters,
+    /// The task that hears the driver's news.
+    news: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl<L> Drop for Inner<L> {
+    fn drop(&mut self) {
+        if let Some(task) = self
+            .news
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What a question names, before the caller is read.
+struct Question<'a> {
+    agent: Name,
+    route: Route,
+    reserved: bool,
+    headers: &'a HashMap<String, String>,
+    request_id: &'a str,
+}
+
+/// The request's id: the one the door makes in `x-request-id`, else Envoy's
+/// own, else empty.
+fn request_id_in(http: &envoy::HttpRequest) -> &str {
+    http.headers
+        .get(REQUEST_ID_HEADER)
+        .map(String::as_str)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(http.id.as_str())
+}
+
+/// [`request_id_in`] the question's request, if it carries one.
+fn request_id_of(request: &envoy::CheckRequest) -> &str {
+    request
+        .attributes
+        .as_ref()
+        .and_then(|a| a.request.as_ref())
+        .and_then(|r| r.http.as_ref())
+        .map_or("", request_id_in)
+}
+
+/// `text` with each `%XX` decoded, where `XX` is hexadecimal.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                char::from(bytes[i + 1]).to_digit(16),
+                char::from(bytes[i + 2]).to_digit(16),
+            )
+        {
+            out.push(u8::try_from(h * 16 + l).unwrap_or(b'%'));
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether `segment`, a path segment, is `_tenir` in any spelling the door's
+/// route matches: any case, any character `%XX`-encoded.
+pub fn is_reserved(segment: &str) -> bool {
+    percent_decoded(segment).eq_ignore_ascii_case(RESERVED)
+}
+
+/// The claims the driver reads of one issuer's token, from the door's
+/// metadata: `Ok(None)` when the door handed over no claims under `issuer`'s
+/// key, a refusal when it handed over claims with no `sub`. Envoy hands the
+/// token's payload over whole, its numbers as doubles: `iat` and `exp` are
+/// read when they are whole numbers, and `kubernetes.io.pod` when it names a
+/// pod by a `name` and a `uid` ([`TokenClaims`]).
+fn token_of(
+    claims: Option<&prost_types::Struct>,
+    issuer: Issuer,
+) -> Result<Option<TokenClaims<'_>>, Refusal> {
+    use prost_types::value::Kind;
+    let Some(value) = claims.and_then(|c| c.fields.get(issuer.key())) else {
+        return Ok(None);
+    };
+    let Some(Kind::StructValue(fields)) = &value.kind else {
+        return Err(Refusal::NoSubject { issuer });
+    };
+    fn get<'s>(s: &'s prost_types::Struct, key: &str) -> Option<&'s Kind> {
+        s.fields.get(key).and_then(|v| v.kind.as_ref())
+    }
+    fn text<'s>(s: &'s prost_types::Struct, key: &str) -> Option<&'s str> {
+        match get(s, key) {
+            Some(Kind::StringValue(t)) if !t.is_empty() => Some(t.as_str()),
+            _ => None,
+        }
+    }
+    let time = |key| match get(fields, key) {
+        Some(Kind::NumberValue(n)) if n.is_finite() && n.fract() == 0.0 && n.abs() < 1e15 =>
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            Some(*n as i64)
+        }
+        _ => None,
+    };
+    let sub = text(fields, "sub").ok_or(Refusal::NoSubject { issuer })?;
+    let pod_bound = match get(fields, "kubernetes.io") {
+        Some(Kind::StructValue(k8s)) => match get(k8s, "pod") {
+            Some(Kind::StructValue(pod)) => {
+                text(pod, "name").is_some() && text(pod, "uid").is_some()
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    Ok(Some(TokenClaims {
+        sub,
+        iat: time("iat"),
+        exp: time("exp"),
+        pod_bound,
+    }))
+}
+
+impl<L: Lease> Door<L> {
+    /// The server of `driver`, for the agents `agents` holds. It hears the
+    /// driver's news about its sessions from now on, in a task of the
+    /// current runtime.
+    pub fn new(driver: Arc<Driver<L>>, agents: Arc<dyn Agents>) -> Self {
+        let mut news = driver.news();
+        let inner = Arc::new(Inner {
+            driver,
+            agents,
+            known: Mutex::new(Known::default()),
+            opening: Mutex::new(HashMap::new()),
+            flight: Mutex::new(Flight::default()),
+            counters: Counters::default(),
+            news: Mutex::new(None),
+        });
+        let weak: Weak<Inner<L>> = Arc::downgrade(&inner);
+        let task = tokio::spawn(async move {
+            loop {
+                let heard = news.recv().await;
+                let Some(inner) = weak.upgrade() else { return };
+                match heard {
+                    Ok(SessionNews::Deleting { actor }) => {
+                        lock(&inner.known).sessions.remove(&actor);
+                    }
+                    Ok(SessionNews::Listed {
+                        term,
+                        since,
+                        actors,
+                    }) => {
+                        lock(&inner.known).listed(term, since, &actors);
+                        lock(&inner.flight).listed(&actors);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        lock(&inner.known).sessions.clear();
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
+        *lock(&inner.news) = Some(task);
+        Self { inner }
+    }
+
+    fn driver(&self) -> &Driver<L> {
+        &self.inner.driver
+    }
+
+    fn acting(&self) -> bool {
+        self.driver().leadership().acting()
+    }
+
+    /// What the server has done since it started.
+    pub fn stats(&self) -> Stats {
+        let c = &self.inner.counters;
+        let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let flight = lock(&self.inner.flight);
+        Stats {
+            checks: get(&c.checks),
+            allowed: get(&c.allowed),
+            from_memory: get(&c.from_memory),
+            opened: get(&c.opened),
+            log_lines: get(&c.log_lines),
+            unmatched: flight.unmatched,
+            given_up: flight.given_up,
+            in_flight: u64::try_from(flight.open.len()).unwrap_or(u64::MAX),
+            peak_in_flight: u64::try_from(flight.peak).unwrap_or(u64::MAX),
+            streams_ended: get(&c.streams_ended),
+            health_serving: get(&c.health_serving),
+            health_not_serving: get(&c.health_not_serving),
+        }
+    }
+
+    /// The requests in flight to `actor` now, for the slices that will act
+    /// on them (the idle suspend). Nothing acts on it here. A new term of
+    /// the lease does not reset them (the module's "What the server keeps in
+    /// memory"): the count errs on the busy side.
+    pub fn in_flight(&self, actor: &str) -> usize {
+        let mut flight = lock(&self.inner.flight);
+        flight.expire(Instant::now());
+        flight.actors.get(actor).map_or(0, |(n, _)| *n)
+    }
+
+    /// Since when `actor` has had no request in flight: `None` while it has
+    /// one. A replica that took the lease treats every session as having
+    /// had a request when its term began (design section 7, the last row of
+    /// the first table), since the requests the previous leader let through
+    /// may still be in flight: so the answer is never earlier than that.
+    pub fn quiet_since(&self, actor: &str) -> Option<Instant> {
+        let mut flight = lock(&self.inner.flight);
+        flight.expire(Instant::now());
+        let term = self.driver().leadership().term_since();
+        match flight.actors.get(actor) {
+            Some((n, _)) if *n > 0 => None,
+            Some((_, last)) => Some(term.map_or(*last, |t| t.max(*last))),
+            None => Some(term.unwrap_or_else(Instant::now)),
+        }
+    }
+
+    /// How many sessions are being opened now: their locks are kept until
+    /// their opens end.
+    pub fn opening(&self) -> usize {
+        lock(&self.inner.opening).len()
+    }
+
+    /// Whether this server answers `actor` from memory now.
+    pub fn knows(&self, actor: &str) -> bool {
+        let term = self.driver().leadership().term();
+        lock(&self.inner.known).holds(term, actor)
+    }
+
+    /// The question's route, agent and path, or why it is refused.
+    fn read_route<'a>(
+        &self,
+        http: &'a envoy::HttpRequest,
+        context: &HashMap<String, String>,
+    ) -> Result<Question<'a>, Refused> {
+        let team = self.driver().atespace();
+        let mark = context.get(ROUTE_CONTEXT).map(String::as_str).unwrap_or("");
+        let mut parts = mark.split('/');
+        let (route_team, agent, candidate) =
+            match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (Some(t), Some(a), None, None) => (t, a, false),
+                (Some(t), Some(a), Some(CANDIDATE), None) => (t, a, true),
+                _ => {
+                    return Err(Refused::new(
+                        403,
+                        format!("the door named no route of {team}'s agents ({mark:?})"),
+                    ));
+                }
+            };
+        if route_team != team {
+            return Err(Refused::new(
+                403,
+                format!("this is {team}'s session driver, and the route is {route_team}'s"),
+            ));
+        }
+        let agent = Name::new(agent).map_err(|_| {
+            Refused::new(403, format!("the door named no agent of {team} ({mark:?})"))
+        })?;
+        let path = http.path.split(['?', '#']).next().unwrap_or("");
+        let prefix = format!("/{team}/{agent}/");
+        let rest = path.strip_prefix(&prefix).ok_or_else(|| {
+            Refused::new(
+                403,
+                format!("the path is not under the route {team}/{agent}"),
+            )
+        })?;
+        let (route, rest) = if candidate {
+            let rest = rest.strip_prefix(&format!("{CANDIDATE}/")).ok_or_else(|| {
+                Refused::new(
+                    403,
+                    format!("the path is not under the candidate route of {team}/{agent}"),
+                )
+            })?;
+            let (version, rest) = rest.split_once('/').unwrap_or((rest, ""));
+            let version = Name::new(version)
+                .map_err(|_| Refused::new(404, format!("{agent} has no version {version:?}")))?;
+            (Route::Candidate(version), rest)
+        } else {
+            (Route::Serving, rest)
+        };
+        let first = rest.split('/').next().unwrap_or("");
+        let request_id = request_id_in(http);
+        Ok(Question {
+            agent,
+            route,
+            reserved: is_reserved(first),
+            headers: &http.headers,
+            request_id,
+        })
+    }
+
+    /// The answer to one question (the module's order). A refusal of a
+    /// [`Sentence`] kind gets its sentence here, and its cause goes to the
+    /// driver's log, both with the request's id.
+    pub async fn decide(&self, request: &envoy::CheckRequest) -> Decision {
+        match self.decision(request).await {
+            Ok(actor) => Decision::Allowed { actor },
+            Err(mut refused) => {
+                if let Some((kind, cause)) = &refused.cause {
+                    let id = request_id_of(request);
+                    let team = self.driver().atespace();
+                    eprintln!(
+                        "tenir session-driver: refused request {} {}: {cause}",
+                        if id.is_empty() { "(no id)" } else { id },
+                        refused.status
+                    );
+                    refused.body = kind.sentence(team, id);
+                }
+                Decision::Refused(refused)
+            }
+        }
+    }
+
+    async fn decision(&self, request: &envoy::CheckRequest) -> Result<String, Refused> {
+        let team = self.driver().atespace().to_owned();
+        let not_acting = || {
+            Refused::later(format!(
+                "this replica of {team}'s session driver does not lead now: try again"
+            ))
+        };
+        if !self.acting() {
+            return Err(not_acting());
+        }
+        let attributes = request.attributes.as_ref();
+        let Some(http) = attributes
+            .and_then(|a| a.request.as_ref())
+            .and_then(|r| r.http.as_ref())
+        else {
+            return Err(Refused::new(
+                500,
+                "the door's question carries no HTTP request",
+            ));
+        };
+        let empty = HashMap::new();
+        let context = attributes.map_or(&empty, |a| &a.context_extensions);
+        let question = self.read_route(http, context)?;
+        let Some(file) = self.inner.agents.agent(&question.agent) else {
+            return Err(if self.inner.agents.read_once() {
+                Refused::new(
+                    404,
+                    format!("{team}'s session driver serves no agent {}", question.agent),
+                )
+            } else {
+                Refused::later(format!(
+                    "{team}'s session driver has not read its agents yet: try again"
+                ))
+            });
+        };
+        // Who asks: the door's verified claims, and nothing else.
+        let claims = attributes
+            .and_then(|a| a.metadata_context.as_ref())
+            .and_then(|m| m.filter_metadata.get(CLAIMS_NAMESPACE));
+        let caller = VerifiedCaller::from_door(DoorClaims {
+            pod: token_of(claims, Issuer::ApiServer)?,
+            actor: token_of(claims, Issuer::Substrate)?,
+        })?;
+        let ask = Ask {
+            caller: &caller,
+            route: &question.route,
+            session: question.headers.get(SESSION_HEADER).map(String::as_str),
+            tenant: question.headers.get(TENANT_HEADER).map(String::as_str),
+        };
+        if question.reserved {
+            return Err(Refused::new(
+                501,
+                format!(
+                    "{team}'s session driver does not answer {RESERVED}/ calls yet: ending a session and a scenario's suspend come in a later release"
+                ),
+            ));
+        }
+        let admitted = self.driver().admit(&file, &ask)?;
+        let actor = admitted.actor;
+        let term = self.driver().leadership().term();
+        if lock(&self.inner.known).holds(term, &actor) {
+            bump(&self.inner.counters.from_memory);
+        } else {
+            match self.driver().find_session(&file, &ask).await? {
+                Some(_whole) => {
+                    lock(&self.inner.known).keep(term, &actor, Instant::now());
+                }
+                None => {
+                    self.open(&file, &caller, &question.route, &ask, &actor, term)
+                        .await?
+                }
+            }
+        }
+        // Anything above may have waited: a replica that stopped acting
+        // meanwhile refuses.
+        if !self.acting() {
+            return Err(not_acting());
+        }
+        let limit = Duration::from_secs(match file.settings.answer_within.seconds() {
+            0 => ANSWER_LIMIT_SECONDS,
+            s => s.min(ANSWER_LIMIT_SECONDS),
+        }) + LOG_SLACK;
+        if !question.request_id.is_empty() {
+            lock(&self.inner.flight).start(question.request_id, &actor, Instant::now(), limit);
+        }
+        Ok(actor)
+    }
+
+    /// Opens the session `actor`, one open at a time for one session, in a
+    /// task of its own, so that Envoy giving up on the question does not stop
+    /// the open (the module's "Envoy's deadline").
+    async fn open(
+        &self,
+        file: &Arc<DriverFile>,
+        caller: &VerifiedCaller,
+        route: &Route,
+        ask: &Ask<'_>,
+        actor: &str,
+        term: u64,
+    ) -> Result<(), Refused> {
+        let gate = lock(&self.inner.opening)
+            .entry(actor.to_owned())
+            .or_default()
+            .clone();
+        let door = self.clone();
+        let file = file.clone();
+        let caller = caller.clone();
+        let route = route.clone();
+        let session = ask.session.map(str::to_owned);
+        let tenant = ask.tenant.map(str::to_owned);
+        let actor = actor.to_owned();
+        let task = tokio::spawn(async move {
+            let opened = {
+                let _held = gate.lock().await;
+                if lock(&door.inner.known).holds(term, &actor) {
+                    Ok(())
+                } else {
+                    let ask = Ask {
+                        caller: &caller,
+                        route: &route,
+                        session: session.as_deref(),
+                        tenant: tenant.as_deref(),
+                    };
+                    match door.driver().open_session(&file, &ask).await {
+                        Ok(_) => {
+                            bump(&door.inner.counters.opened);
+                            lock(&door.inner.known).keep(term, &actor, Instant::now());
+                            Ok(())
+                        }
+                        Err(e) => Err(Refused::from(e)),
+                    }
+                }
+            };
+            // The lock goes once nobody else holds or waits for it: the
+            // map's is then the one clone left.
+            drop(gate);
+            let mut opening = lock(&door.inner.opening);
+            if opening
+                .get(&actor)
+                .is_some_and(|g| Arc::strong_count(g) == 1)
+            {
+                opening.remove(&actor);
+            }
+            opened
+        });
+        match task.await {
+            Ok(opened) => opened,
+            Err(e) => Err(Refused::fixed(
+                Sentence::Fault,
+                format!("opening the session failed: {e}"),
+            )),
+        }
+    }
+
+    /// The answer to the door, as Envoy's message.
+    fn answer(&self, decision: Decision) -> envoy::CheckResponse {
+        use envoy::{
+            CheckResponse, DeniedHttpResponse, HeaderValue, HeaderValueOption, HttpResponse,
+            HttpStatus, OVERWRITE_IF_EXISTS_OR_ADD, OkHttpResponse, RPC_OK, RPC_PERMISSION_DENIED,
+            RpcStatus,
+        };
+        let header = |key: &str, value: String| HeaderValueOption {
+            header: Some(HeaderValue {
+                key: key.to_owned(),
+                value,
+            }),
+            append_action: OVERWRITE_IF_EXISTS_OR_ADD,
+        };
+        match decision {
+            Decision::Allowed { actor } => CheckResponse {
+                status: Some(RpcStatus {
+                    code: RPC_OK,
+                    message: String::new(),
+                }),
+                http_response: Some(HttpResponse::OkResponse(OkHttpResponse {
+                    headers: vec![header(
+                        TARGET_HEADER,
+                        format!("{}/{actor}", self.driver().atespace()),
+                    )],
+                })),
+            },
+            Decision::Refused(refused) => {
+                let mut headers = vec![header(
+                    "content-type",
+                    "text/plain; charset=utf-8".to_owned(),
+                )];
+                if let Some(seconds) = refused.retry_after {
+                    headers.push(header("retry-after", seconds.to_string()));
+                }
+                CheckResponse {
+                    status: Some(RpcStatus {
+                        code: RPC_PERMISSION_DENIED,
+                        message: refused.body.clone(),
+                    }),
+                    http_response: Some(HttpResponse::DeniedResponse(DeniedHttpResponse {
+                        status: Some(HttpStatus {
+                            code: i32::from(refused.status),
+                        }),
+                        headers,
+                        body: format!("{}\n", refused.body),
+                    })),
+                }
+            }
+        }
+    }
+
+    /// Takes one access-log message: each line ends its request in flight.
+    fn logged(&self, message: &envoy::StreamAccessLogsMessage) {
+        let Some(logs) = &message.http_logs else {
+            return;
+        };
+        let now = Instant::now();
+        let mut flight = lock(&self.inner.flight);
+        for entry in &logs.log_entry {
+            bump(&self.inner.counters.log_lines);
+            let id = entry.request.as_ref().map_or("", |r| r.request_id.as_str());
+            if id.is_empty() {
+                flight.unmatched += 1;
+            } else {
+                flight.end(id, now);
+            }
+            // Here a later slice reverts a session whose line is
+            // `503 … connection termination` from an actor Substrate still
+            // calls running (design section 7, C4). This server never calls
+            // `Driver::revert`. When it does, it holds the three rules of
+            // register S40 (d):
+            //
+            // 1. It never asks a revert again for a connection termination
+            //    whose first ask came back `Reverted::Suspending` or
+            //    `Reverted::Later`.
+            // 2. The door's report carries the time of the 503, and the
+            //    guard (`Driver::suspending`) compares that time, not when
+            //    the revert is asked: after a change of leader, a
+            //    minutes-long synchronous suspend by the old leader and a
+            //    late repeat of the revert, the new leader must not revert a
+            //    healthy session and lose the work since its resume.
+            // 3. A suspend and a revert of one session are serialised.
+        }
+    }
+
+    /// Serves the three services on `listener`, with `tls` read again every
+    /// [`tls::RELOAD_EVERY`], until `stop` ends. A connection that comes
+    /// before the files could be read once is closed; the files are tried
+    /// again on that schedule, and each failure is said once.
+    ///
+    /// The tasks that accept connections and read the files again end with
+    /// this future, however it ends: when `stop` ends, when the server
+    /// fails, and when the task it runs in is aborted or dropped (S41 g).
+    /// The listener goes with them, so a port whose server is gone refuses
+    /// connections instead of finishing handshakes that nobody serves.
+    pub async fn serve(
+        self,
+        listener: TcpListener,
+        tls: Arc<Tls>,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), tonic::transport::Error> {
+        let reload = {
+            let tls = tls.clone();
+            tokio::spawn(async move {
+                let mut said = String::new();
+                loop {
+                    match tls.reload() {
+                        Ok(true) => {
+                            said.clear();
+                            eprintln!(
+                                "tenir session-driver: serving the door with {}",
+                                tls.files().bundle.display()
+                            );
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            let line = e.to_string();
+                            if line != said {
+                                eprintln!("tenir session-driver: the door's port: {line}");
+                                said = line;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(tls::RELOAD_EVERY).await;
+                }
+            })
+        };
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Conn>(64);
+        let accept = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                let Some(config) = tls.config() else { continue };
+                let sender = sender.clone();
+                tokio::spawn(async move {
+                    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+                    if let Ok(Ok(stream)) =
+                        tokio::time::timeout(HANDSHAKE_TIME, acceptor.accept(socket)).await
+                    {
+                        let _ = sender.send(Conn(stream)).await;
+                    }
+                });
+            }
+        });
+        let _tasks = Aborted([reload.abort_handle(), accept.abort_handle()]);
+        let incoming = futures::stream::unfold(receiver, |mut receiver| async move {
+            receiver
+                .recv()
+                .await
+                .map(|conn| (Ok::<_, io::Error>(conn), receiver))
+        });
+        tonic::transport::Server::builder()
+            .add_service(AuthorizationServer::new(self.clone()))
+            .add_service(AccessLogServiceServer::new(self.clone()))
+            .add_service(HealthServer::new(self))
+            .serve_with_incoming_shutdown(incoming, stop)
+            .await
+    }
+}
+
+/// Tasks aborted when this is dropped, as the future that holds it is.
+struct Aborted<const N: usize>([tokio::task::AbortHandle; N]);
+
+impl<const N: usize> Drop for Aborted<N> {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl<L: Lease> Authorization for Door<L> {
+    async fn check(
+        &self,
+        request: Request<envoy::CheckRequest>,
+    ) -> Result<Response<envoy::CheckResponse>, Status> {
+        bump(&self.inner.counters.checks);
+        let decision = self.decide(request.get_ref()).await;
+        if matches!(decision, Decision::Allowed { .. }) {
+            bump(&self.inner.counters.allowed);
+        }
+        Ok(Response::new(self.answer(decision)))
+    }
+}
+
+#[tonic::async_trait]
+impl<L: Lease> AccessLogService for Door<L> {
+    /// Taken only while this replica serves, and ended within
+    /// [`STREAM_LOOK`] of its no longer serving: Envoy keeps a stream on the
+    /// replica it opened it on, and opens the next on the leader (design
+    /// 19.9).
+    async fn stream_access_logs(
+        &self,
+        request: Request<Streaming<envoy::StreamAccessLogsMessage>>,
+    ) -> Result<Response<envoy::StreamAccessLogsResponse>, Status> {
+        let leadership = self.driver().leadership().clone();
+        let not_serving = || {
+            Status::unavailable(format!(
+                "this replica of {}'s session driver does not lead",
+                self.driver().atespace()
+            ))
+        };
+        if !leadership.serving() {
+            return Err(not_serving());
+        }
+        let mut stream = request.into_inner();
+        let mut look = tokio::time::interval(STREAM_LOOK);
+        look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                message = stream.message() => match message {
+                    Ok(Some(message)) => self.logged(&message),
+                    Ok(None) => return Ok(Response::new(envoy::StreamAccessLogsResponse {})),
+                    Err(status) => return Err(status),
+                },
+                _ = look.tick() => {
+                    if !leadership.serving() {
+                        bump(&self.inner.counters.streams_ended);
+                        return Err(not_serving());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl<L: Lease> Health for Door<L> {
+    /// `SERVING` exactly when [`crate::Leadership::serving`] is true at the
+    /// moment of asking, `NOT_SERVING` at every other time; any other
+    /// service is unknown (`NOT_FOUND`). It takes no lock that an open holds.
+    async fn check(
+        &self,
+        request: Request<envoy::HealthCheckRequest>,
+    ) -> Result<Response<envoy::HealthCheckResponse>, Status> {
+        let service = &request.get_ref().service;
+        if service != DRIVER_HEALTH_SERVICE {
+            return Err(Status::not_found(format!("no service {service:?}")));
+        }
+        let status = if self.driver().leadership().serving() {
+            bump(&self.inner.counters.health_serving);
+            envoy::SERVING
+        } else {
+            bump(&self.inner.counters.health_not_serving);
+            envoy::NOT_SERVING
+        };
+        Ok(Response::new(envoy::HealthCheckResponse { status }))
+    }
+}
+
+/// A connection whose TLS handshake is done.
+struct Conn(tokio_rustls::server::TlsStream<TcpStream>);
+
+impl tonic::transport::server::Connected for Conn {
+    type ConnectInfo = ();
+
+    fn connect_info(&self) -> Self::ConnectInfo {}
+}
+
+impl AsyncRead for Conn {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Conn {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+}

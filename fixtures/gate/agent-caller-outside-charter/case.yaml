@@ -1,0 +1,11 @@
+# A pod of the billing namespace, which the charter does not let call growth's agents: the change is
+# of the class reach, and goes to ops.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - change: workload growth/digest-bot declared
+    outcome: needs
+    from: [ops]
+    why: "callers beyond what the charter lets call growth's agents: pod:billing/web"

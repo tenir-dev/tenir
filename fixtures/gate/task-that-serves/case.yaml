@@ -1,0 +1,7 @@
+# A task with serve and keep: they are an agent's.
+base: agents
+author: carol
+approvals: []
+passes: false
+errors: ["only an agent serves", "only an agent keeps files"]
+expect: []

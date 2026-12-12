@@ -4,9 +4,12 @@
 //! The renderer: one pure function from the record's sources and the packs to
 //! the generated tree. The same record and packs give the same bytes.
 
+pub mod agent;
 pub mod argo;
+pub mod door;
 mod patch;
 mod rebuild;
+pub mod session_driver;
 mod system;
 mod waiting;
 mod workload;
@@ -21,7 +24,7 @@ use tenir_record::{Name, RecordPath, Snapshot};
 use crate::Index;
 
 pub use argo::ArgoCd;
-pub use workload::{CREDENTIAL_LABEL, TEMPLATE_PATH, TaskTemplate, runs_namespace};
+pub use workload::{CREDENTIAL_LABEL, TEMPLATE_PATH, TaskTemplate, runs_namespace, version_name};
 
 /// The generated files of one cluster, by path.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -229,6 +232,7 @@ fn rendered(
         webhooks,
         slack: charter.is_some_and(|c| c.slack.is_some()),
         console: charter.and_then(|c| c.console.clone()),
+        door: door::config_of(platform, packs),
         registry: charter
             .and_then(|c| c.registry.clone())
             .or_else(|| bootstrap.cloned()),

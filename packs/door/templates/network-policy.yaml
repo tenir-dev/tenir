@@ -1,0 +1,35 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{#- Who may reach the door: the pods of the namespaces that the agents' callers
+    run in, and Agent Substrate's egress gateway, where the calls of Tenir's
+    tasks and agents come from. The session drivers say which caller may reach
+    which agent; this keeps the door from pods that no agent names. With no
+    agent, the policy admits nobody to the door itself. The keeper's
+    namespace, and no other, reaches the door's status listener. -#}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: door
+  namespace: tenir-door
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: door
+  policyTypes: [Ingress]
+  ingress:
+{%- if door.callers %}
+    - from:
+{%- for namespace in door.callers %}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ namespace }}
+{%- endfor %}
+      ports:
+        - { protocol: TCP, port: 8443 }
+{%- endif %}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ door.keeper }}
+      ports:
+        - { protocol: TCP, port: 8090 }

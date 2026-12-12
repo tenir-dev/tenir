@@ -223,6 +223,55 @@ pub fn platform_room<'a>(
     pool: Option<&PoolSize>,
     observed: &Observations,
 ) -> Finding {
+    let pool = match pool {
+        Some(size) => Pool::Charter(size),
+        None => Pool::Least,
+    };
+    summed(packs, there, pool, &[], observed)
+}
+
+/// The same sum for a plan, before its build opens: the rooms of the packs
+/// it installs, the worker pool as the plan sizes it, and `beside`, the
+/// pods it installs that no pack's `room` counts: the door's, and a session
+/// driver's for each team with an accepted agent
+/// ([`crate::sizing::agents_parts`]).
+pub fn planned_room<'a>(
+    packs: impl IntoIterator<Item = &'a Pack>,
+    there: &[&str],
+    pool: &PoolSize,
+    beside: &[Part],
+    observed: &Observations,
+) -> Finding {
+    summed(packs, there, Pool::Planned(pool), beside, observed)
+}
+
+/// Pods that the platform runs beside the packs' rooms and the worker
+/// pool, with what they request in all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    /// What they are, as the reason names them: `the door's 2 pods`.
+    pub what: String,
+    pub cpu_millis: u128,
+    pub memory_bytes: u128,
+}
+
+/// Where the worker pool that the room counts comes from.
+enum Pool<'p> {
+    /// From the charter's allocations, before any workload is accepted.
+    Charter(&'p PoolSize),
+    /// As a plan sizes it.
+    Planned(&'p PoolSize),
+    /// At its least, one worker for AX's canary.
+    Least,
+}
+
+fn summed<'a>(
+    packs: impl IntoIterator<Item = &'a Pack>,
+    there: &[&str],
+    pool: Pool<'_>,
+    beside: &[Part],
+    observed: &Observations,
+) -> Finding {
     let mut cpu_millis = 0;
     let mut memory_bytes = 0;
     let mut parts = Vec::new();
@@ -230,7 +279,10 @@ pub fn platform_room<'a>(
     let mut left_out = Vec::new();
     for pack in packs {
         for requirement in &pack.requires {
-            let Check::Room { cpu: c, memory: m } = &requirement.check else {
+            let Check::Room {
+                cpu: c, memory: m, ..
+            } = &requirement.check
+            else {
                 continue;
             };
             if there.contains(&pack.name.as_str()) {
@@ -247,7 +299,10 @@ pub fn platform_room<'a>(
         }
     }
     let least = worker_pool([]);
-    let size = pool.unwrap_or(&least);
+    let size = match pool {
+        Pool::Charter(size) | Pool::Planned(size) => size,
+        Pool::Least => &least,
+    };
     let workers = u128::from(size.replicas);
     let (worker_cpu, worker_memory) = (size.cpu.millis(), size.memory.millis() / 1000);
     cpu_millis += workers * worker_cpu;
@@ -257,16 +312,32 @@ pub fn platform_room<'a>(
         cpu(workers * worker_cpu),
         memory(workers * worker_memory)
     );
-    parts.push(match pool {
-        Some(_) => format!(
-            "{spent} for the worker pool, {} worker{} of {} and {}, as the charter's allocations size it",
+    let workers = |by: &str| {
+        format!(
+            "{spent} for the worker pool, {} worker{} of {} and {}, as {by}",
             size.replicas,
             if size.replicas == 1 { "" } else { "s" },
             cpu(worker_cpu),
             memory(worker_memory)
-        ),
-        None => format!("{spent} for the worker pool at its least, one worker for AX's canary"),
+        )
+    };
+    parts.push(match pool {
+        Pool::Charter(_) => workers("the charter's allocations size it"),
+        Pool::Planned(_) => workers("the plan sizes it"),
+        Pool::Least => {
+            format!("{spent} for the worker pool at its least, one worker for AX's canary")
+        }
     });
+    for part in beside {
+        cpu_millis += part.cpu_millis;
+        memory_bytes += part.memory_bytes;
+        parts.push(format!(
+            "{} and {} for {}",
+            cpu(part.cpu_millis),
+            memory(part.memory_bytes),
+            part.what
+        ));
+    }
     if !sources.contains(&PLATFORM_SOURCE) {
         sources.push(PLATFORM_SOURCE);
     }
@@ -282,7 +353,14 @@ pub fn platform_room<'a>(
         listed_parts(&parts)
     );
     let (status, mut reason) = room(cpu_millis, memory_bytes, &needs, observed);
-    if pool.is_none() {
+    if size.estimated {
+        reason.push_str(
+            ". The charter lets agents run, so the worker count is an estimate from the \
+             charter's atOnce: the planner counts each accepted agent's own atOnce, so \
+             agents with many small sessions need more workers",
+        );
+    }
+    if matches!(pool, Pool::Least) {
         reason.push_str(
             ". The charter's allocations add a worker for each run they allow at once: \
              give the charter with --charter to count them",
@@ -339,7 +417,9 @@ fn judge(check: &Check, claim: Option<&Claim>, observed: &Observations) -> (Stat
                 .to_owned(),
         ),
         Check::DefaultStorageClass => default_storage_class(claim, observed),
-        Check::Room { cpu: c, memory: m } => {
+        Check::Room {
+            cpu: c, memory: m, ..
+        } => {
             let (c, m) = (c.millis(), m.millis() / 1000);
             room(
                 c,
@@ -647,7 +727,8 @@ fn room(
     (Status::NotMet, format!("only {free}, {needs}{also}"))
 }
 
-fn cpu(millis: u128) -> String {
+/// CPU as the room's words say it: `3 CPU`, or `3050m CPU`.
+pub fn cpu(millis: u128) -> String {
     if millis.is_multiple_of(1000) {
         format!("{} CPU", millis / 1000)
     } else {
@@ -655,7 +736,8 @@ fn cpu(millis: u128) -> String {
     }
 }
 
-fn memory(bytes: u128) -> String {
+/// Memory as the room's words say it: `320 MiB`, `2.25 GiB` or `4.8 GiB`.
+pub fn memory(bytes: u128) -> String {
     const MIB: u128 = 1 << 20;
     const GIB: u128 = 1 << 30;
     let gib = bytes as f64 / GIB as f64;
@@ -1172,6 +1254,7 @@ mod tests {
         let check = || Check::Room {
             cpu: quantity("1810m"),
             memory: quantity("2626Mi"),
+            largest_pod: None,
         };
         let with = |cpu_free: u128, memory_free_mib: u128| Observations {
             capacity: Some(Capacity {
@@ -1212,6 +1295,7 @@ mod tests {
         let check = || Check::Room {
             cpu: quantity("1810m"),
             memory: quantity("2626Mi"),
+            largest_pod: None,
         };
         let not_ready = HeldBack {
             node: "room-control-plane".into(),
@@ -1321,6 +1405,7 @@ mod tests {
             memory: quantity(memory),
             at_once: 1,
             expires_after: None,
+            sessions: None,
         };
         crate::sizing::charter_pool([&share("1", "1Gi")], Some(&share("500m", "512Mi")))
     }
@@ -1365,6 +1450,7 @@ mod tests {
         let alone = Check::Room {
             cpu: quantity("2310m"),
             memory: quantity("1824Mi"),
+            largest_pod: None,
         };
         assert_eq!(
             status(alone, &short).0,
@@ -1615,5 +1701,57 @@ mod tests {
         let (unnamed, why) = status(Check::SnapshotStorage, &Observations::default());
         assert_eq!(unnamed, Status::Unknown);
         assert!(why.contains("--snapshot-setting"), "{why}");
+    }
+
+    /// The suite's case, `agent-first` on one node of 4 CPUs, of which kind's
+    /// own pods request about 950m: Agent Substrate's room alone fits, and
+    /// the build that also installs the worker pool of five workers of
+    /// 500m and 512Mi, the door and growth's session driver does not.
+    /// Argo CD and Tenir run already.
+    #[test]
+    fn a_plan_s_room_counts_the_pool_as_planned_the_door_and_each_team_s_driver() {
+        let packs = release();
+        let pool = PoolSize {
+            replicas: 5,
+            cpu: tenir_record::values::Quantity::parse("500m").unwrap(),
+            memory: tenir_record::values::Quantity::parse("512Mi").unwrap(),
+            estimated: false,
+        };
+        let growth = Name::new("growth").unwrap();
+        let beside = crate::sizing::agents_parts(true, [&growth]);
+        let built: Vec<&Pack> = packs
+            .iter()
+            .filter(|p| ["agent-substrate", "argo-cd", "tenir"].contains(&p.name.as_str()))
+            .collect();
+        let judged = |free| {
+            planned_room(
+                built.iter().copied(),
+                &["argo-cd", "tenir"],
+                &pool,
+                &beside,
+                &free,
+            )
+        };
+        let short = judged(free(3_050, 8 << 10));
+        assert_eq!(short.status, Status::NotMet);
+        assert_eq!(
+            short.reason,
+            "only 3050m CPU and 8.0 GiB are free, the platform needs 5230m CPU and 4.8 GiB \
+             besides tenir, which is there already: 2310m CPU and 1.8 GiB for agent-substrate, \
+             2500m CPU and 2.5 GiB for the worker pool, 5 workers of 500m CPU and 512 MiB, as \
+             the plan sizes it, 220m CPU and 320 MiB for the door, 2 pods of 110m and 160Mi, \
+             and 200m CPU and 256 MiB for the session driver of team growth, 2 pods of 100m \
+             and 128Mi"
+        );
+        assert_eq!(judged(free(5_230, 8 << 10)).status, Status::Met);
+        // No team with an agent: the door alone, when it is in the build
+        // (review finding 8), and nothing without it.
+        let door = crate::sizing::agents_parts(true, []);
+        assert_eq!(
+            door.iter().map(|p| p.cpu_millis).collect::<Vec<_>>(),
+            [220],
+            "{door:?}"
+        );
+        assert!(crate::sizing::agents_parts(false, []).is_empty());
     }
 }

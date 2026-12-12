@@ -44,7 +44,7 @@ spec:
         env:
         - name: ATE_API_ENDPOINT
           value: api.ate-system.svc:443
-        image: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.1@sha256:971d5382b48cbfdb739e9c0c9acc6dc990c82dd48a1b6f5599cb6e7361de2f67
+        image: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.1@sha256:5ff289f4a6b2e3044e1c499457c06651a93204b1668898b0aaffc01b07a7b448
         name: access-policy
         volumeMounts:
         - mountPath: /policy
@@ -116,7 +116,7 @@ spec:
         - ate-system
         - --config
         - /settings/substrate-install.yaml
-        image: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.1@sha256:971d5382b48cbfdb739e9c0c9acc6dc990c82dd48a1b6f5599cb6e7361de2f67
+        image: ghcr.io/tenir-dev/tenir-packs/substrate-installer:v1.0.1@sha256:5ff289f4a6b2e3044e1c499457c06651a93204b1668898b0aaffc01b07a7b448
         name: ate-setup
         volumeMounts:
         - mountPath: /settings

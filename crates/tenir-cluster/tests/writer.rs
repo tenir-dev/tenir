@@ -229,6 +229,62 @@ async fn takes_over_a_stale_lease_unless_it_loses_the_race() {
     }
 }
 
+/// A judged take compares no clock: another holder's lease is fresh or
+/// stale as the caller says, whatever its renewal time, and the caller is
+/// shown what changes with every write. A lease renewed, by its holder's
+/// clock, an hour ago is held while the caller says fresh; one renewed an
+/// hour from now is taken when the caller says stale.
+#[tokio::test]
+async fn a_judged_take_goes_by_the_caller_s_word_not_the_clocks() {
+    for (renewed, fresh, expected) in [
+        (
+            "2026-11-17T11:00:00Z",
+            true,
+            Taken::ByOther {
+                holder: "keeper-a".into(),
+            },
+        ),
+        ("2026-11-17T13:00:00Z", false, Taken::Held),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("{LEASES}/tenir-keeper")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(lease("keeper-a", renewed)))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("{LEASES}/tenir-keeper")))
+            .and(body_partial_json(json!({
+                "metadata": { "resourceVersion": "7" },
+                "spec": { "holderIdentity": "keeper-b", "leaseTransitions": 3 },
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(lease("keeper-b", "2026-11-17T12:00:00Z")),
+            )
+            .expect(u64::from(!fresh))
+            .mount(&server)
+            .await;
+        let writer = writer(&server).await;
+        let mut seen = None;
+        let taken = writer
+            .take_lease_judged(&config(), noon(), |s| {
+                seen = Some(s.clone());
+                fresh
+            })
+            .await
+            .unwrap();
+        assert_eq!(taken, expected, "renewed {renewed}");
+        assert_eq!(
+            seen,
+            Some(tenir_cluster::lease::Seen {
+                holder: "keeper-a".into(),
+                version: "7".into(),
+                duration: Duration::from_secs(30),
+            })
+        );
+    }
+}
+
 /// On a real cluster, with `TENIR_TEST_KUBECONFIG` naming its kubeconfig and
 /// the namespace `tenir-system` in it: a Job runs to its result, and a lease
 /// is held, refused to a second keeper and given back.
@@ -312,4 +368,109 @@ async fn on_a_cluster() {
         "after release"
     );
     writer.release_lease(&b).await.unwrap();
+}
+
+/// S35 e: a hand-back that meets a renewal of the same holder (its PUT
+/// commits between the hand-back's GET and its PUT, so the hand-back gets a
+/// 409) reads again and tries once more. A second conflict is an error, never
+/// "done". The keeper's own `release_lease` takes a conflict as done, as it
+/// always did.
+#[tokio::test]
+async fn a_hand_back_that_meets_a_renewal_reads_again_and_tries_once_more() {
+    let conflict = || {
+        ResponseTemplate::new(409).set_body_json(json!({
+            "kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "Conflict", "code": 409,
+        }))
+    };
+    for conflicts in [1u64, 2] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("{LEASES}/tenir-keeper")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(lease("keeper-b", "2026-11-17T12:00:00Z")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("{LEASES}/tenir-keeper")))
+            .respond_with(conflict())
+            .up_to_n_times(conflicts)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("{LEASES}/tenir-keeper")))
+            .and(body_partial_json(
+                json!({ "spec": { "leaseTransitions": 2 } }),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(lease("", "2026-11-17T12:00:00Z")),
+            )
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        let writer = writer(&server).await;
+        let handed = writer.hand_back_lease(&config()).await;
+        let puts = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == wiremock::http::Method::PUT)
+            .count();
+        assert_eq!(puts, 2, "{conflicts} conflicts: two tries, no more");
+        if conflicts == 1 {
+            handed.unwrap();
+        } else {
+            let refused = handed.unwrap_err();
+            assert!(
+                matches!(&refused, Error::Kube(kube::Error::Api(s)) if s.code == 409),
+                "{refused:?}"
+            );
+        }
+    }
+    // The keeper's release: one try, and a conflict is taken as done.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("{LEASES}/tenir-keeper")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(lease("keeper-b", "2026-11-17T12:00:00Z")),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("{LEASES}/tenir-keeper")))
+        .respond_with(conflict())
+        .expect(1)
+        .mount(&server)
+        .await;
+    writer(&server)
+        .await
+        .release_lease(&config())
+        .await
+        .unwrap();
+}
+
+/// A hand-back of a lease that another holder took meanwhile writes
+/// nothing, and is done.
+#[tokio::test]
+async fn a_hand_back_of_a_lease_another_holds_writes_nothing() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("{LEASES}/tenir-keeper")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(lease("keeper-a", "2026-11-17T12:00:00Z")),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    writer(&server)
+        .await
+        .hand_back_lease(&config())
+        .await
+        .unwrap();
 }

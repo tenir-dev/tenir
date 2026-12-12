@@ -570,6 +570,7 @@ mod tests {
             memory: Quantity::parse("2Gi").unwrap(),
             at_once: 1,
             expires_after: Some(Duration::parse("72h").unwrap()),
+            sessions: None,
         }
     }
 

@@ -1,0 +1,8 @@
+# An agent reaches a model that the charter's credentials do not define: its file could never be rendered, and the gate refuses it before it asks ops
+# about the reach (growth's reach does not list growth-missing, which alone would go to ops). (Row T21.)
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: workload growth/digest-bot declared, outcome: refused, why: "reach.model names growth-missing, which the charter's credentials do not define" }

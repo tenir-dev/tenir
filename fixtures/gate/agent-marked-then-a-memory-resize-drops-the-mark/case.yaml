@@ -1,0 +1,7 @@
+# release-helper's version is marked move everyone. Its memory changes, which is a new version, and it drops the mark: it moves nobody, and is allowed.
+base: agents-marked
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/release-helper changed: allocation, serve", outcome: allowed, why: "team growth: alice is the author" }

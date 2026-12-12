@@ -1,0 +1,11 @@
+# release-helper is retired, and escalations gets a new image without removing the entry: it is refused, and told to remove it.
+base: agents
+remove:
+  - workloads/growth/release-helper/workload.yaml
+  - workloads/growth/release-helper/scenarios/remember/scenario.yaml
+author: alice
+approvals: [carol]
+passes: false
+expect:
+  - { change: "workload growth/release-helper removed", outcome: allowed, why: "team growth: alice is the author" }
+  - { change: "workload claims/escalations changed: image", outcome: refused, why: "which the record does not hold: remove it from reach.agents" }

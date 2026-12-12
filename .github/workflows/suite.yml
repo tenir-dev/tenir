@@ -41,7 +41,53 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Which clusters the run needs. Every scenario but agent-first runs on one
+  # node, in the job "one node". agent-first's platform does not fit one
+  # node of this runner (suite/cluster/substrate-nodes.patch), so it runs in
+  # a job of its own on two, "two nodes, agent-first", whenever the input
+  # names it as a word of the list or names nothing (a full run); on one
+  # node, the suite leaves it out of a full run, and says so, or reports it
+  # NOT RUN when it is named. The one-node job is not started when the list
+  # names agent-first alone. A candidate's acceptance runs on one node, as
+  # before. The workflow is green when every job it started is.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      clusters: ${{ steps.plan.outputs.clusters }}
+    steps:
+      - id: plan
+        env:
+          SCENARIOS: ${{ inputs.scenarios }}
+          CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          read -r -a chosen <<< "${SCENARIOS}"
+          one=true
+          two=false
+          if [[ -z "${CANDIDATE}" ]]; then
+            if ((${#chosen[@]} == 0)); then
+              two=true
+            else
+              others=0
+              for name in "${chosen[@]}"; do
+                if [[ "${name}" == agent-first ]]; then two=true; else others=$((others + 1)); fi
+              done
+              ((others > 0)) || one=false
+            fi
+          fi
+          clusters="$(jq -cn --arg scenarios "${SCENARIOS}" --argjson one "${one}" --argjson two "${two}" '
+            [ (if $one then {name: "one node", nodes: 1, scenarios: $scenarios} else empty end),
+              (if $two then {name: "two nodes, agent-first", nodes: 2, scenarios: "agent-first"} else empty end) ]')"
+          echo "clusters=${clusters}" >> "${GITHUB_OUTPUT}"
+          echo "the clusters: ${clusters}"
+
   suite:
+    needs: plan
+    name: suite, ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.clusters) }}
     runs-on: ubuntu-latest
     # Every scenario of a full run, on this runner's two CPUs, with the live
     # tests and the console after them, takes hours. GitHub stops a job at six.
@@ -81,18 +127,61 @@ jobs:
         run: crane auth login ghcr.io -u "${ACTOR}" --password-stdin <<< "${TOKEN}"
       # Go builds the kind that Agent Substrate's script pins; GOTOOLCHAIN
       # fetches the Go release its tools ask for.
+      # On one node, a list that names agent-first ends with it NOT RUN,
+      # status 3: that alone is no failure here, since the two-node job of
+      # this run runs it. Any other scenario not run still fails the job.
       - name: The suite
         if: inputs.candidate == ''
         env:
           GOTOOLCHAIN: auto
-          SCENARIOS: ${{ inputs.scenarios }}
+          SCENARIOS: ${{ matrix.scenarios }}
+          TENIR_SUITE_NODES: ${{ matrix.nodes }}
         run: |
+          # A step's shell is bash -e without pipefail: without this, the
+          # status would be tee's (suite run 48793786085 lost a 3 so).
+          set -o pipefail
           read -r -a chosen <<< "${SCENARIOS}"
-          suite/run.sh "${chosen[@]}"
+          code=0
+          suite/run.sh "${chosen[@]}" 2>&1 | tee "${RUNNER_TEMP}/suite.log" || code=$?
+          if [[ "${code}" == 3 && "${TENIR_SUITE_NODES}" == 1 ]] \
+            && ! grep '^NOT RUN ' "${RUNNER_TEMP}/suite.log" | grep -qv '^NOT RUN agent-first: it needs a cluster of 2 nodes'; then
+            echo "::notice title=agent-first::not run on one node; the job on two nodes runs it"
+            exit 0
+          fi
+          exit "${code}"
+      # agent-first keeps what it saw under suite/.tmp/agent-first, whether
+      # it passed or failed: each call through the door, the actors and the
+      # template as Agent Substrate returns them, the pods' logs, the door's
+      # readouts, the Events, what Tenir rendered, the keeper's checks and the
+      # record's commits. The scenario masks, where it stands, each value
+      # Tenir's secret filter finds there that is not a file's name, and each
+      # JSON Web Token's shape, and lists them by file, line and rule in
+      # SECRETS-CHECK.txt; this step masks again (the scenario may have
+      # stopped before it could) and checks what is left. They are kept as
+      # the artifact agent-first only when nothing is. No other scenario
+      # writes there, so nothing changes for them.
+      - name: The traces of agent-first, checked for secrets
+        id: agent-first-traces
+        if: always() && inputs.candidate == '' && matrix.nodes == 2 && hashFiles('suite/.tmp/agent-first/summary.txt') != ''
+        run: |
+          target="$(cargo metadata --format-version 1 --no-deps --quiet | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)"
+          "${target}/suite/tenir-suite" --mask-traces suite/.tmp/agent-first
+          "${target}/suite/tenir-suite" --check-traces suite/.tmp/agent-first
+          if grep -rlE 'PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}' suite/.tmp/agent-first; then
+            echo "::error title=agent-first::a token or a key in the traces; nothing is kept"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.agent-first-traces.outcome == 'success'
+        with:
+          name: agent-first
+          path: suite/.tmp/agent-first
+          retention-days: 30
+          if-no-files-found: error
       # A rehearsal that passed ends with 3: it is no acceptance, and no
       # failure either.
       - name: The candidate's acceptance, its cluster half
-        if: inputs.candidate != ''
+        if: inputs.candidate != '' && matrix.nodes == 1
         env:
           GOTOOLCHAIN: auto
           GH_TOKEN: ${{ github.token }}

@@ -287,6 +287,65 @@ func TestTenirBaseAppliesOnAnyCluster(t *testing.T) {
 	}
 }
 
+// The egress gateway's Envoy validates what it calls against the roots in
+// /etc/ssl/certs/ca-certificates.crt. ate-setup renders atenet-egress.yaml on
+// its own, outside the base, so the test reads the file. An init container of
+// the same image writes the public roots and the servicedns trust bundle into
+// a volume, and the Envoy container mounts that file over its own.
+func TestTenirEgressTrustsServicednsCA(t *testing.T) {
+	dir := manifests(t)
+	tenirManifests(t, dir, nil)
+	raw, err := os.ReadFile(filepath.Join(dir, "atenet-egress.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	egress := find(t, documents(t, raw), "Deployment", "atenet-egress")
+	envoy := container(t, egress, "containers", "envoy")
+	merge := container(t, egress, "initContainers", "merge-upstream-ca")
+	if merge["image"] != envoy["image"] || merge["image"] != "${ENVOY_DATAPLANE_IMAGE}" {
+		t.Errorf("the init container's image is not the Envoy container's placeholder: %v, %v", merge["image"], envoy["image"])
+	}
+	var words []string
+	for _, w := range merge["command"].([]any) {
+		words = append(words, w.(string))
+	}
+	command := strings.Join(words, " ")
+	for _, want := range []string{
+		"/etc/ssl/certs/ca-certificates.crt",
+		"/run/servicedns.podcert.ate.dev/trust-bundle.pem",
+		"/merged/ca-certificates.crt",
+	} {
+		if !strings.Contains(command, want) {
+			t.Errorf("the init container's command does not name %s: %s", want, command)
+		}
+	}
+	mounts := map[string]string{}
+	for _, m := range merge["volumeMounts"].([]any) {
+		mounts[get(m, "name").(string)] = get(m, "mountPath").(string)
+	}
+	if mounts["upstream-ca"] != "/merged" || mounts["servicedns"] != "/run/servicedns.podcert.ate.dev" {
+		t.Errorf("the init container's mounts are %v", mounts)
+	}
+	var over object
+	for _, m := range envoy["volumeMounts"].([]any) {
+		if get(m, "name") == "upstream-ca" {
+			over = m.(object)
+		}
+	}
+	if over == nil || over["mountPath"] != "/etc/ssl/certs/ca-certificates.crt" || over["subPath"] != "ca-certificates.crt" || over["readOnly"] != true {
+		t.Errorf("Envoy does not mount the merged roots over its own: %v", over)
+	}
+	for _, v := range get(egress, "spec", "template", "spec", "volumes").([]any) {
+		if get(v, "name") == "upstream-ca" {
+			if _, ok := get(v, "emptyDir").(object); !ok {
+				t.Errorf("the merged roots' volume is not an emptyDir: %v", v)
+			}
+			return
+		}
+	}
+	t.Error("the egress Deployment has no volume upstream-ca")
+}
+
 func TestTenirBaseWithSettings(t *testing.T) {
 	dir := manifests(t)
 	tenirManifests(t, dir, map[string]string{

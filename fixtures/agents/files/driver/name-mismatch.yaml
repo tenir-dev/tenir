@@ -1,0 +1,149 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# A template whose content changed after it was named (the wakeup probe's timeout).
+# The strict read refuses the file; the driver's read keeps v7c1d09aa and
+# refuses v9e3b2f10 alone. Everything else is release-helper.yaml.
+
+agent: "release-helper"
+settings:
+  per: "session"
+  callers:
+    - "support/nightly-triage"
+    - "pod:support/helpdesk"
+  resumeWithin: "5s"
+  answerWithin: "2m"
+  suspendAfter: "10m"
+  sessions:
+    max: 200
+    expireAfter: "7d"
+  atOnce: 20
+  saveEvery: "1h"
+  versions:
+    - name: "v7c1d09aa"
+      image: "registry.example/agents/release-helper@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+      ready: "/healthz"
+      cpu: "1"
+      memory: "2Gi"
+      files:
+        - "/data"
+        - "/cache"
+    - name: "v9e3b2f10"
+      image: "registry.example/agents/release-helper@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ready: "/healthz"
+      cpu: "1"
+      memory: "2Gi"
+      files:
+        - "/cache"
+        - "/data"
+  newSessions: "v9e3b2f10"
+templates:
+  - version: "v7c1d09aa"
+    name: "release-helper-cb55ac9c"
+    template:
+      metadata:
+        atespace: "growth"
+        name: "release-helper-cb55ac9c"
+      containers:
+        - name: "agent"
+          image: "registry.example/agents/release-helper@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+          env:
+            - name: "PORT"
+              value: "80"
+            - name: "SSL_CERT_FILE"
+              value: "/run/ate/trust/bundle.pem"
+          wakeupProbe:
+            httpGet:
+              path: "/healthz"
+              port: 80
+            timeoutSeconds: 30
+          volumeMounts:
+            - name: "keep-0"
+              mountPath: "/cache"
+            - name: "keep-1"
+              mountPath: "/data"
+            - name: "trust"
+              mountPath: "/run/ate/trust"
+      volumes:
+        - name: "keep-0"
+          durableDir: {}
+        - name: "keep-1"
+          durableDir: {}
+        - name: "trust"
+          systemInfo:
+            dataSources:
+              - trustBundle:
+                  names:
+                    - "egress-mitm.ate.dev"
+                    - "system-roots.ate.dev"
+                  path: "bundle.pem"
+      snapshotConfig:
+        preferredFidelity: "SNAPSHOT_FIDELITY_VOLUMES"
+        goldenSnapshotConfig:
+          mode: "GOLDEN_SNAPSHOT_MODE_DISABLED"
+      resources:
+        limits:
+          cpuMillicores: 1000
+          memoryBytes: 2147483648
+  - version: "v9e3b2f10"
+    name: "release-helper-2f17da0a"
+    template:
+      metadata:
+        atespace: "growth"
+        name: "release-helper-2f17da0a"
+      containers:
+        - name: "agent"
+          image: "registry.example/agents/release-helper@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          env:
+            - name: "PORT"
+              value: "80"
+            - name: "SSL_CERT_FILE"
+              value: "/run/ate/trust/bundle.pem"
+          wakeupProbe:
+            httpGet:
+              path: "/healthz"
+              port: 80
+            timeoutSeconds: 31
+          volumeMounts:
+            - name: "keep-0"
+              mountPath: "/cache"
+            - name: "keep-1"
+              mountPath: "/data"
+            - name: "trust"
+              mountPath: "/run/ate/trust"
+      volumes:
+        - name: "keep-0"
+          durableDir: {}
+        - name: "keep-1"
+          durableDir: {}
+        - name: "trust"
+          systemInfo:
+            dataSources:
+              - trustBundle:
+                  names:
+                    - "egress-mitm.ate.dev"
+                    - "system-roots.ate.dev"
+                  path: "bundle.pem"
+      snapshotConfig:
+        preferredFidelity: "SNAPSHOT_FIDELITY_VOLUMES"
+        goldenSnapshotConfig:
+          mode: "GOLDEN_SNAPSHOT_MODE_DISABLED"
+      resources:
+        limits:
+          cpuMillicores: 1000
+          memoryBytes: 2147483648
+egress:
+  - https:
+      hostnames:
+        - "api.openai.com"
+      effects:
+        replaceHeaders:
+          - header: "Authorization"
+            prefix: "Bearer "
+            credentialUri: "ate-secret://k8s.io/default/tenir-runs-growth/growth-openai/key"
+  - tlsPassthrough:
+      hostnames:
+        - "api.github.com"
+      ports:
+        numbers:
+          - 443

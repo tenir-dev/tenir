@@ -1,0 +1,71 @@
+# The notes agent
+
+A sample agent for Tenir's tests of agents that run as services. It is a plain image that serves HTTP on port 80 and keeps notes in a directory. It has nothing of Tenir's or Agent Substrate's inside it.
+
+A scenario uses it to check that a session keeps what it wrote: call it twice with one session, and the second call reads what the first wrote; call it from a second caller with the same session name, and that caller has a copy of its own; suspend it, and the notes are still there.
+
+## The paths
+
+| Request | Answer |
+| --- | --- |
+| `GET /healthz` | 200 once it takes requests. The ready path. 503 once the store is broken (see below). |
+| `POST /notes`, the body is the note | Appends it and answers 201 with `{"n":<number>}`. The first note is 1. A note is text (UTF-8) of at most 1 MiB. At most 10,000 notes are kept: a further `POST` answers 507. A broken store answers 503. |
+| `GET /notes` | Every note, in order, as a JSON list of strings. |
+| `GET /notes/<n>` | `{"n":<n>,"note":"…"}`, or 404 when there is no such note. |
+| `GET /whoami` | `{"id","starts","uptime_seconds","hostname"}`: `id` is made once and kept in the data directory, so it is the same across suspends and differs between two sessions; `starts` counts how many times a process has started against this directory; `uptime_seconds` is this process's; `hostname` is where it runs. |
+| `GET /process` | `{"process","uid","gid","dir"}`: `process` is chosen at this process's start and kept nowhere, so two answers with the same one came from one process; `uid` and `gid` are what the process runs as; `dir` is the kept directory's `path`, its owner's `uid` and `gid`, its `mode`, and `writable`, whether the process could make a file there just now (with `error` when not). |
+| `GET /slow?seconds=<n>` | Answers after `n` seconds (at most 300), with one line a second: `second 1 of 3`. For long answers and requests in flight. |
+| anything else | 404. A method other than GET and POST, or POST on a path that only reads, is 405. |
+
+It needs no token and trusts no header: the door in front of it has already checked the caller. It never logs a request, and so never a request's headers.
+
+## What it keeps, and what it loses
+
+It keeps everything in one directory, `/data`, or the one in `NOTES_DIR`: `notes.jsonl` (one JSON string a line), `id` and `starts`. Every write is synced before the answer goes out.
+
+- **It keeps the files in the directories it names.** They survive a suspend, a new version, a replaced worker and a Substrate upgrade.
+- **It keeps nothing else.** Memory, processes and files outside those directories start fresh at every resume.
+- **Files are safe as of the last save.** A save is a suspend that waits until the files are in storage. A session that is never idle is saved at least once in the period its workload names. What it wrote after its last save is lost if its worker dies without warning.
+
+So a resume starts the binary again against the kept directory: the notes and the `id` are there, `starts` has gone up by one, and `uptime_seconds` starts from zero. It reads every note into memory at its start, so what is on disk is the whole truth.
+
+A process killed mid-write may leave a torn last line. At its start the process drops it and cuts the file back to the last whole note. An empty directory, or one that does not exist yet, is fine.
+
+A write or a sync that fails while it runs (a full disk) is undone: the file is cut back to the length it had before the note, the `POST` answers 500, and the next note is numbered as if it had not happened. If the file cannot be cut back, the store is broken: every `POST` answers 503 and `/healthz` stops answering 200, so that nothing is acknowledged that a restart would not read. Reads still answer.
+
+Every start reads every note, so a resume's time grows with them: the store takes at most 10,000.
+
+Two processes must not share one directory, and nothing locks it. Each reads the notes once, at its start, so each numbers its next note from what it saw: two processes that saw two notes both answer `3` to their next note. Their lines do not overwrite each other, because the file is opened for append, and a later start reads both.
+
+## Why Go
+
+An image's start counts at every resume, and under gVisor at a small CPU limit it costs more than on a laptop: the spike's Python sample took 8.4 s to start at a quarter of a CPU, because its imports cost about two CPU-seconds (cluster check C1), and the router answers 503 at 9 seconds while the resume goes on. This agent is one static Go binary built from the standard library alone, which has no imports to load.
+
+It does nothing for `SIGTERM`: Go's default ends the process, as in most plain images. The platform's own drain hook keeps a plain image's session safe (C6, C6b), and a sample must not hide a need for it.
+
+The image is `scratch` and the binary, runs as user 10001, declares `EXPOSE 80`, `VOLUME /data` and a `HEALTHCHECK` (`/notes healthcheck /healthz`, because there is no shell or curl; the command carries the ready path as its argument). An inspection of the image reads the port from `EXPOSE`, the kept directory from `VOLUME` and the ready path from that command, and drafts the agent's settings from them. Its root file system can be read-only.
+
+## Running it as an agent
+
+The workload that runs this image must list `/data` in `keep.files`. Without it the notes are written to a directory that a suspend does not keep. A kept directory must be writable by the image's user, 10001. On Agent Substrate it is: in suite run 48793786085 the actor answered on `/process` that it runs as 10001:10001 and that `/data` is owned by root (0:0) with mode 0777, writable by it, whatever owner the image gave the directory.
+
+## Build and run
+
+```sh
+docker build -t notes-agent fixtures/agents/notes
+docker run --rm --read-only -p 8080:80 -v notes-data:/data notes-agent
+
+curl -X POST --data 'hello' localhost:8080/notes     # {"n":1}
+curl localhost:8080/notes                             # ["hello"]
+curl localhost:8080/whoami
+```
+
+Stop it and run it again with the same volume: the note and the `id` are still there, and `starts` is 2.
+
+Without Docker, from this folder: `go test ./...`, then `PORT=8080 NOTES_DIR=/tmp/notes go run .`.
+
+`fixtures/agents/plain.sh` builds the image and runs it this way, and CI runs that script and `go test` (job `samples`). Nothing pushes the image.
+
+## Start time
+
+From the process's start to the first 200 on `/healthz`, measured on an Apple M3 Pro with a native build (`CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"`, 6.2 MB), 20 starts on empty directories, polling every half millisecond: median 22 ms, fastest 17.5 ms, slowest 220 ms (the first, cold start). Under gVisor at a quarter of a CPU it will take longer; the cluster scenario measures that.

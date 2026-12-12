@@ -1,0 +1,8 @@
+# The header, the prefix and the key of a credential change what the egress rule puts in a request, and no rule refuses an agent for them:
+# ops change it, as before.
+base: agents-accepted
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: credentials", outcome: allowed, why: "ops: avery is the author" }

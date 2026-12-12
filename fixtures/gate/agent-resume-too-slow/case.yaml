@@ -1,0 +1,7 @@
+# A suspended session answers again within 20 seconds.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: workload growth/digest-bot declared, outcome: refused, why: "resumeWithin is 20s, and a suspended session answers again within 8s at the longest" }

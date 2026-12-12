@@ -1,0 +1,7 @@
+# Growth gives release-helper, which is placed, more CPU and memory: the change waits in the record, and the generated tree is left as it is.
+base: agents-placed
+author: alice
+approvals: [avery]
+passes: true
+expect:
+  - { change: "workload growth/release-helper changed: allocation", outcome: allowed, class: workload-same-version }

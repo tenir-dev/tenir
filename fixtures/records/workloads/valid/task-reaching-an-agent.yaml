@@ -1,0 +1,9 @@
+# A task may reach agents too.
+kind: Workload
+version: v1alpha1
+type: task
+team: support
+image: ghcr.io/acme/agents/nightly-triage@sha256:4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b
+run: { finishWithin: 10m }
+reach: { agents: [growth/release-helper] }
+askFirst: [image, agents]

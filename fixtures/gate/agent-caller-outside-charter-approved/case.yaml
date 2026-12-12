@@ -1,0 +1,8 @@
+# The same agent, with ops' approval.
+base: agents
+head: agent-caller-outside-charter
+author: alice
+approvals: [avery]
+passes: true
+expect:
+  - { change: "workload growth/digest-bot declared", outcome: allowed, why: "ops: approved by avery" }

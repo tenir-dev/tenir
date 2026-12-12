@@ -1,0 +1,7 @@
+# A new version of release-helper, marked move everyone, keeps the files of the one it replaces.
+base: agents
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/release-helper changed: image, serve", outcome: allowed, why: "team growth: alice is the author" }

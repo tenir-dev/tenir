@@ -1,0 +1,7 @@
+# A ready path of 1,024 characters is the longest that the wakeup probe takes, and passes.
+base: agents
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: workload growth/digest-bot declared, outcome: allowed, why: "team growth: alice is the author" }

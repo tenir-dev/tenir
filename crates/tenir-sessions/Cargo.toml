@@ -1,0 +1,55 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "tenir-sessions"
+description = "The session driver: one Agent Substrate actor for each session or tenant of an agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[dependencies]
+futures.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+rustls.workspace = true
+serde.workspace = true
+sha2.workspace = true
+tenir-cluster.workspace = true
+tenir-record.workspace = true
+tenir-substrate.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "net", "rt"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "ring", "tls12"] }
+tonic = { workspace = true, features = ["server", "router"] }
+tonic-prost.workspace = true
+x509-parser = "0.18.1"
+
+[build-dependencies]
+tonic-prost-build.workspace = true
+
+[dev-dependencies]
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "ring", "pem"] }
+serde_json.workspace = true
+tempfile.workspace = true
+tenir-packs.workspace = true
+tenir-substrate = { workspace = true, features = ["fake"] }
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+tower.workspace = true
+wiremock.workspace = true
+
+[[example]]
+name = "door-driver"
+# The harness of CI's job `door`: it runs the door's server beside the real
+# Envoy, with the stand-in Substrate and a lease in memory.
+
+[lints]
+workspace = true

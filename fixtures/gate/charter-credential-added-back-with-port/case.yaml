@@ -1,0 +1,7 @@
+# The same base, and ops add growth-openai back reading its key from PORT: a fault the base did not have, so the change is refused for it alone.
+base: agents-credential-missing
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: credentials", outcome: refused, why: "would leave 2 accepted agents that Tenir could no longer render: agent growth/digest-bot: the model's credential reads its key from PORT, which the platform sets for every agent: name another variable in the charter's credential, or reach another model. agent growth/release-helper: the model's credential reads its key from PORT" }

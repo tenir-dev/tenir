@@ -1,0 +1,788 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use tenir_record::Name;
+use tenir_substrate::control::Control;
+use tenir_substrate::fake::Fake;
+use tonic::Code;
+
+use super::*;
+use crate::config::{Found, Loaded};
+use crate::driver::tests::{control_config, driver_of, rig};
+use crate::driver::{Made, Unusable};
+use crate::leader::Timing;
+use crate::leader::memory::{Memory, MemoryLease};
+use crate::testing::{file, session};
+
+/// Agents that are given, as a ConfigMap read would give them.
+struct Fixed(Mutex<Loaded>);
+
+impl Fixed {
+    fn of(agents: &[&str]) -> Self {
+        Self(Mutex::new(Loaded {
+            agents: agents
+                .iter()
+                .map(|a| Found {
+                    config_map: (*a).to_owned(),
+                    file: file(a, &[("v1", &["/data"])], "v1", 10),
+                })
+                .collect(),
+            refused: Vec::new(),
+        }))
+    }
+}
+
+impl AgentSource for Fixed {
+    async fn agents(&self) -> Result<Loaded, Error> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+}
+
+fn service(driver: Driver<MemoryLease>, source: Fixed) -> Service<Fixed, MemoryLease> {
+    Service::new(Arc::new(driver), source)
+}
+
+#[tokio::test]
+async fn a_replica_without_the_lease_does_nothing() {
+    let r = rig().await;
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    let service = service(standby, Fixed::of(&["notes"]));
+    let tick = service.tick().await.unwrap();
+    assert!(!tick.leading && tick.agents.is_empty());
+    assert!(r.fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_pass_creates_the_templates_and_the_next_one_changes_nothing() {
+    let r = rig().await;
+    let service = service(r.driver, Fixed::of(&["notes", "todos"]));
+    let first = service.tick().await.unwrap();
+    assert!(first.leading);
+    let made = |t: &Tick| -> Vec<(String, Vec<Made>)> {
+        t.agents
+            .iter()
+            .map(|a| {
+                (
+                    a.agent.as_str().to_owned(),
+                    a.templates
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .map(|o| o.made.clone().unwrap())
+                        .collect(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        made(&first),
+        [
+            ("notes".to_owned(), vec![Made::Created]),
+            ("todos".to_owned(), vec![Made::Created]),
+        ]
+    );
+    assert_eq!(r.fake.templates("growth").len(), 2);
+
+    let second = service.tick().await.unwrap();
+    assert_eq!(
+        made(&second),
+        [
+            ("notes".to_owned(), vec![Made::Existed]),
+            ("todos".to_owned(), vec![Made::Existed]),
+        ]
+    );
+    assert_eq!(r.fake.count("CreateActorTemplate"), 2);
+}
+
+#[tokio::test]
+async fn an_agent_that_cannot_be_served_does_not_stop_the_others() {
+    let r = rig().await;
+    r.fake.fail(
+        "CreateActorTemplate",
+        Code::PermissionDenied,
+        "lacks can_create_actor_template",
+        1,
+    );
+    let service = service(r.driver, Fixed::of(&["notes", "todos"]));
+    let tick = service.tick().await.unwrap();
+    assert!(tick.leading);
+    assert!(tick.agents[0].templates.is_err());
+    assert_eq!(
+        tick.agents[1].templates.as_ref().unwrap()[0].made,
+        Ok(Made::Created)
+    );
+    // The next pass makes the one that failed.
+    let again = service.tick().await.unwrap();
+    assert_eq!(
+        again.agents[0].templates.as_ref().unwrap()[0].made,
+        Ok(Made::Created)
+    );
+}
+
+#[tokio::test]
+async fn a_config_map_that_could_not_be_used_is_reported_and_the_rest_served() {
+    let r = rig().await;
+    let source = Fixed::of(&["notes"]);
+    source.0.lock().unwrap().refused.push(Refused {
+        config_map: "broken".into(),
+        agent: Some("broken".into()),
+        reason: "it has no agent.yaml".into(),
+    });
+    let tick = service(r.driver, source).tick().await.unwrap();
+    assert_eq!(tick.refused.len(), 1);
+    assert_eq!(tick.refused[0].config_map, "broken");
+    assert_eq!(tick.agents.len(), 1);
+    assert!(!tick.agents[0].from_last_file);
+}
+
+/// A source whose `notes` ConfigMap holds a file the driver cannot read.
+fn unreadable(source: &Fixed) {
+    let mut loaded = source.0.lock().unwrap();
+    loaded.agents.retain(|a| a.config_map != "notes");
+    loaded.refused.push(Refused {
+        config_map: "notes".into(),
+        agent: Some("notes".into()),
+        reason: "settings.atOnce: at least 1".into(),
+    });
+}
+
+#[tokio::test]
+async fn an_unreadable_file_after_a_good_one_leaves_the_agent_on_the_last_file() {
+    let r = rig().await;
+    let fake = r.fake.clone();
+    let service = service(r.driver, Fixed::of(&["notes", "todos"]));
+    let first = service.tick().await.unwrap();
+    let good = service.agent(&Name::new("notes").unwrap()).unwrap();
+    assert_eq!(first.agents.len(), 2);
+
+    unreadable(&service.source);
+    let tick = service.tick().await.unwrap();
+    // The fault is reported, and notes is served from its last file.
+    assert_eq!(tick.refused.len(), 1);
+    assert_eq!(tick.refused[0].config_map, "notes");
+    let notes = tick
+        .agents
+        .iter()
+        .find(|a| a.agent.as_str() == "notes")
+        .unwrap();
+    assert!(notes.from_last_file);
+    assert_eq!(notes.file, good);
+    assert_eq!(notes.templates.as_ref().unwrap()[0].made, Ok(Made::Existed));
+    assert_eq!(
+        service.agent(&Name::new("notes").unwrap()),
+        Some(good.clone())
+    );
+    // A session of it still opens.
+    let c = tenir_record::agent::Caller::parse("support/nightly-triage").unwrap();
+    let served = service.agent(&Name::new("notes").unwrap()).unwrap();
+    service
+        .driver()
+        .open_session(&served, &session(&c, "a").ask())
+        .await
+        .unwrap();
+    // It stays on the last file for as long as the fault lasts.
+    let later = service.tick().await.unwrap();
+    assert!(
+        later
+            .agents
+            .iter()
+            .any(|a| a.agent.as_str() == "notes" && a.from_last_file)
+    );
+
+    // A ConfigMap that is gone takes its agent with it.
+    service.source.0.lock().unwrap().refused.clear();
+    let gone = service.tick().await.unwrap();
+    assert_eq!(
+        gone.agents
+            .iter()
+            .map(|a| a.agent.as_str())
+            .collect::<Vec<_>>(),
+        ["todos"]
+    );
+    assert!(service.agent(&Name::new("notes").unwrap()).is_none());
+    assert_eq!(fake.count("DeleteActorTemplate"), 0);
+}
+
+#[tokio::test]
+async fn after_a_restart_an_unreadable_file_leaves_its_agent_unserved() {
+    let r = rig().await;
+    // The driver read notes before; this replica starts now, and the file
+    // cannot be read.
+    let source = Fixed::of(&["notes", "todos"]);
+    unreadable(&source);
+    let service = service(r.driver, source);
+    let tick = service.tick().await.unwrap();
+    assert_eq!(tick.refused.len(), 1);
+    assert_eq!(
+        tick.agents
+            .iter()
+            .map(|a| a.agent.as_str())
+            .collect::<Vec<_>>(),
+        ["todos"],
+        "notes is not served"
+    );
+    assert!(service.agent(&Name::new("notes").unwrap()).is_none());
+    assert!(service.agent(&Name::new("todos").unwrap()).is_some());
+    assert_eq!(r.fake.templates("growth").len(), 1, "todos' alone");
+
+    // Once a file can be read, it is served.
+    let fixed = Fixed::of(&["notes"]);
+    let found = fixed.0.lock().unwrap().agents.remove(0);
+    {
+        let mut loaded = service.source.0.lock().unwrap();
+        loaded.refused.clear();
+        loaded.agents.insert(0, found);
+    }
+    let tick = service.tick().await.unwrap();
+    assert_eq!(tick.agents.len(), 2);
+    assert!(service.agent(&Name::new("notes").unwrap()).is_some());
+}
+
+#[tokio::test]
+async fn a_version_that_cannot_be_used_is_a_verdict_in_the_pass() {
+    let r = rig().await;
+    let source = Fixed::of(&[]);
+    let mut f =
+        crate::testing::agent_file("notes", &[("v1", &["/data"]), ("v2", &["/data"])], "v1", 10);
+    f.templates[1].template.metadata.atespace = "support".into();
+    crate::testing::renamed(&f.agent, &mut f.templates[1]);
+    source.0.lock().unwrap().agents.push(Found {
+        config_map: "notes".into(),
+        file: crate::testing::read(&f),
+    });
+    let tick = service(r.driver, source).tick().await.unwrap();
+    let done = tick.agents[0].templates.as_ref().unwrap();
+    assert_eq!(done[0].made, Ok(Made::Created));
+    assert!(matches!(done[1].made, Err(Unusable::OtherAtespace { .. })));
+    assert_eq!(
+        done[1].template.as_deref(),
+        Some(f.templates[1].name.as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_pass_stops_when_the_lease_runs_out_in_the_middle() {
+    let fake = Fake::new();
+    let serving = fake.serve().await;
+    let control = Control::connect(&control_config(&serving.uri))
+        .await
+        .unwrap();
+    // A lease that lasts 3 s, acted on for 2, and a call that waits 30 s.
+    // The lapse is in real time here: the stand-in's server is real, so
+    // tokio's clock cannot be paused. The windows are wide so that a slow
+    // runner still reaches the create before acting ends.
+    let timing = Timing {
+        duration: Duration::from_secs(3),
+        renew_every: Duration::from_secs(1),
+        attempt: Duration::from_millis(500),
+        margin: Duration::from_secs(1),
+        look_every: Duration::from_millis(100),
+        serve_lead: Duration::from_millis(100),
+    };
+    let lease = Memory::new();
+    let leadership = Arc::new(Leadership::new(
+        lease.holder("driver-a", timing.duration),
+        timing,
+    ));
+    leadership.renew().await.unwrap();
+    let driver = Driver::new(control, &Name::new("growth").unwrap(), leadership);
+    fake.delay("CreateActorTemplate", Duration::from_secs(30));
+    let tick = service(driver, Fixed::of(&["notes", "todos"]))
+        .tick()
+        .await
+        .unwrap();
+    assert!(
+        !tick.leading,
+        "it stopped when the lease was no longer its own"
+    );
+    assert_eq!(
+        tick.agents.len(),
+        1,
+        "todos was left for the replica that holds the lease"
+    );
+    // The create in flight when acting ended, at 2 s, was given up then, not
+    // answered at 30 (S2): it reached the server, and the stand-in drops a
+    // call its client gave up, so nothing was made. Agent Substrate may still carry such a call
+    // out; the next leader's pass finds the template there or makes it.
+    let given_up = tick.agents[0].templates.as_ref().unwrap_err();
+    assert!(matches!(given_up, Error::NotLeader { .. }), "{given_up:?}");
+    assert_eq!(
+        fake.most_at_once("CreateActorTemplate"),
+        1,
+        "it was in flight"
+    );
+    assert!(fake.templates("growth").is_empty());
+}
+
+/// S35 e: a pass that panics still hands the lease back, and the panic
+/// goes on after.
+#[tokio::test]
+async fn a_pass_that_panics_still_hands_the_lease_back() {
+    struct Panics;
+    impl AgentSource for Panics {
+        async fn agents(&self) -> Result<Loaded, Error> {
+            panic!("a pass that panics")
+        }
+    }
+    let r = rig().await;
+    let lease = r.lease.clone();
+    let leadership = r.driver.leadership().clone();
+    let service = Service::new(Arc::new(r.driver), Panics);
+    assert_eq!(lease.holder_now().as_deref(), Some("driver-a"));
+    let running = tokio::spawn(async move {
+        service
+            .run(
+                Duration::from_secs(30),
+                std::future::pending(),
+                |_| {},
+                |e| panic!("the lease: {e}"),
+            )
+            .await;
+    });
+    let ended = running.await.unwrap_err();
+    assert!(ended.is_panic(), "the panic goes on");
+    assert_eq!(lease.holder_now(), None, "the lease went back");
+    assert!(!leadership.acting() && !leadership.serving());
+}
+
+#[tokio::test]
+async fn the_loop_makes_the_templates_and_gives_the_lease_back_when_stopped() {
+    let r = rig().await;
+    let lease = r.lease.clone();
+    let fake = r.fake.clone();
+    let service = service(r.driver, Fixed::of(&["notes"]));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let passes = Arc::new(Mutex::new(Vec::new()));
+    let seen = passes.clone();
+    let running = tokio::spawn(async move {
+        service
+            .run(
+                Duration::from_millis(20),
+                async {
+                    let _ = stopped.await;
+                },
+                move |tick| seen.lock().unwrap().push(tick.unwrap()),
+                |e| panic!("the lease: {e}"),
+            )
+            .await;
+    });
+    // Wait for a few passes.
+    for _ in 0..200 {
+        if passes.lock().unwrap().len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(lease.holder_now().as_deref(), Some("driver-a"));
+    stop.send(()).unwrap();
+    running.await.unwrap();
+    let passes = passes.lock().unwrap();
+    assert!(passes.len() >= 3);
+    assert!(passes.iter().all(|t| t.leading));
+    assert_eq!(
+        passes[0].agents[0].templates.as_ref().unwrap()[0].made,
+        Ok(Made::Created)
+    );
+    assert_eq!(
+        passes[1].agents[0].templates.as_ref().unwrap()[0].made,
+        Ok(Made::Existed)
+    );
+    assert_eq!(fake.count("CreateActorTemplate"), 1);
+    assert_eq!(
+        lease.holder_now(),
+        None,
+        "the lease went back with the stop"
+    );
+}
+
+#[tokio::test]
+async fn a_standby_keeps_the_last_file_for_a_handover() {
+    let r = rig().await;
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    let service = service(standby, Fixed::of(&["notes"]));
+    // It reads while it waits, and does nothing else.
+    let waiting = service.tick().await.unwrap();
+    assert!(!waiting.leading && waiting.agents.is_empty());
+    assert!(r.fake.calls().is_empty());
+    assert!(service.agent(&Name::new("notes").unwrap()).is_some());
+
+    // The file breaks, and the lease changes hands.
+    unreadable(&service.source);
+    r.driver.leadership().give_back().await.unwrap();
+    service.leadership().renew().await.unwrap();
+    let tick = service.tick().await.unwrap();
+    assert!(tick.leading);
+    assert_eq!(tick.agents.len(), 1);
+    assert!(tick.agents[0].from_last_file);
+    assert_eq!(
+        tick.agents[0].templates.as_ref().unwrap()[0].made,
+        Ok(Made::Created)
+    );
+}
+
+// ---- one ConfigMap for each agent (design 19.1) ----
+
+/// A ConfigMap named `config_map` whose file is notes' with `versions`.
+fn notes_in(config_map: &str, versions: &[(&str, &[&str])]) -> Found {
+    Found {
+        config_map: config_map.into(),
+        file: file("notes", versions, versions[0].0, 10),
+    }
+}
+
+/// The refused ConfigMaps of a pass, and whether each one's reason names
+/// the other ConfigMap given.
+fn duplicates(tick: &Tick) -> Vec<(String, bool)> {
+    tick.refused
+        .iter()
+        .map(|r| {
+            let other = if r.config_map == "notes" {
+                "notes-copy"
+            } else {
+                "notes"
+            };
+            (
+                r.config_map.clone(),
+                r.reason.contains(other) && r.reason.contains("one ConfigMap"),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn two_config_maps_for_one_agent_from_the_start_serve_neither() {
+    let r = rig().await;
+    let source = Fixed::of(&["todos"]);
+    {
+        let mut loaded = source.0.lock().unwrap();
+        loaded.agents.push(notes_in("notes", &[("v1", &["/data"])]));
+        loaded
+            .agents
+            .push(notes_in("notes-copy", &[("v2", &["/data"])]));
+    }
+    let service = service(r.driver, source);
+    let tick = service.tick().await.unwrap();
+    assert_eq!(
+        duplicates(&tick),
+        [("notes".to_owned(), true), ("notes-copy".to_owned(), true)]
+    );
+    assert_eq!(
+        tick.agents
+            .iter()
+            .map(|a| a.agent.as_str())
+            .collect::<Vec<_>>(),
+        ["todos"],
+        "notes is not served"
+    );
+    assert!(service.agent(&Name::new("notes").unwrap()).is_none());
+    assert_eq!(r.fake.templates("growth").len(), 1, "todos' alone");
+}
+
+#[tokio::test]
+async fn a_second_config_map_for_an_agent_leaves_it_on_its_last_file_until_it_goes() {
+    let r = rig().await;
+    let fake = r.fake.clone();
+    let source = Fixed::of(&[]);
+    source
+        .0
+        .lock()
+        .unwrap()
+        .agents
+        .push(notes_in("notes", &[("v1", &["/data"])]));
+    let service = service(r.driver, source);
+    service.tick().await.unwrap();
+    let good = service.agent(&Name::new("notes").unwrap()).unwrap();
+
+    // A second ConfigMap names notes, with another version.
+    service
+        .source
+        .0
+        .lock()
+        .unwrap()
+        .agents
+        .push(notes_in("notes-copy", &[("v2", &["/data"])]));
+    let tick = service.tick().await.unwrap();
+    assert_eq!(
+        duplicates(&tick),
+        [("notes".to_owned(), true), ("notes-copy".to_owned(), true)]
+    );
+    assert_eq!(tick.agents.len(), 1);
+    let notes = &tick.agents[0];
+    assert!(notes.from_last_file);
+    assert_eq!(notes.config_map, "notes");
+    assert_eq!(notes.file, good);
+    assert_eq!(service.agent(&Name::new("notes").unwrap()), Some(good));
+    assert_eq!(fake.templates("growth").len(), 1, "nothing made for v2");
+
+    // The duplicate goes: the one left is read again.
+    service
+        .source
+        .0
+        .lock()
+        .unwrap()
+        .agents
+        .retain(|a| a.config_map == "notes");
+    let tick = service.tick().await.unwrap();
+    assert!(tick.refused.is_empty());
+    assert_eq!(tick.agents.len(), 1);
+    assert!(!tick.agents[0].from_last_file);
+    assert_eq!(tick.agents[0].config_map, "notes");
+}
+
+#[tokio::test]
+async fn a_config_map_that_cannot_be_read_still_names_its_agent() {
+    let r = rig().await;
+    // notes-copy is labelled for notes and cannot be read: notes has two
+    // ConfigMaps all the same.
+    let source = Fixed::of(&["notes"]);
+    source.0.lock().unwrap().refused.push(Refused {
+        config_map: "notes-copy".into(),
+        agent: Some("notes".into()),
+        reason: "it has no agent.yaml".into(),
+    });
+    let tick = service(r.driver, source).tick().await.unwrap();
+    assert!(tick.agents.is_empty());
+    let refused: Vec<_> = tick.refused.iter().map(|r| r.config_map.as_str()).collect();
+    assert_eq!(refused, ["notes", "notes-copy"]);
+    assert!(tick.refused[0].reason.contains("notes-copy"));
+}
+
+/// S12: a stop is seen at once, not only between passes. A pass whose read
+/// hangs (here the team's `ListActors`, for a minute) is given up, the
+/// replica stops being ready and acting, and the lease goes back: all well
+/// within a pod's grace period, not after the read. The other replica then
+/// takes the lease at its next look.
+#[tokio::test]
+async fn a_stop_during_a_hung_read_gives_the_pass_up_and_hands_the_lease_back() {
+    let r = rig().await;
+    let lease = r.lease.clone();
+    let fake = r.fake.clone();
+    let control = r.control.clone();
+    let service = Arc::new(service(r.driver, Fixed::of(&["notes"])));
+    fake.delay("ListActors", Duration::from_secs(60));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let running = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .run(
+                    Duration::from_millis(20),
+                    async {
+                        let _ = stopped.await;
+                    },
+                    |_| {},
+                    |e| panic!("the lease: {e}"),
+                )
+                .await;
+        })
+    };
+    for _ in 0..500 {
+        if fake.in_server("ListActors") == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        fake.in_server("ListActors"),
+        1,
+        "the pass hangs on its read"
+    );
+    assert!(service.leadership().serving());
+    let asked = std::time::Instant::now();
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("the stop was seen in the middle of the pass")
+        .unwrap();
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert!(!service.leadership().serving() && !service.leadership().acting());
+    assert_eq!(lease.holder_now(), None, "the lease went back");
+    for _ in 0..500 {
+        if fake.in_server("ListActors") == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fake.in_server("ListActors"), 0, "the read was given up");
+    // The other replica takes the lease at its next look.
+    let other = driver_of(&control, &lease, "driver-b").await;
+    assert!(other.leadership().acting());
+}
+
+// ---- S21 a: a renamed ConfigMap, and duplicates across a handover ----
+
+/// S21 a: the last file is kept by agent. A ConfigMap renamed to one whose
+/// file cannot be read yet keeps the agent on the deleted one's last file,
+/// and the new one is served once it can be read.
+#[tokio::test]
+async fn a_config_map_renamed_to_an_unreadable_one_keeps_the_agent_on_the_last_file() {
+    let r = rig().await;
+    let service = service(r.driver, Fixed::of(&["notes"]));
+    service.tick().await.unwrap();
+    let good = service.agent(&Name::new("notes").unwrap()).unwrap();
+    {
+        let mut loaded = service.source.0.lock().unwrap();
+        loaded.agents.clear();
+        loaded.refused.push(Refused {
+            config_map: "notes-renamed".into(),
+            agent: Some("notes".into()),
+            reason: "settings.atOnce: at least 1".into(),
+        });
+    }
+    let tick = service.tick().await.unwrap();
+    assert_eq!(tick.agents.len(), 1);
+    assert!(tick.agents[0].from_last_file);
+    assert_eq!(tick.agents[0].config_map, "notes", "the deleted one's");
+    assert_eq!(tick.agents[0].file, good);
+    assert_eq!(tick.refused[0].config_map, "notes-renamed");
+    // Once it can be read, the new one is served.
+    {
+        let mut loaded = service.source.0.lock().unwrap();
+        loaded.refused.clear();
+        loaded
+            .agents
+            .push(notes_in("notes-renamed", &[("v1", &["/data"])]));
+    }
+    let tick = service.tick().await.unwrap();
+    assert!(!tick.agents[0].from_last_file);
+    assert_eq!(tick.agents[0].config_map, "notes-renamed");
+}
+
+/// S21 a: a standby that read one ConfigMap for an agent, then sees a
+/// second one name it, takes the lease: it serves the agent from its last
+/// file, and reports both ConfigMaps, as the leader before it did.
+#[tokio::test]
+async fn duplicates_across_a_handover_leave_the_agent_on_the_last_file() {
+    let r = rig().await;
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    let source = Fixed::of(&[]);
+    source
+        .0
+        .lock()
+        .unwrap()
+        .agents
+        .push(notes_in("notes", &[("v1", &["/data"])]));
+    let service = service(standby, source);
+    service.tick().await.unwrap();
+    let good = service.agent(&Name::new("notes").unwrap()).unwrap();
+    service
+        .source
+        .0
+        .lock()
+        .unwrap()
+        .agents
+        .push(notes_in("notes-copy", &[("v2", &["/data"])]));
+    let waiting = service.tick().await.unwrap();
+    assert!(!waiting.leading);
+    r.driver.leadership().give_back().await.unwrap();
+    service.leadership().renew().await.unwrap();
+    let tick = service.tick().await.unwrap();
+    assert!(tick.leading);
+    assert_eq!(
+        duplicates(&tick),
+        [("notes".to_owned(), true), ("notes-copy".to_owned(), true)]
+    );
+    assert_eq!(tick.agents.len(), 1);
+    assert!(tick.agents[0].from_last_file);
+    assert_eq!(tick.agents[0].file, good);
+    assert_eq!(r.fake.templates("growth").len(), 1, "nothing made for v2");
+}
+
+// ---- S18: the pass's Events ----
+
+/// S18: a pass writes a version that cannot be used, a template it
+/// created, a file it could not take (S21 f: again each window while it
+/// lasts, so a stale last file is reminded), and the lease's taking. In
+/// real time, with a window of 200 ms.
+#[tokio::test]
+async fn a_pass_writes_its_events_and_reminds_a_stale_last_file() {
+    let mut r = rig().await;
+    let written = crate::driver::tests::add_events(&mut r.driver, Duration::from_millis(200));
+    let source = Fixed::of(&["todos"]);
+    let mut f =
+        crate::testing::agent_file("notes", &[("v1", &["/data"]), ("v2", &["/data"])], "v1", 10);
+    f.templates[1].template.metadata.atespace = "support".into();
+    crate::testing::renamed(&f.agent, &mut f.templates[1]);
+    source.0.lock().unwrap().agents.push(Found {
+        config_map: "notes-cm".into(),
+        file: crate::testing::read(&f),
+    });
+    let service = service(r.driver, source);
+    let events = service.driver().events().unwrap().clone();
+    service.tick().await.unwrap();
+    events.settled().await;
+    let mut reasons = written.reasons();
+    reasons.sort();
+    assert_eq!(
+        reasons,
+        [
+            "LeaseTaken",
+            "TemplateCreated",
+            "TemplateCreated",
+            "VersionUnusable"
+        ]
+    );
+    let unusable = written
+        .creates()
+        .into_iter()
+        .find(|e| e.reason.as_deref() == Some("VersionUnusable"))
+        .unwrap();
+    assert_eq!(
+        unusable.involved_object.name.as_deref(),
+        Some("notes-cm"),
+        "on the agent's own ConfigMap"
+    );
+    assert!(unusable.message.unwrap().contains("support"));
+
+    // notes' file cannot be taken now: written, and reminded.
+    {
+        let mut loaded = service.source.0.lock().unwrap();
+        loaded.agents.retain(|a| a.config_map != "notes-cm");
+        loaded.refused.push(Refused {
+            config_map: "notes-cm".into(),
+            agent: Some("notes".into()),
+            reason: "settings.atOnce: at least 1".into(),
+        });
+    }
+    service.tick().await.unwrap();
+    events.settled().await;
+    let stale = written
+        .creates()
+        .into_iter()
+        .find(|e| e.reason.as_deref() == Some("FileNotTaken"))
+        .unwrap();
+    assert!(
+        stale
+            .message
+            .unwrap()
+            .contains("served from the last file read"),
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    service.tick().await.unwrap();
+    events.settled().await;
+    let name = stale.metadata.name.unwrap();
+    assert!(
+        written
+            .patches()
+            .iter()
+            .any(|(n, count, _)| *n == name && *count >= 2),
+        "reminded: {:?}",
+        written.patches()
+    );
+    // The lease's taking is written once for its term.
+    assert_eq!(
+        written
+            .reasons()
+            .iter()
+            .filter(|r| r.as_str() == "LeaseTaken")
+            .count(),
+        1
+    );
+}

@@ -1,0 +1,206 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+apiVersion: v1
+kind: ServiceAccount
+{%- if registry.pullSecret %}
+# The pull Secret the charter names for Tenir's image, which the key relay
+# runs (design 19.6). Tenir writes no Secret and copies none: the user makes
+# it in this namespace, as in Tenir's own. The kubelet looks it up by name on
+# each pull, so a pod that started before it was there pulls once it is.
+imagePullSecrets:
+  - name: {{ registry.pullSecret }}
+{%- endif %}
+metadata:
+  name: door
+  namespace: tenir-door
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: door
+  namespace: tenir-door
+  labels:
+    app.kubernetes.io/name: door
+    app.kubernetes.io/managed-by: tenir
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: door
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: door
+    spec:
+      serviceAccountName: door
+      # No container gets the account's token unless it mounts it: only the
+      # key relay does, below. Envoy holds no token.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      # The new pod serves before the old one goes, and a request in flight
+      # has a moment to finish: Envoy does not drain a stream that outlasts
+      # the grace period.
+      terminationGracePeriodSeconds: 40
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: door
+      containers:
+        - name: envoy
+          image: {{ images.envoy }}
+          # Two worker threads, whatever the node's cores: two so that every
+          # team's handshakes and requests do not share one core, and pinned
+          # so that the door's connections to the router and its memory do
+          # not follow the node's cores (door.rs, WORKERS).
+          command: [/usr/local/bin/envoy, -c, /etc/door/bootstrap.yaml, --log-level, info, --concurrency, "2"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 65532
+            capabilities:
+              drop: [ALL]
+          ports:
+            - { name: https, containerPort: 8443 }
+            - { name: ready, containerPort: 8081 }
+            - { name: status, containerPort: 8090 }
+          # Ready while Envoy serves: Envoy answers the probe itself. An
+          # issuer that cannot be reached for a moment does not take the pod
+          # out of the Service while its cached keys still verify tokens; the
+          # keeper's checks of the status listener say whether each issuer's
+          # keys can be fetched.
+          readinessProbe:
+            httpGet: { path: /ready, port: 8081 }
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 512Mi }
+          volumeMounts:
+            - { name: config, mountPath: /etc/door, readOnly: true }
+            - { name: serving, mountPath: /run/door/serving, readOnly: true }
+            - { name: client, mountPath: /run/door/client, readOnly: true }
+            - { name: servicedns-ca, mountPath: /run/door/servicedns-ca, readOnly: true }
+            # Envoy's admin socket, in a volume that no other container mounts.
+            - { name: admin, mountPath: /run/door/admin }
+        # The key relay: Tenir's image, the one the keeper's own Deployment
+        # runs, which reads the API server's signing keys with this pod's
+        # account and serves them to Envoy on the pod's loopback address, and
+        # does nothing else. It sees no request, and holds no certificate: the
+        # door's identity towards the router is mounted into Envoy alone. Its
+        # image and arguments come from crates/tenir-packs/src/render/door.rs
+        # (tenir_image, KEY_RELAY). It has no readiness probe: the door is
+        # ready while Envoy serves, and Envoy holds the keys it last fetched.
+        # It stops after Envoy does: it waits a second longer than Envoy's
+        # container before it ends, so that Envoy can fetch keys for as long
+        # as it serves (design 19.4). The wait is the kubelet's own sleep:
+        # the image has no shell.
+        - name: key-relay
+          image: {{ door.relayImage }}
+          args: {{ door.relay | tojson }}
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 11
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 64Mi }
+          volumeMounts:
+            - { name: api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
+      volumes:
+        - name: config
+          configMap:
+            name: door-config
+        - name: admin
+          emptyDir: {}
+        # The serving certificate, for the names of the Service `agents`.
+        - name: serving
+          projected:
+            sources:
+              - podCertificate:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  keyType: ECDSAP256
+                  credentialBundlePath: credential-bundle.pem
+        # The door's identity towards Agent Substrate's router and the session
+        # drivers: spiffe://cluster.local/ns/tenir-door/sa/door.
+        - name: client
+          projected:
+            sources:
+              - podCertificate:
+                  signerName: podidentity.podcert.ate.dev/identity
+                  keyType: ECDSAP256
+                  credentialBundlePath: credential-bundle.pem
+        # The account's token, for the API server's audience, and the
+        # cluster's CA: what the key relay reads the keys with, where a
+        # Kubernetes client looks for them.
+        - name: api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - { key: ca.crt, path: ca.crt }
+        - name: servicedns-ca
+          projected:
+            sources:
+              - clusterTrustBundle:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: live
+                  path: trust-bundle.pem
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: door
+  namespace: tenir-door
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: door
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agents
+  namespace: tenir-door
+spec:
+  selector:
+    app.kubernetes.io/name: door
+  ports:
+    - { name: https, port: 443, targetPort: 8443 }
+---
+# The door's status, for the keeper's checks: the network policy admits the
+# keeper's namespace to it, and nobody else.
+apiVersion: v1
+kind: Service
+metadata:
+  name: door-status
+  namespace: tenir-door
+spec:
+  selector:
+    app.kubernetes.io/name: door
+  ports:
+    - { name: status, port: 8090, targetPort: 8090 }

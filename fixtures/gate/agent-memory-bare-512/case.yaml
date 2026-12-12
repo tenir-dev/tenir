@@ -1,0 +1,7 @@
+# A bare 512 is 512 bytes, a forgotten Mi: under 1 MiB, refused with the likely meaning.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: workload growth/digest-bot declared, outcome: refused, why: "did you mean 512Mi" }

@@ -40,8 +40,9 @@ use crate::wrap::{JOB_LABEL, WrapJob, job as wrap_job, result as wrap_result};
 
 /// The label that ties a Job to the declaration's pull request.
 pub const DECLARATION_LABEL: &str = "tenir.dev/declaration";
-/// Where every trial's task, gateway and workspace go.
-pub const TRIAL_ATESPACE: &str = "tenir-trial";
+/// Where every trial's task, gateway and workspace go: one of the atespaces
+/// Tenir names itself ([`tenir_record::actor::TENIR_ATESPACES`]).
+pub const TRIAL_ATESPACE: &str = tenir_record::actor::TRIAL_ATESPACE;
 /// A run's task is the template's name and a run id of 20 characters.
 const MAX_TRIAL_NAME: usize = 42;
 
@@ -156,6 +157,15 @@ pub fn trial_name(declaration: &Declaration) -> String {
     let name = declaration.workload.name.as_str();
     let short = &name[..name.len().min(MAX_TRIAL_NAME.saturating_sub(end.len()))];
     format!("{}{end}", short.trim_end_matches('-'))
+}
+
+/// What follows the workload's name and `--` in the actor of a trial's run,
+/// before the run's id: `t` and the declaration's pull request's number. The
+/// actor is `<workload>--t<number>-<run id>`, the workload's name whole
+/// (design 19.3); the trial's own name, which is cut, names its gateway and
+/// workspace and no actor.
+pub fn actor_suffix(declaration: &Declaration) -> String {
+    format!("t{}", declaration.change.number)
 }
 
 fn kind(job: &Job) -> Option<&str> {
@@ -746,6 +756,7 @@ pub fn trial_job(spec: &TrialJob<'_>) -> Job {
                         "args": [
                             "run-driver",
                             "--workload", spec.declaration.workload.to_string(),
+                            "--actor-suffix", actor_suffix(spec.declaration),
                             "--deadline", format!("{}s", spec.deadline),
                             "--ax", spec.settings.job_ax,
                             "--pool-namespace", spec.pool_namespace,

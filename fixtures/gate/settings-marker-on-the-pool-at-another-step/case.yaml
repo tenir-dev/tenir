@@ -1,0 +1,12 @@
+# A settings change's marker on the worker pool at a step that the pool's
+# settings change does not go through. The gate refuses it: the keeper
+# writes the marker at the pool's upgrade step `pool` alone.
+base: built
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "the settings change of tenir-workers is at its step drain: it goes through the step pool alone"
+expect:
+  - { change: component lab/tenir-workers at step drain of its upgrade, outcome: needs, from: [ops] }
+  - { change: changelog lab/settings-tenir-workers-0123456789abcdef added, outcome: allowed }

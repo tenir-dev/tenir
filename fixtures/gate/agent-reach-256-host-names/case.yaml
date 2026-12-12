@@ -1,0 +1,8 @@
+# 128 in-cluster hosts are 256 host names once each is listed with its .cluster.local name,
+# the most that one rule takes. The charter lists them all for growth, so the agent is accepted.
+base: agents-credentials
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: workload growth/digest-bot declared, outcome: allowed, why: "team growth: alice is the author" }

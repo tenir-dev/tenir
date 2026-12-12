@@ -316,7 +316,14 @@ fn wait(check: &PlatformCheckKind) -> Option<String> {
             "until kubectl get clustertrustbundles -o jsonpath='{{.items[*].spec.signerName}}' | grep -qF '{signer}'; do sleep 5; done"
         )),
         PlatformCheckKind::Http { .. }
+        | PlatformCheckKind::RoutesHeld { .. }
         | PlatformCheckKind::PoolsRolled { .. }
+        | PlatformCheckKind::PreStopSleep { .. }
+        | PlatformCheckKind::ArgumentList { .. }
+        | PlatformCheckKind::AccessPolicies { .. }
+        | PlatformCheckKind::IssuerKeys { .. }
+        | PlatformCheckKind::BundleMerged { .. }
+        | PlatformCheckKind::PullSecretMade { .. }
         | PlatformCheckKind::CanaryTask => None,
     }
 }
@@ -339,7 +346,7 @@ fn room(components: &[(u32, usize, &Component, &Pack)]) -> Option<String> {
     };
     for (_, _, component, pack) in components {
         for requirement in &pack.requires {
-            if let Check::Room { cpu, memory } = &requirement.check {
+            if let Check::Room { cpu, memory, .. } = &requirement.check {
                 cpu_millis += cpu.millis();
                 memory_millis += memory.millis();
                 parts.push(format!(
@@ -452,7 +459,7 @@ fn describe(check: &Check, claim: Option<&Claim>) -> String {
             ),
             None => "A storage class is marked as the default.".into(),
         },
-        Check::Room { cpu, memory } => format!(
+        Check::Room { cpu, memory, .. } => format!(
             "The nodes have {} of CPU and {} of memory to spare.",
             cpu.as_str(),
             memory.as_str()

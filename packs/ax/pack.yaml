@@ -33,7 +33,7 @@ requires:
   - id: room
     source: "Tenir, docs/reference/upstream.md, Agent Substrate's requests as Tenir installs it"
     check:
-      room: { cpu: 200m, memory: 384Mi }
+      room: { cpu: 200m, memory: 384Mi, largestPod: { name: ax-postgres, cpu: 100m, memory: 256Mi } }
 # AX checks no credential at all, so its network policy is its only guard:
 # only pods labelled tenir.dev/ax-client=true, in namespaces labelled
 # app.kubernetes.io/managed-by=tenir, reach the server. Upstream's policy

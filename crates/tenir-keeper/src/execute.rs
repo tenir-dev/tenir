@@ -51,6 +51,87 @@ pub trait Checker {
         async { Vec::new() }
     }
 
+    /// The step's pull check, where a pod of the step waits to pull Tenir's
+    /// image under a pull Secret that the charter names: its record, with
+    /// the kubelet's cause. `Unknown` while the registry refuses the caller
+    /// or the cause is not known yet: the words say the Secret, the
+    /// namespace and that the user makes it there, and the step waits on it
+    /// and is not late meanwhile. `Failed` for any other cause: the step's
+    /// time runs as for any step. Asked while the step is not yet applied
+    /// and healthy, as its other checks are not. Nothing when the step has
+    /// no such check, when no pod waits, or when the cluster could not be
+    /// read.
+    fn step_pull_wait(
+        &self,
+        _cluster: &Name,
+        _component: &Component,
+        _pack: &Pack,
+        _step: &Step,
+    ) -> impl Future<Output = Option<CheckRecord>> + Send {
+        async { None }
+    }
+
+    /// What an operator reads when the session driver's pods in `namespace`
+    /// wait to pull `image`, Tenir's image, and the charter names the pull
+    /// Secret `secret` for it. Nothing when no such pod waits.
+    fn driver_pull_wait(
+        &self,
+        _namespace: &str,
+        _secret: &str,
+        _image: &str,
+    ) -> impl Future<Output = Option<String>> + Send {
+        async { None }
+    }
+
+    /// Whether every door pod holds `version`, the routes that the record's
+    /// head renders: the door pack's check `routes` (`routesHeld`), asked
+    /// for that version rather than for the one the door's ConfigMap holds
+    /// now, which lags while Argo CD has not applied the change. `Failed`
+    /// names each pod that lags. Nothing when it is not asked.
+    fn door_holds(
+        &self,
+        _cluster: &Name,
+        _door: &Component,
+        _pack: &Pack,
+        _version: &str,
+    ) -> impl Future<Output = Option<CheckRecord>> + Send {
+        async { None }
+    }
+
+    /// Whether a team's session driver can hold an agent's file: the
+    /// agent's ConfigMap `config_map` in `namespace` holds `file`, the file
+    /// the record's head renders, and the driver's Deployment there is
+    /// ready. Nothing on the cluster says that the driver has read it: it
+    /// reads its agents' ConfigMaps once a pass. Nothing when it is not
+    /// asked.
+    fn driver_holds(
+        &self,
+        _namespace: &str,
+        _config_map: &str,
+        _file: &str,
+    ) -> impl Future<Output = Option<CheckRecord>> + Send {
+        async { None }
+    }
+
+    /// The nodes' room: what the schedulable nodes can give pods, less what
+    /// the pods bound to them request. Nothing when it could not be read.
+    fn capacity(&self) -> impl Future<Output = Option<crate::checks::platform::Room>> + Send {
+        async { None }
+    }
+
+    /// Whether a pod of the step waits for a node: its record, `Failed`,
+    /// with the scheduler's message for one such pod and the nodes' room
+    /// beside it. Nothing when no pod waits, or when it is not asked.
+    fn unschedulable(
+        &self,
+        _cluster: &Name,
+        _component: &Component,
+        _pack: &Pack,
+        _step: &Step,
+    ) -> impl Future<Output = Option<CheckRecord>> + Send {
+        async { None }
+    }
+
     fn survey(
         &self,
         _cluster: &Name,
@@ -123,12 +204,61 @@ pub fn files(
             Some(yaml(decision).into_bytes()),
         );
     }
-    rendered(record, &next, cluster, packs, files)
+    rendered(record, &next, cluster, packs, files).map_err(|why| {
+        match unrendered_agent(record, cluster, packs, &t.platform) {
+            Some(agent) => format!(
+                "the placed agent {agent} no longer renders, and every change of the platform waits until its entry is mended: {why}"
+            ),
+            None => why,
+        }
+    })
 }
 
 /// The files of a change that brings only a new platform file, such as a
 /// workload placed on the platform, against the record at the head.
+///
+/// When it does not render because of an agent already placed, whose entry
+/// no longer renders, the error names that agent (design 19.13).
 pub fn platform_files(
+    record: &Snapshot,
+    cluster: &Name,
+    packs: &Index,
+    platform: &Platform,
+) -> Result<Files, String> {
+    files_of(record, cluster, packs, platform).map_err(|why| {
+        match unrendered_agent(record, cluster, packs, platform) {
+            Some(agent) => format!(
+                "the placed agent {agent} no longer renders, and every change of the platform waits until its entry is mended: {why}"
+            ),
+            None => why,
+        }
+    })
+}
+
+/// The agent placed on `record`'s platform, and still on `platform`,
+/// without which `platform` renders: the one whose entry no longer renders.
+/// Nothing when `platform` renders, or when no such agent alone explains
+/// why it does not.
+pub fn unrendered_agent(
+    record: &Snapshot,
+    cluster: &Name,
+    packs: &Index,
+    platform: &Platform,
+) -> Option<tenir_record::values::WorkloadRef> {
+    let placed = record.platforms.get(cluster)?;
+    platform
+        .agents
+        .iter()
+        .filter(|a| placed.agents.iter().any(|p| p.workload == a.workload))
+        .find(|a| {
+            let mut without = platform.clone();
+            without.agents.retain(|b| b.workload != a.workload);
+            files_of(record, cluster, packs, &without).is_ok()
+        })
+        .map(|a| a.workload.clone())
+}
+
+fn files_of(
     record: &Snapshot,
     cluster: &Name,
     packs: &Index,
@@ -190,14 +320,19 @@ pub fn declined_as<'r>(record: &'r Snapshot, cluster: &Name, stem: &str) -> Opti
     let found = record.changelog.iter().find(|((c, id), entry)| {
         c == cluster
             && entry.outcome == Some(tenir_record::changelog::Outcome::Declined)
-            && (id.as_str() == stem
-                || id
-                    .as_str()
-                    .strip_prefix(stem)
-                    .and_then(|rest| rest.strip_prefix('-'))
-                    .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit())))
+            && of_stem(id.as_str(), stem)
     });
     found.map(|((_, id), _)| id)
+}
+
+/// Whether the changelog entry `id` is one of a change with this stem: the
+/// stem itself, or `<stem>-<n>` for a later episode of the same change.
+pub fn of_stem(id: &str, stem: &str) -> bool {
+    id == stem
+        || id
+            .strip_prefix(stem)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// Whether a failed step of `planned` may take the cluster's whole tree back
@@ -220,9 +355,16 @@ pub fn goes_back_whole(planned: &crate::plan::Planned) -> bool {
 /// other changes name their kind first, such as `place/` or `repair/`.
 pub fn of_a_component(entry: &str) -> bool {
     !entry.contains('/')
-        && ["install-", "upgrade-", "remove-", "adopt-", "build-"]
-            .iter()
-            .any(|verb| entry.starts_with(verb))
+        && [
+            "install-",
+            "upgrade-",
+            "remove-",
+            "adopt-",
+            "build-",
+            crate::plan::SETTINGS,
+        ]
+        .iter()
+        .any(|verb| entry.starts_with(verb))
 }
 
 /// The stem of a planned change's changelog entry ids.
@@ -461,6 +603,40 @@ pub fn left(record: &Snapshot, cluster: &Name, component: &str, version: &str) -
                 .as_ref()
                 .is_some_and(|a| a.option.as_str() == "leave")
     })
+}
+
+/// The decision in which ops answered `leave` about a settings change of
+/// the values whose stem is `stem`, after a step of one of its episodes
+/// failed: `<stem>[-<n>]-<step>-check[-<n>]`. Such an answer holds those
+/// values, not every later settings change of the component: a change of
+/// other values has another stem.
+pub fn left_settings<'r>(record: &'r Snapshot, cluster: &Name, stem: &str) -> Option<&'r Id> {
+    record
+        .decisions
+        .iter()
+        .find(|(id, d)| {
+            &d.cluster == cluster
+                && d.answer
+                    .as_ref()
+                    .is_some_and(|a| a.option.as_str() == "leave")
+                && id
+                    .as_str()
+                    .strip_prefix(stem)
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .map(|rest| match rest.split_once('-') {
+                        Some((n, after))
+                            if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) =>
+                        {
+                            after
+                        }
+                        _ => rest,
+                    })
+                    .is_some_and(|step| {
+                        step.split_once("-check")
+                            .is_some_and(|(step, _)| !step.is_empty())
+                    })
+        })
+        .map(|(id, _)| id)
 }
 
 /// Whether an unanswered decision holds back a component.

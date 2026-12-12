@@ -1,0 +1,7 @@
+# A suspended session answers again within 8 seconds, the longest the gate accepts.
+base: agents
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/digest-bot declared", outcome: allowed, why: "team growth: alice is the author" }

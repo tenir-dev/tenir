@@ -72,6 +72,32 @@ fn the_console_entry_names_the_address_and_acts_for_people_only_when_set() {
 }
 
 #[test]
+fn a_team_s_own_workloads_may_call_its_agents_and_others_need_the_charter() {
+    use tenir_record::agent::Caller;
+    let charters = common::assert_all_load::<Charter>("charters/valid");
+    let (_, lab) = charters
+        .iter()
+        .find(|(path, _)| path.ends_with("agents.yaml"))
+        .unwrap();
+    let growth = Name::new("growth").unwrap();
+    let support = Name::new("support").unwrap();
+    let caller = |text: &str| Caller::parse(text).unwrap();
+    assert!(lab.allows(WorkloadType::Agent, Sandbox::Gvisor));
+    assert_eq!(lab.team_allocation(&growth).unwrap().sessions, Some(300));
+    // Growth's own tasks and agents need no entry.
+    assert!(lab.lets_call(&growth, &caller("growth/crawler")));
+    // Support's are named, and so is a namespace.
+    assert!(lab.lets_call(&growth, &caller("support/nightly-triage")));
+    assert!(lab.lets_call(&growth, &caller("pod:helpdesk/web")));
+    // Nobody else, and a team that names nobody is called by its own alone.
+    assert!(!lab.lets_call(&growth, &caller("billing/invoices")));
+    assert!(!lab.lets_call(&growth, &caller("pod:billing/web")));
+    assert!(lab.lets_call(&support, &caller("support/triage")));
+    assert!(!lab.lets_call(&support, &caller("growth/crawler")));
+    assert!(!lab.lets_call(&support, &caller("pod:helpdesk/web")));
+}
+
+#[test]
 fn the_registry_block_names_what_the_older_form_fixed() {
     let charters = common::assert_all_load::<Charter>("charters/valid");
     let charter = |file: &str| {
