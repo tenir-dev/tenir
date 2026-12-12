@@ -353,8 +353,8 @@ What each session of an agent keeps.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `files` | list of `KeptDir` | no | The directories that are to survive a suspend, a new version, a replaced worker and a Substrate upgrade. Nothing else is to. Not built yet: nothing suspends a session or saves its files, so kept files do not survive a worker's end. |
-| `saveEvery` | `Duration` | no | How often a session that never goes idle is to be saved: a suspend that waits until its files are in storage. Accepted and not acted on yet. |
+| `files` | list of `KeptDir` | no | The directories that are to survive a suspend, a new version, a replaced worker and a Substrate upgrade. Nothing else is to. They survive a suspend and the resume after it. Not built yet: a session whose worker ends is refused as crashed, since crashed sessions are not restored yet, and its caller can only end it, which loses its files. |
+| `saveEvery` | `Duration` | no | How often a session that never goes idle is saved: a suspend that waits until its files are in storage, at the session's first moment with no request in flight once it has run this long. Without it, 1 hour. |
 
 ### `KeptDir`
 
@@ -401,7 +401,7 @@ One of: string.
 
 ### `Serve`
 
-How an agent is called and kept running. Without `per`, one actor serves each session. What this release does with an agent: Tenir places an accepted agent and its team's session driver, and a caller that the agent lists reaches it through the door, one actor for each session. It does not yet draft an agent, run a trial of one, place a new version over a placed agent, take one off, or suspend, save, expire or end a session. So `suspendAfter`, `resumeWithin`, `sessions.expireAfter` and `moveEveryone`, here, and `saveEvery`, under `keep`, are accepted and not acted on yet. A change of a placed agent's `callers`, its reach or its `atOnce` passes the gate and does not take effect: the placed ones stay in force.
+How an agent is called and kept running. Without `per`, one actor serves each session. What this release does with an agent: Tenir places an accepted agent and its team's session driver, and a caller that the agent lists reaches it through the door, one actor for each session. Its session driver suspends a session idle for `suspendAfter`, saves one that runs past `saveEvery`, deletes one idle for `sessions.expireAfter`, ends one at its caller's `DELETE …/_tenir/session`, and keeps at most `atOnce` running by suspending the quietest. It does not yet draft an agent, run a trial of one, place a new version over a placed agent, take one off, measure a resume, or restore a crashed session. So `resumeWithin` and `moveEveryone` are accepted and not acted on yet. A change of a placed agent's `callers`, its reach or its `atOnce` passes the gate and does not take effect: the placed ones stay in force.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -410,9 +410,9 @@ How an agent is called and kept running. Without `per`, one actor serves each se
 | `moveEveryone` | boolean | no | Marks this version "move everyone": each session is to move to it at its next suspend, instead of finishing on the version it started on. Accepted and not acted on yet: no new version is placed over a placed agent. It keeps the same files as the version it replaces. The mark holds for the version it came with and for no later one: a later version that carries it still is refused, and one without it moves nobody. |
 | `per` | `Per` | no | `session`: one actor for each caller and `Tenir-Session` value. `tenant`: one actor for each tenant. |
 | `ready` | `UrlPath` | no | The path that answers 200 when the agent can take requests. |
-| `resumeWithin` | `Duration` | no | How soon a suspended session answers again, at most 8 seconds. Accepted and not acted on yet: no session is suspended. |
+| `resumeWithin` | `Duration` | no | How soon a suspended session answers again, at most 8 seconds. Accepted and not acted on yet: sessions are suspended and resumed, and Tenir does not yet measure a resume against it. |
 | `sessions` | `Sessions` | no | How many sessions may exist, and how long an idle one is kept. |
-| `suspendAfter` | `Duration` | no | How long a session goes without a request in flight before it is suspended. Accepted and not acted on yet: Tenir suspends no idle session. |
+| `suspendAfter` | `Duration` | no | How long a session goes without a request in flight before it is suspended, synchronously when the agent keeps files. Without it, 10 minutes. The next request resumes it. |
 | `tenantsFrom` | list of `Caller` | no | For `per: tenant` only: the callers trusted to name the tenant in `Tenir-Tenant`. Without it, each caller is its own tenant. |
 
 ### `Sessions`
@@ -421,7 +421,7 @@ How many sessions of an agent may exist, and how long an idle one is kept.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `expireAfter` | `Duration` | no | How long a session that gets no request is kept before it is to be deleted with its files. Without it, 7 days. Accepted and not acted on yet: Tenir expires no session. |
+| `expireAfter` | `Duration` | no | How long a session that gets no request is kept before it is deleted with its files. Without it, 7 days. A caller that comes back with the same session name gets a new, empty session. |
 | `max` | integer | no | The most sessions that may exist, running or suspended. Without it, 100. |
 
 ### `UrlPath`
@@ -838,8 +838,8 @@ What each session of an agent keeps.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `files` | list of `KeptDir` | no | The directories that are to survive a suspend, a new version, a replaced worker and a Substrate upgrade. Nothing else is to. Not built yet: nothing suspends a session or saves its files, so kept files do not survive a worker's end. |
-| `saveEvery` | `Duration` | no | How often a session that never goes idle is to be saved: a suspend that waits until its files are in storage. Accepted and not acted on yet. |
+| `files` | list of `KeptDir` | no | The directories that are to survive a suspend, a new version, a replaced worker and a Substrate upgrade. Nothing else is to. They survive a suspend and the resume after it. Not built yet: a session whose worker ends is refused as crashed, since crashed sessions are not restored yet, and its caller can only end it, which loses its files. |
+| `saveEvery` | `Duration` | no | How often a session that never goes idle is saved: a suspend that waits until its files are in storage, at the session's first moment with no request in flight once it has run this long. Without it, 1 hour. |
 
 ### `KeptDir`
 
@@ -928,7 +928,7 @@ One of: string.
 
 ### `Serve`
 
-How an agent is called and kept running. Without `per`, one actor serves each session. What this release does with an agent: Tenir places an accepted agent and its team's session driver, and a caller that the agent lists reaches it through the door, one actor for each session. It does not yet draft an agent, run a trial of one, place a new version over a placed agent, take one off, or suspend, save, expire or end a session. So `suspendAfter`, `resumeWithin`, `sessions.expireAfter` and `moveEveryone`, here, and `saveEvery`, under `keep`, are accepted and not acted on yet. A change of a placed agent's `callers`, its reach or its `atOnce` passes the gate and does not take effect: the placed ones stay in force.
+How an agent is called and kept running. Without `per`, one actor serves each session. What this release does with an agent: Tenir places an accepted agent and its team's session driver, and a caller that the agent lists reaches it through the door, one actor for each session. Its session driver suspends a session idle for `suspendAfter`, saves one that runs past `saveEvery`, deletes one idle for `sessions.expireAfter`, ends one at its caller's `DELETE …/_tenir/session`, and keeps at most `atOnce` running by suspending the quietest. It does not yet draft an agent, run a trial of one, place a new version over a placed agent, take one off, measure a resume, or restore a crashed session. So `resumeWithin` and `moveEveryone` are accepted and not acted on yet. A change of a placed agent's `callers`, its reach or its `atOnce` passes the gate and does not take effect: the placed ones stay in force.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -937,9 +937,9 @@ How an agent is called and kept running. Without `per`, one actor serves each se
 | `moveEveryone` | boolean | no | Marks this version "move everyone": each session is to move to it at its next suspend, instead of finishing on the version it started on. Accepted and not acted on yet: no new version is placed over a placed agent. It keeps the same files as the version it replaces. The mark holds for the version it came with and for no later one: a later version that carries it still is refused, and one without it moves nobody. |
 | `per` | `Per` | no | `session`: one actor for each caller and `Tenir-Session` value. `tenant`: one actor for each tenant. |
 | `ready` | `UrlPath` | no | The path that answers 200 when the agent can take requests. |
-| `resumeWithin` | `Duration` | no | How soon a suspended session answers again, at most 8 seconds. Accepted and not acted on yet: no session is suspended. |
+| `resumeWithin` | `Duration` | no | How soon a suspended session answers again, at most 8 seconds. Accepted and not acted on yet: sessions are suspended and resumed, and Tenir does not yet measure a resume against it. |
 | `sessions` | `Sessions` | no | How many sessions may exist, and how long an idle one is kept. |
-| `suspendAfter` | `Duration` | no | How long a session goes without a request in flight before it is suspended. Accepted and not acted on yet: Tenir suspends no idle session. |
+| `suspendAfter` | `Duration` | no | How long a session goes without a request in flight before it is suspended, synchronously when the agent keeps files. Without it, 10 minutes. The next request resumes it. |
 | `tenantsFrom` | list of `Caller` | no | For `per: tenant` only: the callers trusted to name the tenant in `Tenir-Tenant`. Without it, each caller is its own tenant. |
 
 ### `Sessions`
@@ -948,7 +948,7 @@ How many sessions of an agent may exist, and how long an idle one is kept.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `expireAfter` | `Duration` | no | How long a session that gets no request is kept before it is to be deleted with its files. Without it, 7 days. Accepted and not acted on yet: Tenir expires no session. |
+| `expireAfter` | `Duration` | no | How long a session that gets no request is kept before it is deleted with its files. Without it, 7 days. A caller that comes back with the same session name gets a new, empty session. |
 | `max` | integer | no | The most sessions that may exist, running or suspended. Without it, 100. |
 
 ### `Timestamp`

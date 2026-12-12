@@ -74,6 +74,9 @@ use tenir_record::agent::AgentFile;
 use tenir_record::changelog::CheckResult;
 
 use super::common::{self, lab};
+
+#[path = "agent_sessions.rs"]
+pub(super) mod sessions;
 use super::task::{image, image_from, root, run as command};
 use crate::cluster::Cluster;
 use crate::keeper::drive_watched;
@@ -121,7 +124,17 @@ struct Trace {
 
 impl Trace {
     fn start(cluster: &Cluster) -> anyhow::Result<Self> {
-        let dir = cluster.work.join("agent-first");
+        Self::at(cluster.work.join("agent-first"))
+    }
+
+    /// A trace kept under `agent-first/<name>`, so that the suite's
+    /// artifact `agent-first` holds it too: for a scenario that runs on the
+    /// platform agent-first leaves.
+    fn under(cluster: &Cluster, name: &str) -> anyhow::Result<Self> {
+        Self::at(cluster.work.join("agent-first").join(name))
+    }
+
+    fn at(dir: PathBuf) -> anyhow::Result<Self> {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
         Ok(Self {
@@ -422,10 +435,28 @@ impl Caller<'_> {
         body: Option<&str>,
         token: bool,
     ) -> anyhow::Result<Answer> {
+        self.call_in(SESSION, method, path, body, token)
+    }
+
+    /// [`Caller::call`], in the session `session`.
+    fn call_in(
+        &self,
+        session: &str,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        token: bool,
+    ) -> anyhow::Result<Answer> {
         let mut script = String::from(
             "d=$(mktemp -d); set -- --silent --show-error --max-time 70 --cacert /run/door/ca.pem -o \"$d/body\" -D \"$d/head\" -w '%{http_code} %{time_total}'",
         );
-        script.push_str(&format!(" -X {method} -H 'Tenir-Session: {SESSION}'"));
+        ensure!(
+            session
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "a session name with other characters than letters, digits and '-'"
+        );
+        script.push_str(&format!(" -X {method} -H 'Tenir-Session: {session}'"));
         if token {
             script.push_str("; set -- \"$@\" -H \"Authorization: Bearer $(cat /run/door/token)\"");
         }
@@ -490,9 +521,24 @@ impl Calls<'_> {
         body: Option<&str>,
         token: bool,
     ) -> anyhow::Result<(Answer, f64)> {
+        self.make_in(SESSION, what, caller, method, path, body, token)
+    }
+
+    /// [`Calls::make`], in the session `session`.
+    #[allow(clippy::too_many_arguments)]
+    fn make_in(
+        &mut self,
+        session: &str,
+        what: &str,
+        caller: &Caller<'_>,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        token: bool,
+    ) -> anyhow::Result<(Answer, f64)> {
         self.n += 1;
         let mut kept = format!(
-            "request: {method} {DOOR_URL}{path}\nfrom: the pod {CALLERS}/{pod}, service account {pod}\nheaders: Tenir-Session: {SESSION}{auth}{kind}\nbody: {body}\ntrust: the live ClusterTrustBundle of {signer}, projected into the pod\n",
+            "request: {method} {DOOR_URL}{path}\nfrom: the pod {CALLERS}/{pod}, service account {pod}\nheaders: Tenir-Session: {session}{auth}{kind}\nbody: {body}\ntrust: the live ClusterTrustBundle of {signer}, projected into the pod\n",
             pod = caller.pod,
             auth = if token {
                 format!(
@@ -513,7 +559,7 @@ impl Calls<'_> {
         let mut last = None;
         for attempt in 1..=6 {
             let at = jiff::Timestamp::now();
-            let answer = caller.call(method, path, body, token)?;
+            let answer = caller.call_in(session, method, path, body, token)?;
             kept.push_str(&format!(
                 "\n-- try {attempt}, sent {at}: status {}, {:.3} s (curl's time_total)\nanswer's headers:\n{}answer's body:\n{}\n",
                 answer.status, answer.seconds, answer.headers, answer.body

@@ -43,13 +43,13 @@
 //!    [`Ask`].
 //! 5. **Paths under `_tenir/`**, the driver's own calls, never get
 //!    `ate-target-actor`; the driver answers them itself. `DELETE` on
-//!    `_tenir/session` ends the caller's own session ([`acts`]); the
+//!    `_tenir/session` ends the caller's own session; the
 //!    scenario's suspend (`_tenir/suspend`) is not built yet: 501, with
 //!    words that say so. The path's segments are compared in any case and
 //!    with `%XX` decoded, as the door's own route matches `_tenir`.
 //! 6. **May it call, and the actor.** [`Driver::admit`]. A session Agent
 //!    Substrate reads crashed is refused with a fixed sentence, and one with
-//!    a suspend or an end under way is "try again later" ([`life`]). A
+//!    a suspend or an end under way is "try again later". A
 //!    session this server found whole, in this term of the lease, is
 //!    answered from memory with no call to Substrate. Any other is looked
 //!    for with [`Driver::find_session`], and kept when found whole; a
@@ -60,8 +60,7 @@
 //!    takes a place of the agent's `atOnce` when its request is let in, and
 //!    the router resumes it. With every place taken, the running session
 //!    that has been quiet longest and has no request in flight is suspended
-//!    first, and its place given; with none such, 503 and `Retry-After`
-//!    ([`acts`]).
+//!    first, and its place given; with none such, 503 and `Retry-After`.
 //! 8. **The answer.** Allowed: the one request header
 //!    `ate-target-actor: <atespace>/<actor>`, and nothing else on the
 //!    request or the response. Refused: the status, the body and, for 503
@@ -153,7 +152,7 @@
 //! (design 6.4 step 3, S44). A new session starts suspended, so an open
 //! counts it towards `sessions.max` alone ([`Driver::open_session`]); a
 //! request that would resume a session needs a place to run, which this
-//! server gives under its one lock ([`life`]), so two requests that race
+//! server gives under its one lock , so two requests that race
 //! for the last place get one. When every place is taken, it suspends the
 //! quietest running session with no request in flight and gives its place.
 //! When none can be suspended, the request is refused with 503 and
@@ -164,7 +163,7 @@
 //! # A session's life
 //!
 //! The server times each session from the requests in flight it counts
-//! ([`acts`], design section 7): it suspends a session idle for
+//! ([`Door::sweep`], design section 7): it suspends a session idle for
 //! `suspendAfter`, saves one that has run for `saveEvery` at its first
 //! moment with no request in flight, deletes one idle for
 //! `sessions.expireAfter` (a candidate session after 10 minutes), and ends
@@ -663,6 +662,8 @@ struct Inner<L> {
     /// Held while the team's actors are listed for a term that has no list
     /// yet, so that the first questions of a term make one list.
     listing: tokio::sync::Mutex<()>,
+    /// [`LOG_SLACK`], or less in a test.
+    slack: Mutex<Duration>,
     counters: Counters,
     /// The task that hears the driver's news.
     news: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -811,6 +812,7 @@ impl<L: Lease> Door<L> {
             opening: Mutex::new(HashMap::new()),
             flight: Mutex::new(Flight::default()),
             listing: tokio::sync::Mutex::new(()),
+            slack: Mutex::new(LOG_SLACK),
             counters: Counters::default(),
             news: Mutex::new(None),
         });
@@ -844,6 +846,13 @@ impl<L: Lease> Door<L> {
         });
         *lock(&inner.news) = Some(task);
         Self { inner }
+    }
+
+    /// Another slack than [`LOG_SLACK`], for the tests that run in real
+    /// time.
+    #[cfg(test)]
+    pub(crate) fn set_slack(&self, slack: Duration) {
+        *lock(&self.inner.slack) = slack;
     }
 
     fn driver(&self) -> &Driver<L> {
@@ -1063,9 +1072,7 @@ impl<L: Lease> Door<L> {
         } else {
             match self.driver().find_session(&file, &ask).await? {
                 Some(whole) if whole.actor.state() == ate::ActorState::Crashed => {
-                    lock(&self.inner.flight)
-                        .life
-                        .crash(&actor, Instant::now());
+                    lock(&self.inner.flight).life.crash(&actor, Instant::now());
                     return Err(Refused::fixed(
                         Sentence::Crashed,
                         format!("session {actor} is crashed"),
@@ -1259,7 +1266,10 @@ impl<L: Lease> Door<L> {
         drop(flight);
         for (file, actor, busy) in due {
             let door = self.clone();
-            tokio::spawn(async move { door.suspend_marked(&file, &actor, SuspendFor::Save, busy).await });
+            tokio::spawn(async move {
+                door.suspend_marked(&file, &actor, SuspendFor::Save, busy)
+                    .await
+            });
         }
     }
 

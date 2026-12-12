@@ -42,12 +42,12 @@ use tenir_record::agent::{ANSWER_LIMIT_SECONDS, DriverFile};
 use tenir_substrate::control::{ActorExt, ate};
 use tokio::time::{Duration, Instant};
 
+#[cfg(doc)]
+use super::LOG_SLACK;
 use super::life::Busy;
-use super::{Door, Flight, LOG_SLACK, Refused, SWEEP_IN_FLIGHT, Sentence, lock};
+use super::{Door, Flight, Refused, SWEEP_IN_FLIGHT, Sentence, lock};
 use crate::ask::{Ask, OpenError, Route};
-use crate::driver::{
-    Deleted, EndFor, Ended, Seen, SuspendFor, Suspended, candidate_expiry,
-};
+use crate::driver::{Deleted, EndFor, Ended, Seen, SuspendFor, Suspended, candidate_expiry};
 use crate::leader::Lease;
 use crate::names::{Kind, agent_of};
 
@@ -80,16 +80,17 @@ enum Work<L> {
     Expire(Arc<DriverFile>, String, Marked<L>),
 }
 
-/// How long a request of `file`'s agent is counted in flight at most: its
-/// answer limit, at most the door's, and the time its log line takes.
-pub(super) fn limit_of(file: &DriverFile) -> Duration {
-    Duration::from_secs(match file.settings.answer_within.seconds() {
-        0 => ANSWER_LIMIT_SECONDS,
-        s => s.min(ANSWER_LIMIT_SECONDS),
-    }) + LOG_SLACK
-}
-
 impl<L: Lease> Door<L> {
+    /// How long a request of `file`'s agent is counted in flight at most:
+    /// its answer limit, at most the door's, and the time its log line
+    /// takes ([`LOG_SLACK`], or less in a test).
+    pub(super) fn limit_of(&self, file: &DriverFile) -> Duration {
+        Duration::from_secs(match file.settings.answer_within.seconds() {
+            0 => ANSWER_LIMIT_SECONDS,
+            s => s.min(ANSWER_LIMIT_SECONDS),
+        }) + *lock(&self.inner.slack)
+    }
+
     /// Marks `actor` busy with `what`, with the lock held.
     fn mark(&self, flight: &mut Flight, actor: &str, what: Busy) -> Marked<L> {
         flight.life.busy.insert(actor.to_owned(), what);
@@ -112,7 +113,7 @@ impl<L: Lease> Door<L> {
         self.driver()
             .leadership()
             .term_since()
-            .is_some_and(|since| now.saturating_duration_since(since) >= limit_of(file))
+            .is_some_and(|since| now.saturating_duration_since(since) >= self.limit_of(file))
     }
 
     /// Since when `actor`, running as `since_seen`, has had no request in
@@ -222,7 +223,10 @@ impl<L: Lease> Door<L> {
             return Ok(());
         }
         let _listing = self.inner.listing.lock().await;
-        if lock(&self.inner.flight).life.knows(self.driver().leadership().term()) {
+        if lock(&self.inner.flight)
+            .life
+            .knows(self.driver().leadership().term())
+        {
             return Ok(());
         }
         let stamp = self.driver().count_stamp();
@@ -236,7 +240,9 @@ impl<L: Lease> Door<L> {
             .map(Seen::of)
             .collect();
         let term = self.driver().leadership().term();
-        lock(&self.inner.flight).life.listed(term, stamp_at(&stamp), &seen);
+        lock(&self.inner.flight)
+            .life
+            .listed(term, stamp_at(&stamp), &seen);
         Ok(())
     }
 
@@ -317,7 +323,7 @@ impl<L: Lease> Door<L> {
         actor: &str,
         request_id: &str,
     ) -> Result<(), Refused> {
-        let limit = limit_of(file);
+        let limit = self.limit_of(file);
         for attempt in 0..2 {
             self.ensure_listed().await?;
             let marked = {
@@ -505,7 +511,9 @@ impl<L: Lease> Door<L> {
                         .await
                         .then_some((actor, Some(why))),
                     Work::Expire(file, actor, marked) => {
-                        let ended = self.end_marked(&file, &actor, EndFor::Expired, marked).await;
+                        let ended = self
+                            .end_marked(&file, &actor, EndFor::Expired, marked)
+                            .await;
                         matches!(ended, Ok(Ended::Deleted(Deleted::Now | Deleted::Deleting)))
                             .then_some((actor, None))
                     }
@@ -560,9 +568,7 @@ impl<L: Lease> Door<L> {
                 eprintln!("tenir session-driver: ended session {actor} ({why:?})");
             }
             Ok(Ended::Running { state }) => {
-                eprintln!(
-                    "tenir session-driver: session {actor} is {state}, not expired: kept"
-                );
+                eprintln!("tenir session-driver: session {actor} is {state}, not expired: kept");
             }
             Err(e) => eprintln!("tenir session-driver: ending session {actor} ({why:?}): {e}"),
         }
@@ -621,18 +627,18 @@ impl<L: Lease> Door<L> {
         };
         let door = self.clone();
         let file = file.clone();
-        let ended = tokio::spawn(async move {
-            door.end_marked(&file, &actor, EndFor::Caller, marked).await
-        })
-        .await;
+        let ended =
+            tokio::spawn(
+                async move { door.end_marked(&file, &actor, EndFor::Caller, marked).await },
+            )
+            .await;
         match ended {
             Ok(Ok(Ended::Deleted(Deleted::Now | Deleted::Deleting) | Ended::Running { .. })) => {
                 Refused::done(204)
             }
-            Ok(Ok(Ended::Deleted(Deleted::AlreadyGone))) => Refused::fixed(
-                Sentence::NoSession,
-                "no such session to end".to_owned(),
-            ),
+            Ok(Ok(Ended::Deleted(Deleted::AlreadyGone))) => {
+                Refused::fixed(Sentence::NoSession, "no such session to end".to_owned())
+            }
             Ok(Err(e)) => Refused::from(OpenError::from(e)),
             Err(e) => Refused::fixed(Sentence::Fault, format!("ending the session failed: {e}")),
         }

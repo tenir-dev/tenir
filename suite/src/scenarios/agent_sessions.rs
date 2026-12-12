@@ -1,0 +1,432 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A session's life on a real Agent Substrate, when nothing goes wrong
+//! (design section 7): idle suspends, a resume with the kept files, the cap
+//! on sessions, an end at the caller's request, and expiry. It runs on the
+//! platform agent-first leaves, in the same job, after it: the notes sample,
+//! placed with short settings (`suspendAfter` 45 s, `sessions.max` 3,
+//! `expireAfter` 2 m, in `fixtures/records/agent-first`), its team's
+//! session driver, and the callers caller-a and caller-b. Run alone on a
+//! cluster without that platform, it says so and fails.
+//!
+//! What it shows, from the callers' pods through the door, and from Agent
+//! Substrate's own list:
+//!
+//! 1. A note written in a session is read back after the driver suspended
+//!    the session for being idle: the actor reads `SUSPENDED` within
+//!    `suspendAfter` and a margin of the write, and the next request,
+//!    which the router resumes, reads the note. The resume is timed (the
+//!    call, with its tries on `503 still resuming`), printed, and compared
+//!    with the agent's `resumeWithin`; a resume over it is said, and does
+//!    not fail the scenario: Tenir does not yet act on `resumeWithin`.
+//! 2. New sessions are opened until the driver refuses one: 429, with its
+//!    reason, while Agent Substrate holds exactly `sessions.max` serving
+//!    sessions of notes. With `atOnce` 3, the sessions it opens make room
+//!    by suspending the quietest running one (design 6.4 step 3).
+//! 3. `DELETE …/_tenir/session` ends the caller's session: 204, and the
+//!    actor is gone from Agent Substrate; the same name then opens a new,
+//!    empty session, an actor of another uid with no note.
+//! 4. That new session, left alone, is suspended and then deleted once it
+//!    has had no request for `expireAfter`: it is gone from Agent Substrate.
+//!
+//! What it adds to the job: about 5 minutes, mostly waiting: up to
+//! `suspendAfter` and a pass for the idle suspend, and `suspendAfter`, a
+//! pass (30 s) and `expireAfter` for the expiry.
+
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, ensure};
+use tenir_record::agent::AgentFile;
+use tenir_substrate::control::{ActorExt, ate};
+
+use super::{AGENT, CALLERS, Caller, Calls, RUNS, TEAM, Trace, notes_of};
+use crate::cluster::Cluster;
+use crate::substrate::Api;
+
+pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
+    let trace = Trace::under(cluster, "agent-sessions")?;
+    let outcome = scenario(cluster, &trace).await;
+    if let Err(e) = &outcome {
+        trace.say(format!("FAILED: {e:#}"));
+    }
+    trace.collect(cluster);
+    let clean = trace.check_secrets();
+    outcome?;
+    clean
+}
+
+/// One serving session of notes, as Agent Substrate lists it.
+#[derive(Debug, Clone, PartialEq)]
+struct Session {
+    name: String,
+    uid: String,
+    state: ate::ActorState,
+}
+
+/// The serving sessions of notes, as Agent Substrate lists them, kept in
+/// the trace as `substrate/<when>.txt`.
+async fn sessions(
+    cluster: &Cluster,
+    api: &Api,
+    trace: &Trace,
+    when: &str,
+) -> anyhow::Result<Vec<Session>> {
+    let control = api.control(cluster).await?;
+    let listed = control.list_actors(TEAM).await?;
+    let serving = format!("{AGENT}--");
+    let candidate = format!("{AGENT}--p");
+    let mut found: Vec<Session> = listed
+        .iter()
+        .filter(|a| a.name().starts_with(&serving) && !a.name().starts_with(&candidate))
+        .filter(|a| a.state() != ate::ActorState::Deleting)
+        .map(|a| Session {
+            name: a.name().to_owned(),
+            uid: a.uid().to_owned(),
+            state: a.state(),
+        })
+        .collect();
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    trace.write(
+        &format!(
+            "substrate/{}.txt",
+            when.replace(|c: char| !c.is_ascii_alphanumeric(), "-")
+        ),
+        &format!("{when}: {} actors in {TEAM}\n{listed:#?}\n", listed.len()),
+    );
+    Ok(found)
+}
+
+/// Polls Agent Substrate every 2 s until `done` holds of notes' serving
+/// sessions, for at most `within`: the time it took, or an error that says
+/// what was last seen.
+async fn wait_for(
+    cluster: &Cluster,
+    api: &Api,
+    trace: &Trace,
+    what: &str,
+    within: Duration,
+    done: impl Fn(&[Session]) -> bool,
+) -> anyhow::Result<Duration> {
+    let started = Instant::now();
+    loop {
+        let control = api.control(cluster).await?;
+        let listed = control.list_actors(TEAM).await?;
+        let now: Vec<Session> = listed
+            .iter()
+            .filter(|a| a.state() != ate::ActorState::Deleting)
+            .map(|a| Session {
+                name: a.name().to_owned(),
+                uid: a.uid().to_owned(),
+                state: a.state(),
+            })
+            .collect();
+        if done(&now) {
+            let took = started.elapsed();
+            sessions(cluster, api, trace, &format!("when {what}")).await?;
+            return Ok(took);
+        }
+        if started.elapsed() > within {
+            sessions(cluster, api, trace, &format!("not {what}")).await?;
+            anyhow::bail!(
+                "{what}: not within {} s; Agent Substrate holds {now:?}",
+                within.as_secs()
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
+    let began = Instant::now();
+    // The platform agent-first left: the agent's file and the callers.
+    let text = cluster
+        .kubectl(&[
+            "-n",
+            RUNS,
+            "get",
+            "configmap",
+            AGENT,
+            "-o",
+            "jsonpath={.data.agent\\.yaml}",
+        ])
+        .context("agent-sessions runs on the platform agent-first leaves: run agent-first first, in the same run")?;
+    let file = AgentFile::read(&text).map_err(|e| anyhow::anyhow!("the agent's file: {e:?}"))?;
+    let settings = &file.settings;
+    let suspend_after = Duration::from_secs(settings.suspend_after.seconds());
+    let expire_after = Duration::from_secs(settings.sessions.expire_after.seconds());
+    let resume_within = Duration::from_secs(settings.resume_within.seconds());
+    let max = usize::try_from(settings.sessions.max)?;
+    trace.say(format!(
+        "notes, as its file says: suspendAfter {} s, resumeWithin {} s, answerWithin {} s, sessions.max {max}, expireAfter {} s, atOnce {}, saveEvery {:?}",
+        suspend_after.as_secs(),
+        resume_within.as_secs(),
+        settings.answer_within.seconds(),
+        expire_after.as_secs(),
+        settings.at_once,
+        settings.save_every.as_ref().map(|d| d.seconds()),
+    ));
+    ensure!(
+        suspend_after <= Duration::from_secs(120) && expire_after <= Duration::from_secs(300),
+        "agent-sessions needs notes' short settings (suspendAfter at most 2 m, expireAfter at most 5 m), as fixtures/records/agent-first gives them"
+    );
+    cluster
+        .kubectl(&["-n", CALLERS, "get", "pod", "caller-a", "caller-b"])
+        .context(
+            "agent-sessions runs on the platform agent-first leaves: its callers are not there",
+        )?;
+    let a = Caller {
+        cluster,
+        namespace: CALLERS,
+        pod: "caller-a",
+    };
+    let b = Caller {
+        cluster,
+        namespace: CALLERS,
+        pod: "caller-b",
+    };
+    let api = Api::default();
+    let mut calls = Calls { trace, n: 0 };
+    let base = format!("/{TEAM}/{AGENT}");
+    let before = sessions(cluster, &api, trace, "before agent-sessions").await?;
+    trace.say(format!(
+        "notes' serving sessions before: {:?}",
+        before
+            .iter()
+            .map(|s| (&s.name, s.state.as_str_name()))
+            .collect::<Vec<_>>()
+    ));
+
+    // 1. A note survives an idle suspend and the resume after it.
+    let note = "a note kept across an idle suspend";
+    let (wrote, _) = calls.make_in(
+        "life-1",
+        "caller-a writes a note in session life-1",
+        &a,
+        "POST",
+        &format!("{base}/notes"),
+        Some(note),
+        true,
+    )?;
+    ensure!(
+        wrote.status == 201,
+        "caller-a's note: {} {}",
+        wrote.status,
+        wrote.body
+    );
+    let written = Instant::now();
+    let after = sessions(cluster, &api, trace, "after the write in life-1").await?;
+    let new: Vec<&Session> = after
+        .iter()
+        .filter(|s| !before.iter().any(|b| b.name == s.name))
+        .collect();
+    ensure!(
+        new.len() == 1,
+        "the write in life-1 made {} new sessions: {new:?}",
+        new.len()
+    );
+    let life = new[0].clone();
+    trace.say(format!(
+        "session life-1 of caller-a is the actor {}",
+        life.name
+    ));
+    // The driver's sweep runs every second; a margin for the runner.
+    let margin = Duration::from_secs(45);
+    let waited = wait_for(
+        cluster,
+        &api,
+        trace,
+        "life-1 is suspended",
+        suspend_after + margin,
+        |now| {
+            now.iter()
+                .any(|s| s.name == life.name && s.state == ate::ActorState::Suspended)
+        },
+    )
+    .await?;
+    trace.say(format!(
+        "life-1 read SUSPENDED {:.1} s after its write's answer, found after {:.1} s of looking (suspendAfter {} s; the driver's sweep runs every second, the list here every 2 s)",
+        written.elapsed().as_secs_f64(),
+        waited.as_secs_f64(),
+        suspend_after.as_secs()
+    ));
+    ensure!(
+        written.elapsed() + Duration::from_secs(2) >= suspend_after,
+        "life-1 was suspended {:.1} s after its last request, before suspendAfter",
+        written.elapsed().as_secs_f64()
+    );
+    let (read, resume) = calls.make_in(
+        "life-1",
+        "caller-a reads its note after the idle suspend",
+        &a,
+        "GET",
+        &format!("{base}/notes"),
+        None,
+        true,
+    )?;
+    ensure!(
+        read.status == 200,
+        "caller-a's read after the suspend: {} {}",
+        read.status,
+        read.body
+    );
+    ensure!(
+        notes_of(&read.body)? == [note],
+        "after the idle suspend, life-1 read {:?}",
+        read.body
+    );
+    trace.say(format!(
+        "RESUME: life-1 answered with its note {resume:.3} s after the read was sent (kubectl exec and the router's tries included; curl's own time of the last try {:.3} s); the agent's resumeWithin is {} s: {}",
+        read.seconds,
+        resume_within.as_secs(),
+        if Duration::from_secs_f64(read.seconds) <= resume_within {
+            "within it"
+        } else {
+            "OVER it (said, not failed: Tenir does not act on resumeWithin yet)"
+        }
+    ));
+
+    // 2. sessions.max.
+    let mut refused = None;
+    for n in 1..=max + 1 {
+        let session = format!("max-{n}");
+        let (got, _) = calls.make_in(
+            &session,
+            &format!("caller-b opens session {session}"),
+            &b,
+            "GET",
+            &format!("{base}/notes"),
+            None,
+            true,
+        )?;
+        match got.status {
+            200 => continue,
+            429 => {
+                refused = Some((session, got));
+                break;
+            }
+            other => anyhow::bail!("caller-b's session {session}: {other} {}", got.body),
+        }
+    }
+    let (session, got) = refused.with_context(|| {
+        format!(
+            "{} new sessions and none refused, with sessions.max {max}",
+            max + 1
+        )
+    })?;
+    let at_refusal = sessions(cluster, &api, trace, "at the refusal for sessions.max").await?;
+    ensure!(
+        got.body.contains(&format!("has {max} sessions")),
+        "the 429 does not give its reason: {}",
+        got.body
+    );
+    ensure!(
+        at_refusal.len() == max,
+        "at the refusal Agent Substrate holds {} serving sessions of notes, not sessions.max {max}: {at_refusal:?}",
+        at_refusal.len()
+    );
+    trace.say(format!(
+        "MAX: caller-b's session {session} was refused 429 ({}), with {max} serving sessions in Agent Substrate",
+        got.body.trim()
+    ));
+    let running = at_refusal
+        .iter()
+        .filter(|s| s.state == ate::ActorState::Running)
+        .count();
+    trace.say(format!(
+        "atOnce {}: {running} of the {max} sessions read RUNNING at the refusal",
+        settings.at_once
+    ));
+    ensure!(
+        running <= usize::try_from(settings.at_once)?,
+        "{running} sessions run, over atOnce {}",
+        settings.at_once
+    );
+
+    // 3. The caller ends its session; the name opens a new, empty one.
+    let (ended, _) = calls.make_in(
+        "life-1",
+        "caller-a ends session life-1",
+        &a,
+        "DELETE",
+        &format!("{base}/_tenir/session"),
+        None,
+        true,
+    )?;
+    ensure!(
+        ended.status == 204,
+        "caller-a's end of life-1: {} {}",
+        ended.status,
+        ended.body
+    );
+    wait_for(
+        cluster,
+        &api,
+        trace,
+        "life-1 is gone after its end",
+        Duration::from_secs(30),
+        |now| !now.iter().any(|s| s.uid == life.uid),
+    )
+    .await?;
+    trace.say(format!(
+        "END: DELETE {base}/_tenir/session answered 204, and the actor {} of uid {} is gone",
+        life.name, life.uid
+    ));
+    let (fresh, _) = calls.make_in(
+        "life-1",
+        "caller-a reads session life-1 again, after its end",
+        &a,
+        "GET",
+        &format!("{base}/notes"),
+        None,
+        true,
+    )?;
+    ensure!(
+        fresh.status == 200,
+        "caller-a's read after the end: {} {}",
+        fresh.status,
+        fresh.body
+    );
+    ensure!(
+        notes_of(&fresh.body)?.is_empty(),
+        "the ended session's name opened a session with notes: {}",
+        fresh.body
+    );
+    let reopened = sessions(cluster, &api, trace, "after life-1 was opened again").await?;
+    let again = reopened
+        .iter()
+        .find(|s| s.name == life.name)
+        .context("life-1's name opened no actor")?
+        .clone();
+    ensure!(
+        again.uid != life.uid,
+        "life-1's name reached the ended actor again"
+    );
+    trace.say(format!(
+        "END: the same name opened a new, empty session: {} of uid {}",
+        again.name, again.uid
+    ));
+
+    // 4. Expiry.
+    let left = Instant::now();
+    let took = wait_for(
+        cluster,
+        &api,
+        trace,
+        "the new life-1 has expired",
+        suspend_after + expire_after + Duration::from_secs(30) + margin + margin,
+        |now| !now.iter().any(|s| s.uid == again.uid),
+    )
+    .await?;
+    trace.say(format!(
+        "EXPIRY: the new life-1, left alone, is gone from Agent Substrate {:.0} s after its last request (suspendAfter {} s, then expireAfter {} s from its suspend, seen by a pass every 30 s)",
+        left.elapsed().as_secs_f64().max(took.as_secs_f64()),
+        suspend_after.as_secs(),
+        expire_after.as_secs()
+    ));
+    trace.say(format!(
+        "agent-sessions took {:.0} s",
+        began.elapsed().as_secs_f64()
+    ));
+    Ok(())
+}

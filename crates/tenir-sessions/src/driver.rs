@@ -1194,7 +1194,7 @@ impl<L: Lease> Driver<L> {
     ///
     /// A new session is refused when the agent is retiring, when the version
     /// it would get cannot be used, and when the agent has `sessions.max`
-    /// sessions of its kind ([`bounds`]: serving sessions on the serving
+    /// sessions of its kind (serving sessions on the serving
     /// route, candidate ones on the candidate route, design 19.10). A new
     /// session starts suspended, so it takes no place of `atOnce` here: the
     /// door's server gives it one when a request would resume it. The counts
@@ -1574,10 +1574,7 @@ impl<L: Lease> Driver<L> {
         };
         let state = session.state();
         if why == EndFor::Expired
-            && !matches!(
-                state,
-                ate::ActorState::Suspended | ate::ActorState::Crashed
-            )
+            && !matches!(state, ate::ActorState::Suspended | ate::ActorState::Crashed)
         {
             return Ok(Ended::Running {
                 state: state_text(state),
@@ -1602,7 +1599,9 @@ impl<L: Lease> Driver<L> {
                 }
             ),
         };
-        Ok(Ended::Deleted(self.delete_session_said(&session, said).await?))
+        Ok(Ended::Deleted(
+            self.delete_session_said(&session, said).await?,
+        ))
     }
 
     /// Deletes a candidate session, with its files and egress policy. A

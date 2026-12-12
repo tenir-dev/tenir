@@ -781,24 +781,27 @@ async fn a_route_of_another_team_or_an_agent_not_held_is_refused() {
 }
 
 #[tokio::test]
-async fn the_driver_s_own_paths_are_refused_as_not_built_and_get_no_target() {
+async fn the_driver_s_own_paths_are_answered_by_the_driver_and_get_no_target() {
     let r = rig().await;
-    for path in [
-        "_tenir/session",
-        "_tenir",
-        "_TeNiR/suspend",
-        "%5Ftenir/session",
-        "%5ftEnIr",
-        "_t%65nir/x",
-    ] {
+    // The scenario's suspend, and any other call: not built.
+    for path in ["_tenir", "_TeNiR/suspend", "%5ftEnIr", "_t%65nir/x"] {
         let (status, body, _) = refusal(
             &r.ask(serving(path, Claims::Pod(LISTED_POD), Some("s1")))
                 .await,
         );
         assert_eq!(status, 501, "{path}: {body}");
-        assert!(body.contains("_tenir/"), "{body}");
+        assert!(body.contains("_tenir/suspend"), "{body}");
     }
-    // On the candidate route too.
+    // The session's path takes DELETE alone, in any spelling.
+    for path in ["_tenir/session", "%5Ftenir/session", "_TENIR/Session"] {
+        let (status, _, _) = refusal(
+            &r.ask(serving(path, Claims::Pod(LISTED_POD), Some("s1")))
+                .await,
+        );
+        assert_eq!(status, 405, "{path}");
+    }
+    // On the candidate route too: the Job that opened a candidate session
+    // ends it (design 19.10).
     let scenario = "system:serviceaccount:tenir-runs-growth:tenir-scenario";
     let q = question(
         "growth/notes/_candidate",
@@ -806,7 +809,8 @@ async fn the_driver_s_own_paths_are_refused_as_not_built_and_get_no_target() {
         Claims::Pod(scenario),
         &[(SESSION_HEADER, "p")],
     );
-    assert_eq!(refusal(&r.ask(q).await).0, 501);
+    assert_eq!(refusal(&r.ask(q.clone()).await).0, 405);
+    assert_eq!(refusal(&r.ask(with_method(q, "DELETE")).await).0, 404);
     // `_tenirx` is the agent's own path.
     assert!(
         target(
@@ -1407,10 +1411,12 @@ fn candidate(session: &str) -> CheckRequest {
     )
 }
 
-/// What a caller reads when `notes` runs `n` sessions, its `atOnce`.
+/// What a caller reads when `notes` runs `n` sessions, its `atOnce`, and
+/// none can be suspended: in these tests the replica has led for less than
+/// the agent's answer limit (2 minutes), so it suspends nothing.
 fn at_once_words(n: u32) -> String {
     format!(
-        "notes runs as many sessions as it may at once ({n}, its atOnce): a new session is refused until one of its sessions ends; try again later\n"
+        "notes runs as many sessions as it may at once ({n}, its atOnce), and none of them can be suspended now to make room: try again later\n"
     )
 }
 
@@ -1426,7 +1432,7 @@ async fn the_at_once_th_session_is_made_and_the_next_is_503_with_retry_after_and
         &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("three")))
             .await,
     );
-    assert_eq!((status, retry.as_deref()), (503, Some("30")));
+    assert_eq!((status, retry.as_deref()), (503, Some("5")));
     assert_eq!(body, at_once_words(2));
     // Another listed caller's new session too: the bound is the agent's.
     let (status, body, _) = refusal(
@@ -1488,7 +1494,7 @@ async fn candidate_sessions_take_room_from_at_once_and_a_delete_gives_it_back() 
     );
     assert_eq!(
         (status, body.as_str(), retry.as_deref()),
-        (503, at_once_words(2).as_str(), Some("30"))
+        (503, at_once_words(2).as_str(), Some("5"))
     );
     assert_eq!(refusal(&r.ask(candidate("q")).await).0, 503);
     assert_eq!(r.fake.count("CreateActor"), 2);
@@ -1498,6 +1504,8 @@ async fn candidate_sessions_take_room_from_at_once_and_a_delete_gives_it_back() 
         r.driver.delete_candidate(&at_once(2), p).await.unwrap(),
         crate::driver::Deleted::Now
     );
+    // The server hears of the delete in a task of its own.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         target(
             &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
@@ -1508,13 +1516,14 @@ async fn candidate_sessions_take_room_from_at_once_and_a_delete_gives_it_back() 
     assert_eq!(r.fake.count("CreateActor"), 3);
 }
 
-/// S46 a: a full agent refuses a new session after the one read that finds
-/// no such actor, before the agent's lock. A hundred new names, asked at once
-/// while the agent's lock is held elsewhere, are each refused after one
-/// `GetActor` and nothing else: no open starts, and nobody waits on the
-/// lock. A place the driver's own delete frees is then seen without a list.
+/// S46 a: an agent that runs all it may, with no session free to suspend,
+/// refuses a new session from the server's own count, before any call and
+/// before the agent's lock. A hundred new names, asked at once while the
+/// agent's lock is held elsewhere, are each refused with no call at all: no
+/// open starts, and nobody waits on the lock. A place the driver's own
+/// delete frees is then seen without a list.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_full_agent_refuses_new_names_after_one_read_each_and_before_its_lock() {
+async fn a_full_agent_refuses_new_names_with_no_call_and_before_its_lock() {
     let file = at_once(2);
     let r = rig_with(file.clone()).await;
     let p = target(&r.ask(candidate("p")).await).unwrap();
@@ -1544,13 +1553,13 @@ async fn a_full_agent_refuses_new_names_after_one_read_each_and_before_its_lock(
         match decision {
             Decision::Refused(refused) => assert_eq!(
                 (refused.status, refused.body.as_str(), refused.retry_after),
-                (503, words, Some(30))
+                (503, words, Some(5))
             ),
             other => panic!("{other:?}"),
         }
     }
-    assert_eq!(r.fake.count("GetActor"), 100, "{:?}", r.fake.calls());
-    assert_eq!(r.fake.calls().len(), 100, "{:?}", r.fake.calls());
+    // The places to run are the server's own count: no call at all.
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
     assert_eq!(
         r.driver.lock_users(&file.agent),
         1,
@@ -1565,6 +1574,7 @@ async fn a_full_agent_refuses_new_names_after_one_read_each_and_before_its_lock(
         r.driver.delete_candidate(&file, p).await.unwrap(),
         crate::driver::Deleted::Now
     );
+    tokio::time::sleep(Duration::from_millis(100)).await;
     r.fake.forget_calls();
     assert!(
         target(
@@ -1606,8 +1616,10 @@ async fn two_new_sessions_that_race_for_the_last_place_make_one_actor() {
         .map(refusal)
         .collect();
     assert_eq!(refused[0].0, 503, "{refused:?}");
-    assert_eq!(refused[0].2.as_deref(), Some("30"));
-    assert_eq!(r.fake.count("CreateActor"), 2);
+    assert_eq!(refused[0].2.as_deref(), Some("5"));
+    // Both new sessions were made, suspended, within sessions.max; the last
+    // place to run went to one of them.
+    assert_eq!(r.fake.count("CreateActor"), 3);
 }
 
 #[tokio::test]
@@ -1755,4 +1767,527 @@ async fn a_version_substrate_refuses_says_a_fixed_sentence_without_substrate_s_t
         "the version this agent gives new sessions cannot be used now, and its owner sees why in the agent's events; the driver's log has the cause under the request id req-unusable-1\n"
     );
     r.fake.take_refusals();
+}
+
+// A session's life (design section 7, 6.3, 6.4 step 3): the server's
+// sweep, the save at a request's end, the end at a caller's request, room
+// under atOnce and a crashed session.
+
+/// `notes`, with an idle session suspended after 1 s and an answer limit
+/// of 1 s, then `change`.
+fn quick(change: impl FnOnce(&mut tenir_record::agent::AgentFile)) -> DriverFile {
+    let mut f = notes_file();
+    f.settings.suspend_after = tenir_record::values::Duration::parse("1s").unwrap();
+    f.settings.answer_within = tenir_record::values::Duration::parse("1s").unwrap();
+    change(&mut f);
+    read(&f)
+}
+
+fn every(text: &str) -> tenir_record::values::Duration {
+    tenir_record::values::Duration::parse(text).unwrap()
+}
+
+/// A rig whose server counts no slack after the answer limit, and whose
+/// replica has led for longer than the answer limit, 1 s: it may suspend.
+async fn settled_rig(file: DriverFile) -> Rig {
+    let r = rig_with(file).await;
+    r.door.set_slack(Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    r
+}
+
+/// A rig as [`settled_rig`] gives, for a file whose answer limit is
+/// `answer` seconds: a request stays counted in flight that long.
+async fn settled_rig_for(file: DriverFile, answer: u64) -> Rig {
+    let r = rig_with(file).await;
+    r.door.set_slack(Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(answer * 1000 + 100)).await;
+    r
+}
+
+/// One request of `who` in `session`, let in, and resumed by the stand-in
+/// router as the real one does: its actor and request id.
+async fn let_in(r: &Rig, who: Claims<'_>, session: &str) -> (String, String) {
+    let q = serving("x", who, Some(session));
+    let id = request_id(&q);
+    let answer = r.ask(q).await;
+    let actor = target(&answer)
+        .unwrap_or_else(|| panic!("{session}: {answer:?}"))
+        .strip_prefix("growth/")
+        .unwrap()
+        .to_owned();
+    assert_eq!(r.fake.request("growth", &actor).status, 200, "{session}");
+    (actor, id)
+}
+
+/// What Substrate reads of `actor`.
+fn state(r: &Rig, actor: &str) -> tenir_substrate::control::ate::ActorState {
+    r.fake.actor("growth", actor).unwrap().state()
+}
+
+/// A pass's list of the team's actors, as the server hears it.
+async fn pass(r: &Rig) {
+    let stamp = r.driver.count_stamp();
+    let actors = r.driver.actors().await.unwrap();
+    r.driver.recount(stamp, &actors);
+    // The server hears the news in a task of its own.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+fn with_method(mut q: CheckRequest, method: &str) -> CheckRequest {
+    let http = q
+        .attributes
+        .as_mut()
+        .unwrap()
+        .request
+        .as_mut()
+        .unwrap()
+        .http
+        .as_mut()
+        .unwrap();
+    http.method = method.to_owned();
+    http.headers.insert(":method".to_owned(), method.to_owned());
+    q
+}
+
+/// `DELETE …/_tenir/session` of `who`'s session `session`.
+fn end_of(who: Claims<'_>, session: &str) -> CheckRequest {
+    with_method(
+        question(
+            "growth/notes",
+            "/growth/notes/_tenir/session",
+            who,
+            &[(SESSION_HEADER, session)],
+        ),
+        "DELETE",
+    )
+}
+
+use tenir_substrate::control::ate::{ActorState, DurabilityMode};
+
+#[tokio::test]
+async fn an_idle_session_is_suspended_after_suspend_after_and_the_next_request_resumes_it() {
+    let r = settled_rig(quick(|_| {})).await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    r.door.logged(&line(&id, 200));
+    assert_eq!(
+        r.door.sweep().await,
+        Swept::default(),
+        "not idle for 1 s yet"
+    );
+    assert_eq!(state(&r, &actor), ActorState::Running);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let swept = r.door.sweep().await;
+    assert_eq!(swept.suspended, [(actor.clone(), SuspendFor::Idle)]);
+    assert_eq!(state(&r, &actor), ActorState::Suspended);
+    // notes keeps /data: synchronously.
+    assert_eq!(r.fake.suspend_modes(), [DurabilityMode::Synchronous]);
+    let (again, _) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    assert_eq!(again, actor);
+    assert_eq!(state(&r, &actor), ActorState::Running);
+    assert_eq!(r.fake.count("CreateActor"), 1);
+}
+
+#[tokio::test]
+async fn a_session_with_a_request_in_flight_is_not_suspended_until_its_log_line_comes() {
+    // A request is counted in flight for its answer limit, 3 s here.
+    let r = settled_rig_for(quick(|f| f.settings.answer_within = every("3s")), 3).await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(r.door.sweep().await, Swept::default());
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+    assert_eq!(state(&r, &actor), ActorState::Running);
+    r.door.logged(&line(&id, 200));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(actor.clone(), SuspendFor::Idle)]
+    );
+}
+
+#[tokio::test]
+async fn a_request_that_comes_during_a_suspend_is_told_to_try_later_and_the_save_is_kept() {
+    let r = settled_rig(quick(|_| {})).await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    r.door.logged(&line(&id, 200));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    r.fake.delay("SuspendActor", Duration::from_millis(800));
+    let door = r.door.clone();
+    let sweeping = tokio::spawn(async move { door.sweep().await });
+    for _ in 0..100 {
+        if r.fake.in_server("SuspendActor") == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        r.fake.in_server("SuspendActor"),
+        1,
+        "the suspend is under way"
+    );
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("s1"));
+    let id = request_id(&q);
+    let (status, body, retry) = refusal(&r.ask(q).await);
+    assert_eq!((status, retry.as_deref()), (503, Some("2")));
+    assert_eq!(
+        body,
+        format!("{}\n", Sentence::Later.sentence("growth", &id))
+    );
+    let swept = sweeping.await.unwrap();
+    assert_eq!(swept.suspended, [(actor.clone(), SuspendFor::Idle)]);
+    assert_eq!(state(&r, &actor), ActorState::Suspended);
+    assert_eq!(r.fake.suspend_modes(), [DurabilityMode::Synchronous]);
+    // Once it is saved, the request gets in and the router resumes it.
+    let (again, _) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    assert_eq!(again, actor);
+    assert_eq!(r.fake.count("SuspendActor"), 1);
+}
+
+#[tokio::test]
+async fn a_session_that_has_run_for_save_every_is_saved_at_its_first_moment_without_a_request() {
+    let r = settled_rig_for(
+        quick(|f| {
+            f.settings.suspend_after = every("1h");
+            f.settings.save_every = Some(every("1s"));
+            f.settings.answer_within = every("3s");
+        }),
+        3,
+    )
+    .await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        r.door.sweep().await,
+        Swept::default(),
+        "a request is in flight"
+    );
+    assert_eq!(state(&r, &actor), ActorState::Running);
+    // Its log line ends the last request in flight: the save starts then.
+    r.door.logged(&line(&id, 200));
+    for _ in 0..100 {
+        if state(&r, &actor) == ActorState::Suspended {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(state(&r, &actor), ActorState::Suspended);
+    assert_eq!(r.fake.suspend_modes(), [DurabilityMode::Synchronous]);
+    // A sweep saves one too, at a moment with no request in flight.
+    let (_, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    r.door.logged(&line(&id, 200));
+    assert_eq!(
+        r.door.sweep().await,
+        Swept::default(),
+        "it has run for less than 1 s"
+    );
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(actor.clone(), SuspendFor::Save)]
+    );
+}
+
+#[tokio::test]
+async fn a_session_idle_for_expire_after_is_deleted_and_its_name_opens_a_new_empty_session() {
+    let r = rig_with(quick(|f| f.settings.sessions.expire_after = every("2s"))).await;
+    // Substrate's times are an hour old: the server's own count decides.
+    r.fake
+        .set_time(std::time::SystemTime::now() - Duration::from_secs(3600));
+    r.door.set_slack(Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    let uid = r.fake.actor("growth", &actor).unwrap().uid().to_owned();
+    r.fake.write_file("growth", &actor, "/data/note", b"kept");
+    r.door.logged(&line(&id, 200));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(actor.clone(), SuspendFor::Idle)]
+    );
+    pass(&r).await;
+    assert_eq!(
+        r.door.sweep().await,
+        Swept::default(),
+        "idle for less than 2 s"
+    );
+    assert!(r.fake.actor("growth", &actor).is_some());
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(r.door.sweep().await.expired, [actor.clone()]);
+    assert!(
+        r.fake.actor("growth", &actor).is_none(),
+        "deleted, with its files"
+    );
+    let (again, _) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    assert_eq!(again, actor, "the same name");
+    assert_ne!(
+        r.fake.actor("growth", &actor).unwrap().uid(),
+        uid,
+        "a new session"
+    );
+    assert_eq!(r.fake.count("CreateActor"), 2);
+}
+
+#[tokio::test]
+async fn a_candidate_session_expires_after_ten_idle_minutes_and_a_serving_one_keeps_expire_after() {
+    let r = settled_rig(notes()).await;
+    // Both sessions were made an hour ago, and had no request since.
+    r.fake
+        .set_time(std::time::SystemTime::now() - Duration::from_secs(3600));
+    let file = notes();
+    let helpdesk = tenir_record::agent::Caller::parse("pod:support/helpdesk").unwrap();
+    let serving = r
+        .driver
+        .open_session(&file, &crate::testing::session(&helpdesk, "s").ask())
+        .await
+        .unwrap();
+    let candidate = r
+        .driver
+        .open_session(
+            &file,
+            &crate::testing::session(&crate::testing::scenario(), "p")
+                .on("v2")
+                .ask(),
+        )
+        .await
+        .unwrap();
+    pass(&r).await;
+    assert_eq!(
+        r.door.sweep().await.expired,
+        [candidate.actor.name().to_owned()]
+    );
+    assert!(r.fake.actor("growth", candidate.actor.name()).is_none());
+    assert!(
+        r.fake.actor("growth", serving.actor.name()).is_some(),
+        "a serving session keeps its expireAfter, 7 days"
+    );
+}
+
+#[tokio::test]
+async fn an_expiry_keeps_a_session_that_a_request_resumed_since_the_list() {
+    let r = rig_with(quick(|f| f.settings.sessions.expire_after = every("1s"))).await;
+    r.fake
+        .set_time(std::time::SystemTime::now() - Duration::from_secs(3600));
+    let file = quick(|f| f.settings.sessions.expire_after = every("1s"));
+    let helpdesk = tenir_record::agent::Caller::parse("pod:support/helpdesk").unwrap();
+    let opened = r
+        .driver
+        .open_session(&file, &crate::testing::session(&helpdesk, "s").ask())
+        .await
+        .unwrap();
+    let actor = opened.actor.name().to_owned();
+    // Resumed behind the driver's back, after its own read.
+    assert_eq!(r.fake.request("growth", &actor).status, 200);
+    assert_eq!(
+        r.driver
+            .end_session(&file, &actor, crate::driver::EndFor::Expired)
+            .await
+            .unwrap(),
+        crate::driver::Ended::Running {
+            state: "running".to_owned()
+        }
+    );
+    assert!(r.fake.actor("growth", &actor).is_some());
+}
+
+#[tokio::test]
+async fn delete_on_the_session_path_ends_the_caller_s_own_session_and_no_other() {
+    let r = settled_rig(notes()).await;
+    let (mine, _) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    let (theirs, _) = let_in(&r, Claims::Actor(LISTED_ACTOR), "s1").await;
+    let uid = r.fake.actor("growth", &mine).unwrap().uid().to_owned();
+    let before = r.fake.count("CreateActor");
+    let answer = r.ask(end_of(Claims::Pod(LISTED_POD), "s1")).await;
+    assert_eq!(refusal(&answer), (204, String::new(), None));
+    assert!(target(&answer).is_none());
+    assert!(r.fake.actor("growth", &mine).is_none(), "the caller's own");
+    assert!(r.fake.actor("growth", &theirs).is_some(), "and no other");
+    // Again: there is nothing of the caller's to end.
+    let q = end_of(Claims::Pod(LISTED_POD), "s1");
+    let id = request_id(&q);
+    assert_eq!(
+        refusal(&r.ask(q).await),
+        (
+            404,
+            format!("{}\n", Sentence::NoSession.sentence("growth", &id)),
+            None
+        )
+    );
+    // Another method on the path, and the scenario's suspend, not built.
+    let q = with_method(end_of(Claims::Pod(LISTED_POD), "s1"), "GET");
+    let id = request_id(&q);
+    assert_eq!(
+        refusal(&r.ask(q).await),
+        (
+            405,
+            format!("{}\n", Sentence::OnlyDelete.sentence("growth", &id)),
+            None
+        )
+    );
+    let q = with_method(
+        question(
+            "growth/notes",
+            "/growth/notes/_tenir/suspend",
+            Claims::Pod(LISTED_POD),
+            &[(SESSION_HEADER, "s1")],
+        ),
+        "POST",
+    );
+    let (status, body, _) = refusal(&r.ask(q).await);
+    assert_eq!(status, 501);
+    assert!(
+        body.contains("_tenir/suspend") && !body.contains("ending a session"),
+        "{body}"
+    );
+    // The name opens a new, empty session.
+    let (again, _) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    assert_eq!(again, mine);
+    assert_ne!(r.fake.actor("growth", &mine).unwrap().uid(), uid);
+    assert_eq!(r.fake.count("CreateActor"), before + 1);
+}
+
+#[tokio::test]
+async fn a_tenant_named_in_tenir_tenant_is_ended_by_no_caller() {
+    let mut f = notes_file();
+    f.settings.per = tenir_record::agent::Per::Tenant;
+    f.settings.tenants_from = f.settings.callers.clone();
+    let r = settled_rig(read(&f)).await;
+    let q = with_method(
+        question(
+            "growth/notes",
+            "/growth/notes/_tenir/session",
+            Claims::Pod(LISTED_POD),
+            &[(TENANT_HEADER, "acme")],
+        ),
+        "DELETE",
+    );
+    let id = request_id(&q);
+    assert_eq!(
+        refusal(&r.ask(q).await),
+        (
+            403,
+            format!("{}\n", Sentence::SharedTenant.sentence("growth", &id)),
+            None
+        )
+    );
+    assert_eq!(r.fake.count("DeleteActor"), 0);
+}
+
+#[tokio::test]
+async fn a_request_past_at_once_suspends_the_quietest_idle_session_and_gets_in() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 2;
+    }))
+    .await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    let (two, id) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    r.door.logged(&line(&id, 200));
+    let (three, _) = let_in(&r, Claims::Pod(LISTED_POD), "three").await;
+    assert_eq!(state(&r, &one), ActorState::Suspended, "the quietest");
+    assert_eq!(state(&r, &two), ActorState::Running);
+    assert_eq!(state(&r, &three), ActorState::Running);
+    assert_eq!(r.fake.suspend_modes(), [DurabilityMode::Synchronous]);
+}
+
+#[tokio::test]
+async fn with_every_running_session_busy_a_session_past_at_once_is_503_with_retry_after_and_no_call()
+ {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 2;
+    }))
+    .await;
+    let (one, first) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    let (_two, _) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    r.fake.forget_calls();
+    let (status, body, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("three")))
+            .await,
+    );
+    assert_eq!((status, retry.as_deref()), (503, Some("5")));
+    assert_eq!(
+        body,
+        "notes runs as many sessions as it may at once (2, its atOnce), and none of them can be suspended now to make room: try again later\n"
+    );
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+    // Once one's request ends, it makes room.
+    r.door.logged(&line(&first, 200));
+    let (_three, _) = let_in(&r, Claims::Pod(LISTED_POD), "three").await;
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+}
+
+#[tokio::test]
+async fn room_is_made_only_once_the_driver_has_led_for_the_answer_limit() {
+    let r = rig_with(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 1;
+    }))
+    .await;
+    r.door.set_slack(Duration::ZERO);
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    // The other replica's requests may still be in flight.
+    assert_eq!(
+        refusal(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
+                .await
+        )
+        .0,
+        503
+    );
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (_two, _) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+}
+
+#[tokio::test]
+async fn a_crashed_session_is_refused_with_a_fixed_sentence_gives_back_its_place_and_can_be_ended()
+{
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 1;
+    }))
+    .await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.crash_out_of_memory("growth", &one);
+    pass(&r).await;
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let id = request_id(&q);
+    assert_eq!(
+        refusal(&r.ask(q).await),
+        (
+            503,
+            format!("{}\n", Sentence::Crashed.sentence("growth", &id)),
+            None
+        )
+    );
+    // Its place is free: another session runs with no suspend.
+    let (_two, _) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+    // Its caller ends it.
+    assert_eq!(
+        refusal(&r.ask(end_of(Claims::Pod(LISTED_POD), "one")).await).0,
+        204
+    );
+    assert!(r.fake.actor("growth", &one).is_none());
+}
+
+#[tokio::test]
+async fn a_crashed_session_found_by_its_first_request_is_refused() {
+    let r = settled_rig(notes()).await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.crash_out_of_memory("growth", &one);
+    // A server that has not seen the session, as after a restart.
+    let fresh = Door::new(r.driver.clone(), Arc::new(Fixed::of([notes()])));
+    match fresh
+        .decide(&serving("x", Claims::Pod(LISTED_POD), Some("one")))
+        .await
+    {
+        Decision::Refused(refused) => assert_eq!(refused.status, 503),
+        other => panic!("{other:?}"),
+    }
 }

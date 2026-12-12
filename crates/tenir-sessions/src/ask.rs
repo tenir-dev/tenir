@@ -182,9 +182,9 @@ pub enum Answer {
     BadRequest,
     /// The agent has `sessions.max` serving sessions: 429, with the reason.
     Full,
-    /// The agent runs `atOnce` sessions, serving and candidate together:
-    /// 503 with the reason and `Retry-After` (design 6.4 step 3). Where
-    /// [`Answer::Full`] holds too, that is the answer.
+    /// The agent runs `atOnce` sessions, serving and candidate together,
+    /// and none can make room: 503 with the reason and `Retry-After`
+    /// (design 6.4 step 3).
     AtOnce,
     /// The candidate route names a version the agent's file does not hold, or
     /// the agent is retiring and opens no new session: 404.
@@ -224,10 +224,12 @@ pub enum OpenError {
     /// The agent has as many serving sessions as `sessions.max`.
     #[error("{agent} has {max} sessions, which is as many as its settings allow")]
     Full { agent: String, max: u32 },
-    /// The agent has `atOnce` sessions, serving and candidate together, and
-    /// none can make room until the driver suspends idle sessions (S44).
+    /// The agent runs `atOnce` sessions, serving and candidate together,
+    /// and none of them can be suspended to make room: each has a request in
+    /// flight or a suspend under way, or the driver has led for less than
+    /// the agent's answer limit (design 6.4 step 3, S44).
     #[error(
-        "{agent} runs as many sessions as it may at once ({at_once}, its atOnce): a new session is refused until one of its sessions ends; try again later"
+        "{agent} runs as many sessions as it may at once ({at_once}, its atOnce), and none of them can be suspended now to make room: try again later"
     )]
     AtOnce { agent: String, at_once: u32 },
     /// The candidate route names a version the file does not hold.
