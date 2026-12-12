@@ -386,7 +386,7 @@ pub async fn materialise<H: GitHost + Sync>(
             // An agent placed again keeps the time it was first placed: its
             // sessions run on as they were.
             let at = match again {
-                Some(placed) => placed.placed_at.clone(),
+                Some(placed) => placed.placed_at,
                 None => Some(crate::now()),
             };
             let entry = match PlacedAgent::of(workload, file, at) {

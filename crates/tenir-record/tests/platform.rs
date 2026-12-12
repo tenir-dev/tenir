@@ -90,7 +90,13 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 3 }
     };
     let w = WorkloadRef::parse("growth/notes").unwrap();
     let placed = PlacedAgent::of(&w, &file(&|t| t.to_owned()), None).unwrap();
-    let cases: [(&str, &dyn Fn(&str) -> String, Vec<&str>, Vec<&str>); 8] = [
+    type Case<'a> = (
+        &'a str,
+        &'a dyn Fn(&str) -> String,
+        Vec<&'a str>,
+        Vec<&'a str>,
+    );
+    let cases: [Case; 8] = [
         (
             "a dropped caller",
             &|t| t.replace(", \"pod:helpdesk/bot\"", ""),
