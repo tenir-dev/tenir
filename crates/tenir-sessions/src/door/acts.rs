@@ -57,12 +57,38 @@ use crate::names::{Kind, agent_of};
 pub(super) struct Marked<L> {
     door: Door<L>,
     actor: String,
+    /// The session whose place this suspend makes, if it makes one.
+    room_for: Option<String>,
 }
 
 impl<L> Drop for Marked<L> {
     fn drop(&mut self) {
-        lock(&self.door.inner.flight).life.busy.remove(&self.actor);
+        {
+            let mut flight = lock(&self.door.inner.flight);
+            flight.life.busy.remove(&self.actor);
+            if let Some(waiting) = &self.room_for
+                && flight.life.making.get(waiting) == Some(&self.actor)
+            {
+                flight.life.making.remove(waiting);
+            }
+        }
+        // The questions that wait for this suspend or end look again.
+        self.door.inner.changed.notify_waiters();
     }
+}
+
+/// What a question for a session may do now, by what the server knows of
+/// its life.
+enum Place {
+    /// Refused.
+    No(Refused),
+    /// The session runs, or a place is free for it.
+    Free,
+    /// Its place waits for a suspend under way: of the session itself, or
+    /// of the one that makes it room.
+    Wait,
+    /// It runs only if a running session is suspended to make it room.
+    Room,
 }
 
 /// What one sweep did, for a test and a log line.
@@ -97,7 +123,68 @@ impl<L: Lease> Door<L> {
         Marked {
             door: self.clone(),
             actor: actor.to_owned(),
+            room_for: None,
         }
+    }
+
+    /// Marks `victim` being suspended to make room for `waiting`, with the
+    /// lock held: until the mark goes, every other question for `waiting`
+    /// waits for this suspend instead of making room of its own.
+    fn mark_room(&self, flight: &mut Flight, victim: &str, waiting: &str) -> Marked<L> {
+        flight
+            .life
+            .making
+            .insert(waiting.to_owned(), victim.to_owned());
+        let mut marked = self.mark(flight, victim, Busy::Suspending);
+        marked.room_for = Some(waiting.to_owned());
+        marked
+    }
+
+    /// Waits until nothing under way holds `actor`'s place
+    /// ([`Door::waits`]), until `deadline` at most: then a refusal that asks
+    /// the caller to try again later.
+    async fn wait_turn(&self, actor: &str, deadline: Instant) -> Result<(), Refused> {
+        loop {
+            let notified = self.inner.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let waiting = {
+                let flight = lock(&self.inner.flight);
+                Self::waits(&flight, actor)
+            };
+            let Some(what) = waiting else {
+                return Ok(());
+            };
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Err(Refused::fixed(
+                    Sentence::Later,
+                    format!(
+                        "session {actor} waited for {what} until {} s after the question came, and it is still under way",
+                        super::WAIT_MOST.as_secs()
+                    ),
+                ));
+            }
+        }
+    }
+
+    /// What `actor`'s place waits for, if anything.
+    fn waits(flight: &Flight, actor: &str) -> Option<&'static str> {
+        flight
+            .life
+            .making
+            .contains_key(actor)
+            .then_some("the suspend that makes it room")
+    }
+
+    /// The refusal of a question for a session of `file`'s agent that needs
+    /// a place, when every place is taken and none can be made now.
+    fn at_once_refusal(&self, file: &DriverFile) -> Refused {
+        let e = OpenError::AtOnce {
+            agent: file.agent.as_str().to_owned(),
+            at_once: file.settings.at_once,
+        };
+        self.driver().note_refusal(&e);
+        Refused::from(e)
     }
 
     /// The file of the agent `actor` is a session of.
@@ -245,40 +332,47 @@ impl<L: Lease> Door<L> {
     }
 
     /// What the server knows of `actor`'s life, before any call for the
-    /// request: a crashed session, one with a suspend or an end under way,
-    /// and an agent that runs all it may with none to suspend are refused.
-    pub(super) async fn before_find(&self, file: &DriverFile, actor: &str) -> Result<(), Refused> {
+    /// request: a crashed session, one with an end under way, and an agent
+    /// that runs all it may with none to suspend are refused; a session
+    /// whose place waits for a suspend under way waits for it, until
+    /// `deadline`.
+    pub(super) async fn before_find(
+        &self,
+        file: &DriverFile,
+        actor: &str,
+        deadline: Instant,
+    ) -> Result<(), Refused> {
         self.ensure_listed().await?;
-        let flight = lock(&self.inner.flight);
-        let refused = self.no_place(&flight, file, actor, Instant::now(), true);
-        drop(flight);
-        match refused {
-            Some(Err(r)) => Err(r),
-            _ => Ok(()),
+        loop {
+            let place = {
+                let flight = lock(&self.inner.flight);
+                match self.place_of(&flight, file, actor) {
+                    Place::Room if self.victim(&flight, file, Instant::now()).is_some() => {
+                        Place::Free
+                    }
+                    other => other,
+                }
+            };
+            match place {
+                Place::No(refused) => return Err(refused),
+                Place::Free => return Ok(()),
+                Place::Wait => self.wait_turn(actor, deadline).await?,
+                Place::Room => return Err(self.at_once_refusal(file)),
+            }
         }
     }
 
-    /// Whether `actor` may not be let in now: `Some(Err)` for a refusal,
-    /// `Some(Ok(()))` for a place it holds or can take, `None` when it can
-    /// have one only if a running session is suspended. With `victim_ok`, a
-    /// session that could be suspended counts as a place.
-    fn no_place(
-        &self,
-        flight: &Flight,
-        file: &DriverFile,
-        actor: &str,
-        now: Instant,
-        victim_ok: bool,
-    ) -> Option<Result<(), Refused>> {
+    /// What a question for `actor` may do now ([`Place`]).
+    fn place_of(&self, flight: &Flight, file: &DriverFile, actor: &str) -> Place {
         let life = &flight.life;
         if life.crashed.contains_key(actor) {
-            return Some(Err(Refused::fixed(
+            return Place::No(Refused::fixed(
                 Sentence::Crashed,
                 format!("session {actor} is crashed, as Agent Substrate reads it"),
-            )));
+            ));
         }
         if let Some(busy) = life.busy.get(actor) {
-            return Some(Err(Refused::fixed(
+            return Place::No(Refused::fixed(
                 Sentence::Later,
                 format!(
                     "session {actor} has {} under way",
@@ -287,49 +381,45 @@ impl<L: Lease> Door<L> {
                         Busy::Ending => "an end",
                     }
                 ),
-            )));
+            ));
+        }
+        if Self::waits(flight, actor).is_some() {
+            return Place::Wait;
         }
         if life.running.contains_key(actor) {
-            return Some(Ok(()));
+            return Place::Free;
         }
         let at_once = usize::try_from(file.settings.at_once).unwrap_or(usize::MAX);
         if life.running_of(file.agent.as_str()) < at_once {
-            return Some(Ok(()));
+            return Place::Free;
         }
-        if victim_ok && self.victim(flight, file, now).is_some() {
-            return Some(Ok(()));
-        }
-        if victim_ok {
-            let e = OpenError::AtOnce {
-                agent: file.agent.as_str().to_owned(),
-                at_once: file.settings.at_once,
-            };
-            self.driver().note_refusal(&e);
-            return Some(Err(Refused::from(e)));
-        }
-        None
+        Place::Room
     }
 
     /// Gives `actor` a place to run and counts the request `request_id` in
     /// flight, in one step under the server's lock (design 6.4 step 3). When
     /// every place of the agent is taken, the quietest running session with
     /// no request in flight is suspended first, in a task of its own, and
-    /// its place given; this is tried once.
+    /// its place given; this is tried once. While a place is being made for
+    /// `actor`, its other questions wait for that suspend, until `deadline`,
+    /// and make no room of their own: one place for one session.
     pub(super) async fn place(
         &self,
         file: &Arc<DriverFile>,
         actor: &str,
         request_id: &str,
+        deadline: Instant,
     ) -> Result<(), Refused> {
         let limit = self.limit_of(file);
-        for attempt in 0..2 {
+        let mut made_room = false;
+        loop {
             self.ensure_listed().await?;
-            let marked = {
+            let room = {
                 let mut flight = lock(&self.inner.flight);
                 let now = Instant::now();
-                match self.no_place(&flight, file, actor, now, false) {
-                    Some(Err(r)) => return Err(r),
-                    Some(Ok(())) => {
+                match self.place_of(&flight, file, actor) {
+                    Place::No(refused) => return Err(refused),
+                    Place::Free => {
                         if !flight.life.running.contains_key(actor) {
                             flight.life.resumed(actor, now);
                         }
@@ -338,28 +428,30 @@ impl<L: Lease> Door<L> {
                         }
                         return Ok(());
                     }
-                    None => {}
-                }
-                let victim = (attempt == 0)
-                    .then(|| self.victim(&flight, file, now))
-                    .flatten();
-                match victim {
-                    Some(victim) => {
-                        let marked = self.mark(&mut flight, &victim, Busy::Suspending);
-                        (victim, marked)
+                    Place::Wait => None,
+                    Place::Room if made_room => {
+                        return Err(Refused::fixed(
+                            Sentence::Later,
+                            "no place to run was left after a suspend".to_owned(),
+                        ));
                     }
-                    None => {
-                        let e = OpenError::AtOnce {
-                            agent: file.agent.as_str().to_owned(),
-                            at_once: file.settings.at_once,
-                        };
-                        drop(flight);
-                        self.driver().note_refusal(&e);
-                        return Err(Refused::from(e));
-                    }
+                    Place::Room => match self.victim(&flight, file, now) {
+                        Some(victim) => {
+                            let marked = self.mark_room(&mut flight, &victim, actor);
+                            Some((victim, marked))
+                        }
+                        None => {
+                            drop(flight);
+                            return Err(self.at_once_refusal(file));
+                        }
+                    },
                 }
             };
-            let (victim, marked) = marked;
+            let Some((victim, marked)) = room else {
+                self.wait_turn(actor, deadline).await?;
+                continue;
+            };
+            made_room = true;
             let door = self.clone();
             let file = file.clone();
             let freed = tokio::spawn(async move {
@@ -375,10 +467,6 @@ impl<L: Lease> Door<L> {
                 ));
             }
         }
-        Err(Refused::fixed(
-            Sentence::Later,
-            "no place to run was left after a suspend".to_owned(),
-        ))
     }
 
     /// Suspends `actor`, marked by `marked`, for `why`, and keeps what came

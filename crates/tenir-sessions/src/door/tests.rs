@@ -2227,6 +2227,53 @@ async fn a_request_past_at_once_suspends_the_quietest_idle_session_and_gets_in()
     assert_eq!(r.fake.suspend_modes(), [DurabilityMode::Synchronous]);
 }
 
+/// Finding 2 of the review of #312: N requests at once for one suspended
+/// session, with the agent at `atOnce`, suspend one session, not N.
+#[tokio::test]
+async fn requests_at_once_for_one_suspended_session_make_room_once() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 2;
+    }))
+    .await;
+    let (s, id) = let_in(&r, Claims::Pod(LISTED_POD), "s").await;
+    r.door.logged(&line(&id, 200));
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    let (two, id) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    r.door.logged(&line(&id, 200));
+    assert_eq!(state(&r, &s), ActorState::Suspended, "s made room for two");
+    assert_eq!(r.fake.count("SuspendActor"), 1);
+    // Five requests for s at once, while the suspend that makes its room
+    // takes 300 ms.
+    r.fake.delay("SuspendActor", Duration::from_millis(300));
+    let questions: Vec<CheckRequest> = (0..5)
+        .map(|_| serving("x", Claims::Pod(LISTED_POD), Some("s")))
+        .collect();
+    let answers = futures::future::join_all(questions.iter().map(|q| r.door.decide(q))).await;
+    for answer in &answers {
+        assert_eq!(
+            answer,
+            &Decision::Allowed { actor: s.clone() },
+            "{answers:?}"
+        );
+    }
+    assert_eq!(
+        r.fake.count("SuspendActor"),
+        2,
+        "one more suspend, not five"
+    );
+    let states = [state(&r, &one), state(&r, &two)];
+    assert_eq!(
+        states
+            .iter()
+            .filter(|st| **st == ActorState::Suspended)
+            .count(),
+        1,
+        "{states:?}"
+    );
+}
+
 #[tokio::test]
 async fn with_every_running_session_busy_a_session_past_at_once_is_503_with_retry_after_and_no_call()
  {

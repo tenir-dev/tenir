@@ -70,6 +70,10 @@ pub(super) struct Life {
     /// The suspends and ends under way. Kept across terms: each ends with
     /// the task that marked it.
     pub busy: HashMap<String, Busy>,
+    /// The sessions a place is being made for, each with the session whose
+    /// suspend makes it: one place for one session, however many of its
+    /// requests come at once. Kept across terms, as `busy` is.
+    pub making: HashMap<String, String>,
     /// What the last list said of each actor, for expiry.
     pub listed: HashMap<String, Seen>,
     /// The sessions this server ended or saw deleted, and when: a list read

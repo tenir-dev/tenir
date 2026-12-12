@@ -241,6 +241,11 @@ pub const RETRY_AFTER_SECONDS: u64 = 2;
 /// frees as soon as one of the running sessions has no request in flight
 /// and can be suspended, which a short request gives within seconds.
 pub const AT_ONCE_RETRY_AFTER_SECONDS: u64 = 5;
+/// How long a question may wait, from when the server gets it, for a
+/// suspend that frees its session's place or that makes it room: a second
+/// under the door's 3-second deadline for the driver's answer
+/// (`DRIVER_ANSWER_TIMEOUT`), which leaves the rest of the answer a second.
+pub const WAIT_MOST: Duration = Duration::from_secs(2);
 /// How often the server looks at its sessions' life: idle suspends, saves
 /// and expiry ([`Door::sweep`]).
 pub const SWEEP_EVERY: Duration = Duration::from_secs(1);
@@ -675,6 +680,9 @@ struct Inner<L> {
     slack: Mutex<Duration>,
     /// [`crate::CANDIDATE_IDLE`], or less in a test.
     candidate_idle: Mutex<Duration>,
+    /// Woken each time a suspend or an end under way ends, for the
+    /// questions that wait for one ([`WAIT_MOST`]).
+    changed: tokio::sync::Notify,
     counters: Counters,
     /// The task that hears the driver's news.
     news: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -825,6 +833,7 @@ impl<L: Lease> Door<L> {
             listing: tokio::sync::Mutex::new(()),
             slack: Mutex::new(LOG_SLACK),
             candidate_idle: Mutex::new(crate::driver::CANDIDATE_IDLE),
+            changed: tokio::sync::Notify::new(),
             counters: Counters::default(),
             news: Mutex::new(None),
         });
@@ -1044,6 +1053,7 @@ impl<L: Lease> Door<L> {
     }
 
     async fn decision(&self, request: &envoy::CheckRequest) -> Result<String, Refused> {
+        let deadline = Instant::now() + WAIT_MOST;
         let team = self.driver().atespace().to_owned();
         let not_acting = || {
             Refused::later(format!(
@@ -1100,7 +1110,7 @@ impl<L: Lease> Door<L> {
         // What this server knows of the session's life, before any call: a
         // crashed session, one being suspended or ended, and an agent that
         // runs all it may with none to suspend are refused here.
-        self.before_find(&file, &actor).await?;
+        self.before_find(&file, &actor, deadline).await?;
         let term = self.driver().leadership().term();
         if lock(&self.inner.known).holds(term, &actor) {
             bump(&self.inner.counters.from_memory);
@@ -1128,7 +1138,8 @@ impl<L: Lease> Door<L> {
             return Err(not_acting());
         }
         // A place to run, and the request counted in flight, in one step.
-        self.place(&file, &actor, question.request_id).await?;
+        self.place(&file, &actor, question.request_id, deadline)
+            .await?;
         Ok(actor)
     }
 
