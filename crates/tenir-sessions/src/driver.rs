@@ -66,11 +66,13 @@
 //! What the door asks (design 6.4, 19.3, 19.10) comes through
 //! [`Driver::admit`], [`Driver::find_session`] and [`Driver::open_session`],
 //! with the caller made from the door's verified claims
-//! ([`crate::caller::VerifiedCaller`]). Left to other slices, and shaped to
-//! join this one: the authorisation server itself, and the timers (idle
-//! suspends, saves, expiry, the idle delete of candidate sessions, moves),
-//! which call [`Driver::suspend`], [`Driver::revert`], [`Driver::move_to`],
-//! [`Driver::candidate_sessions`] and [`Driver::delete_candidate`].
+//! ([`crate::caller::VerifiedCaller`]). The door's server ([`crate::door`])
+//! times a session's life from the requests in flight it counts: it
+//! suspends an idle session and saves one that runs long with
+//! [`Driver::suspend`], and ends a session on its caller's request or once
+//! it has expired with [`Driver::end_session`]. Left to other slices:
+//! reverts after a crash ([`Driver::revert`]), moves ([`Driver::move_to`])
+//! and a draining worker.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -275,6 +277,41 @@ pub enum Deleted {
     Deleting,
 }
 
+/// Why a session ends ([`Driver::end_session`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndFor {
+    /// Its caller asked, with `DELETE …/_tenir/session` (design 6.3).
+    Caller,
+    /// It had no request for `sessions.expireAfter`, or a candidate session
+    /// for [`CANDIDATE_IDLE`] (design 19.10).
+    Expired,
+}
+
+/// What an end came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    /// What the delete came to.
+    Deleted(Deleted),
+    /// An expiry found the session running, or between two states: kept.
+    Running { state: String },
+}
+
+/// How long a candidate session may go without a request before it is
+/// deleted, whatever `expireAfter` says (design 19.10): a scenario Job that
+/// died leaves nothing behind.
+pub const CANDIDATE_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// How long a candidate session of `agent` may go without a request: the
+/// shorter of [`CANDIDATE_IDLE`] and its `expireAfter`.
+pub fn candidate_expiry(agent: &DriverFile) -> tenir_record::values::Duration {
+    let expire = agent.settings.sessions.expire_after.clone();
+    if expire.seconds() <= CANDIDATE_IDLE.as_secs() {
+        expire
+    } else {
+        tenir_record::values::Duration::parse("10m").expect("a fixed duration")
+    }
+}
+
 /// What a suspend came to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Suspended {
@@ -297,6 +334,10 @@ pub enum SuspendFor {
     /// No request in flight for `suspendAfter`: synchronously when the
     /// agent keeps files, else asynchronously.
     Idle,
+    /// The agent runs `atOnce` sessions and a request opens or resumes
+    /// another: the quietest running session with no request in flight
+    /// makes room (design 6.4 step 3), suspended as an idle one is.
+    Room,
     /// The session has run longer than `saveEvery`: synchronously, at its
     /// next moment with no request in flight.
     Save,
@@ -418,7 +459,36 @@ pub enum SessionNews {
         term: u64,
         since: tokio::time::Instant,
         actors: Arc<BTreeSet<String>>,
+        /// The same actors, with their states and times: what the door's
+        /// server times a session's life from ([`crate::door`]).
+        seen: Arc<Vec<Seen>>,
     },
+}
+
+/// One actor as a pass listed it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Seen {
+    pub actor: String,
+    pub state: ate::ActorState,
+    /// When Substrate last changed the actor (its `update_time`, else its
+    /// `create_time`): a create, a resume, a suspend. The proto calls it the
+    /// time the resource was last updated; that a suspend moves it is
+    /// assumed, not seen on a cluster (the checks saw the version move at
+    /// each transition, and read no time).
+    pub changed: Option<SystemTime>,
+}
+
+impl Seen {
+    pub fn of(actor: &ate::Actor) -> Self {
+        let meta = actor.metadata.as_ref();
+        Self {
+            actor: actor.name().to_owned(),
+            state: actor.state(),
+            changed: meta
+                .and_then(|m| m.update_time.as_ref().or(m.create_time.as_ref()))
+                .and_then(time),
+        }
+    }
 }
 
 /// How many pieces of news wait for a slow receiver before it is told it
@@ -521,12 +591,6 @@ struct Held {
 }
 
 impl Held {
-    /// The sessions of both kinds: what `atOnce` bounds until the driver
-    /// suspends idle sessions (design 6.4 step 3, 19.10).
-    fn all(self) -> usize {
-        self.serving.saturating_add(self.candidate)
-    }
-
     fn of_kind(&mut self, kind: Kind) -> &mut usize {
         match kind {
             Kind::Serving => &mut self.serving,
@@ -603,6 +667,13 @@ pub struct CountStamp {
     changes: u64,
     /// When it was read: the list that follows is newer.
     at: tokio::time::Instant,
+}
+
+impl CountStamp {
+    /// When it was read: a list that follows it is newer.
+    pub fn at(&self) -> tokio::time::Instant {
+        self.at
+    }
 }
 
 impl Counts {
@@ -768,16 +839,19 @@ impl<L: Lease> Driver<L> {
     /// or is changing now: the count it has follows that change. A list of
     /// another term is not used at all.
     pub fn recount(&self, stamp: CountStamp, actors: &[ate::Actor]) {
-        let listed = actors
-            .iter()
-            .filter(|a| a.state() != ate::ActorState::Deleting)
-            .map(|a| a.name().to_owned())
-            .collect();
+        let live = || {
+            actors
+                .iter()
+                .filter(|a| a.state() != ate::ActorState::Deleting)
+        };
+        let listed = live().map(|a| a.name().to_owned()).collect();
+        let seen = live().map(Seen::of).collect();
         // Nobody listening is no fault.
         let _ = self.news.send(SessionNews::Listed {
             term: stamp.term,
             since: stamp.at,
             actors: Arc::new(listed),
+            seen: Arc::new(seen),
         });
         let mut counts = self.counts();
         if counts.term != stamp.term {
@@ -1119,21 +1193,20 @@ impl<L: Lease> Driver<L> {
     /// are not on the path of every request.
     ///
     /// A new session is refused when the agent is retiring, when the version
-    /// it would get cannot be used, on the serving route when the agent has
-    /// `sessions.max` serving sessions (candidate sessions do not count,
-    /// design 19.10), and on either route when it has `atOnce` sessions,
-    /// serving and candidate together (S44): until the driver suspends idle
-    /// sessions, each session that exists may run, and the worker pool is
-    /// sized for `atOnce`. Where both bounds refuse, `sessions.max` is the
-    /// answer. The counts are of what Substrate holds, and they and the
-    /// create are one step: the agent's lock is held from the count until
-    /// the session is whole or undone, so two opens that race for the last
-    /// place make one session. A full agent whose count this replica knows
-    /// refuses before that lock, once the actor is found not to be there
-    /// (S46 a); a count it does not know is read under the lock as before.
+    /// it would get cannot be used, and when the agent has `sessions.max`
+    /// sessions of its kind ([`bounds`]: serving sessions on the serving
+    /// route, candidate ones on the candidate route, design 19.10). A new
+    /// session starts suspended, so it takes no place of `atOnce` here: the
+    /// door's server gives it one when a request would resume it. The counts
+    /// are of what Substrate holds, and they and the create are one step:
+    /// the agent's lock is held from the count until the session is whole or
+    /// undone, so two opens that race for the last place make one session. A
+    /// full agent whose count this replica knows refuses before that lock,
+    /// once the actor is found not to be there (S46 a); a count it does not
+    /// know is read under the lock as before.
     ///
-    /// A session refused for either bound is written as a `SessionRefused`
-    /// Event on the agent's ConfigMap.
+    /// A session refused for `sessions.max` is written as a
+    /// `SessionRefused` Event on the agent's ConfigMap.
     pub async fn open_session(
         &self,
         agent: &DriverFile,
@@ -1146,15 +1219,15 @@ impl<L: Lease> Driver<L> {
         opened
     }
 
-    /// Writes the `SessionRefused` Event of a new session refused for
+    /// Writes the `SessionRefused` Event of a session refused for
     /// `sessions.max` or `atOnce`; any other failure writes none.
-    fn note_refusal(&self, e: &OpenError) {
+    pub(crate) fn note_refusal(&self, e: &OpenError) {
         match e {
             OpenError::Full { agent: name, max } => self.note(
                 name,
                 Reason::SessionRefused,
                 format!(
-                    "a new session of {name} was refused: it has {max} serving sessions, its sessions.max"
+                    "a new session of {name} was refused: it has {max} sessions of that kind, its sessions.max"
                 ),
             ),
             OpenError::AtOnce {
@@ -1164,7 +1237,7 @@ impl<L: Lease> Driver<L> {
                 name,
                 Reason::SessionRefused,
                 format!(
-                    "a new session of {name} was refused: it has {at_once} sessions, serving and candidate, its atOnce, and until idle sessions are suspended none can make room"
+                    "a session of {name} was refused a place to run: {at_once} of its sessions run, serving and candidate, its atOnce, and none of them could be suspended to make room (each had a request in flight or was being suspended, or the driver's term was younger than the agent's answer limit)"
                 ),
             ),
             _ => {}
@@ -1174,7 +1247,7 @@ impl<L: Lease> Driver<L> {
     /// Refuses a new session of `agent` from memory alone, with no call and
     /// no lock, when this replica acts and knows the agent's count in the
     /// present term, no change of its sessions is under way, and the count
-    /// is already at `sessions.max` or `atOnce`: with the answer
+    /// is already at `sessions.max`: with the answer
     /// [`Driver::create`] gives under the lock (S46 a). Anything it does not
     /// know goes on to the lock as before: a new term, a count forgotten
     /// after an outcome nobody knows, a create or delete under way, a
@@ -1467,6 +1540,71 @@ impl<L: Lease> Driver<L> {
             .collect())
     }
 
+    /// Ends one of `agent`'s sessions, of either kind, with its files and
+    /// egress policy (design 6.3, section 7): for `why`, which the
+    /// `SessionRemoved` Event says. It holds the agent's lock, like every
+    /// other change of that agent's sessions, reads the session, and deletes
+    /// the actor it read, by its uid ([`Driver::delete_session`]'s rules).
+    ///
+    /// A session that expired is deleted only while Substrate reads it
+    /// suspended or crashed: one that runs again, a request having resumed
+    /// it since the door's server last looked, is kept
+    /// ([`Ended::Running`]), and so is one between two states. A caller's
+    /// end deletes the session whatever its state: its requests in flight
+    /// are cut, at the caller's own word.
+    pub async fn end_session(
+        &self,
+        agent: &DriverFile,
+        actor: &str,
+        why: EndFor,
+    ) -> Result<Ended, Error> {
+        self.leadership.require()?;
+        if !is_session_of(&agent.agent, actor) {
+            return Err(Error::NotASession {
+                agent: agent.agent.as_str().to_owned(),
+                actor: actor.to_owned(),
+            });
+        }
+        let _held = self.lock(&agent.agent).await;
+        self.leadership.require()?;
+        let session = match self.control.get_actor(&self.atespace, actor).await {
+            Ok(session) => session,
+            Err(ControlError::NotFound(_)) => return Ok(Ended::Deleted(Deleted::AlreadyGone)),
+            Err(e) => return Err(e.into()),
+        };
+        let state = session.state();
+        if why == EndFor::Expired
+            && !matches!(
+                state,
+                ate::ActorState::Suspended | ate::ActorState::Crashed
+            )
+        {
+            return Ok(Ended::Running {
+                state: state_text(state),
+            });
+        }
+        if state == ate::ActorState::Deleting {
+            return Ok(Ended::Deleted(Deleted::Deleting));
+        }
+        let said = match why {
+            EndFor::Caller => format!("ended session {actor} at its caller's request"),
+            EndFor::Expired => format!(
+                "removed session {actor}: it had no request for {}, its {}",
+                if kind_of(&agent.agent, actor) == Some(Kind::Candidate) {
+                    candidate_expiry(agent).to_string()
+                } else {
+                    agent.settings.sessions.expire_after.to_string()
+                },
+                if kind_of(&agent.agent, actor) == Some(Kind::Candidate) {
+                    "candidate session's idle time"
+                } else {
+                    "sessions.expireAfter"
+                }
+            ),
+        };
+        Ok(Ended::Deleted(self.delete_session_said(&session, said).await?))
+    }
+
     /// Deletes a candidate session, with its files and egress policy. A
     /// serving session is refused without a call. It holds the agent's lock,
     /// like every other change of that agent's sessions, and deletes the
@@ -1520,6 +1658,16 @@ impl<L: Lease> Driver<L> {
     /// one `GetActor`, one `GetActorEgressPolicy`, and a
     /// `DeleteActorEgressPolicy` only for a policy left behind.
     async fn delete_session(&self, actor: &ate::Actor) -> Result<Deleted, Error> {
+        self.delete_session_said(actor, format!("removed session {}", actor.name()))
+            .await
+    }
+
+    /// [`Driver::delete_session`], whose Event says `said`.
+    async fn delete_session_said(
+        &self,
+        actor: &ate::Actor,
+        said: String,
+    ) -> Result<Deleted, Error> {
         // The door's server answers no request from memory for this session
         // from now on, whatever the delete comes to.
         let _ = self.news.send(SessionNews::Deleting {
@@ -1532,11 +1680,7 @@ impl<L: Lease> Driver<L> {
         if let (Ok(Deleted::Now | Deleted::Deleting), Some((agent, _))) =
             (&done, agent_of(actor.name()))
         {
-            self.note(
-                agent,
-                Reason::SessionRemoved,
-                format!("removed session {}", actor.name()),
-            );
+            self.note(agent, Reason::SessionRemoved, said);
         }
         if let Some(counting) = counting {
             counting.ends(match done {
@@ -1828,36 +1972,36 @@ impl<L: Lease> Driver<L> {
     }
 }
 
-/// `actor`, unless Substrate is deleting it: a session being deleted is
-/// neither found nor opened, and a request for it tries again later.
-/// Whether `agent`, holding `held`, may have one session more of `kind`.
-/// `sessions.max` first (design 6.4, step 2 before step 3): it bounds the
-/// sessions that exist, which only an end frees, so where both refuse, 429
-/// is the answer that stays true; `atOnce` bounds the sessions that run,
-/// which a suspend will free.
+/// Whether `agent`, holding `held`, may have one session more of `kind`:
+/// `sessions.max` bounds the sessions that exist (design 6.4 step 2), which
+/// only an end or an expiry frees. Serving sessions count alone, since
+/// candidate sessions do not count towards it (design 19.10); candidate
+/// sessions are bounded apart, by the same number of their own, so that no
+/// caller makes them without bound (the design is silent on it), and they
+/// go after 10 idle minutes.
+///
+/// `atOnce` bounds the sessions that **run**, serving and candidate
+/// together, and a new session starts suspended: the door's server holds
+/// that bound when a request would resume a session, and makes room by
+/// suspending the quietest running one (design 6.4 step 3, [`crate::door`]).
 fn bounds(agent: &DriverFile, kind: Kind, held: Held) -> Result<(), OpenError> {
     let bound = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
-    if kind == Kind::Serving {
-        let max = agent.settings.sessions.max;
-        if held.serving >= bound(max) {
-            return Err(OpenError::Full {
-                agent: agent.agent.as_str().to_owned(),
-                max,
-            });
-        }
-    }
-    // Until the driver suspends idle sessions, every session that exists may
-    // run, and none can make room: `atOnce` bounds them all, serving and
-    // candidate together (design 6.4 step 3, 19.10; S44).
-    let at_once = agent.settings.at_once;
-    if held.all() >= bound(at_once) {
-        return Err(OpenError::AtOnce {
+    let max = agent.settings.sessions.max;
+    let of_kind = match kind {
+        Kind::Serving => held.serving,
+        Kind::Candidate => held.candidate,
+    };
+    if of_kind >= bound(max) {
+        return Err(OpenError::Full {
             agent: agent.agent.as_str().to_owned(),
-            at_once,
+            max,
         });
     }
     Ok(())
 }
+
+/// `actor`, unless Substrate is deleting it: a session being deleted is
+/// neither found nor opened, and a request for it tries again later.
 
 fn not_deleting(actor: ate::Actor) -> Result<ate::Actor, Error> {
     if actor.state() == ate::ActorState::Deleting {
@@ -2067,6 +2211,7 @@ pub fn version_of<'a>(agent: &'a DriverFile, session: &ate::Actor) -> Option<&'a
 /// | Why | Keeps files | Keeps none |
 /// | --- | --- | --- |
 /// | [`SuspendFor::Idle`] | synchronously | asynchronously |
+/// | [`SuspendFor::Room`] | synchronously | asynchronously |
 /// | [`SuspendFor::Save`] | synchronously | synchronously |
 /// | [`SuspendFor::Draining`] | synchronously | synchronously |
 /// | [`SuspendFor::Scenario`] | synchronously | synchronously |
@@ -2077,7 +2222,7 @@ pub fn version_of<'a>(agent: &'a DriverFile, session: &ate::Actor) -> Option<&'a
 pub fn durability_for(agent: &DriverFile, session: &ate::Actor, why: SuspendFor) -> Durability {
     match why {
         SuspendFor::Save | SuspendFor::Draining | SuspendFor::Scenario => Durability::Synchronous,
-        SuspendFor::Idle => match version_of(agent, session) {
+        SuspendFor::Idle | SuspendFor::Room => match version_of(agent, session) {
             Some(t) if !keeps_files(&t.template) => Durability::Asynchronous,
             _ => Durability::Synchronous,
         },

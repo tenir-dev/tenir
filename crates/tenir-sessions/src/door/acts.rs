@@ -1,0 +1,645 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the door's server does to a session's life (design 6.3, 6.4 and
+//! section 7), from what it counts of the requests in flight and what it
+//! knows of each session ([`super::life`]):
+//!
+//! | When | What it does | What a caller sees |
+//! | --- | --- | --- |
+//! | A session has had no request in flight for `suspendAfter` | Suspends it, synchronously when the agent keeps files ([`Door::sweep`]) | Nothing; the next request resumes it |
+//! | A session has run for `saveEvery` | Suspends it synchronously at its first moment with no request in flight: when its last request's log line comes, or at a sweep | One resume, at the next request |
+//! | A session has had no request for `sessions.expireAfter` (a candidate session for 10 minutes) | Deletes it with its files, while Agent Substrate reads it suspended or crashed | A new, empty session if the caller comes back |
+//! | `DELETE …/_tenir/session` | Ends the caller's own session, whatever its state | 204; then a new, empty session under the same name |
+//! | A request needs a place to run and the agent runs `atOnce` sessions | Suspends the running session quiet longest with no request in flight, then lets the request in | The answer, later by the save; 503 with `Retry-After` when none can be suspended |
+//! | A request for a session with a suspend or an end under way | Lets nothing in | 503 with `Retry-After` |
+//! | A request for a session Agent Substrate reads crashed | Lets nothing in, and gives back its place | 503 with a fixed sentence: end the session |
+//!
+//! **What "in flight" is.** A request counts from the moment this server
+//! lets it in, under the lock that also marks a suspend, until its access-log
+//! line comes, or the agent's answer limit and [`super::LOG_SLACK`] pass.
+//! So a suspend never starts while a request it would cut is counted, and
+//! the request that arrives during a suspend is told to try again later
+//! instead of reaching an actor whose save is under way: a suspend cuts a
+//! request in flight (C5), and the router, asked during a suspend, waits and
+//! resumes the session, which the server would not have counted.
+//!
+//! **What it cannot count.** The requests the other replica let in before
+//! this one started to act: their log lines may go nowhere. So for the
+//! agent's answer limit and [`super::LOG_SLACK`] after this replica starts
+//! to act ([`Door::settled`]), it suspends no session of that agent, for no
+//! reason, and a request that needs a place when none is free is refused.
+//! Nor can it count a request's upload once the answer limit has passed: a
+//! request that is still uploading its body when its answer limit and
+//! [`super::LOG_SLACK`] have passed is no longer counted.
+
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use futures::StreamExt;
+use tenir_record::Name;
+use tenir_record::agent::{ANSWER_LIMIT_SECONDS, DriverFile};
+use tenir_substrate::control::{ActorExt, ate};
+use tokio::time::{Duration, Instant};
+
+use super::life::Busy;
+use super::{Door, Flight, LOG_SLACK, Refused, SWEEP_IN_FLIGHT, Sentence, lock};
+use crate::ask::{Ask, OpenError, Route};
+use crate::driver::{
+    Deleted, EndFor, Ended, Seen, SuspendFor, Suspended, candidate_expiry,
+};
+use crate::leader::Lease;
+use crate::names::{Kind, agent_of};
+
+/// A suspend or an end marked under way for a session: the mark goes when
+/// this is dropped, whatever became of the work, a dropped future included.
+/// Never dropped with the server's lock held.
+pub(super) struct Marked<L> {
+    door: Door<L>,
+    actor: String,
+}
+
+impl<L> Drop for Marked<L> {
+    fn drop(&mut self) {
+        lock(&self.door.inner.flight).life.busy.remove(&self.actor);
+    }
+}
+
+/// What one sweep did, for a test and a log line.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Swept {
+    /// The sessions suspended, and why.
+    pub suspended: Vec<(String, SuspendFor)>,
+    /// The sessions deleted for their expiry.
+    pub expired: Vec<String>,
+}
+
+/// One piece of a sweep's work.
+enum Work<L> {
+    Suspend(Arc<DriverFile>, String, SuspendFor, Marked<L>),
+    Expire(Arc<DriverFile>, String, Marked<L>),
+}
+
+/// How long a request of `file`'s agent is counted in flight at most: its
+/// answer limit, at most the door's, and the time its log line takes.
+pub(super) fn limit_of(file: &DriverFile) -> Duration {
+    Duration::from_secs(match file.settings.answer_within.seconds() {
+        0 => ANSWER_LIMIT_SECONDS,
+        s => s.min(ANSWER_LIMIT_SECONDS),
+    }) + LOG_SLACK
+}
+
+impl<L: Lease> Door<L> {
+    /// Marks `actor` busy with `what`, with the lock held.
+    fn mark(&self, flight: &mut Flight, actor: &str, what: Busy) -> Marked<L> {
+        flight.life.busy.insert(actor.to_owned(), what);
+        Marked {
+            door: self.clone(),
+            actor: actor.to_owned(),
+        }
+    }
+
+    /// The file of the agent `actor` is a session of.
+    fn file_of(&self, actor: &str) -> Option<Arc<DriverFile>> {
+        let (agent, _) = agent_of(actor)?;
+        self.inner.agents.agent(&Name::new(agent).ok()?)
+    }
+
+    /// Whether this replica has acted long enough to know every request in
+    /// flight to `file`'s agent: the requests the other replica let in are
+    /// over once their answer limit has passed.
+    pub(super) fn settled(&self, file: &DriverFile, now: Instant) -> bool {
+        self.driver()
+            .leadership()
+            .term_since()
+            .is_some_and(|since| now.saturating_duration_since(since) >= limit_of(file))
+    }
+
+    /// Since when `actor`, running as `since_seen`, has had no request in
+    /// flight, and never earlier than when it was first seen running or this
+    /// replica started to act. `None` while a request is in flight.
+    fn idle_since(&self, flight: &Flight, actor: &str, seen: Instant) -> Option<Instant> {
+        let term = self.driver().leadership().term_since();
+        let floor = term.map_or(seen, |t| t.max(seen));
+        match flight.actors.get(actor) {
+            Some((n, _)) if *n > 0 => None,
+            Some((_, last)) => Some(floor.max(*last)),
+            None => Some(floor),
+        }
+    }
+
+    /// Why `actor` is to be suspended now, if it is (design section 7): it
+    /// runs, nothing is under way for it, it has no request in flight, this
+    /// replica is settled, and it has been idle for `suspendAfter` or run
+    /// for `saveEvery`.
+    fn due(
+        &self,
+        flight: &Flight,
+        actor: &str,
+        file: &DriverFile,
+        now: Instant,
+    ) -> Option<SuspendFor> {
+        let life = &flight.life;
+        if life.busy.contains_key(actor) || life.crashed.contains_key(actor) {
+            return None;
+        }
+        let run = life.running.get(actor)?;
+        let idle_since = self.idle_since(flight, actor, run.seen)?;
+        if !self.settled(file, now) {
+            return None;
+        }
+        let at_least = |d: &tenir_record::values::Duration, from: Instant| {
+            now.saturating_duration_since(from) >= Duration::from_secs(d.seconds())
+        };
+        if at_least(&file.settings.suspend_after, idle_since) {
+            Some(SuspendFor::Idle)
+        } else if file
+            .settings
+            .save_every
+            .as_ref()
+            .is_some_and(|every| at_least(every, run.since))
+        {
+            Some(SuspendFor::Save)
+        } else {
+            None
+        }
+    }
+
+    /// The sessions among `quiet`, which just had their last request end,
+    /// that are due a suspend: each marked, to be suspended by the caller
+    /// once the lock is dropped.
+    pub(super) fn due_saves(
+        &self,
+        flight: &mut Flight,
+        quiet: &[String],
+        now: Instant,
+    ) -> Vec<(Arc<DriverFile>, String, Marked<L>)> {
+        if !self.acting() || !flight.life.knows(self.driver().leadership().term()) {
+            return Vec::new();
+        }
+        let mut due = Vec::new();
+        for actor in quiet {
+            let Some(file) = self.file_of(actor) else {
+                continue;
+            };
+            if self.due(flight, actor, &file, now) == Some(SuspendFor::Save) {
+                let marked = self.mark(flight, actor, Busy::Suspending);
+                due.push((file, actor.clone(), marked));
+            }
+        }
+        due
+    }
+
+    /// The running session of `file`'s agent that has been quiet longest,
+    /// with no request in flight and nothing under way: the one that makes
+    /// room (design 6.4 step 3). None while this replica is not settled.
+    fn victim(&self, flight: &Flight, file: &DriverFile, now: Instant) -> Option<String> {
+        if !self.settled(file, now) {
+            return None;
+        }
+        let agent = file.agent.as_str();
+        let life = &flight.life;
+        life.running
+            .iter()
+            .filter(|(actor, _)| agent_of(actor).is_some_and(|(a, _)| a == agent))
+            .filter(|(actor, _)| {
+                !life.busy.contains_key(*actor) && !life.crashed.contains_key(*actor)
+            })
+            .filter_map(|(actor, run)| {
+                self.idle_since(flight, actor, run.seen)
+                    .map(|since| (since, actor))
+            })
+            .min()
+            .map(|(_, actor)| actor.clone())
+    }
+
+    /// Makes sure the server's memory of the sessions' life holds a list of
+    /// the present term: the first question or sweep of a term lists the
+    /// team's actors once.
+    pub(super) async fn ensure_listed(&self) -> Result<(), Refused> {
+        let term = self.driver().leadership().term();
+        if lock(&self.inner.flight).life.knows(term) {
+            return Ok(());
+        }
+        let _listing = self.inner.listing.lock().await;
+        if lock(&self.inner.flight).life.knows(self.driver().leadership().term()) {
+            return Ok(());
+        }
+        let stamp = self.driver().count_stamp();
+        let actors = self.driver().actors().await.map_err(|e| {
+            Refused::fixed(Sentence::Later, format!("listing the team's actors: {e}"))
+        })?;
+        self.driver().recount(stamp, &actors);
+        let seen: Vec<Seen> = actors
+            .iter()
+            .filter(|a| a.state() != ate::ActorState::Deleting)
+            .map(Seen::of)
+            .collect();
+        let term = self.driver().leadership().term();
+        lock(&self.inner.flight).life.listed(term, stamp_at(&stamp), &seen);
+        Ok(())
+    }
+
+    /// What the server knows of `actor`'s life, before any call for the
+    /// request: a crashed session, one with a suspend or an end under way,
+    /// and an agent that runs all it may with none to suspend are refused.
+    pub(super) async fn before_find(&self, file: &DriverFile, actor: &str) -> Result<(), Refused> {
+        self.ensure_listed().await?;
+        let flight = lock(&self.inner.flight);
+        let refused = self.no_place(&flight, file, actor, Instant::now(), true);
+        drop(flight);
+        match refused {
+            Some(Err(r)) => Err(r),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether `actor` may not be let in now: `Some(Err)` for a refusal,
+    /// `Some(Ok(()))` for a place it holds or can take, `None` when it can
+    /// have one only if a running session is suspended. With `victim_ok`, a
+    /// session that could be suspended counts as a place.
+    fn no_place(
+        &self,
+        flight: &Flight,
+        file: &DriverFile,
+        actor: &str,
+        now: Instant,
+        victim_ok: bool,
+    ) -> Option<Result<(), Refused>> {
+        let life = &flight.life;
+        if life.crashed.contains_key(actor) {
+            return Some(Err(Refused::fixed(
+                Sentence::Crashed,
+                format!("session {actor} is crashed, as Agent Substrate reads it"),
+            )));
+        }
+        if let Some(busy) = life.busy.get(actor) {
+            return Some(Err(Refused::fixed(
+                Sentence::Later,
+                format!(
+                    "session {actor} has {} under way",
+                    match busy {
+                        Busy::Suspending => "a suspend",
+                        Busy::Ending => "an end",
+                    }
+                ),
+            )));
+        }
+        if life.running.contains_key(actor) {
+            return Some(Ok(()));
+        }
+        let at_once = usize::try_from(file.settings.at_once).unwrap_or(usize::MAX);
+        if life.running_of(file.agent.as_str()) < at_once {
+            return Some(Ok(()));
+        }
+        if victim_ok && self.victim(flight, file, now).is_some() {
+            return Some(Ok(()));
+        }
+        if victim_ok {
+            let e = OpenError::AtOnce {
+                agent: file.agent.as_str().to_owned(),
+                at_once: file.settings.at_once,
+            };
+            self.driver().note_refusal(&e);
+            return Some(Err(Refused::from(e)));
+        }
+        None
+    }
+
+    /// Gives `actor` a place to run and counts the request `request_id` in
+    /// flight, in one step under the server's lock (design 6.4 step 3). When
+    /// every place of the agent is taken, the quietest running session with
+    /// no request in flight is suspended first, in a task of its own, and
+    /// its place given; this is tried once.
+    pub(super) async fn place(
+        &self,
+        file: &Arc<DriverFile>,
+        actor: &str,
+        request_id: &str,
+    ) -> Result<(), Refused> {
+        let limit = limit_of(file);
+        for attempt in 0..2 {
+            self.ensure_listed().await?;
+            let marked = {
+                let mut flight = lock(&self.inner.flight);
+                let now = Instant::now();
+                match self.no_place(&flight, file, actor, now, false) {
+                    Some(Err(r)) => return Err(r),
+                    Some(Ok(())) => {
+                        if !flight.life.running.contains_key(actor) {
+                            flight.life.resumed(actor, now);
+                        }
+                        if !request_id.is_empty() {
+                            flight.start(request_id, actor, now, limit);
+                        }
+                        return Ok(());
+                    }
+                    None => {}
+                }
+                let victim = (attempt == 0)
+                    .then(|| self.victim(&flight, file, now))
+                    .flatten();
+                match victim {
+                    Some(victim) => {
+                        let marked = self.mark(&mut flight, &victim, Busy::Suspending);
+                        (victim, marked)
+                    }
+                    None => {
+                        let e = OpenError::AtOnce {
+                            agent: file.agent.as_str().to_owned(),
+                            at_once: file.settings.at_once,
+                        };
+                        drop(flight);
+                        self.driver().note_refusal(&e);
+                        return Err(Refused::from(e));
+                    }
+                }
+            };
+            let (victim, marked) = marked;
+            let door = self.clone();
+            let file = file.clone();
+            let freed = tokio::spawn(async move {
+                door.suspend_marked(&file, &victim, SuspendFor::Room, marked)
+                    .await
+            })
+            .await
+            .unwrap_or(false);
+            if !freed {
+                return Err(Refused::fixed(
+                    Sentence::Later,
+                    "the session that was to make room could not be suspended".to_owned(),
+                ));
+            }
+        }
+        Err(Refused::fixed(
+            Sentence::Later,
+            "no place to run was left after a suspend".to_owned(),
+        ))
+    }
+
+    /// Suspends `actor`, marked by `marked`, for `why`, and keeps what came
+    /// of it: whether its place is free now, suspended or crashed.
+    pub(super) async fn suspend_marked(
+        &self,
+        file: &DriverFile,
+        actor: &str,
+        why: SuspendFor,
+        marked: Marked<L>,
+    ) -> bool {
+        let started = Instant::now();
+        let done = self.driver().suspend(file, actor, why).await;
+        let took = started.elapsed();
+        let freed = match &done {
+            Ok(Suspended::Done(_)) => {
+                lock(&self.inner.flight).life.suspended(actor);
+                eprintln!(
+                    "tenir session-driver: suspended session {actor} ({why:?}) in {} ms",
+                    took.as_millis()
+                );
+                true
+            }
+            Ok(Suspended::Crashed { .. }) => {
+                lock(&self.inner.flight).life.crash(actor, Instant::now());
+                lock(&self.inner.known).sessions.remove(actor);
+                eprintln!("tenir session-driver: session {actor} is crashed ({why:?})");
+                true
+            }
+            Ok(Suspended::Later { state }) => {
+                eprintln!(
+                    "tenir session-driver: session {actor} is {state}: its suspend ({why:?}) waits for a later look"
+                );
+                false
+            }
+            Err(e) => {
+                eprintln!("tenir session-driver: suspending session {actor} ({why:?}): {e}");
+                false
+            }
+        };
+        drop(marked);
+        freed
+    }
+
+    /// One look at the sessions' life (design section 7): every running
+    /// session idle for `suspendAfter` is suspended, every one that has run
+    /// for `saveEvery` and has no request in flight is saved, and every
+    /// session that has had no request for `sessions.expireAfter` (a
+    /// candidate session for 10 minutes) and is suspended or crashed is
+    /// deleted. At most [`SWEEP_IN_FLIGHT`] at once. A replica that does not
+    /// act does nothing.
+    ///
+    /// A session's time without a request is what this server counted, and
+    /// for one it did not see in this term, the time since Agent Substrate
+    /// last changed it (its suspend: [`Seen::changed`]); the shorter of the
+    /// two is taken.
+    pub async fn sweep(&self) -> Swept {
+        if !self.acting() || self.ensure_listed().await.is_err() {
+            return Swept::default();
+        }
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let mut work = Vec::new();
+        {
+            let mut flight = lock(&self.inner.flight);
+            if !flight.life.knows(self.driver().leadership().term()) {
+                return Swept::default();
+            }
+            flight.expire(now);
+            let running: Vec<String> = flight.life.running.keys().cloned().collect();
+            for actor in running {
+                let Some(file) = self.file_of(&actor) else {
+                    continue;
+                };
+                if let Some(why) = self.due(&flight, &actor, &file, now) {
+                    let marked = self.mark(&mut flight, &actor, Busy::Suspending);
+                    work.push(Work::Suspend(file, actor, why, marked));
+                }
+            }
+            let listed: Vec<(String, Seen)> = flight
+                .life
+                .listed
+                .iter()
+                .map(|(a, s)| (a.clone(), s.clone()))
+                .collect();
+            for (actor, seen) in listed {
+                let life = &flight.life;
+                if life.running.contains_key(&actor) || life.busy.contains_key(&actor) {
+                    continue;
+                }
+                if !matches!(
+                    seen.state,
+                    ate::ActorState::Suspended | ate::ActorState::Crashed
+                ) {
+                    continue;
+                }
+                let Some(file) = self.file_of(&actor) else {
+                    continue;
+                };
+                let Some((_, kind)) = agent_of(&actor) else {
+                    continue;
+                };
+                let limit = match kind {
+                    Kind::Serving => file.settings.sessions.expire_after.seconds(),
+                    Kind::Candidate => candidate_expiry(&file).seconds(),
+                };
+                let by_substrate = seen.changed.and_then(|t| wall.duration_since(t).ok());
+                let by_memory = flight
+                    .actors
+                    .get(&actor)
+                    .map(|(_, last)| now.saturating_duration_since(*last));
+                let quiet = match (by_substrate, by_memory) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), None) | (None, Some(a)) => a,
+                    (None, None) => continue,
+                };
+                if quiet >= Duration::from_secs(limit) {
+                    let marked = self.mark(&mut flight, &actor, Busy::Ending);
+                    work.push(Work::Expire(file, actor, marked));
+                }
+            }
+        }
+        let done: Vec<Option<(String, Option<SuspendFor>)>> = futures::stream::iter(work)
+            .map(|w| async move {
+                match w {
+                    Work::Suspend(file, actor, why, marked) => self
+                        .suspend_marked(&file, &actor, why, marked)
+                        .await
+                        .then_some((actor, Some(why))),
+                    Work::Expire(file, actor, marked) => {
+                        let ended = self.end_marked(&file, &actor, EndFor::Expired, marked).await;
+                        matches!(ended, Ok(Ended::Deleted(Deleted::Now | Deleted::Deleting)))
+                            .then_some((actor, None))
+                    }
+                }
+            })
+            .buffer_unordered(SWEEP_IN_FLIGHT)
+            .collect()
+            .await;
+        let mut swept = Swept::default();
+        for (actor, why) in done.into_iter().flatten() {
+            match why {
+                Some(why) => swept.suspended.push((actor, why)),
+                None => swept.expired.push(actor),
+            }
+        }
+        swept.suspended.sort_by(|a, b| a.0.cmp(&b.0));
+        swept.expired.sort();
+        swept
+    }
+
+    /// Sweeps every `every` while `stop` is not done ([`Door::sweep`]).
+    pub async fn run_life(&self, every: Duration, stop: impl std::future::Future<Output = ()>) {
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut stop => return,
+                () = tokio::time::sleep(every) => {}
+            }
+            tokio::select! {
+                biased;
+                () = &mut stop => return,
+                _ = self.sweep() => {}
+            }
+        }
+    }
+
+    /// Ends `actor`, marked by `marked`, for `why`, and keeps what came of
+    /// it.
+    async fn end_marked(
+        &self,
+        file: &DriverFile,
+        actor: &str,
+        why: EndFor,
+        marked: Marked<L>,
+    ) -> Result<Ended, crate::Error> {
+        let ended = self.driver().end_session(file, actor, why).await;
+        match &ended {
+            Ok(Ended::Deleted(_)) => {
+                lock(&self.inner.known).sessions.remove(actor);
+                lock(&self.inner.flight).life.ended(actor, Instant::now());
+                eprintln!("tenir session-driver: ended session {actor} ({why:?})");
+            }
+            Ok(Ended::Running { state }) => {
+                eprintln!(
+                    "tenir session-driver: session {actor} is {state}, not expired: kept"
+                );
+            }
+            Err(e) => eprintln!("tenir session-driver: ending session {actor} ({why:?}): {e}"),
+        }
+        drop(marked);
+        ended
+    }
+
+    /// The driver's answer to a path under `_tenir/` (design 6.3, 19.5):
+    /// `DELETE …/_tenir/session` ends the caller's own session, the one the
+    /// same request would reach; nothing else is built yet.
+    pub(super) async fn reserved(
+        &self,
+        file: &Arc<DriverFile>,
+        ask: &Ask<'_>,
+        question: &super::Question<'_>,
+    ) -> Refused {
+        let team = self.driver().atespace();
+        let call = question.call.trim_end_matches('/');
+        if !call.eq_ignore_ascii_case("session") {
+            return Refused::new(
+                501,
+                format!(
+                    "{team}'s session driver does not answer this {RESERVED}/ call yet: a scenario's suspend ({RESERVED}/suspend) comes in a later release",
+                    RESERVED = super::RESERVED
+                ),
+            );
+        }
+        if !question.method.eq_ignore_ascii_case("DELETE") {
+            return Refused::fixed(
+                Sentence::OnlyDelete,
+                format!("{} on {}/session", question.method, super::RESERVED),
+            );
+        }
+        let admitted = match self.driver().admit(file, ask) {
+            Ok(admitted) => admitted,
+            Err(e) => return Refused::from(e),
+        };
+        if *ask.route == Route::Serving && ask.tenant.is_some() {
+            return Refused::fixed(
+                Sentence::SharedTenant,
+                format!("an end of the tenant session {}", admitted.actor),
+            );
+        }
+        let actor = admitted.actor;
+        let marked = {
+            let mut flight = lock(&self.inner.flight);
+            if let Some(refused) = flight.life.busy.get(&actor).map(|_| {
+                Refused::fixed(
+                    Sentence::Later,
+                    format!("session {actor} has a suspend or an end under way"),
+                )
+            }) {
+                return refused;
+            }
+            self.mark(&mut flight, &actor, Busy::Ending)
+        };
+        let door = self.clone();
+        let file = file.clone();
+        let ended = tokio::spawn(async move {
+            door.end_marked(&file, &actor, EndFor::Caller, marked).await
+        })
+        .await;
+        match ended {
+            Ok(Ok(Ended::Deleted(Deleted::Now | Deleted::Deleting) | Ended::Running { .. })) => {
+                Refused::done(204)
+            }
+            Ok(Ok(Ended::Deleted(Deleted::AlreadyGone))) => Refused::fixed(
+                Sentence::NoSession,
+                "no such session to end".to_owned(),
+            ),
+            Ok(Err(e)) => Refused::from(OpenError::from(e)),
+            Err(e) => Refused::fixed(Sentence::Fault, format!("ending the session failed: {e}")),
+        }
+    }
+}
+
+/// When a stamp was read.
+fn stamp_at(stamp: &crate::driver::CountStamp) -> Instant {
+    stamp.at()
+}

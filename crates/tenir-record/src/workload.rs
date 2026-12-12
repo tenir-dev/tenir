@@ -192,13 +192,16 @@ impl Run {
 ///
 /// What this release does with an agent: Tenir places an accepted agent and
 /// its team's session driver, and a caller that the agent lists reaches it
-/// through the door, one actor for each session. It does not yet draft an
-/// agent, run a trial of one, place a new version over a placed agent, take
-/// one off, or suspend, save, expire or end a session. So `suspendAfter`,
-/// `resumeWithin`, `sessions.expireAfter` and `moveEveryone`, here, and
-/// `saveEvery`, under `keep`, are accepted and not acted on yet. A change of
-/// a placed agent's `callers`, its reach or its `atOnce` passes the gate and
-/// does not take effect: the placed ones stay in force.
+/// through the door, one actor for each session. Its session driver
+/// suspends a session idle for `suspendAfter`, saves one that runs past
+/// `saveEvery`, deletes one idle for `sessions.expireAfter`, ends one at its
+/// caller's `DELETE …/_tenir/session`, and keeps at most `atOnce` running by
+/// suspending the quietest. It does not yet draft an agent, run a trial of
+/// one, place a new version over a placed agent, take one off, measure a
+/// resume, or restore a crashed session. So `resumeWithin` and
+/// `moveEveryone` are accepted and not acted on yet. A change of a placed
+/// agent's `callers`, its reach or its `atOnce` passes the gate and does not
+/// take effect: the placed ones stay in force.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Serve {
@@ -218,15 +221,16 @@ pub struct Serve {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tenants_from: Vec<Caller>,
     /// How soon a suspended session answers again, at most 8 seconds.
-    /// Accepted and not acted on yet: no session is suspended.
+    /// Accepted and not acted on yet: sessions are suspended and resumed,
+    /// and Tenir does not yet measure a resume against it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_within: Option<Duration>,
     /// How long one answer may take, at most 5 minutes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_within: Option<Duration>,
     /// How long a session goes without a request in flight before it is
-    /// suspended. Accepted and not acted on yet: Tenir suspends no idle
-    /// session.
+    /// suspended, synchronously when the agent keeps files. Without it, 10
+    /// minutes. The next request resumes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspend_after: Option<Duration>,
     /// How many sessions may exist, and how long an idle one is kept.
@@ -252,9 +256,9 @@ pub struct Sessions {
     /// 100.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<u32>,
-    /// How long a session that gets no request is kept before it is to be
-    /// deleted with its files. Without it, 7 days. Accepted and not acted
-    /// on yet: Tenir expires no session.
+    /// How long a session that gets no request is kept before it is deleted
+    /// with its files. Without it, 7 days. A caller that comes back with the
+    /// same session name gets a new, empty session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expire_after: Option<Duration>,
 }
@@ -285,14 +289,17 @@ impl Serve {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Keep {
     /// The directories that are to survive a suspend, a new version, a
-    /// replaced worker and a Substrate upgrade. Nothing else is to. Not
-    /// built yet: nothing suspends a session or saves its files, so kept
-    /// files do not survive a worker's end.
+    /// replaced worker and a Substrate upgrade. Nothing else is to. They
+    /// survive a suspend and the resume after it. Not built yet: a session
+    /// whose worker ends is refused as crashed, since crashed sessions are
+    /// not restored yet, and its caller can only end it, which loses its
+    /// files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<KeptDir>,
-    /// How often a session that never goes idle is to be saved: a suspend
-    /// that waits until its files are in storage. Accepted and not acted on
-    /// yet.
+    /// How often a session that never goes idle is saved: a suspend that
+    /// waits until its files are in storage, at the session's first moment
+    /// with no request in flight once it has run this long. Without it, 1
+    /// hour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_every: Option<Duration>,
 }
