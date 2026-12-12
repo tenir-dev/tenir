@@ -62,7 +62,8 @@ pub struct Scenario {
     pub request: Option<Request>,
     /// The requests of an agent's scenario, and the suspends between them.
     /// Every run is a fresh session, and its steps go to that one session in
-    /// order.
+    /// order. Not run yet: Tenir runs no trial or proof of an agent, so its
+    /// scenario's requests and suspend steps are accepted and not run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<Step>,
     /// How a run of a task is judged, or the answer to an agent's single
@@ -132,6 +133,8 @@ pub enum Method {
 /// One step of an agent's scenario: a request with the check on its answer,
 /// or a suspend. A suspend step suspends the session and resumes it on the
 /// next request, which proves that what the agent keeps survives a suspend.
+/// Not run yet: Tenir runs no trial or proof of an agent, so an agent's
+/// scenario, its requests and its suspend steps are accepted and not run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Step {

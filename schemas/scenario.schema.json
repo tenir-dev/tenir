@@ -49,7 +49,7 @@
       }
     },
     "steps": {
-      "description": "The requests of an agent's scenario, and the suspends between them.\nEvery run is a fresh session, and its steps go to that one session in\norder.",
+      "description": "The requests of an agent's scenario, and the suspends between them.\nEvery run is a fresh session, and its steps go to that one session in\norder. Not run yet: Tenir runs no trial or proof of an agent, so its\nscenario's requests and suspend steps are accepted and not run.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/Step"
@@ -196,7 +196,7 @@
       ]
     },
     "Step": {
-      "description": "One step of an agent's scenario: a request with the check on its answer,\nor a suspend. A suspend step suspends the session and resumes it on the\nnext request, which proves that what the agent keeps survives a suspend.",
+      "description": "One step of an agent's scenario: a request with the check on its answer,\nor a suspend. A suspend step suspends the session and resumes it on the\nnext request, which proves that what the agent keeps survives a suspend.\nNot run yet: Tenir runs no trial or proof of an agent, so an agent's\nscenario, its requests and its suspend steps are accepted and not run.",
       "type": "object",
       "properties": {
         "check": {

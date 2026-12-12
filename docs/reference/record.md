@@ -353,8 +353,8 @@ What each session of an agent keeps.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `files` | list of `KeptDir` | no | The directories that survive a suspend, a new version, a replaced worker and a Substrate upgrade. Nothing else does. |
-| `saveEvery` | `Duration` | no | How often a session that never goes idle is saved: a suspend that waits until its files are in storage. |
+| `files` | list of `KeptDir` | no | The directories that are to survive a suspend, a new version, a replaced worker and a Substrate upgrade. Nothing else is to. Not built yet: nothing suspends a session or saves its files, so kept files do not survive a worker's end. |
+| `saveEvery` | `Duration` | no | How often a session that never goes idle is to be saved: a suspend that waits until its files are in storage. Accepted and not acted on yet. |
 
 ### `KeptDir`
 
@@ -401,18 +401,18 @@ One of: string.
 
 ### `Serve`
 
-How an agent is called and kept running. Without `per`, one actor serves each session.
+How an agent is called and kept running. Without `per`, one actor serves each session. What this release does with an agent: Tenir places an accepted agent and its team's session driver, and a caller that the agent lists reaches it through the door, one actor for each session. It does not yet draft an agent, run a trial of one, place a new version over a placed agent, take one off, or suspend, save, expire or end a session. So `suspendAfter`, `resumeWithin`, `sessions.expireAfter` and `moveEveryone`, here, and `saveEvery`, under `keep`, are accepted and not acted on yet. A change of a placed agent's `callers`, its reach or its `atOnce` passes the gate and does not take effect: the placed ones stay in force.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `answerWithin` | `Duration` | no | How long one answer may take, at most 5 minutes. |
 | `callers` | list of `Caller` | no | Who may call: `team/name` for a Tenir task or agent, or `pod:namespace/account` for a pod's service account. |
-| `moveEveryone` | boolean | no | Marks this version "move everyone": each session moves to it at its next suspend, instead of finishing on the version it started on. It keeps the same files as the version it replaces. The mark holds for the version it came with and for no later one: a later version that carries it still is refused, and one without it moves nobody. |
+| `moveEveryone` | boolean | no | Marks this version "move everyone": each session is to move to it at its next suspend, instead of finishing on the version it started on. Accepted and not acted on yet: no new version is placed over a placed agent. It keeps the same files as the version it replaces. The mark holds for the version it came with and for no later one: a later version that carries it still is refused, and one without it moves nobody. |
 | `per` | `Per` | no | `session`: one actor for each caller and `Tenir-Session` value. `tenant`: one actor for each tenant. |
 | `ready` | `UrlPath` | no | The path that answers 200 when the agent can take requests. |
-| `resumeWithin` | `Duration` | no | How soon a suspended session answers again, at most 8 seconds. |
+| `resumeWithin` | `Duration` | no | How soon a suspended session answers again, at most 8 seconds. Accepted and not acted on yet: no session is suspended. |
 | `sessions` | `Sessions` | no | How many sessions may exist, and how long an idle one is kept. |
-| `suspendAfter` | `Duration` | no | How long a session goes without a request in flight before it is suspended. |
+| `suspendAfter` | `Duration` | no | How long a session goes without a request in flight before it is suspended. Accepted and not acted on yet: Tenir suspends no idle session. |
 | `tenantsFrom` | list of `Caller` | no | For `per: tenant` only: the callers trusted to name the tenant in `Tenir-Tenant`. Without it, each caller is its own tenant. |
 
 ### `Sessions`
@@ -421,7 +421,7 @@ How many sessions of an agent may exist, and how long an idle one is kept.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `expireAfter` | `Duration` | no | How long a session that gets no request is kept before it is deleted with its files. Without it, 7 days. |
+| `expireAfter` | `Duration` | no | How long a session that gets no request is kept before it is to be deleted with its files. Without it, 7 days. Accepted and not acted on yet: Tenir expires no session. |
 | `max` | integer | no | The most sessions that may exist, running or suspended. Without it, 100. |
 
 ### `UrlPath`
@@ -456,7 +456,7 @@ One of: `Workload`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `agents` | list of `WorkloadRef` | no | Agents this workload may call, as `team/name`. Each of them lists this workload among its callers. |
+| `agents` | list of `WorkloadRef` | no | Agents this workload may call, as `team/name`. Each of them lists this workload among its callers. For an agent, a call to another agent is accepted and not yet shown to work. |
 | `hosts` | list of `Host` | no |  |
 | `model` | `Name` | no | The model credential, by name, out of those the charter gives the team. |
 | `repositories` | list of `GitUrl` | no |  |
@@ -483,7 +483,7 @@ One of: `task` or `agent`.
 | `request` | `Request` | no | The request of an agent's scenario that has one request and no steps. |
 | `runs` | integer | no | How many times the scenario runs. Without it, the workload's pass rule gives the number. |
 | `settings` | map of string | no | Environment variables for the run of a task. |
-| `steps` | list of `Step` | no | The requests of an agent's scenario, and the suspends between them. Every run is a fresh session, and its steps go to that one session in order. |
+| `steps` | list of `Step` | no | The requests of an agent's scenario, and the suspends between them. Every run is a fresh session, and its steps go to that one session in order. Not run yet: Tenir runs no trial or proof of an agent, so its scenario's requests and suspend steps are accepted and not run. |
 | `version` | `Version` | yes |  |
 
 ### `AnswerCheck`
@@ -521,7 +521,7 @@ One of: `Scenario`.
 
 ### `Step`
 
-One step of an agent's scenario: a request with the check on its answer, or a suspend. A suspend step suspends the session and resumes it on the next request, which proves that what the agent keeps survives a suspend.
+One step of an agent's scenario: a request with the check on its answer, or a suspend. A suspend step suspends the session and resumes it on the next request, which proves that what the agent keeps survives a suspend. Not run yet: Tenir runs no trial or proof of an agent, so an agent's scenario, its requests and its suspend steps are accepted and not run.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -838,8 +838,8 @@ What each session of an agent keeps.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `files` | list of `KeptDir` | no | The directories that survive a suspend, a new version, a replaced worker and a Substrate upgrade. Nothing else does. |
-| `saveEvery` | `Duration` | no | How often a session that never goes idle is saved: a suspend that waits until its files are in storage. |
+| `files` | list of `KeptDir` | no | The directories that are to survive a suspend, a new version, a replaced worker and a Substrate upgrade. Nothing else is to. Not built yet: nothing suspends a session or saves its files, so kept files do not survive a worker's end. |
+| `saveEvery` | `Duration` | no | How often a session that never goes idle is to be saved: a suspend that waits until its files are in storage. Accepted and not acted on yet. |
 
 ### `KeptDir`
 
@@ -928,18 +928,18 @@ One of: string.
 
 ### `Serve`
 
-How an agent is called and kept running. Without `per`, one actor serves each session.
+How an agent is called and kept running. Without `per`, one actor serves each session. What this release does with an agent: Tenir places an accepted agent and its team's session driver, and a caller that the agent lists reaches it through the door, one actor for each session. It does not yet draft an agent, run a trial of one, place a new version over a placed agent, take one off, or suspend, save, expire or end a session. So `suspendAfter`, `resumeWithin`, `sessions.expireAfter` and `moveEveryone`, here, and `saveEvery`, under `keep`, are accepted and not acted on yet. A change of a placed agent's `callers`, its reach or its `atOnce` passes the gate and does not take effect: the placed ones stay in force.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `answerWithin` | `Duration` | no | How long one answer may take, at most 5 minutes. |
 | `callers` | list of `Caller` | no | Who may call: `team/name` for a Tenir task or agent, or `pod:namespace/account` for a pod's service account. |
-| `moveEveryone` | boolean | no | Marks this version "move everyone": each session moves to it at its next suspend, instead of finishing on the version it started on. It keeps the same files as the version it replaces. The mark holds for the version it came with and for no later one: a later version that carries it still is refused, and one without it moves nobody. |
+| `moveEveryone` | boolean | no | Marks this version "move everyone": each session is to move to it at its next suspend, instead of finishing on the version it started on. Accepted and not acted on yet: no new version is placed over a placed agent. It keeps the same files as the version it replaces. The mark holds for the version it came with and for no later one: a later version that carries it still is refused, and one without it moves nobody. |
 | `per` | `Per` | no | `session`: one actor for each caller and `Tenir-Session` value. `tenant`: one actor for each tenant. |
 | `ready` | `UrlPath` | no | The path that answers 200 when the agent can take requests. |
-| `resumeWithin` | `Duration` | no | How soon a suspended session answers again, at most 8 seconds. |
+| `resumeWithin` | `Duration` | no | How soon a suspended session answers again, at most 8 seconds. Accepted and not acted on yet: no session is suspended. |
 | `sessions` | `Sessions` | no | How many sessions may exist, and how long an idle one is kept. |
-| `suspendAfter` | `Duration` | no | How long a session goes without a request in flight before it is suspended. |
+| `suspendAfter` | `Duration` | no | How long a session goes without a request in flight before it is suspended. Accepted and not acted on yet: Tenir suspends no idle session. |
 | `tenantsFrom` | list of `Caller` | no | For `per: tenant` only: the callers trusted to name the tenant in `Tenir-Tenant`. Without it, each caller is its own tenant. |
 
 ### `Sessions`
@@ -948,7 +948,7 @@ How many sessions of an agent may exist, and how long an idle one is kept.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `expireAfter` | `Duration` | no | How long a session that gets no request is kept before it is deleted with its files. Without it, 7 days. |
+| `expireAfter` | `Duration` | no | How long a session that gets no request is kept before it is to be deleted with its files. Without it, 7 days. Accepted and not acted on yet: Tenir expires no session. |
 | `max` | integer | no | The most sessions that may exist, running or suspended. Without it, 100. |
 
 ### `Timestamp`
@@ -981,7 +981,7 @@ One of: `v1alpha1`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `agents` | list of `WorkloadRef` | no | Agents this workload may call, as `team/name`. Each of them lists this workload among its callers. |
+| `agents` | list of `WorkloadRef` | no | Agents this workload may call, as `team/name`. Each of them lists this workload among its callers. For an agent, a call to another agent is accepted and not yet shown to work. |
 | `hosts` | list of `Host` | no |  |
 | `model` | `Name` | no | The model credential, by name, out of those the charter gives the team. |
 | `repositories` | list of `GitUrl` | no |  |

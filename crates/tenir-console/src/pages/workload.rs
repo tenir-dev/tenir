@@ -13,6 +13,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use serde::Serialize;
+use tenir_record::values::WorkloadRef;
 use tenir_record::workload::{AskFirst, WhileOpen, Workload};
 
 use super::facts::{Facts, day, proof_word, record_facts};
@@ -436,8 +437,19 @@ pub fn runs_part(facts: &Facts<'_>, workload: &str, runs: &Result<Vec<Run>, Keep
     let agent = facts
         .file(workload)
         .is_some_and(|dir| dir.workload.is_agent());
+    let placed = WorkloadRef::parse(workload).is_ok_and(|w| {
+        facts
+            .platform()
+            .is_some_and(|platform| platform.agents.iter().any(|a| a.workload == w))
+    });
     let none = runs.is_empty().then(|| match &next {
-        _ if agent => "No session has been served: Tenir does not place agents yet.".to_owned(),
+        _ if agent && placed => {
+            "It is placed: the platform file lists it. The console reads no sessions.".to_owned()
+        }
+        _ if agent => {
+            "It is not placed yet. Tenir places an agent once it is complete and accepted, and once what it needs is installed: `tenir status` says what it waits for."
+                .to_owned()
+        }
         Some(next) => format!("It has not run yet. Its first run is on {next}."),
         None => "It has not run yet. It runs when someone asks.".to_owned(),
     });
