@@ -339,12 +339,13 @@ What this page leaves out:
 - **Every kind of cluster.** This page was run on one kind node, on one architecture, with a local registry and Agent Substrate's own snapshot store. Its steps now name your registry and bucket, but they have not been run by hand on another cluster. `tenir onboard` has run on one node of GKE, with a private registry and an S3-compatible store in the cluster; more than one node is not shown.
 - **A model.** The keeper that this page installs is not started with `--engine-model-secret`, so it runs no engine: it drafts from what it measures and from the image's labels, and explains nothing in words of its own.
 - **Notifications.** The charter's `notify` sends decisions to webhooks; this page sets none.
-- **Reach and credentials.** The sample agent reaches nothing. A workload that calls a model or an API needs the charter's `reach` and `credentials`, and ops to approve them.
+- **Reach and credentials.** The sample agent reaches nothing. A workload that calls a model or an API needs the charter's `reach` and `credentials`, and ops to approve them: [your first workload](first-workload.md#4-a-workload-that-calls-a-model) shows how.
 - **An existing GitOps engine.** This page lets Tenir install Argo CD. On a cluster that has Argo CD already, `tenir install --gitops argo-cd` leaves it as it is. Flux is not supported yet.
 - **Upgrades.** See [Upgrading](upgrading.md).
 
 ## Next
 
+- [Your first workload](first-workload.md): your team's own image, from a Dockerfile to a kept workload, then one that calls a model, and a new version.
 - [Concepts](../concepts.md) and [architecture](../architecture.md): what you just set up, and how a change flows through it.
 - [Security model](../security-model.md): who may do what, and what Tenir does not protect against.
 - [The `tenir` command line](../reference/cli.md): every command.
