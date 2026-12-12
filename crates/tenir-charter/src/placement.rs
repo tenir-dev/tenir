@@ -11,6 +11,14 @@
 //! since everything that renders comes from the entry. When a change only
 //! puts a new version beside the running one, the new version is what it
 //! must carry as accepted.
+//!
+//! An agent placed again, over its entry in the base, must also be the
+//! same session version as that entry, by the record's own rule
+//! ([`tenir_record::platform::PlacedAgent::same_version`]): its callers, reach, `atOnce` and the
+//! other settings of `serve` may change, its image, ready path, limits and
+//! kept directories may not, since a new version placed over a placed agent
+//! would drop the version its sessions run on (design 19.13) until versions
+//! are built.
 
 use tenir_record::platform::Placed;
 use tenir_record::workload::Completeness;
@@ -105,6 +113,14 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
                     accepted.missing(dir.scenarios.len()).join(", ")
                 ));
                 continue;
+            }
+            // Placed again: no new version over the one its sessions run on.
+            let was = before.and_then(|b| b.agents.iter().find(|a| a.workload == *w));
+            if let Some(was) = was.filter(|was| !was.same_version(&entry.form())) {
+                wrong(format!(
+                    "places {w} again with another {} than it was placed with, which is a new version: until versions are built, a placed agent is placed again only for a change that is no new version, such as its callers, its reach or its atOnce",
+                    was.new_version(&entry.form()).join(", ")
+                ));
             }
             // An agent's image is not wrapped: it is placed as it was
             // accepted, and so is everything else of it that renders.
@@ -231,6 +247,110 @@ mod tests {
         // later edit waits in the record.
         let other = record(&["growth/release-helper"], &image);
         assert!(placements(&other, &other).is_empty());
+    }
+
+    /// An agent placed again (register T28): the keeper's entry for a
+    /// change that is no new version passes, as the accepted file now is;
+    /// an entry that is a new version of the placed one is refused, though
+    /// it is the accepted file; an entry that is not the accepted file is
+    /// refused as before.
+    #[test]
+    fn an_agent_placed_again_is_held_to_its_accepted_file_and_to_its_version() {
+        use tenir_record::agent::Caller;
+        use tenir_record::workload::Workload;
+
+        let w = WorkloadRef::parse("growth/release-helper").unwrap();
+        // Placed with two callers.
+        let mut base = record(&["growth/release-helper"], &same);
+        let bot = Caller::parse("pod:helpdesk/bot").unwrap();
+        let file = &mut base.workloads.get_mut(&w).unwrap().workload;
+        file.serve.as_mut().unwrap().callers.push(bot.clone());
+        let file = file.clone();
+        base.platforms.get_mut(&lab()).unwrap().agents =
+            vec![PlacedAgent::of(&w, &file, None).unwrap()];
+        // The head: the accepted file as `edit` makes it, and the entry
+        // made from it.
+        let again = |edit: &dyn Fn(&mut Workload)| -> Snapshot {
+            let mut head = base.clone();
+            let file = &mut head.workloads.get_mut(&w).unwrap().workload;
+            edit(file);
+            let entry = PlacedAgent::of(&w, file, None).unwrap();
+            head.platforms.get_mut(&lab()).unwrap().agents = vec![entry];
+            head
+        };
+        for (what, edit) in [
+            (
+                "a dropped caller",
+                &(|f: &mut Workload| {
+                    f.serve
+                        .as_mut()
+                        .unwrap()
+                        .callers
+                        .retain(|c| c.to_string() != "pod:helpdesk/bot")
+                }) as &dyn Fn(&mut Workload),
+            ),
+            ("an added caller", &|f: &mut Workload| {
+                f.serve
+                    .as_mut()
+                    .unwrap()
+                    .callers
+                    .push(Caller::parse("pod:helpdesk/ops").unwrap());
+            }),
+            ("a narrowed reach", &|f: &mut Workload| {
+                f.reach.hosts.clear()
+            }),
+            ("a lowered atOnce", &|f: &mut Workload| {
+                f.allocation.as_mut().unwrap().at_once = 4;
+            }),
+        ] {
+            let head = again(edit);
+            assert_ne!(head.platforms, base.platforms, "{what}");
+            let errors = placements(&base, &head);
+            assert!(errors.is_empty(), "{what}: {errors:#?}");
+            assert!(
+                changes(&base, &head).iter().any(|c| matches!(c,
+                    Change::WorkloadReplaced { workload, .. } if *workload == w)),
+                "{what}"
+            );
+        }
+        // A new version, as the accepted file now says.
+        for (edit, fields) in [
+            (
+                &(|f: &mut Workload| {
+                    f.image = ImageRef::parse(&HELPER.replace("4be1", "5be1")).unwrap();
+                    f.reach.hosts.clear();
+                }) as &dyn Fn(&mut Workload),
+                "image",
+            ),
+            (
+                &|f: &mut Workload| {
+                    f.allocation.as_mut().unwrap().cpu =
+                        tenir_record::values::Quantity::parse("750m").unwrap();
+                },
+                "allocation",
+            ),
+        ] {
+            let errors = placements(&base, &again(edit));
+            assert_eq!(errors.len(), 1, "{errors:#?}");
+            assert_eq!(
+                errors[0].message,
+                format!(
+                    "places growth/release-helper again with another {fields} than it was placed with, which is a new version: until versions are built, a placed agent is placed again only for a change that is no new version, such as its callers, its reach or its atOnce"
+                )
+            );
+        }
+        // An entry placed again with a caller its accepted file lacks.
+        let mut head = base.clone();
+        head.platforms.get_mut(&lab()).unwrap().agents[0]
+            .serve
+            .callers
+            .retain(|c| *c != bot);
+        let errors = placements(&base, &head);
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert_eq!(
+            errors[0].message,
+            "places growth/release-helper with another serve than its accepted file"
+        );
     }
 
     /// A placed task of growth's, as the keeper places one.

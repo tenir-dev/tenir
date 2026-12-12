@@ -38,9 +38,40 @@ pub fn accepts_agent(dir: &WorkloadDir) -> bool {
         && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
 }
 
-/// What the status of a placed agent says when its owner changed it: until
-/// versions are built, the change waits in the record (design 19.13).
+/// What the status of a placed agent says when its owner made a new version
+/// of it: until versions are built, the change waits in the record (design
+/// 19.13). [`agent_change`] says which part of the change makes it one.
 pub const NEW_VERSION_WAITS: &str = "a new version waits for versions to be built, so the agent stays placed as it was accepted before";
+
+/// What the status of a placed agent says of the accepted file that differs
+/// from its entry, by the record's own rule ([`PlacedAgent::same_version`]):
+/// a change that is no new version is placed again; one that is, or that
+/// holds one, waits whole, and the words name the part that makes it a new
+/// version and what waits with it.
+pub fn agent_change(placed: &PlacedAgent, accepted: &Workload) -> String {
+    let differs = placed.differs(accepted);
+    let version = placed.new_version(accepted);
+    let rest: Vec<&str> = differs
+        .iter()
+        .copied()
+        .filter(|f| !version.contains(f))
+        .collect();
+    match (version.is_empty(), rest.is_empty()) {
+        (true, _) => format!(
+            "its change of {} is no new version, so Tenir places it again; until that placement merges and the door serves it, the agent serves as it was placed before, with the callers, reach and atOnce placed then",
+            rest.join(", ")
+        ),
+        (false, true) => format!(
+            "its change of {} is a new version: {NEW_VERSION_WAITS}",
+            version.join(", ")
+        ),
+        (false, false) => format!(
+            "its change of {} is a new version, and its change of {}, which alone would be none, waits with it, since no half of an accepted file is placed: {NEW_VERSION_WAITS}, with the callers, reach and atOnce placed then",
+            version.join(", "),
+            rest.join(", ")
+        ),
+    }
+}
 
 /// What the status of a placed agent says when the record no longer accepts
 /// it as an agent: until retiring is built, it stays placed (design 19.13).
@@ -184,6 +215,30 @@ pub fn branch(branch_prefix: &str, workload: &WorkloadRef, accepted: &Workload) 
     )
 }
 
+/// The branch of the change that places `entry` again over the placed
+/// agent: one for each entry, so that a change a person closed does not
+/// hold back a later one, and none is the branch of the agent's first
+/// placement, which merged.
+fn again_branch(branch_prefix: &str, entry: &PlacedAgent) -> String {
+    use sha2::{Digest, Sha256};
+    let form = PlacedAgent {
+        placed_at: None,
+        ..entry.clone()
+    };
+    let bytes = serde_json::to_vec(&form).unwrap_or_default();
+    let hex: String = Sha256::digest(&bytes)
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!(
+        "{branch_prefix}place/{}/{}-{}-again-{hex}",
+        entry.workload.team,
+        entry.workload.name,
+        short(&entry.image)
+    )
+}
+
 fn short(image: &ImageRef) -> String {
     let digest = image.digest().unwrap_or_default();
     let hex = digest.split_once(':').map_or(digest, |(_, h)| h);
@@ -214,9 +269,12 @@ fn ax_waits(platform: &Platform, packs: &tenir_packs::Index) -> Option<String> {
 /// `pending` is what [`pending`] gives for the plan. `said` gets, for each
 /// agent that is not placed as accepted, why: the status of that agent.
 ///
-/// A placed agent stays as placed until the slices for versions and for
-/// retiring are built (design 19.13): a newly accepted form is not placed
-/// over it, and it is not taken off.
+/// A placed agent whose accepted file differs from its entry in nothing that
+/// makes a new version, by [`PlacedAgent::same_version`], is placed again
+/// as the file is now, as a first placement is: its callers, its reach and
+/// its `atOnce` then take effect. A new version, or a change that holds one,
+/// waits whole until the slices for versions are built, and a placed agent
+/// is not taken off until retiring is built (design 19.13).
 #[allow(clippy::too_many_arguments)]
 pub async fn materialise<H: GitHost + Sync>(
     host: &H,
@@ -263,28 +321,42 @@ pub async fn materialise<H: GitHost + Sync>(
     let mut unrendered: Option<(WorkloadRef, String)> = None;
     for (workload, file) in &accepted {
         if file.is_agent() {
-            if let Some(placed) = platform.agents.iter().find(|p| &p.workload == *workload) {
-                if !agent_placed_as_accepted(placed, file) {
+            let again = platform.agents.iter().find(|p| &p.workload == *workload);
+            if let Some(placed) = again {
+                if agent_placed_as_accepted(placed, file) {
+                    continue;
+                }
+                if !placed.same_version(file) {
+                    let why = agent_change(placed, file);
                     // What another agent's trial found of this one stays.
                     said.entry((*workload).clone())
-                        .or_insert_with(|| NEW_VERSION_WAITS.to_owned());
+                        .or_insert_with(|| why.clone());
                     waits.get_or_insert(Status::Materialising {
                         workload: workload.to_string(),
-                        why: NEW_VERSION_WAITS.to_owned(),
+                        why,
                     });
+                    continue;
                 }
-                continue;
+                // No new version: placed again below, as a first placement
+                // is, by the same rules.
             }
             // A placed task whose file became an agent comes off as a task
             // first, below.
-            if platform.workloads.iter().any(|p| &p.workload == *workload) {
+            if again.is_none() && platform.workloads.iter().any(|p| &p.workload == *workload) {
                 continue;
             }
+            let placing = if again.is_some() {
+                "placed again"
+            } else {
+                "placed"
+            };
             // The charter is checked where the platform is: an agent is not
             // placed while the charter does not allow agents, even on a
             // platform that a placed agent keeps able to serve it.
             if !agents_allowed {
-                let why = "it is not placed: the charter does not allow agents (mayRun has no type agent)".to_owned();
+                let why = format!(
+                    "it is not {placing}: the charter does not allow agents (mayRun has no type agent)"
+                );
                 said.insert((*workload).clone(), why.clone());
                 failed.get_or_insert(Status::Materialising {
                     workload: workload.to_string(),
@@ -293,6 +365,10 @@ pub async fn materialise<H: GitHost + Sync>(
                 continue;
             }
             if let Some((broken, _)) = &unrendered {
+                // The agent that does not render keeps its own error.
+                if broken == *workload {
+                    continue;
+                }
                 said.insert(
                     (*workload).clone(),
                     format!("it waits until the placed agent {broken} renders again: every change of the platform waits on it"),
@@ -307,13 +383,13 @@ pub async fn materialise<H: GitHost + Sync>(
                 });
                 continue;
             }
-            let branch = branch(branch_prefix, workload, file);
-            match closed.placement(host, &branch, workload).await? {
-                Branch::Closed(_) | Branch::Open(_) => continue,
-                Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
-            }
-            let mut next = platform.clone();
-            let entry = match PlacedAgent::of(workload, file, Some(crate::now())) {
+            // An agent placed again keeps the time it was first placed: its
+            // sessions run on as they were.
+            let at = match again {
+                Some(placed) => placed.placed_at.clone(),
+                None => Some(crate::now()),
+            };
+            let entry = match PlacedAgent::of(workload, file, at) {
                 Ok(entry) => entry,
                 Err(why) => {
                     said.insert((*workload).clone(), format!("it cannot be placed: {why}"));
@@ -324,8 +400,40 @@ pub async fn materialise<H: GitHost + Sync>(
                     continue;
                 }
             };
-            next.agents.push(entry);
-            next.agents.sort_by(|a, b| a.workload.cmp(&b.workload));
+            let branch = match again {
+                Some(_) => again_branch(branch_prefix, &entry),
+                None => branch(branch_prefix, workload, file),
+            };
+            match closed.placement(host, &branch, workload).await? {
+                Branch::Open(found) if again.is_some() => {
+                    said.insert(
+                        (*workload).clone(),
+                        format!("Tenir places it again in #{}", found.change.number),
+                    );
+                    continue;
+                }
+                Branch::Closed(found) if again.is_some() => {
+                    said.insert(
+                        (*workload).clone(),
+                        format!(
+                            "#{}, which places it again on {cluster}, was closed without a merge; to let Tenir go on, reopen it",
+                            found.change.number
+                        ),
+                    );
+                    continue;
+                }
+                Branch::Closed(_) | Branch::Open(_) => continue,
+                Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
+            }
+            let mut next = platform.clone();
+            let fields = again.map(|placed| placed.differs(file).join(", "));
+            match next.agents.iter_mut().find(|p| &p.workload == *workload) {
+                Some(placed) => *placed = entry,
+                None => {
+                    next.agents.push(entry);
+                    next.agents.sort_by(|a, b| a.workload.cmp(&b.workload));
+                }
+            }
             // Rendered on trial: an agent that cannot be rendered costs
             // itself alone, says why, and the others go on.
             let files = match execute::platform_files(record, cluster, packs, &next) {
@@ -357,20 +465,38 @@ pub async fn materialise<H: GitHost + Sync>(
                     continue;
                 }
             };
-            let title = format!("Place {workload} on {cluster}");
+            let (title, body) = match &fields {
+                Some(fields) => (
+                    format!("Place {workload} again on {cluster}"),
+                    format!(
+                        "Tenir places the agent `{workload}` again, as it is now accepted. Its change of {fields} is no new version: its image `{}`, its ready path, its limits and its kept directories stay, so its sessions stay on the version they run. Its file under `apps/` and the door's files under `system/` come with it; the team's session driver takes the new file at its next pass, and the agent's callers, reach and `atOnce` then hold for every request and every session.",
+                        file.image
+                    ),
+                ),
+                None => (
+                    format!("Place {workload} on {cluster}"),
+                    format!(
+                        "Tenir places the agent `{workload}` as it was accepted: `{}`, which Agent Substrate runs as it is, one copy for each session. Its file under `apps/` and its team's session driver under `system/` come with it.",
+                        file.image
+                    ),
+                ),
+            };
             let change = crate::branch::open(
                 host,
                 NewChange {
                     branch,
                     title: title.clone(),
-                    body: format!(
-                        "Tenir places the agent `{workload}` as it was accepted: `{}`, which Agent Substrate runs as it is, one copy for each session. Its file under `apps/` and its team's session driver under `system/` come with it.",
-                        file.image
-                    ),
+                    body,
                     files,
                 },
             )
             .await?;
+            if fields.is_some() {
+                said.insert(
+                    (*workload).clone(),
+                    format!("Tenir places it again in #{}", change.number),
+                );
+            }
             return Ok(Some(Status::Opened {
                 change: change.number,
                 title,

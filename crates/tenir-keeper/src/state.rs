@@ -694,9 +694,9 @@ pub fn workload_views(
         Some(placed) if crate::materialise::agent_placed_as_accepted(placed, &dir.workload) => {
             serving.clone()
         }
-        Some(_) => format!(
+        Some(placed) => format!(
             "changed since it was placed on {cluster}: {}",
-            crate::materialise::NEW_VERSION_WAITS
+            crate::materialise::agent_change(placed, &dir.workload)
         ),
         None => format!("waiting to be placed on {cluster}, so it serves nowhere yet"),
     };
