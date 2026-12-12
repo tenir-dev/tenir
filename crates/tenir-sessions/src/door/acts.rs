@@ -759,6 +759,16 @@ impl<L: Lease> Door<L> {
             );
         }
         let actor = admitted.actor;
+        // A session that does not exist costs one read here: no lock of the
+        // agent's and no task, so a caller sending fresh names queues
+        // nothing (S46 a). A read Envoy gives up on goes with the question.
+        match self.driver().holds(&actor).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Refused::fixed(Sentence::NoSession, format!("no session {actor} to end"));
+            }
+            Err(e) => return Refused::from(OpenError::from(e)),
+        }
         let marked = {
             let mut flight = lock(&self.inner.flight);
             if let Some(refused) = flight.life.busy.get(&actor).map(|_| {

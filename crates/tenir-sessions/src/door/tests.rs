@@ -2274,6 +2274,50 @@ async fn delete_on_the_session_path_ends_the_caller_s_own_session_and_no_other()
     assert_eq!(r.fake.count("CreateActor"), before + 1);
 }
 
+/// Finding 5 of the review of #312: `DELETE` for sessions that do not
+/// exist is answered from one read each, before the agent's lock and with
+/// no task: a caller sending fresh names queues nothing.
+#[tokio::test]
+async fn delete_for_fresh_names_is_404_from_one_read_each_and_before_the_agent_s_lock() {
+    let file = notes();
+    let r = settled_rig(file.clone()).await;
+    let (kept, _) = let_in(&r, Claims::Pod(LISTED_POD), "kept").await;
+    r.fake.forget_calls();
+    let held = r.driver.hold_lock(&file.agent).await;
+    let questions: Vec<_> = (0..100)
+        .map(|i| end_of(Claims::Pod(LISTED_POD), &format!("new-{i}")))
+        .collect();
+    let decided = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join_all(questions.iter().map(|q| r.door.decide(q))),
+    )
+    .await
+    .expect("an end of a session that does not exist waited on the agent's lock");
+    for (decision, q) in decided.iter().zip(&questions) {
+        match decision {
+            Decision::Refused(refused) => assert_eq!(
+                (refused.status, refused.body.clone()),
+                (404, Sentence::NoSession.sentence("growth", &request_id(q)))
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(r.fake.count("GetActor"), 100, "{:?}", r.fake.calls());
+    assert_eq!(r.fake.calls().len(), 100, "{:?}", r.fake.calls());
+    assert_eq!(
+        r.driver.lock_users(&file.agent),
+        1,
+        "the test's guard alone"
+    );
+    drop(held);
+    // A session that exists is still ended.
+    assert_eq!(
+        refusal(&r.ask(end_of(Claims::Pod(LISTED_POD), "kept")).await).0,
+        204
+    );
+    assert!(r.fake.actor("growth", &kept).is_none());
+}
+
 #[tokio::test]
 async fn a_tenant_named_in_tenir_tenant_is_ended_by_no_caller() {
     let mut f = notes_file();

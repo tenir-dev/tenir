@@ -1608,6 +1608,18 @@ impl<L: Lease> Driver<L> {
         ))
     }
 
+    /// Whether Agent Substrate holds `actor`, in any state: one read, with
+    /// no lock, for an end asked of a session that may not exist
+    /// (`DELETE …/_tenir/session`), so that a caller sending fresh names
+    /// queues nothing on the agent's lock.
+    pub async fn holds(&self, actor: &str) -> Result<bool, Error> {
+        match self.control.get_actor(&self.atespace, actor).await {
+            Ok(_) => Ok(true),
+            Err(ControlError::NotFound(_)) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Deletes a candidate session, with its files and egress policy. A
     /// serving session is refused without a call. It holds the agent's lock,
     /// like every other change of that agent's sessions, and deletes the
