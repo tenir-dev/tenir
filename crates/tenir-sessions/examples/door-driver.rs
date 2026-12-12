@@ -32,6 +32,10 @@
 //! Beside the server run its sweep of the sessions' life, every second, as
 //! in `tenir session-driver`, and a list of the team's actors every second,
 //! as a pass makes one, so that the server learns what the stand-in holds.
+//! Since the router of CI's job is a stand-in that resumes nothing, the
+//! list's loop first resumes, in the stand-in Substrate, each session the
+//! server let a request in for (`Door::running`), as Agent Substrate's
+//! router would.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -126,11 +130,25 @@ async fn run() -> Result<(), String> {
         tokio::spawn(async move { door.run_life(SWEEP_EVERY, std::future::pending()).await });
     }
     {
-        // A pass's list, every second.
+        // A pass's list, every second. Before it, what the router does: the
+        // router here is a stand-in that resumes nothing, so each session the
+        // server let a request in for is resumed in the stand-in Substrate,
+        // as Agent Substrate's router resumes it.
         let driver = driver.clone();
+        let door = door.clone();
+        let fake = fake.clone();
+        let team = team.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
+                for actor in door.running() {
+                    if fake
+                        .actor(team.as_str(), &actor)
+                        .is_some_and(|a| a.state() == ate::ActorState::Suspended)
+                    {
+                        fake.request(team.as_str(), &actor);
+                    }
+                }
                 let stamp = driver.count_stamp();
                 if let Ok(actors) = driver.actors().await {
                     driver.recount(stamp, &actors);

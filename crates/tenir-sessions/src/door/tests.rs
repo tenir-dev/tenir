@@ -2012,7 +2012,7 @@ async fn a_session_idle_for_expire_after_is_deleted_and_its_name_opens_a_new_emp
     );
     assert!(r.fake.actor("growth", &actor).is_some());
     tokio::time::sleep(Duration::from_millis(1000)).await;
-    assert_eq!(r.door.sweep().await.expired, [actor.clone()]);
+    assert_eq!(r.door.sweep().await.expired, vec![actor.clone()]);
     assert!(
         r.fake.actor("growth", &actor).is_none(),
         "deleted, with its files"
@@ -2290,4 +2290,38 @@ async fn a_crashed_session_found_by_its_first_request_is_refused() {
         Decision::Refused(refused) => assert_eq!(refused.status, 503),
         other => panic!("{other:?}"),
     }
+}
+
+/// A list read between the moment the server let a request in and the
+/// router's resume says `SUSPENDED`: the session keeps its place while its
+/// request is in flight, so `atOnce` holds.
+#[tokio::test]
+async fn a_list_read_before_the_router_resumed_a_session_does_not_free_its_place() {
+    let r = settled_rig_for(
+        quick(|f| {
+            f.settings.suspend_after = every("1h");
+            f.settings.at_once = 1;
+            f.settings.answer_within = every("3s");
+        }),
+        3,
+    )
+    .await;
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let first = request_id(&q);
+    let one = target(&r.ask(q).await).unwrap();
+    let one = one.strip_prefix("growth/").unwrap();
+    // The router has not resumed it yet.
+    assert_eq!(state(&r, one), ActorState::Suspended);
+    pass(&r).await;
+    let (status, _, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
+            .await,
+    );
+    assert_eq!((status, retry.as_deref()), (503, Some("5")));
+    assert_eq!(r.door.running(), [one.to_owned()]);
+    // Its request ends; a list now frees its place, and "two" gets in.
+    r.door.logged(&line(&first, 200));
+    pass(&r).await;
+    assert!(r.door.running().is_empty());
+    let (_two, _) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
 }

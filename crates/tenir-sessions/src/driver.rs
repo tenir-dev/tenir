@@ -1544,7 +1544,7 @@ impl<L: Lease> Driver<L> {
     /// egress policy (design 6.3, section 7): for `why`, which the
     /// `SessionRemoved` Event says. It holds the agent's lock, like every
     /// other change of that agent's sessions, reads the session, and deletes
-    /// the actor it read, by its uid ([`Driver::delete_session`]'s rules).
+    /// the actor it read, by its uid, as the driver's every delete does.
     ///
     /// A session that expired is deleted only while Substrate reads it
     /// suspended or crashed: one that runs again, a request having resumed
@@ -2001,7 +2001,6 @@ fn bounds(agent: &DriverFile, kind: Kind, held: Held) -> Result<(), OpenError> {
 
 /// `actor`, unless Substrate is deleting it: a session being deleted is
 /// neither found nor opened, and a request for it tries again later.
-
 fn not_deleting(actor: ate::Actor) -> Result<ate::Actor, Error> {
     if actor.state() == ate::ActorState::Deleting {
         return Err(Error::Deleting {

@@ -470,6 +470,15 @@ impl Flight {
         }
     }
 
+    /// A pass of `term` listed `seen` after `since`: the sessions' life
+    /// takes it, a session with a request in flight staying running.
+    fn life_listed(&mut self, term: u64, since: Instant, seen: &[crate::driver::Seen]) {
+        let actors = &self.actors;
+        self.life.listed(term, since, seen, |actor| {
+            actors.get(actor).is_some_and(|(n, _)| *n > 0)
+        });
+    }
+
     /// A pass listed `actors`: an actor with nothing in flight that the
     /// list lacks is forgotten.
     fn listed(&mut self, actors: &BTreeSet<String>) {
@@ -835,7 +844,7 @@ impl<L: Lease> Door<L> {
                         lock(&inner.known).listed(term, since, &actors);
                         let mut flight = lock(&inner.flight);
                         flight.listed(&actors);
-                        flight.life.listed(term, since, &seen);
+                        flight.life_listed(term, since, &seen);
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         lock(&inner.known).sessions.clear();
@@ -908,6 +917,22 @@ impl<L: Lease> Door<L> {
             Some((_, last)) => Some(term.map_or(*last, |t| t.max(*last))),
             None => Some(term.unwrap_or_else(Instant::now)),
         }
+    }
+
+    /// The sessions this server takes to be running, with no suspend or end
+    /// under way, in the order of their names: for a harness that plays the
+    /// router, and a log line.
+    pub fn running(&self) -> Vec<String> {
+        let flight = lock(&self.inner.flight);
+        let mut running: Vec<String> = flight
+            .life
+            .running
+            .keys()
+            .filter(|a| !flight.life.busy.contains_key(*a))
+            .cloned()
+            .collect();
+        running.sort();
+        running
     }
 
     /// How many sessions are being opened now: their locks are kept until

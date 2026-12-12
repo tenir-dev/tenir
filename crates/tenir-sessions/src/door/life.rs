@@ -147,8 +147,17 @@ impl Life {
     }
 
     /// A pass of `term` listed `seen`, after `since`: what changed since the
-    /// server's last word on a session is taken from it.
-    pub fn listed(&mut self, term: u64, since: Instant, seen: &[Seen]) {
+    /// server's last word on a session is taken from it. A session with a
+    /// request in flight (`in_flight`) stays running whatever the list says:
+    /// the list may have been read between the moment the server let the
+    /// request in and the router's resume.
+    pub fn listed(
+        &mut self,
+        term: u64,
+        since: Instant,
+        seen: &[Seen],
+        in_flight: impl Fn(&str) -> bool,
+    ) {
         if term < self.term {
             return;
         }
@@ -195,7 +204,9 @@ impl Life {
                     }
                 }
                 _ => {
-                    if life.running.get(&s.actor).is_some_and(|r| older(r.changed)) {
+                    if life.running.get(&s.actor).is_some_and(|r| older(r.changed))
+                        && !in_flight(&s.actor)
+                    {
                         life.running.remove(&s.actor);
                     }
                     if life.crashed.get(&s.actor).is_some_and(|at| older(*at)) {
@@ -206,8 +217,9 @@ impl Life {
         }
         // A session the list lacks is gone, unless the server's word on it
         // is newer than the list.
-        life.running
-            .retain(|actor, run| listed.contains_key(actor) || !older(run.changed));
+        life.running.retain(|actor, run| {
+            listed.contains_key(actor) || !older(run.changed) || in_flight(actor)
+        });
         life.crashed
             .retain(|actor, at| listed.contains_key(actor) || !older(*at));
         life.gone.retain(|_, at| !older(*at));

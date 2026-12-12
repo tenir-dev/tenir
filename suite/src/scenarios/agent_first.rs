@@ -423,22 +423,11 @@ impl Caller<'_> {
         ])
     }
 
-    /// One request to the door, as the pod's own client sends it: its
-    /// projected token for the door's audience unless `token` is false, the
-    /// session, and the cluster's trust bundle for the door's certificate.
-    /// The token never leaves the pod: the script reads it there, and curl
-    /// prints the answer's headers alone.
-    fn call(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&str>,
-        token: bool,
-    ) -> anyhow::Result<Answer> {
-        self.call_in(SESSION, method, path, body, token)
-    }
-
-    /// [`Caller::call`], in the session `session`.
+    /// One request to the door in the session `session`, as the pod's own
+    /// client sends it: its projected token for the door's audience unless
+    /// `token` is false, the session, and the cluster's trust bundle for the
+    /// door's certificate. The token never leaves the pod: the script reads
+    /// it there, and curl prints the answer's headers alone.
     fn call_in(
         &self,
         session: &str,

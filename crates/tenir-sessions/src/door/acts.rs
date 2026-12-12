@@ -240,9 +240,7 @@ impl<L: Lease> Door<L> {
             .map(Seen::of)
             .collect();
         let term = self.driver().leadership().term();
-        lock(&self.inner.flight)
-            .life
-            .listed(term, stamp_at(&stamp), &seen);
+        lock(&self.inner.flight).life_listed(term, stamp_at(&stamp), &seen);
         Ok(())
     }
 
