@@ -1964,12 +1964,16 @@ async fn a_session_that_has_run_for_save_every_is_saved_at_its_first_moment_with
     assert_eq!(state(&r, &actor), ActorState::Running);
     // Its log line ends the last request in flight: the save starts then.
     r.door.logged(&line(&id, 200));
-    for _ in 0..100 {
-        if state(&r, &actor) == ActorState::Suspended {
+    // Until the save's task has kept what came of it, a request of the
+    // session is told to try again later.
+    let marked = || lock(&r.door.inner.flight).life.busy.contains_key(&actor);
+    for _ in 0..200 {
+        if state(&r, &actor) == ActorState::Suspended && !marked() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(!marked(), "the save's mark is gone");
     assert_eq!(state(&r, &actor), ActorState::Suspended);
     assert_eq!(r.fake.suspend_modes(), [DurabilityMode::Synchronous]);
     // A sweep saves one too, at a moment with no request in flight.
