@@ -1,15 +1,44 @@
 {#- Copyright The Tenir Authors
     SPDX-License-Identifier: Apache-2.0 -#}
+{#- A platform with no AX has no owner to name: the installer is the
+    bootstrap owner, and the policy holds no owner binding. -#}
+{%- set owners = params.globalOwners | split(",") | map("trim") | select | list -%}
+{%- set viewers = params.globalViewers | split(",") | map("trim") | select | list -%}
 {%- set policy -%}
 metadata:
   name: default
 bindings:
+{%- if owners %}
 - role: owner
   members:
-{%- for owner in params.globalOwners | split(",") %}
-  - user:{{ owner | trim }}
+{%- for owner in owners %}
+  - user:{{ owner }}
 {%- endfor %}
+{%- endif %}
+{%- if viewers %}
+- role: viewer
+  members:
+{%- for viewer in viewers %}
+  - user:{{ viewer }}
+{%- endfor %}
+{%- endif %}
 {% endset -%}
+{#- A team that has agents gets an atespace of its own, named after it, where
+    its session driver is the one editor: it makes the team's templates and
+    actors and nobody else's. Only a global owner creates an atespace, so the
+    access Job makes it, as the installer's account, a bootstrap owner. -#}
+{%- set teams = params.agentTeams | split(",") | map("trim") | select | list -%}
+{%- macro team_policy(team) -%}
+metadata:
+  name: default
+bindings:
+- role: editor
+  members:
+  - user:system:serviceaccount:tenir-runs-{{ team }}:session-driver
+{% endmacro -%}
+{%- set team_policies -%}
+{%- for team in teams %}{{ team_policy(team) }}{% endfor -%}
+{%- endset -%}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -17,6 +46,9 @@ metadata:
   namespace: tenir-install
 data:
   global.yaml: {{ policy | tojson }}
+{%- for team in teams %}
+  team-{{ team }}.yaml: {{ team_policy(team) | tojson }}
+{%- endfor %}
 ---
 apiVersion: batch/v1
 kind: Job
@@ -28,14 +60,26 @@ spec:
   template:
     metadata:
       annotations:
-        tenir.dev/policy-sha256: {{ policy | sha256 }}
+        tenir.dev/policy-sha256: {{ (policy ~ team_policies) | sha256 }}
     spec:
       serviceAccountName: agent-substrate-installer
       restartPolicy: Never
       containers:
         - name: access-policy
           image: {{ images.installer }}
+{%- if teams %}
+          command: [sh, -ec]
+          args:
+            - |
+              tenir-access-policy /policy/global.yaml --global
+              ate() { kubectl-ate --endpoint "${ATE_API_ENDPOINT}" --token-file /var/run/secrets/ateapi/token "$@"; }
+              for team in {{ teams | join(" ") }}; do
+                ate get atespace "${team}" > /dev/null 2>&1 || ate create atespace "${team}"
+                tenir-access-policy "/policy/team-${team}.yaml" -a "${team}"
+              done
+{%- else %}
           command: [tenir-access-policy, /policy/global.yaml, --global]
+{%- endif %}
           env:
             - name: ATE_API_ENDPOINT
               value: api.{{ params.namespace }}.svc:443

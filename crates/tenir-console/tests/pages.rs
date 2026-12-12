@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use common::standin::{self, idle, runs, secrets, views};
 use common::{World, get, reading, sign_in, world_at};
 use regex::Regex;
-use tenir_keeper::state::Views;
+use tenir_keeper::state::{Views, WorkloadState, WorkloadView};
 
 /// What changes with the clock, out of a page's reading.
 fn steady(text: &str) -> String {
@@ -438,6 +438,102 @@ async fn an_empty_changelog_and_no_decision_ever() {
         read.contains("No decision has been needed on this cluster."),
         "{read}"
     );
+}
+
+#[tokio::test]
+async fn an_agent_has_a_page_and_the_workload_list_names_it() {
+    let agent = WorkloadView {
+        workload: "growth/release-helper".into(),
+        state: WorkloadState::Kept,
+        because: "its scenarios passed: remember: 4 of 5 runs passed, 4 needed".into(),
+        card: Vec::new(),
+        change: None,
+        decisions: Vec::new(),
+    };
+    let keeper = standin::serve_record(
+        runs(),
+        Views {
+            matters: Vec::new(),
+            decisions: Vec::new(),
+            workloads: vec![agent],
+            ..views()
+        },
+        "fixtures/records/trees/agents",
+    )
+    .await;
+    let world = world_at(&keeper, false).await;
+    let (status, _, read) = page(&world, "alice", "/workloads/growth/release-helper").await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert!(read.contains("release-helper"), "{read}");
+    assert!(
+        read.contains("ghcr.io/acme/agents/release-helper"),
+        "{read}"
+    );
+    // An agent is not described as a task: one copy per session, who may call
+    // it, what it promises and what each session keeps, and no run, finish
+    // time or schedule.
+    for row in [
+        "Runs | ghcr.io/acme/agents/release-helper as an agent, one copy per session",
+        "Called by | claims/nightly-triage · claims/escalations · pod:helpdesk/web",
+        "Keeps true | a suspended session answers again within 5s · each answer within 2m · its 1 scenario pass, 4 of 5 runs: remember",
+        "Each session keeps | files under /data, across suspends, new versions and upgrades, saved at least every 1h · not memory",
+        "May reach | its model through growth-openai · api.github.com · nothing else",
+        "May use | 500m CPU, 1Gi per running session, 10 running at once, from the growth allocation",
+        "Asks you first | a new image, model, tool, host, agent or caller",
+        "While a decision is open | keep the last accepted version serving new sessions",
+    ] {
+        assert!(read.contains(row), "{row}\n{read}");
+    }
+    assert!(
+        read.contains(
+            "It is not placed yet. Tenir places an agent once it is complete and accepted, and once what it needs is installed: `tenir status` says what it waits for."
+        ),
+        "{read}"
+    );
+    for task_word in [
+        "as a task",
+        "finish time",
+        "per run,",
+        "on demand",
+        "when someone asks",
+        "starts with the second run",
+    ] {
+        assert!(!read.contains(task_word), "{task_word}\n{read}");
+    }
+    let (status, _, read) = page(&world, "alice", "/").await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert!(read.contains("release-helper"), "{read}");
+}
+
+#[tokio::test]
+async fn a_placed_agent_says_the_platform_file_lists_it() {
+    let agent = WorkloadView {
+        workload: "growth/release-helper".into(),
+        state: WorkloadState::Kept,
+        because: "its scenarios passed: remember: 4 of 5 runs passed, 4 needed".into(),
+        card: Vec::new(),
+        change: None,
+        decisions: Vec::new(),
+    };
+    let keeper = standin::serve_record(
+        runs(),
+        Views {
+            matters: Vec::new(),
+            decisions: Vec::new(),
+            workloads: vec![agent],
+            ..views()
+        },
+        "fixtures/records/trees/agents-placed",
+    )
+    .await;
+    let world = world_at(&keeper, false).await;
+    let (status, _, read) = page(&world, "alice", "/workloads/growth/release-helper").await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert!(
+        read.contains("It is placed: the platform file lists it."),
+        "{read}"
+    );
+    assert!(!read.contains("It is not placed yet."), "{read}");
 }
 
 #[tokio::test]

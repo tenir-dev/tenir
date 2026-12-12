@@ -1,0 +1,8 @@
+# release-helper goes back to a tag, which is declared, not accepted (it is refused so, and the pull request fails; what is judged here is the caller's own change), and escalations gets a new image without removing the entry: it is refused, and told to remove it.
+base: agents
+author: alice
+approvals: [carol]
+passes: false
+expect:
+  - { change: "workload growth/release-helper changed: image", outcome: refused, why: "not ready to accept" }
+  - { change: "workload claims/escalations changed: image", outcome: refused, why: "which is only declared" }

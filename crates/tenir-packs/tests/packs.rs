@@ -69,6 +69,658 @@ fn agent_substrate_without_a_bucket() {
     insta::assert_snapshot!(rendered("agent-substrate/without-a-bucket").to_text());
 }
 
+/// The access Job's policy files as a ConfigMap holds them, and its script.
+fn access(tree: &Generated) -> Vec<Value> {
+    objects(
+        tree,
+        "platform/lab/system/agent-substrate/access-policy.yaml",
+    )
+}
+
+#[test]
+fn a_platform_without_agents_has_one_policy_and_its_one_command() {
+    let tree = rendered("agent-substrate/s3");
+    let documents = access(&tree);
+    let data = documents[0]["data"].as_object().unwrap();
+    assert_eq!(data.keys().collect::<Vec<_>>(), ["global.yaml"]);
+    let policy: Value = serde_saphyr::from_str(data["global.yaml"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        policy["bindings"],
+        serde_json::json!([
+            { "role": "owner", "members": ["user:system:serviceaccount:ax-system:ax-server"] },
+        ]),
+        "no viewer and no team"
+    );
+    let container = &documents[1]["spec"]["template"]["spec"]["containers"][0];
+    assert_eq!(
+        container["command"],
+        serde_json::json!(["tenir-access-policy", "/policy/global.yaml", "--global"])
+    );
+    assert!(container.get("args").is_none(), "{container}");
+}
+
+#[test]
+fn a_team_with_an_agent_gets_an_atespace_and_its_session_driver_as_editor() {
+    let tree = rendered("agent-substrate/agents");
+    let documents = access(&tree);
+    let data = documents[0]["data"].as_object().unwrap();
+    assert_eq!(
+        data.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["global.yaml", "team-claims.yaml", "team-growth.yaml"]
+    );
+    let policy =
+        |file: &str| -> Value { serde_saphyr::from_str(data[file].as_str().unwrap()).unwrap() };
+    assert_eq!(
+        policy("global.yaml")["bindings"],
+        serde_json::json!([
+            { "role": "owner", "members": ["user:system:serviceaccount:ax-system:ax-server"] },
+            { "role": "viewer", "members": ["user:system:serviceaccount:tenir-system:tenir-keeper"] },
+        ]),
+        "the keeper reads all of Agent Substrate's state, and writes none"
+    );
+    for team in ["claims", "growth"] {
+        assert_eq!(
+            policy(&format!("team-{team}.yaml")),
+            serde_json::json!({
+                "metadata": { "name": "default" },
+                "bindings": [{
+                    "role": "editor",
+                    "members": [format!("user:system:serviceaccount:tenir-runs-{team}:session-driver")],
+                }],
+            }),
+            "the session driver is the one editor of {team}'s atespace"
+        );
+    }
+    let job = &documents[1];
+    let container = &job["spec"]["template"]["spec"]["containers"][0];
+    assert_eq!(container["command"], serde_json::json!(["sh", "-ec"]));
+    let script = container["args"][0].as_str().unwrap();
+    assert!(
+        script.starts_with("tenir-access-policy /policy/global.yaml --global\n"),
+        "{script}"
+    );
+    assert!(
+        script.contains("for team in claims growth; do\n"),
+        "{script}"
+    );
+    // An atespace that exists is not made again, so a second run changes nothing.
+    assert!(
+        script.contains(
+            "ate get atespace \"${team}\" > /dev/null 2>&1 || ate create atespace \"${team}\""
+        ),
+        "{script}"
+    );
+    assert!(
+        script.contains("tenir-access-policy \"/policy/team-${team}.yaml\" -a \"${team}\""),
+        "{script}"
+    );
+    // What the Job runs changes with what it writes, so a new team runs it again.
+    let plain = access(&rendered("agent-substrate/s3"));
+    assert_ne!(
+        job["spec"]["template"]["metadata"]["annotations"]["tenir.dev/policy-sha256"],
+        plain[1]["spec"]["template"]["metadata"]["annotations"]["tenir.dev/policy-sha256"]
+    );
+}
+
+#[test]
+fn a_platform_with_agents_only_has_no_owner_binding_to_write() {
+    let tree = rendered("agent-substrate/agents-only");
+    let documents = access(&tree);
+    let data = documents[0]["data"].as_object().unwrap();
+    let policy: Value = serde_saphyr::from_str(data["global.yaml"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        policy["bindings"],
+        serde_json::json!([
+            { "role": "viewer", "members": ["user:system:serviceaccount:tenir-system:tenir-keeper"] },
+        ]),
+        "AX's server is not an owner of a platform that has no AX"
+    );
+    // Yet the installer and the access Job still have an owner to act as:
+    // the installer's account is the install's bootstrap owner whatever
+    // globalOwners says, and the access Job runs as that account. So the Job
+    // still makes the team's atespace and writes its policy (register P8).
+    let (install, _) = settings(&tree);
+    assert_eq!(
+        install.get("ateapi.authz.bootstrapOwners").as_deref(),
+        Some("system:serviceaccount:tenir-install:agent-substrate-installer")
+    );
+    let job = &documents[1];
+    assert_eq!(job["kind"], "Job");
+    assert_eq!(
+        job["spec"]["template"]["spec"]["serviceAccountName"],
+        "agent-substrate-installer"
+    );
+    let script = job["spec"]["template"]["spec"]["containers"][0]["args"][0]
+        .as_str()
+        .unwrap();
+    assert!(
+        script.contains("ate create atespace \"${team}\""),
+        "{script}"
+    );
+}
+
+/// The Deployment of the door in a tree.
+fn door_pods(tree: &Generated) -> Value {
+    objects(tree, "platform/lab/system/door/door.yaml")
+        .into_iter()
+        .find(|o| o["kind"] == "Deployment")
+        .expect("the door's Deployment")
+}
+
+#[test]
+fn the_door_runs_agent_substrate_s_envoy_and_rolls_with_it() {
+    let packs = Index::builtin().unwrap();
+    let door = packs.get("door").unwrap();
+    let substrate = packs.get("agent-substrate").unwrap();
+    assert_eq!(
+        door.images["envoy"], substrate.images["envoyDataplane"],
+        "the door adds no pin of its own: it runs the image Agent Substrate's router and egress gateway run"
+    );
+    assert_eq!(door.pin.version(), substrate.pin.version());
+    assert_eq!(door.rolls_with.as_deref(), Some("agent-substrate"));
+    let tree = rendered("door");
+    let deployment = door_pods(&tree);
+    assert_eq!(deployment["spec"]["replicas"], 2);
+    let pod = &deployment["spec"]["template"];
+    assert_eq!(
+        pod["metadata"]["annotations"]["tenir.dev/rolled-for"], "agent-substrate v1.0.1",
+        "a Deployment's pod template carries the release in its metadata"
+    );
+    assert!(
+        pod.get("annotations").is_none(),
+        "not beside the pod's spec, where a Deployment has no such field"
+    );
+    assert_eq!(pod["spec"]["serviceAccountName"], "door");
+    let container = &pod["spec"]["containers"][0];
+    assert_eq!(
+        container["image"].as_str().unwrap(),
+        substrate.images["envoyDataplane"].as_str()
+    );
+    assert_eq!(
+        container["command"],
+        serde_json::json!([
+            "/usr/local/bin/envoy",
+            "-c",
+            "/etc/door/bootstrap.yaml",
+            "--log-level",
+            "info",
+            "--concurrency",
+            tenir_packs::render::door::WORKERS.to_string(),
+        ]),
+        "Envoy's workers are the render's number, not the node's cores"
+    );
+    assert_eq!(
+        container["resources"]["requests"]["cpu"], "100m",
+        "one worker fits the pod's request of CPU"
+    );
+    let signers: Vec<&str> = pod["spec"]["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|v| v["projected"]["sources"].as_array().into_iter().flatten())
+        .filter_map(|s| {
+            s["podCertificate"]["signerName"]
+                .as_str()
+                .or_else(|| s["clusterTrustBundle"]["signerName"].as_str())
+        })
+        .collect();
+    assert_eq!(
+        signers,
+        [
+            "servicedns.podcert.ate.dev/identity",
+            "podidentity.podcert.ate.dev/identity",
+            "servicedns.podcert.ate.dev/identity"
+        ],
+        "a serving certificate, an identity towards the router, and the trust bundle"
+    );
+    let service = objects(&tree, "platform/lab/system/door/door.yaml")
+        .into_iter()
+        .find(|o| o["kind"] == "Service")
+        .unwrap();
+    assert_eq!(service["metadata"]["name"], "agents");
+    assert_eq!(service["metadata"]["namespace"], "tenir-door");
+    assert_eq!(service["spec"]["ports"][0]["port"], 443);
+    assert_eq!(service["spec"]["ports"][0]["targetPort"], 8443);
+    let account = objects(&tree, "platform/lab/system/door/door.yaml")
+        .into_iter()
+        .find(|o| o["kind"] == "ServiceAccount")
+        .unwrap();
+    assert_eq!(account["metadata"]["name"], "door");
+}
+
+#[test]
+fn the_door_s_files_hold_a_route_for_each_agent() {
+    let tree = rendered("door");
+    let config = objects(&tree, "platform/lab/system/door/config.yaml");
+    assert_eq!(config[0]["metadata"]["name"], "door-config");
+    let data = config[0]["data"].as_object().unwrap();
+    assert_eq!(
+        data.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "bootstrap.yaml",
+            "cds.yaml",
+            "lds.yaml",
+            "rds.yaml",
+            "routes-version",
+            "sds-client.yaml",
+            "sds-serving.yaml"
+        ]
+    );
+    let routes: Value = serde_saphyr::from_str(data["rds.yaml"].as_str().unwrap()).unwrap();
+    // The status listener's routes first, which need its own header; then
+    // the agents'.
+    let all = routes["resources"][0]["virtual_hosts"][0]["routes"]
+        .as_array()
+        .unwrap();
+    assert!(all[..5].iter().all(|r| r["match"]["headers"].is_array()));
+    let list: Vec<Value> = all[5..].to_vec();
+    let version = data["routes-version"].as_str().unwrap().trim();
+    assert_eq!(all[0]["match"]["path"], format!("/routes/{version}"));
+    // Each agent's serving route, and its candidate and reserved routes
+    // before it, which match by pattern.
+    let serving: Vec<&Value> = list
+        .iter()
+        .filter(|r| r["match"]["prefix"].is_string())
+        .collect();
+    assert!(list.iter().all(|r| r["match"].get("headers").is_none()));
+    let prefixes: Vec<&str> = serving
+        .iter()
+        .map(|r| r["match"]["prefix"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        prefixes,
+        ["/claims/triage-helper/", "/growth/release-helper/", "/"]
+    );
+    assert_eq!(serving[0]["route"]["timeout"], "30s");
+    assert_eq!(serving[1]["route"]["timeout"], "120s");
+    assert_eq!(list.len(), 2 * 5 + 1);
+    let candidates: Vec<&str> = list
+        .iter()
+        .filter(|r| r["route"]["regex_rewrite"].is_object())
+        .map(|r| r["match"]["safe_regex"]["regex"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        candidates,
+        [
+            "/claims/triage-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/.*",
+            "/growth/release-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/.*"
+        ]
+    );
+    // Who may reach the door: Agent Substrate's namespace, the teams' runs and
+    // the pods that agents name.
+    let policy = objects(&tree, "platform/lab/system/door/network-policy.yaml");
+    let namespaces: Vec<&str> = policy[0]["spec"]["ingress"][0]["from"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            f["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        namespaces,
+        [
+            "ate-system",
+            "helpdesk",
+            "tenir-runs-claims",
+            "tenir-runs-growth"
+        ]
+    );
+    assert_eq!(
+        policy[0]["spec"]["policyTypes"],
+        serde_json::json!(["Ingress"])
+    );
+    // And the keeper's namespace, to the status listener alone.
+    let ingress = policy[0]["spec"]["ingress"].as_array().unwrap();
+    assert_eq!(ingress.len(), 2);
+    assert_eq!(
+        ingress[1],
+        serde_json::json!({
+            "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "tenir-system" } } }],
+            "ports": [{ "protocol": "TCP", "port": 8090 }],
+        })
+    );
+}
+
+#[test]
+fn a_door_with_no_agent_admits_only_the_keeper_to_its_status_and_answers_404_to_every_path() {
+    let tree = rendered("door-without-agents");
+    let policy = objects(&tree, "platform/lab/system/door/network-policy.yaml");
+    assert_eq!(
+        policy[0]["spec"]["ingress"],
+        serde_json::json!([{
+            "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "tenir-system" } } }],
+            "ports": [{ "protocol": "TCP", "port": 8090 }],
+        }]),
+        "no pod reaches the door's own port; the keeper reaches its status"
+    );
+    let config = objects(&tree, "platform/lab/system/door/config.yaml");
+    let routes: Value =
+        serde_saphyr::from_str(config[0]["data"]["rds.yaml"].as_str().unwrap()).unwrap();
+    let list: Vec<&Value> = routes["resources"][0]["virtual_hosts"][0]["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["match"].get("headers").is_none())
+        .collect();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["direct_response"]["status"], 404);
+    // The parameter names the API server's issuer.
+    let listeners: Value =
+        serde_saphyr::from_str(config[0]["data"]["lds.yaml"].as_str().unwrap()).unwrap();
+    let jwt =
+        listeners["resources"][0]["filter_chains"][0]["filters"][0]["typed_config"]["http_filters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "envoy.filters.http.jwt_authn")
+            .unwrap();
+    assert_eq!(
+        jwt["typed_config"]["providers"]["kubernetes"]["issuer"],
+        "https://container.googleapis.com/v1/projects/acme/locations/europe-west1/clusters/lab"
+    );
+}
+
+/// The door's namespace is fixed (design 19.6): the host, the tokens'
+/// audience, the router's identity and the egress rule all name it, so the
+/// renderer refuses a door that sets one. The test sets the parameter on the
+/// record in memory, as a platform file would, and renders.
+#[test]
+fn a_platform_file_cannot_set_the_door_s_namespace() {
+    let case = "door-without-agents";
+    let (mut record, errors) = Snapshot::from_dir(&fixtures().join(case)).expect("readable");
+    assert!(errors.is_empty(), "{case}: {errors:#?}");
+    let lab = Name::new("lab").unwrap();
+    let door = record
+        .platforms
+        .get_mut(&lab)
+        .unwrap()
+        .components
+        .iter_mut()
+        .find(|c| c.pack.as_str() == "door")
+        .unwrap();
+    assert!(!door.parameters.contains_key("namespace"));
+    door.parameters
+        .insert("namespace".into(), Parameter::Text("elsewhere".into()));
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let refused = render(&record, &lab, &packs, &ArgoCd)
+        .expect_err("a door with a namespace of its own is refused");
+    let text = format!("{refused:#?}");
+    assert!(
+        text.contains("parameters.namespace: is not one of the door pack's parameters"),
+        "{text}"
+    );
+    assert_eq!(tenir_packs::render::door::NAMESPACE, "tenir-door");
+}
+
+#[test]
+fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity() {
+    use tenir_packs::render::door;
+    let tree = rendered("door");
+    let deployment = door_pods(&tree);
+    let pod = &deployment["spec"]["template"]["spec"];
+    assert_eq!(
+        pod["automountServiceAccountToken"], false,
+        "no container gets the token unless it mounts it"
+    );
+    let containers = pod["containers"].as_array().unwrap();
+    let names: Vec<&str> = containers
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["envoy", "key-relay"]);
+    let mounts = |c: &Value| -> Vec<(String, String)> {
+        c["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                if m["name"] != "admin" {
+                    assert_eq!(m["readOnly"], true, "{m}");
+                }
+                (
+                    m["name"].as_str().unwrap().to_owned(),
+                    m["mountPath"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let (envoy, relay) = (&containers[0], &containers[1]);
+    let envoy_mounts: Vec<String> = mounts(envoy).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(
+        envoy_mounts,
+        ["config", "serving", "client", "servicedns-ca", "admin"],
+        "Envoy has the door's certificates, its admin socket, and no token"
+    );
+    let admin = pod["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "admin")
+        .unwrap();
+    assert_eq!(admin["emptyDir"], serde_json::json!({}));
+    assert_eq!(
+        mounts(envoy).last().unwrap().1,
+        std::path::Path::new(door::ADMIN_SOCKET)
+            .parent()
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "Envoy's admin socket is in it"
+    );
+    assert_eq!(
+        mounts(relay),
+        [(
+            "api-token".to_owned(),
+            "/var/run/secrets/kubernetes.io/serviceaccount".to_owned()
+        )],
+        "the relay has the account's token and nothing else: no client certificate, no serving key"
+    );
+    let volume = pod["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "api-token")
+        .unwrap();
+    let sources = volume["projected"]["sources"].as_array().unwrap();
+    assert_eq!(sources[0]["serviceAccountToken"]["path"], "token");
+    assert!(
+        sources[0]["serviceAccountToken"].get("audience").is_none(),
+        "the API server's own audience"
+    );
+    assert_eq!(sources[1]["configMap"]["name"], "kube-root-ca.crt");
+    assert_eq!(sources.len(), 2);
+    // The relay stops after Envoy (design 19.4): a second longer wait
+    // before it ends, the kubelet's own sleep, since the image has no shell.
+    assert_eq!(
+        relay["lifecycle"]["preStop"],
+        serde_json::json!({ "sleep": { "seconds": 11 } })
+    );
+    let wait = |container: &serde_json::Value| {
+        container["lifecycle"]["preStop"]["sleep"]["seconds"]
+            .as_i64()
+            .unwrap()
+    };
+    assert_eq!(
+        wait(relay),
+        wait(envoy) + 1,
+        "the relay waits a second longer than Envoy before it ends"
+    );
+    let grace = pod["terminationGracePeriodSeconds"].as_i64().unwrap();
+    assert!(
+        grace > wait(relay),
+        "the wait fits the grace period, {grace}s"
+    );
+    // The relay runs Tenir's own image, as the keeper runs it: with no
+    // `tenir` component in this record, the release whose packs render.
+    let packs = Index::builtin().unwrap();
+    let release = packs
+        .get("tenir")
+        .unwrap()
+        .pin
+        .version()
+        .trim_start_matches('v')
+        .to_owned();
+    assert_eq!(relay["image"], format!("ghcr.io/tenir-dev/tenir:{release}"));
+    assert!(
+        packs
+            .get("door")
+            .unwrap()
+            .parameters
+            .iter()
+            .all(|p| p.name != "tenirImage"),
+        "no stored copy of the image to go stale"
+    );
+    assert!(
+        relay.get("command").is_none(),
+        "the image's entrypoint, tenir"
+    );
+    let args: Vec<&str> = relay["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        args,
+        door::key_relay_args("https://kubernetes.default.svc.cluster.local")
+    );
+    assert!(relay.get("ports").is_none(), "it listens on loopback alone");
+    assert_eq!(relay["securityContext"]["readOnlyRootFilesystem"], true);
+    // Ready means Envoy serves: Envoy answers its own probe, and no issuer
+    // decides it. The relay has no probe.
+    let probe = &envoy["readinessProbe"]["httpGet"];
+    assert_eq!(probe["path"], door::READY_PATH);
+    assert_eq!(probe["port"], u64::from(door::READY_PORT));
+    assert!(relay.get("readinessProbe").is_none());
+    // The pack proves its steps with every check it has: the pull Secret
+    // that the user makes, ready, the routes held, and both issuers' keys.
+    let pack = packs.get("door").unwrap();
+    let ids: Vec<&str> = pack.checks.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["pull-secret", "ready", "routes", "pod-keys", "actor-keys"]
+    );
+    for step in pack.steps.install.iter().chain(&pack.steps.upgrade) {
+        assert_eq!(
+            step.checks.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+            ids
+        );
+    }
+    let component: tenir_record::platform::Component =
+        serde_saphyr::from_str("name: door\npack: door\nversion: v1.0.1\nreason: x\n").unwrap();
+    let checks = tenir_packs::render::checks(&Name::new("lab").unwrap(), &component, pack).unwrap();
+    assert_eq!(
+        serde_json::to_value(&checks[0].check).unwrap(),
+        serde_json::json!({ "pullSecretMade": {
+            "namespace": "tenir-door",
+            "serviceAccount": "door",
+            "container": "key-relay",
+        } })
+    );
+    // The container the check reads is the key relay's, which runs Tenir's
+    // image; Envoy's is not read.
+    let template = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packs/door/templates/door.yaml"),
+    )
+    .unwrap();
+    assert!(
+        template.contains("- name: key-relay\n          image: {{ door.relayImage }}"),
+        "{template}"
+    );
+    assert_eq!(
+        serde_json::to_value(&checks[2].check).unwrap(),
+        serde_json::json!({ "routesHeld": {
+            "namespace": "tenir-door",
+            "service": door::STATUS_SERVICE,
+            "port": door::STATUS_PORT,
+            "path": door::STATUS_ROUTES,
+            "loaded": door::STATUS_LOADED,
+            "configMap": "door-config",
+            "key": door::ROUTES_VERSION_KEY,
+        } })
+    );
+    for (check, path) in [
+        (&checks[3], door::STATUS_POD_KEYS),
+        (&checks[4], door::STATUS_ACTOR_KEYS),
+    ] {
+        assert_eq!(
+            serde_json::to_value(&check.check).unwrap(),
+            serde_json::json!({ "http": {
+                "namespace": "tenir-door",
+                "service": door::STATUS_SERVICE,
+                "port": door::STATUS_PORT,
+                "path": path,
+            } })
+        );
+    }
+    // The readiness listener is on no Service; the status listener is on
+    // its own, and the network policy admits the keeper's namespace alone
+    // to it.
+    let services: Vec<Value> = objects(&tree, "platform/lab/system/door/door.yaml")
+        .into_iter()
+        .filter(|o| o["kind"] == "Service")
+        .collect();
+    assert_eq!(services.len(), 2);
+    assert_eq!(services[0]["metadata"]["name"], "agents");
+    assert_eq!(
+        services[0]["spec"]["ports"],
+        serde_json::json!([{ "name": "https", "port": 443, "targetPort": 8443 }])
+    );
+    assert_eq!(services[1]["metadata"]["name"], door::STATUS_SERVICE);
+    assert_eq!(
+        services[1]["spec"]["ports"],
+        serde_json::json!([{ "name": "status", "port": door::STATUS_PORT, "targetPort": door::STATUS_PORT }])
+    );
+    let policy = objects(&tree, "platform/lab/system/door/network-policy.yaml");
+    assert_eq!(
+        policy[0]["spec"]["ingress"][0]["ports"],
+        serde_json::json!([{ "protocol": "TCP", "port": 8443 }])
+    );
+    assert_eq!(
+        policy[0]["spec"]["ingress"][1]["ports"],
+        serde_json::json!([{ "protocol": "TCP", "port": 8090 }])
+    );
+}
+
+#[test]
+fn the_door_s_tree_is_the_same_every_time() {
+    let door = |case: &str| -> Vec<(String, Vec<u8>)> {
+        rendered(case)
+            .files
+            .into_iter()
+            .filter(|(path, _)| path.to_string().contains("/system/door/"))
+            .map(|(path, bytes)| (path.to_string(), bytes))
+            .collect()
+    };
+    assert_eq!(door("door"), door("door"));
+    let paths: Vec<String> = door("door").into_iter().map(|(p, _)| p).collect();
+    assert_eq!(
+        paths,
+        [
+            "platform/lab/system/door/config.yaml",
+            "platform/lab/system/door/door.yaml",
+            "platform/lab/system/door/namespace.yaml",
+            "platform/lab/system/door/network-policy.yaml"
+        ]
+    );
+}
+
+#[test]
+fn the_door_with_two_agents() {
+    let tree = rendered("door");
+    let text: String = tree
+        .files
+        .iter()
+        .filter(|(path, _)| path.to_string().contains("/system/door/"))
+        .map(|(path, bytes)| format!("=== {path}\n{}", String::from_utf8_lossy(bytes)))
+        .collect();
+    insta::assert_snapshot!(text);
+}
+
 #[test]
 fn agent_substrate_with_s3_snapshots() {
     let tree = rendered("agent-substrate/s3");
@@ -573,6 +1225,283 @@ fn a_worker_pool_for_each_sizing_case() {
     insta::assert_snapshot!(rendered("worker-pool/several").to_text());
 }
 
+/// What a pool with a drain hook renders (design section 10, the worker pool;
+/// review finding P2): the hook's objects, each as the Kubernetes kind it
+/// claims, with the Job's pod template as Kubernetes wants it.
+#[test]
+fn a_pool_with_a_drain_hook_renders_objects_kubernetes_accepts() {
+    use k8s_openapi::api::batch::v1::Job;
+    use k8s_openapi::api::core::v1::{ConfigMap, ServiceAccount};
+    use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
+
+    /// Where `back` lacks or changes a field of `found`, if anywhere.
+    fn lost(back: &Value, found: &Value, at: &str) -> Option<String> {
+        match (back, found) {
+            (Value::Object(back), Value::Object(found)) => found.iter().find_map(|(k, v)| {
+                let at = format!("{at}.{k}");
+                match back.get(k) {
+                    Some(b) => lost(b, v, &at),
+                    None => Some(at),
+                }
+            }),
+            (Value::Array(back), Value::Array(found)) if back.len() == found.len() => back
+                .iter()
+                .zip(found)
+                .enumerate()
+                .find_map(|(i, (b, f))| lost(b, f, &format!("{at}[{i}]"))),
+            (back, found) => (back != found).then(|| at.to_owned()),
+        }
+    }
+
+    /// The object as its Kubernetes type, which must hold every field of
+    /// it: the types drop a field they do not know when they parse, so the
+    /// typed object is written back and every rendered field must be there,
+    /// with its value. A field Kubernetes does not know, or one in the
+    /// wrong place, fails here. (The type may add a required field a patch
+    /// leaves out, such as a Deployment's empty `selector`.)
+    fn typed<K: serde::de::DeserializeOwned + serde::Serialize>(found: &Value, what: &str) -> K {
+        let typed: K = serde_json::from_value(found.clone())
+            .unwrap_or_else(|e| panic!("{what} is not one: {e}"));
+        let back = serde_json::to_value(&typed).unwrap();
+        if let Some(at) = lost(&back, found, "") {
+            panic!("{what}: its type does not know {at}, which Kubernetes would drop or refuse");
+        }
+        typed
+    }
+
+    fn kind<K: serde::de::DeserializeOwned + serde::Serialize>(
+        objects: &[Value],
+        name: &str,
+        kind: &str,
+    ) -> K {
+        let found = objects
+            .iter()
+            .find(|o| o["kind"] == kind && o["metadata"]["name"] == name)
+            .unwrap_or_else(|| panic!("no {kind} {name}"));
+        typed(found, &format!("{kind} {name}"))
+    }
+
+    let tree = rendered("worker-pool/with-a-hook");
+    insta::assert_snapshot!(tree.to_text());
+    let objects = objects(&tree, "platform/lab/system/tenir-workers/workerpool.yaml");
+    let kinds: Vec<&str> = objects
+        .iter()
+        .map(|o| o["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "WorkerPool",
+            "ServiceAccount",
+            "Role",
+            "RoleBinding",
+            "ConfigMap",
+            "Job"
+        ]
+    );
+
+    let _: ServiceAccount = kind(&objects, "tenir-workers-hook", "ServiceAccount");
+    let _: RoleBinding = kind(&objects, "tenir-workers-hook", "RoleBinding");
+    let role: Role = kind(&objects, "tenir-workers-hook", "Role");
+    let rules = role.rules.unwrap_or_default();
+    let patching: Vec<_> = rules
+        .iter()
+        .filter(|r| r.verbs.iter().any(|v| v == "patch"))
+        .collect();
+    assert_eq!(patching.len(), 1, "one rule may patch");
+    assert_eq!(
+        patching[0].resource_names.as_deref(),
+        Some(&["tenir-workers".to_owned()][..]),
+        "and only the pool's own Deployment"
+    );
+    assert_eq!(patching[0].verbs, ["patch"], "with that one verb");
+
+    // The Job's annotations are on the pod template's metadata, which
+    // Kubernetes reads; under `spec.template` itself they are refused.
+    let raw = objects.iter().find(|o| o["kind"] == "Job").unwrap();
+    assert!(
+        raw["spec"]["template"].get("annotations").is_none(),
+        "{raw}"
+    );
+    assert!(
+        raw["spec"]["template"]["metadata"]["annotations"]["tenir.dev/hook-sha256"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64),
+        "{raw}"
+    );
+    // The round trip catches a field in the wrong place: the annotations
+    // under `spec.template` itself, as P2 found them, are lost.
+    let mut misplaced = raw.clone();
+    misplaced["spec"]["template"]["annotations"] = serde_json::json!({ "a": "b" });
+    let back =
+        serde_json::to_value(serde_json::from_value::<Job>(misplaced.clone()).unwrap()).unwrap();
+    assert_eq!(
+        lost(&back, &misplaced, ""),
+        Some(".spec.template.annotations".to_owned())
+    );
+    let job: Job = kind(&objects, "tenir-workers-hook", "Job");
+    let template = job.spec.unwrap().template;
+    assert!(
+        template
+            .metadata
+            .unwrap()
+            .annotations
+            .unwrap()
+            .contains_key("tenir.dev/hook-sha256")
+    );
+
+    // The patch the Job applies is a Deployment's, and sleeps as asked.
+    let config: ConfigMap = kind(&objects, "tenir-workers-hook", "ConfigMap");
+    let patch: Value = serde_saphyr::from_str(&config.data.unwrap()["deployment.yaml"]).unwrap();
+    let deployment: k8s_openapi::api::apps::v1::Deployment =
+        typed(&patch, "the hook's patch of the Deployment");
+    let container = &deployment.spec.unwrap().template.spec.unwrap().containers[0];
+    assert_eq!(container.name, "worker");
+    assert_eq!(
+        container
+            .lifecycle
+            .as_ref()
+            .and_then(|l| l.pre_stop.as_ref())
+            .and_then(|p| p.sleep.as_ref())
+            .map(|s| s.seconds),
+        Some(30)
+    );
+}
+
+/// Agent Substrate's checks of the router's list, the policies and the
+/// issuer are asked of a platform with agents, with what its record
+/// renders, and of no platform with tasks alone.
+#[test]
+fn agent_substrate_s_new_checks_follow_the_record_and_wait_for_an_agent() {
+    use tenir_packs::model::PlatformCheckKind;
+    let checks = |case: &str| {
+        let (record, errors) = Snapshot::from_dir(&fixtures().join(case)).expect("readable");
+        assert!(errors.is_empty(), "{case}: {errors:#?}");
+        let packs = Index::builtin().unwrap();
+        let lab = Name::new("lab").unwrap();
+        let component = record.platforms[&lab].component("agent-substrate").unwrap();
+        tenir_packs::render::checks(&lab, component, packs.get("agent-substrate").unwrap())
+            .unwrap_or_else(|e| panic!("{case}: {e:#?}"))
+    };
+    let named = |checks: &[tenir_packs::model::PlatformCheck], id: &str| {
+        checks
+            .iter()
+            .find(|c| c.id.as_str() == id)
+            .cloned()
+            .unwrap()
+    };
+    let ids = [
+        "router-identities",
+        "access-policies",
+        "issuer-keys",
+        "egress-trust",
+    ];
+
+    let tasks = checks("agent-substrate/s3");
+    for id in ids {
+        assert!(!named(&tasks, id).asked(), "{id} is asked of tasks alone");
+    }
+
+    let agents = checks("agent-substrate/agents");
+    for id in ids {
+        assert!(named(&agents, id).asked(), "{id}");
+    }
+    let PlatformCheckKind::ArgumentList {
+        flag,
+        values,
+        deployment,
+        container,
+        ..
+    } = named(&agents, "router-identities").check
+    else {
+        panic!("an argument list");
+    };
+    assert_eq!(
+        (flag.as_str(), deployment.as_str(), container.as_str()),
+        (
+            "--ingress-allowed-spiffe-ids",
+            "atenet-router",
+            "atenet-router"
+        )
+    );
+    let settings = rendered("agent-substrate/agents");
+    let (installer, _) = self::settings(&settings);
+    assert_eq!(
+        values.split(',').collect::<Vec<_>>(),
+        installer.list("ingressAllowedSPIFFEIDs"),
+        "the check holds the router to the list the installer is given"
+    );
+    let PlatformCheckKind::AccessPolicies {
+        global,
+        atespaces,
+        atespace,
+        granted_by,
+    } = named(&agents, "access-policies").check
+    else {
+        panic!("access policies");
+    };
+    // The Job it waits on before a refusal fails it is the access Job, the
+    // one the step's `access-policy` check proves.
+    let PlatformCheckKind::JobComplete { namespace, name } = named(&agents, "access-policy").check
+    else {
+        panic!("the access Job");
+    };
+    assert_eq!(
+        (granted_by.namespace.as_str(), granted_by.name.as_str()),
+        (namespace.as_str(), name.as_str())
+    );
+    let rendered_policies = access(&settings);
+    let data = rendered_policies[0]["data"].as_object().unwrap();
+    let from_yaml = |file: &str| -> Vec<(String, Vec<String>)> {
+        let policy: Value = serde_saphyr::from_str(data[file].as_str().unwrap()).unwrap();
+        policy["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b["role"].as_str().unwrap().to_owned(),
+                    b["members"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|m| m.as_str().unwrap().to_owned())
+                        .collect(),
+                )
+            })
+            .collect()
+    };
+    let from_check = |bindings: &[tenir_packs::model::PolicyBinding], team: &str| {
+        bindings
+            .iter()
+            .filter(|b| !b.members.is_empty())
+            .map(|b| {
+                (
+                    b.role.clone(),
+                    b.members
+                        .replace("{atespace}", team)
+                        .split(',')
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        from_check(&global, ""),
+        from_yaml("global.yaml"),
+        "the global policy"
+    );
+    for team in atespaces.split(',') {
+        assert_eq!(
+            from_check(&atespace, team),
+            from_yaml(&format!("team-{team}.yaml")),
+            "{team}'s policy, as access-policy.yaml renders it"
+        );
+    }
+    assert_eq!(atespaces, "claims,growth");
+}
+
 #[test]
 fn ax_from_the_charter_s_registry() {
     let tree = rendered("ax/built");
@@ -998,6 +1927,49 @@ fn a_scheduled_workload_and_one_on_demand() {
         notes.contains("kubectl -n tenir-runs-growth create secret generic growth-openai --from-literal=token=<the credential>"),
         "{notes}"
     );
+}
+
+/// A task's render lists each host name once. `x.ns.svc` and
+/// `x.ns.svc.cluster.local` are one host, and Substrate refuses a policy that
+/// repeats a name. A task with no repeat renders exactly as its snapshot
+/// (`a_scheduled_workload_and_one_on_demand`) shows.
+#[test]
+fn a_task_that_names_one_host_twice_has_each_name_listed_once() {
+    let (mut record, errors) = Snapshot::from_dir(&fixtures().join("workloads")).expect("readable");
+    assert!(errors.is_empty(), "{errors:#?}");
+    let platform = record
+        .platforms
+        .get_mut(&Name::new("lab").unwrap())
+        .unwrap();
+    let placed = platform
+        .workloads
+        .iter_mut()
+        .find(|p| p.workload.name.as_str() == "release-notes")
+        .expect("the fixture's release-notes task");
+    for host in ["x.ns.svc", "x.ns.svc.cluster.local"] {
+        placed.reach.hosts.push(host.parse().unwrap());
+    }
+    let packs = Index::builtin().unwrap();
+    let tree = render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd).expect("renders");
+    let gateway = objects(&tree, "platform/lab/ax/gateways/growth-release-notes.yaml");
+    let names: Vec<&str> = gateway[0]["spec"]["egress"][1]["https"]["hostnames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names.iter().filter(|n| n.starts_with("x.ns.svc")).count(),
+        2,
+        "{names:?}"
+    );
+    let unique: std::collections::BTreeSet<&&str> = names.iter().collect();
+    assert_eq!(
+        unique.len(),
+        names.len(),
+        "a name is listed twice: {names:?}"
+    );
+    assert!(names.contains(&"x.ns.svc") && names.contains(&"x.ns.svc.cluster.local"));
 }
 
 #[test]
@@ -2076,6 +3048,126 @@ fn pack_images_come_from_the_mirror_alone() {
     );
     assert_eq!(image(&mirrored), image(&rendered("ax/built")));
     assert!(image(&mirrored).starts_with("localhost:5001/tenir/ax-server:"));
+}
+
+/// A platform with a door, under a charter that names its registry with the
+/// `registry` block. Tenir writes no Secret in any namespace; Tenir's own
+/// accounts in `tenir-system` name the charter's pull secret, and the door's
+/// key relay runs the image the keeper runs.
+///
+/// The door's account, in `tenir-door`, names the charter's pull Secret too
+/// (design 19.6): the key relay runs Tenir's image. Tenir copies no Secret
+/// there; the user makes it in `tenir-door` as in Tenir's own namespace.
+/// Without a pull Secret in the charter, the account names none.
+#[test]
+fn the_door_s_account_names_the_charter_s_pull_secret_and_tenir_writes_no_secret() {
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let tenir = packs.get("tenir").expect("the tenir pack");
+    let system = |pull: Option<&str>| -> Vec<(String, Value)> {
+        let charter = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/records/charters/valid/lab.yaml"),
+        )
+        .unwrap()
+        .replace("  registry: ghcr.io/acme/agents\n", "");
+        let charter = format!(
+            "{charter}registry:\n  wraps: registry.example.com/acme/agents\n  pushSecret: acme-registry-push\n{}",
+            pull.map(|p| format!("  pullSecret: {p}\n"))
+                .unwrap_or_default()
+        );
+        let dir = fixtures().join("door");
+        let mut files = BTreeMap::new();
+        for entry in walk(&dir) {
+            let path = entry
+                .strip_prefix(&dir)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let mut bytes = std::fs::read(&entry).unwrap();
+            if path == "platform/lab/platform.yaml" {
+                let text = String::from_utf8(bytes).unwrap();
+                // The component goes before the placed agents.
+                let (text, agents) = text.split_once("agents:\n").unwrap();
+                bytes = format!(
+                    "{text}  - name: tenir\n    pack: tenir\n    version: {}\n    parameters: {{ recordRepository: https://github.com/acme/record.git, image: \"registry.example.com/acme/tenir@sha256:{}\" }}\n    reason: Tenir keeps this cluster.\nagents:\n{agents}",
+                    tenir.pin.version(),
+                    "c".repeat(64)
+                )
+                .into_bytes();
+            }
+            files.insert(path, bytes);
+        }
+        files.insert("charter/lab.yaml".to_owned(), charter.into_bytes());
+        let (record, errors) = Snapshot::from_files(files);
+        assert!(errors.is_empty(), "{errors:#?}");
+        let tree = render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd).unwrap();
+        tree.files
+            .keys()
+            .map(ToString::to_string)
+            .filter(|p| p.starts_with("platform/lab/system/") && p.ends_with(".yaml"))
+            .flat_map(|p| objects(&tree, &p).into_iter().map(move |o| (p.clone(), o)))
+            .collect()
+    };
+    let accounts = |system: &[(String, Value)], prefix: &str| -> Vec<Value> {
+        system
+            .iter()
+            .filter(|(p, o)| p.starts_with(prefix) && o["kind"] == "ServiceAccount")
+            .map(|(_, o)| o.clone())
+            .collect()
+    };
+    let named = system(Some("acme-registry-pull"));
+    for (path, object) in &named {
+        assert_ne!(object["kind"], "Secret", "{path} renders a Secret");
+    }
+    let tenir_accounts = accounts(&named, "platform/lab/system/tenir/");
+    assert!(!tenir_accounts.is_empty());
+    for account in tenir_accounts {
+        assert_eq!(
+            account["imagePullSecrets"],
+            serde_json::json!([{ "name": "acme-registry-pull" }]),
+            "a Tenir service account names the charter's pull Secret in its imagePullSecrets"
+        );
+    }
+    let door = accounts(&named, "platform/lab/system/door/");
+    assert_eq!(door.len(), 1);
+    assert_eq!(door[0]["metadata"]["namespace"], "tenir-door");
+    assert_eq!(
+        door[0]["imagePullSecrets"],
+        serde_json::json!([{ "name": "acme-registry-pull" }]),
+        "the door's account names the charter's pull Secret in its imagePullSecrets, which the user makes in tenir-door"
+    );
+    let deployment = named
+        .iter()
+        .find(|(p, o)| p.ends_with("/door/door.yaml") && o["kind"] == "Deployment")
+        .map(|(_, o)| o)
+        .unwrap();
+    assert_eq!(
+        deployment["spec"]["template"]["spec"]["serviceAccountName"],
+        "door"
+    );
+    let relay = deployment["spec"]["template"]["spec"]["containers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "key-relay")
+        .unwrap();
+    assert_eq!(
+        relay["image"],
+        format!("registry.example.com/acme/tenir@sha256:{}", "c".repeat(64)),
+        "the key relay runs the image the keeper runs"
+    );
+    // No pull Secret in the charter: the door's account names none, and no
+    // Secret is written either.
+    let unnamed = system(None);
+    for (path, object) in &unnamed {
+        assert_ne!(object["kind"], "Secret", "{path} renders a Secret");
+    }
+    let door = accounts(&unnamed, "platform/lab/system/door/");
+    assert_eq!(door.len(), 1);
+    assert!(
+        door[0].get("imagePullSecrets").is_none(),
+        "no pull Secret in the charter, no imagePullSecrets on the door's account"
+    );
 }
 
 /// The keeper reads the registry with the Secret the charter names, and

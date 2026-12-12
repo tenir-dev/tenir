@@ -1,0 +1,8 @@
+# release-helper goes back to a tag, which is declared, not accepted (it is refused so, and the pull request fails; what is judged here is the caller's own change), and escalations is resized (its allocation alone) while the entry stays: the keeper's own resize is allowed, so that it is not refused each time.
+base: agents
+author: alice
+approvals: [carol]
+passes: false
+expect:
+  - { change: "workload growth/release-helper changed: image", outcome: refused, why: "not ready to accept" }
+  - { change: "workload claims/escalations changed: allocation", outcome: allowed, why: "approved" }

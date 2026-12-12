@@ -1,0 +1,11 @@
+# release-helper is retired, and escalations is resized (its allocation alone) while the entry stays: the keeper's own resize is allowed, so that it is not refused each time.
+base: agents
+remove:
+  - workloads/growth/release-helper/workload.yaml
+  - workloads/growth/release-helper/scenarios/remember/scenario.yaml
+author: alice
+approvals: [carol]
+passes: true
+expect:
+  - { change: "workload growth/release-helper removed", outcome: allowed, why: "team growth: alice is the author" }
+  - { change: "workload claims/escalations changed: allocation", outcome: allowed, why: "approved" }

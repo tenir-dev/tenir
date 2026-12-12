@@ -7,6 +7,7 @@
 
 pub mod client;
 pub mod collect;
+pub mod events;
 pub mod gitops;
 pub mod jobs;
 pub mod lease;

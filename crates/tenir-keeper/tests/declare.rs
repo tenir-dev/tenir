@@ -311,6 +311,81 @@ async fn a_draft_checks_the_team_again() {
     );
 }
 
+/// A declaration of an agent: an image that serves, for its team to accept.
+fn agent_declaration(team: &str, name: &str) -> NewChange {
+    let file = format!(
+        "kind: Workload\nversion: v1alpha1\ntype: agent\nteam: {team}\nimage: ghcr.io/acme/{name}:1.0\n"
+    );
+    NewChange {
+        branch: format!("declare/{team}/{name}"),
+        title: format!("Declare {team}/{name}"),
+        body: String::new(),
+        files: [(
+            format!("workloads/{team}/{name}/workload.yaml"),
+            Some(file.into_bytes()),
+        )]
+        .into(),
+    }
+}
+
+/// The draft sizes a finish time, which an agent has none of: a declared
+/// agent is not drafted as a task, so its pull request waits as it is and
+/// the keeper does not loop over it.
+#[tokio::test]
+async fn a_declared_agent_is_not_drafted_as_a_task() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let helper = host
+        .open_change_as(agent_declaration("growth", "helper"), "alice")
+        .unwrap();
+    let notes = host
+        .open_change_as(declaration("growth", "notes"), "alice")
+        .unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let tries = std::sync::Arc::new(Tries::default());
+    let keeper = Keeper::new(
+        Name::new("lab").unwrap(),
+        host,
+        source,
+        Index::builtin().unwrap(),
+    )
+    .with_trials(tries.clone());
+    for _ in 0..3 {
+        keeper.tick().await;
+    }
+    assert_eq!(
+        *tries.0.lock().unwrap(),
+        [notes.number, notes.number, notes.number],
+        "the task's draft moves on every tick; the agent's never does"
+    );
+    let said = said(&keeper, &helper).await;
+    assert!(
+        !said.iter().any(|b| tenir_githost::drafted::is_card(b)),
+        "no card for an agent: {said:#?}"
+    );
+    // One comment, in plain words, and none that says Tenir is drafting it
+    // or marks it for the draft.
+    assert_eq!(said.len(), 1, "said once: {said:#?}");
+    assert!(
+        said[0].contains("`growth/helper` is an agent, and Tenir does not draft agents yet")
+            && said[0].contains("This pull request stays as it is")
+            && said[0].contains(tenir_keeper::declare::AGENT),
+        "{}",
+        said[0]
+    );
+    assert!(
+        !said[0].contains("is drafting") && !said[0].contains(DRAFTING),
+        "{}",
+        said[0]
+    );
+    let tasks_said = self::said(&keeper, &notes).await;
+    assert!(
+        tasks_said[0].contains("Tenir is drafting `growth/notes`")
+            && tasks_said[0].contains(DRAFTING),
+        "a task is as it was: {tasks_said:#?}"
+    );
+}
+
 /// A trial that reads the image when `file` is there, and says otherwise
 /// why it could not.
 struct Reads {

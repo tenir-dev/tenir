@@ -46,6 +46,10 @@ pub struct RunDriver {
     /// The scenario this run is for.
     #[arg(long)]
     pub scenario: Option<String>,
+    /// What follows the workload's name and `--` in the actor of a run that
+    /// is not the workload's own, before the run's id: a trial's `t<number>`.
+    #[arg(long)]
+    pub actor_suffix: Option<String>,
     /// The run's id. Without it, one from the time.
     #[arg(long)]
     pub run: Option<String>,
@@ -183,6 +187,7 @@ fn prepare(args: &RunDriver, id: &str) -> anyhow::Result<(Run, Option<Vec<String
         .context("the AX pack names no exit record")?;
     let mut spec = Run::new(&args.workload, id, template, exit, args.deadline);
     spec.scenario.clone_from(&args.scenario);
+    spec.suffix.clone_from(&args.actor_suffix);
     let check: Option<Vec<String>> = args
         .check_command_json
         .as_deref()
@@ -236,6 +241,7 @@ mod tests {
             pool_namespace: "tenir-workers".into(),
             pool: "tenir-workers".into(),
             scenario: None,
+            actor_suffix: None,
             run: Some("20261121t070003-7f3a".into()),
             job: None,
             job_namespace: None,

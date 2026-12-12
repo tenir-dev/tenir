@@ -1,0 +1,24 @@
+# A charter that allows agents, names who may call growth's, and caps its sessions.
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams: { growth: [alice], support: [sam] }
+mayRun: [{ type: task, sandbox: gvisor }, { type: agent, sandbox: gvisor }]
+allocations:
+  growth: { cpu: "8", memory: 16Gi, atOnce: 24, sessions: 300 }
+  draft: { cpu: "1", memory: 2Gi, atOnce: 1, expiresAfter: 72h }
+callers:
+  growth: { teams: [support], namespaces: [helpdesk] }
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask

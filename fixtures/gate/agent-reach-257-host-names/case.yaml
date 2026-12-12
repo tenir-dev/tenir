@@ -1,0 +1,9 @@
+# 128 in-cluster hosts and one outside host are 257 host names once each .svc host is listed with
+# its .cluster.local name, one more than one rule of the egress policy takes: the gate refuses
+# it with the limit.
+base: agents-credentials
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: workload growth/digest-bot declared, outcome: refused, why: "at most 256" }

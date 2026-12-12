@@ -1,0 +1,10 @@
+# A task of a team that the charter does not name: support. The change goes to ops.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - change: workload growth/digest-bot declared
+    outcome: needs
+    from: [ops]
+    why: "callers beyond what the charter lets call growth's agents: support/helpdesk"

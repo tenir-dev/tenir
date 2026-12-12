@@ -1,0 +1,20 @@
+# An agent, drafted and accepted.
+kind: Workload
+version: v1alpha1
+type: agent
+team: growth
+image: ghcr.io/acme/agents/release-helper@sha256:4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b
+serve:
+  per: tenant
+  ready: /healthz
+  callers: [support/nightly-triage, "pod:helpdesk/web"]
+  tenantsFrom: [support/nightly-triage]
+  resumeWithin: 5s
+  answerWithin: 2m
+  suspendAfter: 10m
+  sessions: { max: 200, expireAfter: 7d }
+keep: { files: [/data], saveEvery: 1h }
+reach: { model: growth-openai, hosts: [api.github.com], agents: [support/summariser] }
+pass: 4 of 5
+allocation: { cpu: "1", memory: 2Gi, atOnce: 20 }
+askFirst: [image, model, tools, hosts, agents, callers]

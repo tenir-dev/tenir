@@ -1,0 +1,7 @@
+# An accepted agent changes its allocation, its model's credential defined: judged as it is today.
+base: agents
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/release-helper changed: allocation", outcome: allowed, why: "team growth: alice is the author" }

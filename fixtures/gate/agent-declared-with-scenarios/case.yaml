@@ -1,0 +1,7 @@
+# An agent with one scenario of steps, which suspends its session between two requests, and one of a single request.
+base: agents
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/digest-bot declared", outcome: allowed, why: "team growth: alice is the author" }

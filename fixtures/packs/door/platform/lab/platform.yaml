@@ -1,0 +1,47 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.2.0
+components:
+  - name: agent-substrate
+    pack: agent-substrate
+    version: v1.0.1
+    parameters:
+      snapshotEndpoint: https://fsn1.your-objectstorage.com
+      snapshotBucket: acme-ate-snapshots
+      snapshotRegion: fsn1
+      routerIdentities: spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper,spiffe://cluster.local/ns/tenir-door/sa/door
+      globalOwners: system:serviceaccount:ax-system:ax-server
+      globalViewers: system:serviceaccount:tenir-system:tenir-keeper
+      agentTeams: claims,growth
+    reason: Tasks and agents run in gVisor sandboxes on Agent Substrate.
+    workloads: [claims/triage-helper, growth/release-helper]
+  - name: door
+    pack: door
+    version: v1.0.1
+    reason: Agents are served through the door.
+    workloads: [claims/triage-helper, growth/release-helper]
+agents:
+  - workload: claims/triage-helper
+    image: ghcr.io/acme/agents/triage-helper@sha256:7a1c3d5e7f9b0d2f4a6c8e0b1d3f5a7c9e1b3d5f7a9c0e2b4d6f8a0c2e4b6d8f
+    serve:
+      per: tenant
+      ready: /healthz
+      callers: ["pod:helpdesk/portal"]
+      resumeWithin: 5s
+      answerWithin: 30s
+    reach: {}
+    allocation: { cpu: 250m, memory: 512Mi, atOnce: 4 }
+  - workload: growth/release-helper
+    image: ghcr.io/acme/agents/release-helper@sha256:4be1a3c5d7e9f0b2c4d6e8f1a3b5c7d9e0f2a4b6c8d0e1f3a5b7c9d1e3f5a7b9
+    serve:
+      per: session
+      ready: /healthz
+      callers: [claims/escalations, "pod:helpdesk/web"]
+      resumeWithin: 5s
+      answerWithin: 2m
+      suspendAfter: 10m
+      sessions: { max: 100, expireAfter: 7d }
+    keep: { files: [/data], saveEvery: 1h }
+    reach: {}
+    allocation: { cpu: 500m, memory: 1Gi, atOnce: 10 }

@@ -1,0 +1,7 @@
+# A new version of release-helper, marked move everyone, keeps another directory too: a session cannot move to it.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/release-helper changed: image, keep, serve", outcome: refused, why: "marked move everyone, but keeps /data, /cache where the version it replaces keeps /data" }

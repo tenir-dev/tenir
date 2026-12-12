@@ -13,6 +13,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use serde::Serialize;
+use tenir_record::values::WorkloadRef;
 use tenir_record::workload::{AskFirst, WhileOpen, Workload};
 
 use super::facts::{Facts, day, proof_word, record_facts};
@@ -157,6 +158,8 @@ fn ask_first(items: &[AskFirst]) -> String {
             "tools" => "tool".to_owned(),
             "hosts" => "host".to_owned(),
             "repositories" => "repository".to_owned(),
+            "agents" => "agent".to_owned(),
+            "callers" => "caller".to_owned(),
             other => other.to_owned(),
         })
         .collect();
@@ -174,6 +177,9 @@ pub fn card(
     scenarios: &[String],
     command: Option<&[String]>,
 ) -> (Vec<Row>, Vec<Row>) {
+    if workload.is_agent() {
+        return agent_card(workload, scenarios);
+    }
     let when = workload
         .run
         .schedule
@@ -245,6 +251,107 @@ pub fn card(
         details.push(row("Command", command.join(" ")));
     }
     (card, details)
+}
+
+/// The card of an accepted agent: one copy per session or tenant, who may
+/// call it, what it promises, and what each session keeps. It runs no
+/// finish time and no run, so it names none.
+fn agent_card(workload: &Workload, scenarios: &[String]) -> (Vec<Row>, Vec<Row>) {
+    let serve = workload.serve.clone().unwrap_or_default();
+    let per = match serve.per {
+        tenir_record::agent::Per::Session => "session",
+        tenir_record::agent::Per::Tenant => "tenant",
+    };
+    let image = workload.image.to_string();
+    let callers = if serve.callers.is_empty() {
+        "nobody yet".to_owned()
+    } else {
+        serve
+            .callers
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    let mut targets: Vec<String> = Vec::new();
+    if let Some(d) = &serve.resume_within {
+        targets.push(format!("a suspended session answers again within {d}"));
+    }
+    if let Some(d) = &serve.answer_within {
+        targets.push(format!("each answer within {d}"));
+    }
+    let proof = if scenarios.is_empty() {
+        "no scenarios yet".to_owned()
+    } else {
+        let rule = workload
+            .pass
+            .map_or("every run".to_owned(), |p| format!("{p} runs"));
+        format!(
+            "its {} {} pass, {rule}: {}",
+            scenarios.len(),
+            if scenarios.len() == 1 {
+                "scenario"
+            } else {
+                "scenarios"
+            },
+            scenarios.join(", ")
+        )
+    };
+    targets.push(proof);
+    let mut reach: Vec<String> = Vec::new();
+    if let Some(model) = &workload.reach.model {
+        reach.push(format!("its model through {model}"));
+    }
+    reach.extend(workload.reach.hosts.iter().map(|h| h.as_str().to_owned()));
+    reach.extend(workload.reach.agents.iter().map(|a| format!("agent {a}")));
+    reach.push("nothing else".to_owned());
+    let uses = workload.allocation.as_ref().map_or_else(
+        || format!("what the {} allocation gives one session", workload.team),
+        |a| {
+            format!(
+                "{} CPU, {} per running session, {} running at once, from the {} allocation",
+                a.cpu, a.memory, a.at_once, workload.team
+            )
+        },
+    );
+    let kept = if workload.kept_files().is_empty() {
+        "nothing: every resume starts fresh".to_owned()
+    } else {
+        let files = workload
+            .kept_files()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let saved = workload
+            .keep
+            .as_ref()
+            .and_then(|k| k.save_every.as_ref())
+            .map_or(String::new(), |d| format!(", saved at least every {d}"));
+        format!(
+            "files under {files}, across suspends, new versions and upgrades{saved} · not memory"
+        )
+    };
+    let card = vec![
+        row(
+            "Runs",
+            format!("{} as an agent, one copy per {per}", image_name(&image)),
+        ),
+        row("Called by", callers),
+        row("Keeps true", targets.join(" · ")),
+        row("Each session keeps", kept),
+        row("May reach", reach.join(" · ")),
+        row("May use", uses),
+        row("Asks you first", ask_first(&workload.ask_first)),
+        row(
+            "While a decision is open",
+            match workload.while_open {
+                WhileOpen::KeepLastVersion => "keep the last accepted version serving new sessions",
+                WhileOpen::Pause => "serve nothing until it is answered",
+            },
+        ),
+    ];
+    (card, vec![row("Image", image)])
 }
 
 /// The rows of the draft's card that Tenir posted on the proposal's pull
@@ -326,15 +433,35 @@ pub fn runs_part(facts: &Facts<'_>, workload: &str, runs: &Result<Vec<Run>, Keep
                 )
             }
         });
+    // An agent serves sessions, and no run starts or ends: the page says so.
+    let agent = facts
+        .file(workload)
+        .is_some_and(|dir| dir.workload.is_agent());
+    let placed = WorkloadRef::parse(workload).is_ok_and(|w| {
+        facts
+            .platform()
+            .is_some_and(|platform| platform.agents.iter().any(|a| a.workload == w))
+    });
     let none = runs.is_empty().then(|| match &next {
+        _ if agent && placed => {
+            "It is placed: the platform file lists it. The console reads no sessions.".to_owned()
+        }
+        _ if agent => {
+            "It is not placed yet. Tenir places an agent once it is complete and accepted, and once what it needs is installed: `tenir status` says what it waits for."
+                .to_owned()
+        }
         Some(next) => format!("It has not run yet. Its first run is on {next}."),
         None => "It has not run yet. It runs when someone asks.".to_owned(),
     });
     let drawn = chart(runs);
     Runs {
-        no_chart: drawn
-            .is_none()
-            .then(|| "No chart yet. It starts with the second run.".to_owned()),
+        no_chart: drawn.is_none().then(|| {
+            if agent {
+                "No chart: an agent serves sessions, and no run starts or ends.".to_owned()
+            } else {
+                "No chart yet. It starts with the second run.".to_owned()
+            }
+        }),
         chart: drawn,
         next,
         none,

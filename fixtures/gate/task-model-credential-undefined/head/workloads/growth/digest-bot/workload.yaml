@@ -1,0 +1,10 @@
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agents/digest-bot@sha256:6161616161616161616161616161616161616161616161616161616161616161
+run: { finishWithin: 10m }
+reach:
+  model: growth-missing
+pass: 4 of 5
+allocation: { cpu: "1", memory: 2Gi, atOnce: 1 }

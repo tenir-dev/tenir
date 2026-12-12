@@ -93,7 +93,7 @@ kubectl --context lab-context -n tenir-system create secret generic acme-registr
   --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=$HOME/registry-read.json
 ```
 
-Without a read Secret, the keeper reads with the push Secret. A third Secret of the same kind, given to preflight with `--pull-secret`, is named on Tenir's service accounts for kubelet's pulls of Tenir's own images.
+Without a read Secret, the keeper reads with the push Secret. A third Secret of the same kind, given to preflight with `--pull-secret`, is named on Tenir's service accounts in `tenir-system` for kubelet's pulls of Tenir's own images. Once a team has an agent, the Secret must also exist in `tenir-door` and in that team's runs namespace, as [the record's reference](../reference/record.md#registry) says.
 
 The key needs no more rights than you choose to give it: one that may read and write that bucket alone is enough. A store that the plugin reaches with the pods' own identity needs no Secret: [Tenir on GKE](gke.md#snapshots-on-gcs) shows one way.
 

@@ -1,0 +1,7 @@
+# release-helper stops listing a pod, which no workload's file names.
+base: agents
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/release-helper changed: serve", outcome: allowed, why: "team growth: alice is the author" }

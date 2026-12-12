@@ -14,7 +14,7 @@ homepage.workspace = true
 readme.workspace = true
 
 [dependencies]
-minijinja.workspace = true
+minijinja = { workspace = true, features = ["macros"] }
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
@@ -25,6 +25,8 @@ thiserror.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+k8s-openapi.workspace = true
+regex.workspace = true
 tempfile.workspace = true
 tenir-substrate.workspace = true
 

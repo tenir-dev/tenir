@@ -1,0 +1,8 @@
+# The base lacks growth-openai, so digest-bot's 257th host name is hidden by the missing credential. Ops add it back on api.example.net, which
+# is not a host digest-bot lists: the 257 names stay, as they were in the base. The gate does not call them new, and the change goes to ops.
+base: agents-credential-missing
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: credentials", outcome: allowed, why: "ops: avery is the author" }

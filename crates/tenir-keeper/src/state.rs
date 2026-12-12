@@ -224,6 +224,12 @@ pub struct Report {
     /// RFC 3339, while GitHub says the rate limit of Tenir's app is reached.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github_waits_until: Option<String>,
+    /// What the build under way said of the room when it opened, while the
+    /// cluster seemed to lack it (design section 10, "Room is said, and is
+    /// no gate"): what was counted, what the schedulable nodes have free,
+    /// and that the build went on. Kept until the build's entry closes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
     /// Where that wait is read, from the keeper's GitHub client.
     #[serde(skip)]
     pub github: Option<tenir_githost::github::RateLimit>,
@@ -312,6 +318,7 @@ impl Shared {
             record: None,
             registry_unread: None,
             github_waits_until: None,
+            room: None,
             github: None,
         })))
     }
@@ -319,6 +326,11 @@ impl Shared {
     /// Reads the keeper's wait for GitHub's reset from its client.
     pub async fn watch_github(&self, rate_limit: tenir_githost::github::RateLimit) {
         self.0.write().await.github = Some(rate_limit);
+    }
+
+    /// Keeps what the build under way said of the room.
+    pub async fn record_room(&self, room: Option<String>) {
+        self.0.write().await.room = room;
     }
 
     /// Keeps what is missing for the keeper to read the registry.
@@ -366,6 +378,9 @@ impl Shared {
                 crate::declare::PickedUp::Refused {
                     change, workload, ..
                 } => format!("#{} {workload}: refused", change.number),
+                crate::declare::PickedUp::NotDrafted {
+                    change, workload, ..
+                } => format!("#{} {workload}: an agent, not drafted yet", change.number),
             })
             .collect();
     }
@@ -498,6 +513,8 @@ pub struct OpenWorkload {
     pub waits: Option<String>,
     /// The rows of that card, as Tenir posted them.
     pub card: Vec<CardLine>,
+    /// Whether it declares an agent, which Tenir does not draft yet.
+    pub agent: bool,
 }
 
 fn text<T: Serialize>(value: &T) -> String {
@@ -537,18 +554,51 @@ pub fn card(
         line("wrapped", placed.image.to_string());
         line("command", placed.command.join(" "));
     }
-    let when = workload
-        .run
-        .schedule
-        .as_ref()
-        .map_or("on demand".to_owned(), |s| format!("on {}", text(s)));
-    let within = workload
-        .run
-        .finish_within
-        .as_ref()
-        .map(|d| format!(", within {}", text(d)))
-        .unwrap_or_default();
-    line("runs", format!("{when}{within}"));
+    if let Some(serve) = workload.serve.as_ref().filter(|_| workload.is_agent()) {
+        let per = text(&serve.per);
+        let within = |what: &str, d: &Option<tenir_record::values::Duration>| {
+            d.as_ref()
+                .map(|d| format!("{what} {}", text(d)))
+                .unwrap_or_default()
+        };
+        let targets = [
+            within("resumes within", &serve.resume_within),
+            within("answers within", &serve.answer_within),
+        ]
+        .iter()
+        .filter(|t| !t.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+        line(
+            "serves",
+            format!(
+                "an agent, one copy per {per}{}",
+                if targets.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {targets}")
+                }
+            ),
+        );
+        line("callers", joined(&serve.callers));
+        line("keeps", joined(workload.kept_files()));
+    } else if workload.is_agent() {
+        line("serves", "an agent, one copy per session".to_owned());
+    } else {
+        let when = workload
+            .run
+            .schedule
+            .as_ref()
+            .map_or("on demand".to_owned(), |s| format!("on {}", text(s)));
+        let within = workload
+            .run
+            .finish_within
+            .as_ref()
+            .map(|d| format!(", within {}", text(d)))
+            .unwrap_or_default();
+        line("runs", format!("{when}{within}"));
+    }
     if let Some(model) = &workload.reach.model {
         line("model", model.to_string());
     }
@@ -557,12 +607,21 @@ pub fn card(
     if let Some(a) = &workload.allocation {
         line(
             "allocation",
-            format!(
-                "{} CPU, {} memory, {} at once",
-                a.cpu.as_str(),
-                a.memory.as_str(),
-                a.at_once
-            ),
+            if workload.is_agent() {
+                format!(
+                    "{} CPU, {} memory per session, {} running at once",
+                    a.cpu.as_str(),
+                    a.memory.as_str(),
+                    a.at_once
+                )
+            } else {
+                format!(
+                    "{} CPU, {} memory, {} at once",
+                    a.cpu.as_str(),
+                    a.memory.as_str(),
+                    a.at_once
+                )
+            },
         );
     }
     line(
@@ -622,6 +681,25 @@ pub fn workload_views(
     let placed = |w: &WorkloadRef| {
         platform.and_then(|p| p.workloads.iter().find(|placed| &placed.workload == w))
     };
+    let agent_on = |w: &WorkloadRef| {
+        platform.and_then(|p| p.agents.iter().find(|placed| &placed.workload == w))
+    };
+    // What a placed agent's status says (design 19.13). The keeper adds
+    // when the door was seen to serve it, or what it waits for ([`crate::served`]).
+    let serving = format!("placed on {cluster}");
+    // Why an accepted agent is where it is: placed as accepted, placed as
+    // accepted before, or not placed yet.
+    let agent_words = |w: &WorkloadRef, dir: &tenir_record::snapshot::WorkloadDir| match agent_on(w)
+    {
+        Some(placed) if crate::materialise::agent_placed_as_accepted(placed, &dir.workload) => {
+            serving.clone()
+        }
+        Some(_) => format!(
+            "changed since it was placed on {cluster}: {}",
+            crate::materialise::NEW_VERSION_WAITS
+        ),
+        None => format!("waiting to be placed on {cluster}, so it serves nowhere yet"),
+    };
     let decisions = |w: &WorkloadRef| -> Vec<DecisionView> {
         record
             .decisions
@@ -644,14 +722,42 @@ pub fn workload_views(
         let (state, because) = match dir.workload.completeness(dir.scenarios.len()) {
             Completeness::Declared => (
                 WorkloadState::Proposed,
+                if agent_on(w).is_some() {
+                    format!(
+                        "its file still misses {}; it is placed on {cluster}, and {}",
+                        dir.workload.missing(dir.scenarios.len()).join(", "),
+                        crate::materialise::REMOVAL_WAITS
+                    )
+                } else {
+                    format!(
+                        "its file still misses {}",
+                        dir.workload.missing(dir.scenarios.len()).join(", ")
+                    )
+                },
+            ),
+            _ if !dir.workload.is_agent() && agent_on(w).is_some() => (
+                WorkloadState::Unmet,
                 format!(
-                    "its file still misses {}",
-                    dir.workload.missing(dir.scenarios.len()).join(", ")
+                    "it is a task now, and it is placed on {cluster} as an agent: {}",
+                    crate::materialise::REMOVAL_WAITS
                 ),
+            ),
+            Completeness::Draft if dir.workload.is_agent() => (
+                WorkloadState::Draft,
+                format!("accepted without scenarios; {}", agent_words(w, dir)),
             ),
             Completeness::Draft => (
                 WorkloadState::Draft,
                 "accepted without scenarios: it runs on best effort and expires unless its owner adds scenarios".to_owned(),
+            ),
+            Completeness::Complete if dir.workload.is_agent() => (
+                // No check of a placed agent runs yet, so none has passed.
+                WorkloadState::Unmet,
+                if agent_on(w).is_some() {
+                    format!("accepted; {}; no check of it has passed yet", agent_words(w, dir))
+                } else {
+                    format!("accepted; {}", agent_words(w, dir))
+                },
             ),
             Completeness::Complete => match on {
                 Some(p) if crate::materialise::placed_as_accepted(p, &dir.workload) => {
@@ -745,7 +851,12 @@ pub fn workload_views(
             WorkloadView {
                 workload: o.workload.to_string(),
                 state: WorkloadState::Proposed,
-                because: if let Some(why) = &o.waits {
+                because: if o.agent {
+                    format!(
+                        "it is an agent, and Tenir does not draft agents yet: #{} waits as it is",
+                        o.change
+                    )
+                } else if let Some(why) = &o.waits {
                     format!(
                         "Tenir has not drafted it yet in #{}, and tries again: {why}",
                         o.change
@@ -771,6 +882,11 @@ pub fn workload_views(
                 .into_iter()
                 .flat_map(|p| p.workloads.iter().map(|w| w.workload.clone())),
         )
+        .chain(
+            platform
+                .into_iter()
+                .flat_map(|p| p.agents.iter().map(|a| a.workload.clone())),
+        )
         .filter(|w| ours(w) && !views.contains_key(w))
         .collect();
     gone.sort();
@@ -778,6 +894,11 @@ pub fn workload_views(
     for w in gone {
         let because = if placed(&w).is_some() {
             format!("its file is gone from the record: Tenir is taking it off {cluster}")
+        } else if agent_on(&w).is_some() {
+            format!(
+                "its file is gone from the record, and it is placed on {cluster}: {}",
+                crate::materialise::REMOVAL_WAITS
+            )
         } else {
             "its file is gone from the record".to_owned()
         };
@@ -865,6 +986,41 @@ pub fn name_placements(
             view.because = placing(cluster, on.is_some(), Some(p));
         }
     }
+}
+
+/// Names, on each accepted agent that is not placed as accepted, why: what
+/// it waits for, or why it cannot be rendered, as the keeper's last placing
+/// said in `said`.
+pub fn name_agent_waits(
+    views: &mut [WorkloadView],
+    said: &std::collections::BTreeMap<tenir_record::values::WorkloadRef, String>,
+) {
+    for (workload, why) in said {
+        let name = workload.to_string();
+        if let Some(view) = views.iter_mut().find(|v| v.workload == name)
+            && !view.because.contains(why.as_str())
+        {
+            view.because = format!("{}: {why}", view.because);
+        }
+    }
+}
+
+/// Names the agents again on the views, with `said`, what the placing step
+/// says now: the views are made before the placing step of the same tick,
+/// so an agent's status says placed at the tick the keeper goes idle, not
+/// one later. Each view starts again from `bases`, what it said before any
+/// agent's words were added, so no text is cut out of a joined one.
+pub fn rename_agent_waits(
+    views: &mut [WorkloadView],
+    bases: &std::collections::BTreeMap<String, String>,
+    said: &std::collections::BTreeMap<tenir_record::values::WorkloadRef, String>,
+) {
+    for view in views.iter_mut() {
+        if let Some(base) = bases.get(&view.workload) {
+            view.because.clone_from(base);
+        }
+    }
+    name_agent_waits(views, said);
 }
 
 /// The platform's components, with the reasons they are there.

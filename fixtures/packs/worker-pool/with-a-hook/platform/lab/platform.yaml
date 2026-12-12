@@ -1,0 +1,11 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.2.0
+components:
+  - name: tenir-workers
+    pack: worker-pool
+    version: v1.0.1
+    parameters: { size: 3, workerCpu: "1", workerMemory: 2Gi, preStopSeconds: "30" }
+    reason: One agent, which a worker holds SIGTERM back for, so that its sessions are suspended first.
+    workloads: [growth/release-notes]

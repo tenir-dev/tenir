@@ -1,0 +1,7 @@
+# The team's own tasks and agents may call its agents with no entry in the charter's callers.
+base: agents
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/digest-bot declared", outcome: allowed, why: "team growth: alice is the author" }

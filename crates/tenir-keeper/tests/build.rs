@@ -194,6 +194,9 @@ struct Checks {
     /// What each step's Jobs say of their tries.
     tried: Option<&'static str>,
     checked: Mutex<BTreeMap<String, usize>>,
+    /// How often a step's pods waiting for a node were asked for: never in
+    /// a build of a platform of tasks alone.
+    unscheduled: std::sync::atomic::AtomicUsize,
 }
 
 impl Checks {
@@ -245,6 +248,23 @@ impl Checker for Checks {
             .into_iter()
             .collect()
     }
+
+    async fn unschedulable(
+        &self,
+        _: &Name,
+        _: &Component,
+        _: &Pack,
+        _: &Step,
+    ) -> Option<CheckRecord> {
+        self.unscheduled
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(CheckRecord {
+            name: "scheduled".into(),
+            result: CheckResult::Failed,
+            at: now(),
+            evidence: "a pod waits for a node".into(),
+        })
+    }
 }
 
 impl Checker for &Checks {
@@ -256,6 +276,16 @@ impl Checker for &Checks {
         step: &Step,
     ) -> Vec<CheckRecord> {
         (*self).check(cluster, component, pack, step).await
+    }
+
+    async fn unschedulable(
+        &self,
+        cluster: &Name,
+        component: &Component,
+        pack: &Pack,
+        step: &Step,
+    ) -> Option<CheckRecord> {
+        (*self).unschedulable(cluster, component, pack, step).await
     }
 }
 
@@ -610,6 +640,15 @@ async fn fails_at(step: &'static str) -> (Snapshot, Vec<Status>, Vec<(String, St
         matches!(seen.last(), Some(Status::HeldBack { .. })),
         "{seen:#?}"
     );
+    // A failed step of a build of tasks alone does not ask for the pods
+    // that wait for a node.
+    assert_eq!(
+        keeper
+            .checker
+            .unscheduled
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
     let record = main_record(&keeper.host).await;
     // The webhook's messages arrive on their own task.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -876,6 +915,12 @@ async fn a_step_is_checked_once_argo_cd_is_past_its_wave() {
         checked.keys().collect::<Vec<_>>(),
         ["argo-cd/argo-cd"],
         "{checked:?}"
+    );
+    // A build of a platform of tasks alone never asks for the pods that
+    // wait for a node.
+    assert_eq!(
+        checks.unscheduled.load(std::sync::atomic::Ordering::SeqCst),
+        0
     );
 }
 

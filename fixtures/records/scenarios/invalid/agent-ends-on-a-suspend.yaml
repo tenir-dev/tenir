@@ -1,0 +1,8 @@
+# expect: steps[1] | proves nothing
+kind: Scenario
+version: v1alpha1
+goal: Keep a note
+steps:
+  - request: { path: /x }
+    check: { answer: { status: 200 } }
+  - suspend: true

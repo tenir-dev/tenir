@@ -1,0 +1,2532 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The keeper places an accepted agent: one change for each agent, with its
+//! file and its team's session driver, and no image wrapped (design 19.13).
+//! It places an agent only on a platform that can serve it, an agent that
+//! cannot be rendered costs itself alone, and a placed agent stays as placed
+//! until the slices for versions and for retiring are built. Nothing here
+//! runs on a cluster.
+//!
+//! The record of `fixtures/records/trees/agents-placed` is a platform the
+//! planner and the renderer build: the first test here builds it, and with
+//! `TENIR_UPDATE_FIXTURES=1` writes it.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+
+use tempfile::TempDir;
+use tenir_githost::local::LocalHost;
+use tenir_githost::repo::Identity;
+use tenir_githost::{Files, Gate, GitHost};
+use tenir_keeper::branch::Closed;
+use tenir_keeper::declare::Declaration;
+use tenir_keeper::materialise::{
+    NEW_VERSION_WAITS, REMOVAL_WAITS, agent_placed_as_accepted, agent_waits, materialise, pending,
+};
+use tenir_keeper::plan::{Inputs, plan};
+use tenir_keeper::trial::{Progress, Trials, Wrap};
+use tenir_keeper::{GitDir, Keeper, Status};
+use tenir_packs::Index;
+use tenir_record::changelog::{ChangelogEntry, Outcome};
+use tenir_record::platform::PlacedAgent;
+use tenir_record::values::{Timestamp, WorkloadRef};
+use tenir_record::{Id, Name, Snapshot};
+
+/// The keeper's image in the fixture: the `tenir` component's, which the
+/// door's key relay and every session driver run.
+const KEEPER_IMAGE: &str = "ghcr.io/tenir-dev/tenir:0.8.2";
+/// When the fixture's agent was placed.
+const PLACED_AT: &str = "2026-12-10T09:00:00Z";
+
+/// A trial runner that must never be asked to wrap an agent's image, which
+/// is run as it is. It wraps a task's at once, as the cluster's Job does.
+struct NoAgentWraps;
+
+impl Trials for NoAgentWraps {
+    fn wrap<'a>(
+        &'a self,
+        key: &'a str,
+        image: &'a str,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Wrap> + Send + 'a>> {
+        assert!(
+            !image.starts_with("ghcr.io/acme/agents/"),
+            "{key}: an agent's image is not wrapped"
+        );
+        Box::pin(async move {
+            Wrap::Wrapped(Box::new(tenir_oci::Wrapped {
+                original: image.into(),
+                layer: format!("sha256:{}", "1".repeat(64)),
+                wrapped: format!(
+                    "ghcr.io/acme/agents/triage:wrap-2-2@sha256:{}",
+                    "e".repeat(64)
+                ),
+                digest: format!("sha256:{}", "e".repeat(64)),
+                copied: 0,
+                inspection: serde_json::from_value(serde_json::json!({
+                    "reference": image, "pinned": image, "digest": format!("sha256:{}", "f".repeat(64)),
+                    "os": "linux", "architecture": "arm64", "command": ["python3"], "layers": 1, "size": 1,
+                }))
+                .unwrap(),
+            }))
+        })
+    }
+
+    fn clean_wrap<'a>(&'a self, _key: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+
+    fn advance<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Progress> + Send + 'a>> {
+        Box::pin(async { Progress::Running })
+    }
+
+    fn clean<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+}
+
+fn lab() -> Name {
+    Name::new("lab").unwrap()
+}
+
+fn packs() -> Index {
+    Index::builtin().unwrap()
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/agents-placed")
+}
+
+fn workload(name: &str) -> WorkloadRef {
+    WorkloadRef::parse(name).unwrap()
+}
+
+/// The fixture's record, as committed.
+fn fixture() -> Snapshot {
+    let (record, errors) = Snapshot::from_dir(&root()).expect("readable");
+    assert!(errors.is_empty(), "{errors:#?}");
+    record
+}
+
+/// What the keeper sets up the planner with in the fixture: as a keeper's
+/// own, with Tenir itself in the record.
+fn inputs() -> Inputs {
+    Inputs {
+        keeper_image: KEEPER_IMAGE.into(),
+        keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
+        record_repository: "https://github.com/acme/record.git".into(),
+        default_storage_class: None,
+        gitops_present: true,
+        today: None,
+        also: vec!["tenir".into()],
+        registry_endpoints: Vec::new(),
+        registry_read: false,
+    }
+}
+
+/// The files that make `record` the platform the planner builds for it, with
+/// `placed` placed as their files are accepted, against `record`: its
+/// platform file and its generated tree, as the keeper writes them.
+fn build(record: &Snapshot, placed: &[&str]) -> Files {
+    let packs = packs();
+    let mut planned = record.clone();
+    let platform = planned.platforms.get_mut(&lab()).unwrap();
+    platform.components.clear();
+    platform.agents.clear();
+    platform.workloads.clear();
+    let mut platform = platform.clone();
+    for p in plan(&planned, &lab(), &packs, &inputs()).components {
+        platform.components.push(p.component);
+    }
+    for name in placed {
+        let w = workload(name);
+        let accepted = &record.workloads[&w].workload;
+        platform.agents.push(
+            PlacedAgent::of(&w, accepted, Some(Timestamp::parse(PLACED_AT).unwrap())).unwrap(),
+        );
+    }
+    tenir_keeper::execute::platform_files(record, &lab(), &packs, &platform).unwrap()
+}
+
+/// `record` with `files` laid over it.
+fn with(record: &Snapshot, files: &Files) -> Snapshot {
+    let mut all = record.files.clone();
+    for (path, bytes) in files {
+        match bytes {
+            Some(bytes) => {
+                all.insert(path.clone(), bytes.clone());
+            }
+            None => {
+                all.remove(path);
+            }
+        }
+    }
+    let (record, errors) = Snapshot::from_files(all);
+    assert!(errors.is_empty(), "{errors:#?}");
+    record
+}
+
+/// The fixture built with `placed` placed.
+fn placed(placed: &[&str]) -> Snapshot {
+    let record = fixture();
+    let files = build(&record, placed);
+    with(&record, &files)
+}
+
+fn host(dir: &TempDir, record: &Snapshot) -> LocalHost {
+    host_gated(dir, record, Gate::Passed)
+}
+
+/// The same, each change's gate as `gate`.
+fn host_gated(dir: &TempDir, record: &Snapshot, gate: Gate) -> LocalHost {
+    let files: Files = record
+        .files
+        .iter()
+        .map(|(path, bytes)| (path.clone(), Some(bytes.clone())))
+        .collect();
+    LocalHost::create(
+        dir.path(),
+        &files,
+        "tenir[bot]",
+        Identity {
+            name: "tenir[bot]".into(),
+            email: "tenir@example.test".into(),
+        },
+        Box::new(move |_| gate.clone()),
+    )
+    .unwrap()
+}
+
+/// The next placing, with the plan's pending changes as the keeper works
+/// them out, and what it said of each agent.
+async fn next_said(
+    host: &LocalHost,
+    record: &Snapshot,
+) -> (Option<Status>, BTreeMap<WorkloadRef, String>) {
+    let packs = packs();
+    let planned = plan(record, &lab(), &packs, &inputs());
+    let pending = pending(record, &lab(), &planned);
+    let mut said = BTreeMap::new();
+    let status = materialise(
+        host,
+        &NoAgentWraps,
+        record,
+        &lab(),
+        &record.platforms[&lab()],
+        &packs,
+        "tenir/",
+        &Closed::default(),
+        &pending,
+        &mut said,
+    )
+    .await
+    .unwrap();
+    (status, said)
+}
+
+async fn next(host: &LocalHost, record: &Snapshot) -> Option<Status> {
+    next_said(host, record).await.0
+}
+
+fn opened(status: Option<Status>) -> (u64, String) {
+    match status {
+        Some(Status::Opened { change, title }) => (change, title),
+        other => panic!("a change was to be opened: {other:?}"),
+    }
+}
+
+/// The paths of the open change `number` touches.
+async fn paths(host: &LocalHost, number: u64) -> Vec<String> {
+    host.all_open_changes()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.change.number == number)
+        .unwrap_or_else(|| panic!("change {number} is open"))
+        .paths
+}
+
+/// How many pull requests the host has ever had, open or closed.
+fn pulls(dir: &TempDir) -> usize {
+    std::fs::read_dir(dir.path().join("pulls")).unwrap().count()
+}
+
+#[test]
+fn the_agents_placed_fixture_is_the_platform_the_planner_and_the_renderer_build() {
+    let record = fixture();
+    let files = build(&record, &["growth/release-helper"]);
+    if std::env::var_os("TENIR_UPDATE_FIXTURES").is_some() {
+        for (path, bytes) in &files {
+            let at = root().join(path);
+            match bytes {
+                Some(bytes) => {
+                    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                    std::fs::write(&at, bytes).unwrap();
+                }
+                None => std::fs::remove_file(&at).unwrap(),
+            }
+        }
+        return;
+    }
+    assert!(
+        files.is_empty(),
+        "the fixture is not what the planner and the renderer build; run this test with TENIR_UPDATE_FIXTURES=1: {:?}",
+        files.keys().collect::<Vec<_>>()
+    );
+    let platform = &record.platforms[&lab()];
+    let packs_of: Vec<&str> = platform
+        .components
+        .iter()
+        .map(|c| c.pack.as_str())
+        .collect();
+    for pack in ["agent-substrate", "worker-pool", "door", "tenir"] {
+        assert!(packs_of.contains(&pack), "{pack}: {packs_of:?}");
+    }
+    let substrate = platform.component("agent-substrate").unwrap();
+    assert_eq!(
+        substrate.parameters.get("agentTeams"),
+        Some(&tenir_record::platform::Parameter::Text(
+            "claims,growth".into()
+        ))
+    );
+    assert_eq!(
+        platform
+            .agents
+            .iter()
+            .map(|a| a.workload.to_string())
+            .collect::<Vec<_>>(),
+        ["growth/release-helper"]
+    );
+    // The planner has nothing more to do on it.
+    assert!(
+        plan(&record, &lab(), &packs(), &inputs()).is_empty(),
+        "{:#?}",
+        plan(&record, &lab(), &packs(), &inputs())
+    );
+}
+
+#[tokio::test]
+async fn each_accepted_agent_is_placed_by_a_change_of_its_own_and_nothing_is_wrapped() {
+    let dir = TempDir::new().unwrap();
+    let record = placed(&[]);
+    let host = host(&dir, &record);
+    let mut titles = Vec::new();
+    for _ in 0..3 {
+        // The change under way is not opened twice: the next agent is.
+        titles.push(opened(next(&host, &record).await));
+    }
+    assert_eq!(
+        titles.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(),
+        [
+            "Place claims/intake on lab",
+            "Place growth/notes on lab",
+            "Place growth/release-helper on lab"
+        ]
+    );
+    assert!(
+        next(&host, &record).await.is_none(),
+        "every agent has its change"
+    );
+
+    // The change of the last carries the platform file's entry, the agent's
+    // file, the door's route, and the team's session driver with its first
+    // agent.
+    assert_eq!(
+        paths(&host, titles[2].0).await,
+        [
+            "platform/lab/apps/growth/release-helper.yaml",
+            "platform/lab/platform.yaml",
+            "platform/lab/system/door/config.yaml",
+            "platform/lab/system/door/network-policy.yaml",
+            "platform/lab/system/tenir-credentials/policy.yaml",
+            "platform/lab/system/tenir-credentials/restart.yaml",
+            "platform/lab/system/tenir-runs-growth/namespace.yaml",
+            "platform/lab/system/tenir-runs-growth/scenario.yaml",
+            "platform/lab/system/tenir-runs-growth/session-driver.yaml",
+        ]
+        .map(String::from)
+    );
+    // The branch is named by the agent and the first twelve digits of its image.
+    assert!(
+        host.has_branch("tenir/place/growth/release-helper-4be1a3c5d7e9")
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn an_agent_that_is_placed_as_accepted_is_left_alone() {
+    let dir = TempDir::new().unwrap();
+    let record = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
+    let host = host(&dir, &record);
+    let (status, said) = next_said(&host, &record).await;
+    assert!(status.is_none(), "{status:?}");
+    assert!(said.is_empty(), "{said:?}");
+    let platform = &record.platforms[&lab()];
+    for placed in &platform.agents {
+        let dir = &record.workloads[&placed.workload];
+        assert!(agent_placed_as_accepted(placed, &dir.workload));
+    }
+}
+
+/// The fixture, with `growth/release-helper`'s file as `edit` makes it.
+fn edited(record: &Snapshot, edit: impl Fn(&str) -> String) -> Snapshot {
+    let path = "workloads/growth/release-helper/workload.yaml";
+    let text = String::from_utf8(record.files[path].clone()).unwrap();
+    let changed = edit(&text);
+    assert_ne!(changed, text, "the edit changes the file");
+    let files = Files::from([(path.to_owned(), Some(changed.into_bytes()))]);
+    with(record, &files)
+}
+
+#[tokio::test]
+async fn a_placed_agent_whose_owner_changed_it_stays_as_placed_and_says_why() {
+    let record = edited(&fixture(), |t| {
+        t.replace(
+            "callers: [\"pod:helpdesk/web\"]",
+            "callers: [\"pod:helpdesk/web\", claims/intake]",
+        )
+        .replace(
+            "@sha256:4be1a3c5d7e9f0b2c4d6e8f1a3b5c7d9e0f2a4b6c8d0e1f3a5b7c9d1e3f5a7b9",
+            "@sha256:5be1a3c5d7e9f0b2c4d6e8f1a3b5c7d9e0f2a4b6c8d0e1f3a5b7c9d1e3f5a7b9",
+        )
+    });
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    // The other two agents are placed; release-helper is not placed again.
+    for _ in 0..2 {
+        let (_, title) = opened(next(&host, &record).await);
+        assert!(!title.contains("release-helper"), "{title}");
+    }
+    let (status, said) = next_said(&host, &record).await;
+    assert!(
+        matches!(&status, Some(Status::Materialising { workload, why })
+            if workload == "growth/release-helper" && why == NEW_VERSION_WAITS),
+        "{status:?}"
+    );
+    assert_eq!(
+        said.get(&workload("growth/release-helper"))
+            .map(String::as_str),
+        Some(NEW_VERSION_WAITS)
+    );
+    assert!(NEW_VERSION_WAITS.contains("a new version waits for versions to be built"));
+}
+
+#[tokio::test]
+async fn a_placed_agent_that_is_no_longer_accepted_stays_as_placed_and_says_why() {
+    let built = fixture();
+    let mut files = built.files.clone();
+    files.retain(|path, _| !path.starts_with("workloads/growth/release-helper/"));
+    let (record, errors) = Snapshot::from_files(files);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let mut titles = Vec::new();
+    while let Some(Status::Opened { title, .. }) = next(&host, &record).await {
+        titles.push(title);
+    }
+    assert!(
+        !titles.iter().any(|t| t.contains("release-helper")),
+        "nothing takes it off: {titles:?}"
+    );
+    let (_, said) = next_said(&host, &record).await;
+    assert_eq!(
+        said.get(&workload("growth/release-helper"))
+            .map(String::as_str),
+        Some(REMOVAL_WAITS)
+    );
+    assert!(REMOVAL_WAITS.contains("its removal waits for retiring to be built"));
+    let views = tenir_keeper::state::workload_views(&record, &lab(), &[], &[]);
+    let view = views
+        .iter()
+        .find(|v| v.workload == "growth/release-helper")
+        .unwrap();
+    assert!(view.because.contains(REMOVAL_WAITS), "{}", view.because);
+}
+
+/// The fixture, with nothing placed, a task of growth's beside the agents,
+/// and claims' intake reaching a model credential the charter does not
+/// define: its file cannot be rendered.
+fn with_a_task_and_an_agent_that_cannot_render() -> Snapshot {
+    let record = fixture();
+    let mut files = record.files.clone();
+    let charter = String::from_utf8(files["charter/lab.yaml"].clone()).unwrap();
+    files.insert(
+        "charter/lab.yaml".into(),
+        charter
+            .replace(
+                "  - { type: agent, sandbox: gvisor }",
+                "  - { type: agent, sandbox: gvisor }\n  - { type: task, sandbox: gvisor }",
+            )
+            .into_bytes(),
+    );
+    files.insert(
+        "workloads/growth/triage/workload.yaml".into(),
+        b"kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/triage@sha256:3333333333333333333333333333333333333333333333333333333333333333
+run: { finishWithin: 5m }
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+"
+        .to_vec(),
+    );
+    let intake = String::from_utf8(files["workloads/claims/intake/workload.yaml"].clone()).unwrap();
+    files.insert(
+        "workloads/claims/intake/workload.yaml".into(),
+        intake
+            .replace("reach:\n  hosts: []", "reach:\n  model: claims-nowhere")
+            .into_bytes(),
+    );
+    let (record, errors) = Snapshot::from_files(files);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let files = build(&record, &[]);
+    with(&record, &files)
+}
+
+#[tokio::test]
+async fn an_agent_that_cannot_be_rendered_does_not_stop_the_others() {
+    let record = with_a_task_and_an_agent_that_cannot_render();
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let mut titles = Vec::new();
+    let said = loop {
+        let (status, said) = next_said(&host, &record).await;
+        match status {
+            Some(Status::Opened { title, .. }) => titles.push(title),
+            _ => break said,
+        }
+    };
+    assert_eq!(
+        titles,
+        [
+            "Place growth/notes on lab",
+            "Place growth/release-helper on lab",
+            "Place growth/triage on lab"
+        ]
+    );
+    let why = &said[&workload("claims/intake")];
+    assert!(
+        why.contains("cannot be rendered") && why.contains("claims-nowhere"),
+        "{why}"
+    );
+}
+
+#[test]
+fn an_agent_waits_for_a_platform_that_can_serve_it() {
+    let record = fixture();
+    let platform = &record.platforms[&lab()];
+    let none = BTreeMap::new();
+    assert_eq!(
+        agent_waits(platform, &none, &Name::new("growth").unwrap()),
+        None
+    );
+    // A team whose atespace the settings do not give yet.
+    assert!(
+        agent_waits(platform, &none, &Name::new("sales").unwrap())
+            .unwrap()
+            .contains("give sales its atespace")
+    );
+    // Without the door, or with its change under way.
+    let mut without = platform.clone();
+    without.components.retain(|c| c.pack.as_str() != "door");
+    assert_eq!(
+        agent_waits(&without, &none, &Name::new("growth").unwrap()).as_deref(),
+        Some("it waits for the door to be installed")
+    );
+}
+
+#[tokio::test]
+async fn an_agent_is_not_placed_while_ops_declined_the_door() {
+    let mut record = placed(&[]);
+    let platform = record.platforms.get_mut(&lab()).unwrap();
+    platform.components.retain(|c| c.pack.as_str() != "door");
+    // Ops declined the door's install, which the plan still asks.
+    let planned = plan(&record, &lab(), &packs(), &inputs());
+    let door = planned
+        .components
+        .iter()
+        .find(|p| p.component.pack.as_str() == "door")
+        .expect("the plan asks for the door");
+    let stem = tenir_keeper::execute::stem(door);
+    // An entry of another record, made the door's declined install.
+    let text =
+        std::fs::read_to_string(root().join("../agents/changelog/lab/20261120t070003-build.yaml"))
+            .unwrap();
+    let mut entry: ChangelogEntry = serde_saphyr::from_str(&text).unwrap();
+    entry.outcome = Some(Outcome::Declined);
+    record
+        .changelog
+        .insert((lab(), Id::new(&stem).unwrap()), entry);
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let (status, said) = next_said(&host, &record).await;
+    assert!(
+        matches!(status, Some(Status::Materialising { .. })),
+        "{status:?}"
+    );
+    for agent in ["claims/intake", "growth/notes", "growth/release-helper"] {
+        let why = &said[&workload(agent)];
+        assert!(
+            why.contains("the door") && why.contains("declined"),
+            "{agent}: {why}"
+        );
+    }
+    assert_eq!(pulls(&dir), 0);
+}
+
+#[tokio::test]
+async fn an_agent_is_not_placed_while_its_team_s_atespace_waits() {
+    // Claims has no atespace yet: Agent Substrate's settings change, which
+    // adds it, waits.
+    let mut record = placed(&[]);
+    let substrate = record
+        .platforms
+        .get_mut(&lab())
+        .unwrap()
+        .components
+        .iter_mut()
+        .find(|c| c.pack.as_str() == "agent-substrate")
+        .unwrap();
+    substrate.parameters.insert(
+        "agentTeams".into(),
+        tenir_record::platform::Parameter::Text("growth".into()),
+    );
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let (_, said) = next_said(&host, &record).await;
+    for agent in ["claims/intake", "growth/notes"] {
+        let why = &said[&workload(agent)];
+        assert!(
+            why.contains("Agent Substrate") && why.contains("settings waits"),
+            "{agent}: {why}"
+        );
+    }
+}
+
+fn keeper(host: LocalHost) -> Keeper<LocalHost, GitDir> {
+    let source = GitDir(host.repository().to_owned());
+    Keeper::new(lab(), host, source, packs()).with_trials(Arc::new(NoAgentWraps))
+}
+
+/// Ticks the keeper `n` times over `record`, with every other agent placed,
+/// and returns what its last views said of release-helper, and what the
+/// placing step itself said of it at the last tick: a tick that stopped
+/// before placing would have said nothing.
+async fn ticks(record: &Snapshot, n: usize) -> (TempDir, String, Option<String>) {
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper(host(&dir, record));
+    let mut because = String::new();
+    for _ in 0..n {
+        let status = keeper.tick().await;
+        assert!(
+            !matches!(status, Status::Opened { .. } | Status::Failed { .. }),
+            "{status:?}"
+        );
+        if let Some(views) = keeper.last_views()
+            && let Some(view) = views
+                .workloads
+                .iter()
+                .find(|v| v.workload == "growth/release-helper")
+        {
+            because.clone_from(&view.because);
+        }
+    }
+    let said = keeper
+        .agents_said()
+        .get(&workload("growth/release-helper"))
+        .cloned();
+    (dir, because, said)
+}
+
+#[tokio::test]
+async fn over_several_ticks_a_changed_placed_agent_is_left_as_placed() {
+    let all = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
+    let record = edited(&all, |t| t.replace("cpu: 500m", "cpu: 750m"));
+    let (dir, because, said) = ticks(&record, 4).await;
+    assert_eq!(pulls(&dir), 0, "no pull request opened or closed");
+    assert!(because.contains(NEW_VERSION_WAITS), "{because}");
+    assert_eq!(
+        said.as_deref(),
+        Some(NEW_VERSION_WAITS),
+        "the placing step said it"
+    );
+}
+
+#[tokio::test]
+async fn over_several_ticks_a_placed_agent_no_longer_accepted_is_left_as_placed() {
+    let all = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
+    let mut files = all.files.clone();
+    files.retain(|path, _| !path.starts_with("workloads/growth/release-helper/"));
+    let (record, errors) = Snapshot::from_files(files);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let (dir, because, said) = ticks(&record, 4).await;
+    assert_eq!(pulls(&dir), 0, "no pull request opened or closed");
+    assert!(because.contains(REMOVAL_WAITS), "{because}");
+    assert_eq!(
+        said.as_deref(),
+        Some(REMOVAL_WAITS),
+        "the placing step said it"
+    );
+}
+
+/// `record` with its charter as `edit` makes it.
+fn with_charter(record: &Snapshot, edit: impl Fn(&str) -> String) -> Snapshot {
+    let path = "charter/lab.yaml";
+    let text = String::from_utf8(record.files[path].clone()).unwrap();
+    let changed = edit(&text);
+    assert_ne!(changed, text, "the edit changes the charter");
+    with(
+        record,
+        &Files::from([(path.to_owned(), Some(changed.into_bytes()))]),
+    )
+}
+
+/// The charter no longer lets agents run: tasks only.
+fn no_agents(charter: &str) -> String {
+    charter.replace(
+        "  - { type: agent, sandbox: gvisor }",
+        "  - { type: task, sandbox: gvisor }",
+    )
+}
+
+/// The platform is planned for what is placed (design 19.13): ops stop
+/// allowing agents while accepted agents are placed, and the plan takes
+/// nothing off, not the door, a team's atespace, nor the door's identity on
+/// the router's list.
+#[test]
+fn while_agents_are_placed_a_charter_without_agents_removes_nothing() {
+    let all = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
+    let record = with_charter(&all, no_agents);
+    let planned = plan(&record, &lab(), &packs(), &inputs());
+    assert!(planned.is_empty(), "{planned:#?}");
+}
+
+/// The same with only release-helper placed: growth's atespace, the door
+/// and the router's identity stay for it, and growth's second agent is not
+/// placed, since the charter does not allow agents; its status says so.
+#[tokio::test]
+async fn a_second_agent_of_a_placed_team_is_not_placed_while_the_charter_does_not_allow_agents() {
+    let record = with_charter(&fixture(), no_agents);
+    let planned = plan(&record, &lab(), &packs(), &inputs());
+    assert!(
+        !planned
+            .components
+            .iter()
+            .any(|p| p.phase == tenir_record::platform::Phase::Remove),
+        "{planned:#?}"
+    );
+    for settings in &planned.settings {
+        for change in &settings.changes {
+            let after = format!("{:?}", change.to);
+            match change.parameter.as_str() {
+                "routerIdentities" => panic!("the router's list changes: {change:?}"),
+                "agentTeams" => assert!(after.contains("growth"), "{change:?}"),
+                _ => {}
+            }
+        }
+    }
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let (status, said) = next_said(&host, &record).await;
+    assert!(
+        matches!(&status, Some(Status::Materialising { .. })),
+        "{status:?}"
+    );
+    for agent in ["growth/notes", "claims/intake"] {
+        let why = &said[&workload(agent)];
+        assert!(
+            why.contains("the charter does not allow agents"),
+            "{agent}: {why}"
+        );
+    }
+    assert_eq!(pulls(&dir), 0);
+}
+
+/// The worker pool is sized for what is placed: an owner who lowers a
+/// placed agent's `atOnce` from 10 to 2 does not shrink the pool under the
+/// sessions the placed file still allows, and one who raises it gets room
+/// planned before the new version is placed.
+#[test]
+fn the_worker_pool_is_sized_for_the_larger_of_the_placed_entry_and_the_file() {
+    let all = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
+    let lowered = edited(&all, |t| t.replace("atOnce: 10", "atOnce: 2"));
+    let planned = plan(&lowered, &lab(), &packs(), &inputs());
+    assert!(planned.is_empty(), "{planned:#?}");
+    let raised = edited(&all, |t| t.replace("atOnce: 10", "atOnce: 14"));
+    let planned = plan(&raised, &lab(), &packs(), &inputs());
+    let pool = planned
+        .settings
+        .iter()
+        .find(|s| s.component.pack.as_str() == "worker-pool")
+        .unwrap_or_else(|| panic!("the pool grows: {planned:#?}"));
+    let size = pool.changes.iter().find(|c| c.parameter == "size").unwrap();
+    let number = |p: &Option<tenir_record::platform::Parameter>| match p {
+        Some(tenir_record::platform::Parameter::Number(n)) => *n,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(number(&size.to) - number(&size.from), 4, "{size:?}");
+}
+
+/// The pool takes the larger CPU and the larger memory of a placed entry
+/// and its file too, each field by itself. release-helper is placed asking
+/// more CPU, or more memory, than any other run, the draft's included, so
+/// its entry sizes every worker; its owner then lowers that field in the
+/// file, and the plan stays empty: the workers keep the room the placed
+/// version runs in.
+#[test]
+fn the_worker_pool_keeps_the_placed_entry_s_larger_cpu_and_memory() {
+    let worker = |record: &Snapshot, parameter: &str| {
+        record.platforms[&lab()]
+            .component("tenir-workers")
+            .unwrap()
+            .parameters[parameter]
+            .clone()
+    };
+    for (parameter, asked, larger) in [
+        ("workerCpu", "cpu: 500m", "cpu: \"3\""),
+        ("workerMemory", "memory: 1Gi", "memory: 6Gi"),
+    ] {
+        let asking = edited(&fixture(), |t| t.replace(asked, larger));
+        let placed = with(&asking, &build(&asking, &["growth/release-helper"]));
+        assert_ne!(
+            worker(&placed, parameter),
+            worker(&fixture(), parameter),
+            "the placed entry sizes the workers' {parameter}"
+        );
+        let planned = plan(&placed, &lab(), &packs(), &inputs());
+        assert!(planned.is_empty(), "{parameter}: {planned:#?}");
+        let lowered = edited(&placed, |t| t.replace(larger, asked));
+        let planned = plan(&lowered, &lab(), &packs(), &inputs());
+        assert!(planned.is_empty(), "{parameter} lowered: {planned:#?}");
+    }
+}
+
+/// A trial runner that cannot wrap a task's image.
+struct TaskWrapsFail;
+
+impl Trials for TaskWrapsFail {
+    fn wrap<'a>(
+        &'a self,
+        _key: &'a str,
+        _image: &'a str,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Wrap> + Send + 'a>> {
+        Box::pin(async { Wrap::Failed("its image cannot be wrapped: no such manifest".into()) })
+    }
+
+    fn clean_wrap<'a>(&'a self, _key: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+
+    fn advance<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Progress> + Send + 'a>> {
+        Box::pin(async { Progress::Running })
+    }
+
+    fn clean<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+}
+
+/// A placed agent whose owner changed it waits, and says so in its own
+/// status; a task whose image cannot be wrapped is still the keeper's
+/// answer.
+#[tokio::test]
+async fn a_waiting_placed_agent_does_not_hide_a_task_s_failure() {
+    let all = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
+    let changed = edited(&all, |t| t.replace("cpu: 500m", "cpu: 750m"));
+    let mut files = Files::new();
+    files.insert(
+        "workloads/growth/triage/workload.yaml".into(),
+        Some(
+            b"kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/triage@sha256:3333333333333333333333333333333333333333333333333333333333333333
+run: { finishWithin: 5m }
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+"
+            .to_vec(),
+        ),
+    );
+    let record = with_charter(&with(&changed, &files), |c| {
+        c.replace(
+            "  - { type: agent, sandbox: gvisor }",
+            "  - { type: agent, sandbox: gvisor }\n  - { type: task, sandbox: gvisor }",
+        )
+    });
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let packs = packs();
+    let planned = plan(&record, &lab(), &packs, &inputs());
+    let pending = pending(&record, &lab(), &planned);
+    let mut said = BTreeMap::new();
+    let status = materialise(
+        &host,
+        &TaskWrapsFail,
+        &record,
+        &lab(),
+        &record.platforms[&lab()],
+        &packs,
+        "tenir/",
+        &Closed::default(),
+        &pending,
+        &mut said,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&status, Some(Status::Materialising { workload, why })
+            if workload == "growth/triage" && why.contains("cannot be wrapped")),
+        "{status:?}"
+    );
+    assert_eq!(
+        said.get(&workload("growth/release-helper"))
+            .map(String::as_str),
+        Some(NEW_VERSION_WAITS)
+    );
+}
+
+/// An agent already placed whose entry no longer renders, as a stricter
+/// release could make it: the failure names that agent, the others wait
+/// for it without taking its error as theirs, and nothing opens.
+#[tokio::test]
+async fn a_placed_entry_that_no_longer_renders_is_that_agent_s_failure_alone() {
+    let record = fixture();
+    let path = "platform/lab/platform.yaml";
+    let text = String::from_utf8(record.files[path].clone()).unwrap();
+    let broken = text.replace("model: growth-openai", "model: growth-nowhere");
+    assert_ne!(broken, text);
+    let record = with(
+        &record,
+        &Files::from([(path.to_owned(), Some(broken.into_bytes()))]),
+    );
+    let error =
+        tenir_keeper::execute::platform_files(&record, &lab(), &packs(), &record.platforms[&lab()])
+            .unwrap_err();
+    assert!(
+        error.starts_with("the placed agent growth/release-helper no longer renders")
+            && error.contains("growth-nowhere"),
+        "{error}"
+    );
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let (status, said) = next_said(&host, &record).await;
+    assert!(
+        matches!(&status, Some(Status::Materialising { workload, why })
+            if workload == "growth/release-helper" && why.contains("growth-nowhere")),
+        "{status:?}"
+    );
+    let own = &said[&workload("growth/release-helper")];
+    assert!(own.contains("growth-nowhere"), "{own}");
+    for agent in ["claims/intake", "growth/notes"] {
+        let why = &said[&workload(agent)];
+        assert!(
+            why.contains("waits until the placed agent growth/release-helper renders again")
+                && !why.contains("growth-nowhere"),
+            "{agent}: {why}"
+        );
+    }
+    assert_eq!(pulls(&dir), 0);
+}
+
+/// A placed entry that no longer renders, found while an agent is tried,
+/// does not take the place of a failure recorded earlier in the same pass:
+/// a task before it in the record's order that cannot be wrapped is still
+/// the keeper's answer, and the broken agent still says its own error.
+#[tokio::test]
+async fn a_placed_entry_that_no_longer_renders_does_not_hide_an_earlier_task_s_failure() {
+    // `claims/billing`, a task, comes before every agent still to place,
+    // on a platform built for it and release-helper, AX included.
+    let record = with_charter(&fixture(), |c| {
+        c.replace(
+            "  - { type: agent, sandbox: gvisor }",
+            "  - { type: agent, sandbox: gvisor }\n  - { type: task, sandbox: gvisor }",
+        )
+    });
+    let task = Files::from([(
+        "workloads/claims/billing/workload.yaml".to_owned(),
+        Some(
+            b"kind: Workload
+version: v1alpha1
+type: task
+team: claims
+image: ghcr.io/acme/billing@sha256:4444444444444444444444444444444444444444444444444444444444444444
+run: { finishWithin: 5m }
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+"
+            .to_vec(),
+        ),
+    )]);
+    let record = with(&record, &task);
+    let record = with(&record, &build(&record, &["growth/release-helper"]));
+    let path = "platform/lab/platform.yaml";
+    let text = String::from_utf8(record.files[path].clone()).unwrap();
+    let broken = text.replace("model: growth-openai", "model: growth-nowhere");
+    assert_ne!(broken, text);
+    let record = with(
+        &record,
+        &Files::from([(path.to_owned(), Some(broken.into_bytes()))]),
+    );
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let packs = packs();
+    let planned = plan(&record, &lab(), &packs, &inputs());
+    let pending = pending(&record, &lab(), &planned);
+    let mut said = BTreeMap::new();
+    let status = materialise(
+        &host,
+        &TaskWrapsFail,
+        &record,
+        &lab(),
+        &record.platforms[&lab()],
+        &packs,
+        "tenir/",
+        &Closed::default(),
+        &pending,
+        &mut said,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&status, Some(Status::Materialising { workload, why })
+            if workload == "claims/billing" && why.contains("cannot be wrapped")),
+        "{status:?}"
+    );
+    let own = &said[&workload("growth/release-helper")];
+    assert!(own.contains("growth-nowhere"), "{own}");
+    let intake = &said[&workload("claims/intake")];
+    assert!(
+        intake.contains("waits until the placed agent growth/release-helper renders again"),
+        "{intake}"
+    );
+    assert_eq!(pulls(&dir), 0);
+}
+
+/// The fixture with a task beside its agents, the charter allowing both,
+/// built with release-helper placed: AX is installed, and the router lists
+/// AX's server and the door.
+fn a_task_beside_a_placed_agent() -> Snapshot {
+    let record = with_charter(&fixture(), |c| {
+        c.replace(
+            "  - { type: agent, sandbox: gvisor }",
+            "  - { type: agent, sandbox: gvisor }\n  - { type: task, sandbox: gvisor }",
+        )
+    });
+    let task = Files::from([(
+        "workloads/growth/triage/workload.yaml".to_owned(),
+        Some(
+            b"kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/triage@sha256:3333333333333333333333333333333333333333333333333333333333333333
+run: { finishWithin: 5m }
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+"
+            .to_vec(),
+        ),
+    )]);
+    let record = with(&record, &task);
+    with(&record, &build(&record, &["growth/release-helper"]))
+}
+
+const AX_IDENTITY: &str = "spiffe://cluster.local/ns/ax-system/sa/ax-server";
+const DOOR_IDENTITY: &str = "spiffe://cluster.local/ns/tenir-door/sa/door";
+
+fn router_list(record: &Snapshot) -> String {
+    match record.platforms[&lab()]
+        .component("agent-substrate")
+        .unwrap()
+        .parameters
+        .get("routerIdentities")
+    {
+        Some(tenir_record::platform::Parameter::Text(t)) => t.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A placed agent beside tasks, once the charter no longer allows agents:
+/// the router's list keeps AX's identity and the door's, and nothing is
+/// removed.
+#[test]
+fn a_placed_agent_beside_tasks_keeps_ax_and_the_door_on_the_router_s_list() {
+    let record = a_task_beside_a_placed_agent();
+    let list = router_list(&record);
+    assert!(
+        list.contains(AX_IDENTITY) && list.contains(DOOR_IDENTITY),
+        "{list}"
+    );
+    let planned = plan(&record, &lab(), &packs(), &inputs());
+    assert!(planned.is_empty(), "{planned:#?}");
+    let tasks_only = with_charter(&record, |c| {
+        c.replace("  - { type: agent, sandbox: gvisor }\n", "")
+    });
+    let planned = plan(&tasks_only, &lab(), &packs(), &inputs());
+    assert!(
+        !planned
+            .components
+            .iter()
+            .any(|p| p.phase == tenir_record::platform::Phase::Remove),
+        "{planned:#?}"
+    );
+    for settings in &planned.settings {
+        assert!(
+            !settings
+                .changes
+                .iter()
+                .any(|c| c.parameter == "routerIdentities"),
+            "the router's list changes: {settings:#?}"
+        );
+    }
+}
+
+/// The last task retires while an agent is placed: AX goes, and AX's
+/// server leaves the router's list; the door, growth's atespace, the
+/// worker pool and Agent Substrate stay.
+#[test]
+fn the_last_task_retires_while_an_agent_is_placed() {
+    let record = a_task_beside_a_placed_agent();
+    let retired = with(
+        &record,
+        &Files::from([("workloads/growth/triage/workload.yaml".to_owned(), None)]),
+    );
+    let planned = plan(&retired, &lab(), &packs(), &inputs());
+    let changed: Vec<(String, tenir_record::platform::Phase)> = planned
+        .components
+        .iter()
+        .map(|p| (p.component.name.to_string(), p.phase))
+        .collect();
+    assert_eq!(
+        changed,
+        [("ax".to_owned(), tenir_record::platform::Phase::Remove)],
+        "{planned:#?}"
+    );
+    let substrate = planned
+        .settings
+        .iter()
+        .find(|s| s.component.name.as_str() == "agent-substrate")
+        .unwrap_or_else(|| panic!("AX leaves the router's list: {planned:#?}"));
+    let list = match substrate.component.parameters.get("routerIdentities") {
+        Some(tenir_record::platform::Parameter::Text(t)) => t.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        list.contains(DOOR_IDENTITY) && !list.contains(AX_IDENTITY),
+        "{list}"
+    );
+    assert!(
+        !substrate
+            .changes
+            .iter()
+            .any(|c| c.parameter == "agentTeams"),
+        "growth's atespace stays: {substrate:#?}"
+    );
+}
+
+/// A checker that sees pods wait to pull in the namespaces it names, and
+/// keeps which namespaces it was asked about.
+#[derive(Default)]
+struct PullsStuck {
+    stuck: Vec<String>,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl tenir_keeper::execute::Checker for PullsStuck {
+    async fn check(
+        &self,
+        _: &Name,
+        _: &tenir_record::platform::Component,
+        _: &tenir_packs::model::Pack,
+        _: &tenir_packs::model::Step,
+    ) -> Vec<tenir_record::changelog::CheckRecord> {
+        Vec::new()
+    }
+
+    async fn driver_pull_wait(&self, namespace: &str, secret: &str, image: &str) -> Option<String> {
+        self.asked.lock().unwrap().push(namespace.to_owned());
+        self.stuck.iter().any(|n| n == namespace).then(|| {
+            tenir_keeper::checks::platform::driver_pull_wait_words(
+                namespace,
+                secret,
+                &[(
+                    tenir_keeper::checks::platform::PullWait {
+                        pod: "session-driver-0".into(),
+                        container: "session-driver".into(),
+                        image: image.into(),
+                        reason: "ErrImagePull".into(),
+                        message: "401 Unauthorized".into(),
+                    },
+                    tenir_keeper::checks::platform::PullCause::Refused("401 Unauthorized".into()),
+                )],
+            )
+        })
+    }
+}
+
+/// The fixture's charter names a registry and its pull Secret.
+fn with_a_pull_secret(c: &str) -> String {
+    c.replace(
+        "  registry: ghcr.io/acme/agents\n",
+        "registry:\n  wraps: ghcr.io/acme/agents\n  pushSecret: acme-registry-push\n  pullSecret: acme-registry-pull\n",
+    )
+}
+
+/// The fixture with `placed` placed under a charter that `edit` changes,
+/// rendered under that charter.
+fn placed_under(placed: &[&str], edit: impl Fn(&str) -> String) -> Snapshot {
+    let record = with_charter(&fixture(), edit);
+    let files = build(&record, placed);
+    with(&record, &files)
+}
+
+async fn said_after_ticks(
+    record: &Snapshot,
+    stuck: &[&str],
+) -> (BTreeMap<WorkloadRef, String>, Vec<String>) {
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper(host(&dir, record)).with(
+        tenir_keeper::NoEngine,
+        PullsStuck {
+            stuck: stuck.iter().map(|s| (*s).to_owned()).collect(),
+            ..PullsStuck::default()
+        },
+        inputs(),
+    );
+    for _ in 0..2 {
+        let status = keeper.tick().await;
+        assert!(
+            !matches!(status, Status::Opened { .. } | Status::Failed { .. }),
+            "{status:?}"
+        );
+    }
+    let asked = keeper.checker.asked.lock().unwrap().clone();
+    (keeper.agents_said(), asked)
+}
+
+#[tokio::test]
+async fn a_pull_secret_missing_in_a_team_s_runs_namespace_is_said_in_its_agents_status() {
+    let record = placed_under(
+        &["claims/intake", "growth/notes", "growth/release-helper"],
+        with_a_pull_secret,
+    );
+    let (said, asked) = said_after_ticks(&record, &["tenir-runs-growth"]).await;
+    for agent in ["growth/notes", "growth/release-helper"] {
+        let words = said
+            .get(&workload(agent))
+            .unwrap_or_else(|| panic!("{agent}: {said:#?}"));
+        assert_eq!(
+            words,
+            "its team's session driver waits until its pods can pull Tenir's image: pod session-driver-0 (session-driver) in namespace tenir-runs-growth cannot pull ghcr.io/tenir-dev/tenir:0.8.2: 401 Unauthorized. The charter's registry.pullSecret names the Secret acme-registry-pull: if it is not in namespace tenir-runs-growth, the user makes it there (Tenir writes none); the pull is retried by itself"
+        );
+    }
+    assert!(!said.contains_key(&workload("claims/intake")), "{said:#?}");
+    // One look for each team, not for each agent, in each of the two ticks.
+    assert_eq!(
+        asked,
+        [
+            "tenir-runs-claims",
+            "tenir-runs-growth",
+            "tenir-runs-claims",
+            "tenir-runs-growth"
+        ],
+    );
+}
+
+#[tokio::test]
+async fn with_no_pull_secret_in_the_charter_no_runs_namespace_is_looked_at() {
+    let record = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
+    let (said, asked) = said_after_ticks(&record, &["tenir-runs-growth"]).await;
+    assert!(said.is_empty(), "{said:#?}");
+    assert!(asked.is_empty(), "{asked:?}");
+}
+
+/// A driver that cannot pull is that team's agents' wait, said in their own
+/// status. A task whose image cannot be wrapped is still the keeper's answer.
+#[tokio::test]
+async fn a_pull_wait_does_not_hide_a_task_s_failure() {
+    let chartered = with_charter(&fixture(), |c| {
+        with_a_pull_secret(c).replace(
+            "  - { type: agent, sandbox: gvisor }",
+            "  - { type: agent, sandbox: gvisor }\n  - { type: task, sandbox: gvisor }",
+        )
+    });
+    let mut files = Files::new();
+    files.insert(
+        "workloads/growth/triage/workload.yaml".into(),
+        Some(
+            b"kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/triage@sha256:3333333333333333333333333333333333333333333333333333333333333333
+run: { finishWithin: 5m }
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+"
+            .to_vec(),
+        ),
+    );
+    let accepted = with(&chartered, &files);
+    // Planned and rendered with the task accepted, so that the platform is
+    // as the plan wants it and only the task's wrap is left to do.
+    let record = with(
+        &accepted,
+        &build(
+            &accepted,
+            &["claims/intake", "growth/notes", "growth/release-helper"],
+        ),
+    );
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let source = GitDir(host.repository().to_owned());
+    let keeper = Keeper::new(lab(), host, source, packs())
+        .with_trials(Arc::new(TaskWrapsFail))
+        .with(
+            tenir_keeper::NoEngine,
+            PullsStuck {
+                stuck: vec!["tenir-runs-growth".into()],
+                ..PullsStuck::default()
+            },
+            inputs(),
+        );
+    let status = keeper.tick().await;
+    assert!(
+        matches!(&status, Status::Materialising { workload, why }
+            if workload == "growth/triage" && why.contains("cannot be wrapped")),
+        "{status:?}"
+    );
+    let said = keeper.agents_said();
+    assert!(
+        said[&workload("growth/notes")].contains("namespace tenir-runs-growth"),
+        "{said:#?}"
+    );
+}
+
+/// A cluster as the keeper's real platform checks see it, for the door and
+/// the teams' session drivers: two door pods, each holding the routes
+/// version a test sets, and the agents' ConfigMaps as a test sets them.
+/// Every read of a namespace is kept.
+#[derive(Clone, Default)]
+struct Door {
+    /// Each door pod's name and the routes version its Envoy holds.
+    pods: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    /// The agents' files as their ConfigMaps hold them, by namespace and name.
+    files: Arc<std::sync::Mutex<BTreeMap<(String, String), String>>>,
+    /// The namespace of every read, in order.
+    reads: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The pods that wait for a node, by namespace.
+    unscheduled:
+        Arc<std::sync::Mutex<BTreeMap<String, Vec<tenir_keeper::checks::platform::Unscheduled>>>>,
+}
+
+impl Door {
+    fn read(&self, namespace: &str) {
+        self.reads.lock().unwrap().push(namespace.to_owned());
+    }
+
+    /// Both door pods hold `a` and `b`.
+    fn holding(&self, a: &str, b: &str) {
+        *self.pods.lock().unwrap() = vec![
+            ("door-7d9f-a".into(), a.into()),
+            ("door-7d9f-b".into(), b.into()),
+        ];
+    }
+
+    /// Every placed agent's ConfigMap holds the file `record` renders.
+    fn files_of(&self, record: &Snapshot) {
+        let mut files = self.files.lock().unwrap();
+        for placed in &record.platforms[&lab()].agents {
+            let w = &placed.workload;
+            files.insert(
+                (format!("tenir-runs-{}", w.team), w.name.to_string()),
+                agent_file(record, w),
+            );
+        }
+    }
+
+    fn door_reads(&self) -> usize {
+        self.reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|n| *n == "tenir-door")
+            .count()
+    }
+}
+
+/// The file the record renders for a placed agent, as its ConfigMap holds it.
+fn agent_file(record: &Snapshot, w: &WorkloadRef) -> String {
+    let path = format!("platform/lab/apps/{}/{}.yaml", w.team, w.name);
+    let text = std::str::from_utf8(&record.files[&path]).unwrap();
+    let documents: Vec<serde_json::Value> = serde_saphyr::from_multiple(text).unwrap();
+    documents[0]["data"]["agent.yaml"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// The routes version the record's head renders for its door.
+fn routes(record: &Snapshot) -> String {
+    tenir_packs::render::door::routes_version(&record.platforms[&lab()], &packs())
+}
+
+impl tenir_keeper::checks::platform::Probe for Door {
+    async fn capacity(&self) -> Result<tenir_keeper::checks::platform::Room, String> {
+        Ok(nodes(&[("kind-control-plane", 3050, 8 << 10)]))
+    }
+    async fn unschedulable(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<tenir_keeper::checks::platform::Unscheduled>, String> {
+        self.read(namespace);
+        Ok(self
+            .unscheduled
+            .lock()
+            .unwrap()
+            .get(namespace)
+            .cloned()
+            .unwrap_or_default())
+    }
+    async fn workload(
+        &self,
+        _: tenir_packs::model::WorkloadKind,
+        namespace: &str,
+        _: &str,
+    ) -> Result<Option<tenir_keeper::checks::platform::Workload>, String> {
+        self.read(namespace);
+        Ok(Some(tenir_keeper::checks::platform::Workload {
+            wanted: 2,
+            ready: 2,
+            images: Vec::new(),
+            pre_stop_sleeps: BTreeMap::new(),
+        }))
+    }
+    async fn missing_crds(&self, _: &[String]) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    async fn trust_bundles(&self, _: &str) -> Result<usize, String> {
+        Ok(1)
+    }
+    async fn http(
+        &self,
+        namespace: &str,
+        _: &str,
+        _: u16,
+        _: &str,
+    ) -> Result<Result<u16, String>, String> {
+        self.read(namespace);
+        Ok(Ok(200))
+    }
+    async fn job(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<tenir_keeper::checks::platform::JobState>, String> {
+        Ok(Some(tenir_keeper::checks::platform::JobState::Complete))
+    }
+    async fn canary(&self) -> Result<Result<String, String>, String> {
+        Ok(Ok("the canary started".into()))
+    }
+    async fn objects(
+        &self,
+        _: &str,
+    ) -> Result<Vec<tenir_keeper::checks::platform::LiveObject>, String> {
+        Ok(Vec::new())
+    }
+    async fn pools(
+        &self,
+        _: &str,
+    ) -> Result<Vec<tenir_keeper::checks::platform::PoolState>, String> {
+        Ok(Vec::new())
+    }
+    async fn rolls(
+        &self,
+        _: &str,
+    ) -> Result<Vec<(String, tenir_keeper::checks::platform::RollState)>, String> {
+        Ok(Vec::new())
+    }
+    async fn config_value(
+        &self,
+        namespace: &str,
+        name: &str,
+        _: &str,
+    ) -> Result<Option<String>, String> {
+        self.read(namespace);
+        Ok(self
+            .files
+            .lock()
+            .unwrap()
+            .get(&(namespace.to_owned(), name.to_owned()))
+            .cloned())
+    }
+    async fn endpoints(
+        &self,
+        namespace: &str,
+        _: &str,
+        port: u16,
+    ) -> Result<Vec<tenir_keeper::checks::platform::PodAddress>, String> {
+        self.read(namespace);
+        Ok(self
+            .pods
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, (pod, _))| tenir_keeper::checks::platform::PodAddress {
+                pod: pod.clone(),
+                address: format!("10.0.0.{}", i + 1),
+                port,
+            })
+            .collect())
+    }
+    async fn http_at(
+        &self,
+        _: &str,
+        pod: &tenir_keeper::checks::platform::PodAddress,
+        path: &str,
+    ) -> Result<Result<(u16, String), String>, String> {
+        self.read("tenir-door");
+        let held = self
+            .pods
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _)| *p == pod.pod)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        Ok(Ok(match path.strip_prefix("/routes/") {
+            Some(version) if version == held => (200, String::new()),
+            Some(_) => (404, String::new()),
+            None => (
+                200,
+                format!(
+                    "{}: \"{held}\"\n{}: \"{held}\"\n",
+                    tenir_packs::render::door::LISTENERS_READOUT,
+                    tenir_packs::render::door::CLUSTERS_READOUT
+                ),
+            ),
+        }))
+    }
+}
+
+type DoorKeeper = Keeper<
+    LocalHost,
+    GitDir,
+    tenir_keeper::NoEngine,
+    tenir_keeper::checks::platform::PlatformChecks<Door>,
+>;
+
+/// A keeper over `record` whose checker is the keeper's own platform
+/// checks, on `door`, each check asked once.
+fn door_keeper(dir: &TempDir, record: &Snapshot, door: &Door) -> DoorKeeper {
+    door_keeper_with(dir, record, door, inputs())
+}
+
+/// The same, with `inputs` for the planner.
+fn door_keeper_with(dir: &TempDir, record: &Snapshot, door: &Door, inputs: Inputs) -> DoorKeeper {
+    let mut checks = tenir_keeper::checks::platform::PlatformChecks::new(door.clone());
+    checks.attempts = 1;
+    checks.pause = std::time::Duration::ZERO;
+    let mut keeper = keeper(host(dir, record)).with(tenir_keeper::NoEngine, checks, inputs);
+    keeper.driver_pass = std::time::Duration::ZERO;
+    keeper
+}
+
+/// What the keeper's last views said of `agent`.
+fn because(keeper: &DoorKeeper, agent: &str) -> String {
+    keeper
+        .last_views()
+        .expect("the tick's views")
+        .workloads
+        .iter()
+        .find(|v| v.workload == agent)
+        .unwrap_or_else(|| panic!("{agent} has a view"))
+        .because
+        .clone()
+}
+
+/// The fixture with its three agents placed: the record just after the
+/// last placement merged.
+fn all_placed() -> Snapshot {
+    placed(&["claims/intake", "growth/notes", "growth/release-helper"])
+}
+
+#[tokio::test]
+async fn a_placement_whose_routes_one_door_pod_lacks_is_not_placed_and_the_keeper_is_not_idle() {
+    let record = all_placed();
+    let version = routes(&record);
+    let door = Door::default();
+    door.holding(&version, "routes-before");
+    door.files_of(&record);
+    let dir = TempDir::new().unwrap();
+    let keeper = door_keeper(&dir, &record, &door);
+    let status = keeper.tick().await;
+    let lag = format!(
+        "1 of the 2 pods behind Service tenir-door/door-status's port 8090 does not hold the routes of the record's head, {version}: door-7d9f-b (10.0.0.2:8090/routes/{version}) answered 404"
+    );
+    assert_eq!(
+        status,
+        Status::Materialising {
+            workload: "claims/intake".into(),
+            why: format!("it waits for the door to serve it: {lag}"),
+        }
+    );
+    assert_eq!(pulls(&dir), 0, "no pull request opened");
+    assert_eq!(
+        because(&keeper, "growth/notes"),
+        format!(
+            "accepted without scenarios; placed on lab: it waits for the door to serve it: {lag}"
+        )
+    );
+    // A later tick asks again, once, and goes on waiting.
+    let reads = door.door_reads();
+    assert!(matches!(keeper.tick().await, Status::Materialising { .. }));
+    assert_eq!(door.door_reads(), 2 * reads, "one look again, no more");
+}
+
+#[tokio::test]
+async fn once_every_door_pod_holds_the_new_routes_the_agent_is_placed_and_the_keeper_idle() {
+    let record = all_placed();
+    let version = routes(&record);
+    let door = Door::default();
+    door.holding(&version, "routes-before");
+    door.files_of(&record);
+    let dir = TempDir::new().unwrap();
+    let keeper = door_keeper(&dir, &record, &door);
+    assert!(matches!(keeper.tick().await, Status::Materialising { .. }));
+    door.holding(&version, &version);
+    let status = keeper.tick().await;
+    assert!(matches!(status, Status::Idle { .. }), "{status:?}");
+    let notes = because(&keeper, "growth/notes");
+    assert!(
+        notes
+            .strip_prefix("accepted without scenarios; placed on lab: ")
+            .is_some_and(|said| seen_served(said, &version)),
+        "{notes}"
+    );
+    // What served is not asked again.
+    let reads = door.reads.lock().unwrap().len();
+    assert!(matches!(keeper.tick().await, Status::Idle { .. }));
+    assert_eq!(
+        door.reads.lock().unwrap().len(),
+        reads,
+        "no read once served"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_whose_driver_has_not_had_two_passes_with_its_file_waits() {
+    let record = all_placed();
+    let version = routes(&record);
+    let door = Door::default();
+    door.holding(&version, &version);
+    door.files_of(&record);
+    door.files
+        .lock()
+        .unwrap()
+        .remove(&("tenir-runs-growth".to_owned(), "notes".to_owned()));
+    let dir = TempDir::new().unwrap();
+    let mut keeper = door_keeper(&dir, &record, &door);
+    keeper.driver_pass = std::time::Duration::from_secs(3600);
+    let status = keeper.tick().await;
+    let Status::Materialising { workload, why } = &status else {
+        panic!("{status:?}");
+    };
+    // The first agent's ConfigMap holds its file, and the driver has not
+    // had a pass since.
+    assert_eq!(workload, "claims/intake");
+    assert!(
+        why.starts_with("it waits for the door to serve it: its team's session driver has not had time to read its file yet: ConfigMap tenir-runs-claims/intake holds the file of the record's head, and Deployment tenir-runs-claims/session-driver has 2 of 2 ready, since ")
+            && why.ends_with(", and the keeper waits two of the driver's passes, 7200 s, since the driver says nothing of what it read"),
+        "{why}"
+    );
+    assert_eq!(
+        keeper.agents_said()[&WorkloadRef::parse("growth/notes").unwrap()],
+        "it waits for the door to serve it: ConfigMap tenir-runs-growth/notes has no agent.yaml yet"
+    );
+}
+
+#[tokio::test]
+async fn a_door_that_does_not_serve_a_placed_agent_in_time_is_said_with_the_pod_that_lags() {
+    let record = all_placed();
+    let version = routes(&record);
+    let door = Door::default();
+    door.holding("routes-before", &version);
+    door.files_of(&record);
+    let dir = TempDir::new().unwrap();
+    let mut keeper = door_keeper(&dir, &record, &door);
+    keeper.apply_within = std::time::Duration::ZERO;
+    let status = keeper.tick().await;
+    let Status::Materialising { workload, why } = &status else {
+        panic!("{status:?}");
+    };
+    assert_eq!(workload, "claims/intake");
+    assert!(
+        why.starts_with("the door did not serve it within 0m of ")
+            && why.contains(", when the keeper first saw it wait, and ops are not told (the keeper has no notifier): 1 of the 2 pods behind Service tenir-door/door-status's port 8090 does not hold the routes of the record's head")
+            && why.ends_with(&format!("door-7d9f-a (10.0.0.1:8090/routes/{version}) answered 404")),
+        "{why}"
+    );
+    // Still a wait: once the door serves, it is placed.
+    door.holding(&version, &version);
+    assert!(matches!(keeper.tick().await, Status::Idle { .. }));
+}
+
+#[tokio::test]
+async fn a_platform_with_tasks_only_reads_neither_the_door_nor_a_driver() {
+    let (record, errors) = Snapshot::from_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/materialised"),
+    )
+    .expect("readable");
+    assert!(errors.is_empty(), "{errors:#?}");
+    assert!(record.platforms[&lab()].agents.is_empty());
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    // The fixture's record does not carry Tenir itself.
+    let planner = Inputs {
+        also: Vec::new(),
+        ..inputs()
+    };
+    let keeper = door_keeper_with(&dir, &record, &door, planner);
+    for _ in 0..2 {
+        let status = keeper.tick().await;
+        // The tick reached the placing step, and went idle there.
+        assert!(matches!(status, Status::Idle { .. }), "{status:?}");
+    }
+    let reads = door.reads.lock().unwrap().clone();
+    assert!(
+        !reads
+            .iter()
+            .any(|n| n == "tenir-door" || n.starts_with("tenir-runs-")),
+        "{reads:?}"
+    );
+    assert!(keeper.agents_said().is_empty());
+}
+
+/// A checker that asks nothing but the nodes' room, which it gives as a
+/// test sets it, and counts how often it was asked.
+#[derive(Default)]
+struct Roomy {
+    room: std::sync::Mutex<Option<tenir_keeper::checks::platform::Room>>,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl tenir_keeper::execute::Checker for Roomy {
+    async fn check(
+        &self,
+        _: &Name,
+        _: &tenir_record::platform::Component,
+        _: &tenir_packs::model::Pack,
+        _: &tenir_packs::model::Step,
+    ) -> Vec<tenir_record::changelog::CheckRecord> {
+        Vec::new()
+    }
+
+    async fn capacity(&self) -> Option<tenir_keeper::checks::platform::Room> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.room.lock().unwrap().clone()
+    }
+}
+
+/// Schedulable nodes, each named and with the CPU and memory it has free
+/// beside what a kind node's own pods request, as on the suite's.
+fn nodes(free: &[(&str, u128, u128)]) -> tenir_keeper::checks::platform::Room {
+    use tenir_keeper::checks::platform::{NodeRoom, Room};
+    let (cpu, mib) = free
+        .iter()
+        .fold((0, 0), |(c, m), (_, cpu, mib)| (c + cpu, m + mib));
+    let n = free.len() as u128;
+    Room {
+        capacity: tenir_packs::requirements::Capacity {
+            allocatable_cpu_millis: cpu + 950 * n,
+            allocatable_memory_bytes: (mib + 512 * n) << 20,
+            requested_cpu_millis: 950 * n,
+            requested_memory_bytes: (512 * n) << 20,
+            taking_pods: free.len(),
+            held_back: Vec::new(),
+        },
+        nodes: free
+            .iter()
+            .map(|(node, cpu, mib)| NodeRoom {
+                node: (*node).to_owned(),
+                free_cpu_millis: *cpu,
+                free_memory_bytes: mib << 20,
+            })
+            .collect(),
+    }
+}
+
+/// `record` before its first build: Argo CD and Tenir alone, as `tenir
+/// install` applied them.
+fn before_the_build_of(record: &Snapshot) -> Snapshot {
+    let mut platform = record.platforms[&lab()].clone();
+    platform
+        .components
+        .retain(|c| ["argo-cd", "tenir"].contains(&c.pack.as_str()));
+    platform.agents.clear();
+    platform.workloads.clear();
+    let files = tenir_keeper::execute::platform_files(record, &lab(), &packs(), &platform).unwrap();
+    with(record, &files)
+}
+
+/// The fixture before its first build, its three agents accepted.
+fn before_the_build() -> Snapshot {
+    before_the_build_of(&fixture())
+}
+
+/// What the first tick over `record` did, with `room` as the nodes' room:
+/// its status, the body of the pull request it opened, and what the
+/// keeper's status says of the room.
+struct First {
+    status: Status,
+    body: String,
+    room: Option<String>,
+    asked: usize,
+}
+
+async fn first_tick_of(record: &Snapshot, inputs: Inputs, room: Roomy) -> First {
+    assert!(tenir_charter::build::empty(record.platforms.get(&lab())));
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper(host(&dir, record)).with(tenir_keeper::NoEngine, room, inputs);
+    let status = keeper.tick().await;
+    let Status::Opened { change, .. } = &status else {
+        panic!("{status:?}");
+    };
+    assert_eq!(pulls(&dir), 1);
+    let pull: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("pulls").join(format!("{change}.json"))).unwrap(),
+    )
+    .unwrap();
+    First {
+        body: pull["body"].as_str().unwrap().to_owned(),
+        room: keeper.room_said(),
+        asked: keeper
+            .checker
+            .asked
+            .load(std::sync::atomic::Ordering::SeqCst),
+        status,
+    }
+}
+
+async fn first_tick(room: Option<tenir_keeper::checks::platform::Room>) -> First {
+    first_tick_of(
+        &before_the_build(),
+        inputs(),
+        Roomy {
+            room: room.into(),
+            ..Roomy::default()
+        },
+    )
+    .await
+}
+
+/// What the build's change says of the room, after its first paragraph.
+fn room_paragraph(body: &str) -> Option<&str> {
+    let (_, after) = body.split_once("## Room\n\n")?;
+    Some(after.split_once("\n\n").map_or(after, |(room, _)| room))
+}
+
+const GOES_ON: &str = "The build goes on all the same: a cluster may add nodes on demand, and this count cannot know that every pod fits one node. A step whose pods cannot be scheduled says so, with the scheduler's words and the nodes' room.";
+
+/// Room is said, and is no gate (design section 10): on a cluster that
+/// seems too small, the build opens, and its change and the keeper's
+/// status carry the count.
+#[tokio::test]
+async fn a_build_opens_on_a_cluster_that_seems_too_small_and_its_change_carries_the_count() {
+    // 3 CPU free: Agent Substrate's 2310m fits, its worker pool does not.
+    let first = first_tick(Some(nodes(&[("kind-control-plane", 3000, 12 << 10)]))).await;
+    let Status::Opened { title, .. } = &first.status else {
+        panic!("{:?}", first.status);
+    };
+    assert!(title.starts_with("Build the platform on lab"), "{title}");
+    let words = format!(
+        "The cluster seems to lack the room for what this build installs: \
+         only 3 CPU and 12.0 GiB are free, the platform needs 29180m CPU and 49.8 GiB besides \
+         tenir, which is there already: 2310m CPU and 1.8 GiB for agent-substrate, 26250m CPU \
+         and 47.25 GiB for the worker pool, 21 workers of 1250m CPU and 2.25 GiB, as the plan \
+         sizes it, 220m CPU and 320 MiB for the door, 2 pods of 110m and 160Mi, 200m CPU and \
+         256 MiB for the session driver of team claims, 2 pods of 100m and 128Mi, and 200m CPU \
+         and 256 MiB for the session driver of team growth, 2 pods of 100m and 128Mi. \
+         The pod it installs that asks the most CPU is agent-substrate's pod postgres, 2010m CPU \
+         and 1.0 GiB, and the one that asks the most memory one worker of the pool, 1250m CPU \
+         and 2.25 GiB; the freest node, kind-control-plane, has 3 CPU and 12.0 GiB free. {GOES_ON}"
+    );
+    assert_eq!(
+        room_paragraph(&first.body),
+        Some(words.as_str()),
+        "{}",
+        first.body
+    );
+    assert_eq!(first.room.as_deref(), Some(words.as_str()));
+}
+
+/// The sum fits, and one worker fits no node, nor the database: said, with
+/// the freest node.
+#[tokio::test]
+async fn a_worker_that_fits_no_node_is_said_though_the_sum_fits() {
+    let many: Vec<(String, u128, u128)> = (0..40)
+        .map(|i| (format!("node-{i:02}"), 1000, 4 << 10))
+        .collect();
+    let many: Vec<(&str, u128, u128)> = many.iter().map(|(n, c, m)| (n.as_str(), *c, *m)).collect();
+    let first = first_tick(Some(nodes(&many))).await;
+    let words = room_paragraph(&first.body).expect("the room is said");
+    assert!(
+        words.starts_with(
+            "The cluster seems to lack the room for what this build installs: 40 CPU and 160.0 GiB are free, the platform needs 29180m CPU and 49.8 GiB"
+        ),
+        "{words}"
+    );
+    assert!(
+        words.ends_with(&format!(
+            "the one that asks the most memory one worker of the pool, 1250m CPU and 2.25 GiB. Of the pods it installs, agent-substrate's pod postgres and one worker of the pool fit no node: the freest, node-39, has 1 CPU and 4.0 GiB free. {GOES_ON}"
+        )),
+        "{words}"
+    );
+}
+
+/// The sum fits, and a worker fits a node, but Agent Substrate's database,
+/// the largest pod the build installs, fits none (second review, finding
+/// 1): said, by its name.
+#[tokio::test]
+async fn a_database_that_fits_no_node_is_said_though_a_worker_fits() {
+    let many: Vec<(String, u128, u128)> = (0..40)
+        .map(|i| (format!("node-{i:02}"), 1500, 4 << 10))
+        .collect();
+    let many: Vec<(&str, u128, u128)> = many.iter().map(|(n, c, m)| (n.as_str(), *c, *m)).collect();
+    let first = first_tick(Some(nodes(&many))).await;
+    let words = room_paragraph(&first.body).expect("the room is said");
+    assert!(
+        words.ends_with(&format!(
+            "The pod it installs that asks the most CPU is agent-substrate's pod postgres, 2010m CPU and 1.0 GiB, and the one that asks the most memory one worker of the pool, 1250m CPU and 2.25 GiB. Of the pods it installs, agent-substrate's pod postgres fits no node: the freest, node-39, has 1500m CPU and 4.0 GiB free. {GOES_ON}"
+        )),
+        "{words}"
+    );
+    assert_eq!(first.room.as_deref(), Some(words));
+}
+
+/// With room, and when the room cannot be read, nothing is said of it, and
+/// the change is the same, byte for byte.
+#[tokio::test]
+async fn nothing_is_said_of_room_when_there_is_room_or_when_it_cannot_be_read() {
+    let roomy = first_tick(Some(nodes(&[("kind-control-plane", 40_000, 64 << 10)]))).await;
+    let unread = first_tick(None).await;
+    for first in [&roomy, &unread] {
+        assert_eq!(room_paragraph(&first.body), None, "{}", first.body);
+        assert_eq!(first.room, None);
+        assert_eq!(first.asked, 1);
+    }
+    assert_eq!(roomy.body, unread.body);
+    assert_eq!(roomy.status, unread.status);
+}
+
+/// The room's words do not outlive their build (second review, finding 2):
+/// they are what the build's change said when it opened, the room is not
+/// read again while that change waits, and they go when ops close the
+/// change without a merge, whose entry never reaches the record.
+#[tokio::test]
+async fn the_room_said_lasts_while_the_build_s_change_is_open_and_goes_when_ops_close_it() {
+    let record = before_the_build();
+    let dir = TempDir::new().unwrap();
+    // Nobody passes the build's gate: its change stays open.
+    let keeper = keeper(host_gated(&dir, &record, Gate::Pending)).with(
+        tenir_keeper::NoEngine,
+        Roomy {
+            room: Some(nodes(&[("kind-control-plane", 3000, 12 << 10)])).into(),
+            ..Roomy::default()
+        },
+        inputs(),
+    );
+    let status = keeper.tick().await;
+    let Status::Opened { change, .. } = status else {
+        panic!("{status:?}");
+    };
+    let said = keeper.room_said().expect("the room is said");
+    *keeper.checker.room.lock().unwrap() = Some(nodes(&[("kind-control-plane", 40_000, 64 << 10)]));
+    for _ in 0..2 {
+        let status = keeper.tick().await;
+        assert!(matches!(status, Status::Waiting { .. }), "{status:?}");
+        assert_eq!(
+            keeper.room_said().as_ref(),
+            Some(&said),
+            "as its change says"
+        );
+    }
+    assert_eq!(
+        keeper
+            .checker
+            .asked
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "read once, as the build opened"
+    );
+    keeper
+        .host
+        .close(&tenir_githost::ChangeRef {
+            number: change,
+            branch: String::new(),
+        })
+        .unwrap();
+    for _ in 0..2 {
+        let status = keeper.tick().await;
+        assert_eq!(keeper.room_said(), None, "closed: {status:?}");
+    }
+}
+
+/// A platform of tasks alone: the room is not read, and its build's change
+/// and the keeper's status are byte for byte what they are on a cluster
+/// whose room cannot be read, which is what they were before.
+#[tokio::test]
+async fn a_tasks_only_build_s_change_and_status_are_as_before_whatever_the_room() {
+    let (record, errors) = Snapshot::from_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/materialised"),
+    )
+    .expect("readable");
+    assert!(errors.is_empty(), "{errors:#?}");
+    let record = before_the_build_of(&record);
+    let tiny = first_tick_of(
+        &record,
+        inputs(),
+        Roomy {
+            room: Some(nodes(&[("kind-control-plane", 100, 128)])).into(),
+            ..Roomy::default()
+        },
+    )
+    .await;
+    let unread = first_tick_of(&record, inputs(), Roomy::default()).await;
+    assert_eq!(tiny.asked, 0, "the room is not read");
+    assert_eq!(tiny.room, None);
+    assert_eq!(room_paragraph(&tiny.body), None, "{}", tiny.body);
+    assert_eq!(tiny.body, unread.body);
+    assert_eq!(tiny.status, unread.status);
+    let json = serde_json::to_string(&tiny.status).unwrap();
+    assert!(!json.contains("room"), "{json}");
+}
+
+/// A step whose pods cannot be scheduled says so: the scheduler's words for
+/// one such pod, with the nodes' room beside them (design section 10). The
+/// suite's case: the worker pool on one node of 4 CPUs.
+#[tokio::test]
+async fn a_step_whose_pods_wait_for_a_node_says_so_with_the_scheduler_s_words_and_the_room() {
+    use tenir_keeper::execute::Checker;
+    let record = fixture();
+    let pool = record.platforms[&lab()]
+        .components
+        .iter()
+        .find(|c| c.pack.as_str() == "worker-pool")
+        .unwrap()
+        .clone();
+    let packs = packs();
+    let pack = packs.get("worker-pool").unwrap();
+    let step = &pack.steps.install[0];
+    let door = Door::default();
+    let checks = tenir_keeper::checks::platform::PlatformChecks::new(door.clone());
+    assert_eq!(checks.unschedulable(&lab(), &pool, pack, step).await, None);
+    let message = "0/1 nodes are available: 1 Insufficient cpu. preemption: 0/1 nodes are available: 1 No preemption victims found for incoming pod.";
+    door.unscheduled.lock().unwrap().insert(
+        "tenir-workers".into(),
+        ["workers-7c-a", "workers-7c-b"]
+            .iter()
+            .map(|pod| tenir_keeper::checks::platform::Unscheduled {
+                pod: (*pod).into(),
+                message: message.into(),
+            })
+            .collect(),
+    );
+    let found = checks
+        .unschedulable(&lab(), &pool, pack, step)
+        .await
+        .expect("a pod waits for a node");
+    assert_eq!(found.name, "scheduled");
+    assert_eq!(found.result, tenir_record::changelog::CheckResult::Failed);
+    assert_eq!(
+        found.evidence,
+        format!(
+            "pod tenir-workers/workers-7c-a cannot be scheduled (1 more of the namespace's pods wait for a node): the scheduler says {message}; the schedulable nodes have 3050m CPU and 8.0 GiB free in all, the freest, kind-control-plane, 3050m CPU and 8.0 GiB"
+        )
+    );
+}
+
+/// Argo CD has applied Argo CD's projects and applications of the build,
+/// and nothing of a later wave yet.
+struct AtWaveOne;
+
+impl tenir_cluster::gitops::GitOpsEngine for AtWaveOne {
+    async fn applied(
+        &self,
+        _: &tenir_cluster::gitops::AppRef,
+        revision: &str,
+    ) -> Result<tenir_cluster::gitops::Applied, tenir_cluster::Error> {
+        Ok(tenir_cluster::gitops::Applied {
+            revision: Some(revision.to_owned()),
+            synced: false,
+            healthy: false,
+            message: Some("waiting for the sync".into()),
+        })
+    }
+
+    async fn objects_applied(
+        &self,
+        _: &tenir_cluster::gitops::AppRef,
+        _: &str,
+        objects: &[tenir_cluster::gitops::ObjectRef],
+    ) -> Result<tenir_cluster::gitops::ObjectsApplied, tenir_cluster::Error> {
+        Ok(tenir_cluster::gitops::ObjectsApplied {
+            applied_now: objects
+                .iter()
+                .filter(|o| o.kind == "AppProject" || o.kind == "Application")
+                .cloned()
+                .collect(),
+            ..tenir_cluster::gitops::ObjectsApplied::default()
+        })
+    }
+}
+
+const UNSCHEDULED: &str = "pod tenir-workers/waits-a cannot be scheduled: the scheduler says 0/1 nodes are available: 1 Insufficient cpu.";
+
+/// Passes every check, and says that a pod of each step waits for a node.
+#[derive(Default)]
+struct Waits {
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl tenir_keeper::execute::Checker for Waits {
+    async fn check(
+        &self,
+        _: &Name,
+        _: &tenir_record::platform::Component,
+        _: &tenir_packs::model::Pack,
+        _: &tenir_packs::model::Step,
+    ) -> Vec<tenir_record::changelog::CheckRecord> {
+        Vec::new()
+    }
+
+    async fn unschedulable(
+        &self,
+        _: &Name,
+        _: &tenir_record::platform::Component,
+        _: &tenir_packs::model::Pack,
+        _: &tenir_packs::model::Step,
+    ) -> Option<tenir_record::changelog::CheckRecord> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(tenir_record::changelog::CheckRecord {
+            name: "scheduled".into(),
+            result: tenir_record::changelog::CheckResult::Failed,
+            at: Timestamp::parse(PLACED_AT).unwrap(),
+            evidence: UNSCHEDULED.into(),
+        })
+    }
+}
+
+/// The first build of the fixture, its three agents accepted, on a cluster
+/// where Argo CD stays at wave 1 and a pod of every step waits for a node:
+/// the statuses of up to `limit` ticks, until the first that neither opens
+/// nor merges, and the keeper's folder.
+async fn a_build_whose_pods_wait(
+    apply_within: std::time::Duration,
+    limit: usize,
+) -> (TempDir, Vec<Status>) {
+    let record = before_the_build();
+    let dir = TempDir::new().unwrap();
+    let mut keeper = keeper(host(&dir, &record)).with(AtWaveOne, Waits::default(), inputs());
+    keeper.apply_within = apply_within;
+    let mut seen = Vec::new();
+    for _ in 0..limit {
+        let status = keeper.tick().await;
+        let done = !matches!(status, Status::Opened { .. } | Status::Merged { .. });
+        seen.push(status);
+        if done && seen.len() > 1 {
+            break;
+        }
+    }
+    (dir, seen)
+}
+
+/// In a build that serves agents, a step that waits on its wave says which
+/// of its pods waits for a node, through the tick (second review, the
+/// tests): the status while it applies.
+#[tokio::test]
+async fn an_agents_build_s_step_whose_pod_waits_says_so_while_it_applies() {
+    let (_dir, seen) = a_build_whose_pods_wait(std::time::Duration::from_secs(3600), 6).await;
+    let Some(Status::Applying { why, .. }) = seen.last() else {
+        panic!("{seen:#?}");
+    };
+    assert!(
+        why.contains("Argo CD has not finished the step's wave ")
+            && why.ends_with(&format!(" yet: {UNSCHEDULED}")),
+        "{why}"
+    );
+}
+
+/// The same, past the time a step has to be applied: the failed step's
+/// evidence names the pod that waits, in the change that undoes the build.
+#[tokio::test]
+async fn an_agents_build_s_step_whose_pod_waits_names_it_in_its_failure() {
+    let (dir, seen) = a_build_whose_pods_wait(std::time::Duration::ZERO, 6).await;
+    let pulls: Vec<String> = std::fs::read_dir(dir.path().join("pulls"))
+        .unwrap()
+        .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap())
+        .collect();
+    assert!(
+        pulls
+            .iter()
+            .any(|p| p.contains(UNSCHEDULED)
+                && p.contains("Argo CD did not finish the step's wave ")),
+        "{seen:#?}"
+    );
+}
+
+/// One agent's wait is its own (review finding 2): an agent seen served
+/// stays served when another agent's placement moves the routes' version,
+/// and the keeper's status names the agent that really waits.
+#[tokio::test]
+async fn a_second_agent_placed_leaves_the_first_served_and_the_status_names_the_one_that_waits() {
+    let record = placed(&["claims/intake", "growth/notes"]);
+    let version = routes(&record);
+    let door = Door::default();
+    door.holding(&version, &version);
+    door.files_of(&record);
+    let dir = TempDir::new().unwrap();
+    let keeper = door_keeper(&dir, &record, &door);
+    // The first tick places release-helper, and sees the other two served.
+    let status = keeper.tick().await;
+    let Status::Opened { change, title } = &status else {
+        panic!("{status:?}");
+    };
+    assert!(title.contains("release-helper"), "{title}");
+    let intake = WorkloadRef::parse("claims/intake").unwrap();
+    let notes = WorkloadRef::parse("growth/notes").unwrap();
+    let first = keeper.agents_said();
+    let served = first[&intake].clone();
+    assert!(seen_served(&served, &version), "{served}");
+    assert!(seen_served(&first[&notes], &version), "{first:?}");
+    keeper
+        .host
+        .merge(&tenir_githost::ChangeRef {
+            number: *change,
+            branch: String::new(),
+        })
+        .await
+        .unwrap();
+    // The routes move on for release-helper, and both door pods lag.
+    let reads = door.reads.lock().unwrap().len();
+    let status = keeper.tick().await;
+    let Status::Materialising { workload, why } = &status else {
+        panic!("{status:?}");
+    };
+    assert_eq!(workload, "growth/release-helper");
+    assert!(
+        why.starts_with("it waits for the door to serve it: 2 of the 2 pods behind Service tenir-door/door-status's port 8090 do not hold the routes of the record's head")
+            && why.ends_with("ConfigMap tenir-runs-growth/release-helper has no agent.yaml yet"),
+        "{why}"
+    );
+    let said = keeper.agents_said();
+    assert_eq!(said[&intake], served, "not set back to waiting");
+    assert_eq!(said[&notes], first[&notes]);
+    assert!(
+        because(&keeper, "claims/intake").ends_with(&format!("placed on lab: {served}")),
+        "{}",
+        because(&keeper, "claims/intake")
+    );
+    // Neither served agent's ConfigMap is read again.
+    let read: Vec<String> = door.reads.lock().unwrap()[reads..].to_vec();
+    assert!(!read.iter().any(|n| n == "tenir-runs-claims"), "{read:?}");
+}
+
+/// Whether `said` is what the keeper says of an agent the door was seen to
+/// serve, with the routes `version`, and a driver pass of 0 s (design
+/// 19.13: served means seen served once).
+fn seen_served(said: &str, version: &str) -> bool {
+    said.strip_prefix("the door was seen to serve it at ")
+        .and_then(|rest| rest.split_once(": "))
+        .is_some_and(|(at, rest)| {
+            Timestamp::parse(at).is_ok()
+                && rest
+                    == format!(
+                        "every door pod held the routes of {version}, which carry it, and its team's session driver had had time to read its file (two passes, 0 s); it is not read again until the agent's placement changes, or the keeper restarts, when it is looked at again and waits two passes"
+                    )
+        })
+}
+
+/// The webhooks' addresses: every Secret's is `url`.
+struct Hook(String);
+
+impl tenir_keeper::notify::Webhooks for Hook {
+    fn url<'a>(&'a self, _: &'a str) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
+        Box::pin(async move { Some(self.0.clone()) })
+    }
+}
+
+/// The fixture with its three agents placed, a door whose pods both lag,
+/// and a charter whose ops have a webhook, which answers `answer`: a keeper
+/// over it, the server, and the keeper's folder.
+async fn told_ops(answer: u16) -> (TempDir, wiremock::MockServer, DoorKeeper) {
+    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(answer))
+        .mount(&server)
+        .await;
+    let charter = with_charter(&fixture(), |c| {
+        format!("{c}notify:\n  ops: tenir-notify-ops\n")
+    });
+    let record = with(
+        &charter,
+        &build(
+            &charter,
+            &["claims/intake", "growth/notes", "growth/release-helper"],
+        ),
+    );
+    let door = Door::default();
+    door.holding("routes-before", "routes-before");
+    door.files_of(&record);
+    let dir = TempDir::new().unwrap();
+    let keeper =
+        door_keeper(&dir, &record, &door).with_notifier(Arc::new(tenir_keeper::notify::Notifier {
+            webhooks: Box::new(Hook(server.uri())),
+            http: reqwest::Client::new(),
+            record_url: "https://github.com/acme/record".into(),
+        }));
+    (dir, server, keeper)
+}
+
+async fn posts(server: &wiremock::MockServer) -> usize {
+    server.received_requests().await.unwrap_or_default().len()
+}
+
+/// A post to ops that goes out is made once for each late agent, however
+/// many ticks it waits on.
+#[tokio::test]
+async fn a_post_to_ops_that_goes_out_is_made_once() {
+    let (_dir, server, mut keeper) = told_ops(200).await;
+    keeper.apply_within = std::time::Duration::ZERO;
+    for _ in 0..4 {
+        let status = keeper.tick().await;
+        let Status::Materialising { why, .. } = &status else {
+            panic!("{status:?}");
+        };
+        assert!(why.contains(", and ops are told: "), "{why}");
+    }
+    assert_eq!(posts(&server).await, 3, "one for each of the three agents");
+}
+
+/// A post to ops that fails is tried again at most once in the time a step
+/// has to be applied, and the words say when it last failed (second
+/// review, finding 3).
+#[tokio::test]
+async fn a_failed_post_to_ops_is_tried_again_at_most_once_in_apply_within() {
+    let (_dir, server, mut keeper) = told_ops(500).await;
+    let within = std::time::Duration::from_secs(4);
+    keeper.apply_within = within;
+    // The wait begins: nothing is posted yet.
+    let status = keeper.tick().await;
+    assert!(
+        matches!(&status, Status::Materialising { why, .. } if why.starts_with("it waits for the door to serve it: ")),
+        "{status:?}"
+    );
+    assert_eq!(posts(&server).await, 0);
+    tokio::time::sleep(within + std::time::Duration::from_millis(100)).await;
+    // Late: one post for each agent, which fails.
+    let started = std::time::Instant::now();
+    let late = |status: &Status| {
+        let Status::Materialising { why, .. } = status else {
+            panic!("{status:?}");
+        };
+        assert!(
+            why.contains(", and ops are not told: the post last failed at ")
+                && why.contains(" (ops's webhook answered 500 Internal Server Error), and it is tried again 0m after that: "),
+            "{why}"
+        );
+        why.clone()
+    };
+    let first = late(&keeper.tick().await);
+    assert_eq!(posts(&server).await, 3);
+    // Within `apply_within` of that, no tick posts again, and the words
+    // still say when the post failed.
+    let mut ticks = 0;
+    while ticks == 0 || (ticks < 5 && started.elapsed() < std::time::Duration::from_secs(2)) {
+        assert_eq!(late(&keeper.tick().await), first);
+        ticks += 1;
+    }
+    assert_eq!(
+        posts(&server).await,
+        3,
+        "not posted again over {ticks} ticks"
+    );
+    // Past it, it is tried again, once.
+    tokio::time::sleep(within + std::time::Duration::from_millis(100)).await;
+    let again = late(&keeper.tick().await);
+    assert_ne!(again, first, "the new failure's time");
+    assert_eq!(posts(&server).await, 6);
+}
+
+/// What this keeper saw is in memory: after a restart, a placed agent the
+/// door was seen to serve is looked at again, and waits two of the driver's
+/// passes (second review, finding 7).
+#[tokio::test]
+async fn after_a_restart_a_served_agent_is_looked_at_again_and_waits_two_passes() {
+    let record = all_placed();
+    let version = routes(&record);
+    let door = Door::default();
+    door.holding(&version, &version);
+    door.files_of(&record);
+    let dir = TempDir::new().unwrap();
+    let keeper = door_keeper(&dir, &record, &door);
+    assert!(matches!(keeper.tick().await, Status::Idle { .. }));
+    let again = TempDir::new().unwrap();
+    let mut restarted = door_keeper(&again, &record, &door);
+    restarted.driver_pass = std::time::Duration::from_secs(3600);
+    let status = restarted.tick().await;
+    let Status::Materialising { workload, why } = &status else {
+        panic!("{status:?}");
+    };
+    assert_eq!(workload, "claims/intake");
+    assert!(
+        why.starts_with("it waits for the door to serve it: its team's session driver has not had time to read its file yet: "),
+        "{why}"
+    );
+}
+
+/// Each agent's wait runs from when it began (second review, the tests): an
+/// agent that waited since the first tick is late, and one placed later,
+/// whose wait began at its placement, is not.
+#[tokio::test]
+async fn each_agent_s_wait_runs_from_when_it_began() {
+    let record = placed(&["claims/intake", "growth/notes"]);
+    let version = routes(&record);
+    let door = Door::default();
+    door.holding(&version, &version);
+    door.files_of(&record);
+    door.files
+        .lock()
+        .unwrap()
+        .remove(&("tenir-runs-growth".to_owned(), "notes".to_owned()));
+    let dir = TempDir::new().unwrap();
+    let mut keeper = door_keeper(&dir, &record, &door);
+    let within = std::time::Duration::from_secs(2);
+    keeper.apply_within = within;
+    // The first tick places release-helper; notes waits from now.
+    let status = keeper.tick().await;
+    let Status::Opened { change, title } = &status else {
+        panic!("{status:?}");
+    };
+    assert!(title.contains("release-helper"), "{title}");
+    let notes = WorkloadRef::parse("growth/notes").unwrap();
+    assert!(
+        keeper.agents_said()[&notes].starts_with("it waits for the door to serve it: "),
+        "{:?}",
+        keeper.agents_said()
+    );
+    tokio::time::sleep(within + std::time::Duration::from_millis(100)).await;
+    keeper
+        .host
+        .merge(&tenir_githost::ChangeRef {
+            number: *change,
+            branch: String::new(),
+        })
+        .await
+        .unwrap();
+    let status = keeper.tick().await;
+    let Status::Materialising { workload, why } = &status else {
+        panic!("{status:?}");
+    };
+    assert_eq!(workload, "growth/notes");
+    assert!(
+        why.starts_with("the door did not serve it within 0m of "),
+        "{why}"
+    );
+    let said = keeper.agents_said();
+    assert!(
+        said[&WorkloadRef::parse("growth/release-helper").unwrap()]
+            .starts_with("it waits for the door to serve it: "),
+        "{said:?}"
+    );
+}
+
+/// An agent whose own placement changes is not served any more at its new
+/// file: it is looked at again (second review, the tests).
+#[tokio::test]
+async fn an_agent_whose_placement_changes_is_looked_at_again() {
+    let record = all_placed();
+    let version = routes(&record);
+    let door = Door::default();
+    door.holding(&version, &version);
+    door.files_of(&record);
+    let dir = TempDir::new().unwrap();
+    let keeper = door_keeper(&dir, &record, &door);
+    assert!(matches!(keeper.tick().await, Status::Idle { .. }));
+    let intake = workload("claims/intake");
+    assert!(seen_served(&keeper.agents_said()[&intake], &version));
+    // A person changes intake's placement on main.
+    let mut platform = record.platforms[&lab()].clone();
+    platform
+        .agents
+        .iter_mut()
+        .find(|a| a.workload == intake)
+        .unwrap()
+        .serve
+        .resume_within = Some(tenir_record::values::Duration::parse("6s").unwrap());
+    let files =
+        tenir_keeper::execute::platform_files(&record, &lab(), &packs(), &platform).unwrap();
+    let changed = with(&record, &files);
+    assert_ne!(agent_file(&changed, &intake), agent_file(&record, &intake));
+    let change = keeper
+        .host
+        .open_change_as(
+            tenir_githost::NewChange {
+                branch: "edit/intake".into(),
+                title: "Change intake's placement".into(),
+                body: String::new(),
+                files,
+            },
+            "a-person",
+        )
+        .unwrap();
+    keeper.host.merge(&change).await.unwrap();
+    let reads = door.reads.lock().unwrap().len();
+    let status = keeper.tick().await;
+    assert!(!matches!(status, Status::Idle { .. }), "{status:?}");
+    let read: Vec<String> = door.reads.lock().unwrap()[reads..].to_vec();
+    assert!(read.iter().any(|n| n == "tenir-runs-claims"), "{read:?}");
+    assert!(!seen_served(&keeper.agents_said()[&intake], &version));
+}
+
+/// The keeper's wait for the driver and the driver's own pass are one
+/// number (review finding 3): `tenir session-driver --tick` defaults to the
+/// same constant, and the keeper waits two passes, 60 s.
+#[test]
+fn the_keeper_s_driver_pass_is_the_driver_s_tick() {
+    assert_eq!(
+        tenir_keeper::served::DRIVER_PASS.as_secs(),
+        tenir_packs::render::session_driver::PASS_SECONDS
+    );
+    assert_eq!(
+        (tenir_keeper::served::DRIVER_PASS * tenir_keeper::served::DRIVER_WAIT).as_secs(),
+        60
+    );
+}

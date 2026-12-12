@@ -1,0 +1,127 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+kind: Pack
+name: door
+pin:
+  release: v1.0.1
+  needs:
+    agent-substrate: v1.0.x
+# The door is Agent Substrate's own Envoy, the `envoyDataplane` image that its
+# router and egress gateway run, so it moves with Agent Substrate and adds no
+# pin of its own: the image below is that pack's digest, and a test keeps the
+# two equal. Agent Substrate's upgrade rolls it at the step that rolls pools.
+# The key relay beside Envoy runs Tenir's own image, the one the keeper's own
+# Deployment runs: the renderer reads it from the platform's `tenir`
+# component, which a Tenir release moves. The image is in the pods' template,
+# so the release that moves the keeper rolls the door's pods too.
+rollsWith: agent-substrate
+images:
+  envoy: ghcr.io/agent-substrate/substrate/envoy-dataplane:v1.0.1@sha256:6f59332e4e45da4b1600cf1f0c2104c595d875b661be86b4b8c5b16603ad8191
+# What the door needs is what Agent Substrate needs already: the pod
+# certificate signers it publishes (the door's serving certificate and its
+# identity towards the router) and the cluster trust bundle of the servicedns
+# signer. The pack needs Agent Substrate, so it comes after it.
+#
+# The door's files, its routes and what asks which team's session driver,
+# come from the record's accepted agents, by crates/tenir-packs/src/render/door.rs;
+# the pack's templates hold the rest. The door reaches a team's driver at the
+# headless Service `session-driver` in `tenir-runs-<team>`: it holds every
+# ready replica, asks each every second by gRPC's health protocol whether it
+# leads, and sends its questions and access log to the one that answers
+# SERVING alone (design 19.9).
+# The door's namespace, `tenir-door`, is not a parameter: its host, the tokens'
+# audience, the router's identity for the door, the egress rule and the
+# driver's admitted identity all name it (design 19.6), so no platform file
+# may set another. The renderer's constant is `render::door::NAMESPACE`.
+parameters:
+  # The issuer of the API server's service account tokens, which pods send
+  # to the door. Kubernetes' own default is the one below; a managed cluster
+  # may name another, which its discovery document shows at
+  # /.well-known/openid-configuration. The door trusts tokens of this issuer
+  # and of Agent Substrate's, so a change decides who may reach the door.
+  - name: serviceAccountIssuer
+    default: https://kubernetes.default.svc.cluster.local
+    change: { class: reach, undo: revert }
+moves:
+  patch: { class: platform-patch, undo: revert }
+  other: { class: platform-upgrade, undo: restore }
+steps:
+  install:
+    - id: door
+      class: platform-install
+      undo: revert
+      renders: [namespace.yaml, door.yaml, config.yaml, network-policy.yaml]
+      checks: [pull-secret, ready, routes, pod-keys, actor-keys]
+  upgrade:
+    - id: door
+      class: platform-upgrade
+      undo: restore
+      # One step moves the Deployment, the routes and who may reach the
+      # door. `ready` then says that both pods are ready: Envoy serves. The
+      # pods do not roll when only the routes change: Envoy reloads them once
+      # the kubelet writes the ConfigMap, and keeps the routes it had when it
+      # rejects a file. `routes` says that every pod's Envoy holds the
+      # listeners, clusters and routes of the ConfigMap that is applied, and
+      # the two key checks that each issuer's keys can be fetched now. That this release's Envoy takes the files
+      # Tenir renders is what CI's job `door` shows.
+      renders: [door.yaml, config.yaml, network-policy.yaml]
+      checks: [pull-secret, ready, routes, pod-keys, actor-keys]
+  remove:
+    - id: door
+      class: platform-remove
+      undo: none
+checks:
+  # Where the charter names a pull Secret for Tenir's image (`registry.pullSecret`),
+  # the door's account names it, and the user makes it in this namespace:
+  # Tenir writes none. The key relay beside Envoy runs Tenir's image, so a
+  # pod that cannot pull it waits with ErrImagePull or ImagePullBackOff. Only
+  # the relay's container is read: Envoy's image comes from where the release
+  # pins it, or the charter's mirror, and a pod whose Envoy cannot pull is
+  # left to `ready`. The keeper asks this check before the step is applied
+  # and healthy too. While the registry refuses the caller the step waits on
+  # it, with no end of its own and without its time to apply running, and
+  # goes on by itself once the pull succeeds; for any other cause the check
+  # fails and the step's time runs.
+  # It comes before `ready`. Without a pull Secret it lists no pods: it reads
+  # the door's account alone.
+  - id: pull-secret
+    check:
+      pullSecretMade: { namespace: "tenir-door", serviceAccount: door, container: key-relay }
+  # Every pod ready: Envoy serves its listeners. Readiness does not hang on an
+  # issuer: cached keys still verify tokens while one cannot be reached.
+  - id: ready
+    check:
+      ready: { kind: Deployment, namespace: "tenir-door", name: door }
+  # Every pod's Envoy holds the files of the applied ConfigMap that a request
+  # depends on: its listeners, clusters and routes. The version in the
+  # ConfigMap covers the three. A pod's status listener, which admits the
+  # keeper's namespace alone, answers 200 on /routes/<version> only when its
+  # Envoy holds the routes, the status listener and one cluster of that
+  # version, and answers on /loaded the version of the last listeners file
+  # and the last clusters file its Envoy applied whole, with no listener or
+  # cluster refused (crates/tenir-packs/src/render/door.rs, STATUS_PORT).
+  # The keeper asks each pod behind the Service door-status at its own
+  # address, from the Service's endpoints, which its cluster-wide read
+  # already covers: one pod that kept an older file, refused one listener or
+  # cluster of the new one, or has none after a restart on a file Envoy
+  # refused, fails the check.
+  - id: routes
+    check:
+      routesHeld:
+        namespace: "tenir-door"
+        service: door-status
+        port: 8090
+        path: /routes/
+        loaded: /loaded
+        configMap: door-config
+        key: routes-version
+  # Each issuer's signing keys can be fetched now: the API server's through
+  # the key relay, and Agent Substrate's from its issuer. A cluster that took
+  # away the role that lets every account read the API server's keys,
+  # system:service-account-issuer-discovery, fails `pod-keys`.
+  - id: pod-keys
+    check:
+      http: { namespace: "tenir-door", service: door-status, port: 8090, path: /keys/pod }
+  - id: actor-keys
+    check:
+      http: { namespace: "tenir-door", service: door-status, port: 8090, path: /keys/actor }

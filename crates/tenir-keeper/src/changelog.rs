@@ -11,7 +11,7 @@ use tenir_record::platform::Phase;
 use tenir_record::values::Timestamp;
 use tenir_record::{ChangeClass, ChangelogEntry, Charter, Name, UndoKind, Version};
 
-use crate::plan::{Planned, PlannedStep};
+use crate::plan::{Planned, PlannedStep, Settings};
 
 /// The class of a whole change: an install, or the strictest of its steps.
 pub fn class_of(planned: &Planned) -> ChangeClass {
@@ -73,6 +73,51 @@ pub fn opened(
             authority,
         },
         workloads: planned.component.workloads.clone(),
+        opened_at: now,
+        steps: vec![started(first, now)],
+        approvals: Vec::new(),
+        outcome: None,
+    }
+}
+
+/// The entry of a settings change, opened at `first`. Its class is the
+/// last, in `ChangeClass`'s declaration order, of its parameters' and of the
+/// pack's step it goes through when it pauses the schedules: a label for the
+/// entry, not a judgement of which is stricter, since no order of classes
+/// exists; the gate judges each parameter and the step by its own class.
+/// Its undo is a revert of the parameters, as each parameter's change
+/// says, whatever the pack's upgrade step it goes through undoes by: the
+/// version does not move, and nothing is restored.
+pub fn settings_opened(
+    settings: &Settings,
+    charter: &Charter,
+    first: &PlannedStep,
+    now: Timestamp,
+) -> ChangelogEntry {
+    let class = settings.class().max(first.class);
+    let undo = settings.undo();
+    let authority = class
+        .authority_class()
+        .and_then(|c| charter.authority.get(&c).copied())
+        .unwrap_or(Authority::Ask);
+    ChangelogEntry {
+        kind: ChangelogKind::ChangelogEntry,
+        version: Version::V1alpha1,
+        summary: format!("Change {}'s settings", settings.component.name),
+        reason: settings.component.reason.clone(),
+        class,
+        undo,
+        rule: Rule {
+            field: format!(
+                "authority.{}",
+                serde_json::to_value(class)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            ),
+            authority,
+        },
+        workloads: settings.component.workloads.clone(),
         opened_at: now,
         steps: vec![started(first, now)],
         approvals: Vec::new(),

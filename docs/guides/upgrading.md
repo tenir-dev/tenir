@@ -20,6 +20,7 @@ Each pack under `packs/` names the version it installs in `pin`. Tenir 0.8.2 pin
 | Tenir itself | `tenir` | release `v0.8.2` | |
 | Argo CD, when the cluster has no GitOps engine | `argo-cd` | release `v3.6.1` | |
 | Agent Substrate | `agent-substrate` | release `v1.0.1` | |
+| The door, for agents | `door` | release `v1.0.1` | Agent Substrate `v1.0.x` |
 | The worker pool, `tenir-workers` | `worker-pool` | release `v1.0.1` | Agent Substrate `v1.0.x` |
 | AX | `ax` | commit `28c414720e32` | Agent Substrate `v1.0.x` |
 
@@ -268,6 +269,30 @@ On a cluster that holds nothing but what `tenir install` applied, the keeper bui
 - A change under way at the upgrade goes on step by step. Its components carry `change`, so the cluster is not empty, and the keeper of this release continues it from the changelog, as the one before would have.
 - A release before this one cannot read a platform file with `build`. Its gate fails such a pull request closed, since its `tenir follows` cannot read the release the file names. So bring the gate's workflow to this release before the keeper builds an empty cluster: see the next section. A record that `tenir init` makes has it.
 - A keeper of an earlier release stops on a record with a build under way, as it stops on any record it cannot read. Let the build end before going back.
+
+## A platform with placed agents
+
+From the release that places agents, `platform/<cluster>/platform.yaml` lists them under `agents`. A platform file without agents is byte for byte what it was, and an earlier release reads it as before.
+
+- **An earlier release cannot read a platform file that lists an agent.** Its keeper stops on the record, as on any record it cannot read, and its gate fails every pull request.
+- **Tenir takes no placed agent off yet, and nobody may change the platform file by hand.** Taking an agent off comes with retiring, and the gate refuses any person's change to `platform.yaml` or to a generated file.
+- **So a roll back past this release with an agent placed needs a change that goes round the gate:** a change, merged without the gate, that takes every agent out of the platform file and its generated files, before you go back to the earlier release. With no agent placed, roll back as before.
+
+## A platform with tasks only gets a new installer image
+
+From the release that places agents, the `agent-substrate` pack pins a new image for Agent Substrate's installer, at the same Agent Substrate version, `v1.0.1`: `substrate-installer:v1.0.1@sha256:5ff289f4a6b2e3044e1c499457c06651a93204b1668898b0aaffc01b07a7b448`. A patch baked into it gives the egress gateway an init container, `merge-upstream-ca`, on every platform, with agents or without. Besides the run names below, this is the one change of this release to a tasks-only platform's files and pods.
+
+- **The generated files change by that digest.** The install Job and the access policy's Job name the new image. Nothing else of Agent Substrate's files moves. The uninstall Job, which Tenir writes only when it removes Agent Substrate, will name it too.
+- **Tenir opens no change for it alone.** The component's version and parameters are the same, so the plan has nothing to move. The files reach the record with the first change of the platform that the keeper of this release opens, since every such change writes each file that this release renders differently. When Tenir moves itself, that is the `keeper` step, a `platform-upgrade`: with the charter that `tenir init` writes, ops approve it. A later change is judged by its own class, and the files go with it with no decision of their own.
+- **When that change merges, Argo CD creates the changed Jobs again.** The install Job runs Agent Substrate's whole deploy as cluster-admin once more, and the egress gateway's pods restart once. Their init container adds the CA of Agent Substrate's `servicedns` signer to the roots they trust, so every task's egress also trusts the certificates that signer issues, the door's among them. The platform check `egress-trust` is asked only while the record has an agent.
+- **Copy the image first where the charter names a mirror.** The keeper looks in the mirror before a component's move, and this change is none, so it does not look for this image. Run `tenir copy-images` for the new release before Tenir moves, as [above](#before-an-upgrade-copy-the-images). A Job whose image the mirror lacks cannot start.
+
+## A task's run is named with two hyphens
+
+From the release that places agents, a task's plain run is `<workload>--<run id>` in Agent Substrate, where earlier releases name it `<workload>-<run id>`.
+
+- **A roll back with a run in flight can leave that run's task behind.** It does when the run's driver does not end it (a run's driver deletes its own task when it ends). Tenir of an earlier release (its run driver and its keeper) does not read the new name as a run of the workload: it neither deletes the task as an earlier run's nor sweeps it if its driver was killed. The task stays in Agent Substrate, with its reach, until someone deletes it.
+- **So let the runs in flight end before you roll back.** To find a task left behind, look in AX for a task named `<workload>--<run id>` in the team's atespace (the team's name). It is deleted through AX; this guide gives no command for it.
 
 ## The gate's workflow
 

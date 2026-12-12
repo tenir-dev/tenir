@@ -1,0 +1,6 @@
+# Growth narrows the reach of release-helper, which is placed, to its model alone: the change waits in the record, and the generated tree is left as it is.
+base: agents-placed
+author: alice
+passes: true
+expect:
+  - { change: "workload growth/release-helper changed: reach.hosts", outcome: allowed, why: "team growth: alice is the author" }

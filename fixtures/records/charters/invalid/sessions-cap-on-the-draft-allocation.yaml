@@ -1,0 +1,21 @@
+# expect: allocations.draft.sessions | only a team's allocation caps sessions
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams: { growth: [alice], support: [sam] }
+mayRun: [{ type: task, sandbox: gvisor }, { type: agent, sandbox: gvisor }]
+allocations:
+  draft: { cpu: "1", memory: 2Gi, atOnce: 1, expiresAfter: 72h, sessions: 5 }
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask

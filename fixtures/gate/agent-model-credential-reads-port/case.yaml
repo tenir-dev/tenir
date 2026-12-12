@@ -1,0 +1,7 @@
+# An agent reaches a model whose credential reads its key from PORT, which the platform sets for every agent: refused. The charter itself is valid.
+base: agents-credentials
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: workload growth/digest-bot declared, outcome: refused, why: "which the platform sets for every agent" }

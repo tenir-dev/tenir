@@ -1,0 +1,5 @@
+kind: Scenario
+version: v1alpha1
+goal: Answer a health check
+request: { path: /healthz }
+check: { answer: { status: 200 } }

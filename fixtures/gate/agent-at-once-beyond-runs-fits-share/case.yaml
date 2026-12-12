@@ -1,0 +1,7 @@
+# Thirty sessions at once is beyond growth's 24 runs at once, but sessions are not runs: they fit growth's CPU and memory beside its other workloads, so the agent is allowed.
+base: agents
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/digest-bot declared", outcome: allowed, why: "team growth: alice is the author" }

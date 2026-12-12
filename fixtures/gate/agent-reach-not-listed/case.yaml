@@ -1,0 +1,7 @@
+# A task of claims reaches release-helper, which does not list it among its callers.
+base: agents
+author: carol
+approvals: []
+passes: false
+expect:
+  - { change: workload claims/other-triage declared, outcome: refused, why: "which does not list claims/other-triage among its callers" }

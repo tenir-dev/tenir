@@ -1,0 +1,7 @@
+# Callers in claims, whose workloads the charter lets call growth's agents, and in the helpdesk namespace.
+base: agents
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/digest-bot declared", outcome: allowed, why: "team growth: alice is the author" }

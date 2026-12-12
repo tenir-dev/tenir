@@ -1,0 +1,14 @@
+# growth/release-notes reaches an agent of claims whose callers the charter does not let growth be: the agent lists it (ops), and so the caller's own change goes to ops too.
+base: agents
+author: alice
+approvals: [carol]
+passes: false
+expect:
+  - change: workload claims/triage-helper declared
+    outcome: needs
+    from: [ops]
+    why: "callers beyond what the charter lets call claims's agents: growth/release-notes"
+  - change: "workload growth/release-notes changed: reach.agents"
+    outcome: needs
+    from: [ops]
+    why: "reaches agents that the charter does not let it call: claims/triage-helper"

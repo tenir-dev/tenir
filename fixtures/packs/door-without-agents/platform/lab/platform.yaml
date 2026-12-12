@@ -1,0 +1,21 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.2.0
+components:
+  - name: agent-substrate
+    pack: agent-substrate
+    version: v1.0.1
+    parameters:
+      snapshotEndpoint: https://fsn1.your-objectstorage.com
+      snapshotBucket: acme-ate-snapshots
+      snapshotRegion: fsn1
+      routerIdentities: spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper
+      globalOwners: ""
+    reason: Tasks run in gVisor sandboxes on Agent Substrate.
+  - name: door
+    pack: door
+    version: v1.0.1
+    parameters:
+      serviceAccountIssuer: https://container.googleapis.com/v1/projects/acme/locations/europe-west1/clusters/lab
+    reason: Agents are served through the door.

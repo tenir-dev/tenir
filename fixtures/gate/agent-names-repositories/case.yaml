@@ -1,0 +1,7 @@
+# The first version checks no repository out for an agent, so an agent that names reach.repositories is refused: a reach that does nothing misleads.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/digest-bot declared", outcome: refused, why: "the first version checks no repository out for an agent" }

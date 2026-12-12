@@ -1,0 +1,7 @@
+# A task of claims reaches release-helper, which lists it among its callers.
+base: agents
+author: carol
+approvals: []
+passes: true
+expect:
+  - { change: "workload claims/nightly-triage declared", outcome: allowed, why: "team claims: carol is the author" }

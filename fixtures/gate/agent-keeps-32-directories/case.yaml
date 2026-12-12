@@ -1,0 +1,8 @@
+# An agent that keeps 32 directories has no volume left for the trust bundle: the gate refuses
+# it with the limit.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: workload growth/digest-bot declared, outcome: refused, why: "keep at most 31" }

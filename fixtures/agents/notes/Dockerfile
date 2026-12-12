@@ -1,0 +1,23 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# A sample agent that serves HTTP on port 80 and keeps notes in /data: one
+# static binary and nothing else. See the README.
+FROM golang:1.26.4-alpine@sha256:3ad57304ad93bbec8548a0437ad9e06a455660655d9af011d58b993f6f615648 AS build
+WORKDIR /src
+COPY go.mod main.go ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /notes . \
+    && mkdir /data
+
+FROM scratch
+COPY --from=build /notes /notes
+COPY --from=build --chown=10001:10001 /data /data
+
+# Tenir's inspection of an image reads these three to draft the agent's
+# settings: the port, the kept directory and the ready path, which the
+# health check's command carries.
+EXPOSE 80
+VOLUME /data
+HEALTHCHECK --interval=10s --timeout=3s --start-period=2s CMD ["/notes", "healthcheck", "/healthz"]
+
+USER 10001:10001
+ENTRYPOINT ["/notes"]

@@ -1,0 +1,10 @@
+# A pod of the billing namespace alone: the charter names the helpdesk namespace, and nothing else.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - change: workload growth/digest-bot declared
+    outcome: needs
+    from: [ops]
+    why: "callers beyond what the charter lets call growth's agents: pod:billing/web"

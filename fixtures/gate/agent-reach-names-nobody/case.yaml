@@ -1,0 +1,7 @@
+# A task reaches an agent that the record does not hold.
+base: agents
+author: carol
+approvals: []
+passes: false
+expect:
+  - { change: workload claims/nightly-triage declared, outcome: refused, why: "growth/no-such-agent, which the record does not hold" }

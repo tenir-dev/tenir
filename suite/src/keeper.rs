@@ -13,7 +13,10 @@ use anyhow::bail;
 use tenir_cluster::gitops::GitOpsEngine;
 use tenir_githost::local::LocalHost;
 use tenir_githost::{ChangeRef, Gate};
-use tenir_keeper::checks::platform::{JobState, LiveObject, PoolState, Probe, RollState, Workload};
+use tenir_keeper::checks::platform::{
+    ArgsRolled, InitState, JobState, LiveObject, PodAddress, PolicyRead, PoolState, Probe,
+    PullWait, RollState, Workload,
+};
 use tenir_keeper::checks::probe::{Canary, KubeProbe};
 use tenir_keeper::execute::Checker;
 use tenir_keeper::{GitDir, Keeper, Status};
@@ -26,6 +29,9 @@ use crate::record::publish;
 pub struct SuiteProbe<'c> {
     pub kube: KubeProbe,
     pub cluster: &'c Cluster,
+    /// Agent Substrate's API as the keeper reaches it, for the checks of a
+    /// platform with agents.
+    pub api: crate::substrate::Api,
 }
 
 impl Probe for SuiteProbe<'_> {
@@ -82,6 +88,126 @@ impl Probe for SuiteProbe<'_> {
     async fn job(&self, namespace: &str, name: &str) -> Result<Option<JobState>, String> {
         self.kube.job(namespace, name).await
     }
+    async fn endpoints(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+    ) -> Result<Vec<PodAddress>, String> {
+        self.kube.endpoints(namespace, service, port).await
+    }
+    /// A pod's address does not route outside the cluster, so the GET goes
+    /// through a port-forward to the pod: what the keeper's pod reaches from
+    /// its namespace in a cluster.
+    async fn http_at(
+        &self,
+        host: &str,
+        pod: &PodAddress,
+        path: &str,
+    ) -> Result<Result<(u16, String), String>, String> {
+        // The address names the pod alone; its namespace is the cluster's.
+        let selector = format!("metadata.name={}", pod.pod);
+        let namespace = self
+            .cluster
+            .kubectl(&[
+                "get",
+                "pods",
+                "--all-namespaces",
+                "--field-selector",
+                &selector,
+                "-o",
+                "jsonpath={.items[0].metadata.namespace}",
+            ])
+            .map_err(|e| format!("{e:#}"))?;
+        let namespace = namespace.trim();
+        if namespace.is_empty() {
+            return Ok(Err(format!("no pod {} in the cluster", pod.pod)));
+        }
+        match crate::substrate::pod_get(self.cluster, namespace, &pod.pod, pod.port, host, path)
+            .await
+        {
+            Ok(answer) => Ok(answer),
+            Err(e) => Ok(Err(format!("{e:#}"))),
+        }
+    }
+    async fn config_value(
+        &self,
+        namespace: &str,
+        name: &str,
+        key: &str,
+    ) -> Result<Option<String>, String> {
+        self.kube.config_value(namespace, name, key).await
+    }
+    async fn deployment_args(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        container: &str,
+    ) -> Result<Option<ArgsRolled>, String> {
+        self.kube
+            .deployment_args(namespace, deployment, container)
+            .await
+    }
+    /// As the keeper reads it: with the keeper's own token, through a
+    /// port-forward to the API.
+    async fn access_policy(&self, atespace: Option<&str>) -> Result<PolicyRead, String> {
+        let config = self
+            .api
+            .config(self.cluster)
+            .map_err(|e| format!("{e:#}"))?;
+        let probe = KubeProbe {
+            reader: self.kube.reader.clone(),
+            canary: Canary::new(String::new()),
+            substrate: Some(config),
+        };
+        probe.access_policy(atespace).await
+    }
+    /// As the keeper fetches them: over TLS verified by Substrate's
+    /// `servicedns` trust bundle alone, for the Service's name.
+    async fn issuer_keys(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+        path: &str,
+    ) -> Result<Result<usize, String>, String> {
+        match crate::substrate::https_get(self.cluster, namespace, service, port, path).await {
+            Ok(Ok((200, body))) => Ok(crate::substrate::key_count(&body)),
+            Ok(Ok((status, _))) => Ok(Err(format!("answered {status}"))),
+            Ok(Err(why)) => Ok(Err(why)),
+            Err(e) => Err(format!("{e:#}")),
+        }
+    }
+    async fn init_finished(
+        &self,
+        namespace: &str,
+        selector: &str,
+        container: &str,
+    ) -> Result<Vec<InitState>, String> {
+        self.kube
+            .init_finished(namespace, selector, container)
+            .await
+    }
+    async fn bundle_changed(&self, signer: &str) -> Result<Option<jiff::Timestamp>, String> {
+        self.kube.bundle_changed(signer).await
+    }
+    /// As the keeper reads them, with its own account: without these the
+    /// door's `pull-secret` passed in suite run 48775606485 saying the door's
+    /// account names no pull Secret, which it does.
+    async fn account_pull_secrets(
+        &self,
+        namespace: &str,
+        account: &str,
+    ) -> Result<Vec<String>, String> {
+        self.kube.account_pull_secrets(namespace, account).await
+    }
+    async fn pull_waits(
+        &self,
+        namespace: &str,
+        selector: Option<&str>,
+    ) -> Result<Vec<PullWait>, String> {
+        self.kube.pull_waits(namespace, selector).await
+    }
     async fn canary(&self) -> Result<Result<String, String>, String> {
         let forward = match self
             .cluster
@@ -93,6 +219,7 @@ impl Probe for SuiteProbe<'_> {
         let probe = KubeProbe {
             reader: self.kube.reader.clone(),
             canary: Canary::new(format!("http://127.0.0.1:{}", forward.port)),
+            substrate: None,
         };
         probe.canary().await
     }
@@ -337,10 +464,28 @@ where
     G: GitOpsEngine + Sync,
     C: Checker + Sync,
 {
+    drive_watched(keeper, cluster, ops, timeout, None).await
+}
+
+/// [`drive`], which also fails when the keeper's status has not changed for
+/// `stall`: a check that waits on what will not come fails in minutes, not
+/// at the overall limit. The failure names the last status.
+pub async fn drive_watched<G, C>(
+    keeper: &Keeper<LocalHost, GitDir, G, C>,
+    cluster: &Cluster,
+    ops: &str,
+    timeout: Duration,
+    stall: Option<Duration>,
+) -> anyhow::Result<Vec<String>>
+where
+    G: GitOpsEngine + Sync,
+    C: Checker + Sync,
+{
     let started = Instant::now();
     let mut opened = Vec::new();
     let mut failures = 0;
     let mut last = String::new();
+    let mut since = Instant::now();
     loop {
         let (status, pause) = tick_once(keeper, cluster, ops).await?;
         let shown = format!("{status:?}");
@@ -355,14 +500,23 @@ where
             }
             _ => {}
         }
-        if shown != last && pause {
-            println!("  {shown}");
+        if shown != last {
+            if pause {
+                println!("  {shown}");
+            }
+            since = Instant::now();
         }
         last = shown;
         if started.elapsed() > timeout {
             bail!(
                 "the keeper did not finish within {}s; last: {last}",
                 timeout.as_secs()
+            );
+        }
+        if let Some(stall) = stall.filter(|s| since.elapsed() > *s) {
+            bail!(
+                "the keeper's status has not changed for {}s (the limit of one status); last: {last}",
+                stall.as_secs()
             );
         }
         if pause {

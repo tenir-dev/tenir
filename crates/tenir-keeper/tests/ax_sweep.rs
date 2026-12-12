@@ -71,7 +71,9 @@ async fn a_killed_run_s_task_goes_and_nothing_else() {
     let ax = Tasks(Mutex::new(
         [
             ("growth", "release-notes-20261121t070003-7f3a"),
+            ("growth", "release-notes--20261121t080003-7f3b"),
             ("growth", "release-notes-sab12cd-20261121t070003-7f3a"),
+            ("growth", "release-notes-sab12cd--20261121t080003-7f3b"),
             ("growth", "triage-20261121t070003-0001"),
             ("growth", "release-notes"),
             ("claims", "release-notes-20261121t070003-0002"),
@@ -83,7 +85,11 @@ async fn a_killed_run_s_task_goes_and_nothing_else() {
     let swept = sweep(&ax, &idle).await;
     assert_eq!(
         swept.deleted,
-        ["task growth/release-notes-20261121t070003-7f3a"]
+        [
+            "task growth/release-notes-20261121t070003-7f3a",
+            "task growth/release-notes--20261121t080003-7f3b",
+        ],
+        "a run's task under the old name and under the new one"
     );
     let left: Vec<String> =
         ax.0.lock()
@@ -95,6 +101,7 @@ async fn a_killed_run_s_task_goes_and_nothing_else() {
         left,
         [
             "growth/release-notes-sab12cd-20261121t070003-7f3a",
+            "growth/release-notes-sab12cd--20261121t080003-7f3b",
             "growth/triage-20261121t070003-0001",
             "growth/release-notes",
             "claims/release-notes-20261121t070003-0002",

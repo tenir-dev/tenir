@@ -1,0 +1,14 @@
+# A settings change's marker at Agent Substrate's version, at its upgrade
+# step `backup`, written by hand into a pull request of Tenir's. The record
+# reads it, but only the worker pool's settings change stays at its version:
+# merged, it would run Agent Substrate's upgrade Jobs up to that step in
+# place. The gate refuses it.
+base: built
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "a change of agent-substrate stays at its version: only the worker pool's settings change does"
+expect:
+  - { change: component lab/agent-substrate at step backup of its upgrade, outcome: needs, from: [ops], class: platform-upgrade }
+  - { change: changelog lab/settings-agent-substrate-0123456789abcdef added, outcome: allowed }

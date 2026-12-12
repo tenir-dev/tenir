@@ -1,0 +1,11 @@
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agents/release-notes@sha256:9f2c1b7e4a3d5f6081726354a5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e
+run: { schedule: "0 7 * * 1-5", finishWithin: 10m }
+reach:
+  model: growth-openai
+  hosts: [api.github.com]
+pass: 4 of 5
+allocation: { cpu: "1", memory: 2Gi, atOnce: 1 }

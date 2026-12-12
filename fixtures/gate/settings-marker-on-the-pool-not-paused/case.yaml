@@ -1,0 +1,19 @@
+# The worker pool's settings change marker in a shape the keeper does not
+# write: at the pool's step `pool` and its own version, but with the
+# schedules running. The record refuses it, as it refused any marker at the
+# version it is at before settings changes: only a settings change that
+# pauses the schedules stays there. The head's platform does not read, so
+# the gate sees it gone, and its generated files with no source.
+base: built
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "a settings change stays at the component's version only with the schedules paused"
+  - "no source renders it"
+expect:
+  - { change: changelog lab/settings-tenir-workers-0123456789abcdef added, outcome: allowed }
+  - { change: platform lab removed, outcome: needs, from: [ops] }
+  - { change: component lab/agent-substrate removed, outcome: needs, from: [ops] }
+  - { change: component lab/ax removed, outcome: needs, from: [ops] }
+  - { change: component lab/tenir-workers removed, outcome: needs, from: [ops] }

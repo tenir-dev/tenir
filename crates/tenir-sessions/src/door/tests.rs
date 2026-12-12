@@ -1,0 +1,1758 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The door's server against the in-process stand-in of Substrate, asked
+//! over TLS by a gRPC client that plays the door: each question shaped as
+//! the real Envoy sent them in CI's job `door` (run 48453478396,
+//! `driver-growth/checks.jsonl`): the route in the context, the request's
+//! headers, and the verified claims under `pod_claims` or `actor_claims` in
+//! the JWT filter's metadata.
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use prost_types::value::Kind as ValueKind;
+use prost_types::{Struct, Value};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, SanType, string::Ia5String,
+};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use tenir_record::agent::DriverFile;
+use tenir_substrate::control::Control;
+use tenir_substrate::fake::{Fake, Serving};
+use tokio::net::{TcpListener, TcpStream};
+use tonic::Code;
+use tonic::transport::{Channel, Endpoint, Uri};
+
+use super::envoy::access_log::access_log_service_client::AccessLogServiceClient;
+use super::envoy::authorization::authorization_client::AuthorizationClient;
+use super::envoy::health::health_client::HealthClient;
+use super::envoy::*;
+use super::tls::{Tls, TlsFiles};
+use super::*;
+use crate::driver::tests::{control_config, driver_of, notes, notes_file};
+use crate::leader::memory::{Memory, MemoryLease};
+use crate::leader::{Leadership, Timing};
+use crate::testing::read;
+
+const DOOR: &str = "spiffe://cluster.local/ns/tenir-door/sa/door";
+const HOST: &str = "session-driver.tenir-runs-growth.svc";
+/// A listed pod, `pod:support/helpdesk`, and a listed task's run,
+/// `support/nightly-triage`.
+const LISTED_POD: &str = "system:serviceaccount:support:helpdesk";
+const LISTED_ACTOR: &str = "actor/support/nightly-triage--20261210t101500-1a2b";
+/// A pod the agent does not list, as in CI's job.
+const UNLISTED_POD: &str = "system:serviceaccount:helpdesk:portal";
+
+/// A CA, and the certificates it signs: the driver's for its Service's
+/// name, the door's for its identity, and one for another identity; and a
+/// certificate for the door's identity from another CA.
+struct Pki {
+    ca: String,
+    bundle: String,
+    door: (Vec<CertificateDer<'static>>, Vec<u8>),
+    other_identity: (Vec<CertificateDer<'static>>, Vec<u8>),
+    other_ca: (Vec<CertificateDer<'static>>, Vec<u8>),
+}
+
+fn authority() -> CertifiedIssuer<'static, KeyPair> {
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
+}
+
+fn client_of(
+    authority: &CertifiedIssuer<'static, KeyPair>,
+    uri: &str,
+) -> (Vec<CertificateDer<'static>>, Vec<u8>) {
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.subject_alt_names = vec![SanType::URI(Ia5String::try_from(uri).unwrap())];
+    let cert = params.signed_by(&key, authority).unwrap();
+    (vec![cert.der().clone()], key.serialize_der())
+}
+
+fn pki() -> Pki {
+    let ca = authority();
+    let key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec![HOST.to_owned()])
+        .unwrap()
+        .signed_by(&key, &ca)
+        .unwrap();
+    let elsewhere = authority();
+    Pki {
+        ca: ca.as_ref().pem(),
+        bundle: format!("{}{}", key.serialize_pem(), leaf.pem()),
+        door: client_of(&ca, DOOR),
+        other_identity: client_of(&ca, "spiffe://cluster.local/ns/tenir-door/sa/other"),
+        other_ca: client_of(&elsewhere, DOOR),
+    }
+}
+
+/// The driver of team `growth`, holding the lease, serving `notes` behind
+/// the door's server on a local port.
+struct Rig {
+    fake: Fake,
+    lease: Memory,
+    control: Control,
+    driver: Arc<Driver<MemoryLease>>,
+    door: Door<MemoryLease>,
+    pki: Pki,
+    address: SocketAddr,
+    dir: tempfile::TempDir,
+    tls: Arc<Tls>,
+    _serving: Serving,
+}
+
+async fn serve(door: Door<MemoryLease>, tls: Arc<Tls>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(door.serve(listener, tls, std::future::pending()));
+    address
+}
+
+async fn rig_with(file: DriverFile) -> Rig {
+    let fake = Fake::new();
+    fake.add_worker("w1", tenir_substrate::control::ate::WorkerState::Active);
+    let serving = fake.serve().await;
+    let control = Control::connect(&control_config(&serving.uri))
+        .await
+        .unwrap();
+    let lease = Memory::new();
+    let driver = Arc::new(driver_of(&control, &lease, "driver-a").await);
+    let door = Door::new(driver.clone(), Arc::new(Fixed::of([file])));
+    let pki = pki();
+    let dir = tempfile::tempdir().unwrap();
+    let files = TlsFiles {
+        bundle: dir.path().join("credential-bundle.pem"),
+        client_ca: dir.path().join("trust-bundle.pem"),
+        client_identity: DOOR.to_owned(),
+    };
+    std::fs::write(&files.bundle, &pki.bundle).unwrap();
+    std::fs::write(&files.client_ca, &pki.ca).unwrap();
+    let tls = Arc::new(Tls::new(files));
+    assert!(tls.reload().unwrap());
+    let address = serve(door.clone(), tls.clone()).await;
+    Rig {
+        fake,
+        lease,
+        control,
+        driver,
+        door,
+        pki,
+        address,
+        dir,
+        tls,
+        _serving: serving,
+    }
+}
+
+async fn rig() -> Rig {
+    rig_with(notes()).await
+}
+
+/// A channel to the server over TLS, verifying it by the Service's name, as
+/// the door does, with `client` as the client's certificate.
+async fn channel_to(
+    address: SocketAddr,
+    ca: &str,
+    client: Option<&(Vec<CertificateDer<'static>>, Vec<u8>)>,
+) -> Result<Channel, tonic::transport::Error> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(ca.as_bytes()) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let builder = rustls::ClientConfig::builder_with_provider(tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots);
+    let mut config = match client {
+        Some((chain, key)) => builder
+            .with_client_auth_cert(
+                chain.clone(),
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.clone())),
+            )
+            .unwrap(),
+        None => builder.with_no_client_auth(),
+    };
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    Endpoint::from_static("http://session-driver.tenir-runs-growth.svc")
+        .connect_with_connector(tower::service_fn(move |_: Uri| {
+            let connector = connector.clone();
+            async move {
+                let tcp = TcpStream::connect(address).await?;
+                let tls = connector
+                    .connect(ServerName::try_from(HOST).unwrap(), tcp)
+                    .await?;
+                Ok::<_, io::Error>(hyper_util::rt::TokioIo::new(tls))
+            }
+        }))
+        .await
+}
+
+impl Rig {
+    async fn channel(&self) -> Channel {
+        channel_to(self.address, &self.pki.ca, Some(&self.pki.door))
+            .await
+            .unwrap()
+    }
+
+    async fn ask(&self, question: CheckRequest) -> CheckResponse {
+        AuthorizationClient::new(self.channel().await)
+            .check(question)
+            .await
+            .unwrap()
+            .into_inner()
+    }
+
+    async fn health(&self) -> Result<i32, tonic::Status> {
+        HealthClient::new(self.channel().await)
+            .check(HealthCheckRequest {
+                service: DRIVER_HEALTH_SERVICE.to_owned(),
+            })
+            .await
+            .map(|r| r.into_inner().status)
+    }
+
+    fn actor_of(&self, question: &CheckRequest) -> String {
+        let http = question
+            .attributes
+            .as_ref()
+            .unwrap()
+            .request
+            .as_ref()
+            .unwrap()
+            .http
+            .as_ref()
+            .unwrap();
+        let file = notes();
+        let caller = caller_of(question);
+        let ask = Ask {
+            caller: &caller,
+            route: &Route::Serving,
+            session: http.headers.get(SESSION_HEADER).map(String::as_str),
+            tenant: None,
+        };
+        self.driver.admit(&file, &ask).unwrap().actor
+    }
+}
+
+/// The caller a question's claims name, read as the server reads them.
+fn caller_of(question: &CheckRequest) -> VerifiedCaller {
+    let claims = question
+        .attributes
+        .as_ref()
+        .unwrap()
+        .metadata_context
+        .as_ref()
+        .unwrap();
+    let claims = claims.filter_metadata.get(CLAIMS_NAMESPACE);
+    VerifiedCaller::from_door(DoorClaims {
+        pod: token_of(claims, Issuer::ApiServer).unwrap(),
+        actor: token_of(claims, Issuer::Substrate).unwrap(),
+    })
+    .unwrap()
+}
+
+fn string(s: &str) -> Value {
+    Value {
+        kind: Some(ValueKind::StringValue(s.to_owned())),
+    }
+}
+
+fn number(n: f64) -> Value {
+    Value {
+        kind: Some(ValueKind::NumberValue(n)),
+    }
+}
+
+fn object(fields: &[(&str, Value)]) -> Value {
+    Value {
+        kind: Some(ValueKind::StructValue(Struct {
+            fields: fields
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect(),
+        })),
+    }
+}
+
+/// When the tests' tokens were issued.
+const ISSUED: f64 = 1_796_949_610.0;
+
+/// A projected token's binding, as the API server writes it: namespace,
+/// node, pod and service account.
+fn bound_to_a_pod() -> Value {
+    let named = |name: &str, uid: &str| object(&[("name", string(name)), ("uid", string(uid))]);
+    object(&[
+        ("namespace", string("support")),
+        (
+            "node",
+            named("node-1", "646e7c5e-32d6-4d42-9dbd-e504e6cbe6b1"),
+        ),
+        (
+            "pod",
+            named("helpdesk-7d9f", "5e0bd49b-f040-43b0-99b7-22765a53f7f3"),
+        ),
+        (
+            "serviceaccount",
+            named("helpdesk", "14ee3fa4-a7e2-420f-9f9a-dbc4507c3798"),
+        ),
+    ])
+}
+
+/// The claims a token of `issuer` with subject `sub` gives, as the door's
+/// JWT filter hands them over, its numbers as doubles: `sub` absent when
+/// `None`; a pod's projected by the kubelet by default (one hour, bound to
+/// its pod), an actor's as the gateway mints it for Tenir's rule (900 s).
+fn claims(sub: Option<&str>, issuer: &str) -> Value {
+    let pod = !issuer.contains("ate-system");
+    let mut fields = vec![
+        ("iss", string(issuer)),
+        (
+            "aud",
+            Value {
+                kind: Some(ValueKind::ListValue(prost_types::ListValue {
+                    values: vec![string("https://agents.tenir-door.svc")],
+                })),
+            },
+        ),
+        ("iat", number(ISSUED)),
+        ("nbf", number(if pod { ISSUED } else { ISSUED - 300.0 })),
+        ("exp", number(ISSUED + if pod { 3600.0 } else { 900.0 })),
+    ];
+    if pod {
+        fields.push(("kubernetes.io", bound_to_a_pod()));
+    }
+    if let Some(sub) = sub {
+        fields.push(("sub", string(sub)));
+    }
+    object(&fields)
+}
+
+/// [`claims`] of a pod's token, with `change` made to its fields.
+fn pod_claims_with(change: impl FnOnce(&mut Struct)) -> Value {
+    let mut value = claims(
+        Some(LISTED_POD),
+        "https://kubernetes.default.svc.cluster.local",
+    );
+    let Some(ValueKind::StructValue(fields)) = &mut value.kind else {
+        unreachable!()
+    };
+    change(fields);
+    value
+}
+
+/// Which claims the door hands over.
+enum Claims<'a> {
+    Pod(&'a str),
+    Actor(&'a str),
+    Both,
+    Neither,
+    PodWithoutSub,
+    /// These claims of a pod's token.
+    PodToken(Value),
+}
+
+/// A question as the door asks it, for `path` on `route`, with `headers`.
+fn question(route: &str, path: &str, who: Claims<'_>, headers: &[(&str, &str)]) -> CheckRequest {
+    let mut keys = std::collections::BTreeMap::new();
+    let pod_issuer = "https://kubernetes.default.svc.cluster.local";
+    let actor_issuer = "https://idp.ate-system.svc";
+    match who {
+        Claims::Pod(sub) => {
+            keys.insert(POD_CLAIMS_KEY.to_owned(), claims(Some(sub), pod_issuer));
+        }
+        Claims::Actor(sub) => {
+            keys.insert(ACTOR_CLAIMS_KEY.to_owned(), claims(Some(sub), actor_issuer));
+        }
+        Claims::Both => {
+            keys.insert(
+                POD_CLAIMS_KEY.to_owned(),
+                claims(Some(LISTED_POD), pod_issuer),
+            );
+            keys.insert(
+                ACTOR_CLAIMS_KEY.to_owned(),
+                claims(Some(LISTED_ACTOR), actor_issuer),
+            );
+        }
+        Claims::Neither => {}
+        Claims::PodWithoutSub => {
+            keys.insert(POD_CLAIMS_KEY.to_owned(), claims(None, pod_issuer));
+        }
+        Claims::PodToken(value) => {
+            keys.insert(POD_CLAIMS_KEY.to_owned(), value);
+        }
+    }
+    let mut all = std::collections::HashMap::from([
+        (":authority".to_owned(), "127.0.0.1:8443".to_owned()),
+        (":method".to_owned(), "GET".to_owned()),
+        (":path".to_owned(), path.to_owned()),
+        (":scheme".to_owned(), "https".to_owned()),
+        ("x-forwarded-proto".to_owned(), "https".to_owned()),
+        (
+            "x-request-id".to_owned(),
+            format!("{}", REQUEST_IDS.fetch_add(1, Ordering::Relaxed)),
+        ),
+    ]);
+    for (k, v) in headers {
+        all.insert((*k).to_owned(), (*v).to_owned());
+    }
+    CheckRequest {
+        attributes: Some(AttributeContext {
+            request: Some(super::envoy::Request {
+                http: Some(HttpRequest {
+                    id: String::new(),
+                    method: "GET".to_owned(),
+                    headers: all,
+                    path: path.to_owned(),
+                }),
+            }),
+            context_extensions: std::collections::HashMap::from([(
+                ROUTE_CONTEXT.to_owned(),
+                route.to_owned(),
+            )]),
+            metadata_context: Some(Metadata {
+                filter_metadata: std::collections::HashMap::from([(
+                    CLAIMS_NAMESPACE.to_owned(),
+                    Struct { fields: keys },
+                )]),
+            }),
+        }),
+    }
+}
+
+static REQUEST_IDS: AtomicU64 = AtomicU64::new(1);
+const POD_CLAIMS_KEY: &str = crate::caller::POD_CLAIMS;
+const ACTOR_CLAIMS_KEY: &str = crate::caller::ACTOR_CLAIMS;
+
+/// `notes` on its serving route, for a listed pod, in session `s1`.
+fn serving(path_rest: &str, who: Claims<'_>, session: Option<&str>) -> CheckRequest {
+    let headers: Vec<(&str, &str)> = session
+        .map(|s| vec![(SESSION_HEADER, s)])
+        .unwrap_or_default();
+    question(
+        "growth/notes",
+        &format!("/growth/notes/{path_rest}"),
+        who,
+        &headers,
+    )
+}
+
+/// The target an allowed answer sets, and nothing else: `None` for a
+/// refusal.
+fn target(response: &CheckResponse) -> Option<String> {
+    match &response.http_response {
+        Some(HttpResponse::OkResponse(ok)) => {
+            assert_eq!(response.status.as_ref().unwrap().code, RPC_OK);
+            assert_eq!(ok.headers.len(), 1, "an allowed answer sets one header");
+            let h = ok.headers[0].header.as_ref().unwrap();
+            assert_eq!(h.key, TARGET_HEADER);
+            assert_eq!(ok.headers[0].append_action, OVERWRITE_IF_EXISTS_OR_ADD);
+            Some(h.value.clone())
+        }
+        _ => None,
+    }
+}
+
+/// A refusal's status, body and `Retry-After`.
+fn refusal(response: &CheckResponse) -> (i32, String, Option<String>) {
+    match &response.http_response {
+        Some(HttpResponse::DeniedResponse(denied)) => {
+            assert_ne!(response.status.as_ref().unwrap().code, RPC_OK);
+            let header = |name: &str| {
+                denied
+                    .headers
+                    .iter()
+                    .filter_map(|h| h.header.as_ref())
+                    .find(|h| h.key == name)
+                    .map(|h| h.value.clone())
+            };
+            assert!(
+                denied
+                    .headers
+                    .iter()
+                    .filter_map(|h| h.header.as_ref())
+                    .all(|h| h.key == "content-type" || h.key == "retry-after"),
+                "a refusal sets no other header: {:?}",
+                denied.headers
+            );
+            assert!(header(TARGET_HEADER).is_none());
+            (
+                denied.status.as_ref().unwrap().code,
+                denied.body.clone(),
+                header("retry-after"),
+            )
+        }
+        other => panic!("not a refusal: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_listed_caller_s_session_is_opened_once_and_named_in_the_one_header() {
+    let r = rig().await;
+    let q = serving("whoami", Claims::Pod(LISTED_POD), Some("s1"));
+    let actor = r.actor_of(&q);
+    let first = r.ask(q.clone()).await;
+    assert_eq!(target(&first), Some(format!("growth/{actor}")));
+    let second = r
+        .ask(serving("whoami", Claims::Pod(LISTED_POD), Some("s1")))
+        .await;
+    assert_eq!(target(&second), Some(format!("growth/{actor}")));
+    assert_eq!(r.fake.count("CreateActor"), 1);
+    // A second listed caller with the same session name has its own.
+    let other = r
+        .ask(serving("whoami", Claims::Actor(LISTED_ACTOR), Some("s1")))
+        .await;
+    let other = target(&other).unwrap();
+    assert_ne!(other, format!("growth/{actor}"));
+    assert!(other.starts_with("growth/notes--"), "{other}");
+    assert_eq!(r.fake.count("CreateActor"), 2);
+}
+
+#[tokio::test]
+async fn a_known_session_is_answered_with_no_call_to_substrate() {
+    let r = rig().await;
+    let q = serving("whoami", Claims::Pod(LISTED_POD), Some("s1"));
+    let actor = r.actor_of(&q);
+    assert!(target(&r.ask(q).await).is_some());
+    assert!(r.door.knows(&actor));
+    r.fake.forget_calls();
+    for _ in 0..3 {
+        let again = r
+            .ask(serving("whoami", Claims::Pod(LISTED_POD), Some("s1")))
+            .await;
+        assert_eq!(target(&again), Some(format!("growth/{actor}")));
+    }
+    assert_eq!(r.fake.calls(), Vec::<String>::new(), "no call to Substrate");
+    assert!(r.door.stats().from_memory >= 3);
+}
+
+#[tokio::test]
+async fn a_session_that_exists_but_is_not_known_is_found_and_kept() {
+    let r = rig().await;
+    let q = serving("whoami", Claims::Pod(LISTED_POD), Some("s1"));
+    // Opened by the driver alone, as by another replica before a handover.
+    let caller = caller_of(&q);
+    let file = notes();
+    let ask = Ask {
+        caller: &caller,
+        route: &Route::Serving,
+        session: Some("s1"),
+        tenant: None,
+    };
+    r.driver.open_session(&file, &ask).await.unwrap();
+    r.fake.forget_calls();
+    assert!(target(&r.ask(q).await).is_some());
+    assert_eq!(r.fake.count("CreateActor"), 0);
+    assert_eq!(r.fake.count("GetActor"), 1);
+    assert_eq!(r.fake.count("GetActorEgressPolicy"), 1);
+}
+
+#[tokio::test]
+async fn ten_questions_for_one_new_session_make_one_actor() {
+    let r = rig().await;
+    r.fake.delay("CreateActor", Duration::from_millis(300));
+    let channel = r.channel().await;
+    let asks = (0..10).map(|_| {
+        let mut client = AuthorizationClient::new(channel.clone());
+        async move {
+            client
+                .check(serving("whoami", Claims::Pod(LISTED_POD), Some("burst")))
+                .await
+                .unwrap()
+                .into_inner()
+        }
+    });
+    let answers = futures::future::join_all(asks).await;
+    let targets: std::collections::BTreeSet<_> =
+        answers.iter().map(|a| target(a).unwrap()).collect();
+    assert_eq!(targets.len(), 1, "{targets:?}");
+    assert_eq!(r.fake.count("CreateActor"), 1);
+    assert_eq!(r.door.opening(), 0, "the open's lock is kept after it");
+}
+
+#[tokio::test]
+async fn an_open_goes_on_after_envoy_gives_up_and_the_retry_finds_it() {
+    let r = rig().await;
+    r.fake.delay("CreateActor", Duration::from_millis(800));
+    let q = serving("whoami", Claims::Pod(LISTED_POD), Some("slow"));
+    let actor = r.actor_of(&q);
+    // Envoy's filter sends its timeout as grpc-timeout, and gives up then.
+    let mut asked = tonic::Request::new(q);
+    asked.set_timeout(Duration::from_millis(200));
+    let gave_up = AuthorizationClient::new(r.channel().await)
+        .check(asked)
+        .await;
+    assert!(gave_up.is_err(), "{gave_up:?}");
+    // The open goes on, and the session is kept when it ends.
+    for _ in 0..50 {
+        if r.door.knows(&actor) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        r.door.knows(&actor),
+        "the open did not finish after the handler was dropped"
+    );
+    r.fake.forget_calls();
+    let retry = r
+        .ask(serving("whoami", Claims::Pod(LISTED_POD), Some("slow")))
+        .await;
+    assert_eq!(target(&retry), Some(format!("growth/{actor}")));
+    assert_eq!(r.fake.calls(), Vec::<String>::new());
+    assert_eq!(r.door.stats().opened, 1);
+}
+
+#[tokio::test]
+async fn each_typed_refusal_has_its_status_and_no_target() {
+    let mut full = notes_file();
+    full.settings.sessions.max = 1;
+    let r = rig_with(read(&full)).await;
+    // Not listed: 403.
+    let (status, body, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(UNLISTED_POD), Some("s1")))
+            .await,
+    );
+    assert_eq!((status, retry.as_deref()), (403, None));
+    assert!(body.contains("is not among the callers of notes"), "{body}");
+    // No session: 400.
+    let (status, body, _) = refusal(&r.ask(serving("x", Claims::Pod(LISTED_POD), None)).await);
+    assert_eq!(status, 400);
+    assert!(body.contains("Tenir-Session"), "{body}");
+    // A tenant to a per-session agent: 400.
+    let q = question(
+        "growth/notes",
+        "/growth/notes/x",
+        Claims::Pod(LISTED_POD),
+        &[(SESSION_HEADER, "s1"), (TENANT_HEADER, "acme")],
+    );
+    assert_eq!(refusal(&r.ask(q).await).0, 400);
+    // A bad session name: 400.
+    assert_eq!(
+        refusal(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("a b")))
+                .await
+        )
+        .0,
+        400
+    );
+    // sessions.max: 429, with no Retry-After.
+    assert!(
+        target(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+                .await
+        )
+        .is_some()
+    );
+    let (status, body, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
+            .await,
+    );
+    assert_eq!((status, retry), (429, None));
+    assert!(body.contains("sessions"), "{body}");
+    // A version the file does not hold, on the candidate route: 404.
+    let scenario = "system:serviceaccount:tenir-runs-growth:tenir-scenario";
+    let q = question(
+        "growth/notes/_candidate",
+        "/growth/notes/_candidate/v9/x",
+        Claims::Pod(scenario),
+        &[(SESSION_HEADER, "p")],
+    );
+    assert_eq!(refusal(&r.ask(q).await).0, 404);
+    // The candidate route, for anyone else: 403.
+    let q = question(
+        "growth/notes/_candidate",
+        "/growth/notes/_candidate/v2/x",
+        Claims::Pod(LISTED_POD),
+        &[(SESSION_HEADER, "p")],
+    );
+    assert_eq!(refusal(&r.ask(q).await).0, 403);
+    // Substrate unreachable: 503, with Retry-After.
+    r.fake.fail("GetActor", Code::Unavailable, "down", 10);
+    let (status, _, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("three")))
+            .await,
+    );
+    assert_eq!((status, retry.as_deref()), (503, Some("2")));
+    r.fake.take_refusals();
+}
+
+#[tokio::test]
+async fn a_version_that_cannot_be_used_is_503_without_retry_after_and_a_retiring_agent_404() {
+    let mut file = notes_file();
+    file.templates[0].template.metadata.atespace = "claims".to_owned();
+    let r = rig_with(read(&file)).await;
+    let (status, _, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("s1")))
+            .await,
+    );
+    assert_eq!((status, retry), (503, None));
+    let mut retiring = notes_file();
+    retiring.retire = true;
+    let r = rig_with(read(&retiring)).await;
+    assert_eq!(
+        refusal(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("s1")))
+                .await
+        )
+        .0,
+        404
+    );
+}
+
+#[tokio::test]
+async fn the_caller_comes_from_exactly_one_issuer_s_claims_with_a_subject() {
+    let r = rig().await;
+    for (who, words) in [
+        (Claims::Both, "both issuers"),
+        (Claims::Neither, "no issuer"),
+        (Claims::PodWithoutSub, "no subject"),
+    ] {
+        let (status, body, _) = refusal(&r.ask(serving("x", who, Some("s1"))).await);
+        assert_eq!(status, 403, "{body}");
+        assert!(body.contains(words), "{body}");
+    }
+    // An actor token's subject that names no workload's actor.
+    let (status, _, _) = refusal(
+        &r.ask(serving(
+            "x",
+            Claims::Actor("actor/support/nightly"),
+            Some("s1"),
+        ))
+        .await,
+    );
+    assert_eq!(status, 403);
+    // A header that names a caller is never read for identity.
+    let q = question(
+        "growth/notes",
+        "/growth/notes/x",
+        Claims::Pod(UNLISTED_POD),
+        &[
+            (SESSION_HEADER, "s1"),
+            ("authorization", "Bearer x"),
+            ("x-tenir-caller", "pod:support/helpdesk"),
+        ],
+    );
+    assert_eq!(refusal(&r.ask(q).await).0, 403);
+    assert_eq!(r.fake.count("CreateActor"), 0);
+}
+
+#[tokio::test]
+async fn a_route_of_another_team_or_an_agent_not_held_is_refused() {
+    let r = rig().await;
+    let q = question(
+        "claims/notes",
+        "/claims/notes/x",
+        Claims::Pod(LISTED_POD),
+        &[(SESSION_HEADER, "s1")],
+    );
+    let (status, body, _) = refusal(&r.ask(q).await);
+    assert_eq!(status, 403);
+    assert!(body.contains("claims's"), "{body}");
+    let q = question(
+        "growth/other",
+        "/growth/other/x",
+        Claims::Pod(LISTED_POD),
+        &[(SESSION_HEADER, "s1")],
+    );
+    assert_eq!(refusal(&r.ask(q).await).0, 404);
+    // No route in the context, or a path that is not under it.
+    let q = question(
+        "",
+        "/growth/notes/x",
+        Claims::Pod(LISTED_POD),
+        &[(SESSION_HEADER, "s1")],
+    );
+    assert_eq!(refusal(&r.ask(q).await).0, 403);
+    let q = question(
+        "growth/notes",
+        "/growth/other/x",
+        Claims::Pod(LISTED_POD),
+        &[(SESSION_HEADER, "s1")],
+    );
+    assert_eq!(refusal(&r.ask(q).await).0, 403);
+    assert_eq!(r.fake.count("CreateActor"), 0);
+}
+
+#[tokio::test]
+async fn the_driver_s_own_paths_are_refused_as_not_built_and_get_no_target() {
+    let r = rig().await;
+    for path in [
+        "_tenir/session",
+        "_tenir",
+        "_TeNiR/suspend",
+        "%5Ftenir/session",
+        "%5ftEnIr",
+        "_t%65nir/x",
+    ] {
+        let (status, body, _) = refusal(
+            &r.ask(serving(path, Claims::Pod(LISTED_POD), Some("s1")))
+                .await,
+        );
+        assert_eq!(status, 501, "{path}: {body}");
+        assert!(body.contains("_tenir/"), "{body}");
+    }
+    // On the candidate route too.
+    let scenario = "system:serviceaccount:tenir-runs-growth:tenir-scenario";
+    let q = question(
+        "growth/notes/_candidate",
+        "/growth/notes/_candidate/v2/_tenir/session",
+        Claims::Pod(scenario),
+        &[(SESSION_HEADER, "p")],
+    );
+    assert_eq!(refusal(&r.ask(q).await).0, 501);
+    // `_tenirx` is the agent's own path.
+    assert!(
+        target(
+            &r.ask(serving("_tenirx", Claims::Pod(LISTED_POD), Some("s1")))
+                .await
+        )
+        .is_some()
+    );
+    assert!(is_reserved("_TENIR") && is_reserved("%5F%54enir") && !is_reserved("_tenirx"));
+}
+
+#[tokio::test]
+async fn the_candidate_route_opens_a_session_on_its_version_for_the_scenario_account() {
+    let r = rig().await;
+    let scenario = "system:serviceaccount:tenir-runs-growth:tenir-scenario";
+    let q = question(
+        "growth/notes/_candidate",
+        "/growth/notes/_candidate/v2/whoami",
+        Claims::Pod(scenario),
+        &[(SESSION_HEADER, "p")],
+    );
+    let to = target(&r.ask(q).await).unwrap();
+    assert!(to.starts_with("growth/notes--p"), "{to}");
+}
+
+#[tokio::test]
+async fn a_replica_that_does_not_act_refuses_every_question() {
+    let r = rig().await;
+    // The standby: another replica holds the lease.
+    let timing = Timing::default();
+    let standby = Arc::new(Leadership::new(
+        r.lease.holder("driver-b", timing.duration),
+        timing,
+    ));
+    standby.renew().await.unwrap();
+    let b = Arc::new(Driver::new(
+        r.control.clone(),
+        &Name::new("growth").unwrap(),
+        standby,
+    ));
+    let door_b = Door::new(b, Arc::new(Fixed::of([notes()])));
+    let address = serve(door_b.clone(), r.tls.clone()).await;
+    let channel = channel_to(address, &r.pki.ca, Some(&r.pki.door))
+        .await
+        .unwrap();
+    let answer = AuthorizationClient::new(channel.clone())
+        .check(serving("x", Claims::Pod(LISTED_POD), Some("s1")))
+        .await
+        .unwrap()
+        .into_inner();
+    let (status, body, retry) = refusal(&answer);
+    assert_eq!((status, retry.as_deref()), (503, Some("2")));
+    assert!(body.contains("does not lead"), "{body}");
+    let health = HealthClient::new(channel)
+        .check(HealthCheckRequest {
+            service: DRIVER_HEALTH_SERVICE.to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(health.status, NOT_SERVING);
+    // The leader that stops acting refuses from then on, a known session's
+    // question too.
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("s1"));
+    assert!(target(&r.ask(q).await).is_some());
+    r.driver.leadership().stop();
+    let (status, _, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("s1")))
+            .await,
+    );
+    assert_eq!((status, retry.as_deref()), (503, Some("2")));
+}
+
+/// S39 e: a replica that stops acting while a question waits on Substrate
+/// refuses it, and does not count it in flight.
+#[tokio::test]
+async fn a_replica_that_stops_acting_during_an_open_refuses_the_question() {
+    let r = rig().await;
+    r.fake.delay("CreateActor", Duration::from_millis(600));
+    let asking = tokio::spawn({
+        let mut client = AuthorizationClient::new(r.channel().await);
+        async move {
+            client
+                .check(serving("x", Claims::Pod(LISTED_POD), Some("late")))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    r.driver.leadership().stop();
+    let answer = asking.await.unwrap().unwrap().into_inner();
+    assert_eq!(target(&answer), None);
+    let (status, _, retry) = refusal(&answer);
+    assert_eq!((status, retry.as_deref()), (503, Some("2")));
+    assert_eq!(r.door.stats().allowed, 0);
+    assert_eq!(r.door.stats().in_flight, 0);
+}
+
+/// S41 e: the second look at the lease, after a wait, is what refuses. The
+/// session exists and is not in memory, so the question finds it, and a
+/// find is a read: it answers whole whether the replica acts or not. The
+/// replica stops during the find, and only the look after it can refuse.
+#[tokio::test]
+async fn a_replica_that_stops_acting_during_a_find_refuses_the_question() {
+    let r = rig().await;
+    let q = serving("whoami", Claims::Pod(LISTED_POD), Some("found"));
+    // Opened by the driver alone, as by another replica before a handover.
+    let caller = caller_of(&q);
+    let file = notes();
+    let ask = Ask {
+        caller: &caller,
+        route: &Route::Serving,
+        session: Some("found"),
+        tenant: None,
+    };
+    r.driver.open_session(&file, &ask).await.unwrap();
+    r.fake.forget_calls();
+    r.fake.delay("GetActor", Duration::from_millis(600));
+    let asking = tokio::spawn({
+        let mut client = AuthorizationClient::new(r.channel().await);
+        async move { client.check(q).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    r.driver.leadership().stop();
+    let answer = asking.await.unwrap().unwrap().into_inner();
+    assert_eq!(r.fake.count("CreateActor"), 0, "found, not opened");
+    assert_eq!(r.fake.count("GetActor"), 1, "the find ran");
+    assert_eq!(target(&answer), None);
+    let (status, body, retry) = refusal(&answer);
+    assert_eq!((status, retry.as_deref()), (503, Some("2")));
+    assert!(body.contains("does not lead"), "{body}");
+    assert_eq!(r.door.stats().allowed, 0);
+    assert_eq!(r.door.stats().in_flight, 0);
+}
+
+#[tokio::test]
+async fn the_health_check_says_serving_exactly_while_the_replica_serves() {
+    let r = rig().await;
+    assert_eq!(r.health().await.unwrap(), SERVING);
+    // Another service is unknown, and Watch is not served.
+    let mut health = HealthClient::new(r.channel().await);
+    let other = health
+        .check(HealthCheckRequest {
+            service: String::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(other.code(), Code::NotFound);
+    let watch = tonic::client::Grpc::new(r.channel().await);
+    let mut watch = watch;
+    watch.ready().await.unwrap();
+    let path = tonic::codegen::http::uri::PathAndQuery::from_static("/grpc.health.v1.Health/Watch");
+    let unimplemented = watch
+        .server_streaming::<_, HealthCheckResponse, _>(
+            tonic::Request::new(HealthCheckRequest {
+                service: DRIVER_HEALTH_SERVICE.to_owned(),
+            }),
+            path,
+            tonic_prost::ProstCodec::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(unimplemented.code(), Code::Unimplemented);
+    // Before its first look at the lease, a replica does not serve.
+    let timing = Timing::default();
+    let fresh = Arc::new(Leadership::new(
+        r.lease.holder("driver-c", timing.duration),
+        timing,
+    ));
+    let c = Arc::new(Driver::new(
+        r.control.clone(),
+        &Name::new("growth").unwrap(),
+        fresh,
+    ));
+    let address = serve(Door::new(c, Arc::new(Fixed::of([notes()]))), r.tls.clone()).await;
+    let channel = channel_to(address, &r.pki.ca, Some(&r.pki.door))
+        .await
+        .unwrap();
+    let status = HealthClient::new(channel)
+        .check(HealthCheckRequest {
+            service: DRIVER_HEALTH_SERVICE.to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .status;
+    assert_eq!(status, NOT_SERVING);
+    // After a stop, at once.
+    r.driver.leadership().stop();
+    assert_eq!(r.health().await.unwrap(), NOT_SERVING);
+    let stats = r.door.stats();
+    assert_eq!((stats.health_serving, stats.health_not_serving), (1, 1));
+}
+
+#[tokio::test]
+async fn an_answer_to_the_health_check_does_not_wait_for_an_open() {
+    let r = rig().await;
+    r.fake.delay("CreateActor", Duration::from_secs(2));
+    let channel = r.channel().await;
+    let opening = tokio::spawn({
+        let mut client = AuthorizationClient::new(channel.clone());
+        async move {
+            client
+                .check(serving("x", Claims::Pod(LISTED_POD), Some("slow")))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = std::time::Instant::now();
+    let status = HealthClient::new(channel)
+        .check(HealthCheckRequest {
+            service: DRIVER_HEALTH_SERVICE.to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .status;
+    assert_eq!(status, SERVING);
+    // Within the door's own timeout for a health check, which its render
+    // writes.
+    let timeout = tenir_packs::render::door::DRIVER_HEALTH_TIMEOUT;
+    let timeout = Duration::from_secs_f64(
+        timeout
+            .strip_suffix('s')
+            .and_then(|t| t.parse().ok())
+            .unwrap_or_else(|| panic!("the door's health timeout is {timeout:?}")),
+    );
+    assert!(
+        started.elapsed() < timeout,
+        "{:?}, and the door waits {timeout:?}",
+        started.elapsed()
+    );
+    opening.await.unwrap().unwrap();
+}
+
+/// A stream of log messages that the test feeds.
+fn log_stream() -> (
+    tokio::sync::mpsc::Sender<StreamAccessLogsMessage>,
+    impl futures::Stream<Item = StreamAccessLogsMessage> + Send + 'static,
+) {
+    let (sender, receiver) = tokio::sync::mpsc::channel(16);
+    let stream =
+        futures::stream::unfold(
+            receiver,
+            |mut r| async move { r.recv().await.map(|m| (m, r)) },
+        );
+    (sender, stream)
+}
+
+fn line(request_id: &str, status: u32) -> StreamAccessLogsMessage {
+    StreamAccessLogsMessage {
+        identifier: Some(Identifier {
+            log_name: "door-growth".to_owned(),
+        }),
+        http_logs: Some(HttpAccessLogEntries {
+            log_entry: vec![HttpAccessLogEntry {
+                common_properties: Some(AccessLogCommon {
+                    route_name: "growth/notes".to_owned(),
+                }),
+                request: Some(HttpRequestProperties {
+                    path: "/growth/notes/whoami".to_owned(),
+                    request_id: request_id.to_owned(),
+                    request_headers: std::collections::HashMap::new(),
+                }),
+                response: Some(HttpResponseProperties {
+                    response_code: Some(status),
+                }),
+            }],
+        }),
+    }
+}
+
+fn request_id(q: &CheckRequest) -> String {
+    q.attributes
+        .as_ref()
+        .unwrap()
+        .request
+        .as_ref()
+        .unwrap()
+        .http
+        .as_ref()
+        .unwrap()
+        .headers[REQUEST_ID_HEADER]
+        .clone()
+}
+
+#[tokio::test]
+async fn the_log_ends_each_request_in_flight_and_ignores_lines_it_never_allowed() {
+    let r = rig().await;
+    let q = serving("whoami", Claims::Pod(LISTED_POD), Some("s1"));
+    let (id, actor) = (request_id(&q), r.actor_of(&q));
+    assert!(target(&r.ask(q).await).is_some());
+    let q2 = serving("whoami", Claims::Pod(LISTED_POD), Some("s1"));
+    let id2 = request_id(&q2);
+    assert!(target(&r.ask(q2).await).is_some());
+    assert_eq!(r.door.in_flight(&actor), 2);
+    assert_eq!(r.door.quiet_since(&actor), None);
+    let (sender, stream) = log_stream();
+    let channel = r.channel().await;
+    let call = tokio::spawn(async move {
+        AccessLogServiceClient::new(channel)
+            .stream_access_logs(stream)
+            .await
+    });
+    sender.send(line(&id, 200)).await.unwrap();
+    sender.send(line("never-seen", 403)).await.unwrap();
+    sender.send(line(&id2, 200)).await.unwrap();
+    for _ in 0..50 {
+        if r.door.in_flight(&actor) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(r.door.in_flight(&actor), 0);
+    assert!(r.door.quiet_since(&actor).is_some());
+    let stats = r.door.stats();
+    assert_eq!(
+        (
+            stats.log_lines,
+            stats.unmatched,
+            stats.in_flight,
+            stats.peak_in_flight
+        ),
+        (3, 1, 0, 2)
+    );
+    drop(sender);
+    call.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn the_log_streams_end_within_a_tenth_of_a_second_of_no_longer_serving() {
+    let r = rig().await;
+    let (sender, stream) = log_stream();
+    let channel = r.channel().await;
+    let call = tokio::spawn(async move {
+        AccessLogServiceClient::new(channel)
+            .stream_access_logs(stream)
+            .await
+    });
+    sender.send(line("x", 200)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!call.is_finished());
+    let stopped = std::time::Instant::now();
+    r.driver.leadership().stop();
+    let ended = call.await.unwrap().unwrap_err();
+    let took = stopped.elapsed();
+    assert_eq!(ended.code(), Code::Unavailable);
+    assert!(took < Duration::from_millis(150), "{took:?}");
+    assert_eq!(r.door.stats().streams_ended, 1);
+    // A new stream is not taken.
+    let (_sender, stream) = log_stream();
+    let refused = AccessLogServiceClient::new(r.channel().await)
+        .stream_access_logs(stream)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::Unavailable);
+}
+
+#[test]
+fn a_request_whose_line_never_comes_is_given_up_after_the_answer_limit() {
+    let mut flight = Flight::default();
+    let t0 = Instant::now();
+    let limit = Duration::from_secs(120) + LOG_SLACK;
+    flight.start("a", "notes--x", t0, limit);
+    flight.start("a", "notes--x", t0, limit);
+    flight.start("b", "notes--x", t0 + Duration::from_secs(60), limit);
+    assert_eq!(flight.actors["notes--x"].0, 2, "a repeated id counts once");
+    flight.expire(t0 + limit);
+    assert_eq!((flight.actors["notes--x"].0, flight.given_up), (1, 1));
+    flight.end("b", t0 + Duration::from_secs(61));
+    assert_eq!((flight.actors["notes--x"].0, flight.unmatched), (0, 0));
+    flight.end("a", t0 + Duration::from_secs(200));
+    assert_eq!(flight.unmatched, 1, "a line after the request was given up");
+    // A pass that no longer lists an actor with nothing in flight forgets it.
+    flight.listed(&BTreeSet::new());
+    assert!(flight.actors.is_empty());
+}
+
+#[tokio::test]
+async fn a_session_is_forgotten_on_its_delete_a_pass_without_it_and_a_new_term() {
+    let r = rig().await;
+    // A candidate session, which the driver deletes.
+    let scenario = "system:serviceaccount:tenir-runs-growth:tenir-scenario";
+    let q = question(
+        "growth/notes/_candidate",
+        "/growth/notes/_candidate/v2/x",
+        Claims::Pod(scenario),
+        &[(SESSION_HEADER, "p")],
+    );
+    let candidate = target(&r.ask(q).await).unwrap();
+    let candidate = candidate.strip_prefix("growth/").unwrap().to_owned();
+    assert!(r.door.knows(&candidate));
+    r.driver
+        .delete_candidate(&notes(), &candidate)
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if !r.door.knows(&candidate) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!r.door.knows(&candidate), "kept after its delete");
+
+    // A pass whose list, read after the session was found, lacks it.
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("s1"));
+    let actor = r.actor_of(&q);
+    assert!(target(&r.ask(q).await).is_some());
+    let after = r.driver.count_stamp();
+    r.driver.recount(after, &[]);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !r.door.knows(&actor),
+        "kept after a pass that no longer lists it"
+    );
+    assert!(
+        target(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("s1")))
+                .await
+        )
+        .is_some()
+    );
+    assert!(r.door.knows(&actor));
+
+    // A new term: what was found before is not used.
+    r.driver.leadership().give_back().await.unwrap();
+    r.driver.leadership().renew().await.unwrap();
+    assert!(!r.door.knows(&actor));
+    r.fake.forget_calls();
+    assert!(
+        target(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("s1")))
+                .await
+        )
+        .is_some()
+    );
+    assert_eq!(
+        r.fake.count("GetActor"),
+        1,
+        "found again, not answered from memory"
+    );
+}
+
+#[tokio::test]
+async fn a_list_read_before_a_session_was_found_does_not_drop_it() {
+    let r = rig().await;
+    let stamp = r.driver.count_stamp();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("s1"));
+    let actor = r.actor_of(&q);
+    assert!(target(&r.ask(q).await).is_some());
+    r.driver.recount(stamp, &[]);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(r.door.knows(&actor));
+}
+
+#[tokio::test]
+async fn a_new_term_counts_every_session_as_just_used() {
+    let r = rig().await;
+    let before = Instant::now();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    r.driver.leadership().give_back().await.unwrap();
+    r.driver.leadership().renew().await.unwrap();
+    let since = r.door.quiet_since("notes--anything").unwrap();
+    assert!(since > before);
+}
+
+#[tokio::test]
+async fn only_the_door_s_certificate_may_ask() {
+    let r = rig().await;
+    let ask = |client: Option<(Vec<CertificateDer<'static>>, Vec<u8>)>| {
+        let (address, ca) = (r.address, r.pki.ca.clone());
+        async move {
+            let channel = channel_to(address, &ca, client.as_ref()).await;
+            match channel {
+                Err(e) => Err(e.to_string()),
+                Ok(channel) => HealthClient::new(channel)
+                    .check(HealthCheckRequest {
+                        service: DRIVER_HEALTH_SERVICE.to_owned(),
+                    })
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+            }
+        }
+    };
+    assert_eq!(ask(Some(r.pki.door.clone())).await, Ok(()));
+    for (what, client) in [
+        (
+            "another identity of the same CA",
+            Some(r.pki.other_identity.clone()),
+        ),
+        (
+            "the door's identity from another CA",
+            Some(r.pki.other_ca.clone()),
+        ),
+        ("no certificate", None),
+    ] {
+        assert!(ask(client).await.is_err(), "{what} could ask");
+    }
+    assert_eq!(r.door.stats().health_serving, 1);
+}
+
+#[tokio::test]
+async fn a_rotated_certificate_is_used_from_the_next_connection() {
+    let r = rig().await;
+    let before = r.tls.config().unwrap();
+    assert!(!r.tls.reload().unwrap(), "nothing changed");
+    // The kubelet writes a new bundle, from the same CA.
+    let fresh = pki();
+    std::fs::write(&r.tls.files().bundle, &fresh.bundle).unwrap();
+    std::fs::write(
+        &r.tls.files().client_ca,
+        format!("{}{}", r.pki.ca, fresh.ca),
+    )
+    .unwrap();
+    assert!(r.tls.reload().unwrap());
+    assert!(!Arc::ptr_eq(&before, &r.tls.config().unwrap()));
+    // A client that trusts the new CA alone reaches the new certificate.
+    let channel = channel_to(r.address, &fresh.ca, Some(&fresh.door))
+        .await
+        .unwrap();
+    HealthClient::new(channel)
+        .check(HealthCheckRequest {
+            service: DRIVER_HEALTH_SERVICE.to_owned(),
+        })
+        .await
+        .unwrap();
+    // A file that cannot be read keeps what is in use.
+    std::fs::write(&r.tls.files().bundle, "not a bundle").unwrap();
+    assert!(r.tls.reload().is_err());
+    assert!(r.tls.config().is_some());
+    let _ = &r.dir;
+}
+
+/// S41 g: aborting the task the server runs in stops its own tasks too, the
+/// one that accepts connections and the one that reads the files again:
+/// both let go of the files, and the port refuses connections.
+#[tokio::test]
+async fn stopping_the_server_s_task_stops_its_accept_and_reload_tasks() {
+    let r = rig().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let tls = Arc::new(Tls::new(r.tls.files().clone()));
+    assert!(tls.reload().unwrap());
+    let server = tokio::spawn(
+        r.door
+            .clone()
+            .serve(listener, tls.clone(), std::future::pending()),
+    );
+    // Served: a client reaches the health check.
+    let channel = channel_to(address, &r.pki.ca, Some(&r.pki.door))
+        .await
+        .unwrap();
+    HealthClient::new(channel)
+        .check(HealthCheckRequest {
+            service: DRIVER_HEALTH_SERVICE.to_owned(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        Arc::strong_count(&tls) > 1,
+        "the server's tasks hold the files"
+    );
+    server.abort();
+    let _ = server.await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while Arc::strong_count(&tls) > 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        Arc::strong_count(&tls),
+        1,
+        "the accept and reload tasks still run"
+    );
+    assert!(
+        TcpStream::connect(address).await.is_err(),
+        "the port still accepts with no server"
+    );
+}
+
+/// `notes` with `atOnce` of `at_once`, and `sessions.max` of 200.
+fn at_once(at_once: u32) -> DriverFile {
+    let mut f = notes_file();
+    f.settings.at_once = at_once;
+    read(&f)
+}
+
+/// The team's scenario account, which alone calls the candidate route.
+const SCENARIO_POD: &str = "system:serviceaccount:tenir-runs-growth:tenir-scenario";
+
+/// A candidate session `session` of `notes` on `v2`.
+fn candidate(session: &str) -> CheckRequest {
+    question(
+        "growth/notes/_candidate",
+        "/growth/notes/_candidate/v2/x",
+        Claims::Pod(SCENARIO_POD),
+        &[(SESSION_HEADER, session)],
+    )
+}
+
+/// What a caller reads when `notes` runs `n` sessions, its `atOnce`.
+fn at_once_words(n: u32) -> String {
+    format!(
+        "notes runs as many sessions as it may at once ({n}, its atOnce): a new session is refused until one of its sessions ends; try again later\n"
+    )
+}
+
+#[tokio::test]
+async fn the_at_once_th_session_is_made_and_the_next_is_503_with_retry_after_and_no_actor() {
+    let r = rig_with(at_once(2)).await;
+    for s in ["one", "two"] {
+        let answer = r.ask(serving("x", Claims::Pod(LISTED_POD), Some(s))).await;
+        assert!(target(&answer).is_some(), "{s}: {answer:?}");
+    }
+    assert_eq!(r.fake.count("CreateActor"), 2);
+    let (status, body, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("three")))
+            .await,
+    );
+    assert_eq!((status, retry.as_deref()), (503, Some("30")));
+    assert_eq!(body, at_once_words(2));
+    // Another listed caller's new session too: the bound is the agent's.
+    let (status, body, _) = refusal(
+        &r.ask(serving("x", Claims::Actor(LISTED_ACTOR), Some("one")))
+            .await,
+    );
+    assert_eq!((status, body), (503, at_once_words(2)));
+    assert_eq!(
+        r.fake.count("CreateActor"),
+        2,
+        "no actor for a refused session"
+    );
+}
+
+#[tokio::test]
+async fn a_session_that_exists_answers_while_its_agent_runs_all_it_may() {
+    let r = rig_with(at_once(1)).await;
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let actor = r.actor_of(&q);
+    assert!(target(&r.ask(q).await).is_some());
+    assert_eq!(
+        refusal(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
+                .await
+        )
+        .0,
+        503
+    );
+    // From memory.
+    let again = r
+        .ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+        .await;
+    assert_eq!(target(&again), Some(format!("growth/{actor}")));
+    // And found by a server that does not hold it in memory, as after a
+    // restart of the server.
+    let fresh = Door::new(r.driver.clone(), Arc::new(Fixed::of([at_once(1)])));
+    let found = fresh
+        .decide(&serving("x", Claims::Pod(LISTED_POD), Some("one")))
+        .await;
+    assert_eq!(found, Decision::Allowed { actor });
+    assert_eq!(r.fake.count("CreateActor"), 1);
+}
+
+#[tokio::test]
+async fn candidate_sessions_take_room_from_at_once_and_a_delete_gives_it_back() {
+    let r = rig_with(at_once(2)).await;
+    let p = target(&r.ask(candidate("p")).await).unwrap();
+    assert!(
+        target(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+                .await
+        )
+        .is_some()
+    );
+    // Both kinds are refused now.
+    let (status, body, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
+            .await,
+    );
+    assert_eq!(
+        (status, body.as_str(), retry.as_deref()),
+        (503, at_once_words(2).as_str(), Some("30"))
+    );
+    assert_eq!(refusal(&r.ask(candidate("q")).await).0, 503);
+    assert_eq!(r.fake.count("CreateActor"), 2);
+    // The driver's own delete of the candidate gives its place back.
+    let p = p.strip_prefix("growth/").unwrap();
+    assert_eq!(
+        r.driver.delete_candidate(&at_once(2), p).await.unwrap(),
+        crate::driver::Deleted::Now
+    );
+    assert!(
+        target(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
+                .await
+        )
+        .is_some()
+    );
+    assert_eq!(r.fake.count("CreateActor"), 3);
+}
+
+/// S46 a: a full agent refuses a new session after the one read that finds
+/// no such actor, before the agent's lock. A hundred new names, asked at once
+/// while the agent's lock is held elsewhere, are each refused after one
+/// `GetActor` and nothing else: no open starts, and nobody waits on the
+/// lock. A place the driver's own delete frees is then seen without a list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_agent_refuses_new_names_after_one_read_each_and_before_its_lock() {
+    let file = at_once(2);
+    let r = rig_with(file.clone()).await;
+    let p = target(&r.ask(candidate("p")).await).unwrap();
+    assert!(
+        target(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+                .await
+        )
+        .is_some()
+    );
+    r.fake.forget_calls();
+    let held = r.driver.hold_lock(&file.agent).await;
+    let questions: Vec<_> = (0..100)
+        .map(|i| serving("x", Claims::Pod(LISTED_POD), Some(&format!("new-{i}"))))
+        .collect();
+    let decided = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join_all(questions.iter().map(|q| r.door.decide(q))),
+    )
+    .await
+    .expect("a refusal waited on the agent's lock");
+    // The body as the driver words it; the answer on the wire ends in a
+    // newline.
+    let words = at_once_words(2);
+    let words = words.trim_end();
+    for decision in &decided {
+        match decision {
+            Decision::Refused(refused) => assert_eq!(
+                (refused.status, refused.body.as_str(), refused.retry_after),
+                (503, words, Some(30))
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(r.fake.count("GetActor"), 100, "{:?}", r.fake.calls());
+    assert_eq!(r.fake.calls().len(), 100, "{:?}", r.fake.calls());
+    assert_eq!(
+        r.driver.lock_users(&file.agent),
+        1,
+        "the test's guard alone"
+    );
+    assert_eq!(r.door.opening(), 0);
+    drop(held);
+    // The driver's own delete gives a place back, and the check before the
+    // lock sees it: the next new name opens, from the count in memory.
+    let p = p.strip_prefix("growth/").unwrap();
+    assert_eq!(
+        r.driver.delete_candidate(&file, p).await.unwrap(),
+        crate::driver::Deleted::Now
+    );
+    r.fake.forget_calls();
+    assert!(
+        target(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("new-0")))
+                .await
+        )
+        .is_some()
+    );
+    assert_eq!(r.fake.count("ListActors"), 0, "{:?}", r.fake.calls());
+    assert_eq!(r.fake.count("CreateActor"), 1);
+}
+
+#[tokio::test]
+async fn two_new_sessions_that_race_for_the_last_place_make_one_actor() {
+    let r = rig_with(at_once(2)).await;
+    assert!(
+        target(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+                .await
+        )
+        .is_some()
+    );
+    r.fake.delay("CreateActor", Duration::from_millis(300));
+    let channel = r.channel().await;
+    let asks = [
+        serving("x", Claims::Pod(LISTED_POD), Some("a")),
+        serving("x", Claims::Actor(LISTED_ACTOR), Some("b")),
+    ]
+    .map(|q| {
+        let mut client = AuthorizationClient::new(channel.clone());
+        async move { client.check(q).await.unwrap().into_inner() }
+    });
+    let answers = futures::future::join_all(asks).await;
+    let allowed = answers.iter().filter(|a| target(a).is_some()).count();
+    assert_eq!(allowed, 1, "{answers:?}");
+    let refused: Vec<_> = answers
+        .iter()
+        .filter(|a| target(a).is_none())
+        .map(refusal)
+        .collect();
+    assert_eq!(refused[0].0, 503, "{refused:?}");
+    assert_eq!(refused[0].2.as_deref(), Some("30"));
+    assert_eq!(r.fake.count("CreateActor"), 2);
+}
+
+#[tokio::test]
+async fn a_pod_s_token_that_lives_too_long_or_names_no_pod_is_refused_and_the_kubelet_s_passes() {
+    let r = rig().await;
+    let ask = |who: Claims<'static>| serving("x", who, Some("s1"));
+    // The kubelet's default projected token: one hour, bound to its pod.
+    assert!(target(&r.ask(ask(Claims::Pod(LISTED_POD))).await).is_some());
+    let refused = |value| {
+        let q = ask(Claims::PodToken(value));
+        async { refusal(&r.ask(q).await) }
+    };
+    // Over an hour.
+    let (status, body, retry) = refused(pod_claims_with(|f| {
+        f.fields.insert("exp".to_owned(), number(ISSUED + 3601.0));
+    }))
+    .await;
+    assert_eq!((status, retry), (403, None));
+    assert_eq!(
+        body,
+        "the API server's token lives 3601 s from its issue, and the door takes one that lives at most 3600 s: mount a projected service account token for the door's audience in the calling pod, with the default life (expirationSeconds 3600 or less)\n"
+    );
+    // Bound to no pod: no kubernetes.io, or a binding without a pod.
+    for change in [
+        Box::new(|f: &mut Struct| {
+            f.fields.remove("kubernetes.io");
+        }) as Box<dyn FnOnce(&mut Struct)>,
+        Box::new(|f: &mut Struct| {
+            f.fields.insert(
+                "kubernetes.io".to_owned(),
+                object(&[("namespace", string("support"))]),
+            );
+        }),
+        Box::new(|f: &mut Struct| {
+            f.fields.insert(
+                "kubernetes.io".to_owned(),
+                object(&[("pod", object(&[("name", string("helpdesk-7d9f"))]))]),
+            );
+        }),
+    ] {
+        let (status, body, _) = refused(pod_claims_with(change)).await;
+        assert_eq!(status, 403);
+        assert!(body.contains("bound to no pod"), "{body}");
+        assert!(body.contains("projected service account token"), "{body}");
+    }
+    // No iat, or an exp that is not a number.
+    for change in [
+        Box::new(|f: &mut Struct| {
+            f.fields.remove("iat");
+        }) as Box<dyn FnOnce(&mut Struct)>,
+        Box::new(|f: &mut Struct| {
+            f.fields.insert("exp".to_owned(), string("later"));
+        }),
+    ] {
+        let (status, body, _) = refused(pod_claims_with(change)).await;
+        assert_eq!(status, 403);
+        assert!(body.contains("(iat and exp)"), "{body}");
+    }
+    assert_eq!(
+        r.fake.count("CreateActor"),
+        1,
+        "a refused token opens nothing"
+    );
+}
+
+/// `notes` on its serving route, for a listed pod in session `session`,
+/// with the door's request id `id`.
+fn with_id(session: &str, id: &str) -> CheckRequest {
+    question(
+        "growth/notes",
+        "/growth/notes/x",
+        Claims::Pod(LISTED_POD),
+        &[(SESSION_HEADER, session), (REQUEST_ID_HEADER, id)],
+    )
+}
+
+#[tokio::test]
+async fn a_fault_and_a_try_later_say_a_fixed_sentence_with_the_request_id_and_no_cause() {
+    let r = rig().await;
+    // A fault of Substrate's answer: 500. The driver's client does not try
+    // a fault again, so one call fails.
+    r.fake.fail(
+        "GetActor",
+        Code::Internal,
+        "secret-internal-text of Agent Substrate",
+        1,
+    );
+    let (status, body, retry) = refusal(&r.ask(with_id("s1", "req-fault-1")).await);
+    assert_eq!((status, retry), (500, None));
+    assert_eq!(
+        body,
+        "growth's session driver could not answer this request; the driver's log has the cause under the request id req-fault-1\n"
+    );
+    // With no id from the door, the sentence names none; the cause is kept
+    // for the log, and only there.
+    r.fake.fail("GetActor", Code::Internal, "secret", 1);
+    let decided = r
+        .door
+        .decide(&question(
+            "growth/notes",
+            "/growth/notes/x",
+            Claims::Pod(LISTED_POD),
+            &[(SESSION_HEADER, "s1"), (REQUEST_ID_HEADER, "")],
+        ))
+        .await;
+    let Decision::Refused(refused) = decided else {
+        panic!("{decided:?}")
+    };
+    assert_eq!(
+        refused.body,
+        "growth's session driver could not answer this request; the driver's log has the cause"
+    );
+    let (kind, cause) = refused.cause.unwrap();
+    assert_eq!(kind, Sentence::Fault);
+    assert!(cause.contains("secret"), "{cause}");
+    // Substrate busy, every try: 503 with Retry-After.
+    r.fake.fail(
+        "GetActor",
+        Code::Unavailable,
+        "secret-busy-text of Agent Substrate",
+        100,
+    );
+    let (status, body, retry) = refusal(&r.ask(with_id("s1", "req-later-1")).await);
+    assert_eq!((status, retry.as_deref()), (503, Some("2")));
+    assert_eq!(
+        body,
+        "growth's session driver cannot answer now: try again later; the driver's log has the cause under the request id req-later-1\n"
+    );
+    r.fake.take_refusals();
+}
+
+#[tokio::test]
+async fn a_version_substrate_refuses_says_a_fixed_sentence_without_substrate_s_text() {
+    let r = rig().await;
+    r.fake.fail(
+        "CreateActorTemplate",
+        Code::InvalidArgument,
+        "secret-template-text of Agent Substrate",
+        10,
+    );
+    let (status, body, retry) = refusal(&r.ask(with_id("s1", "req-unusable-1")).await);
+    assert_eq!((status, retry), (503, None));
+    assert_eq!(
+        body,
+        "the version this agent gives new sessions cannot be used now, and its owner sees why in the agent's events; the driver's log has the cause under the request id req-unusable-1\n"
+    );
+    r.fake.take_refusals();
+}

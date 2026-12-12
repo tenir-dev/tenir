@@ -1,0 +1,39 @@
+Agent Substrate's hack/create-kind-cluster.sh, at the release the
+agent-substrate pack pins: TENIR_SUITE_NODES kind nodes in all, the others
+workers. suite/cluster/up.sh applies it to its clone after
+substrate-registry.patch, before each cluster. Unset or 1, the script makes
+the one node upstream's does.
+
+agent-first's platform does not fit one node of a 4-CPU runner: Agent
+Substrate requests 2310m, kind's own pods 950m and the door 220m, and the
+worker pool and the session driver need more than the 520m left (suite run
+48725046672). Each kind node's kubelet counts all of the host's CPUs, so
+with two nodes the scheduler sees twice the room; the host's CPUs are the
+same, and the pods' limits too.
+
+diff --git a/hack/create-kind-cluster.sh b/hack/create-kind-cluster.sh
+index c7924fa..81dfa9f 100644
+--- a/hack/create-kind-cluster.sh
++++ b/hack/create-kind-cluster.sh
+@@ -109,6 +109,21 @@ if [ "${HAS_KVM}" = "1" ]; then
+     containerPath: /dev/kvm
+ EOF
+ fi
++# Tenir's suite: TENIR_SUITE_NODES nodes in all, the others workers, each
++# with /dev/kvm as the control plane has it. Each node's kubelet counts all
++# of the host's CPUs, so the scheduler sees that many times the host's room.
++node=2
++while [ "${node}" -le "${TENIR_SUITE_NODES:-1}" ]; do
++  node=$((node + 1))
++  echo "- role: worker" >> "${ROOT}/bin/kind-config.yaml"
++  if [ "${HAS_KVM}" = "1" ]; then
++    cat <<EOF >> "${ROOT}/bin/kind-config.yaml"
++  extraMounts:
++  - hostPath: /dev/kvm
++    containerPath: /dev/kvm
++EOF
++  fi
++done
+ cat <<EOF >> "${ROOT}/bin/kind-config.yaml"
+ # cmd/podcertcontroller depends on ClusterTrustBundle & PodCertificateRequest.
+ # They are not enabled by default as of Kubernetes v1.36

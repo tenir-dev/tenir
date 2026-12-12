@@ -1,0 +1,10 @@
+kind: Workload
+version: v1alpha1
+type: agent
+team: claims
+image: ghcr.io/acme/agents/digest-bot@sha256:6161616161616161616161616161616161616161616161616161616161616161
+serve:
+  ready: /healthz
+  callers: [claims/escalations]
+  resumeWithin: 5s
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 6 }

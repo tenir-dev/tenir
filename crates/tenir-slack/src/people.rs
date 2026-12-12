@@ -724,13 +724,16 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         done: Mutex<Vec<String>>,
+        /// The fixture tree it holds: `lab` unless a test says another.
+        tree: Option<&'static str>,
     }
 
     impl Hands for Fake {
         fn record<'a>(&'a self, _: &'a str) -> Done<'a, Snapshot> {
             Box::pin(async {
                 let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../fixtures/records/trees/lab");
+                    .join("../../fixtures/records/trees")
+                    .join(self.tree.unwrap_or("lab"));
                 let (record, _) = Snapshot::from_dir(&root).map_err(|e| e.to_string())?;
                 Ok(record)
             })
@@ -782,6 +785,10 @@ mod tests {
     }
 
     async fn world(login: &str) -> World {
+        world_on(login, None).await
+    }
+
+    async fn world_on(login: &str, tree: Option<&'static str>) -> World {
         let slack = MockServer::start().await;
         for method in ["/chat.postMessage", "/chat.postEphemeral", "/chat.update"] {
             Mock::given(path(method))
@@ -816,7 +823,10 @@ mod tests {
             })))
             .mount(&keeper)
             .await;
-        let hands = Arc::new(Fake::default());
+        let hands = Arc::new(Fake {
+            tree,
+            ..Fake::default()
+        });
         let people = People::new(
             Slack::new(reqwest::Client::new(), Token::new("xoxb"), None).at(&slack.uri()),
             Keeper::new(reqwest::Client::new(), &keeper.uri(), None),
@@ -1209,5 +1219,54 @@ mod tests {
         assert_eq!(calls[0].0, "/chat.postMessage");
         assert_eq!(calls[0].1["thread_ts"], "1700000000.000100");
         assert!(!calls[0].1.to_string().contains("ghu_known"));
+    }
+    #[tokio::test]
+    async fn a_person_acts_on_an_agent_as_on_a_task() {
+        let w = world_on("alice", Some("agents")).await;
+        let sign_in = SignIn {
+            login: "alice".into(),
+            client_id: "Iv1.client".into(),
+            github: w.github.uri(),
+            token: "ghu_known".into(),
+            refresh_token: None,
+            expires_at: None,
+        };
+        // release-helper is an agent of growth's, and alice is on growth.
+        let new_version = Request::NewVersion {
+            workload: "growth/release-helper".into(),
+            image: "ghcr.io/acme/agents/release-helper:2.0".into(),
+        };
+        let said = w.people.carry(&sign_in, &new_version).await.unwrap();
+        assert!(said.text.contains("opened #40"), "{}", said.text);
+        let retire = Request::Retire {
+            workload: "growth/release-helper".into(),
+        };
+        let said = w.people.carry(&sign_in, &retire).await.unwrap();
+        assert!(
+            said.text.contains("Retire growth/release-helper"),
+            "{}",
+            said.text
+        );
+        let accept = Request::Accept {
+            workload: "growth/release-helper".into(),
+        };
+        let said = w.people.carry(&sign_in, &accept).await.unwrap();
+        assert!(
+            said.text.contains("accepted growth/release-helper"),
+            "{}",
+            said.text
+        );
+        // Someone on another team is refused, as for a task.
+        let carol = SignIn {
+            login: "carol".into(),
+            ..sign_in
+        };
+        let refused = w.people.carry(&carol, &retire).await.unwrap_err();
+        assert!(refused.contains("I did not act in your name"), "{refused}");
+        assert_eq!(
+            w.hands.done.lock().unwrap().len(),
+            2,
+            "two pull requests, no more"
+        );
     }
 }

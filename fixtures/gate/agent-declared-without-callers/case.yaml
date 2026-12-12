@@ -1,0 +1,7 @@
+# An agent that nobody may call cannot be accepted: it has everything but a caller.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: workload growth/digest-bot declared, outcome: refused, why: "not ready to accept: it still needs a caller" }

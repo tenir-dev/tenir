@@ -1,0 +1,8 @@
+# The same agent, with ops' approval: no one's approval makes the file render, so it is refused all the same.
+base: agents
+head: agent-model-credential-undefined-declared
+author: alice
+approvals: [avery]
+passes: false
+expect:
+  - { change: workload growth/digest-bot declared, outcome: refused, why: "no approval mends that" }

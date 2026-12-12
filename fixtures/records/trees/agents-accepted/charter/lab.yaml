@@ -1,0 +1,42 @@
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams:
+    growth: [alice, bob]
+    claims: [carol]
+mayRun:
+  - { type: task, sandbox: gvisor }
+  - { type: agent, sandbox: gvisor }
+allocations:
+  growth: { cpu: "8", memory: 16Gi, atOnce: 24, sessions: 300 }
+  claims: { cpu: "4", memory: 8Gi, atOnce: 8 }
+  draft: { cpu: "1", memory: 2Gi, atOnce: 1, expiresAfter: 72h }
+callers:
+  growth:
+    teams: [claims]
+    namespaces: [helpdesk]
+reach:
+  growth:
+    credentials: [growth-openai, growth-spare, growth-long]
+    hosts: [api.github.com, api.openai.com, h0.ns.svc, h1.ns.svc, h2.ns.svc, h3.ns.svc, h4.ns.svc, h5.ns.svc, h6.ns.svc, h7.ns.svc, h8.ns.svc, h9.ns.svc, h10.ns.svc, h11.ns.svc, h12.ns.svc, h13.ns.svc, h14.ns.svc, h15.ns.svc, h16.ns.svc, h17.ns.svc, h18.ns.svc, h19.ns.svc, h20.ns.svc, h21.ns.svc, h22.ns.svc, h23.ns.svc, h24.ns.svc, h25.ns.svc, h26.ns.svc, h27.ns.svc, h28.ns.svc, h29.ns.svc, h30.ns.svc, h31.ns.svc, h32.ns.svc, h33.ns.svc, h34.ns.svc, h35.ns.svc, h36.ns.svc, h37.ns.svc, h38.ns.svc, h39.ns.svc, h40.ns.svc, h41.ns.svc, h42.ns.svc, h43.ns.svc, h44.ns.svc, h45.ns.svc, h46.ns.svc, h47.ns.svc, h48.ns.svc, h49.ns.svc, h50.ns.svc, h51.ns.svc, h52.ns.svc, h53.ns.svc, h54.ns.svc, h55.ns.svc, h56.ns.svc, h57.ns.svc, h58.ns.svc, h59.ns.svc, h60.ns.svc, h61.ns.svc, h62.ns.svc, h63.ns.svc, h64.ns.svc, h65.ns.svc, h66.ns.svc, h67.ns.svc, h68.ns.svc, h69.ns.svc, h70.ns.svc, h71.ns.svc, h72.ns.svc, h73.ns.svc, h74.ns.svc, h75.ns.svc, h76.ns.svc, h77.ns.svc, h78.ns.svc, h79.ns.svc, h80.ns.svc, h81.ns.svc, h82.ns.svc, h83.ns.svc, h84.ns.svc, h85.ns.svc, h86.ns.svc, h87.ns.svc, h88.ns.svc, h89.ns.svc, h90.ns.svc, h91.ns.svc, h92.ns.svc, h93.ns.svc, h94.ns.svc, h95.ns.svc, h96.ns.svc, h97.ns.svc, h98.ns.svc, h99.ns.svc, h100.ns.svc, h101.ns.svc, h102.ns.svc, h103.ns.svc, h104.ns.svc, h105.ns.svc, h106.ns.svc, h107.ns.svc, h108.ns.svc, h109.ns.svc, h110.ns.svc, h111.ns.svc, h112.ns.svc, h113.ns.svc, h114.ns.svc, h115.ns.svc, h116.ns.svc, h117.ns.svc, h118.ns.svc, h119.ns.svc, h120.ns.svc, h121.ns.svc, h122.ns.svc, h123.ns.svc, h124.ns.svc, h125.ns.svc, h126.ns.svc, h127.ns.svc]
+credentials:
+  growth-openai: { host: api.openai.com, env: OPENAI_API_KEY }
+  growth-spare: { host: api.example.com, env: SPARE_API_KEY }
+  growth-long: { host: api.example.org, env: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA }
+mustReuse:
+  registry: ghcr.io/acme/agents
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask
+notify:
+  ops: tenir-notify-ops

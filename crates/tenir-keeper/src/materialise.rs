@@ -10,9 +10,11 @@
 //! accepted; a new team waits for ops unless the charter says otherwise.
 
 use crate::branch::Branch;
+use std::collections::BTreeMap;
 use tenir_githost::{GitHost, NewChange};
 use tenir_record::charter::WorkloadType;
-use tenir_record::platform::{Placed, Platform};
+
+use tenir_record::platform::{Placed, PlacedAgent, Platform};
 use tenir_record::snapshot::WorkloadDir;
 use tenir_record::values::{ImageRef, WorkloadRef};
 use tenir_record::workload::{Completeness, Workload};
@@ -21,12 +23,116 @@ use tenir_record::{Name, Snapshot};
 use crate::trial::{Trials, Wrap};
 use crate::{Error, Status, execute};
 
-/// Whether the record accepts the workload of `dir` on the platform: a task
-/// that is more than declared. A placed workload that the record does not
-/// accept comes off, in a change of its own.
+/// Whether the record accepts the workload of `dir` on the platform as a
+/// task: one that is more than declared. A placed task that the record does
+/// not accept comes off, in a change of its own.
 pub fn accepts(dir: &WorkloadDir) -> bool {
     dir.workload.workload_type == WorkloadType::Task
         && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
+}
+
+/// Whether the record accepts the workload of `dir` as an agent: one that is
+/// more than declared.
+pub fn accepts_agent(dir: &WorkloadDir) -> bool {
+    dir.workload.workload_type == WorkloadType::Agent
+        && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
+}
+
+/// What the status of a placed agent says when its owner changed it: until
+/// versions are built, the change waits in the record (design 19.13).
+pub const NEW_VERSION_WAITS: &str = "a new version waits for versions to be built, so the agent stays placed as it was accepted before";
+
+/// What the status of a placed agent says when the record no longer accepts
+/// it as an agent: until retiring is built, it stays placed (design 19.13).
+pub const REMOVAL_WAITS: &str =
+    "its removal waits for retiring to be built, so the agent stays placed as it was accepted";
+
+/// Whether the placed agent is the accepted file: everything of it that
+/// renders, which the entry holds (design 19.13).
+pub fn agent_placed_as_accepted(placed: &PlacedAgent, accepted: &Workload) -> bool {
+    placed.differs(accepted).is_empty()
+}
+
+/// The components that an agent needs on the platform before it is placed:
+/// Agent Substrate, the worker pool and the door, by pack, with how the
+/// status names each.
+const AGENTS_NEED: [(&str, &str); 3] = [
+    ("agent-substrate", "Agent Substrate"),
+    ("worker-pool", "the worker pool"),
+    ("door", "the door"),
+];
+
+/// The changes of the plan that are still to come, by pack, with what each
+/// is: one that ops declined and that the plan still asks, or one
+/// that waits. An agent is not placed while one of the components it needs
+/// has one (design 19.13).
+pub fn pending(
+    record: &Snapshot,
+    cluster: &Name,
+    plan: &crate::plan::Plan,
+) -> BTreeMap<String, String> {
+    let mut pending = BTreeMap::new();
+    for settings in &plan.settings {
+        let declined = execute::declined(record, cluster, &settings.stem());
+        pending.insert(
+            settings.component.pack.to_string(),
+            if declined {
+                "ops declined a change of its settings, which the plan still asks".to_owned()
+            } else {
+                "a change of its settings waits".to_owned()
+            },
+        );
+    }
+    for planned in &plan.components {
+        let what = format!("{:?}", planned.phase).to_lowercase();
+        let declined = execute::declined(record, cluster, &execute::stem(planned));
+        pending
+            .entry(planned.component.pack.to_string())
+            .or_insert_with(|| {
+                if declined {
+                    format!("ops declined its {what}, which the plan still asks")
+                } else {
+                    format!("its {what} waits")
+                }
+            });
+    }
+    pending
+}
+
+/// Why an accepted agent of `team` is not placed yet, if it waits: Tenir
+/// places an agent only on a platform that can serve it, with Agent
+/// Substrate, the team's atespace and its session driver as editor, the
+/// worker pool and the door installed, none declined and none waiting
+/// (design 19.13). `pending` is what [`pending`] gives.
+pub fn agent_waits(
+    platform: &Platform,
+    pending: &BTreeMap<String, String>,
+    team: &Name,
+) -> Option<String> {
+    for (pack, what) in AGENTS_NEED {
+        let component = platform.components.iter().find(|c| c.pack.as_str() == pack);
+        if component.is_some_and(|c| c.change.is_some()) {
+            return Some(format!("it waits for the change of {what} under way"));
+        }
+        if let Some(why) = pending.get(pack) {
+            return Some(format!("it waits for {what}: {why}"));
+        }
+        let Some(component) = component else {
+            return Some(format!("it waits for {what} to be installed"));
+        };
+        if pack == "agent-substrate" {
+            let teams = match component.parameters.get("agentTeams") {
+                Some(tenir_record::platform::Parameter::Text(t)) => t.as_str(),
+                _ => "",
+            };
+            if !teams.split(',').any(|t| t.trim() == team.as_str()) {
+                return Some(format!(
+                    "it waits for Agent Substrate's settings to give {team} its atespace, with its session driver as editor"
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// Whether the placed entry is the accepted file.
@@ -101,9 +207,16 @@ fn ax_waits(platform: &Platform, packs: &tenir_packs::Index) -> Option<String> {
 }
 
 /// The next placement change, or nothing to place. A workload whose image
-/// cannot be wrapped does not hold back the others: its failure is the
-/// answer only when nothing else moves. A placement that a person closed is
-/// kept in `closed`.
+/// cannot be wrapped, or an agent that waits or cannot be rendered, does not
+/// hold back the others: its failure is the answer only when nothing else
+/// moves. A placement that a person closed is kept in `closed`.
+///
+/// `pending` is what [`pending`] gives for the plan. `said` gets, for each
+/// agent that is not placed as accepted, why: the status of that agent.
+///
+/// A placed agent stays as placed until the slices for versions and for
+/// retiring are built (design 19.13): a newly accepted form is not placed
+/// over it, and it is not taken off.
 #[allow(clippy::too_many_arguments)]
 pub async fn materialise<H: GitHost + Sync>(
     host: &H,
@@ -114,15 +227,164 @@ pub async fn materialise<H: GitHost + Sync>(
     packs: &tenir_packs::Index,
     branch_prefix: &str,
     closed: &crate::branch::Closed,
+    pending: &BTreeMap<String, String>,
+    said: &mut BTreeMap<WorkloadRef, String>,
 ) -> Result<Option<Status>, Error> {
     let accepted: Vec<(&WorkloadRef, &Workload)> = record
         .workloads
         .iter()
-        .filter(|(_, dir)| accepts(dir))
+        .filter(|(_, dir)| accepts(dir) || accepts_agent(dir))
         .map(|(w, dir)| (w, &dir.workload))
         .collect();
     let mut failed = None;
+    // A placed agent that waits, for versions or for retiring, says so in
+    // its own status. It is the keeper's answer only when nothing else
+    // failed, so that a task's failure still shows.
+    let mut waits = None;
+    // A placed agent that the record no longer accepts as an agent stays.
+    for placed in &platform.agents {
+        if !accepted
+            .iter()
+            .any(|(w, f)| **w == placed.workload && f.is_agent())
+        {
+            said.insert(placed.workload.clone(), REMOVAL_WAITS.to_owned());
+            waits.get_or_insert(Status::Materialising {
+                workload: placed.workload.to_string(),
+                why: REMOVAL_WAITS.to_owned(),
+            });
+        }
+    }
+    let charter = record.charters.get(cluster);
+    let agents_allowed =
+        charter.is_some_and(|c| c.may_run.iter().any(|m| m.kind == WorkloadType::Agent));
+    // An entry already placed that no longer renders stops every change of
+    // the platform until it is mended (design 19.13): the failure is that
+    // agent's, and an agent still to place waits for it.
+    let mut unrendered: Option<(WorkloadRef, String)> = None;
     for (workload, file) in &accepted {
+        if file.is_agent() {
+            if let Some(placed) = platform.agents.iter().find(|p| &p.workload == *workload) {
+                if !agent_placed_as_accepted(placed, file) {
+                    // What another agent's trial found of this one stays.
+                    said.entry((*workload).clone())
+                        .or_insert_with(|| NEW_VERSION_WAITS.to_owned());
+                    waits.get_or_insert(Status::Materialising {
+                        workload: workload.to_string(),
+                        why: NEW_VERSION_WAITS.to_owned(),
+                    });
+                }
+                continue;
+            }
+            // A placed task whose file became an agent comes off as a task
+            // first, below.
+            if platform.workloads.iter().any(|p| &p.workload == *workload) {
+                continue;
+            }
+            // The charter is checked where the platform is: an agent is not
+            // placed while the charter does not allow agents, even on a
+            // platform that a placed agent keeps able to serve it.
+            if !agents_allowed {
+                let why = "it is not placed: the charter does not allow agents (mayRun has no type agent)".to_owned();
+                said.insert((*workload).clone(), why.clone());
+                failed.get_or_insert(Status::Materialising {
+                    workload: workload.to_string(),
+                    why,
+                });
+                continue;
+            }
+            if let Some((broken, _)) = &unrendered {
+                said.insert(
+                    (*workload).clone(),
+                    format!("it waits until the placed agent {broken} renders again: every change of the platform waits on it"),
+                );
+                continue;
+            }
+            if let Some(why) = agent_waits(platform, pending, &workload.team) {
+                said.insert((*workload).clone(), why.clone());
+                failed.get_or_insert(Status::Materialising {
+                    workload: workload.to_string(),
+                    why,
+                });
+                continue;
+            }
+            let branch = branch(branch_prefix, workload, file);
+            match closed.placement(host, &branch, workload).await? {
+                Branch::Closed(_) | Branch::Open(_) => continue,
+                Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
+            }
+            let mut next = platform.clone();
+            let entry = match PlacedAgent::of(workload, file, Some(crate::now())) {
+                Ok(entry) => entry,
+                Err(why) => {
+                    said.insert((*workload).clone(), format!("it cannot be placed: {why}"));
+                    failed.get_or_insert(Status::Materialising {
+                        workload: workload.to_string(),
+                        why,
+                    });
+                    continue;
+                }
+            };
+            next.agents.push(entry);
+            next.agents.sort_by(|a, b| a.workload.cmp(&b.workload));
+            // Rendered on trial: an agent that cannot be rendered costs
+            // itself alone, says why, and the others go on.
+            let files = match execute::platform_files(record, cluster, packs, &next) {
+                Ok(files) => files,
+                Err(why) => {
+                    // The failure may be an agent's already placed: it is
+                    // that agent's, and this one waits for it.
+                    if let Some(broken) = execute::unrendered_agent(record, cluster, packs, &next) {
+                        said.insert(
+                            (*workload).clone(),
+                            format!("it waits until the placed agent {broken} renders again: every change of the platform waits on it"),
+                        );
+                        said.insert(broken.clone(), why.clone());
+                        // A failure recorded earlier in this pass, a
+                        // task's too, stays the keeper's answer.
+                        failed.get_or_insert(Status::Materialising {
+                            workload: broken.to_string(),
+                            why: why.clone(),
+                        });
+                        unrendered = Some((broken, why));
+                        continue;
+                    }
+                    let why = format!("its placement cannot be rendered: {why}");
+                    said.insert((*workload).clone(), why.clone());
+                    failed.get_or_insert(Status::Materialising {
+                        workload: workload.to_string(),
+                        why,
+                    });
+                    continue;
+                }
+            };
+            let title = format!("Place {workload} on {cluster}");
+            let change = crate::branch::open(
+                host,
+                NewChange {
+                    branch,
+                    title: title.clone(),
+                    body: format!(
+                        "Tenir places the agent `{workload}` as it was accepted: `{}`, which Agent Substrate runs as it is, one copy for each session. Its file under `apps/` and its team's session driver under `system/` come with it.",
+                        file.image
+                    ),
+                    files,
+                },
+            )
+            .await?;
+            return Ok(Some(Status::Opened {
+                change: change.number,
+                title,
+            }));
+        }
+        // A placed agent whose file became a task stays as placed until
+        // retiring is built, and the task waits for it.
+        if platform.agents.iter().any(|p| &p.workload == *workload) {
+            continue;
+        }
+        // Nothing is placed while a placed agent does not render.
+        if unrendered.is_some() {
+            continue;
+        }
         let placed = platform.workloads.iter().find(|p| &p.workload == *workload);
         if placed.is_some_and(|p| {
             placed_as_accepted(p, file)
@@ -222,18 +484,18 @@ pub async fn materialise<H: GitHost + Sync>(
             title,
         }));
     }
-    let gone: Vec<&Placed> = platform
+    // Only a task comes off: a placed agent stays until retiring is built.
+    let gone: Vec<&WorkloadRef> = platform
         .workloads
         .iter()
-        .filter(|p| !accepted.iter().any(|(w, _)| **w == p.workload))
+        .map(|p| &p.workload)
+        .filter(|w| !accepted.iter().any(|(a, f)| a == w && !f.is_agent()))
         .collect();
-    let Some(first) = gone.first() else {
+    let failed = failed.or(waits);
+    let Some(first) = gone.first().filter(|_| unrendered.is_none()) else {
         return Ok(failed);
     };
-    let branch = format!(
-        "{branch_prefix}unplace/{}/{}",
-        first.workload.team, first.workload.name
-    );
+    let branch = format!("{branch_prefix}unplace/{}/{}", first.team, first.name);
     if matches!(
         closed.branch(host, &branch).await?,
         Branch::Open(_) | Branch::Closed(_)
@@ -241,17 +503,16 @@ pub async fn materialise<H: GitHost + Sync>(
         return Ok(failed);
     }
     let mut next = platform.clone();
-    next.workloads.retain(|p| p.workload != first.workload);
+    next.workloads.retain(|p| &p.workload != *first);
     let files = execute::platform_files(record, cluster, packs, &next).map_err(Error::Change)?;
-    let title = format!("Take {} off {cluster}", first.workload);
+    let title = format!("Take {first} off {cluster}");
     let change = crate::branch::open(
         host,
         NewChange {
             branch,
             title: title.clone(),
             body: format!(
-                "`{}` is no longer accepted, so Tenir takes its objects off the platform.",
-                first.workload
+                "`{first}` is no longer accepted, so Tenir takes its objects off the platform.",
             ),
             files,
         },

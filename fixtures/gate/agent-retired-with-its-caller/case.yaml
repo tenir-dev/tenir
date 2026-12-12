@@ -1,0 +1,12 @@
+# release-helper and the task that reaches it are retired in one change, each by its own team.
+base: agents
+remove:
+  - workloads/growth/release-helper/workload.yaml
+  - workloads/growth/release-helper/scenarios/remember/scenario.yaml
+  - workloads/claims/escalations/workload.yaml
+author: alice
+approvals: [carol]
+passes: true
+expect:
+  - { change: "workload claims/escalations removed", outcome: allowed, why: "team claims: approved by carol" }
+  - { change: "workload growth/release-helper removed", outcome: allowed, why: "team growth: alice is the author" }

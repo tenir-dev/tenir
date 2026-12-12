@@ -17,7 +17,7 @@ requires:
   - id: room
     source: "Tenir, docs/reference/upstream.md, Agent Substrate's requests as Tenir installs it"
     check:
-      room: { cpu: 190m, memory: 576Mi }
+      room: { cpu: 190m, memory: 576Mi, largestPod: { name: tenir-keeper, cpu: 100m, memory: 256Mi } }
 # Tenir itself: the keeper and its rights, the same objects whether `tenir
 # install` prints them for the first apply or the record holds them under
 # system/tenir/ afterwards. The keeper reads the cluster but not secret values,

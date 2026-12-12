@@ -1,0 +1,8 @@
+# growth leaves the charter (people, allocation, callers, reach; the credentials stay defined), with two agents accepted. Their files still render: the gate sends the
+# change to ops, as it does with tasks, and avery is ops. The agents are judged at their own next change. (Row T19.)
+base: agents-accepted
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: allocations, callers, people, reach", outcome: allowed, why: "ops: avery is the author" }

@@ -1,0 +1,10 @@
+# The same, and escalations is resized (its allocation alone): the keeper's own resize is allowed, so that it is not refused each time.
+base: agents
+remove:
+  - workloads/growth/release-helper/scenarios/remember/scenario.yaml
+author: alice
+approvals: [carol]
+passes: true
+expect:
+  - { change: "workload growth/release-helper changed: allocation, askFirst, image, keep, run.finishWithin, scenarios, serve, type", outcome: allowed, why: "team growth: alice is the author" }
+  - { change: "workload claims/escalations changed: allocation", outcome: allowed, why: "approved" }

@@ -1,0 +1,8 @@
+# A task with a 34-character name reaches an agent: its scenario run would be named <task>--s<hash>-<run id> in more than 63, and a name is never cut, so it is refused.
+base: agents
+author: carol
+approvals: [alice]
+passes: false
+expect:
+  - { change: "workload growth/release-helper changed: serve", outcome: allowed, why: "team growth: approved by alice" }
+  - { change: "workload claims/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa declared", outcome: refused, why: "its runs carry at most 33 whole" }

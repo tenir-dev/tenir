@@ -1,0 +1,8 @@
+# A task with a 33-character name reaches an agent: the actor of every run it has, a scenario run at its longest, carries the name whole in 63.
+base: agents
+author: carol
+approvals: [alice]
+passes: true
+expect:
+  - { change: "workload growth/release-helper changed: serve", outcome: allowed, why: "team growth: approved by alice" }
+  - { change: "workload claims/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa declared", outcome: allowed, why: "team claims: carol is the author" }

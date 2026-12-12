@@ -9,6 +9,7 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 | `allocations` | object | no | Each team's share of the cluster, and the `draft` allocation. |
 | `authority` | map of `Authority` | yes | For every class of change, whether Tenir may make it alone, must ask the owning crew, or must never make it. |
 | `bot` | `Login` | yes | The login that Tenir's pull requests come from. |
+| `callers` | object | no | Who may be named as a caller of each team's agents, besides the team's own tasks and agents. A caller outside it is a change of the class `reach`, which goes to ops. |
 | `cluster` | `Name` | yes | The cluster this charter governs. It names the file: `charter/<cluster>.yaml`. |
 | `console` | `Console` | no | Tenir's console, in this cluster. Without it, no console runs. |
 | `credentials` | object | no | What each credential named under `reach` is, by name. |
@@ -35,6 +36,7 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 | `cpu` | `Quantity` | yes |  |
 | `expiresAfter` | `Duration` | no | How long a draft workload lives. Only the `draft` allocation has it. |
 | `memory` | `Quantity` | yes |  |
+| `sessions` | integer | no | The most sessions that the team's agents may have at once, running or suspended, all together. Without it, the charter sets no cap. Only a team's allocation has it. |
 
 ### `Authority`
 
@@ -45,6 +47,15 @@ One of: `alone` or `ask` or `never`.
 An S3 bucket's name.
 
 One of: string.
+
+### `Callers`
+
+Who may be named as a caller of one team's agents, besides the team's own tasks and agents, which need no entry.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `namespaces` | list of `Name` | no | Pods in these namespaces, whatever service account they run as. |
+| `teams` | list of `Name` | no | Tenir tasks and agents of these teams. |
 
 ### `CharterKind`
 
@@ -196,7 +207,7 @@ The registry, as the user set it up: Tenir pushes what it builds there, with a S
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `mirror` | `RegistryPath` | no | Where every pack image is pulled from, under the digest the release pins. The user copies the images in, with `tenir copy-images` if they like. Without it, each image is pulled from where the release pins it. |
-| `pullSecret` | `Name` | no | The Secret that Tenir's service accounts name for kubelet's pulls. Without it, the nodes pull as they are set up to. |
+| `pullSecret` | `Name` | no | The Secret that Tenir's service accounts name for kubelet's pulls. Without it, the nodes pull as they are set up to. With agents, the user makes this Secret in `tenir-door` and in each team's `tenir-runs-<team>` too, since the door's key relay and each team's session driver run Tenir's image there; Tenir writes none and copies none, and says where a pod cannot pull Tenir's image. A failed step's evidence can hold the kubelet's message about such a pull, with the image and the registry's answer, scrubbed of credentials, and that evidence is written into the record. |
 | `pushSecret` | `Name` | yes | The Secret that the wrap Jobs push to `wraps` with. |
 | `readSecret` | `Name` | no | The Secret that the keeper reads `wraps`, the declared images and Tenir's releases with. Without it, `pushSecret`. |
 | `wraps` | `RegistryPath` | yes | Where Tenir pushes the images it builds: each team's wrapped image. |
@@ -280,21 +291,23 @@ One of: `v1alpha1`.
 
 ### `WorkloadType`
 
-The kinds of workload. This release runs tasks only.
+The kinds of workload: a task runs to its end, and an agent serves HTTP until it is retired.
 
-One of: `task`.
+One of: `task` or `agent`.
 
 ## `workloads/<team>/<name>/workload.yaml`
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `allocation` | `WorkloadAllocation` | no | What one run may use, out of the team's allocation. |
-| `askFirst` | list of `AskFirst` | no | What Tenir must ask the owner before changing. |
+| `allocation` | `WorkloadAllocation` | no | What one run of a task, or one running session of an agent, may use, out of the team's allocation. |
+| `askFirst` | list of `AskFirst` | no | What Tenir must ask the owner before changing. Without it, a task asks about its image, model, tools, hosts and repositories, and an agent about its image, model, tools, hosts, agents and callers. |
 | `image` | `ImageRef` | yes | The image. A declaration may name a tag; an accepted workload is pinned by digest. |
+| `keep` | `Keep` | no | What each session of an agent keeps. Only an agent has it. |
 | `kind` | `WorkloadKind` | yes |  |
 | `pass` | `PassRule` | no | How many runs of each scenario must pass, out of how many. |
 | `reach` | `WorkloadReach` | no |  |
-| `run` | `Run` | no |  |
+| `run` | `Run` | no | How a task runs. An agent has `serve` instead. |
+| `serve` | `Serve` | no | How an agent is called, per session or per tenant. Only an agent has it. |
 | `team` | `Name` | yes | The team that owns the workload. It names the directory: `workloads/<team>/<name>/`. |
 | `type` | `WorkloadType` | yes |  |
 | `version` | `Version` | yes |  |
@@ -302,7 +315,13 @@ One of: `task`.
 
 ### `AskFirst`
 
-One of: `image` or `model` or `tools` or `hosts` or `repositories`.
+One of: `image` or `model` or `tools` or `hosts` or `repositories` or `agents` or `callers`.
+
+### `Caller`
+
+A caller of an agent: team/name for a Tenir task or agent, or pod:namespace/account for a pod's service account.
+
+One of: string.
 
 ### `Duration`
 
@@ -328,6 +347,21 @@ A container image, pinned by digest once accepted: registry/repository@sha256:â€
 
 One of: string.
 
+### `Keep`
+
+What each session of an agent keeps.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `files` | list of `KeptDir` | no | The directories that are to survive a suspend, a new version, a replaced worker and a Substrate upgrade. Nothing else is to. Not built yet: nothing suspends a session or saves its files, so kept files do not survive a worker's end. |
+| `saveEvery` | `Duration` | no | How often a session that never goes idle is to be saved: a suspend that waits until its files are in storage. Accepted and not acted on yet. |
+
+### `KeptDir`
+
+An absolute directory that a session keeps, such as /data.
+
+One of: string.
+
 ### `Name`
 
 Lowercase letters, digits and inner hyphens, as in a Kubernetes namespace.
@@ -339,6 +373,12 @@ One of: string.
 How many runs must pass, out of how many, such as "4 of 5".
 
 One of: string.
+
+### `Per`
+
+What one actor serves.
+
+One of: `session` or `tenant`.
 
 ### `Quantity`
 
@@ -359,6 +399,37 @@ A five-field cron schedule, or @hourly, @daily, @weekly, @monthly or @yearly, in
 
 One of: string.
 
+### `Serve`
+
+How an agent is called and kept running. Without `per`, one actor serves each session. What this release does with an agent: Tenir places an accepted agent and its team's session driver, and a caller that the agent lists reaches it through the door, one actor for each session. It does not yet draft an agent, run a trial of one, place a new version over a placed agent, take one off, or suspend, save, expire or end a session. So `suspendAfter`, `resumeWithin`, `sessions.expireAfter` and `moveEveryone`, here, and `saveEvery`, under `keep`, are accepted and not acted on yet. A change of a placed agent's `callers`, its reach or its `atOnce` passes the gate and does not take effect: the placed ones stay in force.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `answerWithin` | `Duration` | no | How long one answer may take, at most 5 minutes. |
+| `callers` | list of `Caller` | no | Who may call: `team/name` for a Tenir task or agent, or `pod:namespace/account` for a pod's service account. |
+| `moveEveryone` | boolean | no | Marks this version "move everyone": each session is to move to it at its next suspend, instead of finishing on the version it started on. Accepted and not acted on yet: no new version is placed over a placed agent. It keeps the same files as the version it replaces. The mark holds for the version it came with and for no later one: a later version that carries it still is refused, and one without it moves nobody. |
+| `per` | `Per` | no | `session`: one actor for each caller and `Tenir-Session` value. `tenant`: one actor for each tenant. |
+| `ready` | `UrlPath` | no | The path that answers 200 when the agent can take requests. |
+| `resumeWithin` | `Duration` | no | How soon a suspended session answers again, at most 8 seconds. Accepted and not acted on yet: no session is suspended. |
+| `sessions` | `Sessions` | no | How many sessions may exist, and how long an idle one is kept. |
+| `suspendAfter` | `Duration` | no | How long a session goes without a request in flight before it is suspended. Accepted and not acted on yet: Tenir suspends no idle session. |
+| `tenantsFrom` | list of `Caller` | no | For `per: tenant` only: the callers trusted to name the tenant in `Tenir-Tenant`. Without it, each caller is its own tenant. |
+
+### `Sessions`
+
+How many sessions of an agent may exist, and how long an idle one is kept.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `expireAfter` | `Duration` | no | How long a session that gets no request is kept before it is to be deleted with its files. Without it, 7 days. Accepted and not acted on yet: Tenir expires no session. |
+| `max` | integer | no | The most sessions that may exist, running or suspended. Without it, 100. |
+
+### `UrlPath`
+
+A path on the agent's HTTP server, such as /healthz.
+
+One of: string.
+
 ### `Version`
 
 The version of every record file. A change to the shape of a file after the first tagged release comes with a new version and a migration note.
@@ -373,7 +444,7 @@ One of: `keep-last-version` or `pause`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `atOnce` | integer | yes | How many runs may exist at once. |
+| `atOnce` | integer | yes | How many runs may exist at once: for an agent, how many sessions may run at once. |
 | `cpu` | `Quantity` | yes | CPU for one run. |
 | `memory` | `Quantity` | yes | Memory for one run. |
 
@@ -385,36 +456,84 @@ One of: `Workload`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
+| `agents` | list of `WorkloadRef` | no | Agents this workload may call, as `team/name`. Each of them lists this workload among its callers. For an agent, a call to another agent is accepted and not yet shown to work. |
 | `hosts` | list of `Host` | no |  |
 | `model` | `Name` | no | The model credential, by name, out of those the charter gives the team. |
 | `repositories` | list of `GitUrl` | no |  |
 
+### `WorkloadRef`
+
+A workload by team and name, such as growth/release-notes.
+
+One of: string.
+
 ### `WorkloadType`
 
-The kinds of workload. This release runs tasks only.
+The kinds of workload: a task runs to its end, and an agent serves HTTP until it is retired.
 
-One of: `task`.
+One of: `task` or `agent`.
 
 ## `workloads/<team>/<name>/scenarios/<scenario>/scenario.yaml`
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `check` | `Check` | yes |  |
+| `check` | `Check` | no | How a run of a task is judged, or the answer to an agent's single request. An agent's steps carry a check each. |
 | `goal` | string | yes | What the agent is asked to achieve. |
 | `kind` | `ScenarioKind` | yes |  |
+| `request` | `Request` | no | The request of an agent's scenario that has one request and no steps. |
 | `runs` | integer | no | How many times the scenario runs. Without it, the workload's pass rule gives the number. |
-| `settings` | map of string | no | Environment variables for the run. |
+| `settings` | map of string | no | Environment variables for the run of a task. |
+| `steps` | list of `Step` | no | The requests of an agent's scenario, and the suspends between them. Every run is a fresh session, and its steps go to that one session in order. Not run yet: Tenir runs no trial or proof of an agent, so its scenario's requests and suspend steps are accepted and not run. |
 | `version` | `Version` | yes |  |
+
+### `AnswerCheck`
+
+What an answer must look like.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `body` | string | no | A regular expression that the answer's body must match. |
+| `status` | integer | yes | The HTTP status of the answer. |
 
 ### `Check`
 
 How a run of the scenario is judged. Exactly one.
 
-One of: object or object or object.
+One of: object or object or object or object.
+
+### `Method`
+
+One of: `GET` or `POST` or `PUT` or `PATCH` or `DELETE`.
+
+### `Request`
+
+One request to an agent's session.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `body` | string | no | The request's body. |
+| `method` | `Method` | no | The HTTP method. Without it, `GET`. |
+| `path` | `UrlPath` | yes | The path on the agent's server. |
 
 ### `ScenarioKind`
 
 One of: `Scenario`.
+
+### `Step`
+
+One step of an agent's scenario: a request with the check on its answer, or a suspend. A suspend step suspends the session and resumes it on the next request, which proves that what the agent keeps survives a suspend. Not run yet: Tenir runs no trial or proof of an agent, so an agent's scenario, its requests and its suspend steps are accepted and not run.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `check` | `Check` | no | The check on the answer to `request`: `answer`. |
+| `request` | `Request` | no |  |
+| `suspend` | boolean | no | Suspends the session. A step has either `request` or `suspend`. |
+
+### `UrlPath`
+
+A path on the agent's HTTP server, such as /healthz.
+
+One of: string.
 
 ### `Version`
 
@@ -626,6 +745,7 @@ One of: string.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
+| `agents` | list of `PlacedAgent` | no | The agents whose files and whose team's session driver are on the platform, each as it was last accepted. An agent is not wrapped and has no run: Agent Substrate runs its image as it was accepted, one copy for each session. |
 | `build` | `Build` | no | Set while the first build of an empty cluster is under way, from the pull request that opens it to the one that ends it, done or undone. Its components are in the build's order, and none carries `change`. |
 | `cluster` | `Name` | yes |  |
 | `components` | list of `Component` | no |  |
@@ -642,6 +762,12 @@ The first build of an empty cluster, under way: every install step of every comp
 | --- | --- | --- | --- |
 | `entry` | `Id` | yes | The build's changelog entry, which holds all its steps. |
 | `from` | string | yes | The record's revision when the build opened, as a full commit id. An undo takes out every component that the platform there does not hold, so it never changes while the build is under way. |
+
+### `Caller`
+
+A caller of an agent: team/name for a Tenir task or agent, or pod:namespace/account for a pod's service account.
+
+One of: string.
 
 ### `Component`
 
@@ -706,6 +832,21 @@ One of: string.
 | `target` | string | no | The version an upgrade moves the component to. An install or a removal has none. |
 | `wrapped` | map of `ImageRef` | no | The workloads' images wrapped with the runner the change moves to, by `<team>/<name>`. |
 
+### `Keep`
+
+What each session of an agent keeps.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `files` | list of `KeptDir` | no | The directories that are to survive a suspend, a new version, a replaced worker and a Substrate upgrade. Nothing else is to. Not built yet: nothing suspends a session or saves its files, so kept files do not survive a worker's end. |
+| `saveEvery` | `Duration` | no | How often a session that never goes idle is to be saved: a suspend that waits until its files are in storage. Accepted and not acted on yet. |
+
+### `KeptDir`
+
+An absolute directory that a session keeps, such as /data.
+
+One of: string.
+
 ### `Name`
 
 Lowercase letters, digits and inner hyphens, as in a Kubernetes namespace.
@@ -717,6 +858,12 @@ One of: string.
 A parameter's value: text, a whole number, a flag, or a map of text by name, for a parameter that the pack takes as a map, such as settings passed on from the charter.
 
 One of: boolean or integer or string or map of string.
+
+### `Per`
+
+What one actor serves.
+
+One of: `session` or `tenant`.
 
 ### `Phase`
 
@@ -749,6 +896,20 @@ A workload as it was materialised. Its objects under `system/`, `apps/` and `ax/
 | `schedule` | `Schedule` | no | Without a schedule, the workload runs on demand only. |
 | `workload` | `WorkloadRef` | yes |  |
 
+### `PlacedAgent`
+
+An agent as it was placed: everything of its accepted file that renders (design 19.13). Its file, in a ConfigMap under `apps/`, the door's route to it, and its team's session driver under `system/` are rendered from this entry and the charter, never from the workload's file as it stands. So an owner's later change to the file, its retirement or its removal waits in the record until Tenir places the agent again.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `allocation` | `WorkloadAllocation` | yes | What one session may use, and how many run at once, as it was accepted. |
+| `image` | `ImageRef` | yes | The owner's image, pinned by digest, as it was accepted. Agent Substrate runs it as it is. |
+| `keep` | `Keep` | no | What each session keeps, as it was accepted. |
+| `placedAt` | `Timestamp` | no | When Tenir placed it. |
+| `reach` | `WorkloadReach` | no | What its sessions reach, as it was accepted. |
+| `serve` | `Serve` | yes | How it is called, as it was accepted: who may call, per session or per tenant, the ready path, the times and the session limits. |
+| `workload` | `WorkloadRef` | yes |  |
+
 ### `PlatformKind`
 
 One of: `Platform`.
@@ -765,9 +926,40 @@ A five-field cron schedule, or @hourly, @daily, @weekly, @monthly or @yearly, in
 
 One of: string.
 
+### `Serve`
+
+How an agent is called and kept running. Without `per`, one actor serves each session. What this release does with an agent: Tenir places an accepted agent and its team's session driver, and a caller that the agent lists reaches it through the door, one actor for each session. It does not yet draft an agent, run a trial of one, place a new version over a placed agent, take one off, or suspend, save, expire or end a session. So `suspendAfter`, `resumeWithin`, `sessions.expireAfter` and `moveEveryone`, here, and `saveEvery`, under `keep`, are accepted and not acted on yet. A change of a placed agent's `callers`, its reach or its `atOnce` passes the gate and does not take effect: the placed ones stay in force.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `answerWithin` | `Duration` | no | How long one answer may take, at most 5 minutes. |
+| `callers` | list of `Caller` | no | Who may call: `team/name` for a Tenir task or agent, or `pod:namespace/account` for a pod's service account. |
+| `moveEveryone` | boolean | no | Marks this version "move everyone": each session is to move to it at its next suspend, instead of finishing on the version it started on. Accepted and not acted on yet: no new version is placed over a placed agent. It keeps the same files as the version it replaces. The mark holds for the version it came with and for no later one: a later version that carries it still is refused, and one without it moves nobody. |
+| `per` | `Per` | no | `session`: one actor for each caller and `Tenir-Session` value. `tenant`: one actor for each tenant. |
+| `ready` | `UrlPath` | no | The path that answers 200 when the agent can take requests. |
+| `resumeWithin` | `Duration` | no | How soon a suspended session answers again, at most 8 seconds. Accepted and not acted on yet: no session is suspended. |
+| `sessions` | `Sessions` | no | How many sessions may exist, and how long an idle one is kept. |
+| `suspendAfter` | `Duration` | no | How long a session goes without a request in flight before it is suspended. Accepted and not acted on yet: Tenir suspends no idle session. |
+| `tenantsFrom` | list of `Caller` | no | For `per: tenant` only: the callers trusted to name the tenant in `Tenir-Tenant`. Without it, each caller is its own tenant. |
+
+### `Sessions`
+
+How many sessions of an agent may exist, and how long an idle one is kept.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `expireAfter` | `Duration` | no | How long a session that gets no request is kept before it is to be deleted with its files. Without it, 7 days. Accepted and not acted on yet: Tenir expires no session. |
+| `max` | integer | no | The most sessions that may exist, running or suspended. Without it, 100. |
+
 ### `Timestamp`
 
 An RFC 3339 time such as 2026-11-20T07:00:03Z.
+
+One of: string.
+
+### `UrlPath`
+
+A path on the agent's HTTP server, such as /healthz.
 
 One of: string.
 
@@ -781,7 +973,7 @@ One of: `v1alpha1`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `atOnce` | integer | yes | How many runs may exist at once. |
+| `atOnce` | integer | yes | How many runs may exist at once: for an agent, how many sessions may run at once. |
 | `cpu` | `Quantity` | yes | CPU for one run. |
 | `memory` | `Quantity` | yes | Memory for one run. |
 
@@ -789,6 +981,7 @@ One of: `v1alpha1`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
+| `agents` | list of `WorkloadRef` | no | Agents this workload may call, as `team/name`. Each of them lists this workload among its callers. For an agent, a call to another agent is accepted and not yet shown to work. |
 | `hosts` | list of `Host` | no |  |
 | `model` | `Name` | no | The model credential, by name, out of those the charter gives the team. |
 | `repositories` | list of `GitUrl` | no |  |

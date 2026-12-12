@@ -1,0 +1,8 @@
+# A task reaching a credential that the charter does not define is judged as before, and the gate does not look the credential up: the reach is
+# not growth's, so it goes to ops, and with their approval the task is accepted. Not changed by row T21.
+base: agents
+author: alice
+approvals: [avery]
+passes: true
+expect:
+  - { change: workload growth/digest-bot declared, outcome: allowed, why: "ops: approved by avery" }

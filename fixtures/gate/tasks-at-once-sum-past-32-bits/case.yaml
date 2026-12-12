@@ -1,0 +1,18 @@
+# Two tasks that each allow three billion runs at once, and a third that allows one, in a team that holds four billion: the runs at once, summed, do not fit 32 bits (they would wrap to under four billion), and every one goes to ops as it should.
+base: agents-wide
+author: alice
+approvals: []
+passes: false
+expect:
+  - change: workload growth/digest-a declared
+    outcome: needs
+    from: [ops]
+    why: "6000000002 runs at once, beyond growth's allocation"
+  - change: workload growth/digest-b declared
+    outcome: needs
+    from: [ops]
+    why: "6000000002 runs at once, beyond growth's allocation"
+  - change: workload growth/digest-c declared
+    outcome: needs
+    from: [ops]
+    why: "6000000002 runs at once, beyond growth's allocation"

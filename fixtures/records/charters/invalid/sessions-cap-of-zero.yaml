@@ -1,0 +1,21 @@
+# expect: allocations.growth.sessions | must be at least 1
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams: { growth: [alice], support: [sam] }
+mayRun: [{ type: task, sandbox: gvisor }, { type: agent, sandbox: gvisor }]
+allocations:
+  growth: { cpu: "8", memory: 16Gi, atOnce: 24, sessions: 0 }
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask

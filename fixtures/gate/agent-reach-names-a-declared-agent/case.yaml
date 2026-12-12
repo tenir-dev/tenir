@@ -1,0 +1,8 @@
+# A task reaches an agent that is only declared, and not accepted: it has no callers to list it among.
+base: agents
+author: carol
+approvals: []
+passes: false
+expect:
+  - { change: workload growth/draft-helper declared, outcome: refused, why: "not ready to accept" }
+  - { change: workload claims/nightly-triage declared, outcome: refused, why: "growth/draft-helper, which is only declared" }

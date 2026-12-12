@@ -4,6 +4,7 @@
 //! The scenarios, by name.
 
 mod adopt_existing;
+mod agent_first;
 mod argo_cd_reads;
 mod build_fails_midway;
 mod build_from_empty;
@@ -55,7 +56,41 @@ pub const ALL: &[&str] = &[
     "remove-tenir",
     "rebuild-from-record",
     "engine-eval",
+    "agent-first",
 ];
+
+/// The scenarios whose platform needs more nodes than one, and how many.
+/// `agent-first`'s platform (Agent Substrate, the worker pool, the door and
+/// a session driver) does not fit one node of a 4-CPU runner
+/// (`suite/cluster/substrate-nodes.patch`, suite run 48725046672), and the
+/// other scenarios stay on one node: on two, the scheduler sees twice the
+/// host's CPU and every DaemonSet runs twice, so their verdicts would no
+/// longer compare with those of runs before.
+const NODES: &[(&str, usize)] = &[("agent-first", 2)];
+
+/// How many nodes the scenario's cluster needs: one for all but those of
+/// [`NODES`].
+pub fn nodes_needed(name: &str) -> usize {
+    NODES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(1, |(_, nodes)| *nodes)
+}
+
+/// The scenarios of [`ALL`] a cluster of `nodes` nodes holds, in order, and
+/// those it leaves out.
+pub fn full_run(nodes: usize) -> (Vec<&'static str>, Vec<&'static str>) {
+    ALL.iter().partition(|name| nodes_needed(name) <= nodes)
+}
+
+/// Why a scenario is not run on a cluster of `has` nodes, and how to run
+/// it: one line.
+pub fn too_few_nodes(name: &str, has: usize) -> String {
+    let needs = nodes_needed(name);
+    format!(
+        "it needs a cluster of {needs} nodes and this one has {has}; run it alone on {needs}: TENIR_SUITE_NODES={needs} suite/run.sh {name}"
+    )
+}
 
 pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
     crate::keeper::forget();
@@ -80,6 +115,7 @@ pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
         "upgrade" => upgrade::run(cluster).await,
         "rebuild-from-record" => rebuild_from_record::run_scenario(cluster).await,
         "engine-eval" => engine_eval::run(cluster).await,
+        "agent-first" => agent_first::run(cluster).await,
         // Not among ALL: it needs a person in a Slack channel.
         "slack-live" => slack_live::run(cluster).await,
         // Not among ALL, so that a full run needs no Chrome: a release's
@@ -89,5 +125,42 @@ pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
         // GitHub App and a model key.
         "console-live" => console_live::run(cluster).await,
         other => bail!("no scenario {other}; the scenarios are {}", ALL.join(", ")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ALL, full_run, nodes_needed, too_few_nodes};
+
+    #[test]
+    fn agent_first_alone_needs_two_nodes() {
+        assert_eq!(nodes_needed("agent-first"), 2);
+        for name in ALL.iter().filter(|n| **n != "agent-first") {
+            assert_eq!(nodes_needed(name), 1, "{name}");
+        }
+        assert_eq!(nodes_needed("console"), 1);
+    }
+
+    #[test]
+    fn a_full_run_on_one_node_leaves_out_agent_first_alone() {
+        let (run, left) = full_run(1);
+        assert_eq!(left, ["agent-first"]);
+        let before: Vec<&str> = ALL
+            .iter()
+            .copied()
+            .filter(|n| *n != "agent-first")
+            .collect();
+        assert_eq!(run, before, "the others run, in their order");
+        let (run, left) = full_run(2);
+        assert_eq!(run, ALL);
+        assert!(left.is_empty());
+    }
+
+    #[test]
+    fn the_reason_says_how_to_run_it() {
+        assert_eq!(
+            too_few_nodes("agent-first", 1),
+            "it needs a cluster of 2 nodes and this one has 1; run it alone on 2: TENIR_SUITE_NODES=2 suite/run.sh agent-first"
+        );
     }
 }

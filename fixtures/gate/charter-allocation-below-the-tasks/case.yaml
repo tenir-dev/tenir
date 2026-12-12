@@ -1,0 +1,8 @@
+# A record with tasks only: growth's share goes below what its tasks take, and the gate does what it has always done for tasks, which is
+# to ask ops, and avery is ops. Nothing about a task is judged again when the charter changes under it. (Row T18.)
+base: lab
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: allocations", outcome: allowed, why: "ops: avery is the author" }

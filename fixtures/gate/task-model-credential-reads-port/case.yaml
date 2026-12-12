@@ -1,0 +1,7 @@
+# A task reaching the same credential is judged as before: a task's render sets the variable, and nothing else in the pod does.
+base: agents-credentials
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: workload growth/digest-bot declared, outcome: allowed, why: "team growth: alice is the author" }

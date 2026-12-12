@@ -1,0 +1,12 @@
+# A team named tenir-trial, the atespace where every team's trial runs live
+# (register G11): its agent would make its session driver an editor of that
+# atespace, and every driver would read a trial's actor as that team's
+# workload. The gate refuses the agent, with why. The team's tasks are judged
+# as any team's (task-team-named-like-tenir-s-trial-atespace).
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: allocations, people", outcome: needs, from: [ops], why: "only ops change the charter" }
+  - { change: workload tenir-trial/digest-bot declared, outcome: refused, why: "team tenir-trial may not have an agent: a team that has agents gets an Agent Substrate atespace named after it, which its session driver edits, and tenir-trial is an atespace Tenir names itself, where every team's trial runs live" }

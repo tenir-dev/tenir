@@ -371,3 +371,99 @@ async fn status_shows_no_secret_that_a_tick_s_error_quotes() {
         "{body}"
     );
 }
+
+/// The record has an agent, and the platform the settings of tasks alone:
+/// the keeper opens Agent Substrate's settings change first, with no change
+/// marker. A person who closes it declines it as a component's change: the
+/// record takes the decline, and the rest of the plan waits on it, as the
+/// status says.
+#[tokio::test]
+async fn a_platform_s_new_settings_come_first_and_a_closed_one_holds_the_plan() {
+    // The tree's generated files, as its sources render them now.
+    let mut files = tree("agents");
+    files.retain(|path, _| {
+        !(path.starts_with("platform/lab/system/") || path == "platform/lab/REBUILD.md")
+    });
+    let (record, errors) = tenir_record::Snapshot::from_files(
+        files
+            .iter()
+            .filter_map(|(path, bytes)| Some((path.clone(), bytes.clone()?)))
+            .collect(),
+    );
+    assert!(errors.is_empty(), "{errors:#?}");
+    let generated = tenir_packs::render::render(
+        &record,
+        &Name::new("lab").unwrap(),
+        &Index::builtin().unwrap(),
+        &tenir_packs::render::ArgoCd,
+    )
+    .unwrap();
+    for (path, bytes) in generated.files {
+        files.insert(path.to_string(), Some(bytes));
+    }
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper(
+        LocalHost::create(
+            dir.path(),
+            &files,
+            "tenir[bot]",
+            Identity {
+                name: "tenir[bot]".into(),
+                email: "tenir@example.test".into(),
+            },
+            Box::new(|_| Gate::Pending),
+        )
+        .unwrap(),
+    );
+    let status = keeper.tick().await;
+    assert!(
+        matches!(&status, Status::Opened { title, .. } if title == "Change agent-substrate's settings on lab"),
+        "{status:?}"
+    );
+    let platform = RecordPath::parse("platform/lab/platform.yaml").unwrap();
+    let open = keeper.host.open_changes(&platform).await.unwrap();
+    assert_eq!(open.len(), 1, "{open:#?}");
+    let branch = open[0].change.branch.clone();
+    assert!(branch.contains("settings-agent-substrate-"), "{branch}");
+    let shown = std::process::Command::new("git")
+        .arg("-C")
+        .arg(keeper.host.repository())
+        .args(["show", &format!("{branch}:platform/lab/platform.yaml")])
+        .output()
+        .unwrap();
+    assert!(shown.status.success());
+    let text = String::from_utf8(shown.stdout).unwrap();
+    for wanted in [
+        "spiffe://cluster.local/ns/tenir-door/sa/door",
+        "agentTeams: growth",
+        "globalViewers: system:serviceaccount:tenir-system:tenir-keeper",
+    ] {
+        assert!(text.contains(wanted), "{wanted} in {text}");
+    }
+    assert!(!text.contains("change:"), "no change marker: {text}");
+    // Declined: nothing of the plan opens, and the status says why.
+    keeper.host.close(&open[0].change).unwrap();
+    let status = keeper.tick().await;
+    match &status {
+        Status::Declined {
+            title, way_back, ..
+        } => {
+            assert_eq!(title, "Change agent-substrate's settings on lab");
+            assert!(
+                way_back.contains("wait on it, with every other change of the plan"),
+                "{way_back}"
+            );
+            assert!(
+                way_back.contains("the router would not admit the door"),
+                "{way_back}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let open = keeper.host.all_open_changes().await.unwrap();
+    assert!(
+        open.iter()
+            .all(|c| c.title == "Change agent-substrate's settings: declined"),
+        "{open:#?}"
+    );
+}

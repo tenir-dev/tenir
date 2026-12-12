@@ -1,0 +1,8 @@
+kind: Workload
+version: v1alpha1
+type: task
+team: claims
+image: ghcr.io/acme/agents/nightly-triage@sha256:6262626262626262626262626262626262626262626262626262626262626262
+run: { finishWithin: 10m }
+allocation: { cpu: "1", memory: 2Gi, atOnce: 1 }
+pass: 4 of 5

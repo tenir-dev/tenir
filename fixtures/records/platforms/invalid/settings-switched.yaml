@@ -1,0 +1,12 @@
+# expect: components[0].change.target | no image wrapped or switched
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.3.0
+components:
+  - name: tenir-workers
+    pack: worker-pool
+    version: v1.0.1
+    parameters: { size: 2, workerCpu: "1", workerMemory: 2Gi }
+    reason: The accepted workloads' runs, and AX's canary task.
+    change: { phase: upgrade, target: v1.0.1, step: pool, entry: settings-tenir-workers-0123456789abcdef, paused: true, switched: true }
