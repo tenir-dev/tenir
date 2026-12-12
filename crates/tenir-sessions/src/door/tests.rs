@@ -2096,12 +2096,13 @@ async fn a_session_idle_for_expire_after_is_deleted_and_its_name_opens_a_new_emp
 
 #[tokio::test]
 async fn a_candidate_session_expires_after_ten_idle_minutes_and_a_serving_one_keeps_expire_after() {
-    let r = settled_rig(notes()).await;
+    // An answer limit of 1 s, so that the replica is settled.
+    let file = quick(|f| f.settings.suspend_after = every("1h"));
+    let r = settled_rig(file.clone()).await;
     r.door.set_candidate_idle(Duration::from_secs(1));
     // Both sessions were made an hour ago, and had no request since.
     r.fake
         .set_time(std::time::SystemTime::now() - Duration::from_secs(3600));
-    let file = notes();
     let helpdesk = tenir_record::agent::Caller::parse("pod:support/helpdesk").unwrap();
     let serving = r
         .driver
@@ -2160,6 +2161,34 @@ async fn a_new_replica_deletes_no_session_before_it_has_watched_it_for_expire_af
     tokio::time::sleep(Duration::from_millis(1000)).await;
     assert_eq!(door.sweep().await.expired, vec![actor.clone()]);
     assert!(r.fake.actor("growth", &actor).is_none());
+}
+
+/// Finding 4 of the review of #312: after a change of leader, expiry
+/// waits, as suspends do, until the replica has acted for the answer
+/// limit: a request the other replica let in may still be on its way.
+#[tokio::test]
+async fn a_new_leader_deletes_nothing_before_it_has_acted_for_the_answer_limit() {
+    let file = quick(|f| {
+        f.settings.answer_within = every("2s");
+        f.settings.sessions.expire_after = every("1s");
+    });
+    let r = rig_with(file.clone()).await;
+    r.door.set_slack(Duration::ZERO);
+    r.fake
+        .set_time(std::time::SystemTime::now() - Duration::from_secs(3600));
+    let helpdesk = tenir_record::agent::Caller::parse("pod:support/helpdesk").unwrap();
+    let opened = r
+        .driver
+        .open_session(&file, &crate::testing::session(&helpdesk, "s").ask())
+        .await
+        .unwrap();
+    let actor = opened.actor.name().to_owned();
+    // Watched for 1.2 s, its expireAfter, and not settled: kept.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(r.door.sweep().await, Swept::default());
+    assert!(r.fake.actor("growth", &actor).is_some());
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(r.door.sweep().await.expired, vec![actor.clone()]);
 }
 
 #[tokio::test]

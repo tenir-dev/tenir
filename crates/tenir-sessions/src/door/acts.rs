@@ -569,7 +569,9 @@ impl<L: Lease> Door<L> {
     /// session that has had no request for `sessions.expireAfter` (a
     /// candidate session for 10 minutes) and is suspended or crashed is
     /// deleted. At most [`SWEEP_IN_FLIGHT`] at once. A replica that does not
-    /// act does nothing.
+    /// act does nothing, and one that has acted for less than the agent's
+    /// answer limit and [`LOG_SLACK`] neither suspends nor deletes
+    /// ([`Door::settled`]).
     ///
     /// A session's time without a request is the shortest of what this
     /// server counted, the time since Agent Substrate last changed it (its
@@ -623,6 +625,13 @@ impl<L: Lease> Door<L> {
                 let Some(file) = self.file_of(&actor) else {
                     continue;
                 };
+                // As suspends do: after a change of leader, a request the
+                // other replica let in may still be on its way to a
+                // suspended session, which the router has not yet marked
+                // resuming.
+                if !self.settled(&file, now) {
+                    continue;
+                }
                 let Some((_, kind)) = agent_of(&actor) else {
                     continue;
                 };
