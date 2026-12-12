@@ -11,18 +11,29 @@
 //! | A session has run for `saveEvery` | Suspends it synchronously at its first moment with no request in flight: when its last request's log line comes, or at a sweep | One resume, at the next request |
 //! | A session has had no request for `sessions.expireAfter` (a candidate session for 10 minutes) | Deletes it with its files, while Agent Substrate reads it suspended or crashed | A new, empty session if the caller comes back |
 //! | `DELETE …/_tenir/session` | Ends the caller's own session, whatever its state | 204; then a new, empty session under the same name |
-//! | A request needs a place to run and the agent runs `atOnce` sessions | Suspends the running session quiet longest with no request in flight, then lets the request in | The answer, later by the save; 503 with `Retry-After` when none can be suspended |
-//! | A request for a session with a suspend or an end under way | Lets nothing in | 503 with `Retry-After` |
+//! | A request needs a place to run and the agent runs `atOnce` sessions | Suspends the running session quiet longest with no request in flight, waits for the suspend, then lets the request in; one place for one session, however many of its requests come at once | The answer, later by the save; 503 with `Retry-After` when none can be suspended, or when the suspend outlasts [`super::WAIT_MOST`] (the place it frees is then held for the retry) |
+//! | A request for a session with a suspend under way | Waits for the suspend to end, up to [`super::WAIT_MOST`] from the question's arrival, then lets the request in, and the router resumes the session | Nothing at an idle suspend, one resume at a save; 503 with `Retry-After` past the wait |
+//! | A request for a session with an end under way | Lets nothing in | 503 with `Retry-After` |
 //! | A request for a session Agent Substrate reads crashed | Lets nothing in, and gives back its place | 503 with a fixed sentence: end the session |
 //!
 //! **What "in flight" is.** A request counts from the moment this server
 //! lets it in, under the lock that also marks a suspend, until its access-log
 //! line comes, or the agent's answer limit and [`super::LOG_SLACK`] pass.
-//! So a suspend never starts while a request it would cut is counted, and
-//! the request that arrives during a suspend is told to try again later
-//! instead of reaching an actor whose save is under way: a suspend cuts a
-//! request in flight (C5), and the router, asked during a suspend, waits and
-//! resumes the session, which the server would not have counted.
+//! So a suspend never starts while a request it would cut is counted (a
+//! suspend cuts a request in flight, C5), and the request that arrives
+//! during a suspend waits until the suspend's call has returned and what
+//! came of it is kept, before it is let in and counted.
+//!
+//! **Why a request let in after a suspend keeps the save.** It reaches the
+//! router only once Agent Substrate has answered the suspend. A save is a
+//! synchronous suspend, which Agent Substrate answers once the snapshot is
+//! made (C5: 0.5 to 1.3 s with 100 MB, read back with the same hash after
+//! the resume). So the router resumes the session from that snapshot, and
+//! the request cannot cut the save it waited for. The wait is bounded by
+//! [`super::WAIT_MOST`], a second under the door's deadline for the
+//! driver's answer, so the caller gets "try again later" with
+//! `Retry-After`, not the door's bare 503; a suspend that outlasts it goes
+//! on.
 //!
 //! **What it cannot count.** The requests the other replica let in before
 //! this one started to act: their log lines may go nowhere. So for the
@@ -167,13 +178,16 @@ impl<L: Lease> Door<L> {
         }
     }
 
-    /// What `actor`'s place waits for, if anything.
+    /// What `actor`'s place waits for, if anything: its own suspend, or the
+    /// suspend that makes it room. An end is waited for by nobody.
     fn waits(flight: &Flight, actor: &str) -> Option<&'static str> {
-        flight
-            .life
-            .making
-            .contains_key(actor)
-            .then_some("the suspend that makes it room")
+        if flight.life.busy.get(actor) == Some(&Busy::Suspending) {
+            Some("its suspend")
+        } else if flight.life.making.contains_key(actor) {
+            Some("the suspend that makes it room")
+        } else {
+            None
+        }
     }
 
     /// The refusal of a question for a session of `file`'s agent that needs
@@ -371,16 +385,10 @@ impl<L: Lease> Door<L> {
                 format!("session {actor} is crashed, as Agent Substrate reads it"),
             ));
         }
-        if let Some(busy) = life.busy.get(actor) {
+        if life.busy.get(actor) == Some(&Busy::Ending) {
             return Place::No(Refused::fixed(
                 Sentence::Later,
-                format!(
-                    "session {actor} has {} under way",
-                    match busy {
-                        Busy::Suspending => "a suspend",
-                        Busy::Ending => "an end",
-                    }
-                ),
+                format!("session {actor} has an end under way"),
             ));
         }
         if Self::waits(flight, actor).is_some() {
@@ -454,17 +462,32 @@ impl<L: Lease> Door<L> {
             made_room = true;
             let door = self.clone();
             let file = file.clone();
-            let freed = tokio::spawn(async move {
-                door.suspend_marked(&file, &victim, SuspendFor::Room, marked)
+            let making = victim.clone();
+            let suspend = tokio::spawn(async move {
+                door.suspend_marked(&file, &making, SuspendFor::Room, marked)
                     .await
-            })
-            .await
-            .unwrap_or(false);
-            if !freed {
-                return Err(Refused::fixed(
-                    Sentence::Later,
-                    "the session that was to make room could not be suspended".to_owned(),
-                ));
+            });
+            // The suspend goes on past the wait, in its own task, and holds
+            // the place it frees for this session: the caller's retry finds it.
+            match tokio::time::timeout_at(deadline, suspend).await {
+                Ok(Ok(true)) => {}
+                Ok(_) => {
+                    return Err(Refused::fixed(
+                        Sentence::Later,
+                        format!(
+                            "session {victim}, which was to make room for {actor}, could not be suspended"
+                        ),
+                    ));
+                }
+                Err(_) => {
+                    return Err(Refused::fixed(
+                        Sentence::Later,
+                        format!(
+                            "session {victim}, which makes room for {actor}, was still being suspended {} s after the question came; the place it frees is held for {actor}",
+                            super::WAIT_MOST.as_secs()
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -483,7 +506,10 @@ impl<L: Lease> Door<L> {
         let took = started.elapsed();
         let freed = match &done {
             Ok(Suspended::Done(_)) => {
-                lock(&self.inner.flight).life.suspended(actor);
+                let mut flight = lock(&self.inner.flight);
+                flight.life.suspended(actor);
+                self.hold_place(&mut flight, file, marked.room_for.as_deref());
+                drop(flight);
                 eprintln!(
                     "tenir session-driver: suspended session {actor} ({why:?}) in {} ms",
                     took.as_millis()
@@ -491,7 +517,10 @@ impl<L: Lease> Door<L> {
                 true
             }
             Ok(Suspended::Crashed { .. }) => {
-                lock(&self.inner.flight).life.crash(actor, Instant::now());
+                let mut flight = lock(&self.inner.flight);
+                flight.life.crash(actor, Instant::now());
+                self.hold_place(&mut flight, file, marked.room_for.as_deref());
+                drop(flight);
                 lock(&self.inner.known).sessions.remove(actor);
                 eprintln!("tenir session-driver: session {actor} is crashed ({why:?})");
                 true
@@ -509,6 +538,29 @@ impl<L: Lease> Door<L> {
         };
         drop(marked);
         freed
+    }
+
+    /// Gives the place a suspend freed to `waiting`, the session it was made
+    /// for, with the lock held: it takes the place as a request let in
+    /// would, so that a question that stopped waiting for the suspend
+    /// ([`super::WAIT_MOST`]) finds it at its retry. A place held so and
+    /// never used goes as any other: a list that reads the session
+    /// suspended frees it, and so does the idle suspend after
+    /// `suspendAfter`, which finds the session suspended and calls nothing.
+    fn hold_place(&self, flight: &mut Flight, file: &DriverFile, waiting: Option<&str>) {
+        let Some(waiting) = waiting else {
+            return;
+        };
+        let life = &flight.life;
+        let at_once = usize::try_from(file.settings.at_once).unwrap_or(usize::MAX);
+        if life.running.contains_key(waiting)
+            || life.busy.contains_key(waiting)
+            || life.crashed.contains_key(waiting)
+            || life.running_of(file.agent.as_str()) >= at_once
+        {
+            return;
+        }
+        flight.life.resumed(waiting, Instant::now());
     }
 
     /// One look at the sessions' life (design section 7): every running

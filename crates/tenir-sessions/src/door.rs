@@ -49,7 +49,9 @@
 //!    with `%XX` decoded, as the door's own route matches `_tenir`.
 //! 6. **May it call, and the actor.** [`Driver::admit`]. A session Agent
 //!    Substrate reads crashed is refused with a fixed sentence, and one with
-//!    a suspend or an end under way is "try again later". A
+//!    an end under way is "try again later"; one with a suspend under way,
+//!    or whose place is being made, waits for that suspend, up to
+//!    [`WAIT_MOST`] from the question's arrival, and is then let in. A
 //!    session this server found whole, in this term of the lease, is
 //!    answered from memory with no call to Substrate. Any other is looked
 //!    for with [`Driver::find_session`], and kept when found whole; a
@@ -61,6 +63,9 @@
 //!    the router resumes it. With every place taken, the running session
 //!    that has been quiet longest and has no request in flight is suspended
 //!    first, and its place given; with none such, 503 and `Retry-After`.
+//!    The question waits for that suspend up to [`WAIT_MOST`] from its
+//!    arrival; past it, 503 and `Retry-After`, and the place the suspend
+//!    frees is held for the session's retry.
 //! 8. **The answer.** Allowed: the one request header
 //!    `ate-target-actor: <atespace>/<actor>`, and nothing else on the
 //!    request or the response. Refused: the status, the body and, for 503
@@ -81,7 +86,7 @@
 //! | `DELETE …/_tenir/session`: no such session of the caller's; a tenant named in `Tenir-Tenant`; another method | 404, 403, 405 | a fixed sentence ([`Sentence`]) | `content-type` |
 //! | Another call under `_tenir/` | 501 | not built yet | `content-type` |
 //! | A session Agent Substrate reads crashed | 503 | a fixed sentence ([`Sentence::Crashed`]) | `content-type` |
-//! | A session with a suspend or an end under way | 503 ([`Answer::TryLater`]) | a fixed sentence | `Retry-After`, `content-type` |
+//! | A session with an end under way; one with a suspend under way, or a place being made for it, past [`WAIT_MOST`] | 503 ([`Answer::TryLater`]) | a fixed sentence | `Retry-After`, `content-type` |
 //! | `sessions.max` | 429 ([`Answer::Full`]) | why | `content-type` |
 //! | `atOnce`: a session that does not run, of an agent with `atOnce` sessions running and none of them free to suspend | 503 ([`Answer::AtOnce`]) | why | `Retry-After` ([`AT_ONCE_RETRY_AFTER_SECONDS`]), `content-type` |
 //! | A version the file does not hold, a retiring agent | 404 ([`Answer::NotFound`]) | why | `content-type` |
@@ -169,8 +174,10 @@
 //! `sessions.expireAfter` (a candidate session after 10 minutes), and ends
 //! a session at its caller's `DELETE`. A suspend never starts while a
 //! request of its session is counted in flight, and no request of a session
-//! is let in while a suspend or an end of it is under way: it gets "try
-//! again later", 503 with `Retry-After`. For the agent's answer limit after
+//! is let in while a suspend or an end of it is under way: during a suspend
+//! it waits for the suspend's answer, up to [`WAIT_MOST`], and is then let
+//! in; during an end, or past the wait, it gets "try again later", 503 with
+//! `Retry-After`. For the agent's answer limit after
 //! this replica starts to act, it suspends nothing: the requests the other
 //! replica let in may still be in flight, and their log lines may never
 //! come here.
