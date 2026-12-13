@@ -2688,6 +2688,9 @@ else
   [[ "$(got_header retry-after)" == 5 ]] ||
     fail "real driver: atOnce, busy: Retry-After is '$(got_header retry-after)', not 5"
   nothing_routed "${before}" "real driver: atOnce, busy"
+  # The server writes its state every 100 ms: read it once it is written
+  # after the answer, so that an actor opened for "four" is counted.
+  sleep 0.3
   [[ "$(real_state '.create_actor')" == "${made_before}" ]] ||
     fail "real driver: atOnce, busy: an actor was created for a session refused before its open ($(real_state '.create_actor'))"
   for pid in "${busy_pids[@]}"; do wait "${pid}"; done
