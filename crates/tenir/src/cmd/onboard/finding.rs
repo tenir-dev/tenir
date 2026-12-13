@@ -153,3 +153,10 @@ impl Finding {
         self.status == Status::Missing && self.fix_by == Some(FixBy::Person)
     }
 }
+
+/// `text` printed after `width` characters of its own line: each line after
+/// the first starts under the first, so that a fix of several commands
+/// reads as one.
+pub fn hanging(text: &str, width: usize) -> String {
+    text.replace('\n', &format!("\n{:width$}", ""))
+}
