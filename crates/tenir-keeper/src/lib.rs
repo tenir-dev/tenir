@@ -243,9 +243,10 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// saw it without a leader, by team: a cache that a restart empties,
     /// which only makes the wait start again.
     drivers_since: Mutex<BTreeMap<String, DriverSeen>>,
-    /// The overdue wait for the drivers that ops were told of, and when:
-    /// by the teams and since when the earliest was seen without a leader.
-    drivers_told: Mutex<Option<(String, Timestamp)>>,
+    /// The overdue wait for the drivers that ops were told of, or that the
+    /// keeper tries to tell them of, by the teams and since when the
+    /// earliest was seen without a leader, with what came of it.
+    drivers_told: Mutex<Option<(String, Told)>>,
     /// When this keeper last saw a step's pod wait to pull Tenir's image for
     /// a cause a pull Secret answers, by the step's changelog entry and id:
     /// the step's time to apply runs from then at the earliest, so the time
@@ -4028,9 +4029,14 @@ where
 
     /// Tells the charter's ops, once for each overdue wait for the drivers,
     /// that a step that restarts the workers waits: the step, the teams,
-    /// since when, what the keeper read of each driver and the ways out. A
+    /// since when, what the keeper read of each driver and the way out. A
     /// wait is the same while its teams and its start are: one that ends
     /// and begins again is told again. What the status says of it.
+    ///
+    /// The wait counts as told only once the webhook took the post. A post
+    /// that fails is tried again at the next tick, `DRIVERS_TELL_TRIES` times
+    /// in all for one wait, and the status says that ops were not told and
+    /// why.
     async fn drivers_overdue(
         &self,
         record: &Snapshot,
@@ -4040,17 +4046,25 @@ where
         said: &[String],
     ) -> String {
         let key = format!("{} since {since}", teams.join(", "));
-        let told = self
+        let before = self
             .drivers_told
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .filter(|(k, _)| *k == key)
-            .map(|(_, at)| *at);
-        if let Some(at) = told {
-            return format!("ops were told at {at}.");
-        }
-        let Some(notifier) = &self.notifier else {
+            .map(|(_, told)| told.clone());
+        let tries = match before {
+            Some(Told::At(at)) => return format!("ops were told at {at}."),
+            Some(Told::Failed { tries, why }) if tries >= DRIVERS_TELL_TRIES => {
+                return format!(
+                    "ops are not told: the keeper tried {tries} times, and the last post failed ({why})."
+                );
+            }
+            Some(Told::Failed { tries, .. }) => tries,
+            None => 0,
+        };
+        let (Some(notifier), Some(charter)) = (&self.notifier, record.charters.get(&self.cluster))
+        else {
             return "ops are not told: the keeper has no notifier.".to_owned();
         };
         let line = format!(
@@ -4063,14 +4077,32 @@ where
             notifier.record_url.trim_end_matches('/'),
             self.cluster
         );
-        self.tell(record, &tenir_record::Crew::Ops, &line, link)
-            .await;
-        let at = now();
+        let (told, words) = match notifier
+            .post(charter, &tenir_record::Crew::Ops, &line, &link)
+            .await
+        {
+            Ok(true) => {
+                let at = now();
+                (Told::At(at), format!("ops were told at {at}."))
+            }
+            Ok(false) => {
+                return "ops are not told: the charter names no webhook for ops.".to_owned();
+            }
+            Err(why) => {
+                eprintln!("tenir keeper: {why}");
+                let tries = tries + 1;
+                let words = format!(
+                    "ops are not told yet: the post failed ({why}), and the keeper tries again at its next tick, {} more times.",
+                    DRIVERS_TELL_TRIES.saturating_sub(tries)
+                );
+                (Told::Failed { tries, why }, words)
+            }
+        };
         *self
             .drivers_told
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, at));
-        format!("ops were told at {at}.")
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, told));
+        words
     }
 
     /// What goes on while a change that restarts the pool's workers waits
@@ -6077,6 +6109,19 @@ const DRIVERS_BEFORE: &str = "Nothing of the change has begun and nothing is pau
 /// What ops read of a wait for the drivers inside a change under way.
 const DRIVERS_UNDER_WAY: &str = "This change is under way, so nothing else of the platform moves while it waits, neither a release of Tenir nor a workload's coming-off. An agent cannot be taken off yet: mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace, and the keeper goes on by itself.";
 
+/// How many times the keeper posts one overdue wait for the drivers to
+/// ops' webhook before it stops trying.
+const DRIVERS_TELL_TRIES: u32 = 5;
+
+/// What came of telling ops of an overdue wait for the drivers.
+#[derive(Debug, Clone)]
+enum Told {
+    /// The webhook took the post, at this time.
+    At(Timestamp),
+    /// The posts failed, this many times, the last for `why`.
+    Failed { tries: u32, why: String },
+}
+
 /// The teams whose session driver does not lead, as the keeper sees them.
 struct DriversDown {
     names: Vec<String>,
@@ -6140,7 +6185,6 @@ fn planned_words(planned: &Planned) -> String {
     format!("The {what} of {}", planned.component.name)
 }
 
-/// Whether `within` has gone by since `since`, at `now`.
 /// Whether opening `steps[at]` starts what restarts the pool's workers:
 /// the step rolls the pools, or it pauses the schedules for a later step
 /// that does.
@@ -6154,6 +6198,7 @@ fn opens_a_roll(steps: &[&Step], at: usize) -> bool {
     }
 }
 
+/// Whether `within` has gone by since `since`, at `now`.
 fn past(since: Timestamp, within: std::time::Duration, now: Timestamp) -> bool {
     let within = i64::try_from(within.as_secs()).unwrap_or(i64::MAX);
     since.as_jiff().as_second().saturating_add(within) <= now.as_jiff().as_second()

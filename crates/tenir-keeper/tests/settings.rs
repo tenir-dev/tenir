@@ -3431,6 +3431,92 @@ async fn an_overdue_wait_for_the_drivers_tells_ops_once_and_rolls_nothing() {
     }
 }
 
+/// A keeper whose pool change waits, overdue, for a team's driver, and that
+/// tells ops by a webhook at `url`.
+fn keeper_told_at(dir: &TempDir, checks: &Checks, url: String) -> Keeps {
+    checks.driver_down(
+        "growth",
+        "Deployment tenir-runs-growth/session-driver has 0 of 2 replicas ready",
+    );
+    let mut keeper = keeper_with(
+        dir,
+        &with_a_placed_agent(record(all, false, built_for_all)),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    )
+    .with_notifier(Arc::new(tenir_keeper::notify::Notifier {
+        webhooks: Box::new(Hook(url)),
+        http: reqwest::Client::new(),
+        record_url: "https://github.com/acme/record".into(),
+    }));
+    keeper.drivers_within = std::time::Duration::ZERO;
+    keeper
+}
+
+/// The overdue wait counts as told only once ops' webhook took the post: a
+/// post that fails is tried again at the next tick, and once one is taken
+/// the keeper posts no more.
+#[tokio::test]
+async fn an_overdue_wait_whose_post_fails_is_told_again_at_the_next_tick() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(500))
+        .up_to_n_times(2)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper_told_at(&dir, &Checks::default(), server.uri());
+    let mut said = Vec::new();
+    for _ in 0..5 {
+        match keeper.tick().await {
+            Status::AwaitingDrivers { why, .. } => said.push(why),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(said[0].contains("ops are not told yet: the post failed ("), "{}", said[0]);
+    assert!(said[0].contains("4 more times"), "{}", said[0]);
+    assert!(said[1].contains("3 more times"), "{}", said[1]);
+    for why in &said[2..] {
+        assert!(why.contains("ops were told at "), "{why}");
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
+/// A webhook that keeps failing is tried a bounded number of times for one
+/// wait, and the status then says that ops are not told, and why.
+#[tokio::test]
+async fn an_overdue_wait_stops_posting_after_its_tries() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper_told_at(&dir, &Checks::default(), server.uri());
+    let mut last = String::new();
+    for _ in 0..8 {
+        match keeper.tick().await {
+            Status::AwaitingDrivers { why, .. } => last = why,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(
+        last.contains("ops are not told: the keeper tried 5 times, and the last post failed ("),
+        "{last}"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 5);
+}
+
 /// While a pool change waits for the drivers, a task that the record no
 /// longer accepts still comes off: the wait holds the roll, not that.
 #[tokio::test]
