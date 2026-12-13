@@ -28,7 +28,11 @@
 //!    have made it, while the old pod is still there, marked for deletion.
 //!    The design's bound: the driver sees the mark within its sweep of a
 //!    second, and suspends a session with no request in flight at once,
-//!    synchronously (C5: 0.5 to 1.3 s); expected, about 2 to 5 s.
+//!    synchronously (C5: 0.5 to 1.3 s); expected, about 2 to 5 s. The
+//!    suspend was the driver's drain: its log says it suspended the session
+//!    for `Draining`, after the line that the session's worker pod is
+//!    draining, and says no other suspend of the session (`Save` at
+//!    `saveEvery`, `Idle` at `suspendAfter`, `Room` for `atOnce`) before it.
 //! 3. Caller-a reads its notes in `fault-1`, tried again on 503 with
 //!    `Retry-After` as design 6.5 says: 200, with the note it wrote, and
 //!    Agent Substrate lists the session on another worker pod than the one
@@ -123,6 +127,32 @@ fn ready_workers(cluster: &Cluster) -> anyhow::Result<Vec<String>> {
             (parts.len() == 2 && parts[1] == "True").then(|| parts[0].to_owned())
         })
         .collect())
+}
+
+/// The session driver's log, both replicas, whole.
+fn driver_log(cluster: &Cluster) -> anyhow::Result<String> {
+    cluster.kubectl(&[
+        "-n",
+        RUNS,
+        "logs",
+        "-l",
+        "app.kubernetes.io/name=session-driver",
+        "--all-containers",
+        "--prefix",
+        "--tail=-1",
+    ])
+}
+
+/// The lines of `log` that say the driver suspended `actor`, and why: the
+/// word between the parentheses after its name.
+fn suspends_of<'l>(log: &'l str, actor: &str) -> Vec<(&'l str, &'l str)> {
+    let said = format!("suspended session {actor} (");
+    log.lines()
+        .filter_map(|line| {
+            let rest = &line[line.find(&said)? + said.len()..];
+            Some((rest.split(')').next().unwrap_or(""), line))
+        })
+        .collect()
 }
 
 /// Whether the pod `name` is still there, and when it was marked for
@@ -328,6 +358,49 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         "session fault-1 read SUSPENDED {:.0} s after its write, not before suspendAfter ({} s): an idle suspend could have made it",
         written.elapsed().as_secs_f64(),
         suspend_after.as_secs()
+    );
+    // The suspend was the driver's drain, and no other suspend of it: its
+    // log line comes once the call has returned, so it may follow the read.
+    let mut log = String::new();
+    let waited = Instant::now();
+    while waited.elapsed() < Duration::from_secs(10) {
+        log = driver_log(cluster)?;
+        if suspends_of(&log, &fault)
+            .iter()
+            .any(|(why, _)| *why == "Draining")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    trace.write("driver-after-the-drain.log", &log);
+    let suspends = suspends_of(&log, &fault);
+    let draining = log.lines().find(|l| {
+        l.contains(&format!(
+            "session {fault} runs on worker pod {pod}, which is draining"
+        ))
+    });
+    trace.say(format!(
+        "the driver's log of session fault-1: {}; its suspends: {:?}",
+        draining.map_or("no line that its worker is draining", str::trim),
+        suspends.iter().map(|(_, l)| l.trim()).collect::<Vec<_>>()
+    ));
+    ensure!(
+        draining.is_some(),
+        "the driver's log has no line that session fault-1 ({fault}) runs on worker pod {pod}, which is draining"
+    );
+    ensure!(
+        suspends.iter().any(|(why, _)| *why == "Draining"),
+        "the driver's log says no suspend of session fault-1 ({fault}) for Draining: the suspend was not the driver's drain"
+    );
+    let others: Vec<&str> = suspends
+        .iter()
+        .filter(|(why, _)| *why != "Draining")
+        .map(|(_, l)| *l)
+        .collect();
+    ensure!(
+        others.is_empty(),
+        "the driver's log says another suspend of session fault-1 ({fault}), which could explain the one seen: {others:?}"
     );
 
     // 3. The next request reads the note, from another worker.
