@@ -229,6 +229,9 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// leader, by team: a cache that a restart empties, which only makes the
     /// wait start again.
     drivers_since: Mutex<BTreeMap<String, Timestamp>>,
+    /// The overdue wait for the drivers that ops were told of, and when:
+    /// by the teams and since when the earliest was seen without a leader.
+    drivers_told: Mutex<Option<(String, Timestamp)>>,
     /// When this keeper last saw a step's pod wait to pull Tenir's image for
     /// a cause a pull Secret answers, by the step's changelog entry and id:
     /// the step's time to apply runs from then at the earliest, so the time
@@ -392,6 +395,7 @@ impl<H, S> Keeper<H, S> {
             router_since: Mutex::new(BTreeMap::new()),
             drivers_within: DRIVERS_WITHIN,
             drivers_since: Mutex::new(BTreeMap::new()),
+            drivers_told: Mutex::new(None),
             pull_waited: Mutex::new(BTreeMap::new()),
             driver_pass: served::DRIVER_PASS,
             room_said: Mutex::new(None),
@@ -464,6 +468,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             router_since: self.router_since,
             drivers_within: self.drivers_within,
             drivers_since: self.drivers_since,
+            drivers_told: self.drivers_told,
             pull_waited: self.pull_waited,
             driver_pass: self.driver_pass,
             room_said: self.room_said,
@@ -2673,7 +2678,7 @@ where
         // The settings that the workloads changed come before the changes of
         // components that are built on them.
         if let Some(status) = self.reconfigure(&record, &platform).await? {
-            return Ok(status);
+            return self.ways_out(&record, &platform, status).await;
         }
         self.say_recorded_declines(&record).await;
         let (next, held_by) = self.next_planned(&record);
@@ -2808,7 +2813,8 @@ where
             Some(planned) => {
                 let copies =
                     plan::plan(&record, &self.cluster, &self.packs, &self.inputs_now()).copies;
-                self.start(&record, &platform, &planned, &copies).await
+                let status = self.start(&record, &platform, &planned, &copies).await?;
+                self.ways_out(&record, &platform, status).await
             }
         }
     }
@@ -2865,6 +2871,7 @@ where
         if settings.restarts
             && let Some(held) = self
                 .drivers_wait(
+                    record,
                     platform,
                     &format!("The change of {}'s settings", settings.component.name),
                     "",
@@ -3568,6 +3575,7 @@ where
         if self.planned_restarts(planned)
             && let Some(held) = self
                 .drivers_wait(
+                    record,
                     platform,
                     &format!("The upgrade of {}", planned.component.name),
                     "",
@@ -3720,7 +3728,7 @@ where
             Some(change) => self.paused_words(record, change).await,
             None => String::new(),
         };
-        let Some(held) = self.drivers_wait(platform, &step, &extra).await else {
+        let Some(held) = self.drivers_wait(record, platform, &step, &extra).await else {
             return Ok(None);
         };
         let why = match &held {
@@ -3750,7 +3758,13 @@ where
     /// change that, since the sessions on a worker that goes away are saved
     /// by its team's driver alone. Past `drivers_within` the status says it
     /// is overdue, and what to look at.
-    async fn drivers_wait(&self, platform: &Platform, step: &str, extra: &str) -> Option<Status> {
+    async fn drivers_wait(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        step: &str,
+        extra: &str,
+    ) -> Option<Status> {
         let teams: BTreeMap<String, Name> = platform
             .agents
             .iter()
@@ -3762,20 +3776,23 @@ where
         let teams: Vec<Name> = teams.into_values().collect();
         let down = self.checker.drivers_down(&teams).await;
         let at = now();
-        let mut seen = self.drivers_since.lock().ok()?;
-        seen.retain(|team, _| down.iter().any(|d| d.team.as_str() == team));
-        if down.is_empty() {
-            return None;
-        }
-        let mut earliest = at;
-        let mut said = Vec::new();
-        for d in &down {
-            let since = *seen.entry(d.team.to_string()).or_insert(at);
-            if since.as_jiff() < earliest.as_jiff() {
-                earliest = since;
+        let (earliest, said) = {
+            let mut seen = self.drivers_since.lock().ok()?;
+            seen.retain(|team, _| down.iter().any(|d| d.team.as_str() == team));
+            if down.is_empty() {
+                return None;
             }
-            said.push(format!("{} since {since}: {}", d.team, d.why));
-        }
+            let mut earliest = at;
+            let mut said = Vec::new();
+            for d in &down {
+                let since = *seen.entry(d.team.to_string()).or_insert(at);
+                if since.as_jiff() < earliest.as_jiff() {
+                    earliest = since;
+                }
+                said.push(format!("{} since {since}: {}", d.team, d.why));
+            }
+            (earliest, said)
+        };
         let late = past(earliest, self.drivers_within, at);
         let names: Vec<String> = down.iter().map(|d| d.team.to_string()).collect();
         let mut why = format!(
@@ -3784,8 +3801,12 @@ where
             said.join("; ")
         );
         if late {
+            let ways_out = "Nothing restarts the workers until every team's driver leads, whatever time passes, and no word of a person's changes that: bring each team's driver back (its pods, and the Lease tenir-session-driver, in the team's runs namespace), and the keeper goes on by itself. A release of Tenir that mends the driver still moves meanwhile. Taking a team's agents off would end the wait too, once retiring is built: in this release a placed agent stays placed.";
+            let told = self
+                .drivers_overdue(record, step, &names, earliest, &said, ways_out)
+                .await;
             why.push_str(&format!(
-                " This has lasted over {}m. Nothing is rolled without a leader for every team: look at the driver's pods and Lease in each team's runs namespace; the keeper goes on by itself once they lead. A restart of the keeper counts the time again.",
+                " This has lasted over {}m: {told} {ways_out} A restart of the keeper counts the time again.",
                 self.drivers_within.as_secs() / 60
             ));
         }
@@ -3800,6 +3821,87 @@ where
             late,
             why,
         })
+    }
+
+    /// Tells the charter's ops, once for each overdue wait for the drivers,
+    /// that a step that restarts the workers waits: the step, the teams,
+    /// since when, what the keeper read of each driver and the ways out. A
+    /// wait is the same while its teams and its start are: one that ends
+    /// and begins again is told again. What the status says of it.
+    async fn drivers_overdue(
+        &self,
+        record: &Snapshot,
+        step: &str,
+        teams: &[String],
+        since: Timestamp,
+        said: &[String],
+        ways_out: &str,
+    ) -> String {
+        let key = format!("{} since {since}", teams.join(", "));
+        let told = self
+            .drivers_told
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, at)| *at);
+        if let Some(at) = told {
+            return format!("ops were told at {at}.");
+        }
+        let Some(notifier) = &self.notifier else {
+            return "ops are not told: the keeper has no notifier.".to_owned();
+        };
+        let line = format!(
+            "{step} has waited since {since} for the session driver of {} to lead ({}). {ways_out}",
+            teams.join(", "),
+            said.join("; ")
+        );
+        let link = format!(
+            "{}/tree/main/platform/{}",
+            notifier.record_url.trim_end_matches('/'),
+            self.cluster
+        );
+        self.tell(record, &tenir_record::Crew::Ops, &line, link)
+            .await;
+        let at = now();
+        *self
+            .drivers_told
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, at));
+        format!("ops were told at {at}.")
+    }
+
+    /// What goes on while a change that restarts the pool's workers waits
+    /// for the drivers before it starts (`status`, from `reconfigure` or
+    /// `start`): the ways out of the wait, and no more. Tenir's own release
+    /// moves, since it may bring a driver that leads, and a task that is no
+    /// longer accepted comes off. Any other status is returned as it is.
+    async fn ways_out(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        status: Status,
+    ) -> Result<Status, Error> {
+        if !matches!(status, Status::AwaitingDrivers { .. }) {
+            return Ok(status);
+        }
+        if let Some(moved) = self.move_self(record, platform).await? {
+            return Ok(moved);
+        }
+        if let Some(unplaced) = materialise::unplace(
+            &self.host,
+            record,
+            &self.cluster,
+            platform,
+            &self.packs,
+            &self.branch_prefix,
+            &self.closed,
+        )
+        .await?
+        {
+            return Ok(unplaced);
+        }
+        Ok(status)
     }
 
     /// Whether the change of the door waits on Agent Substrate's router:
@@ -4635,6 +4737,7 @@ where
         let words = self.paused_words(record, change).await;
         if let Some(held) = self
             .drivers_wait(
+                record,
                 platform,
                 &format!(
                     "The {} step of {}'s settings change",
@@ -5404,6 +5507,7 @@ where
                     };
                     if let Some(held) = self
                         .drivers_wait(
+                            record,
                             platform,
                             &format!("The {} step of {}", following.id, component.name),
                             &paused,

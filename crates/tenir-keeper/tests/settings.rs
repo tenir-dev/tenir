@@ -3278,3 +3278,186 @@ async fn an_open_pull_request_that_restarts_workers_is_closed_while_a_driver_doe
         "Change tenir-workers's settings: the pause step"
     );
 }
+
+/// The webhooks' addresses: every Secret's is `url`.
+struct Hook(String);
+
+impl tenir_keeper::notify::Webhooks for Hook {
+    fn url<'a>(&'a self, _: &'a str) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
+        Box::pin(async move { Some(self.0.clone()) })
+    }
+}
+
+/// A wait for the drivers past its time rolls nothing: the status says it
+/// is overdue and the ways out, and the charter's ops are told once, with
+/// the step, the team, since when and what the keeper read, however many
+/// ticks it lasts.
+#[tokio::test]
+async fn an_overdue_wait_for_the_drivers_tells_ops_once_and_rolls_nothing() {
+    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    checks.driver_down(
+        "growth",
+        "Deployment tenir-runs-growth/session-driver has 0 of 2 replicas ready",
+    );
+    let mut keeper = keeper_with(
+        &dir,
+        &with_a_placed_agent(record(all, false, built_for_all)),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    )
+    .with_notifier(Arc::new(tenir_keeper::notify::Notifier {
+        webhooks: Box::new(Hook(server.uri())),
+        http: reqwest::Client::new(),
+        record_url: "https://github.com/acme/record".into(),
+    }));
+    keeper.drivers_within = std::time::Duration::ZERO;
+    for _ in 0..3 {
+        match keeper.tick().await {
+            Status::AwaitingDrivers { late, why, .. } => {
+                assert!(late, "{why}");
+                for words in [
+                    "This has lasted over 0m: ops were told at ",
+                    "Nothing restarts the workers until every team's driver leads, whatever time passes",
+                    "bring each team's driver back",
+                    "A release of Tenir that mends the driver still moves meanwhile.",
+                ] {
+                    assert!(why.contains(words), "{words:?} in {why}");
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(open(&keeper).await.is_empty(), "nothing opened while held");
+    }
+    let posts = server.received_requests().await.unwrap();
+    assert_eq!(posts.len(), 1, "told once");
+    let body = String::from_utf8_lossy(&posts[0].body);
+    for words in [
+        "The change of tenir-workers's settings has waited since ",
+        "for the session driver of growth to lead (growth since ",
+        "0 of 2 replicas ready",
+        "bring each team's driver back",
+        "https://github.com/acme/record/tree/main/platform/lab",
+    ] {
+        assert!(body.contains(words), "{words:?} in {body}");
+    }
+}
+
+/// While a pool change waits for the drivers, a task that the record no
+/// longer accepts still comes off: the wait holds the roll, not that.
+#[tokio::test]
+async fn a_task_no_longer_accepted_comes_off_while_a_pool_change_waits_for_the_drivers() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    checks.driver_down(
+        "growth",
+        "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
+    );
+    let keeper = keeper_with(
+        &dir,
+        &with_a_placed_agent(record(
+            |kind| kind == WorkloadType::Agent,
+            false,
+            built_for_all,
+        )),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Take growth/release-notes off lab"
+    );
+}
+
+struct Out(Vec<tenir_keeper::self_update::Release>);
+
+impl tenir_keeper::self_update::Releases for Out {
+    fn list(
+        &self,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Vec<tenir_keeper::self_update::Release>, String>>
+                + Send
+                + '_,
+        >,
+    > {
+        let listed = self.0.clone();
+        Box::pin(async move { Ok(listed) })
+    }
+}
+
+/// While a pool change waits for the drivers, Tenir's own release still
+/// moves: it may bring the driver that leads again.
+#[tokio::test]
+async fn tenir_s_release_moves_while_a_pool_change_waits_for_the_drivers() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    checks.driver_down(
+        "growth",
+        "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
+    );
+    let with_tenir = Inputs {
+        also: vec!["tenir".into()],
+        ..inputs()
+    };
+    let packs = Index::builtin().unwrap();
+    let mut files = with_a_placed_agent(record(all, false, built_for_all));
+    let (snapshot, errors) = Snapshot::from_files(
+        files
+            .iter()
+            .filter_map(|(path, bytes)| Some((path.clone(), bytes.clone()?)))
+            .collect(),
+    );
+    assert!(errors.is_empty(), "{errors:#?}");
+    let tenir = plan(&snapshot, &lab(), &packs, &with_tenir)
+        .components
+        .into_iter()
+        .find(|p| p.component.pack.as_str() == "tenir")
+        .expect("Tenir in the plan")
+        .component;
+    let mut platform = snapshot.platforms[&lab()].clone();
+    platform.components.push(tenir);
+    for (path, bytes) in
+        tenir_keeper::execute::platform_files(&snapshot, &lab(), &packs, &platform).unwrap()
+    {
+        files.insert(path.to_string(), bytes);
+    }
+    let host = LocalHost::create(
+        dir.path(),
+        &files,
+        "tenir[bot]",
+        Identity {
+            name: "tenir[bot]".into(),
+            email: "tenir@example.test".into(),
+        },
+        Box::new(|_| Gate::Passed),
+    )
+    .unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let mut parts = env!("CARGO_PKG_VERSION").split('.');
+    let major: u64 = parts.next().unwrap().parse().unwrap();
+    let minor: u64 = parts.next().unwrap().parse().unwrap();
+    let next = format!("{major}.{}.0", minor + 1);
+    let keeper = Keeper::new(lab(), host, source, packs)
+        .with(Applies::default(), checks.clone(), with_tenir)
+        .with_runs(Arc::new(Running::default()))
+        .with_releases(Arc::new(Out(vec![tenir_keeper::self_update::Release {
+            version: next.clone(),
+            image: format!("ghcr.io/tenir-dev/tenir:{next}@sha256:{}", "2".repeat(64)),
+        }])));
+    let opened = next_opened(&keeper).await;
+    assert!(
+        opened.starts_with(&format!("Move tenir v{next}: ")),
+        "{opened}"
+    );
+}
