@@ -1420,6 +1420,18 @@ fn routes(record: &Snapshot) -> String {
 }
 
 impl tenir_keeper::checks::platform::Probe for Door {
+    /// Every team's session driver holds a lease it renews.
+    async fn lease(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<tenir_keeper::checks::platform::LeaseRead>, String> {
+        Ok(Some(tenir_keeper::checks::platform::LeaseRead {
+            holder: "session-driver-0".into(),
+            renewed: Some(jiff::Timestamp::now().as_second()),
+            seconds: Some(15),
+        }))
+    }
     async fn capacity(&self) -> Result<tenir_keeper::checks::platform::Room, String> {
         Ok(nodes(&[("kind-control-plane", 3050, 8 << 10)]))
     }
