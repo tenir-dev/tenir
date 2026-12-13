@@ -29,7 +29,14 @@
 //!   `CRASHED`, as a memory kill leaves one (C4), and the next list tells
 //!   the server. While it holds `slow-suspend`, every `SuspendActor` of the
 //!   stand-in takes 2.6 s, longer than the server waits for a suspend
-//!   (`WAIT_MOST`, 2 s) and shorter than the door's 3 s.
+//!   (`WAIT_MOST`, 2 s) and shorter than the door's 3 s. While it holds
+//!   `unread`, the agent is one the driver serves no file of and a
+//!   ConfigMap names, as after a restart with a file it cannot read
+//!   ([`Missing::NotRead`]); while it holds `gone`, one that no ConfigMap
+//!   names ([`Missing::Gone`]). While it holds `slow-reads`, every
+//!   `GetActor` of the stand-in takes 3.5 s and every
+//!   `GetActorEgressPolicy` 1 s: the find of a session the server does not
+//!   hold outlasts the door's 3 s alone.
 //!
 //! Beside the server run its sweep of the sessions' life, every second, as
 //! in `tenir session-driver`, and a list of the team's actors every second,
@@ -40,19 +47,56 @@
 //! router would.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tenir_record::Name;
-use tenir_record::agent::AgentFile;
+use tenir_record::agent::{AgentFile, DriverFile};
 use tenir_sessions::door::tls::{Tls, TlsFiles};
-use tenir_sessions::door::{Door, Fixed, SWEEP_EVERY};
+use tenir_sessions::door::{Agents, Door, Missing, SWEEP_EVERY};
 use tenir_sessions::leader::memory::Memory;
 use tenir_sessions::{Driver, Leadership, Timing};
 use tenir_substrate::control::{ActorExt, Config, Control, Limits, Retry, ate};
 use tenir_substrate::fake::Fake;
+
+/// The one agent the harness serves, as the switch says: served, not read
+/// yet, or gone.
+struct Switched {
+    file: Arc<DriverFile>,
+    said: Mutex<String>,
+}
+
+impl Switched {
+    fn said(&self) -> String {
+        self.said.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl Agents for Switched {
+    fn agent(&self, agent: &Name) -> Option<Arc<DriverFile>> {
+        match self.said().as_str() {
+            "unread" | "gone" => None,
+            _ => (*agent == self.file.agent).then(|| self.file.clone()),
+        }
+    }
+
+    fn missing<'a>(
+        &'a self,
+        _agent: &'a Name,
+        _asked: tokio::time::Instant,
+    ) -> Pin<Box<dyn Future<Output = Missing> + Send + 'a>> {
+        let missing = if self.said() == "unread" {
+            Missing::NotRead("a ConfigMap names this agent, as the switch says".to_owned())
+        } else {
+            Missing::Gone
+        };
+        Box::pin(std::future::ready(missing))
+    }
+}
 
 fn args() -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
@@ -126,7 +170,11 @@ async fn run() -> Result<(), String> {
         });
     }
     let driver = Arc::new(Driver::new(control, &team, leadership.clone()));
-    let door = Door::new(driver.clone(), Arc::new(Fixed::of([file])));
+    let agents = Arc::new(Switched {
+        file: Arc::new(file),
+        said: Mutex::new(String::new()),
+    });
+    let door = Door::new(driver.clone(), agents.clone());
     {
         let door = door.clone();
         tokio::spawn(async move { door.run_life(SWEEP_EVERY, std::future::pending()).await });
@@ -177,8 +225,25 @@ async fn run() -> Result<(), String> {
     let mut busy = false;
     let mut crashed = false;
     let mut slow = false;
+    let mut slow_reads = false;
     loop {
         let said = std::fs::read_to_string(&switch).unwrap_or_default();
+        *agents.said.lock().unwrap_or_else(|e| e.into_inner()) = said.trim().to_owned();
+        if slow_reads != (said.trim() == "slow-reads") {
+            slow_reads = !slow_reads;
+            let (get, policy) = if slow_reads {
+                (Duration::from_millis(3500), Duration::from_secs(1))
+            } else {
+                (Duration::ZERO, Duration::ZERO)
+            };
+            eprintln!(
+                "door-driver: GetActor takes {} ms and GetActorEgressPolicy {} ms, as the switch says",
+                get.as_millis(),
+                policy.as_millis()
+            );
+            fake.delay("GetActor", get);
+            fake.delay("GetActorEgressPolicy", policy);
+        }
         if slow != (said.trim() == "slow-suspend") {
             slow = !slow;
             let by = if slow {
