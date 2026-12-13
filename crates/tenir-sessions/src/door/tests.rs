@@ -1398,8 +1398,12 @@ fn a_request_whose_line_never_comes_is_given_up_after_the_answer_limit() {
     assert_eq!((flight.actors["notes--x"].0, flight.unmatched), (0, 0));
     flight.end("a", t0 + Duration::from_secs(200), Duration::ZERO);
     assert_eq!(flight.unmatched, 1, "a line after the request was given up");
-    // A pass that no longer lists an actor with nothing in flight forgets it.
-    flight.listed(&BTreeSet::new());
+    // A pass read before the actor's last request ended keeps it; one read
+    // after, that no longer lists an actor with nothing in flight, forgets
+    // it.
+    flight.listed(t0 + Duration::from_secs(60), &BTreeSet::new());
+    assert_eq!(flight.actors["notes--x"].0, 0);
+    flight.listed(t0 + Duration::from_secs(201), &BTreeSet::new());
     assert!(flight.actors.is_empty());
 }
 
@@ -2044,9 +2048,26 @@ fn state(r: &Rig, actor: &str) -> tenir_substrate::control::ate::ActorState {
 async fn pass(r: &Rig) {
     let stamp = r.driver.count_stamp();
     let actors = r.driver.actors().await.unwrap();
-    r.driver.recount(stamp, &actors);
-    // The server hears the news in a task of its own.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    heard(r, stamp, &actors).await;
+}
+
+/// Hands the server `actors`, a pass's list read after `stamp`, as a pass
+/// does, and returns once the server has taken it: it hears the news in a
+/// task of its own.
+async fn heard(
+    r: &Rig,
+    stamp: crate::driver::CountStamp,
+    actors: &[tenir_substrate::control::ate::Actor],
+) {
+    let since = stamp.at();
+    r.driver.recount(stamp, actors);
+    for _ in 0..1000 {
+        if *lock(&r.door.inner.heard) == Some(since) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the server did not take the list");
 }
 
 fn with_method(mut q: CheckRequest, method: &str) -> CheckRequest {
@@ -3174,4 +3195,79 @@ async fn a_list_read_before_the_router_resumed_a_session_does_not_free_its_place
     pass(&r).await;
     assert!(r.door.running().is_empty());
     let (_two, _) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+}
+
+/// CI's job `door`, run 49072530550, case `real driver: atOnce, busy`: a
+/// pass listed the team's actors while the session the driver was about to
+/// suspend for room still ran, and the server took that list after the
+/// suspend. The list brought the suspended session back among the running
+/// ones, one more than `atOnce`; the next session that needed room chose it,
+/// "suspended" it again with no call, found no place freed, and was told
+/// "no place to run was left after a suspend" (503, `Retry-After: 2`) after
+/// an actor had been opened for it, instead of the refusal for `atOnce`.
+/// The server's word, a suspend after the list was read, wins over the list.
+#[tokio::test]
+async fn a_list_read_before_a_room_suspend_does_not_bring_the_victim_back() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 2;
+    }))
+    .await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    let (two, id) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    r.door.logged(&line(&id, 200));
+    // A pass reads the list while "one" runs ...
+    let stamp = r.driver.count_stamp();
+    let listed = r.driver.actors().await.unwrap();
+    // ... "three" makes room by suspending "one", and keeps its request in
+    // flight ...
+    let (three, _) = let_in(&r, Claims::Pod(LISTED_POD), "three").await;
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+    // ... and the server takes the pass's list only now.
+    heard(&r, stamp, &listed).await;
+    let mut running = vec![two.clone(), three.clone()];
+    running.sort();
+    assert_eq!(
+        r.door.running(),
+        running,
+        "one was suspended after the list was read"
+    );
+    // Every running session has a request in flight: a fourth is refused
+    // for atOnce, before any call.
+    let _ = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    r.fake.forget_calls();
+    let four = serving("x", Claims::Pod(LISTED_POD), Some("four"));
+    let decision = r.door.decide(&four).await;
+    assert!(is_at_once(&decision), "{decision:?}");
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+}
+
+/// The same race on the server's count of requests: a list read before a
+/// session was opened, taken after the session's first answer ended, must
+/// not make the server forget when that answer ended. Forgotten, the
+/// session counted as quiet since it was let in, and room went to it
+/// instead of to the session whose last answer ended first.
+#[tokio::test]
+async fn a_list_read_before_a_session_opened_keeps_when_its_last_answer_ended() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 2;
+    }))
+    .await;
+    let (early, early_id) = let_in(&r, Claims::Pod(LISTED_POD), "early").await;
+    // A pass reads the list: "late" is not opened yet.
+    let stamp = r.driver.count_stamp();
+    let listed = r.driver.actors().await.unwrap();
+    let (late, late_id) = let_in(&r, Claims::Pod(LISTED_POD), "late").await;
+    // "early"'s answer ends first, then "late"'s.
+    r.door.logged(&line(&early_id, 200));
+    r.door.logged(&line(&late_id, 200));
+    heard(&r, stamp, &listed).await;
+    let _ = let_in(&r, Claims::Pod(LISTED_POD), "third").await;
+    assert_eq!(
+        (state(&r, &early), state(&r, &late)),
+        (ActorState::Suspended, ActorState::Running),
+        "early's answer ended first: it is the quietest"
+    );
 }
