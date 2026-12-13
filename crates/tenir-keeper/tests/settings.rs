@@ -4312,3 +4312,331 @@ async fn the_worker_pool_s_upgrade_waits_for_the_drivers() {
         "{opened:#?}"
     );
 }
+
+/// A keeper over the host that `keeper_with_a_release` made in `dir`, run
+/// by the release `next`: its `tenir` pack pins that release, as the keeper
+/// that the first step of Tenir's move starts carries it.
+fn the_release_s_keeper(dir: &TempDir, next: &str, checks: Checks) -> Keeps {
+    let host = LocalHost::open(
+        dir.path(),
+        "tenir[bot]",
+        Identity {
+            name: "tenir[bot]".into(),
+            email: "tenir@example.test".into(),
+        },
+        Box::new(|_| Gate::Passed),
+    )
+    .unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let this = Index::builtin()
+        .unwrap()
+        .get("tenir")
+        .unwrap()
+        .pin
+        .version()
+        .to_owned();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let text = std::fs::read_to_string(root.join("packs/tenir/pack.yaml"))
+        .unwrap()
+        .replacen(&format!("release: {this}"), &format!("release: v{next}"), 1);
+    let packs = Index::builtin_with([("tenir/pack.yaml".to_owned(), text)]).unwrap();
+    let mut keeper = Keeper::new(lab(), host, source, packs)
+        .with(Applies::default(), checks, inputs_with_tenir())
+        .with_runs(Arc::new(Running::default()));
+    keeper.drivers_lead_for = std::time::Duration::ZERO;
+    keeper
+}
+
+/// Ticks `ticks` times, and fails if `held` merges meanwhile.
+async fn never_merges(keeper: &Keeps, held: &ChangeStatus, ticks: usize) -> Vec<Status> {
+    let mut said = Vec::new();
+    for _ in 0..ticks {
+        let status = keeper.tick().await;
+        match &status {
+            Status::Merged { change, .. } => assert_ne!(
+                *change, held.change.number,
+                "the held pull request must not merge: {said:#?}"
+            ),
+            Status::Failed { error } => panic!("{error}"),
+            _ => {}
+        }
+        said.push(status);
+    }
+    said
+}
+
+/// Whether `branch` holds the commit `revision`: made on a main that had it.
+fn made_on(keeper: &Keeps, revision: &str, branch: &str) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(keeper.host.repository())
+        .args(["merge-base", "--is-ancestor", revision, branch])
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// `held`, whose merge was held for the drivers, was closed by Tenir with
+/// its own mark: not merged, recorded as no decline, and its comment says
+/// that its approval does not carry over.
+async fn closed_by_tenir(keeper: &Keeps, held: &ChangeStatus) {
+    assert!(
+        !open(keeper)
+            .await
+            .iter()
+            .any(|c| c.change.number == held.change.number),
+        "closed"
+    );
+    let found = keeper.host.change(&held.change).await.unwrap();
+    assert_eq!(
+        found.state,
+        tenir_githost::State::Closed,
+        "closed, not merged"
+    );
+    let said = keeper.host.comments(&held.change).await.unwrap();
+    let last = &said.last().expect("a comment").body;
+    assert!(
+        last.starts_with(tenir_keeper::branch::CLOSED_BY_TENIR),
+        "{said:#?}"
+    );
+    for words in [
+        "The approval given to this pull request does not carry over",
+        "Nobody declined it, so the record holds no decline.",
+    ] {
+        assert!(last.contains(words), "{words:?} in {last}");
+    }
+    let branch = tenir_keeper::branch::branch(&keeper.host, &held.change.branch)
+        .await
+        .unwrap();
+    assert!(
+        !matches!(branch, tenir_keeper::branch::Branch::Closed(_)),
+        "no decline: {branch:?}"
+    );
+}
+
+/// A pull request held for the drivers stays open while Tenir's release
+/// merges beside it. Main moved under it, so it never merges as it stands:
+/// Tenir closes it with its own mark, which records no decline, and once
+/// the driver leads it opens the step again from main as the release left
+/// it.
+#[tokio::test]
+async fn a_held_pull_request_is_closed_and_opened_again_from_main_once_tenir_s_release_merges_beside_it()
+ {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let files = with_tenir(
+        with_a_placed_agent(record(all, false, built_for_all)),
+        &Index::builtin().unwrap(),
+    );
+    let (keeper, next) = keeper_with_a_release(&dir, &files, checks.clone());
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    let held = titled(&keeper, "Change tenir-workers's settings: the pause step").await;
+    checks.driver_down(
+        "growth",
+        "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
+    );
+    let said = never_merges(&keeper, &held, 8).await;
+    assert!(
+        said.iter().any(|s| matches!(s, Status::Opened { title, .. } if title.starts_with(&format!("Move tenir v{next}: ")))),
+        "{said:#?}"
+    );
+    assert!(
+        head(&keeper).await.platforms[&lab()]
+            .component("tenir")
+            .unwrap()
+            .change
+            .is_some(),
+        "the release merged beside it: {said:#?}"
+    );
+    closed_by_tenir(&keeper, &held).await;
+    // The release's own keeper ends the move, and the pool's change waits
+    // for the driver before it opens again.
+    let keeper = the_release_s_keeper(&dir, &next, checks.clone());
+    tick_until(&keeper, |s| matches!(s, Status::AwaitingDrivers { .. })).await;
+    assert!(open(&keeper).await.is_empty(), "nothing open while held");
+    checks.driver_leads("growth");
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    let again = titled(&keeper, "Change tenir-workers's settings: the pause step").await;
+    assert_ne!(
+        again.change.number, held.change.number,
+        "a new pull request"
+    );
+    assert!(
+        shown(&keeper, &again.change.branch, "platform/lab/platform.yaml")
+            .contains(&format!("tenir:{next}@")),
+        "made on main as the release left it"
+    );
+}
+
+/// The same with a workload's coming-off: Agent Substrate's upgrade, whose
+/// first pull request is held, and the task that the record no longer
+/// accepts comes off beside it. That pull request is then closed with
+/// Tenir's mark, and the step opens again from main once the driver leads.
+#[tokio::test]
+async fn a_held_pull_request_is_closed_and_opened_again_from_main_once_a_workload_comes_off_beside_it()
+ {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let keeper = keeper_with(
+        &dir,
+        &built_before_keeping(
+            |kind| kind == WorkloadType::Agent,
+            &["agent-substrate", "tenir-workers"],
+        ),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    let take_off = "Take growth/release-notes off lab";
+    let (opened, _) = tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the certificates step")),
+    )
+    .await;
+    assert!(!opened.iter().any(|t| t == take_off), "{opened:#?}");
+    let held = titled(&keeper, opened.last().unwrap()).await;
+    checks.driver_down(
+        "growth",
+        "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
+    );
+    let said = never_merges(&keeper, &held, 6).await;
+    assert!(
+        said.iter()
+            .any(|s| matches!(s, Status::Opened { title, .. } if title == take_off)),
+        "{said:#?}"
+    );
+    let release_notes = WorkloadRef::parse("growth/release-notes").unwrap();
+    assert!(
+        !head(&keeper).await.platforms[&lab()]
+            .workloads
+            .iter()
+            .any(|w| w.workload == release_notes),
+        "the task came off beside it: {said:#?}"
+    );
+    let moved = keeper.host.head().await.unwrap();
+    checks.driver_leads("growth");
+    let said = never_merges(&keeper, &held, 6).await;
+    closed_by_tenir(&keeper, &held).await;
+    let again = said
+        .iter()
+        .find_map(|s| match s {
+            Status::Opened { title, change } if title.ends_with("the certificates step") => {
+                Some(*change)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{said:#?}"));
+    assert_ne!(again, held.change.number, "a new pull request");
+    let found = keeper
+        .host
+        .find_change(&held.change.branch)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.change.number, again, "the same step, opened again");
+    assert!(
+        made_on(&keeper, &moved.0, &found.change.branch),
+        "made on main as the coming-off left it"
+    );
+}
+
+/// Agent Substrate's pack at `release`: the current pack with its pin
+/// moved, as a later release of Tenir would bring it.
+fn agent_substrate_at(release: &str) -> Index {
+    let this = Index::builtin()
+        .unwrap()
+        .get("agent-substrate")
+        .unwrap()
+        .pin
+        .version()
+        .to_owned();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let text = std::fs::read_to_string(root.join("packs/agent-substrate/pack.yaml"))
+        .unwrap()
+        .replacen(
+            &format!("release: {this}"),
+            &format!("release: {release}"),
+            1,
+        );
+    Index::builtin_with([("agent-substrate/pack.yaml".to_owned(), text)]).unwrap()
+}
+
+/// A release that plans another version of Agent Substrate while the old
+/// upgrade's first pull request is held for a driver: that pull request is
+/// no longer the plan's step, so it never merges, with the driver down or
+/// once it leads. Tenir closes it with its own mark, and the new upgrade
+/// opens once the driver leads.
+#[tokio::test]
+async fn a_held_first_step_that_a_release_planned_away_never_merges() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let files = built_before(&["agent-substrate", "tenir-workers"]);
+    let keeper = keeper_with(
+        &dir,
+        &files,
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    let (opened, _) = tick_until(&keeper, |s| matches!(s, Status::Opened { .. })).await;
+    assert!(
+        opened[0].contains("agent-substrate") && opened[0].ends_with("the certificates step"),
+        "{opened:#?}"
+    );
+    let held = titled(&keeper, &opened[0]).await;
+    checks.driver_down(
+        "growth",
+        "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
+    );
+    assert!(matches!(
+        keeper.tick().await,
+        Status::AwaitingDrivers { .. }
+    ));
+    // The keeper of a release that pins Agent Substrate at another version.
+    let host = LocalHost::open(
+        dir.path(),
+        "tenir[bot]",
+        Identity {
+            name: "tenir[bot]".into(),
+            email: "tenir@example.test".into(),
+        },
+        Box::new(|_| Gate::Passed),
+    )
+    .unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let mut keeper = Keeper::new(lab(), host, source, agent_substrate_at("v1.0.9"))
+        .with(Applies::default(), checks.clone(), inputs())
+        .with_runs(Arc::new(Running::default()));
+    keeper.drivers_lead_for = std::time::Duration::ZERO;
+    let said = never_merges(&keeper, &held, 4).await;
+    assert!(
+        said.iter()
+            .all(|s| matches!(s, Status::AwaitingDrivers { .. })),
+        "{said:#?}"
+    );
+    closed_by_tenir(&keeper, &held).await;
+    checks.driver_leads("growth");
+    let (opened, _) = tick_until(&keeper, |s| matches!(s, Status::Opened { .. })).await;
+    assert!(opened[0].ends_with("the certificates step"), "{opened:#?}");
+    let new = titled(&keeper, &opened[0]).await;
+    assert_ne!(new.change.number, held.change.number);
+    assert_ne!(new.change.branch, held.change.branch, "{new:#?}");
+    assert!(new.change.branch.contains("v1-0-9"), "{new:#?}");
+    assert_eq!(
+        keeper
+            .host
+            .find_change(&held.change.branch)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        tenir_githost::State::Closed,
+        "never merged"
+    );
+}

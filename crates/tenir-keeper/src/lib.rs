@@ -1284,6 +1284,9 @@ where
             if !open.change.branch.starts_with(&prefix) || !self.own(record, &open) {
                 continue;
             }
+            if self.close_moved_hold(record, &open).await? {
+                continue;
+            }
             if let MergeHold::Held { status, .. } = self.held_merge(record, &open).await? {
                 return Ok(Some(status));
             }
@@ -2644,7 +2647,16 @@ where
         // component's that the record no longer leads to is closed instead,
         // with a comment that says why.
         self.catch_up(None);
-        if let Some(change) = open.first() {
+        // A pull request whose merge was held for the drivers merges only on
+        // the main it was made on, and only while it is the plan's step:
+        // otherwise Tenir closes it, and this tick goes on as if it were not
+        // open, so that the step opens again from main as it is, under the
+        // same hold.
+        let first = match open.first() {
+            Some(change) if self.close_moved_hold(&record, change).await? => None,
+            first => first,
+        };
+        if let Some(change) = first {
             // A step that restarts the pool's workers merges only while
             // every team's session driver leads. Its pull request stays
             // open meanwhile. Inside a change under way nothing else of the
@@ -2951,6 +2963,9 @@ where
             files,
         };
         match self.closed.branch(&self.host, &branch).await? {
+            // A pull request held for the drivers that main moved past, or
+            // that the plan left, is closed, and opened again below.
+            Branch::Open(found) if self.close_moved_hold(record, &found).await? => {}
             Branch::Open(found) if found.gate == Gate::Passed && self.own(record, &found) => {
                 let revision = self.host.merge(&found.change).await?;
                 return Ok(Some(Status::Merged {
@@ -3527,6 +3542,9 @@ where
         // A step, an end or an undo under way waits for its gate, and one a
         // person closed without a merge stays closed.
         match self.closed.branch(&self.host, &change.branch).await? {
+            // A pull request held for the drivers that main moved past, or
+            // that the plan left, is closed, and opened again below.
+            Branch::Open(found) if self.close_moved_hold(record, &found).await? => {}
             Branch::Open(found) => {
                 if found.gate == Gate::Passed && self.own(record, &found) {
                     let revision = self.host.merge(&found.change).await?;
@@ -3847,7 +3865,7 @@ where
         let said = self.host.comments(&found.change).await?;
         if !said.iter().any(|c| c.body.contains(&key)) {
             let body = format!(
-                "Tenir holds the merge of this pull request: it restarts the worker pool's workers, and it must not be merged while a team's session driver does not lead. {key} {why}\n\nThe pull request stays open, and keeps its approval: Tenir merges it once every team's driver leads. Do not merge it by hand meanwhile."
+                "{HELD_MERGE}: it restarts the worker pool's workers, and it must not be merged while a team's session driver does not lead. {key} {why}\n\nThe pull request stays open, and keeps its approval: Tenir merges it once every team's driver leads. Do not merge it by hand meanwhile."
             );
             self.host.comment(&found.change, &body).await?;
         }
@@ -4155,6 +4173,9 @@ where
             return Ok(status);
         };
         for other in others {
+            if self.close_moved_hold(record, other).await? {
+                continue;
+            }
             if other.gate == Gate::Passed
                 && self.restarts_on_merge(record, platform, other).is_none()
             {
@@ -4166,6 +4187,50 @@ where
             }
         }
         self.ways_out(record, platform, status).await
+    }
+
+    /// Closes `found`, an open pull request of Tenir's whose merge was held
+    /// for the session drivers, once it may no longer merge as it stands:
+    /// main moved past it while it was held, as a release of Tenir or a
+    /// workload's coming-off moves it beside a held pull request, or the
+    /// plan changed under it, so that it is no longer the plan's step that
+    /// restarts the workers, as when a release brings another version of
+    /// Agent Substrate. Its gate and its approval were given to what it
+    /// held then, so they count for nothing now. Tenir says why on it, with
+    /// its own mark, so that the close records no decline, and the step
+    /// opens again from main as it is, through the same wait for the
+    /// drivers. Whether it closed it.
+    async fn close_moved_hold(
+        &self,
+        record: &Snapshot,
+        found: &ChangeStatus,
+    ) -> Result<bool, Error> {
+        let said = self.host.comments(&found.change).await?;
+        if !said
+            .iter()
+            .any(|c| c.author == found.author && c.body.starts_with(HELD_MERGE))
+        {
+            return Ok(false);
+        }
+        let step = record
+            .platforms
+            .get(&self.cluster)
+            .is_some_and(|platform| self.restarts_on_merge(record, platform, found).is_some());
+        let why = if !step {
+            "the plan changed while its merge was held for the session drivers, and it is no longer the step the record leads to: a release of Tenir, for one, can bring another version of a component."
+        } else if self.host.behind(&found.head).await? {
+            "main moved past it while its merge was held for the session drivers, by a change beside it such as a release of Tenir or a workload's coming-off, so it was made for a main that is gone."
+        } else {
+            return Ok(false);
+        };
+        let body = format!(
+            "{}: {why} Tenir opens the step the record leads to again, from main as it is now, once every team's session driver leads.\n\nThe approval given to this pull request does not carry over: it was given to other content, and the new pull request needs its own. Nobody declined it, so the record holds no decline.",
+            branch::CLOSED_BY_TENIR
+        );
+        self.host.comment(&found.change, &body).await?;
+        self.host.close_change(&found.change).await?;
+        self.forget_open();
+        Ok(true)
     }
 
     /// Whether the change of the door waits on Agent Substrate's router:
@@ -6104,6 +6169,12 @@ const ROUTER_CHECK: &str = "router-identities";
 /// The check, in a step's changelog, that fails a step inside a change under
 /// way whose wait for the session drivers is overdue.
 const DRIVERS_CHECK: &str = "session-drivers";
+
+/// How Tenir's comment begins on a pull request of its own whose merge it
+/// holds for the session drivers: such a pull request merges only on the
+/// main it was made on, and while it is the plan's step
+/// (`close_moved_hold`).
+const HELD_MERGE: &str = "Tenir holds the merge of this pull request";
 
 /// What ops read of a wait for the drivers before a change starts.
 const DRIVERS_BEFORE: &str = "Nothing of the change has begun and nothing is paused: it waits until every team's driver leads, whatever time passes, and no word of a person's lifts that, since only a team's driver saves the sessions on a worker that goes away. A release of Tenir and a workload's coming-off still move meanwhile. An agent cannot be taken off yet, so for a team whose driver cannot be brought back the way out is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace: the keeper then goes on by itself.";
