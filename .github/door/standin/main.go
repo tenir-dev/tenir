@@ -40,6 +40,11 @@
 //	                 x-test-cookie-sent-by-driver: respond beside it
 //	deny             denied, 403
 //	redirect         denied, 307, with location: https://elsewhere.example/from-the-driver
+//	later            denied, 503, with retry-after: 2 and a body, as a
+//	                 driver's refusal for a passing condition
+//	slow:<ms>        own's answer, sent <ms> milliseconds after the check
+//	                 came: past the door's deadline, the door answers
+//	                 without it
 //
 // The driver also serves gRPC's health protocol on the same port, as a
 // driver does (design 19.9). It answers `grpc.health.v1.Health/Check` for
@@ -379,7 +384,7 @@ func (s *authServer) Check(ctx context.Context, req *auth.CheckRequest) (*auth.C
 	return response, nil
 }
 
-func (s *authServer) answer(_ context.Context, req *auth.CheckRequest) (*auth.CheckResponse, error) {
+func (s *authServer) answer(ctx context.Context, req *auth.CheckRequest) (*auth.CheckResponse, error) {
 	asked := req.GetAttributes().GetRequest().GetHttp()
 	headers := asked.GetHeaders()
 	metadata, _ := protojson.Marshal(req.GetAttributes().GetMetadataContext())
@@ -415,6 +420,16 @@ func (s *authServer) answer(_ context.Context, req *auth.CheckRequest) (*auth.Ch
 		}
 	}
 	answer := headers["x-test-answer"]
+	if wait, found := strings.CutPrefix(answer, "slow:"); found {
+		if ms, err := strconv.Atoi(wait); err == nil {
+			select {
+			case <-time.After(time.Duration(ms) * time.Millisecond):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		answer = "own"
+	}
 	switch {
 	case answer == "" || answer == "own":
 		return ok([]*core.HeaderValueOption{set}, nil), nil
@@ -456,6 +471,16 @@ func (s *authServer) answer(_ context.Context, req *auth.CheckRequest) (*auth.Ch
 			core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD)}, nil), nil
 	case strings.HasPrefix(answer, "remove:"):
 		return ok([]*core.HeaderValueOption{set}, []string{strings.TrimPrefix(answer, "remove:")}), nil
+	case answer == "later":
+		return &auth.CheckResponse{
+			Status: &status.Status{Code: int32(code.Code_PERMISSION_DENIED)},
+			HttpResponse: &auth.CheckResponse_DeniedResponse{DeniedResponse: &auth.DeniedHttpResponse{
+				Status: &typev3.HttpStatus{Code: typev3.StatusCode_ServiceUnavailable},
+				Headers: []*core.HeaderValueOption{header("retry-after", "2",
+					core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD)},
+				Body: "the driver says try later\n",
+			}},
+		}, nil
 	case answer == "redirect":
 		return &auth.CheckResponse{
 			Status: &status.Status{Code: int32(code.Code_PERMISSION_DENIED)},
