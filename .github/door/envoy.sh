@@ -2840,83 +2840,37 @@ else
   done
   grep -F "reverted session ${restored}" "${real}/driver.log" || fail "real driver: crash reverted: the driver's log says no revert"
 
-  echo "-- real driver: a dead process behind 503 connection termination is reverted, and the next answer says Tenir-Session-Restored"
+  echo "-- real driver: a 503 connection termination from a running session is acted on by nothing; its caller ends it"
   # The router's stand-in answers as Agent Substrate's router does for a
-  # process that exited (C4); the door passes the 503 on, and its access log
-  # tells the driver. Fails without the change: nothing is reverted, and the
-  # next answer carries no header.
+  # process that exited (C4). The driver does not take that 503 as a dead
+  # process (the door's own Envoy writes the same body when its connection to
+  # the router drops, and an agent can answer it): nothing is reverted, and
+  # the session's next request reads the router's 503 again, until its
+  # caller ends it and the name opens a new session.
   running_session dead "dead process"
   dead=${opened}
   saved_session "${dead}" "dead process"
   switch kill-process "${dead}"
   reverts=$(real_state '.revert_actor')
-  expect 503 "real driver: dead process, helpdesk, session dead, the router's answer" \
-    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: dead" -H "x-test-dead-process: 1" \
-    "${door}/growth/release-helper/whoami"
-  grep -qF 'reset reason: connection termination' "${work}/body" || fail "real driver: dead process: the 503 is not the router's"
-  wait_state ".revert_actor == $((reverts + 1))" 5 || fail "real driver: dead process: $(real_state '.revert_actor') reverts, not $((reverts + 1))"
-  expect 200 "real driver: dead process, helpdesk, session dead, after the revert" -D "${work}/head" \
+  for try in 1 2; do
+    expect 503 "real driver: dead process, helpdesk, session dead, the router's answer, try ${try}" -D "${work}/head" \
+      -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: dead" -H "x-test-dead-process: 1" \
+      "${door}/growth/release-helper/whoami"
+    grep -qF 'reset reason: connection termination' "${work}/body" || fail "real driver: dead process: the 503 is not the router's"
+    [[ -z "$(got_header tenir-session-restored)" ]] || fail "real driver: dead process: the 503 says Tenir-Session-Restored"
+    sleep 2.5
+  done
+  [[ "$(real_state '.revert_actor')" == "${reverts}" ]] ||
+    fail "real driver: dead process: $(real_state '.revert_actor') reverts, not ${reverts}: a 503 was acted on"
+  [[ "$(real_state ".placed[\"${dead}\"][0]")" == running ]] ||
+    fail "real driver: dead process: ${dead} is $(real_state ".placed[\"${dead}\"][0]"), not running"
+  if grep -F "session ${dead}" "${real}/driver.log" | grep -E 'revert|left crashed'; then
+    fail "real driver: dead process: the driver's log names a revert of ${dead}"
+  fi
+  expect 204 "real driver: dead process, helpdesk, DELETE _tenir/session of dead" -X DELETE \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: dead" "${door}/growth/release-helper/_tenir/session"
+  expect 200 "real driver: dead process, helpdesk, session dead again, a new session" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: dead" "${door}/growth/release-helper/whoami"
-  [[ -n "$(got_header tenir-session-restored)" ]] || fail "real driver: dead process: no Tenir-Session-Restored"
-
-  echo "-- real driver: rule 1 of S40 (d): a 503 the door saw within the quiet time after a save is not reverted"
-  # The door's access log carries when it sent the 503, and the driver
-  # compares that time with its saves of the session: here half a second
-  # after a save, within the quiet time (2 s), so nothing is reverted, and
-  # the driver reads nothing to decide it. (That the time compared is the
-  # door's and not the time the line arrives is the unit test
-  # `a_503_line_is_judged_by_when_the_door_sent_it_not_when_it_came`: the
-  # door's flush of its log is not the job's to time.)
-  running_session late "rule 1"
-  late=${opened}
-  saved_session "${late}" "rule 1"
-  saves=$(real_state '.suspend_actor')
-  switch save "${late}"
-  wait_state ".suspend_actor > ${saves}" 5 || fail "real driver: rule 1: no second save"
-  reverts=$(real_state '.revert_actor')
-  expect 503 "real driver: rule 1, helpdesk, session late, a 503 just after its save" \
-    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: late" -H "x-test-dead-process: 1" \
-    "${door}/growth/release-helper/whoami"
-  sleep 3
-  [[ "$(real_state '.revert_actor')" == "${reverts}" ]] || fail "real driver: rule 1: a revert for a 503 a save explains"
-  grep -F "503 connection termination from session ${late}, which a suspend explains" "${real}/driver.log" ||
-    fail "real driver: rule 1: the driver's log does not say the save explains the 503"
-
-  echo "-- real driver: rule 2 of S40 (d): a 503 during a save of its session is not reverted"
-  # The save takes 2.6 s in the stand-in: the 503 comes while it is under
-  # way, as the cut of a request in flight does (C5), and once the quiet
-  # time since the last save has passed.
-  running_session during "rule 2"
-  during=${opened}
-  saved_session "${during}" "rule 2"
-  saves=$(real_state '.suspend_actor')
-  switch save-slow "${during}"
-  wait_state ".suspend_actor > ${saves}" 5 || fail "real driver: rule 2: no slow save"
-  reverts=$(real_state '.revert_actor')
-  expect 503 "real driver: rule 2, helpdesk, session during, a 503 during its save" \
-    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: during" -H "x-test-dead-process: 1" \
-    "${door}/growth/release-helper/whoami"
-  sleep 4
-  [[ "$(real_state '.revert_actor')" == "${reverts}" ]] || fail "real driver: rule 2: a revert during a save"
-  grep -F "saved ${during} slowly: Ok(Done" "${real}/driver.log" || fail "real driver: rule 2: the save did not end"
-  grep -F "503 connection termination from session ${during}, which a suspend explains" "${real}/driver.log" ||
-    fail "real driver: rule 2: the driver's log does not say the save under way explains the 503"
-
-  echo "-- real driver: rule 3 of S40 (d): a 503 from a session Agent Substrate reads suspending is not reverted, and not asked again"
-  running_session third "rule 3"
-  third=${opened}
-  saved_session "${third}" "rule 3"
-  switch suspending "${third}"
-  reverts=$(real_state '.revert_actor')
-  expect 503 "real driver: rule 3, helpdesk, session third, a 503 while it reads suspending" \
-    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: third" -H "x-test-dead-process: 1" \
-    "${door}/growth/release-helper/whoami"
-  sleep 1.5
-  grep -F "no revert of session ${third}" "${real}/driver.log" | grep -F 'it is suspending' ||
-    fail "real driver: rule 3: the driver's log does not say it read the session suspending"
-  switch running "${third}"
-  sleep 3
-  [[ "$(real_state '.revert_actor')" == "${reverts}" ]] || fail "real driver: rule 3: a revert of a session that read suspending"
 
   echo "-- real driver: a draining worker's sessions are suspended, and the next request resumes them on the other worker"
   # Every session so far runs on w1, the stand-in's first worker with room.
@@ -2945,7 +2899,7 @@ else
     fail "real driver: drain: ${moving} resumed on '$(real_state ".placed[\"${moving}\"][1]")', not w2"
   # The cases above leave their sessions taking places of atOnce; their
   # callers end them, so that the cases below start with places free.
-  for name in never-saved crash-me dead late during third moving; do
+  for name in never-saved crash-me dead moving; do
     code=$(curl -sk -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer ${listed_pod}" \
       -H "Tenir-Session: ${name}" "${door}/growth/release-helper/_tenir/session")
     echo "real driver: faults: helpdesk ends session ${name}: ${code}"

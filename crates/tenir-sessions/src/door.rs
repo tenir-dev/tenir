@@ -203,19 +203,26 @@
 //!   request in flight, [`DRAIN_WAIT`] after the mark at the latest; its
 //!   requests wait for that suspend meanwhile.
 //! - **A crash.** A session Agent Substrate reads crashed is reverted to
-//!   its last durable save ([`Driver::revert`]), by the sweep, by the
-//!   question that finds it, or after a 503 the access log shows for it;
-//!   its allowed answers then carry `Tenir-Session-Restored` until it is
-//!   saved again. One with no durable save, or that crashed
-//!   [`crate::driver::CRASHES_MOST`] times within
+//!   its last durable save ([`Driver::revert`]), by the sweep or by the
+//!   question that finds it; its allowed answers then carry
+//!   `Tenir-Session-Restored` until it is saved again. One with no durable
+//!   save, or that crashed [`crate::driver::CRASHES_MOST`] times within
 //!   [`crate::driver::CRASH_WINDOW`], is refused with a fixed sentence,
-//!   holds no place, and its caller may end it.
-//! - **A dead process.** A log line of `503 … connection termination`
-//!   ([`envoy::CONNECTION_TERMINATION`], by its body's length) for a request
-//!   this server let in is one ask of a revert for a dead process, with the
-//!   time the door sent the 503, under the three rules of register S40 (d)
-//!   that [`Driver::suspending_at`] and [`Driver::revert`] hold; it is never
-//!   asked again, whatever it came to.
+//!   holds no place, and its caller may end it. Each signal is Agent
+//!   Substrate's own word: a list, a read, a suspend's answer.
+//!
+//! # Not here
+//!
+//! **A dead process.** A session whose process exited inside a sandbox
+//! that runs stays `RUNNING` in Agent Substrate (C4), and its requests get
+//! the router's `503 … connection termination`
+//! ([`envoy::CONNECTION_TERMINATION`]). This server does not act on a 503
+//! its access log shows, whatever its body: it reverts nothing, marks
+//! nothing crashed, refuses nothing and reads nothing of Agent Substrate
+//! for it. The caller reads the 503, and may end the session. A 503 of that
+//! body is no proof of a dead process: the door's own Envoy writes the same
+//! one when its connection to the router drops, and an agent can answer it
+//! itself. See `Door::logged` for what a revert on it will need.
 
 mod acts;
 pub use acts::Swept;
@@ -722,32 +729,6 @@ fn line_age(common: Option<&envoy::AccessLogCommon>, wall: std::time::SystemTime
         .checked_add(took)
         .and_then(|end| wall.duration_since(end).ok())
         .unwrap_or(Duration::ZERO)
-}
-
-/// What a 503 of a request let in says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Failure {
-    /// Agent Substrate's router's `503 … connection termination`, by its
-    /// body's length ([`envoy::CONNECTION_TERMINATION`]): a process that
-    /// exited (C4), or a request a suspend cut (C5).
-    Terminated,
-    /// Another 503: the router's answer for a crashed session among them.
-    Other,
-}
-
-/// What a log line's answer says of its session, if it is a 503.
-fn failure_of(entry: &envoy::HttpAccessLogEntry) -> Option<Failure> {
-    let response = entry.response.as_ref()?;
-    if response.response_code != Some(503) {
-        return None;
-    }
-    let terminated = usize::try_from(response.response_body_bytes)
-        .is_ok_and(|n| n == envoy::CONNECTION_TERMINATION.len());
-    Some(if terminated {
-        Failure::Terminated
-    } else {
-        Failure::Other
-    })
 }
 
 /// A refusal, as the door gets it.
@@ -1642,7 +1623,6 @@ impl<L: Lease> Door<L> {
         let wall = std::time::SystemTime::now();
         let mut flight = lock(&self.inner.flight);
         let mut quiet = Vec::new();
-        let mut failed = Vec::new();
         for entry in &logs.log_entry {
             bump(&self.inner.counters.log_lines);
             let id = entry.request.as_ref().map_or("", |r| r.request_id.as_str());
@@ -1651,17 +1631,57 @@ impl<L: Lease> Door<L> {
                 flight.unmatched += 1;
             } else if let Some(actor) = flight.open.get(id).map(|o| o.actor.clone()) {
                 flight.end(id, now, age);
-                if let Some(how) = failure_of(entry) {
-                    // When the door sent the 503: the line's own times, on
-                    // this replica's clock (register S40 d).
-                    failed.push((actor.clone(), how, now.checked_sub(age).unwrap_or(now)));
-                }
                 if flight.actors.get(&actor).is_some_and(|(n, _)| *n == 0) {
                     quiet.push(actor);
                 }
             } else {
                 flight.end(id, now, age);
             }
+            // No 503 is acted on here, whatever its body: a dead process
+            // (C4) is left to a later change, once a cluster check has shown
+            // what the door's log line carries when an agent's process dies
+            // on a real Agent Substrate (the suite's `agent-fault-worker`
+            // records it). What a revert asked from here will need:
+            //
+            // - Which lines may ever be taken as a dead process (review of
+            //   tenir-dev/tenir#325, finding 1). The body's length is no
+            //   proof: the door's own Envoy writes the same
+            //   `503 … connection termination` when its connection to the
+            //   router drops (a router restart would then revert every
+            //   session with a request in flight), and an agent can answer
+            //   it itself, or pass on an upstream's. Only a line where the
+            //   door passed the router's own answer on
+            //   (`response_code_details` `via_upstream`, no `UC` flag), and
+            //   where a mark the agent cannot forge says the router made
+            //   that answer (its `x-envoy-upstream-service-time` is on an
+            //   actor's answers and not on its own replies), may count.
+            // - The three rules of register S40 (d), which
+            //   `Driver::suspending_at` and `Driver::revert` hold for
+            //   `RevertFor::ConnectionTermination`:
+            //   1. The report carries the time the door sent the 503 (the
+            //      line's start and its time to last byte, on this
+            //      replica's clock), and the guard compares that time, not
+            //      the time the revert is asked.
+            //   2. A suspend and a revert of one session are serialised
+            //      (`Driver::act_on`), no 503 seen while a suspend of the
+            //      session was under way or within the quiet time after one
+            //      is a dead process, and a new leader takes none seen in
+            //      its first quiet time as one.
+            //   3. The session is read again first, one that is not
+            //      `RUNNING` is never reverted for it, and one line is one
+            //      ask, never repeated, whatever it came to.
+            // - Rule 2 must also know the driver's own reverts and ends
+            //   (finding 2): a revert or an end cuts the requests in flight
+            //   with the same 503, so a second line of the same death, or
+            //   the line of a request an end cut, must not revert the
+            //   session again, nor a new session opened under the same name
+            //   since (its actor has the same name). Record the end of
+            //   every revert and every end as a suspend's end is recorded,
+            //   or drop a line whose request was let in before the
+            //   session's last revert or end.
+            // - A revert asked for a 503 must never leave a `RUNNING`
+            //   session marked crashed (`Reverted::NoSave`,
+            //   `Reverted::GivenUp`), refused, or out of its place.
         }
         // A session that runs past `saveEvery` is saved at its first moment
         // with no request in flight (design section 7): this one.
@@ -1672,17 +1692,6 @@ impl<L: Lease> Door<L> {
             tokio::spawn(async move {
                 door.suspend_marked(&file, &actor, SuspendFor::Save, busy)
                     .await
-            });
-        }
-        // A 503 of a request this server let in: a dead process, or a
-        // crash (design section 7). One look for each, never repeated.
-        for (actor, how, seen) in failed {
-            let door = self.clone();
-            tokio::spawn(async move {
-                match how {
-                    Failure::Terminated => door.terminated(&actor, seen).await,
-                    Failure::Other => door.look_after_503(&actor).await,
-                }
             });
         }
     }

@@ -71,9 +71,10 @@
 //! suspends an idle session and saves one that runs long with
 //! [`Driver::suspend`], and ends a session on its caller's request or once
 //! it has expired with [`Driver::end_session`], suspends the sessions of a
-//! draining worker, and reverts a crashed session or one whose process is
-//! gone with [`Driver::revert`]. Left to other slices: moves
-//! ([`Driver::move_to`]).
+//! draining worker, and reverts a crashed session with [`Driver::revert`].
+//! Left to other slices: moves ([`Driver::move_to`]), and a revert for a
+//! dead process ([`RevertFor::ConnectionTermination`], which nothing asks
+//! yet).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -357,6 +358,11 @@ pub enum RevertFor {
     /// `seen`, ended within [`SUSPEND_QUIET`] before it, or started since,
     /// nor when this replica had acted for less than that at `seen`
     /// ([`Driver::suspending_at`], register S40 d).
+    ///
+    /// Nothing in Tenir asks it yet: the door's server does not act on a
+    /// 503, since that body is no proof of a dead process (the module
+    /// [`crate::door`], "Not here", and the comment in its access log's
+    /// handler for what a later change needs before it asks).
     ConnectionTermination { seen: tokio::time::Instant },
 }
 

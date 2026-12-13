@@ -198,7 +198,7 @@ impl Run {
 /// caller's `DELETE …/_tenir/session`, and keeps at most `atOnce` running by
 /// suspending the quietest. It suspends the sessions on a worker that is
 /// draining, and reverts a session to its last durable save when Agent
-/// Substrate reads it crashed or its process is gone. Tenir drafts a
+/// Substrate reads it crashed. Tenir drafts a
 /// declared agent from its image, which it copies into the charter's
 /// registry by its digest and inspects. It does not yet run a trial of an
 /// agent, place a new version over a placed agent, take one off, or
@@ -227,14 +227,21 @@ impl Run {
 /// in flight; a request that comes meanwhile waits for that suspend, as for
 /// any, and the next one resumes the session on another worker with its
 /// kept files. A session that crashed (its sandbox or its worker gone
-/// without warning, or a failed resume), or whose process is gone, gets
-/// one error and is then restored to its last durable save: its answers
+/// without warning, or a failed resume) gets one error and is then
+/// restored to its last durable save: its answers
 /// carry `Tenir-Session-Restored` with a time no later than that save, in
 /// RFC 3339 UTC, until it is saved again, and work written after that time
 /// is gone. A session with no durable save (one that crashed before its
 /// first save), and one that crashed for the fourth time within ten
 /// minutes, is not restored: it is refused 503 with no `Retry-After`, and a
-/// retry gets the same answer until its caller ends it. Candidate sessions do not count towards
+/// retry gets the same answer until its caller ends it. A session whose
+/// process exited while its sandbox runs is not restored either: Agent
+/// Substrate still reads it running, so each of its requests gets 503 with
+/// Agent Substrate's router's words, `upstream connect error or
+/// disconnect/reset before headers. reset reason: connection termination`,
+/// until its caller ends it with `DELETE …/_tenir/session`; the same name
+/// then opens a new session, which starts without the files the old one
+/// kept. Candidate sessions do not count towards
 /// `sessions.max` and have a cap of their own, as many, and each is deleted
 /// after 10 minutes without a request, whatever `expireAfter` says. After a
 /// change of the leading session driver, an agent that runs `atOnce`

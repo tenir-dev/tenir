@@ -2,11 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! What goes wrong in a session's life (design section 7): a crash, which
-//! is reverted to the last durable save; a dead process, which the door's
-//! access log shows as `503 … connection termination` from a session Agent
-//! Substrate still reads running; and the three rules of register S40 (d),
-//! each with a test that a revert does not happen. In real time, with the
-//! driver's quiet time after a suspend cut short.
+//! is reverted to its last durable save; a 503 the door's access log shows,
+//! which nothing acts on; a draining worker, whose sessions are suspended.
+//! In real time, with the driver's quiet time after a suspend cut short.
 
 use super::*;
 use crate::driver::{SuspendFor, Suspended};
@@ -128,158 +126,51 @@ async fn a_crashed_session_is_reverted_to_its_last_save_and_its_answers_say_so_u
     assert_eq!(restored_of(&answer), None);
 }
 
-/// Design section 7 (C4): the door's log shows
-/// `503 … connection termination` from a session Agent Substrate still
-/// reads running, and no suspend explains it: the process is dead, and
-/// the session is reverted to its last save; its next answer says so.
+/// Design section 7 (C4), and the review of tenir-dev/tenir#325: a 503 the
+/// door's log shows is acted on by nothing, whatever its body. A session
+/// whose process is dead while Agent Substrate reads it running is left as
+/// it is: no revert, no read of Agent Substrate, no refusal; its next
+/// request is let in and reads the router's 503 again, and its caller can
+/// end it. Another 503, from a session Agent Substrate reads crashed, costs
+/// no read either: the sweep's list finds the crash.
 #[tokio::test]
-async fn a_dead_process_the_door_saw_is_reverted_and_the_next_answer_says_restored() {
-    let file = kept();
-    let r = settled(file.clone()).await;
-    let (one, id, save) = saved(&r, &file, "one").await;
-    r.fake.kill_process("growth", &one);
-    assert_eq!(state(&r, &one), ActorState::Running);
-    r.door.logged(&terminated_line(&id, Duration::ZERO));
-    assert!(
-        until(Duration::from_secs(2), || r.fake.count("RevertActor") == 1).await,
-        "reverted"
-    );
-    assert_eq!(state(&r, &one), ActorState::Suspended);
-    let answer = r
-        .ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
-        .await;
-    assert_eq!(restored_of(&answer), Some(restored_value(save)));
-}
-
-/// Register S40 (d), the first rule, at the door: **the time compared is
-/// the door's.** The line's own times say when the door sent the 503, and
-/// the guard compares that time with the session's suspends, not the time
-/// the line arrives. Order held: the driver's save of the session ends;
-/// the door sends a 503 half the quiet time later; its line arrives once
-/// the quiet time since the save's end has passed (a guard by arrival
-/// would revert); no revert, and no read of the session. A 503 sent after
-/// the quiet time is a dead process.
-#[tokio::test]
-async fn a_503_line_is_judged_by_when_the_door_sent_it_not_when_it_came() {
+async fn a_503_the_door_reports_is_acted_on_by_nothing() {
     let file = kept();
     let r = settled(file.clone()).await;
     let (one, id, _) = saved(&r, &file, "one").await;
-    r.door.logged(&line(&id, 200));
-    let (_, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
-    // A second save, whose end the test times.
-    let done = r
-        .driver
-        .suspend(&file, &one, SuspendFor::Save)
-        .await
-        .unwrap();
-    assert!(matches!(done, Suspended::Done(_)));
-    let ended = tokio::time::Instant::now();
-    r.fake.request("growth", &one);
     r.fake.kill_process("growth", &one);
-    tokio::time::sleep_until(ended + QUIET + Duration::from_millis(50)).await;
-    assert!(
-        !r.driver.suspending(&one),
-        "by arrival, no suspend explains it"
-    );
-    let sent = ended + QUIET / 2;
     r.fake.forget_calls();
-    r.door
-        .logged(&terminated_line(&id, tokio::time::Instant::now() - sent));
+    r.door.logged(&terminated_line(&id, Duration::ZERO));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(r.fake.count("RevertActor"), 0);
     assert_eq!(r.fake.count("GetActor"), 0, "{:?}", r.fake.calls());
-    // A 503 sent now, for the next request: the process is still dead.
+    assert_eq!(state(&r, &one), ActorState::Running);
+    // Its next request is let in, and gets the router's 503 again.
     let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
     let id = request_id(&q);
-    assert!(target(&r.ask(q).await).is_some());
+    assert_eq!(
+        target(&r.ask(q).await).as_deref(),
+        Some(&*format!("growth/{one}"))
+    );
     assert_eq!(r.fake.request("growth", &one).status, 503);
     r.door.logged(&terminated_line(&id, Duration::ZERO));
-    assert!(until(Duration::from_secs(2), || r.fake.count("RevertActor") == 1).await);
-}
-
-/// Register S40 (d), the second rule, at the door: **never while a suspend
-/// of that session is under way.** Order held: a save of the session is
-/// under way (it takes 400 ms); the door's line of a 503 from it arrives
-/// during the save; the save ends; no revert is asked, then or later.
-#[tokio::test]
-async fn a_503_line_during_a_suspend_of_its_session_reverts_nothing() {
-    let file = kept();
-    let r = settled(file.clone()).await;
-    let (one, id, _) = saved(&r, &file, "one").await;
-    r.fake.delay("SuspendActor", Duration::from_millis(400));
-    let saving = {
-        let driver = r.driver.clone();
-        let file = file.clone();
-        let one = one.clone();
-        tokio::spawn(async move { driver.suspend(&file, &one, SuspendFor::Save).await })
-    };
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(r.driver.suspending(&one));
-    r.door.logged(&terminated_line(&id, Duration::ZERO));
-    assert!(matches!(saving.await.unwrap().unwrap(), Suspended::Done(_)));
-    tokio::time::sleep(QUIET + Duration::from_millis(100)).await;
-    assert_eq!(r.fake.count("RevertActor"), 0);
-}
-
-/// Register S40 (d), the second rule after a change of leader: **the new
-/// leader does not revert on a 503 that an old leader's suspend can
-/// explain.** It cannot know the old leader's suspends, so it takes no 503
-/// the door sent within its first quiet time as a dead process, however
-/// late the line comes. Order held: this replica starts to act; the door
-/// sends a 503 from a session whose process is dead; its line arrives
-/// after the quiet time; no revert.
-#[tokio::test]
-async fn a_new_leader_reverts_nothing_on_a_503_sent_in_its_first_quiet_time() {
-    let file = kept();
-    let r = rig_quiet(file.clone(), Some(QUIET)).await;
-    r.door.set_slack(Duration::ZERO);
-    let term = r.driver.leadership().term_since().unwrap();
-    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
-    r.control
-        .suspend_actor(
-            "growth",
-            &one,
-            tenir_substrate::control::Durability::Synchronous,
-        )
-        .await
-        .unwrap();
-    r.fake.request("growth", &one);
-    r.fake.kill_process("growth", &one);
-    // Sent near the end of the term's quiet time, so that its line, which
-    // comes just after that time, is younger than the quiet time itself:
-    // only the new leader's rule explains it.
-    tokio::time::sleep_until(term + QUIET - Duration::from_millis(150)).await;
-    let sent = tokio::time::Instant::now();
-    assert!(sent < term + QUIET);
-    tokio::time::sleep_until(term + QUIET + Duration::from_millis(50)).await;
-    r.door
-        .logged(&terminated_line(&id, tokio::time::Instant::now() - sent));
+    // Another 503, its body not the router's words.
+    let (two, id) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    r.fake.kill_sandbox("growth", &two);
+    r.fake.forget_calls();
+    let mut other = line(&id, 503);
+    other.http_logs.as_mut().unwrap().log_entry[0]
+        .response
+        .as_mut()
+        .unwrap()
+        .response_body_bytes = 40;
+    r.door.logged(&other);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(r.fake.count("RevertActor"), 0);
-    assert_eq!(state(&r, &one), ActorState::Running);
-}
-
-/// Register S40 (d), the third rule, at the door: **a termination that came
-/// back suspending is never reverted, nor asked again.** Order held: the
-/// door's line of a 503 arrives; the driver reads the session
-/// `SUSPENDING` and reverts nothing; Agent Substrate then reads it running
-/// again; sweeps go on; nothing asks a revert for that 503 again.
-#[tokio::test]
-async fn a_503_whose_session_reads_suspending_is_not_reverted_nor_asked_again() {
-    let file = kept();
-    let r = settled(file.clone()).await;
-    let (one, id, _) = saved(&r, &file, "one").await;
-    r.fake.set_state("growth", &one, ActorState::Suspending);
-    r.fake.forget_calls();
-    r.door.logged(&terminated_line(&id, Duration::ZERO));
-    assert!(until(Duration::from_secs(2), || r.fake.count("GetActor") == 1).await);
-    r.fake.set_state("growth", &one, ActorState::Running);
-    for _ in 0..5 {
-        r.door.sweep().await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    assert_eq!(r.fake.count("RevertActor"), 0);
-    assert_eq!(r.fake.count("GetActor"), 1, "{:?}", r.fake.calls());
+    assert_eq!(r.fake.count("GetActor"), 0, "{:?}", r.fake.calls());
+    // The caller ends the dead one; the name opens a new session.
+    let ended = r.ask(end_of(Claims::Pod(LISTED_POD), "one")).await;
+    assert_eq!(refusal(&ended).0, 204);
 }
 
 /// The draining workers as the stand-in Substrate reads them: what the

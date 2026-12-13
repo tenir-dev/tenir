@@ -16,7 +16,7 @@
 //! | A request for a session with an end under way | Lets nothing in | 503 with `Retry-After` |
 //! | A session Agent Substrate reads crashed | Reverts it to its last durable save, and the request waits for the revert; with no durable save, or a fourth crash within ten minutes, lets nothing in and gives back its place | The answer, with `Tenir-Session-Restored` until the next save; else 503 with a fixed sentence: end the session |
 //! | A session on a worker whose pod is marked for deletion | Suspends it synchronously at its first moment without a request in flight, 2 minutes after the mark at the latest (`Door::drain`) | A request meanwhile waits up to 2 s, then 503 with `Retry-After`; the next resumes it on another worker |
-//! | The door's log shows `503 … connection termination` from a running session that no suspend explains | Reverts it, once (register S40 d) | As for a crash |
+//! | The door's log shows a 503 for a session, `503 … connection termination` among them | Nothing: a 503 is no proof of a dead process (the module `door`, "Not here") | The 503, each time, until the caller ends the session |
 //!
 //! **What "in flight" is.** A request counts from the moment this server
 //! lets it in, under the lock that also marks a suspend, until its access-log
@@ -792,14 +792,11 @@ impl<L: Lease> Door<L> {
         let marked = self.mark(flight, actor, Busy::Reverting);
         let door = self.clone();
         let actor = actor.to_owned();
-        tokio::spawn(async move {
-            door.revert_marked(&file, &actor, RevertFor::Crash, marked)
-                .await
-        });
+        tokio::spawn(async move { door.revert_marked(&file, &actor, marked).await });
     }
 
-    /// Reverts `actor`, marked by `marked`, for `why`, and keeps what came
-    /// of it (design section 7): reverted, its answers carry
+    /// Reverts `actor`, which Agent Substrate read crashed, marked by
+    /// `marked`, and keeps what came of it (design section 7): reverted, its answers carry
     /// `Tenir-Session-Restored` until it is saved again; with no durable
     /// save, or after [`crate::driver::CRASHES_MOST`] crashes in
     /// [`crate::driver::CRASH_WINDOW`], it is left crashed, refused with a
@@ -808,9 +805,9 @@ impl<L: Lease> Door<L> {
         &self,
         file: &DriverFile,
         actor: &str,
-        why: RevertFor,
         mut marked: Marked<L>,
     ) -> Option<Reverted> {
+        let why = RevertFor::Crash;
         let done = self.driver().revert(file, actor, why).await;
         let now = Instant::now();
         let mut flight = lock(&self.inner.flight);
@@ -855,13 +852,11 @@ impl<L: Lease> Door<L> {
                 marked.release(&mut flight);
                 drop(flight);
                 eprintln!(
-                    "tenir session-driver: no revert of session {actor} ({why:?}): a suspend of it explains the 503"
+                    "tenir session-driver: no revert of session {actor} ({why:?}): a suspend of it is under way"
                 );
             }
             Ok(Reverted::Later { state }) => {
-                if why == RevertFor::Crash {
-                    flight.life.suspend_failed(actor, now);
-                }
+                flight.life.suspend_failed(actor, now);
                 marked.release(&mut flight);
                 drop(flight);
                 eprintln!(
@@ -894,73 +889,6 @@ impl<L: Lease> Door<L> {
         }
         drop(marked);
         done.ok()
-    }
-
-    /// The door saw `503 … connection termination` from `actor` at `seen`
-    /// (design section 7, C4): unless the guard explains it by a suspend
-    /// ([`crate::Driver::suspending_at`]) or something is under way for the
-    /// session, it is marked being reverted and reverted for a dead process.
-    /// One ask for one 503, never repeated, whatever it comes to (register
-    /// S40 d).
-    pub(super) async fn terminated(&self, actor: &str, seen: Instant) {
-        let Some(file) = self.file_of(actor) else {
-            return;
-        };
-        if self.driver().suspending_at(actor, seen) {
-            eprintln!(
-                "tenir session-driver: 503 connection termination from session {actor}, which a suspend explains: no revert"
-            );
-            return;
-        }
-        let marked = {
-            let mut flight = lock(&self.inner.flight);
-            if !self.acting() || flight.life.busy.contains_key(actor) {
-                return;
-            }
-            self.mark(&mut flight, actor, Busy::Reverting)
-        };
-        self.revert_marked(
-            &file,
-            actor,
-            RevertFor::ConnectionTermination { seen },
-            marked,
-        )
-        .await;
-    }
-
-    /// Another 503 came from `actor`: Agent Substrate's router answers so for
-    /// a crashed session (C4). The session is read once, and one that
-    /// Agent Substrate reads crashed is reverted as a crash, without waiting
-    /// for the next pass's list.
-    pub(super) async fn look_after_503(&self, actor: &str) {
-        let Some(file) = self.file_of(actor) else {
-            return;
-        };
-        {
-            let flight = lock(&self.inner.flight);
-            if !self.acting()
-                || flight.life.busy.contains_key(actor)
-                || flight.life.crashed.contains_key(actor)
-            {
-                return;
-            }
-        }
-        let Ok(session) = self.driver().read_session(&file, actor).await else {
-            return;
-        };
-        if session.state() != ate::ActorState::Crashed {
-            return;
-        }
-        let marked = {
-            let mut flight = lock(&self.inner.flight);
-            if flight.life.busy.contains_key(actor) {
-                return;
-            }
-            flight.life.crash(actor, Instant::now());
-            self.mark(&mut flight, actor, Busy::Reverting)
-        };
-        self.revert_marked(&file, actor, RevertFor::Crash, marked)
-            .await;
     }
 
     /// Gives the place a suspend freed to `waiting`, the session it was made
@@ -1107,8 +1035,7 @@ impl<L: Lease> Door<L> {
                         .await
                         .then_some((actor, Some(why))),
                     Work::Revert(file, actor, marked) => {
-                        self.revert_marked(&file, &actor, RevertFor::Crash, marked)
-                            .await;
+                        self.revert_marked(&file, &actor, marked).await;
                         None
                     }
                     Work::Expire(file, actor, marked) => {
