@@ -1420,6 +1420,10 @@ fn routes(record: &Snapshot) -> String {
 }
 
 impl tenir_keeper::checks::platform::Probe for Door {
+    /// Every team's session driver has its first replica ready.
+    async fn ready_pods(&self, _: &str, _: &str) -> Result<Vec<String>, String> {
+        Ok(vec!["session-driver-0".into()])
+    }
     /// Every team's session driver holds a lease it renews: each read
     /// finds it written again.
     async fn lease(

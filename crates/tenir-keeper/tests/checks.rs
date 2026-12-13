@@ -78,6 +78,8 @@ struct Fake {
     lease_reads: std::sync::atomic::AtomicU64,
     /// The Leases cannot be read, while everything else can.
     leases_unreadable: bool,
+    /// The ready pods by namespace, where not `session-driver-0` alone.
+    ready_pods: BTreeMap<String, Vec<String>>,
     /// Deployments with fewer ready replicas than wanted, by namespace and
     /// name: how many are ready.
     ready: BTreeMap<(String, String), i64>,
@@ -202,6 +204,7 @@ impl Fake {
             leases: BTreeMap::new(),
             lease_reads: std::sync::atomic::AtomicU64::new(0),
             leases_unreadable: false,
+            ready_pods: BTreeMap::new(),
             ready: BTreeMap::new(),
             images,
             missing: BTreeSet::new(),
@@ -318,6 +321,16 @@ impl Probe for Fake {
                 BTreeMap::new()
             },
         }))
+    }
+    async fn ready_pods(&self, namespace: &str, _: &str) -> Result<Vec<String>, String> {
+        if self.unreachable {
+            return Err("the API server did not answer".into());
+        }
+        Ok(self
+            .ready_pods
+            .get(namespace)
+            .cloned()
+            .unwrap_or_else(|| vec!["session-driver-0".into()]))
     }
     async fn lease(&self, namespace: &str, name: &str) -> Result<Option<LeaseRead>, String> {
         if self.unreachable || self.leases_unreadable {
@@ -2801,6 +2814,34 @@ async fn a_team_s_driver_leads_only_with_a_renewed_lease_and_a_ready_replica() {
     let mut fake = Fake::healthy(&packs);
     fake.unreachable = true;
     assert!(growth_down(&checks(fake)).await[0].contains("could not be read"));
+}
+
+/// A holder that is not a ready pod of the driver's Deployment leads no
+/// session, however fresh its lease: a pod that is gone, or does not serve.
+#[tokio::test]
+async fn a_lease_held_by_no_ready_pod_of_the_driver_does_not_lead() {
+    let packs = Index::builtin().unwrap();
+    let mut fake = Fake::healthy(&packs);
+    fake.leases.insert(
+        growth_lease(),
+        driver_lease("session-driver-gone", 15, true),
+    );
+    fake.ready_pods.insert(
+        "tenir-runs-growth".into(),
+        vec!["session-driver-0".into(), "session-driver-1".into()],
+    );
+    assert_eq!(
+        growth_down(&checks(fake)).await,
+        [
+            "Lease tenir-runs-growth/tenir-session-driver is held by session-driver-gone, which is not a ready pod of Deployment tenir-runs-growth/session-driver (ready: session-driver-0, session-driver-1)"
+        ]
+    );
+    let mut fake = Fake::healthy(&packs);
+    fake.leases
+        .insert(growth_lease(), driver_lease("session-driver-0", 15, true));
+    fake.ready_pods
+        .insert("tenir-runs-growth".into(), Vec::new());
+    assert!(growth_down(&checks(fake)).await[0].ends_with("(none is ready)"));
 }
 
 /// The Deployment reads and the Lease does not: the driver is no leader,

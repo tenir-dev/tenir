@@ -863,6 +863,28 @@ impl KubeProbe {
 }
 
 impl Probe for KubeProbe {
+    async fn ready_pods(&self, namespace: &str, selector: &str) -> Result<Vec<String>, String> {
+        let pods = self
+            .reader
+            .list_in::<Pod>(namespace, &ListParams::default().labels(selector))
+            .await
+            .map_err(text)?;
+        Ok(pods
+            .items
+            .iter()
+            .filter(|p| p.metadata.deletion_timestamp.is_none() && !ended(p))
+            .filter(|p| {
+                p.status.as_ref().is_some_and(|s| {
+                    s.phase.as_deref() == Some("Running")
+                        && s.conditions
+                            .iter()
+                            .flatten()
+                            .any(|c| c.type_ == "Ready" && c.status == "True")
+                })
+            })
+            .filter_map(|p| p.metadata.name.clone())
+            .collect())
+    }
     async fn lease(&self, namespace: &str, name: &str) -> Result<Option<LeaseRead>, String> {
         Ok(self
             .reader

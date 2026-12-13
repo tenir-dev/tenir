@@ -42,6 +42,9 @@ impl Probe for SuiteProbe<'_> {
     ) -> Result<Option<tenir_keeper::checks::platform::LeaseRead>, String> {
         self.kube.lease(namespace, name).await
     }
+    async fn ready_pods(&self, namespace: &str, selector: &str) -> Result<Vec<String>, String> {
+        self.kube.ready_pods(namespace, selector).await
+    }
     async fn workload(
         &self,
         kind: WorkloadKind,

@@ -611,6 +611,18 @@ pub trait Probe {
         let _ = (namespace, name);
         async { Err("this probe reads no lease".to_owned()) }
     }
+    /// The names of the pods of `namespace` that `selector` takes and that
+    /// are ready: running, not being deleted, with the condition `Ready`
+    /// true. A probe that cannot read pods says so, which makes the session
+    /// drivers' leaders unknown.
+    fn ready_pods(
+        &self,
+        namespace: &str,
+        selector: &str,
+    ) -> impl Future<Output = Result<Vec<String>, String>> + Send {
+        let _ = (namespace, selector);
+        async { Err("this probe reads no pods".to_owned()) }
+    }
 }
 
 /// A Lease as the keeper reads it: who holds it, what changes with each
@@ -979,6 +991,15 @@ impl<P: Probe + Sync> PlatformChecks<P> {
             }
             Ok(Some(_)) => {}
         }
+        // The holder must be one of the Deployment's pods that is ready: a
+        // pod that is gone, or that does not serve, leads no session.
+        let selector = format!("{}={driver}", render::session_driver::POD_LABEL);
+        let ready = match self.probe.ready_pods(&namespace, &selector).await {
+            Ok(ready) => ready,
+            Err(e) => {
+                return Some(format!("the pods of {deployment} could not be read: {e}"));
+            }
+        };
         let name = render::session_driver::LEASE_NAME;
         let lease = format!("Lease {namespace}/{name}");
         // A first look proves nothing: the keeper looks again, a renewal
@@ -992,6 +1013,17 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                 Ok(None) => return Some(format!("{lease} does not exist")),
                 Ok(Some(read)) if read.holder.is_empty() => {
                     return Some(format!("{lease} has no holder: no replica leads"));
+                }
+                Ok(Some(read)) if !ready.contains(&read.holder) => {
+                    return Some(format!(
+                        "{lease} is held by {}, which is not a ready pod of {deployment} ({})",
+                        read.holder,
+                        if ready.is_empty() {
+                            "none is ready".to_owned()
+                        } else {
+                            format!("ready: {}", ready.join(", "))
+                        }
+                    ));
                 }
                 Ok(Some(read)) => read,
             };
