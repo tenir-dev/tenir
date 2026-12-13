@@ -3,8 +3,9 @@
 # one before the record is made. Two callers of agent-callers are listed; a
 # third account there, stranger, is not. Its sessions' settings are short,
 # for agent-sessions, which runs on the platform agent-first leaves: an idle
-# session is suspended after 45 s, at most 3 sessions exist, and one left
-# alone is deleted 2 minutes after its last request.
+# session is suspended after 45 s, at most 3 sessions exist and 2 run at
+# once, so a third makes room, and one left alone is deleted 2 minutes
+# after its last request.
 kind: Workload
 version: v1alpha1
 type: agent
@@ -22,5 +23,5 @@ keep: { files: [/data], saveEvery: 1h }
 reach:
   hosts: []
 pass: 4 of 5
-allocation: { cpu: 250m, memory: 256Mi, atOnce: 3 }
+allocation: { cpu: 250m, memory: 256Mi, atOnce: 2 }
 askFirst: [image, model, tools, hosts, agents, callers]

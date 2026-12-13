@@ -6,7 +6,7 @@
 //! on sessions, an end at the caller's request, and expiry. It runs on the
 //! platform agent-first leaves, in the same job, after it: the notes sample,
 //! placed with short settings (`suspendAfter` 45 s, `sessions.max` 3,
-//! `expireAfter` 2 m, in `fixtures/records/agent-first`), its team's
+//! `expireAfter` 2 m, `atOnce` 2, in `fixtures/records/agent-first`), its team's
 //! session driver, and the callers caller-a and caller-b. Run alone on a
 //! cluster without that platform, it says so and fails.
 //!
@@ -16,18 +16,24 @@
 //! 1. A note written in a session is read back after the driver suspended
 //!    the session for being idle: the actor reads `SUSPENDED` within
 //!    `suspendAfter` and a margin of the write, and the next request,
-//!    which the router resumes, reads the note. The resume is timed (the
-//!    call, with its tries on `503 still resuming`), printed, and compared
-//!    with the agent's `resumeWithin`; a resume over it is said, and does
-//!    not fail the scenario: Tenir does not yet act on `resumeWithin`.
+//!    which the router resumes, reads the note. The suspend must move the
+//!    actor's `update_time`, which is printed before and after. The resume
+//!    is timed (the whole call, with its tries on `503 still resuming`),
+//!    printed, compared with the agent's `resumeWithin`, and the verdict
+//!    put on the job as a notice; a resume over it is said, and does not
+//!    fail the scenario: Tenir does not yet act on `resumeWithin`, and
+//!    kind's runner does not judge the promise.
 //! 2. New sessions are opened until the driver refuses one: 429, with its
 //!    reason, while Agent Substrate holds exactly `sessions.max` serving
-//!    sessions of notes. With `atOnce` 3, the sessions it opens make room
-//!    by suspending the quietest running one (design 6.4 step 3).
-//! 3. `DELETE …/_tenir/session` ends the caller's session: 204, and the
+//!    sessions of notes, and no more than `atOnce` of them run.
+//! 3. Room under `atOnce` (design 6.4 step 3): with `atOnce` 2 and three
+//!    sessions, caller-b's second session made room by suspending life-1,
+//!    the quietest; life-1's next read makes room again, by suspending the
+//!    quietest of caller-b's, and reads its note back.
+//! 4. `DELETE …/_tenir/session` ends the caller's session: 204, and the
 //!    actor is gone from Agent Substrate; the same name then opens a new,
 //!    empty session, an actor of another uid with no note.
-//! 4. That new session, left alone, reads `SUSPENDED` and is then deleted
+//! 5. That new session, left alone, reads `SUSPENDED` and is then deleted
 //!    once it has had no request for `expireAfter`: it is gone from Agent
 //!    Substrate between 5 s before and 30 s after `expireAfter` from the
 //!    answer to its last request, by the scenario's clock.
@@ -35,6 +41,10 @@
 //! What it adds to the job: about 4 minutes, mostly waiting: up to
 //! `suspendAfter` and a margin for the idle suspend, and `expireAfter` for
 //! the expiry.
+//!
+//! A call that the driver answers 503 with `Retry-After` (a place being
+//! made, a suspend under way) is tried again after the wait it asks, five
+//! times at most, as design 6.5 tells a caller to.
 
 use std::time::{Duration, Instant};
 
@@ -80,6 +90,54 @@ impl Session {
                 .and_then(|m| m.update_time.as_ref())
                 .and_then(|t| jiff::Timestamp::new(t.seconds, t.nanos).ok()),
         }
+    }
+}
+
+/// [`Calls::make_in`] with the caller's token, tried again while the driver
+/// answers 503 with `Retry-After`, after the wait it asks (5 s at most),
+/// five tries at most: the last answer, and the time of every try.
+fn patiently(
+    calls: &mut Calls<'_>,
+    session: &str,
+    what: &str,
+    caller: &Caller<'_>,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> anyhow::Result<(super::Answer, f64)> {
+    let started = Instant::now();
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let (answer, _) = calls.make_in(session, what, caller, method, path, body, true)?;
+        let wait = (answer.status == 503)
+            .then(|| retry_after(&answer.headers))
+            .flatten();
+        match wait {
+            Some(wait) if tries < 5 => {
+                std::thread::sleep(Duration::from_secs(wait.min(5)));
+            }
+            _ => return Ok((answer, started.elapsed().as_secs_f64())),
+        }
+    }
+}
+
+/// The seconds an answer's `Retry-After` asks for.
+fn retry_after(headers: &str) -> Option<u64> {
+    headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("retry-after")
+            .then(|| value.trim().parse().ok())
+            .flatten()
+    })
+}
+
+/// A line for the job's page, where a reader sees it without opening the
+/// traces: a notice, when the suite runs in GitHub Actions.
+fn notice(title: &str, line: &str) {
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        println!("::notice title={title}::{}", line.replace('\n', " "));
     }
 }
 
@@ -182,9 +240,12 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         settings.at_once,
         settings.save_every.as_ref().map(|d| d.seconds()),
     ));
+    let at_once = usize::try_from(settings.at_once)?;
     ensure!(
-        suspend_after <= Duration::from_secs(120) && expire_after <= Duration::from_secs(300),
-        "agent-sessions needs notes' short settings (suspendAfter at most 2 m, expireAfter at most 5 m), as fixtures/records/agent-first gives them"
+        suspend_after <= Duration::from_secs(120)
+            && expire_after <= Duration::from_secs(300)
+            && at_once < max,
+        "agent-sessions needs notes' short settings (suspendAfter at most 2 m, expireAfter at most 5 m, atOnce under sessions.max), as fixtures/records/agent-first gives them"
     );
     cluster
         .kubectl(&["-n", CALLERS, "get", "pod", "caller-a", "caller-b"])
@@ -215,14 +276,14 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
 
     // 1. A note survives an idle suspend and the resume after it.
     let note = "a note kept across an idle suspend";
-    let (wrote, _) = calls.make_in(
+    let (wrote, _) = patiently(
+        &mut calls,
         "life-1",
         "caller-a writes a note in session life-1",
         &a,
         "POST",
         &format!("{base}/notes"),
         Some(note),
-        true,
     )?;
     ensure!(
         wrote.status == 201,
@@ -291,14 +352,14 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         said(life.updated),
         said(now_life.updated)
     );
-    let (read, resume) = calls.make_in(
+    let (read, resume) = patiently(
+        &mut calls,
         "life-1",
         "caller-a reads its note after the idle suspend",
         &a,
         "GET",
         &format!("{base}/notes"),
         None,
-        true,
     )?;
     ensure!(
         read.status == 200,
@@ -311,29 +372,33 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         "after the idle suspend, life-1 read {:?}",
         read.body
     );
-    trace.say(format!(
-        "RESUME: life-1 answered with its note {resume:.3} s after the read was sent (kubectl exec and the router's tries included; curl's own time of the last try {:.3} s); the agent's resumeWithin is {} s: {}",
+    let read_at = Instant::now();
+    // The whole call, every try included, is what resumeWithin promises.
+    let verdict = format!(
+        "life-1 answered with its note {resume:.3} s after the read was sent, every try and kubectl exec included (curl's own time of the last try {:.3} s); the agent's resumeWithin is {} s: {}. Said, not failed: Tenir does not act on resumeWithin yet, and kind's runner does not judge the promise",
         read.seconds,
         resume_within.as_secs(),
-        if Duration::from_secs_f64(read.seconds) <= resume_within {
+        if Duration::from_secs_f64(resume) <= resume_within {
             "within it"
         } else {
-            "OVER it (said, not failed: Tenir does not act on resumeWithin yet)"
+            "OVER it"
         }
-    ));
+    );
+    trace.say(format!("RESUME: {verdict}"));
+    notice("agent-sessions resume", &verdict);
 
     // 2. sessions.max.
     let mut refused = None;
     for n in 1..=max + 1 {
         let session = format!("max-{n}");
-        let (got, _) = calls.make_in(
+        let (got, _) = patiently(
+            &mut calls,
             &session,
             &format!("caller-b opens session {session}"),
             &b,
             "GET",
             &format!("{base}/notes"),
             None,
-            true,
         )?;
         match got.status {
             200 => continue,
@@ -374,20 +439,79 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         settings.at_once
     ));
     ensure!(
-        running <= usize::try_from(settings.at_once)?,
-        "{running} sessions run, over atOnce {}",
-        settings.at_once
+        running <= at_once,
+        "{running} sessions run, over atOnce {at_once}"
     );
 
-    // 3. The caller ends its session; the name opens a new, empty one.
-    let (ended, _) = calls.make_in(
+    // 3. Room under atOnce: caller-b's sessions made room by suspending
+    // life-1, the quietest; its read now makes room by suspending one of
+    // theirs.
+    let was = at_refusal
+        .iter()
+        .find(|s| s.uid == life.uid)
+        .context("life-1 is gone before the room step")?;
+    let running_before: Vec<&Session> = at_refusal
+        .iter()
+        .filter(|s| s.state == ate::ActorState::Running)
+        .collect();
+    ensure!(
+        was.state == ate::ActorState::Suspended && running_before.len() == at_once,
+        "caller-b's sessions should have made room by suspending life-1, the quietest, within seconds of its read and well before suspendAfter: life-1 reads {}, and {} of atOnce {at_once} sessions run: {at_refusal:?}",
+        was.state.as_str_name(),
+        running_before.len()
+    );
+    trace.say(format!(
+        "ROOM: with atOnce {at_once}, caller-b's sessions made room by suspending life-1 ({}), {:.0} s after its read, under suspendAfter {} s",
+        life.name,
+        read_at.elapsed().as_secs_f64(),
+        suspend_after.as_secs()
+    ));
+    let (again_read, _) = patiently(
+        &mut calls,
+        "life-1",
+        "caller-a reads its note again, which makes room",
+        &a,
+        "GET",
+        &format!("{base}/notes"),
+        None,
+    )?;
+    ensure!(
+        again_read.status == 200 && notes_of(&again_read.body)? == [note],
+        "caller-a's read of life-1 that makes room: {} {}",
+        again_read.status,
+        again_read.body
+    );
+    let after_room = sessions(cluster, &api, trace, "after life-1 made room").await?;
+    let state_of = |uid: &str| after_room.iter().find(|s| s.uid == uid).map(|s| s.state);
+    let made_room: Vec<&&Session> = running_before
+        .iter()
+        .filter(|s| state_of(&s.uid) == Some(ate::ActorState::Suspended))
+        .collect();
+    let running_after = after_room
+        .iter()
+        .filter(|s| s.state == ate::ActorState::Running)
+        .count();
+    ensure!(
+        state_of(&life.uid) == Some(ate::ActorState::Running)
+            && made_room.len() == 1
+            && running_after <= at_once,
+        "life-1's read should have suspended one of {:?} to make room, and life-1 run: {after_room:?}",
+        running_before.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+    trace.say(format!(
+        "ROOM: life-1's read made room by suspending {}, and read its note back; {running_after} of atOnce {at_once} sessions run",
+        made_room[0].name
+    ));
+
+    // 4. The caller ends its session; the name opens a new, empty one.
+    let (ended, _) = patiently(
+        &mut calls,
         "life-1",
         "caller-a ends session life-1",
         &a,
         "DELETE",
         &format!("{base}/_tenir/session"),
         None,
-        true,
     )?;
     ensure!(
         ended.status == 204,
@@ -408,14 +532,14 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         "END: DELETE {base}/_tenir/session answered 204, and the actor {} of uid {} is gone",
         life.name, life.uid
     ));
-    let (fresh, _) = calls.make_in(
+    let (fresh, _) = patiently(
+        &mut calls,
         "life-1",
         "caller-a reads session life-1 again, after its end",
         &a,
         "GET",
         &format!("{base}/notes"),
         None,
-        true,
     )?;
     // The new life-1's last request: its expiry counts from here.
     let last_request = Instant::now();
@@ -445,7 +569,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         again.name, again.uid
     ));
 
-    // 4. Expiry: idle is no request (design section 7), so the new life-1
+    // 5. Expiry: idle is no request (design section 7), so the new life-1
     // goes about expireAfter after its last request, suspended first.
     let early = Duration::from_secs(5);
     let late = Duration::from_secs(30);
