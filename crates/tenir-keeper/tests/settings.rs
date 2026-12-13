@@ -3078,13 +3078,10 @@ fn with_a_placed_agent(files: Files) -> Files {
         .find(|c| c.name.as_str() == "tenir-workers")
         .unwrap()
         .parameters
-        .insert(
-            "preStopSeconds".into(),
-            Parameter::Text("10".into()),
-        );
+        .insert("preStopSeconds".into(), Parameter::Text("10".into()));
     let mut files = files;
-    for (path, bytes) in tenir_keeper::execute::platform_files(&record, &lab(), &packs, &platform)
-        .unwrap()
+    for (path, bytes) in
+        tenir_keeper::execute::platform_files(&record, &lab(), &packs, &platform).unwrap()
     {
         files.insert(path.to_string(), bytes);
     }
@@ -3163,7 +3160,10 @@ async fn a_pool_change_waits_for_a_team_whose_driver_does_not_lead_and_says_whic
     );
     // The pause merged, the runs ended: the step that brings the settings
     // waits when the driver fails again, and says the schedules are paused.
-    checks.driver_down("growth", "Deployment tenir-runs-growth/session-driver has 0 of 2 replicas ready");
+    checks.driver_down(
+        "growth",
+        "Deployment tenir-runs-growth/session-driver has 0 of 2 replicas ready",
+    );
     let mut said = None;
     for _ in 0..6 {
         match keeper.tick().await {

@@ -4486,7 +4486,10 @@ where
         if let Some(held) = self
             .drivers_wait(
                 platform,
-                &format!("The {} step of {}'s settings change", step.id, component.name),
+                &format!(
+                    "The {} step of {}'s settings change",
+                    step.id, component.name
+                ),
                 &words,
             )
             .await

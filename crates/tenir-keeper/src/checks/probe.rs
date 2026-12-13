@@ -10,10 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use k8s_openapi::NamespaceResourceScope;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
 use k8s_openapi::api::batch::v1::{CronJob, Job};
+use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{
     ConfigMap, PersistentVolumeClaim, Pod, PodSpec, Service, ServiceAccount,
 };
-use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::networking::v1::NetworkPolicy;
 use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
@@ -30,8 +30,8 @@ use tenir_record::values::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::platform::{
-    ArgsRolled, Bindings, InitState, JobState, LeaseRead, LiveObject, NodeRoom, PodAddress, PolicyRead,
-    PoolState, Probe, PullWait, RollState, Room, Unscheduled, Workload,
+    ArgsRolled, Bindings, InitState, JobState, LeaseRead, LiveObject, NodeRoom, PodAddress,
+    PolicyRead, PoolState, Probe, PullWait, RollState, Room, Unscheduled, Workload,
 };
 
 /// The canary task: a command in AX's default task image.

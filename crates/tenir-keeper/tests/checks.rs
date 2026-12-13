@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Pod;
 use tenir_keeper::checks::platform::{
-    ArgsRolled, Bindings, InitState, JobState, LeaseRead, LiveObject, PlatformChecks, PodAddress, PolicyRead,
-    PoolState, Probe, PullWait, RollState, Workload,
+    ArgsRolled, Bindings, InitState, JobState, LeaseRead, LiveObject, PlatformChecks, PodAddress,
+    PolicyRead, PoolState, Probe, PullWait, RollState, Workload,
 };
 use tenir_keeper::checks::probe::waiting_to_pull;
 use tenir_keeper::execute::Checker;
@@ -2725,7 +2725,10 @@ fn driver_lease(holder: &str, renewed_ago: i64) -> LeaseRead {
 async fn a_team_s_driver_leads_only_with_a_fresh_lease_and_a_ready_replica() {
     let packs = Index::builtin().unwrap();
     let growth = Name::new("growth").unwrap();
-    let lease = ("tenir-runs-growth".to_owned(), "tenir-session-driver".to_owned());
+    let lease = (
+        "tenir-runs-growth".to_owned(),
+        "tenir-session-driver".to_owned(),
+    );
     let driver = ("tenir-runs-growth".to_owned(), "session-driver".to_owned());
     let why = |fake: Fake| {
         let checker = checks(fake);
@@ -2740,14 +2743,22 @@ async fn a_team_s_driver_leads_only_with_a_fresh_lease_and_a_ready_replica() {
         }
     };
     let mut fake = Fake::healthy(&packs);
-    fake.leases.insert(lease.clone(), driver_lease("session-driver-0", 4));
-    assert!(why(fake).await.is_empty(), "a fresh lease and a ready replica lead");
+    fake.leases
+        .insert(lease.clone(), driver_lease("session-driver-0", 4));
+    assert!(
+        why(fake).await.is_empty(),
+        "a fresh lease and a ready replica lead"
+    );
 
     let mut fake = Fake::healthy(&packs);
-    fake.leases.insert(lease.clone(), driver_lease("session-driver-0", 90));
+    fake.leases
+        .insert(lease.clone(), driver_lease("session-driver-0", 90));
     let said = why(fake).await;
     assert_eq!(said.len(), 1);
-    assert!(said[0].contains("held by session-driver-0, was last renewed at"), "{said:?}");
+    assert!(
+        said[0].contains("held by session-driver-0, was last renewed at"),
+        "{said:?}"
+    );
     assert!(said[0].contains("and lasts 15 s"), "{said:?}");
 
     let mut fake = Fake::healthy(&packs);
@@ -2755,16 +2766,21 @@ async fn a_team_s_driver_leads_only_with_a_fresh_lease_and_a_ready_replica() {
     assert!(why(fake).await[0].contains("has no holder"));
 
     let fake = Fake::healthy(&packs);
-    assert!(why(fake).await[0].contains("Lease tenir-runs-growth/tenir-session-driver does not exist"));
+    assert!(
+        why(fake).await[0].contains("Lease tenir-runs-growth/tenir-session-driver does not exist")
+    );
 
     let mut fake = Fake::healthy(&packs);
-    fake.leases.insert(lease.clone(), driver_lease("session-driver-0", 1));
+    fake.leases
+        .insert(lease.clone(), driver_lease("session-driver-0", 1));
     fake.ready.insert(driver.clone(), 0);
     assert!(why(fake).await[0].contains("0 of 1 replicas ready"));
 
     let mut fake = Fake::healthy(&packs);
     fake.missing.insert(driver);
-    assert!(why(fake).await[0].contains("Deployment tenir-runs-growth/session-driver does not exist"));
+    assert!(
+        why(fake).await[0].contains("Deployment tenir-runs-growth/session-driver does not exist")
+    );
 
     let mut fake = Fake::healthy(&packs);
     fake.unreachable = true;
