@@ -256,6 +256,14 @@ impl Life {
             .is_some_and(|(until, _)| *until > now)
     }
 
+    /// When the last suspend of `actor` failed, if one did and it has not
+    /// been suspended since.
+    pub fn failed_at(&self, actor: &str) -> Option<Instant> {
+        self.backoff
+            .get(actor)
+            .and_then(|(until, wait)| until.checked_sub(*wait))
+    }
+
     /// The server suspended `actor`, or found it suspended, at `now`.
     pub fn suspended(&mut self, actor: &str, now: Instant) {
         self.backoff.remove(actor);

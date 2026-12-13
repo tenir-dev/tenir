@@ -1097,12 +1097,14 @@ impl<L: Lease> Door<L> {
     ///
     /// At most [`super::DRAIN_AT_ONCE`] sessions of one worker are
     /// suspended at once, and a session past its moment is suspended
-    /// whatever its backoff after a failed suspend says. The bound, from the
-    /// worker's mark to the start of the last suspend of its sessions:
-    /// [`super::DRAIN_WAIT`], plus one sweep ([`super::SWEEP_EVERY`]) and its
-    /// two reads, plus the waves of [`super::DRAIN_AT_ONCE`] suspends that
-    /// the sessions busy until that moment take (its docs give the worst
-    /// case in numbers). A replica that has acted
+    /// whatever its backoff after a failed suspend says, at most once every
+    /// [`super::DRAIN_RETRY`]. A timer starts the suspends at each moment,
+    /// and a suspend that ends starts the next ([`Door::start_drains`]). The
+    /// bound, from the worker's mark to the start of the last suspend of its
+    /// sessions: [`super::DRAIN_WAIT`], plus the waves of
+    /// [`super::DRAIN_AT_ONCE`] suspends that the sessions busy until that
+    /// moment take, back to back (its docs give the worst case in numbers).
+    /// A replica that has acted
     /// for less than the agent's answer limit cannot count every request in
     /// flight, and waits for that or for the moment, whichever comes first.
     pub(super) async fn drain(&self) {
@@ -1133,6 +1135,7 @@ impl<L: Lease> Door<L> {
             };
             let wait = *lock(&self.inner.drain_wait);
             let (now, wall) = (Instant::now(), SystemTime::now());
+            let mut deadlines = std::collections::BTreeSet::new();
             let mut flight = lock(&self.inner.flight);
             for actor in &actors {
                 if agent_of(actor.name()).is_none()
@@ -1156,6 +1159,7 @@ impl<L: Lease> Door<L> {
                     .unwrap_or_default()
                     .min(wait);
                 let by = now + (wait - since);
+                deadlines.insert(by);
                 eprintln!(
                     "tenir session-driver: session {} runs on worker pod {worker}, which is draining: suspended within {} ms",
                     actor.name(),
@@ -1173,6 +1177,32 @@ impl<L: Lease> Door<L> {
                     flight.life.resumed(actor.name(), now);
                 }
             }
+            drop(flight);
+            // At its deadline a session's suspend starts then, not at the
+            // first sweep after it.
+            for by in deadlines {
+                let door = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep_until(by).await;
+                    door.start_drains();
+                });
+            }
+        }
+        self.start_drains();
+    }
+
+    /// Starts the drain suspends that may start now: each draining session
+    /// with no request in flight, or past its deadline, up to
+    /// [`super::DRAIN_AT_ONCE`] under way for its worker, earliest deadline
+    /// first. Each runs in a task of its own, which calls this again when it
+    /// ends, so that the worker's next ready session takes the freed slot at
+    /// once, not at the next sweep. A session past its deadline whose
+    /// suspend failed is tried again only [`super::DRAIN_RETRY`] after the
+    /// failure: the worker is going, and asking it every second does not
+    /// help. A replica that does not act starts nothing.
+    pub(super) fn start_drains(&self) {
+        if !self.acting() {
+            return;
         }
         let now = Instant::now();
         let mut due = Vec::new();
@@ -1188,8 +1218,15 @@ impl<L: Lease> Door<L> {
                     *under_way.entry(d.worker.clone()).or_default() += 1;
                 }
                 // Past its deadline, a session is suspended whatever its
-                // backoff says: the worker will not wait.
-                if life.busy.contains_key(actor) || (now < d.by && life.backing_off(actor, now)) {
+                // backoff says, but not again within DRAIN_RETRY of a
+                // failure past it: the worker will not wait, and is going.
+                let backing_off = if now < d.by {
+                    life.backing_off(actor, now)
+                } else {
+                    life.failed_at(actor)
+                        .is_some_and(|at| at >= d.by && now < at + super::DRAIN_RETRY)
+                };
+                if life.busy.contains_key(actor) || backing_off {
                     continue;
                 }
                 let Some(file) = self.file_of(actor) else {
@@ -1222,7 +1259,9 @@ impl<L: Lease> Door<L> {
             let door = self.clone();
             tokio::spawn(async move {
                 door.suspend_marked(&file, &actor, SuspendFor::Draining, marked)
-                    .await
+                    .await;
+                // Its slot is free: the worker's next ready session starts.
+                door.start_drains();
             });
         }
     }

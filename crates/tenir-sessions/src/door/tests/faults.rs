@@ -438,6 +438,93 @@ async fn a_draining_worker_s_sessions_are_suspended_at_most_four_at_once() {
     assert_eq!(r.fake.most_at_once("SuspendActor"), DRAIN_AT_ONCE);
 }
 
+/// The second review of tenir-dev/tenir#325, finding 3: a slot a drain
+/// suspend frees is taken by the worker's next ready session from the task
+/// that ended, with no sweep: one sweep starts the first four, and the two
+/// others follow as they end. Fails when a freed slot waits for the next
+/// sweep.
+#[tokio::test]
+async fn a_drain_slot_that_frees_is_taken_at_once_with_no_sweep() {
+    let r = two_workers(kept()).await;
+    let mut sessions = Vec::new();
+    for n in 0..DRAIN_AT_ONCE + 2 {
+        let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), &format!("s{n}")).await;
+        r.door.logged(&line(&id, 200));
+        sessions.push(actor);
+    }
+    r.fake.delay("SuspendActor", Duration::from_millis(300));
+    r.fake.drain_worker("w1");
+    r.door.sweep().await;
+    let all = || {
+        sessions
+            .iter()
+            .all(|s| state(&r, s) == ActorState::Suspended)
+    };
+    assert!(
+        until(Duration::from_secs(2), all).await,
+        "every session suspended after one sweep"
+    );
+    assert_eq!(r.fake.count("SuspendActor"), DRAIN_AT_ONCE + 2);
+    assert_eq!(r.fake.most_at_once("SuspendActor"), DRAIN_AT_ONCE);
+}
+
+/// The second review of tenir-dev/tenir#325, finding 3: a draining session
+/// busy until its deadline is suspended at the deadline, by a timer the
+/// sweep that saw the mark started, not at a later sweep. Fails when the
+/// suspend waits for a sweep.
+#[tokio::test]
+async fn a_draining_session_s_suspend_starts_at_its_deadline_with_no_sweep() {
+    let r = two_workers(kept()).await;
+    r.door.set_drain_wait(Duration::from_millis(400));
+    let (one, _id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.fake.request("growth", &one);
+    r.fake.drain_worker("w1");
+    r.door.sweep().await;
+    assert_eq!(r.fake.count("SuspendActor"), 0, "a request is in flight");
+    assert!(
+        until(Duration::from_secs(1), || state(&r, &one)
+            == ActorState::Suspended)
+        .await,
+        "suspended at its deadline with no sweep"
+    );
+}
+
+/// The second review of tenir-dev/tenir#325, finding 5: past its deadline,
+/// a drain suspend that keeps failing is asked again at most once every
+/// [`DRAIN_RETRY`], however often the sweep runs. Fails when it is asked at
+/// every sweep.
+#[tokio::test]
+async fn a_drain_suspend_that_keeps_failing_past_its_deadline_waits_between_tries() {
+    let r = two_workers(kept()).await;
+    r.door.set_drain_wait(Duration::from_millis(100));
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.fail(
+        "SuspendActor",
+        tonic::Code::Unavailable,
+        "the worker is unavailable",
+        100,
+    );
+    r.fake.drain_worker("w1");
+    r.door.sweep().await;
+    // Its first try fails before its deadline; the try at the deadline
+    // fails too; then none within DRAIN_RETRY, however many sweeps.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let tries = r.fake.count("SuspendActor");
+    assert!((1..=2).contains(&tries), "{tries}");
+    let started = tokio::time::Instant::now();
+    while started.elapsed() < Duration::from_millis(1500) {
+        r.door.sweep().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        r.fake.count("SuspendActor") <= 2,
+        "{}",
+        r.fake.count("SuspendActor")
+    );
+    assert_eq!(state(&r, &one), ActorState::Running);
+}
+
 /// What the driver logs of a 503 the door answered for a request it let in,
 /// for the cluster check that records a dead process on a real Agent
 /// Substrate: the line's flags, Envoy's details, the body's length and the

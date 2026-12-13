@@ -334,19 +334,34 @@ pub const DRAIN_WAIT: Duration = Duration::from_secs(120);
 /// keeps that sharing small, and is the number to measure on a cluster.
 ///
 /// The worst case is every session on the worker busy until its deadline,
-/// [`DRAIN_WAIT`] after the mark: with the pool's `preStopSeconds`, 150 s,
-/// the sweep of a second and its reads, about 29 s are left before
-/// `SIGTERM`. At 3.3 s for each suspend, four at once suspend 4 × 8 = 32
-/// such sessions in that time (72 at 1.6 s), if four take no longer than
-/// one, which no check measured. Sessions that become free before their
-/// deadline are suspended as they do, four at a time, so a worker of
-/// sessions that are not all busy for 2 minutes drains far more. Past the
-/// bound, a suspend still to run when the worker gets `SIGTERM` fails (the
-/// worker is unavailable, C6): Agent Substrate reads the session crashed,
-/// and the driver reverts it to its last durable save, losing what it
-/// wrote since; one with no durable save is refused, and its caller ends
-/// it.
+/// [`DRAIN_WAIT`] after the mark. From the code: the sweep that first sees
+/// the mark (within a second of it, [`SWEEP_EVERY`], and its two reads)
+/// keeps each session's deadline by the mark's time and starts a timer for
+/// it; at the deadline the timer starts the first four suspends, and each
+/// suspend that ends starts the worker's next session from its own task,
+/// so the slots stay full with no wait for a sweep. The worker gets
+/// `SIGTERM` no sooner than the pool's `preStopSeconds`, 150 s, after the
+/// mark, so 30 s are left after the deadline, less the offset between this
+/// replica's clock and the API server's. At 3.3 s for each suspend, nine
+/// waves of four fit: 36 such sessions (72 at 1.6 s), if four take no
+/// longer than one, which no check measured. Sessions that become free
+/// before their deadline are suspended as they do, at the next sweep or as
+/// a slot frees, four at a time, so a worker of sessions that are not all
+/// busy for 2 minutes drains far more. Past the bound, a suspend still to
+/// run when the worker gets `SIGTERM` fails (the worker is unavailable,
+/// C6): Agent Substrate reads the session crashed, and the driver reverts
+/// it to its last durable save, losing what it wrote since; one with no
+/// durable save is refused, and its caller ends it. After a change of the
+/// leading driver, a session with no request in flight is taken as free
+/// only once the new leader has led for the agent's answer limit and
+/// [`LOG_SLACK`]; before that it waits for that moment or its deadline,
+/// whichever comes first.
 pub const DRAIN_AT_ONCE: usize = 4;
+/// How long after a failed suspend of a session past its drain deadline
+/// the server asks it again: not at every sweep, since the worker is going
+/// and a failure says it is gone or busy; until a list reads the session
+/// crashed, or the suspend succeeds.
+pub const DRAIN_RETRY: Duration = Duration::from_secs(3);
 /// How long the server waits before it asks again a suspend that failed or
 /// found its session between two states; the wait doubles at each failure
 /// in a row, up to [`SUSPEND_BACKOFF_MOST`]. The session keeps its place
