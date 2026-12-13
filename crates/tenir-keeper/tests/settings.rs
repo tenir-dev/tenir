@@ -3396,22 +3396,10 @@ impl tenir_keeper::self_update::Releases for Out {
     }
 }
 
-/// While a pool change waits for the drivers, Tenir's own release still
-/// moves: it may bring the driver that leads again.
-#[tokio::test]
-async fn tenir_s_release_moves_while_a_pool_change_waits_for_the_drivers() {
-    let dir = TempDir::new().unwrap();
-    let checks = Checks::default();
-    checks.driver_down(
-        "growth",
-        "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
-    );
-    let with_tenir = Inputs {
-        also: vec!["tenir".into()],
-        ..inputs()
-    };
-    let packs = Index::builtin().unwrap();
-    let mut files = with_a_placed_agent(record(all, false, built_for_all));
+/// The record `files` with Tenir itself placed, as the plan with Tenir in
+/// it places it, rendered by `packs`.
+fn with_tenir(files: Files, packs: &Index) -> Files {
+    let mut files = files;
     let (snapshot, errors) = Snapshot::from_files(
         files
             .iter()
@@ -3419,7 +3407,7 @@ async fn tenir_s_release_moves_while_a_pool_change_waits_for_the_drivers() {
             .collect(),
     );
     assert!(errors.is_empty(), "{errors:#?}");
-    let tenir = plan(&snapshot, &lab(), &packs, &with_tenir)
+    let tenir = plan(&snapshot, &lab(), packs, &inputs_with_tenir())
         .components
         .into_iter()
         .find(|p| p.component.pack.as_str() == "tenir")
@@ -3428,13 +3416,26 @@ async fn tenir_s_release_moves_while_a_pool_change_waits_for_the_drivers() {
     let mut platform = snapshot.platforms[&lab()].clone();
     platform.components.push(tenir);
     for (path, bytes) in
-        tenir_keeper::execute::platform_files(&snapshot, &lab(), &packs, &platform).unwrap()
+        tenir_keeper::execute::platform_files(&snapshot, &lab(), packs, &platform).unwrap()
     {
         files.insert(path.to_string(), bytes);
     }
+    files
+}
+
+fn inputs_with_tenir() -> Inputs {
+    Inputs {
+        also: vec!["tenir".into()],
+        ..inputs()
+    }
+}
+
+/// A keeper of `files`, which place Tenir itself, that sees a newer release
+/// of Tenir listed, and that release's version.
+fn keeper_with_a_release(dir: &TempDir, files: &Files, checks: Checks) -> (Keeps, String) {
     let host = LocalHost::create(
         dir.path(),
-        &files,
+        files,
         "tenir[bot]",
         Identity {
             name: "tenir[bot]".into(),
@@ -3448,13 +3449,31 @@ async fn tenir_s_release_moves_while_a_pool_change_waits_for_the_drivers() {
     let major: u64 = parts.next().unwrap().parse().unwrap();
     let minor: u64 = parts.next().unwrap().parse().unwrap();
     let next = format!("{major}.{}.0", minor + 1);
-    let keeper = Keeper::new(lab(), host, source, packs)
-        .with(Applies::default(), checks.clone(), with_tenir)
+    let keeper = Keeper::new(lab(), host, source, Index::builtin().unwrap())
+        .with(Applies::default(), checks, inputs_with_tenir())
         .with_runs(Arc::new(Running::default()))
         .with_releases(Arc::new(Out(vec![tenir_keeper::self_update::Release {
             version: next.clone(),
             image: format!("ghcr.io/tenir-dev/tenir:{next}@sha256:{}", "2".repeat(64)),
         }])));
+    (keeper, next)
+}
+
+/// While a pool change waits for the drivers, Tenir's own release still
+/// moves: it may bring the driver that leads again.
+#[tokio::test]
+async fn tenir_s_release_moves_while_a_pool_change_waits_for_the_drivers() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    checks.driver_down(
+        "growth",
+        "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
+    );
+    let files = with_tenir(
+        with_a_placed_agent(record(all, false, built_for_all)),
+        &Index::builtin().unwrap(),
+    );
+    let (keeper, next) = keeper_with_a_release(&dir, &files, checks);
     let opened = next_opened(&keeper).await;
     assert!(
         opened.starts_with(&format!("Move tenir v{next}: ")),
@@ -3548,7 +3567,12 @@ fn previous_release() -> Index {
 /// The record `files` with an agent placed, and `components` at the
 /// previous release's versions, as that release renders them.
 fn built_before(components: &[&str]) -> Files {
-    let mut files = record(all, false, built_for_all);
+    built_before_keeping(all, components)
+}
+
+/// The same, with a charter that keeps what `keep` says.
+fn built_before_keeping(keep: impl Fn(WorkloadType) -> bool, components: &[&str]) -> Files {
+    let mut files = record(keep, false, built_for_all);
     let previous = previous_release();
     let (record, errors) = Snapshot::from_files(
         files
@@ -3600,11 +3624,128 @@ async fn tick_until(keeper: &Keeps, until: impl Fn(&Status) -> bool) -> (Vec<Str
     panic!("not yet: {opened:#?}");
 }
 
-/// Agent Substrate's upgrade asks the drivers before its pause step opens:
-/// with a team's driver down, nothing is paused and the upgrade waits there,
-/// and it goes on, pause then roll, once the driver leads.
+/// Agent Substrate's upgrade rolls the pools at one of its steps, so it
+/// asks the drivers before its first step opens: with a team's driver down
+/// nothing of it begins, nothing is paused and no entry is opened, and it
+/// starts, its first step on, once the driver leads.
 #[tokio::test]
-async fn an_agent_substrate_upgrade_waits_for_the_drivers_before_its_pause() {
+async fn an_agent_substrate_upgrade_waits_for_the_drivers_before_its_first_step() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    checks.driver_down(
+        "growth",
+        "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
+    );
+    let keeper = keeper_with(
+        &dir,
+        &built_before(&["agent-substrate", "tenir-workers"]),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    let (opened, held) = tick_until(&keeper, |s| matches!(s, Status::AwaitingDrivers { .. })).await;
+    assert!(opened.is_empty(), "nothing opened while held: {opened:#?}");
+    let Status::AwaitingDrivers { step, why, .. } = held else {
+        unreachable!()
+    };
+    assert_eq!(step, "The upgrade of agent-substrate");
+    assert!(!why.contains("schedule is paused"), "nothing paused: {why}");
+    for _ in 0..3 {
+        assert!(matches!(
+            keeper.tick().await,
+            Status::AwaitingDrivers { .. }
+        ));
+    }
+    assert!(open(&keeper).await.is_empty(), "nothing opened while held");
+    let record = head(&keeper).await;
+    assert!(
+        record.platforms[&lab()]
+            .component("agent-substrate")
+            .unwrap()
+            .change
+            .is_none(),
+        "nothing of the upgrade has begun"
+    );
+    checks.driver_leads("growth");
+    let (opened, _) = tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the worker-pools step")),
+    )
+    .await;
+    assert_eq!(
+        opened
+            .iter()
+            .map(|t| t.rsplit(": ").next().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "the certificates step",
+            "the node-agent step",
+            "the pause step",
+            "the worker-pools step"
+        ]
+    );
+}
+
+/// While Agent Substrate's upgrade waits for the drivers before it starts,
+/// Tenir's own release still moves: nothing of the upgrade has begun.
+#[tokio::test]
+async fn tenir_s_release_moves_while_agent_substrate_s_upgrade_waits_for_the_drivers() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    checks.driver_down(
+        "growth",
+        "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
+    );
+    let files = with_tenir(
+        built_before(&["agent-substrate", "tenir-workers"]),
+        &previous_release(),
+    );
+    let (keeper, next) = keeper_with_a_release(&dir, &files, checks);
+    let opened = next_opened(&keeper).await;
+    assert!(
+        opened.starts_with(&format!("Move tenir v{next}: ")),
+        "{opened}"
+    );
+}
+
+/// While Agent Substrate's upgrade waits for the drivers before it starts,
+/// a task that the record no longer accepts still comes off.
+#[tokio::test]
+async fn a_task_no_longer_accepted_comes_off_while_agent_substrate_s_upgrade_waits_for_the_drivers()
+{
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    checks.driver_down(
+        "growth",
+        "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
+    );
+    let keeper = keeper_with(
+        &dir,
+        &built_before_keeping(
+            |kind| kind == WorkloadType::Agent,
+            &["agent-substrate", "tenir-workers"],
+        ),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    let (opened, _) = tick_until(&keeper, |s| matches!(s, Status::Opened { .. })).await;
+    assert_eq!(opened, ["Take growth/release-notes off lab"]);
+    assert!(
+        head(&keeper).await.platforms[&lab()]
+            .component("agent-substrate")
+            .unwrap()
+            .change
+            .is_none(),
+        "nothing of the upgrade has begun"
+    );
+}
+
+/// A driver lost after Agent Substrate's upgrade started holds it before its
+/// pause step opens: nothing is paused, and it goes on, pause then roll,
+/// once the driver leads.
+#[tokio::test]
+async fn a_driver_lost_before_agent_substrate_s_pause_holds_it_with_nothing_paused() {
     let dir = TempDir::new().unwrap();
     let checks = Checks::default();
     let keeper = keeper_with(

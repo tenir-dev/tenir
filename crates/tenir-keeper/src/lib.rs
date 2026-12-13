@@ -3589,9 +3589,11 @@ where
                 }
             }
         }
-        // An upgrade of the worker pool restarts its workers, and so does
-        // a first step that rolls pools, or that pauses the schedules for a
-        // later step that does.
+        // A change that restarts the pool's workers at any of its steps
+        // asks the drivers before its first step opens: held here, nothing
+        // of it has begun and nothing is paused, and the ways out move
+        // (`ways_out`). The checks before its pause and its roll stay, for a
+        // driver lost in the middle.
         if self.planned_restarts(planned)
             && let Some(held) = self
                 .drivers_wait(
@@ -3616,27 +3618,23 @@ where
         self.open_first(record, platform, planned, None).await
     }
 
-    /// Whether the planned change's first pull request starts what restarts
-    /// the pool's workers: an upgrade of the worker pool, or a first step
-    /// that rolls the pools or pauses the schedules for a later one that
-    /// does.
+    /// Whether the planned change restarts the pool's workers at one of its
+    /// steps: an upgrade of the worker pool, or a change whose steps roll
+    /// the pools, as Agent Substrate's upgrade does after steps that come
+    /// before its pause. The drivers are asked before such a change starts
+    /// at all, so that a hold comes with nothing begun and nothing paused.
     fn planned_restarts(&self, planned: &Planned) -> bool {
         if planned.phase == Phase::Upgrade
             && planned.component.pack.as_str() == tenir_packs::index::WORKER_POOL
         {
             return true;
         }
-        let Some(first) = planned.steps.first() else {
-            return false;
-        };
         self.packs
             .get(planned.component.pack.as_str())
             .is_some_and(|pack| {
-                let steps = execute::phase_steps(pack, planned.phase, &planned.component.version);
-                steps
+                execute::phase_steps(pack, planned.phase, &planned.component.version)
                     .iter()
-                    .position(|s| s.id.as_str() == first.id)
-                    .is_some_and(|at| opens_a_roll(&steps, at))
+                    .any(|s| s.action == Some(Action::RollPools))
             })
     }
 
