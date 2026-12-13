@@ -35,7 +35,9 @@
 //! 3. Room under `atOnce` (design 6.4 step 3): with `atOnce` 2 and three
 //!    sessions, caller-b's second session made room by suspending life-1,
 //!    the quietest; life-1's next read makes room again, by suspending the
-//!    quietest of caller-b's, and reads its note back.
+//!    quietest of caller-b's, and reads its note back. Each suspend counts
+//!    as room only while less than `suspendAfter` has passed since the
+//!    suspended session's last request: no idle suspend could have made it.
 //! 4. `DELETE …/_tenir/session` ends the caller's session: 204, and the
 //!    actor is gone from Agent Substrate; the same name then opens a new,
 //!    empty session, an actor of another uid with no note.
@@ -459,6 +461,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     notice("agent-sessions resume", &verdict);
 
     // 2. sessions.max.
+    // The first of caller-b's sessions opens now: none of them can be idle
+    // for suspendAfter before this has.
+    let max_began = Instant::now();
     let mut refused = None;
     for n in 1..=max + 1 {
         let session = format!("max-{n}");
@@ -487,6 +492,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         )
     })?;
     let at_refusal = sessions(cluster, &api, trace, "at the refusal for sessions.max").await?;
+    // The list was read before this: no more than this had passed since
+    // life-1's read when it was.
+    let life_quiet = read_at.elapsed();
     ensure!(
         got.body.contains(&format!("has {max} sessions")),
         "the 429 does not give its reason: {}",
@@ -525,6 +533,13 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         .iter()
         .filter(|s| s.state == ate::ActorState::Running)
         .collect();
+    // A suspend counts as room only if no idle suspend could have made it.
+    ensure!(
+        life_quiet < suspend_after,
+        "the room step came {:.0} s after life-1's read, not under suspendAfter {} s: its suspend may be an idle one, and shows no room",
+        life_quiet.as_secs_f64(),
+        suspend_after.as_secs()
+    );
     ensure!(
         was.state == ate::ActorState::Suspended && running_before.len() == at_once,
         "caller-b's sessions should have made room by suspending life-1, the quietest, within seconds of its read and well before suspendAfter: life-1 reads {}, and {} of atOnce {at_once} sessions run: {at_refusal:?}",
@@ -532,9 +547,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         running_before.len()
     );
     trace.say(format!(
-        "ROOM: with atOnce {at_once}, caller-b's sessions made room by suspending life-1 ({}), {:.0} s after its read, under suspendAfter {} s",
+        "ROOM: with atOnce {at_once}, caller-b's sessions made room by suspending life-1 ({}), at most {:.0} s after its read, under suspendAfter {} s: no idle suspend",
         life.name,
-        read_at.elapsed().as_secs_f64(),
+        life_quiet.as_secs_f64(),
         suspend_after.as_secs()
     ));
     let (again_read, _) = patiently(
@@ -553,6 +568,15 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         again_read.body
     );
     let after_room = sessions(cluster, &api, trace, "after life-1 made room").await?;
+    // No session of caller-b's had been quiet longer than this when the
+    // list was read.
+    let b_quiet = max_began.elapsed();
+    ensure!(
+        b_quiet < suspend_after,
+        "life-1's read made room {:.0} s after caller-b's first session opened, not under suspendAfter {} s: a suspend of one of them may be an idle one, and shows no room",
+        b_quiet.as_secs_f64(),
+        suspend_after.as_secs()
+    );
     let state_of = |uid: &str| after_room.iter().find(|s| s.uid == uid).map(|s| s.state);
     let made_room: Vec<&&Session> = running_before
         .iter()
@@ -570,8 +594,10 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         running_before.iter().map(|s| &s.name).collect::<Vec<_>>()
     );
     trace.say(format!(
-        "ROOM: life-1's read made room by suspending {}, and read its note back; {running_after} of atOnce {at_once} sessions run",
-        made_room[0].name
+        "ROOM: life-1's read made room by suspending {}, at most {:.0} s after caller-b's first session opened, under suspendAfter {} s: no idle suspend; it read its note back; {running_after} of atOnce {at_once} sessions run",
+        made_room[0].name,
+        b_quiet.as_secs_f64(),
+        suspend_after.as_secs()
     ));
 
     // 4. The caller ends its session; the name opens a new, empty one.
