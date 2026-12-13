@@ -385,8 +385,10 @@ fn keeper_with<C>(
     )
     .unwrap();
     let source = GitDir(host.repository().to_owned());
-    let keeper =
+    let mut keeper =
         Keeper::new(lab(), host, source, Index::builtin().unwrap()).with(applies, checks, inputs());
+    // A driver that leads again counts at once, unless a test says otherwise.
+    keeper.drivers_lead_for = std::time::Duration::ZERO;
     match runs {
         Some(runs) => keeper.with_runs(Arc::new(runs)),
         None => keeper,
@@ -3141,7 +3143,7 @@ async fn a_pool_change_waits_for_a_team_whose_driver_does_not_lead_and_says_whic
                 assert!(!since.is_empty());
                 assert!(step.contains("tenir-workers"), "{step}");
                 for words in [
-                    "the session driver of growth has no replica that leads",
+                    "the session driver of growth does not lead",
                     "growth since ",
                     "90 s ago",
                     "does not start until every team's driver does",
@@ -3227,13 +3229,12 @@ async fn a_platform_with_tasks_alone_never_asks_about_drivers() {
     assert_eq!(*checks.drivers_asked.lock().unwrap(), 0);
 }
 
-/// A pull request whose merge would restart the workers, open when a team's
-/// driver stops leading, is not merged: Tenir says why on it and closes it,
-/// as it closes one the record no longer leads to, so that nobody merges it
-/// by hand meanwhile, and the record holds no decline. Once the driver leads
-/// again, the same step opens again.
+/// A pull request whose merge would restart the workers, open and approved
+/// when a team's driver stops leading, is not merged and not closed: Tenir
+/// says once on it why its merge waits, it keeps its approval, and the same
+/// pull request merges once the driver leads again.
 #[tokio::test]
-async fn an_open_pull_request_that_restarts_workers_is_closed_while_a_driver_does_not_lead() {
+async fn an_approved_pull_request_that_restarts_workers_keeps_its_approval_through_a_hold() {
     let dir = TempDir::new().unwrap();
     let checks = Checks::default();
     let keeper = keeper_with(
@@ -3248,35 +3249,91 @@ async fn an_open_pull_request_that_restarts_workers_is_closed_while_a_driver_doe
         "Change tenir-workers's settings: the pause step"
     );
     let pause = titled(&keeper, "Change tenir-workers's settings: the pause step").await;
+    assert_eq!(pause.gate, Gate::Passed, "approved");
     checks.driver_down(
         "growth",
         "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
     );
-    match keeper.tick().await {
-        Status::AwaitingDrivers { teams, why, .. } => {
-            assert_eq!(teams, ["growth"]);
-            assert!(why.contains("has no holder"), "{why}");
+    for _ in 0..3 {
+        match keeper.tick().await {
+            Status::AwaitingDrivers { teams, why, .. } => {
+                assert_eq!(teams, ["growth"]);
+                assert!(why.contains("has no holder"), "{why}");
+            }
+            other => panic!("{other:?}"),
         }
+        let still = titled(&keeper, "Change tenir-workers's settings: the pause step").await;
+        assert_eq!(still.change.number, pause.change.number, "the same pull request");
+        assert_eq!(still.gate, Gate::Passed, "it keeps its approval");
+    }
+    let said = keeper.host.comments(&pause.change).await.unwrap();
+    assert_eq!(said.len(), 1, "said once: {said:#?}");
+    assert!(
+        said[0].body.starts_with("Tenir holds the merge of this pull request: it restarts the worker pool's workers, and it must not be merged while a team's session driver does not lead."),
+        "{}",
+        said[0].body
+    );
+    assert!(said[0].body.contains("The pull request stays open, and keeps its approval"));
+    checks.driver_leads("growth");
+    match keeper.tick().await {
+        Status::Merged { change, .. } => assert_eq!(change, pause.change.number),
         other => panic!("{other:?}"),
     }
-    assert!(open(&keeper).await.is_empty(), "closed, not merged");
-    let said = keeper.host.comments(&pause.change).await.unwrap();
-    let said = &said.last().unwrap().body;
-    assert!(
-        said.starts_with("Tenir closes this pull request without a merge: it restarts the worker pool's workers, and it must not be merged while a team's session driver does not lead."),
-        "{said}"
+}
+
+/// A driver that leads on every other tick does not count as leading: the
+/// pull request that restarts the workers stays open and unmerged, nothing
+/// is closed, and the wait keeps the time it began, so it becomes overdue.
+#[tokio::test]
+async fn a_driver_that_leads_on_every_other_tick_closes_nothing_and_becomes_overdue() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let mut keeper = keeper_with(
+        &dir,
+        &with_a_placed_agent(record(all, false, built_for_all)),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
     );
-    assert!(said.contains("Tenir opens it again once every team's driver leads."));
-    // Held at its opening now, with nothing declined.
-    assert!(matches!(
-        keeper.tick().await,
-        Status::AwaitingDrivers { .. }
-    ));
-    checks.driver_leads("growth");
+    keeper.drivers_lead_for = tenir_keeper::DRIVERS_LEAD_FOR;
+    keeper.drivers_within = std::time::Duration::from_secs(2);
     assert_eq!(
         next_opened(&keeper).await,
         "Change tenir-workers's settings: the pause step"
     );
+    let pause = titled(&keeper, "Change tenir-workers's settings: the pause step").await;
+    let mut since = None;
+    let mut late = false;
+    for tick in 0..10 {
+        if tick % 2 == 0 {
+            checks.driver_down(
+                "growth",
+                "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
+            );
+        } else {
+            checks.driver_leads("growth");
+        }
+        match keeper.tick().await {
+            Status::AwaitingDrivers {
+                since: now_since,
+                late: now_late,
+                why,
+                ..
+            } => {
+                assert_eq!(since.get_or_insert(now_since.clone()), &now_since, "{why}");
+                if tick % 2 == 1 {
+                    assert!(why.contains("its driver leads again since"), "{why}");
+                }
+                late = now_late;
+            }
+            other => panic!("tick {tick}: {other:?}"),
+        }
+        let open = open(&keeper).await;
+        assert_eq!(open.len(), 1, "{open:#?}");
+        assert_eq!(open[0].change.number, pause.change.number, "nothing closed");
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    }
+    assert!(late, "overdue after its time");
 }
 
 /// The webhooks' addresses: every Secret's is `url`.
@@ -3449,13 +3506,14 @@ fn keeper_with_a_release(dir: &TempDir, files: &Files, checks: Checks) -> (Keeps
     let major: u64 = parts.next().unwrap().parse().unwrap();
     let minor: u64 = parts.next().unwrap().parse().unwrap();
     let next = format!("{major}.{}.0", minor + 1);
-    let keeper = Keeper::new(lab(), host, source, Index::builtin().unwrap())
+    let mut keeper = Keeper::new(lab(), host, source, Index::builtin().unwrap())
         .with(Applies::default(), checks, inputs_with_tenir())
         .with_runs(Arc::new(Running::default()))
         .with_releases(Arc::new(Out(vec![tenir_keeper::self_update::Release {
             version: next.clone(),
             image: format!("ghcr.io/tenir-dev/tenir:{next}@sha256:{}", "2".repeat(64)),
         }])));
+    keeper.drivers_lead_for = std::time::Duration::ZERO;
     (keeper, next)
 }
 
@@ -3483,8 +3541,7 @@ async fn tenir_s_release_moves_while_a_pool_change_waits_for_the_drivers() {
 
 /// A repair of Tenir's that renders the pool's workers as they were
 /// restarts them: open while a team's driver does not lead, it is not
-/// merged but closed, as Tenir closes a pull request the record no longer
-/// leads to, and the status names the repair.
+/// merged, and stays open with why on it, and the status names the repair.
 #[tokio::test]
 async fn a_repair_that_restarts_the_pool_s_workers_waits_for_the_drivers() {
     let dir = TempDir::new().unwrap();
@@ -3540,11 +3597,13 @@ async fn a_repair_that_restarts_the_pool_s_workers_waits_for_the_drivers() {
         ),
         other => panic!("{other:?}"),
     }
-    assert!(open(&keeper).await.is_empty(), "closed, not merged");
+    let open = open(&keeper).await;
+    assert_eq!(open.len(), 1, "open, not merged: {open:#?}");
+    assert_eq!(open[0].change.number, repair.number);
     let said = keeper.host.comments(&repair).await.unwrap();
     assert!(
         said.last().unwrap().body.starts_with(
-            "Tenir closes this pull request without a merge: it restarts the worker pool's workers"
+            "Tenir holds the merge of this pull request: it restarts the worker pool's workers"
         ),
         "{said:?}"
     );
