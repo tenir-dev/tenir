@@ -170,7 +170,7 @@ pub const ROUTER_WITHIN: std::time::Duration = std::time::Duration::from_secs(60
 /// How long a step that restarts the pool's workers waits, by default, for
 /// every team's session driver to have a replica that leads before the
 /// status calls the wait overdue. A rollout of a driver leaves a gap of
-/// seconds, and a crashed leader up to 15 (design 19.9): an hour is a fault.
+/// seconds, and a crashed leader up to 15: an hour is a fault.
 pub const DRIVERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// How long a step's objects have, by default, from the merge of the step's
@@ -1388,7 +1388,7 @@ where
                             .map_err(Error::Change)?;
                     // A revert that renders the pool's workers as they were
                     // restarts them, as the change it reverts did: it waits
-                    // for every team's session driver to lead (design 11).
+                    // for every team's session driver to lead.
                     // The task whose run it repairs fails meanwhile, which a
                     // session's lost work would cost more than.
                     if self.pool_changes(record, platform, &reverted_files)
@@ -2628,7 +2628,7 @@ where
         self.catch_up(None);
         if let Some(change) = open.first() {
             // A step that restarts the pool's workers merges only while
-            // every team's session driver leads (design 11).
+            // every team's session driver leads.
             if let Some(held) = self.held_merge(&record, change).await? {
                 return Ok(held);
             }
@@ -2887,7 +2887,7 @@ where
         }
         // A change that restarts workers waits for every team's session
         // driver to lead, before its schedules are paused and before it
-        // opens or merges (design 11).
+        // opens or merges.
         if settings.restarts
             && let Some(held) = self
                 .drivers_wait(
@@ -3809,7 +3809,7 @@ where
         Ok(Some(held))
     }
 
-    /// Design section 11, for a step that restarts the pool's workers: every
+    /// For a step that restarts the pool's workers: every
     /// team that has a placed agent has a session driver with a replica that
     /// leads, or the step does not start. `None` when every one does, and on
     /// a platform with no placed agent, which asks the cluster nothing. Else
@@ -5562,7 +5562,7 @@ where
                 .expect("the component");
             if let Some(following) = steps.get(index + 1) {
                 // A step that rolls the worker pools waits for every team's
-                // session driver to lead (design 11), and so does the step
+                // session driver to lead, and so does the step
                 // that pauses the schedules for it, so that nothing is paused
                 // for a roll that cannot go. A driver lost between the two
                 // holds the roll with the schedules paused: the status says

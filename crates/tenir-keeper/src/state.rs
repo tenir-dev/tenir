@@ -66,7 +66,7 @@ pub enum Status {
         why: String,
     },
     /// A step that restarts the pool's workers does not start: a team's
-    /// session driver has no replica that leads (design 11). It starts by
+    /// session driver has no replica that leads. It starts by
     /// itself once every team's driver does.
     AwaitingDrivers {
         /// The step, in words.

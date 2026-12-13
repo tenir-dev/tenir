@@ -628,7 +628,7 @@ pub trait Probe {
 /// A Lease as the keeper reads it: who holds it, what changes with each
 /// of its writes, and how long it lasts without a renewal. The holder's
 /// renewal time is not read: the keeper never compares the holder's clock
-/// with its own (design 19.9).
+/// with its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseRead {
     /// Empty when the holder handed it back.
@@ -960,7 +960,7 @@ enum PullRead {
 
 impl<P: Probe + Sync> PlatformChecks<P> {
     /// Why a team's session driver has no replica that leads, or nothing
-    /// when one does (design 11 and 19.9). A replica leads while it holds
+    /// when one does. A replica leads while it holds
     /// the driver's Lease and renews it, so the Deployment must have a
     /// replica ready, the Lease's holder must be one of its pods that is
     /// ready, by name, and this keeper must have seen the Lease renewed
