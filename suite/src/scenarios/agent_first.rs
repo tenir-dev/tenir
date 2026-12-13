@@ -1644,16 +1644,25 @@ where
     }
     // The charter's registry holds it, by that digest: read as the runner
     // reaches the same registry.
-    let held = staged.replacen(
-        registry.split('/').next().unwrap_or_default(),
-        &crate::images::registry(),
-        1,
-    );
+    let repository = staged.split('@').next().unwrap_or_default();
+    let repository = match repository.rsplit_once(':') {
+        Some((name, tag)) if !tag.contains('/') => name,
+        _ => repository,
+    };
     let held = format!(
         "{}@{staged_digest}",
-        held.split('@').next().unwrap_or_default()
+        repository.replacen(
+            registry.split('/').next().unwrap_or_default(),
+            &crate::images::registry(),
+            1
+        )
     );
-    command("crane", &["digest", &held])?;
+    let found = command("crane", &["digest", &held])?;
+    ensure!(
+        found.trim() == staged_digest,
+        "the charter's registry gives {held} as {}, not {staged_digest}",
+        found.trim()
+    );
     let serve = file.serve.as_ref().context("the draft serves nothing")?;
     ensure!(
         serve.ready.as_ref().map(ToString::to_string).as_deref() == Some("/healthz"),
