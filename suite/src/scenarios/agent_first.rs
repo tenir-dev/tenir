@@ -101,6 +101,8 @@ use tenir_record::changelog::CheckResult;
 
 use super::common::{self, lab};
 
+#[path = "agent_fault_worker.rs"]
+pub(super) mod fault_worker;
 #[path = "agent_sessions.rs"]
 pub(super) mod sessions;
 use super::task::{image, image_from, root, run as command, tenir as command_tenir};

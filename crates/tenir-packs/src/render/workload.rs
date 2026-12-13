@@ -616,6 +616,7 @@ fn placed_agents(
         tenir_image: &tenir_image,
         substrate_namespace: &on.substrate_namespace,
         pull_secret,
+        pool_namespace: &on.pool_namespace,
     };
     let mut teams: BTreeSet<&Name> = BTreeSet::new();
     for (i, placed) in platform.agents.iter().enumerate() {
@@ -664,6 +665,10 @@ fn placed_agents(
             push("namespace.yaml", session_driver::namespace(team));
         }
         push("session-driver.yaml", session_driver::driver(team, &driver));
+        push(
+            "session-driver-workers.yaml",
+            session_driver::workers(team, &driver),
+        );
         push("scenario.yaml", session_driver::scenario(team, &driver));
         found.teams.push(team.clone());
     }

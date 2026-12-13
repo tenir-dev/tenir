@@ -81,6 +81,11 @@
 // markers, so a marker that reached the caller shows that a cookie was sent
 // with it.
 //
+// A request with the header `x-test-dead-process` gets from the router
+// what Agent Substrate's router answers for an actor whose process exited:
+// 503, `text/plain`, and Envoy's words for a connection reset before the
+// answer's headers, `… reset reason: connection termination` (C4).
+//
 // A request with the header `x-test-redirect` gets from the router the
 // answer 302, `location: https://elsewhere.example/from-the-agent`, with its
 // echo as the body.
@@ -239,6 +244,11 @@ func (l *lines) write(v any) {
 	_, _ = f.Write(append(text, '\n'))
 }
 
+// connectionTermination is the body of Envoy's reply for an upstream that
+// reset its connection before the answer's headers: what Agent Substrate's
+// router answers for an actor whose process exited (C4).
+const connectionTermination = "upstream connect error or disconnect/reset before headers. reset reason: connection termination"
+
 func router(out string) http.Handler {
 	seen := &lines{path: filepath.Join(out, "router.jsonl")}
 	var mu sync.Mutex
@@ -274,6 +284,16 @@ func router(out string) http.Handler {
 		// many milliseconds.
 		if slow, err := strconv.Atoi(r.Header.Get("x-test-slow")); err == nil {
 			time.Sleep(time.Duration(slow) * time.Millisecond)
+		}
+		// A session whose process is gone: Agent Substrate's router, an
+		// Envoy, answers with its own reply for a reset upstream, as the
+		// caller read it at the door in cluster check C4, and as a request
+		// that a suspend cut reads it (C5).
+		if r.Header.Get("x-test-dead-process") != "" {
+			w.Header().Set("content-type", "text/plain")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, connectionTermination)
+			return
 		}
 		// Agent Substrate's router is an Envoy, and says how long the actor
 		// took; the marker beside it, which the door does not remove, shows
@@ -537,13 +557,14 @@ func (s *logServer) StreamAccessLogs(stream accesslog.AccessLogService_StreamAcc
 			for _, entry := range message.GetHttpLogs().GetLogEntry() {
 				request := entry.GetRequest()
 				s.entries.write(map[string]any{
-					"ms":      time.Now().UnixMilli(),
-					"team":    s.team,
-					"log":     message.GetIdentifier().GetLogName(),
-					"path":    request.GetPath(),
-					"status":  entry.GetResponse().GetResponseCode().GetValue(),
-					"headers": request.GetRequestHeaders(),
-					"route":   entry.GetCommonProperties().GetRouteName(),
+					"ms":         time.Now().UnixMilli(),
+					"team":       s.team,
+					"log":        message.GetIdentifier().GetLogName(),
+					"path":       request.GetPath(),
+					"status":     entry.GetResponse().GetResponseCode().GetValue(),
+					"body_bytes": entry.GetResponse().GetResponseBodyBytes(),
+					"headers":    request.GetRequestHeaders(),
+					"route":      entry.GetCommonProperties().GetRouteName(),
 				})
 			}
 		}

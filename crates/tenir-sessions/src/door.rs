@@ -77,7 +77,7 @@
 //!
 //! | When | Status | Body | Headers |
 //! | --- | --- | --- | --- |
-//! | Allowed | (the door passes it on) | | request: `ate-target-actor` |
+//! | Allowed | (the door passes it on) | | request: `ate-target-actor`; response, after a revert until the next save: `Tenir-Session-Restored` |
 //! | Not acting | 503 | this replica does not lead | `Retry-After`, `content-type` |
 //! | Another team's route, no route, a path not under the route | 403 | why | `content-type` |
 //! | An agent no ConfigMap names, in a read begun at most [`READ_FRESH`] before the question | 404 | why | `content-type` |
@@ -87,7 +87,7 @@
 //! | `DELETE …/_tenir/session`: the session ended | 204 | | |
 //! | `DELETE …/_tenir/session`: no such session of the caller's; a tenant named in `Tenir-Tenant`; another method | 404, 403, 405 | a fixed sentence ([`Sentence`]) | `content-type` |
 //! | Another call under `_tenir/` | 501 | not built yet | `content-type` |
-//! | A session Agent Substrate reads crashed | 503 | a fixed sentence ([`Sentence::Crashed`]) | `content-type` |
+//! | A session Agent Substrate reads crashed with no durable save, or crashed again after three reverts in ten minutes | 503 | a fixed sentence ([`Sentence::Crashed`], [`Sentence::CrashedOften`]) | `content-type` |
 //! | A session with an end under way; one with a suspend under way, or a place being made for it, past [`WAIT_MOST`] | 503 ([`Answer::TryLater`]) | a fixed sentence | `Retry-After`, `content-type` |
 //! | `sessions.max` | 429 ([`Answer::Full`]) | why | `content-type` |
 //! | `atOnce`: a session that does not run, of an agent with `atOnce` sessions running and none of them free to suspend | 503 ([`Answer::AtOnce`]) | why | `Retry-After` ([`AT_ONCE_RETRY_AFTER_SECONDS`]), `content-type` |
@@ -195,11 +195,27 @@
 //! replica let in may still be in flight, and their log lines may never
 //! come here.
 //!
-//! # Not here
+//! # What goes wrong (design section 7)
 //!
-//! `Tenir-Session-Restored` after a revert (step 4), and reverts: this
-//! server never calls [`Driver::revert`] (see `Door::logged`, where it
-//! will). A crashed session is refused, and its caller may end it.
+//! - **A worker that drains.** The sweep lists the worker pods marked for
+//!   deletion ([`crate::workers`]) while sessions run, and suspends each
+//!   session on such a worker synchronously at its first moment without a
+//!   request in flight, [`DRAIN_WAIT`] after the mark at the latest; its
+//!   requests wait for that suspend meanwhile.
+//! - **A crash.** A session Agent Substrate reads crashed is reverted to
+//!   its last durable save ([`Driver::revert`]), by the sweep, by the
+//!   question that finds it, or after a 503 the access log shows for it;
+//!   its allowed answers then carry `Tenir-Session-Restored` until it is
+//!   saved again. One with no durable save, or that crashed
+//!   [`crate::driver::CRASHES_MOST`] times within
+//!   [`crate::driver::CRASH_WINDOW`], is refused with a fixed sentence,
+//!   holds no place, and its caller may end it.
+//! - **A dead process.** A log line of `503 … connection termination`
+//!   ([`envoy::CONNECTION_TERMINATION`], by its body's length) for a request
+//!   this server let in is one ask of a revert for a dead process, with the
+//!   time the door sent the 503, under the three rules of register S40 (d)
+//!   that [`Driver::suspending_at`] and [`Driver::revert`] hold; it is never
+//!   asked again, whatever it came to.
 
 mod acts;
 pub use acts::Swept;
@@ -289,6 +305,12 @@ pub const HOLD_FOR: Duration = Duration::from_secs(WAIT_MOST.as_secs() + RETRY_A
 /// How often the server looks at its sessions' life: idle suspends, saves
 /// and expiry ([`Door::sweep`]).
 pub const SWEEP_EVERY: Duration = Duration::from_secs(1);
+/// How long after its worker was marked for deletion a session's suspend
+/// waits for its requests in flight at most (design section 7): then it is
+/// suspended, and a request still in flight is cut. The worker pods hold
+/// `SIGTERM` back longer than this and the time to see the mark and make
+/// the suspends (`preStopSeconds`, 150 s).
+pub const DRAIN_WAIT: Duration = Duration::from_secs(120);
 /// How long the server waits before it asks again a suspend that failed or
 /// found its session between two states; the wait doubles at each failure
 /// in a row, up to [`SUSPEND_BACKOFF_MOST`]. The session keeps its place
@@ -938,6 +960,10 @@ struct Inner<L> {
     candidate_idle: Mutex<Duration>,
     /// [`HOLD_FOR`], or less in a test.
     hold: Mutex<Duration>,
+    /// Where the server learns which workers drain, if it does.
+    workers: Mutex<Option<Arc<dyn crate::workers::Workers>>>,
+    /// [`DRAIN_WAIT`], or less in a test.
+    drain_wait: Mutex<Duration>,
     /// Woken each time a suspend or an end under way ends, for the
     /// questions that wait for one ([`WAIT_MOST`]).
     changed: tokio::sync::Notify,
@@ -1097,6 +1123,8 @@ impl<L: Lease> Door<L> {
             slack: Mutex::new(LOG_SLACK),
             candidate_idle: Mutex::new(crate::driver::CANDIDATE_IDLE),
             hold: Mutex::new(HOLD_FOR),
+            workers: Mutex::new(None),
+            drain_wait: Mutex::new(DRAIN_WAIT),
             changed: tokio::sync::Notify::new(),
             counters: Counters::default(),
             news: Mutex::new(None),
@@ -1159,6 +1187,20 @@ impl<L: Lease> Door<L> {
     #[cfg(test)]
     pub(crate) fn set_hold(&self, hold: Duration) {
         *lock(&self.inner.hold) = hold;
+    }
+
+    /// Another wait for a draining worker than [`DRAIN_WAIT`], for the tests
+    /// that run in real time.
+    #[cfg(test)]
+    pub(crate) fn set_drain_wait(&self, wait: Duration) {
+        *lock(&self.inner.drain_wait) = wait;
+    }
+
+    /// The server, learning from `workers` which workers drain: its sweep
+    /// then suspends the sessions on them (design section 7).
+    pub fn with_workers(self, workers: Arc<dyn crate::workers::Workers>) -> Self {
+        *lock(&self.inner.workers) = Some(workers);
+        self
     }
 
     fn driver(&self) -> &Driver<L> {

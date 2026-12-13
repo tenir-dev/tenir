@@ -14,7 +14,9 @@
 //! | A request needs a place to run and the agent runs `atOnce` sessions | Suspends the running session quiet longest with no request in flight, waits for the suspend, then lets the request in; one place for one session, however many of its requests come at once | The answer, later by the save; 503 with `Retry-After` when none can be suspended, or when the suspend outlasts [`super::WAIT_MOST`] (the place it frees is then held for the retry, [`super::HOLD_FOR`] at most) |
 //! | A request for a session with a suspend under way | Waits for the suspend to end, up to [`super::WAIT_MOST`] from the question's arrival, then lets the request in, and the router resumes the session; the session keeps its place through the suspend, for [`super::HOLD_FOR`] at most | Nothing at an idle suspend, one resume at a save; 503 with `Retry-After` past the wait |
 //! | A request for a session with an end under way | Lets nothing in | 503 with `Retry-After` |
-//! | A request for a session Agent Substrate reads crashed | Lets nothing in, and gives back its place | 503 with a fixed sentence: end the session |
+//! | A session Agent Substrate reads crashed | Reverts it to its last durable save, and the request waits for the revert; with no durable save, or a fourth crash within ten minutes, lets nothing in and gives back its place | The answer, with `Tenir-Session-Restored` until the next save; else 503 with a fixed sentence: end the session |
+//! | A session on a worker whose pod is marked for deletion | Suspends it synchronously at its first moment without a request in flight, 2 minutes after the mark at the latest (`Door::drain`) | A request meanwhile waits up to 2 s, then 503 with `Retry-After`; the next resumes it on another worker |
+//! | The door's log shows `503 … connection termination` from a running session that no suspend explains | Reverts it, once (register S40 d) | As for a crash |
 //!
 //! **What "in flight" is.** A request counts from the moment this server
 //! lets it in, under the lock that also marks a suspend, until its access-log
@@ -1011,6 +1013,7 @@ impl<L: Lease> Door<L> {
         if !self.acting() || self.ensure_listed().await.is_err() {
             return Swept::default();
         }
+        self.drain().await;
         let now = Instant::now();
         let wall = SystemTime::now();
         let term_age = self
@@ -1130,6 +1133,129 @@ impl<L: Lease> Door<L> {
         swept.suspended.sort_by(|a, b| a.0.cmp(&b.0));
         swept.expired.sort();
         swept
+    }
+
+    /// One look at the draining workers (design section 7): while the team
+    /// has sessions running, the worker pods marked for deletion are read
+    /// ([`crate::workers::Workers`]), and, when there are any, the team's
+    /// actors, so that every session running on such a worker is known as
+    /// draining, with the moment its suspend is due whatever is in flight:
+    /// [`super::DRAIN_WAIT`] after the worker was marked. Then each draining
+    /// session with no request in flight, or past that moment, is suspended
+    /// synchronously, in a task of its own, so that a slow suspend holds no
+    /// other back. New requests for a draining session wait for its suspend
+    /// ([`super::WAIT_MOST`]) and are then let in, and the router resumes
+    /// the session on another worker; a request still in flight at the
+    /// moment is cut, as a suspend cuts one (C5).
+    ///
+    /// The bound, from the worker's mark to the start of the last suspend
+    /// of its sessions: [`super::DRAIN_WAIT`], plus one sweep
+    /// ([`super::SWEEP_EVERY`]) and its two reads. A replica that has acted
+    /// for less than the agent's answer limit cannot count every request in
+    /// flight, and waits for that or for the moment, whichever comes first.
+    pub(super) async fn drain(&self) {
+        let Some(workers) = lock(&self.inner.workers).clone() else {
+            return;
+        };
+        if lock(&self.inner.flight).life.running.is_empty() {
+            return;
+        }
+        let draining = match workers.draining().await {
+            Ok(draining) => draining,
+            Err(e) => {
+                eprintln!("tenir session-driver: the draining workers: {e}");
+                return;
+            }
+        };
+        if !draining.is_empty() {
+            let pods: std::collections::HashMap<String, Option<SystemTime>> =
+                draining.into_iter().map(|d| (d.pod, d.marked)).collect();
+            let actors = match self.driver().actors().await {
+                Ok(actors) => actors,
+                Err(e) => {
+                    eprintln!(
+                        "tenir session-driver: listing the sessions on draining workers: {e}"
+                    );
+                    return;
+                }
+            };
+            let wait = *lock(&self.inner.drain_wait);
+            let (now, wall) = (Instant::now(), SystemTime::now());
+            let mut flight = lock(&self.inner.flight);
+            for actor in &actors {
+                if agent_of(actor.name()).is_none()
+                    || !matches!(
+                        actor.state(),
+                        ate::ActorState::Running | ate::ActorState::Resuming
+                    )
+                    || flight.life.draining.contains_key(actor.name())
+                {
+                    continue;
+                }
+                let Some(marked) = crate::workers::pod_of(actor).and_then(|p| pods.get(p)) else {
+                    continue;
+                };
+                // Since the mark, by the API server's clock against this
+                // one's; at most the wait, and nothing for a mark ahead.
+                let since = marked
+                    .and_then(|m| wall.duration_since(m).ok())
+                    .unwrap_or_default()
+                    .min(wait);
+                let by = now + (wait - since);
+                eprintln!(
+                    "tenir session-driver: session {} runs on worker pod {}, which is draining: suspended within {} ms",
+                    actor.name(),
+                    crate::workers::pod_of(actor).unwrap_or_default(),
+                    (wait - since).as_millis()
+                );
+                flight
+                    .life
+                    .draining
+                    .insert(actor.name().to_owned(), super::life::Draining { by });
+                // It runs, whatever this server knew of it.
+                if !flight.life.running.contains_key(actor.name()) {
+                    flight.life.resumed(actor.name(), now);
+                }
+            }
+        }
+        let now = Instant::now();
+        let mut due = Vec::new();
+        {
+            let mut flight = lock(&self.inner.flight);
+            let draining: Vec<(String, Instant)> = flight
+                .life
+                .draining
+                .iter()
+                .map(|(a, d)| (a.clone(), d.by))
+                .collect();
+            for (actor, by) in draining {
+                let life = &flight.life;
+                if life.busy.contains_key(&actor) || life.backing_off(&actor, now) {
+                    continue;
+                }
+                let Some(file) = self.file_of(&actor) else {
+                    continue;
+                };
+                let free = flight.actors.get(&actor).is_none_or(|(n, _)| *n == 0)
+                    && self.settled(&file, now);
+                if free || now >= by {
+                    let marked = self.mark(&mut flight, &actor, Busy::Suspending);
+                    due.push((file, actor, marked, !free));
+                }
+            }
+        }
+        for (file, actor, marked, cut) in due {
+            if cut {
+                eprintln!(
+                    "tenir session-driver: session {actor}'s worker is draining and its wait is over: suspended with a request in flight, which is cut"
+                );
+            }
+            let door = self.clone();
+            tokio::spawn(async move {
+                door.suspend_marked(&file, &actor, SuspendFor::Draining, marked)
+                    .await
+            });
+        }
     }
 
     /// Sweeps every `every` while `stop` is not done ([`Door::sweep`]).

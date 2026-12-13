@@ -223,7 +223,7 @@ fn an_agent_s_sessions_size_the_pool_beside_the_tasks_and_the_workers_drain() {
         with["workerCpu"], without["workerCpu"],
         "a session of 500m fits the workers the tasks need"
     );
-    assert_eq!(with["preStopSeconds"], text("30"));
+    assert_eq!(with["preStopSeconds"], text("150"));
     assert!(
         !without.contains_key("preStopSeconds"),
         "no agent, no hook: {without:?}"
@@ -337,7 +337,7 @@ fn an_agents_only_record_plans_no_ax() {
         "and owns nothing there"
     );
     assert_eq!(substrate["agentTeams"], text("growth"));
-    assert_eq!(pool(&plan)["preStopSeconds"], text("30"));
+    assert_eq!(pool(&plan)["preStopSeconds"], text("150"));
     assert!(
         plan.components
             .iter()

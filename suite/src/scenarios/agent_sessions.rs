@@ -128,7 +128,7 @@ impl Session {
 /// [`Calls::make_in`] with the caller's token, tried again while the driver
 /// answers 503 with `Retry-After`, after the wait it asks (5 s at most),
 /// five tries at most: the last answer, and the time of every try.
-fn patiently(
+pub(super) fn patiently(
     calls: &mut Calls<'_>,
     session: &str,
     what: &str,

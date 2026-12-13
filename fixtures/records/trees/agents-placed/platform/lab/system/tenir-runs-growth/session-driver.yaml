@@ -118,6 +118,8 @@ spec:
         - session-driver
         - --substrate-namespace
         - ate-system
+        - --worker-namespace
+        - tenir-workers
         - --lease-seconds
         - "15"
         - --door-identity

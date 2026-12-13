@@ -2425,7 +2425,7 @@ else
   "${door_driver}" --listen 127.0.0.3:9001 --team growth \
     --agent "${work}/release-helper.yaml" \
     --bundle "${work}/driver-growth-bundle.pem" --client-ca "${pki}/ca.pem" \
-    --state "${real}/state.json" --switch "${work}/switch-growth" >"${real}/driver.log" 2>&1 &
+    --state "${real}/state.json" --switch "${work}/switch-growth" --suspend-quiet 2000 >"${real}/driver.log" 2>&1 &
   pids+=($!)
   listed_pod=$(token "${work}/pod-key.pem" https://agents.tenir-door.svc "${issuer}" system:serviceaccount:support:helpdesk)
   listed_actor=$(token "${work}/actor-key.pem" https://agents.tenir-door.svc https://idp.ate-system.svc \
@@ -2776,20 +2776,161 @@ else
   wait_state ".create_actor == $((made_before + 1))" 2 ||
     fail "real driver: end: $(real_state '.create_actor') actors created, not $((made_before + 1)): the name did not open a new session"
 
-  echo "-- real driver: a session Agent Substrate reads crashed is refused with a fixed sentence, and can be ended"
-  echo crash >"${work}/switch-growth"
+  # The session the router got last, by its actor's name.
+  last_actor() { jq -r '.headers["ate-target-actor"][0] // empty' "${work}/body" 2>/dev/null | sed 's|^growth/||'; }
+  # Opens session $1 for helpdesk and returns once the stand-in reads its
+  # actor running (the example's router loop resumes it), its actor in
+  # `opened`.
+  running_session() {
+    expect 200 "real driver: $2, helpdesk, session $1, opened" \
+      -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: $1" "${door}/growth/release-helper/whoami"
+    opened=$(last_actor)
+    wait_state ".placed[\"${opened}\"][0] == \"running\"" 5 || fail "real driver: $2: ${opened} does not run"
+  }
+  # Saves session actor $1 through the driver, and waits for the save and
+  # the driver's quiet time after it (2 s here), and for the resume.
+  saved_session() {
+    local saves
+    saves=$(real_state '.suspend_actor')
+    echo "save $1" >"${work}/switch-growth"
+    wait_state ".suspend_actor > ${saves}" 5 || fail "real driver: $2: no save of $1"
+    sleep 2.5
+  }
+  # Asks the switch `$1 $2`, once.
+  switch() { echo "$1 $2" >"${work}/switch-growth"; sleep 0.3; }
+
+  echo "-- real driver: a crash before the first save is refused with a fixed sentence, and can be ended"
+  # A session that never was saved has no durable snapshot: the driver
+  # reverts nothing (no check reverted such a session) and leaves it crashed.
+  running_session never-saved "crashed, no save"
+  crashed=${opened}
+  switch kill-sandbox "${crashed}"
   sleep 2.5
   before=$(routed)
-  expect 503 "real driver: crashed, helpdesk, session two" -D "${work}/head" \
-    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: two" "${door}/growth/release-helper/whoami"
-  grep -qF 'this session has crashed' "${work}/body" ||
-    fail "real driver: crashed: the 503 is not the driver's fixed sentence"
-  [[ -z "$(got_header retry-after)" ]] || fail "real driver: crashed: the 503 carries Retry-After"
-  nothing_routed "${before}" "real driver: crashed"
-  expect 204 "real driver: crashed, helpdesk, DELETE _tenir/session of two" -X DELETE \
-    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: two" "${door}/growth/release-helper/_tenir/session"
-  expect 200 "real driver: crashed, helpdesk, session two again, a new session" \
-    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: two" "${door}/growth/release-helper/whoami"
+  expect 503 "real driver: crashed, no save, helpdesk, session never-saved" -D "${work}/head" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: never-saved" "${door}/growth/release-helper/whoami"
+  grep -qF 'this session has crashed before its first save' "${work}/body" ||
+    fail "real driver: crashed, no save: the 503 is not the driver's fixed sentence"
+  [[ -z "$(got_header retry-after)" ]] || fail "real driver: crashed, no save: the 503 carries Retry-After"
+  nothing_routed "${before}" "real driver: crashed, no save"
+  [[ "$(real_state '.revert_actor')" == 0 ]] || fail "real driver: crashed, no save: $(real_state '.revert_actor') reverts"
+  expect 204 "real driver: crashed, no save, helpdesk, DELETE _tenir/session of never-saved" -X DELETE \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: never-saved" "${door}/growth/release-helper/_tenir/session"
+  expect 200 "real driver: crashed, no save, helpdesk, session never-saved again, a new session" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: never-saved" "${door}/growth/release-helper/whoami"
+
+  echo "-- real driver: a crashed session is reverted to its last save, and its answers say Tenir-Session-Restored"
+  # Fails without the revert: the request is refused 503 with the crash's
+  # sentence, as before this slice, and nothing is reverted.
+  running_session crash-me "crash reverted"
+  restored=${opened}
+  saved_session "${restored}" "crash reverted"
+  switch kill-sandbox "${restored}"
+  wait_state '.revert_actor == 1' 5 || fail "real driver: crash reverted: $(real_state '.revert_actor') reverts, not 1"
+  expect 200 "real driver: crash reverted, helpdesk, session crash-me" -D "${work}/head" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: crash-me" "${door}/growth/release-helper/whoami"
+  echo "real driver: crash reverted: tenir-session-restored '$(got_header tenir-session-restored)'"
+  [[ "$(got_header tenir-session-restored)" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
+    fail "real driver: crash reverted: no Tenir-Session-Restored with the save's time"
+  grep -F "reverted session ${restored}" "${real}/driver.log" || fail "real driver: crash reverted: the driver's log says no revert"
+
+  echo "-- real driver: a dead process behind 503 connection termination is reverted, and the next answer says Tenir-Session-Restored"
+  # The router's stand-in answers as Agent Substrate's router does for a
+  # process that exited (C4); the door passes the 503 on, and its access log
+  # tells the driver. Fails without the change: nothing is reverted, and the
+  # next answer carries no header.
+  running_session dead "dead process"
+  dead=${opened}
+  saved_session "${dead}" "dead process"
+  switch kill-process "${dead}"
+  reverts=$(real_state '.revert_actor')
+  expect 503 "real driver: dead process, helpdesk, session dead, the router's answer" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: dead" -H "x-test-dead-process: 1" \
+    "${door}/growth/release-helper/whoami"
+  grep -qF 'reset reason: connection termination' "${work}/body" || fail "real driver: dead process: the 503 is not the router's"
+  wait_state ".revert_actor == $((reverts + 1))" 5 || fail "real driver: dead process: $(real_state '.revert_actor') reverts, not $((reverts + 1))"
+  expect 200 "real driver: dead process, helpdesk, session dead, after the revert" -D "${work}/head" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: dead" "${door}/growth/release-helper/whoami"
+  [[ -n "$(got_header tenir-session-restored)" ]] || fail "real driver: dead process: no Tenir-Session-Restored"
+
+  echo "-- real driver: rule 1 of S40 (d): a 503 the door saw within the quiet time after a save is not reverted"
+  # The door's access log carries when it sent the 503, and the driver
+  # compares that time with its saves of the session: here half a second
+  # after a save, within the quiet time (2 s), so nothing is reverted, and
+  # the driver reads nothing to decide it. (That the time compared is the
+  # door's and not the time the line arrives is the unit test
+  # `a_503_line_is_judged_by_when_the_door_sent_it_not_when_it_came`: the
+  # door's flush of its log is not the job's to time.)
+  running_session late "rule 1"
+  late=${opened}
+  saved_session "${late}" "rule 1"
+  saves=$(real_state '.suspend_actor')
+  switch save "${late}"
+  wait_state ".suspend_actor > ${saves}" 5 || fail "real driver: rule 1: no second save"
+  reverts=$(real_state '.revert_actor')
+  expect 503 "real driver: rule 1, helpdesk, session late, a 503 just after its save" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: late" -H "x-test-dead-process: 1" \
+    "${door}/growth/release-helper/whoami"
+  sleep 3
+  [[ "$(real_state '.revert_actor')" == "${reverts}" ]] || fail "real driver: rule 1: a revert for a 503 a save explains"
+  grep -F "503 connection termination from session ${late}, which a suspend explains" "${real}/driver.log" ||
+    fail "real driver: rule 1: the driver's log does not say the save explains the 503"
+
+  echo "-- real driver: rule 2 of S40 (d): a 503 during a save of its session is not reverted"
+  # The save takes 2.6 s in the stand-in: the 503 comes while it is under
+  # way, as the cut of a request in flight does (C5), and once the quiet
+  # time since the last save has passed.
+  running_session during "rule 2"
+  during=${opened}
+  saved_session "${during}" "rule 2"
+  saves=$(real_state '.suspend_actor')
+  switch save-slow "${during}"
+  wait_state ".suspend_actor > ${saves}" 5 || fail "real driver: rule 2: no slow save"
+  reverts=$(real_state '.revert_actor')
+  expect 503 "real driver: rule 2, helpdesk, session during, a 503 during its save" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: during" -H "x-test-dead-process: 1" \
+    "${door}/growth/release-helper/whoami"
+  sleep 4
+  [[ "$(real_state '.revert_actor')" == "${reverts}" ]] || fail "real driver: rule 2: a revert during a save"
+  grep -F "saved ${during} slowly: Ok(Done" "${real}/driver.log" || fail "real driver: rule 2: the save did not end"
+  grep -F "503 connection termination from session ${during}, which a suspend explains" "${real}/driver.log" ||
+    fail "real driver: rule 2: the driver's log does not say the save under way explains the 503"
+
+  echo "-- real driver: rule 3 of S40 (d): a 503 from a session Agent Substrate reads suspending is not reverted, and not asked again"
+  running_session third "rule 3"
+  third=${opened}
+  saved_session "${third}" "rule 3"
+  switch suspending "${third}"
+  reverts=$(real_state '.revert_actor')
+  expect 503 "real driver: rule 3, helpdesk, session third, a 503 while it reads suspending" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: third" -H "x-test-dead-process: 1" \
+    "${door}/growth/release-helper/whoami"
+  sleep 1.5
+  grep -F "no revert of session ${third}" "${real}/driver.log" | grep -F 'it is suspending' ||
+    fail "real driver: rule 3: the driver's log does not say it read the session suspending"
+  switch running "${third}"
+  sleep 3
+  [[ "$(real_state '.revert_actor')" == "${reverts}" ]] || fail "real driver: rule 3: a revert of a session that read suspending"
+
+  echo "-- real driver: a draining worker's sessions are suspended, and the next request resumes them on the other worker"
+  # Every session so far runs on w1, the stand-in's first worker with room.
+  # Marked draining, as a worker pod's deletion marks it (C6b), w1's
+  # sessions are suspended synchronously at their first moment without a
+  # request in flight; the next request resumes the session on w2. Fails
+  # without the change: nothing suspends them.
+  running_session moving "drain"
+  moving=${opened}
+  [[ "$(real_state ".placed[\"${moving}\"][1]")" == w1 ]] || fail "real driver: drain: ${moving} is not on w1"
+  drained_at=$(now_ms)
+  switch drain w1
+  wait_state ".placed[\"${moving}\"][0] == \"suspended\"" 10 ||
+    fail "real driver: drain: ${moving} is $(real_state ".placed[\"${moving}\"][0]") 10 s after its worker drained"
+  echo "real driver: drain: ${moving} suspended $(( $(now_ms) - drained_at )) ms after its worker was marked"
+  grep -F "suspended session ${moving} (Draining)" "${real}/driver.log" || fail "real driver: drain: the driver's log says no drain suspend"
+  expect 200 "real driver: drain, helpdesk, session moving, after the drain" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: moving" "${door}/growth/release-helper/whoami"
+  wait_state ".placed[\"${moving}\"][1] == \"w2\"" 5 ||
+    fail "real driver: drain: ${moving} resumed on '$(real_state ".placed[\"${moving}\"][1]")', not w2"
 
   echo "-- real driver: an agent whose file the driver has not read is try later, and one it knows gone is 404 (S47 b)"
   # The switch makes release-helper an agent the driver serves no file of:

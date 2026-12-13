@@ -49,6 +49,7 @@ pub mod events;
 pub mod leader;
 pub mod names;
 pub mod service;
+pub mod workers;
 
 #[cfg(test)]
 pub(crate) mod testing;

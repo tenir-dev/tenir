@@ -277,3 +277,117 @@ async fn a_503_whose_session_reads_suspending_is_not_reverted_nor_asked_again() 
     assert_eq!(r.fake.count("RevertActor"), 0);
     assert_eq!(r.fake.count("GetActor"), 1, "{:?}", r.fake.calls());
 }
+
+/// The draining workers as the stand-in Substrate reads them: what the
+/// driver learns from the worker pods in a cluster, where a pod marked for
+/// deletion is a `DRAINING` worker (C6b).
+struct StandInWorkers(tenir_substrate::fake::Fake);
+
+impl crate::workers::Workers for StandInWorkers {
+    fn draining(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<crate::workers::Draining>, String>>
+                + Send
+                + '_,
+        >,
+    > {
+        let draining = ["w1", "w2"]
+            .iter()
+            .filter_map(|w| self.0.worker(w))
+            .filter(|w| {
+                w.status.as_ref().map(|s| s.state)
+                    == Some(tenir_substrate::control::ate::WorkerState::Draining as i32)
+            })
+            .map(|w| crate::workers::Draining {
+                pod: w.worker_pod.clone(),
+                marked: None,
+            })
+            .collect();
+        Box::pin(std::future::ready(Ok(draining)))
+    }
+}
+
+/// A settled rig with two workers, whose server learns the draining ones.
+async fn two_workers(file: DriverFile) -> Rig {
+    let mut r = settled(file).await;
+    r.fake
+        .add_worker("w2", tenir_substrate::control::ate::WorkerState::Active);
+    r.door = r
+        .door
+        .clone()
+        .with_workers(Arc::new(StandInWorkers(r.fake.clone())));
+    r
+}
+
+/// Where `actor` runs.
+fn worker_of(r: &Rig, actor: &str) -> Option<String> {
+    r.fake
+        .actor("growth", actor)
+        .and_then(|a| a.status)
+        .and_then(|s| s.worker_assignment)
+        .map(|w| w.worker_pod)
+}
+
+/// Design section 7: a session on a worker Agent Substrate drains is
+/// suspended synchronously at its first moment without a request in
+/// flight; a request that comes meanwhile waits for that suspend; the next
+/// request resumes it on another worker, with the files it kept.
+#[tokio::test]
+async fn a_session_on_a_draining_worker_is_suspended_once_its_request_ends_and_resumes_elsewhere() {
+    let r = two_workers(kept()).await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    assert_eq!(worker_of(&r, &one).as_deref(), Some("w1"));
+    r.fake
+        .write_file("growth", &one, "/data/note", b"before the drain");
+    r.fake.drain_worker("w1");
+    r.fake.forget_calls();
+    r.door.sweep().await;
+    assert_eq!(r.fake.count("SuspendActor"), 0, "a request is in flight");
+    assert_eq!(state(&r, &one), ActorState::Running);
+    r.door.logged(&line(&id, 200));
+    r.door.sweep().await;
+    assert!(
+        until(Duration::from_secs(2), || state(&r, &one)
+            == ActorState::Suspended)
+        .await,
+        "suspended once its request ended"
+    );
+    assert_eq!(
+        r.fake.suspend_modes(),
+        [tenir_substrate::control::ate::DurabilityMode::Synchronous]
+    );
+    let (again, _) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    assert_eq!(again, one);
+    assert_eq!(worker_of(&r, &one).as_deref(), Some("w2"));
+    assert_eq!(
+        r.fake
+            .files("growth", &one)
+            .get("/data/note")
+            .map(Vec::as_slice),
+        Some(&b"before the drain"[..])
+    );
+}
+
+/// Design section 7: a session whose request outlasts the wait after its
+/// worker was marked is suspended anyway, and the request is cut. Here the
+/// wait is 300 ms instead of 2 minutes.
+#[tokio::test]
+async fn a_session_on_a_draining_worker_is_suspended_when_the_wait_is_over_with_a_request_in_flight()
+ {
+    let r = two_workers(kept()).await;
+    r.door.set_drain_wait(Duration::from_millis(300));
+    let (one, _id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.fake.drain_worker("w1");
+    r.door.sweep().await;
+    assert_eq!(state(&r, &one), ActorState::Running);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    r.door.sweep().await;
+    assert!(
+        until(Duration::from_secs(2), || state(&r, &one)
+            == ActorState::Suspended)
+        .await,
+        "suspended with its request in flight"
+    );
+}

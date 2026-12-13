@@ -70,9 +70,10 @@
 //! times a session's life from the requests in flight it counts: it
 //! suspends an idle session and saves one that runs long with
 //! [`Driver::suspend`], and ends a session on its caller's request or once
-//! it has expired with [`Driver::end_session`]. Left to other slices:
-//! reverts after a crash ([`Driver::revert`]), moves ([`Driver::move_to`])
-//! and a draining worker.
+//! it has expired with [`Driver::end_session`], suspends the sessions of a
+//! draining worker, and reverts a crashed session or one whose process is
+//! gone with [`Driver::revert`]. Left to other slices: moves
+//! ([`Driver::move_to`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -307,7 +308,7 @@ pub enum Suspended {
     /// Suspended, or it was already.
     Done(ate::Actor),
     /// The session crashed, before the suspend or during it: Substrate's
-    /// answer is a crash, not a suspend. A later slice reverts it.
+    /// answer is a crash, not a suspend. The door's server reverts it.
     Crashed { actor: ate::Actor, message: String },
     /// The session is between two states, such as `SUSPENDING` after a
     /// suspend that failed on a worker that got `SIGTERM`: nothing was asked,
@@ -846,6 +847,14 @@ impl<L: Lease> Driver<L> {
     #[cfg(test)]
     pub(crate) fn set_suspend_quiet(&mut self, quiet: Duration) {
         self.quiet = quiet;
+    }
+
+    /// The same driver with another quiet time than [`SUSPEND_QUIET`]: for
+    /// a harness that runs in real time, such as CI's job `door`.
+    #[must_use]
+    pub fn with_suspend_quiet(mut self, quiet: Duration) -> Self {
+        self.quiet = quiet;
+        self
     }
 
     /// Whether `503 … connection termination` from `actor` is no proof of
