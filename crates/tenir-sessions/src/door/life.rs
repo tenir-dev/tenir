@@ -22,7 +22,10 @@
 //! The server's memory wins over a list read before its last change of a
 //! session, as with the sessions it found whole ([`super::Known`]): a list
 //! that was read before a request resumed a session still says
-//! `SUSPENDED`.
+//! `SUSPENDED`, and one read before the server suspended a session still
+//! says `RUNNING`. A pass lists while questions are answered, and the
+//! server takes the list when it comes, after any suspend that ended
+//! meanwhile.
 
 use std::collections::HashMap;
 
@@ -90,6 +93,12 @@ pub(super) struct Life {
     /// The sessions this server ended or saw deleted, and when: a list read
     /// before that does not bring them back.
     pub gone: HashMap<String, Instant>,
+    /// The sessions this server suspended, and when: a list read before
+    /// that, which still reads one running, does not bring it back among the
+    /// running ones. Brought back, it would count as one more place taken
+    /// than Agent Substrate runs, and be chosen again to make room, with no
+    /// place freed (CI's job `door`, run 49072530550).
+    pub stopped: HashMap<String, Instant>,
     /// The sessions whose last suspend failed or found them between two
     /// states: no suspend is asked of them before the time kept, and the
     /// wait doubles at each failure ([`super::SUSPEND_BACKOFF_FIRST`],
@@ -109,6 +118,7 @@ impl Life {
             self.crashed.clear();
             self.listed.clear();
             self.gone.clear();
+            self.stopped.clear();
             self.backoff.clear();
         }
         self
@@ -197,10 +207,11 @@ impl Life {
             .is_some_and(|(until, _)| *until > now)
     }
 
-    /// The server suspended `actor`, or found it suspended.
-    pub fn suspended(&mut self, actor: &str) {
+    /// The server suspended `actor`, or found it suspended, at `now`.
+    pub fn suspended(&mut self, actor: &str, now: Instant) {
         self.backoff.remove(actor);
         self.running.remove(actor);
+        self.stopped.insert(actor.to_owned(), now);
         // Known suspended from now, for its expiry, without waiting for the
         // next pass's list.
         let seen = self.listed.entry(actor.to_owned()).or_insert_with(|| Seen {
@@ -236,16 +247,19 @@ impl Life {
     /// server's last word on a session is taken from it. A session with a
     /// request in flight (`in_flight`) stays running whatever the list says:
     /// the list may have been read between the moment the server let the
-    /// request in and the router's resume.
+    /// request in and the router's resume. A session the server suspended
+    /// after `since` stays suspended whatever the list says; those the list
+    /// reads running are returned, for the log.
     pub fn listed(
         &mut self,
         term: u64,
         since: Instant,
         seen: &[Seen],
         in_flight: impl Fn(&str) -> bool,
-    ) {
+    ) -> Vec<String> {
+        let mut kept = Vec::new();
         if term < self.term {
-            return;
+            return kept;
         }
         let life = self.of(term);
         let now = Instant::now();
@@ -257,6 +271,20 @@ impl Life {
                 continue;
             }
             if life.gone.get(&s.actor).is_some_and(|at| !older(*at)) {
+                continue;
+            }
+            if matches!(
+                s.state,
+                ate::ActorState::Running | ate::ActorState::Resuming
+            ) && !life.running.contains_key(&s.actor)
+                && life.stopped.get(&s.actor).is_some_and(|at| !older(*at))
+            {
+                // Suspended after the list was read: what the server knows
+                // of it since stays, for its expiry too.
+                if let Some(word) = life.listed.get(&s.actor) {
+                    listed.insert(s.actor.clone(), word.clone());
+                }
+                kept.push(s.actor.clone());
                 continue;
             }
             listed.insert(s.actor.clone(), s.clone());
@@ -309,7 +337,9 @@ impl Life {
         life.crashed
             .retain(|actor, at| listed.contains_key(actor) || !older(*at));
         life.gone.retain(|_, at| !older(*at));
+        life.stopped.retain(|_, at| !older(*at));
         life.listed = listed;
         life.listed_at = Some(life.listed_at.map_or(since, |at| at.max(since)));
+        kept
     }
 }

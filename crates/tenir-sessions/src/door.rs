@@ -621,18 +621,43 @@ impl Flight {
 
     /// A pass of `term` listed `seen` after `since`: the sessions' life
     /// takes it, a session with a request in flight staying running.
-    fn life_listed(&mut self, term: u64, since: Instant, seen: &[crate::driver::Seen]) {
+    /// The sessions the list read running that this server suspended
+    /// after the list was read, which stay suspended, are returned, for
+    /// [`say_kept`].
+    fn life_listed(
+        &mut self,
+        term: u64,
+        since: Instant,
+        seen: &[crate::driver::Seen],
+    ) -> Vec<String> {
         let actors = &self.actors;
         self.life.listed(term, since, seen, |actor| {
             actors.get(actor).is_some_and(|(n, _)| *n > 0)
-        });
+        })
     }
 
-    /// A pass listed `actors`: an actor with nothing in flight that the
-    /// list lacks is forgotten.
-    fn listed(&mut self, actors: &BTreeSet<String>) {
+    /// A pass listed `actors` after `since`: an actor with nothing in
+    /// flight that the list lacks is forgotten, unless a request of it
+    /// started or ended here since. A list read before a session was opened
+    /// lacks it, and the server may take that list after the session's
+    /// first answer ended: forgotten then, the session would count as quiet
+    /// since it was let in, not since its answer ended, and room would go to
+    /// it before a session whose last answer ended earlier.
+    fn listed(&mut self, since: Instant, actors: &BTreeSet<String>) {
         self.actors
-            .retain(|actor, (open, _)| *open > 0 || actors.contains(actor));
+            .retain(|actor, (open, last)| *open > 0 || actors.contains(actor) || *last >= since);
+    }
+}
+
+/// Says, with no lock held, which sessions a list read after `since` read
+/// running though this server suspended them after it: the line that tells
+/// such a list from a session Agent Substrate runs again.
+fn say_kept(since: Instant, kept: &[String]) {
+    for actor in kept {
+        eprintln!(
+            "tenir session-driver: a list read {} ms ago reads session {actor} running; this server suspended it after the list was read, and keeps it suspended",
+            Instant::now().saturating_duration_since(since).as_millis()
+        );
     }
 }
 
@@ -869,6 +894,10 @@ struct Inner<L> {
     counters: Counters,
     /// The task that hears the driver's news.
     news: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// When the last list the server took from the news was read, for a
+    /// test to know that a list it sent has been taken.
+    #[cfg(test)]
+    heard: Mutex<Option<Instant>>,
 }
 
 impl<L> Drop for Inner<L> {
@@ -1021,6 +1050,8 @@ impl<L: Lease> Door<L> {
             changed: tokio::sync::Notify::new(),
             counters: Counters::default(),
             news: Mutex::new(None),
+            #[cfg(test)]
+            heard: Mutex::new(None),
         });
         let weak: Weak<Inner<L>> = Arc::downgrade(&inner);
         let task = tokio::spawn(async move {
@@ -1040,8 +1071,14 @@ impl<L: Lease> Door<L> {
                     }) => {
                         lock(&inner.known).listed(term, since, &actors);
                         let mut flight = lock(&inner.flight);
-                        flight.listed(&actors);
-                        flight.life_listed(term, since, &seen);
+                        flight.listed(since, &actors);
+                        let kept = flight.life_listed(term, since, &seen);
+                        drop(flight);
+                        say_kept(since, &kept);
+                        #[cfg(test)]
+                        {
+                            *lock(&inner.heard) = Some(since);
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         lock(&inner.known).sessions.clear();

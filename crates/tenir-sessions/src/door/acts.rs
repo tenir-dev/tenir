@@ -496,7 +496,9 @@ impl<L: Lease> Door<L> {
             .map(Seen::of)
             .collect();
         let term = self.driver().leadership().term();
-        lock(&self.inner.flight).life_listed(term, stamp_at(&stamp), &seen);
+        let since = stamp_at(&stamp);
+        let kept = lock(&self.inner.flight).life_listed(term, since, &seen);
+        super::say_kept(since, &kept);
         Ok(())
     }
 
@@ -679,7 +681,7 @@ impl<L: Lease> Door<L> {
             Ok(Suspended::Done(_)) => {
                 let mut flight = lock(&self.inner.flight);
                 let now = Instant::now();
-                flight.life.suspended(actor);
+                flight.life.suspended(actor, now);
                 if marked.room_for.is_none() && flight.life.waiting.contains_key(actor) {
                     // Requests wait for this idle suspend or save: their
                     // session keeps its place, and they see nothing.
