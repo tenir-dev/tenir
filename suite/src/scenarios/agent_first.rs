@@ -1,22 +1,31 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The first real answer from an agent: an accepted agent, the notes sample,
-//! is placed on a platform Tenir builds from a record that holds it, and
-//! callers in the cluster reach it through the door on a real Agent
-//! Substrate. Nothing is done by hand on the platform, but the suite does
-//! three things a real platform does not: the record is seeded with the
-//! agent already accepted, so it passes no gate and runs no trial; the
-//! agent's image is pulled from the suite's kind registry, over plain HTTP,
-//! by an address the suite writes into the record; and Tenir's image is
+//! The first real answer from an agent: a member of the team declares the
+//! notes sample, Tenir drafts it, the owner accepts the draft, and it is
+//! placed on a platform Tenir builds for it; callers in the cluster reach it
+//! through the door on a real Agent Substrate. Nothing is done by hand on
+//! the platform, but the suite does two things a real platform does not:
+//! the charter names the registry Tenir stages agents' images into by the
+//! kind registry's address on the cluster's Docker network, over plain
+//! HTTP, an address the suite writes into the record; and Tenir's image is
 //! loaded into the nodes rather than pulled (see the last paragraph).
 //!
 //! The record holds a charter that lets growth run agents and lets the pods
-//! of `agent-callers` call them, and `growth/notes`, accepted, with no trial
-//! run (an agent's proof is a later slice). Ops make the registry's two
-//! Secrets in `tenir-system`, as onboarding asks, and approve what waits for
+//! of `agent-callers` call them. Ops make the registry's two Secrets in
+//! `tenir-system`, as onboarding asks. alice, of growth, runs `tenir declare
+//! --agent` with the sample's tag and two callers, and adds what she knows
+//! (`fixtures/records/agent-first/declared/notes.yaml`), leaving out the
+//! digest, the ready path and the kept directory. The keeper stages the
+//! image into the charter's registry by its digest with a Job and posts its
+//! card; the scenario checks that the draft names the staged image, held in
+//! that registry under the sample's digest, and carries what the inspection
+//! read of the image: port 80, `/healthz` from its health check, `/data`
+//! from its volume. alice accepts with `tenir accept`, with no trial run (an
+//! agent's trial and its proof are later slices). Ops approve what waits for
 //! them. Then the keeper builds Agent Substrate, the worker pool and the
-//! door, and no AX, places the agent with its team's session driver, and its
+//! door, and no AX, places the agent with its team's session driver, the
+//! placement entry and the actor template naming the staged image, and its
 //! platform checks pass. Then, from pods that call the door's address over
 //! TLS with the cluster's trust bundle and a projected token for the door's
 //! audience, as an owner's caller does (design 6.1, 6.2):
@@ -81,12 +90,17 @@ use tenir_record::agent::AgentFile;
 use tenir_record::changelog::CheckResult;
 
 use super::common::{self, lab};
-use super::task::{image, image_from, root, run as command};
+use super::task::{image, image_from, root, run as command, tenir as command_tenir};
 use crate::cluster::Cluster;
-use crate::keeper::drive_watched;
+use crate::keeper::{drive_watched, tick_once};
 use crate::substrate::Api;
 
 const TEAM: &str = "growth";
+/// What alice writes in her declaration of notes besides its image and its
+/// callers, in the fixture's record: the suite takes it out of the record.
+const DECLARED: &str = "declared/notes.yaml";
+/// The callers alice names when she declares notes.
+const DECLARED_CALLERS: [&str; 2] = ["pod:agent-callers/caller-a", "pod:agent-callers/caller-b"];
 const AGENT: &str = "notes";
 const RUNS: &str = "tenir-runs-growth";
 const DOOR: &str = "tenir-door";
@@ -585,43 +599,42 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
 
     let tenir = provide_tenir_image(cluster, trace)?;
 
-    // The record: the charter and growth/notes, accepted, naming the image
-    // pushed in this run.
+    // The record: the charter alone. growth/notes comes from alice's
+    // `tenir declare`, Tenir's draft and her acceptance below.
     // Agent Substrate pulls an actor's image itself, from atelet's pod, with
     // go-containerregistry: `localhost:5001`, the name the kubelet's
     // containerd maps to the kind registry, is atelet's own loopback there
     // (suite run 48760276904: `dial tcp [::1]:5001: connect: connection
-    // refused`). An owner names an image by an address the cluster
-    // reaches: the record names the same repository and digest at the kind
-    // registry's address on the cluster's Docker network, which atelet
-    // reaches, and over plain HTTP since it is a private address.
-    let pulled = notes.replacen(&crate::images::registry(), &in_cluster_registry()?, 1);
-    ensure!(pulled != notes, "{notes} is not in the suite's registry");
+    // refused`). Tenir stages an agent's image into the charter's registry,
+    // which the cluster's nodes pull from: the charter names it at the kind
+    // registry's address on the cluster's Docker network, which atelet and
+    // the stage Job reach, over plain HTTP since it is a private address.
+    let in_cluster = in_cluster_registry()?;
+    let staging_registry = format!("{in_cluster}/tenir");
     trace.say(format!(
-        "the record names the sample's image as the cluster reaches it, an address the suite writes into the record, pulled over plain HTTP: {pulled}"
+        "the charter names the registry Tenir stages agents' images into as the cluster reaches it, an address the suite writes into the record, over plain HTTP: {staging_registry}"
     ));
     let mut files = common::agent_first_files()?;
-    let workload = "workloads/growth/notes/workload.yaml".to_owned();
-    let text = String::from_utf8(
+    let charter_path = "charter/lab.yaml".to_owned();
+    let charter_text = String::from_utf8(
         files
-            .get(&workload)
+            .get(&charter_path)
             .cloned()
             .flatten()
-            .context("the fixture's workload")?,
+            .context("the fixture's charter")?,
     )?;
-    let named: String = text
-        .lines()
-        .map(|l| {
-            if l.starts_with("image: ") {
-                format!("image: {pulled}")
-            } else {
-                l.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    files.insert(workload, Some(named.into_bytes()));
+    let wraps = format!("  wraps: {}/tenir\n", crate::images::registry());
+    ensure!(
+        charter_text.contains(&wraps),
+        "the fixture's charter does not name {wraps:?}"
+    );
+    let charter_text = charter_text.replacen(&wraps, &format!("  wraps: {staging_registry}\n"), 1);
+    files.insert(charter_path, Some(charter_text.into_bytes()));
+    // What alice writes in her declaration besides the image and callers.
+    let declared = files
+        .remove(DECLARED)
+        .flatten()
+        .context("the fixture's declaration")?;
     let (record, inputs) =
         common::prepare_from(cluster, files, true, common::ArgoImages::Installed)?;
     registry_secrets(cluster)?;
@@ -632,23 +645,37 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let reader: &'static Reader = Box::leak(Box::new(cluster.keeper_reader().await?));
     let keeper_image = inputs.keeper_image.clone();
     let (mut keeper, bare, dir) = common::keeper(cluster, reader, record, inputs)?;
-    // The keeper places workloads only with its trials, as it runs in the
-    // cluster (crates/tenir/src/cmd/keeper.rs): without them it never
-    // places anything (suite run 48738340341 built the platform and stood
-    // idle). An agent's image is run as it is, never wrapped, and this
-    // platform has no AX; the settings are a task scenario's.
+    // The keeper stages a declared agent's image, and places workloads,
+    // only with its trials, as it runs in the cluster
+    // (crates/tenir/src/cmd/keeper.rs): without them it never places
+    // anything (suite run 48738340341 built the platform and stood idle). An
+    // agent's image is copied as it is, never wrapped or run, and this
+    // platform has no AX; the settings are a task scenario's, with the
+    // charter's registry reached over plain HTTP.
     let mut trial = TrialSettings::new(keeper_image, "http://ax-server.ax-system.svc:8080");
-    trial.job_endpoints = vec![
-        format!("{}=http://kind-registry:5000", crate::images::registry())
-            .parse()
-            .map_err(|e| anyhow::anyhow!("{e}"))?,
-    ];
+    trial.job_endpoints = [
+        format!("{}=http://kind-registry:5000", crate::images::registry()),
+        format!("{in_cluster}=http://{in_cluster}"),
+    ]
+    .iter()
+    .map(|e| e.parse().map_err(|e| anyhow::anyhow!("{e}")))
+    .collect::<anyhow::Result<_>>()?;
     keeper.trials = Some(Arc::new(ClusterTrials {
         reader: reader.clone(),
         writer: cluster.keeper_writer(Scope::tenir()).await?,
         settings: trial,
     }));
+    let local = dir.path().display().to_string();
     *trace.record.lock().unwrap_or_else(|p| p.into_inner()) = Some((bare.clone(), dir));
+
+    // alice declares notes, Tenir drafts it, and she accepts the draft.
+    let declared_at = Instant::now();
+    let staged = declare_and_accept(cluster, trace, &keeper, &local, &notes, &declared).await?;
+    trace.say(format!(
+        "from alice's tenir declare to her accepted draft: {} s (the runner's time)",
+        declared_at.elapsed().as_secs()
+    ));
+
     let build = Instant::now();
     let opened = drive_watched(
         &keeper,
@@ -728,6 +755,27 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         .map(|a| a.workload.to_string())
         .collect();
     ensure!(placed == ["growth/notes"], "placed agents: {placed:?}");
+    let placed_image = platform.agents[0].image.to_string();
+    ensure!(
+        placed_image == staged,
+        "the placed image is {placed_image}, not the staged {staged}"
+    );
+    let agent_file = cluster.kubectl(&[
+        "-n",
+        RUNS,
+        "get",
+        "configmap",
+        AGENT,
+        "-o",
+        "jsonpath={.data.agent\\.yaml}",
+    ])?;
+    ensure!(
+        agent_file.contains(&staged),
+        "the agent's file in {RUNS} does not name the staged image {staged}"
+    );
+    trace.say(format!(
+        "the placement entry and the actor template in the agent's file name the staged image, {staged}"
+    ));
 
     // The keeper's checks: each step's, from the changelog, and the
     // platform's as it looks at it now.
@@ -1149,10 +1197,22 @@ where
     let text = String::from_utf8(head.files.get(path).cloned().context("notes' file")?)?;
     let was = "callers: [\"pod:agent-callers/caller-a\", \"pod:agent-callers/caller-b\"]";
     let now = "callers: [\"pod:agent-callers/caller-a\", \"pod:agent-callers/stranger\"]";
-    let changed = text.replace(was, now);
+    // The file is the draft alice accepted, as Tenir wrote it.
+    let mut file: tenir_record::workload::Workload = tenir_record::parse::from_yaml(&text)
+        .map_err(|e| anyhow::anyhow!("notes' file does not read: {e:?}"))?;
+    let serve = file.serve.as_mut().context("notes serves nothing")?;
+    let listed: Vec<String> = serve.callers.iter().map(ToString::to_string).collect();
     ensure!(
-        changed != text,
-        "notes' callers are not the fixture's: {text}"
+        listed == DECLARED_CALLERS,
+        "notes' callers are not those alice declared: {listed:?}"
+    );
+    serve.callers = ["pod:agent-callers/caller-a", "pod:agent-callers/stranger"]
+        .iter()
+        .map(|c| tenir_record::agent::Caller::parse(c).map_err(|e| anyhow::anyhow!(e)))
+        .collect::<anyhow::Result<_>>()?;
+    let changed = format!(
+        "# growth's change of notes' callers.\n{}",
+        serde_saphyr::to_string(&file)?
     );
     let owners = keeper.host.open_change_as(
         tenir_githost::NewChange {
@@ -1342,6 +1402,175 @@ fn provide_tenir_image(cluster: &Cluster, trace: &Trace) -> anyhow::Result<Strin
         "this checkout's image, {built}, is loaded into the nodes under the release's tag {named}, the image a platform without the tenir component names for the key relay and the driver: the key relay and the driver run this checkout, so the answer holds for a release that carries it, not for the published {named}, whose key relay asks for the key set as application/json and is refused 406 (suite run 48732380241)"
     ));
     Ok(named)
+}
+
+/// alice's `tenir declare --agent` of the sample, her settings pushed onto
+/// the declaration, the keeper's ticks until its card, the draft read and
+/// checked, and her `tenir accept`, which merges it once the gate passes.
+/// Gives the staged image the draft names.
+async fn declare_and_accept<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+    local: &str,
+    notes: &str,
+    declared: &[u8],
+) -> anyhow::Result<String>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    use tenir_githost::GitHost;
+
+    // An owner declares the tag they pushed; Tenir pins it.
+    let tag = notes.split('@').next().unwrap_or(notes);
+    let digest = notes
+        .split_once('@')
+        .map(|(_, d)| d.to_owned())
+        .context("the sample's image is not pinned")?;
+    let mut args = vec!["declare", tag, "--team", TEAM, "--name", AGENT, "--agent"];
+    for caller in DECLARED_CALLERS {
+        args.extend(["--caller", caller]);
+    }
+    args.extend(["--local", local, "--as", "alice"]);
+    let said = command_tenir(&args)?;
+    trace.say(format!("alice: tenir {}: {}", args.join(" "), said.trim()));
+    let path = format!("workloads/{TEAM}/{AGENT}/workload.yaml");
+    let open = keeper.host.all_open_changes().await?;
+    let change = open
+        .iter()
+        .find(|c| c.paths.contains(&path))
+        .map(|c| c.change.clone())
+        .context("alice's declaration is not open")?;
+    let declaration = keeper.host.change(&change).await?;
+    let (head, _) =
+        tenir_record::Snapshot::from_git(keeper.host.repository(), &declaration.head.0)?;
+    let mut text = String::from_utf8(head.files.get(&path).cloned().context("the declaration")?)?;
+    trace.write("declare/declared-by-tenir-declare.yaml", &text);
+    text.push_str(std::str::from_utf8(declared)?);
+    keeper.host.push_to_change_as(
+        &change,
+        tenir_githost::Files::from([(path.clone(), Some(text.clone().into_bytes()))]),
+        "alice",
+    )?;
+    trace.write("declare/declared.yaml", &text);
+    trace.say(format!(
+        "alice adds to her declaration #{} what she knows of notes, and leaves out its ready path, its kept directory and its digest",
+        change.number
+    ));
+
+    // The keeper picks it up, stages the image and posts the card.
+    let started = Instant::now();
+    let card = loop {
+        let (status, _) = tick_once(keeper, cluster, "avery").await?;
+        let comments = keeper.host.comments(&change).await?;
+        if let Some(card) = comments
+            .iter()
+            .find(|c| c.body.contains(tenir_keeper::draft::DRAFTED))
+        {
+            break card.body.clone();
+        }
+        ensure!(
+            started.elapsed() < ONE_STATUS,
+            "no card on alice's declaration within {} s; the keeper: {status:?}; said: {:?}",
+            ONE_STATUS.as_secs(),
+            comments.iter().map(|c| c.body.as_str()).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+    trace.write("declare/card.md", &card);
+    trace.say(format!(
+        "Tenir's card on #{} after {} s:\n{card}",
+        change.number,
+        started.elapsed().as_secs()
+    ));
+    let draft = tenir_githost::drafted::Draft::read(&card).context("the card holds no draft")?;
+    let drafted = String::from_utf8(
+        draft
+            .files
+            .get(&path)
+            .cloned()
+            .context("the drafted file")?,
+    )?;
+    let file: tenir_record::workload::Workload = tenir_record::parse::from_yaml(&drafted)
+        .map_err(|e| anyhow::anyhow!("the drafted file does not read: {e:?}"))?;
+    let staged = file.image.to_string();
+    let charter = head.charters.values().next().context("no charter")?;
+    let registry = charter
+        .registry()
+        .context("the charter names no registry")?
+        .wraps()
+        .to_string();
+    ensure!(
+        staged.starts_with(&format!("{registry}/")),
+        "the draft names {staged}, not an image in the charter's registry {registry}"
+    );
+    let staged_digest = file
+        .image
+        .digest()
+        .context("the draft's image has no digest")?
+        .to_owned();
+    // The digest is the owner's image's for the nodes' platform: the tag's
+    // own, or one its index lists.
+    if staged_digest != digest {
+        let index = command("crane", &["manifest", notes])?;
+        ensure!(
+            index.contains(&staged_digest),
+            "the staged digest {staged_digest} is neither {digest} nor one its index lists"
+        );
+    }
+    // The charter's registry holds it, by that digest: read as the runner
+    // reaches the same registry.
+    let held = staged.replacen(
+        registry.split('/').next().unwrap_or_default(),
+        &crate::images::registry(),
+        1,
+    );
+    let held = format!(
+        "{}@{staged_digest}",
+        held.split('@').next().unwrap_or_default()
+    );
+    command("crane", &["digest", &held])?;
+    let serve = file.serve.as_ref().context("the draft serves nothing")?;
+    ensure!(
+        serve.ready.as_ref().map(ToString::to_string).as_deref() == Some("/healthz"),
+        "the draft's ready path is {:?}, not /healthz from the image's health check",
+        serve.ready
+    );
+    let kept: Vec<String> = file.kept_files().iter().map(ToString::to_string).collect();
+    ensure!(
+        kept == ["/data"],
+        "the draft keeps {kept:?}, not /data from the image's volume"
+    );
+    ensure!(
+        card.contains("Read from image: it exposes port 80"),
+        "the card does not say the image exposes port 80"
+    );
+    trace.say(format!(
+        "the draft names the staged image {staged}, held in the charter's registry under the sample's digest, and carries what the inspection read: port 80, serve.ready /healthz from the health check, keep.files [/data] from the volume"
+    ));
+
+    let accepted = command_tenir(&[
+        "accept",
+        &format!("{TEAM}/{AGENT}"),
+        "--local",
+        local,
+        "--as",
+        "alice",
+    ])?;
+    trace.say(format!(
+        "alice: tenir accept {TEAM}/{AGENT}: {}",
+        accepted.trim()
+    ));
+    let after = keeper.host.change(&change).await?;
+    ensure!(
+        after.state == tenir_githost::State::Merged,
+        "alice's acceptance did not merge #{}: {:?}",
+        change.number,
+        after.gate
+    );
+    crate::record::publish(keeper.host.repository(), cluster)?;
+    Ok(staged)
 }
 
 /// The kind registry's address on the cluster's Docker network: what a pod

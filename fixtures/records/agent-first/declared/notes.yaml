@@ -1,0 +1,16 @@
+# What alice adds to her declaration of the notes sample
+# (fixtures/agents/notes) after `tenir declare --agent`, which wrote its
+# kind, type, team, image and callers. She leaves out what Tenir drafts
+# from the image: its digest, its ready path (serve.ready) and its kept
+# directory (keep.files). The suite takes this file out of the record, and
+# appends it to the declaration's file as alice's push.
+  per: session
+  resumeWithin: 5s
+  answerWithin: 1m
+  suspendAfter: 10m
+  sessions: { max: 10, expireAfter: 7d }
+keep: { saveEvery: 1h }
+reach:
+  hosts: []
+allocation: { cpu: 250m, memory: 256Mi, atOnce: 3 }
+askFirst: [image, model, tools, hosts, agents, callers]
