@@ -817,13 +817,20 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
             agent.proposed.join(" · ")
         );
     }
-    let asks: Vec<&str> = w.ask_first.iter().map(ask_words).collect();
+    // New versions are not built: a new image is no change Tenir asks
+    // about yet, so the card does not list it.
+    let asks: Vec<&str> = w
+        .ask_first
+        .iter()
+        .filter(|a| **a != tenir_record::workload::AskFirst::Image)
+        .map(ask_words)
+        .collect();
     let asks = match asks.split_last() {
-        Some((last, [])) => (*last).to_owned(),
-        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+        Some((last, [])) => format!("a new {last}"),
+        Some((last, rest)) => format!("a new {} or {last}", rest.join(", ")),
         None => "nothing".to_owned(),
     };
-    let _ = writeln!(out, "Asks you first:  a new {asks}");
+    let _ = writeln!(out, "Asks you first:  {asks}");
     let _ = writeln!(
         out,
         "Not covered:     the quality of answers · token spend · work that goes on after an answer · new versions and retiring, which are not built: a placed agent stays as first placed"

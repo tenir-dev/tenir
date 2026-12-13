@@ -553,7 +553,7 @@ async fn a_declared_agent_is_drafted_from_its_staged_image_and_inspection() {
         "Still to prove:  that the image serves: no trial run yet, it has not run · no scenario yet · the resume time of 8s: not measured",
         "Not covered:     the quality of answers · token spend · work that goes on after an answer · new versions and retiring, which are not built",
         "Runs on:         Agent Substrate actors · gVisor · Tenir's door",
-        "Asks you first:  a new image, model, tool, host, agent or caller",
+        "Asks you first:  a new model, tool, host, agent or caller",
         "Accept it with `tenir accept growth/helper`",
     ] {
         assert!(card.contains(line), "{line}\n{card}");
