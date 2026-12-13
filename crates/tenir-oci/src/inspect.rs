@@ -56,7 +56,8 @@ pub struct Inspection {
     /// The ports the image exposes, as its config lists them: `80/tcp`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exposed_ports: Vec<String>,
-    /// The directories the image declares as volumes, in order.
+    /// The directories the image declares as volumes, by name: the image's
+    /// config holds them in a map.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<String>,
     /// Whether the image declares a health check, `NONE` aside.
@@ -73,6 +74,9 @@ pub struct Inspection {
     /// one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_port: Option<u16>,
+    /// Whether the health check asks an `https` address, whatever its port.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub health_tls: bool,
     /// What the bounds of an agent's inspection cut, one sentence for each
     /// bound, for the owner: see [`Inspection::bounded`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -97,13 +101,35 @@ pub const ARGS_TAKEN_MAX: usize = 64;
 /// argument, the working directory, the user, the health check's path.
 pub const VALUE_CHARS_MAX: usize = 1024;
 
+/// The most platforms of an image's index that an error names.
+const PLATFORMS_NAMED_MAX: usize = 16;
+
+/// Adds a platform to the list an error names, up to
+/// [`PLATFORMS_NAMED_MAX`]; the others are only counted in `more`.
+fn name_platform(found: &mut Vec<String>, more: &mut usize, os: &str, arch: &str) {
+    if found.len() < PLATFORMS_NAMED_MAX {
+        found.push(format!("{}/{}", quoted(os), quoted(arch)));
+    } else {
+        *more += 1;
+    }
+}
+
+/// Ends the list with how many platforms it leaves out.
+fn close_platforms(found: &mut Vec<String>, more: usize) {
+    if more > 0 {
+        found.push(format!("and {more} more"));
+    }
+}
+
 fn long(value: &str) -> bool {
     value.chars().count() > VALUE_CHARS_MAX
 }
 
 /// `items` without those longer than [`VALUE_CHARS_MAX`], and at most `max`
 /// of the others, with a sentence in `cut` for each bound that cut.
-fn bound_list(items: &mut Vec<String>, max: usize, what: &str, cut: &mut Vec<String>) {
+/// `order` says in what order the first `max` are: "by name" for what the
+/// image's config holds in a map, empty for what it lists.
+fn bound_list(items: &mut Vec<String>, max: usize, what: &str, order: &str, cut: &mut Vec<String>) {
     let before = items.len();
     items.retain(|v| !long(v));
     if before > items.len() {
@@ -114,7 +140,7 @@ fn bound_list(items: &mut Vec<String>, max: usize, what: &str, cut: &mut Vec<Str
     }
     if items.len() > max {
         cut.push(format!(
-            "The image lists {} {what}, and Tenir takes at most {max}: it took the first {max}.",
+            "The image lists {} {what}, and Tenir takes at most {max}: it took the first {max}{order}.",
             items.len()
         ));
         items.truncate(max);
@@ -142,17 +168,25 @@ impl Inspection {
     #[must_use]
     pub fn bounded(mut self) -> Self {
         let mut cut = std::mem::take(&mut self.cut);
-        bound_list(&mut self.volumes, VOLUMES_TAKEN_MAX, "volumes", &mut cut);
+        bound_list(
+            &mut self.volumes,
+            VOLUMES_TAKEN_MAX,
+            "volumes",
+            " by name",
+            &mut cut,
+        );
         bound_list(
             &mut self.exposed_ports,
             PORTS_TAKEN_MAX,
             "exposed ports",
+            " by name",
             &mut cut,
         );
         bound_list(
             &mut self.env_names,
             ENV_NAMES_TAKEN_MAX,
             "environment variables",
+            "",
             &mut cut,
         );
         let before = self.labels.len();
@@ -211,8 +245,15 @@ impl Inspection {
 /// asks: `["CMD", …]` or `["CMD-SHELL", "…"]`, as an image's config holds
 /// it. Only an HTTP address on this machine counts, the one form whose
 /// meaning is known; a bare argument that looks like a path is not read as
-/// one. `["NONE"]`, or a check that asks no such address, gives nothing.
+/// one. An address with user information (`@`) or a port that is no
+/// number is not on this machine, and `https` with no port is port 443.
+/// `["NONE"]`, or a check that asks no such address, gives nothing.
 pub fn health_path(test: &[String]) -> Option<(String, Option<u16>)> {
+    health_address(test).map(|(path, port, _)| (path, port))
+}
+
+/// [`health_path`] with whether the address is `https`.
+pub fn health_address(test: &[String]) -> Option<(String, Option<u16>, bool)> {
     let (form, rest) = test.split_first()?;
     let words: Vec<&str> = match form.as_str() {
         "CMD" => rest.iter().map(String::as_str).collect(),
@@ -221,21 +262,29 @@ pub fn health_path(test: &[String]) -> Option<(String, Option<u16>)> {
     };
     for word in &words {
         let word = word.trim_matches(|c| c == '\'' || c == '"');
-        let Some(after) = word
-            .strip_prefix("http://")
-            .or_else(|| word.strip_prefix("https://"))
-        else {
-            continue;
+        let (secure, after) = match (word.strip_prefix("http://"), word.strip_prefix("https://")) {
+            (Some(after), _) => (false, after),
+            (None, Some(after)) => (true, after),
+            (None, None) => continue,
         };
         let (authority, path) = match after.find('/') {
             Some(at) => (&after[..at], &after[at..]),
             None => (after, "/"),
         };
+        // An authority with user information is another host than the
+        // one before the '@': `localhost:1@evil.example`.
+        if authority.contains('@') {
+            continue;
+        }
         let (host, port) = match authority.rfind(':') {
             Some(at) if !authority[at..].contains(']') => {
-                (&authority[..at], authority[at + 1..].parse::<u16>().ok())
+                let Ok(port) = authority[at + 1..].parse::<u16>() else {
+                    continue;
+                };
+                (&authority[..at], Some(port))
             }
-            _ => (authority, None),
+            // No port: `https` runs on 443, over TLS.
+            _ => (authority, secure.then_some(443)),
         };
         let local = matches!(
             host,
@@ -245,7 +294,7 @@ pub fn health_path(test: &[String]) -> Option<(String, Option<u16>)> {
             continue;
         }
         let path = path.split(['?', '#']).next().unwrap_or("/");
-        return Some((path.to_owned(), port));
+        return Some((path.to_owned(), port, secure));
     }
     None
 }
@@ -382,6 +431,7 @@ async fn inspect_within(
         OciManifest::Image(_) => (parsed.clone_with_digest(digest), None),
         OciManifest::ImageIndex(index) => {
             let mut found = Vec::new();
+            let mut more = 0usize;
             let mut chosen = None;
             for entry in &index.manifests {
                 let Some(platform) = &entry.platform else {
@@ -391,12 +441,13 @@ async fn inspect_within(
                 if os == "unknown" || arch == "unknown" {
                     continue;
                 }
-                found.push(format!("{os}/{arch}"));
+                name_platform(&mut found, &mut more, &os, &arch);
                 if chosen.is_none() && os == "linux" && arch == architecture {
                     chosen = Some(entry.digest.clone());
                 }
             }
             let Some(platform_digest) = chosen else {
+                close_platforms(&mut found, more);
                 return Err(InspectError::NoPlatform {
                     reference: reference.to_owned(),
                     wanted: architecture.to_owned(),
@@ -465,6 +516,22 @@ async fn inspect_within(
     )
 }
 
+/// A value the image's own words gave, for an error that is said on a pull
+/// request: as it is when it is a plain word within [`VALUE_CHARS_MAX`]
+/// characters (`amd64`), otherwise in quotes with its escapes and cut there.
+fn quoted(value: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    if value.chars().count() <= VALUE_CHARS_MAX && value.chars().all(plain) {
+        return value.to_owned();
+    }
+    let cut: String = value.chars().take(VALUE_CHARS_MAX).collect();
+    let mut text = format!("{cut:?}");
+    if value.chars().count() > VALUE_CHARS_MAX {
+        text.push('…');
+    }
+    text
+}
+
 /// The inspection of an image from its configuration, as JSON text, and its
 /// layers' sizes.
 pub(crate) fn from_config(
@@ -479,13 +546,20 @@ pub(crate) fn from_config(
     let config: ImageConfig =
         serde_json::from_str(config).map_err(|e| InspectError::Malformed {
             reference: reference.to_owned(),
-            reason: format!("its configuration is not an image configuration: {e}"),
+            reason: format!(
+                "its configuration is not an image configuration: {}",
+                quoted(&e.to_string())
+            ),
         })?;
     if config.os != "linux" || config.architecture != architecture {
         return Err(InspectError::NoPlatform {
             reference: reference.to_owned(),
             wanted: architecture.to_owned(),
-            found: vec![format!("{}/{}", config.os, config.architecture)],
+            found: vec![format!(
+                "{}/{}",
+                quoted(&config.os),
+                quoted(&config.architecture)
+            )],
         });
     }
     let run = config.config;
@@ -493,7 +567,7 @@ pub(crate) fn from_config(
         .healthcheck
         .as_ref()
         .and_then(|h| h.test.as_deref())
-        .and_then(health_path);
+        .and_then(health_address);
     let entrypoint = run.entrypoint.unwrap_or_default();
     let command = run.cmd.unwrap_or_default();
     if entrypoint.is_empty() && command.is_empty() {
@@ -533,8 +607,9 @@ pub(crate) fn from_config(
             .and_then(|h| h.test.as_deref())
             .and_then(|t| t.first())
             .is_some_and(|form| form != "NONE"),
-        health_path: health.as_ref().map(|(path, _)| path.clone()),
-        health_port: health.and_then(|(_, port)| port),
+        health_path: health.as_ref().map(|(path, _, _)| path.clone()),
+        health_port: health.as_ref().and_then(|(_, port, _)| *port),
+        health_tls: health.as_ref().is_some_and(|(_, _, tls)| *tls),
         cut: Vec::new(),
     })
 }
@@ -542,6 +617,32 @@ pub(crate) fn from_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_health_check_over_tls_is_known_on_any_port() {
+        let ask = |word: &str| {
+            health_address(&["CMD".into(), "curl".into(), word.into()]).map(|(_, _, tls)| tls)
+        };
+        assert_eq!(ask("https://localhost:80/healthz"), Some(true));
+        assert_eq!(ask("https://localhost/healthz"), Some(true));
+        assert_eq!(ask("http://localhost:80/healthz"), Some(false));
+    }
+
+    #[test]
+    fn an_index_of_many_platforms_is_named_by_sixteen_and_a_count() {
+        let (mut found, mut more) = (Vec::new(), 0);
+        for n in 0..1000 {
+            name_platform(&mut found, &mut more, "linux", &format!("arch{n}"));
+        }
+        close_platforms(&mut found, more);
+        assert_eq!(found.len(), PLATFORMS_NAMED_MAX + 1);
+        assert_eq!(found[0], "linux/arch0");
+        assert_eq!(found[PLATFORMS_NAMED_MAX], "and 984 more");
+        let (mut few, mut none) = (Vec::new(), 0);
+        name_platform(&mut few, &mut none, "linux", "amd64");
+        close_platforms(&mut few, none);
+        assert_eq!(few, ["linux/amd64"]);
+    }
 
     #[test]
     fn the_command_is_the_entrypoint_then_the_command() {
@@ -565,6 +666,7 @@ mod tests {
             health_check: false,
             health_path: None,
             health_port: None,
+            health_tls: false,
             cut: Vec::new(),
         };
         assert_eq!(inspection.argv(), ["/agent", "--goal", "x"]);
@@ -648,6 +750,28 @@ mod tests {
     }
 
     #[test]
+    fn a_health_check_with_user_information_or_tls_is_not_read_as_port_80() {
+        let test = |word: &str| health_path(&["CMD".into(), "curl".into(), word.into()]);
+        // The host is what follows the '@'.
+        assert_eq!(test("http://localhost:1@evil.example/healthz"), None);
+        assert_eq!(test("http://localhost@evil.example/healthz"), None);
+        assert_eq!(test("http://localhost:x/healthz"), None);
+        // `https` with no port runs on 443, over TLS.
+        assert_eq!(
+            test("https://localhost/healthz"),
+            Some(("/healthz".into(), Some(443)))
+        );
+        assert_eq!(
+            test("https://localhost:8443/healthz"),
+            Some(("/healthz".into(), Some(8443)))
+        );
+        assert_eq!(
+            test("http://localhost/healthz"),
+            Some(("/healthz".into(), None))
+        );
+    }
+
+    #[test]
     fn an_image_that_says_nothing_of_serving_reads_as_before() {
         let inspection = from_config(
             "r:1",
@@ -698,6 +822,7 @@ mod tests {
             health_check: true,
             health_path: Some(format!("/{long}")),
             health_port: None,
+            health_tls: false,
             cut: Vec::new(),
         };
         let bounded = inspection.bounded();
@@ -712,6 +837,26 @@ mod tests {
         assert!(bounded.cut.iter().all(|c| !c.contains(&long)));
         // Bounding twice cuts nothing more.
         assert_eq!(bounded.clone().bounded(), bounded);
+    }
+
+    #[test]
+    fn a_config_of_another_platform_is_quoted_and_cut_in_the_error() {
+        let os = format!("li\nnux @team {}", "o".repeat(100_000));
+        let config = serde_json::json!({"os": os, "architecture": "arm64"}).to_string();
+        let e = from_config(
+            "r:1",
+            "r@sha256:0".into(),
+            "sha256:0".into(),
+            None,
+            &config,
+            &[1],
+            "arm64",
+        )
+        .expect_err("another platform");
+        let said = e.to_string();
+        assert!(said.chars().count() < 3 * VALUE_CHARS_MAX, "{}", said.len());
+        assert!(!said.contains('\n'), "{said}");
+        assert!(said.contains("li\\nnux @team"), "{said}");
     }
 
     #[tokio::test]

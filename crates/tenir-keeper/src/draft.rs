@@ -57,9 +57,18 @@ pub struct Found {
 }
 
 /// On Tenir's comment on a declaration whose image it could not read. It
-/// names the head, so each head is told once.
-pub fn unread_mark(head: &tenir_githost::Revision) -> String {
-    format!("<!-- tenir:declaration unread {} -->", head.0)
+/// names the head and the reason, so each head is told each reason once. A
+/// reason is told by its words without their digits: a log's times and
+/// counts do not make it a new reason.
+pub fn unread_mark(head: &tenir_githost::Revision, reason: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let words: String = reason.chars().filter(|c| !c.is_ascii_digit()).collect();
+    let hash: String = Sha256::digest(words.as_bytes())
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("<!-- tenir:declaration unread {} {hash} -->", head.0)
 }
 
 /// The draft on Tenir's card when its workload file holds no digest, as a
@@ -384,6 +393,84 @@ pub fn unmarked(text: &str) -> String {
     text.replace("<!--", "<! --").replace("-->", "-- >")
 }
 
+/// The most characters of a reason an agent's draft is held for that Tenir
+/// says, in a comment or in its log: the stage's tail of
+/// [`crate::trial::STAGE_TAIL_CHARS_MAX`] characters and the words around it.
+pub const HOLD_CHARS_MAX: usize = 4600;
+
+/// `reason` as a hold says it on a pull request: nothing in it reads as one
+/// of Tenir's marks, it is cut at [`HOLD_CHARS_MAX`] characters, and a fence
+/// the cut left open is closed.
+pub fn held_reason(reason: &str) -> String {
+    let mut text = unmarked(reason);
+    if let Some((at, _)) = text.char_indices().nth(HOLD_CHARS_MAX) {
+        text.truncate(at);
+        text.push('…');
+        if text.matches("```").count() % 2 == 1 {
+            text.push_str("\n```");
+        }
+    }
+    text
+}
+
+/// The most characters of a hold's one-line summary in an agent's status.
+pub const HOLD_LINE_CHARS_MAX: usize = 300;
+
+/// A hold's reason as one line for a status: the first two lines that say
+/// something, outside the fence's own lines, so that the cause stays; cut
+/// at [`HOLD_LINE_CHARS_MAX`] characters and with nothing in it that reads
+/// as one of Tenir's marks.
+pub fn hold_line(reason: &str) -> String {
+    let mut line = String::new();
+    let said = reason
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+        .take(2);
+    for part in said {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.extend(part.chars().take(HOLD_LINE_CHARS_MAX + 1));
+        if line.chars().count() >= HOLD_LINE_CHARS_MAX {
+            break;
+        }
+    }
+    let mut cut: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(HOLD_LINE_CHARS_MAX + 1)
+        .collect();
+    if cut.chars().count() > HOLD_LINE_CHARS_MAX {
+        cut = cut.chars().take(HOLD_LINE_CHARS_MAX).collect();
+        cut.push('…');
+    }
+    unmarked(&cut)
+}
+
+/// A kept directory as the card's lines that only show it print it: cut at
+/// [`SHOWN_CHARS_MAX`] characters. The drafted file keeps it whole.
+fn dir_shown(dir: &KeptDir) -> String {
+    let text = dir.to_string();
+    match text.char_indices().nth(SHOWN_CHARS_MAX) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text,
+    }
+}
+
+/// The longest lines of a card that is too long for the Git host, three at
+/// most, each cut: what made it long, for its owner.
+pub fn longest_lines(body: &str) -> String {
+    let mut lines: Vec<&str> = body.lines().collect();
+    lines.sort_by_key(|l| std::cmp::Reverse(l.chars().count()));
+    lines
+        .iter()
+        .take(3)
+        .map(|l| format!("{} ({} characters)", shown_within(l, 50), l.chars().count()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// How many of the directories a draft leaves out it names; the others
 /// it counts.
 const NAMED_AT_MOST: usize = 5;
@@ -403,8 +490,8 @@ fn some_of(items: &[String]) -> String {
 /// The directories a draft keeps from an image's volumes, so that the file
 /// passes the record's check and the gate: of the directories that lie one
 /// inside the other, the outermost; of those that are the same directory
-/// written two ways, one; and at most [`KEPT_DIRS_MAX`], in the order the
-/// image lists them. With them, a sentence for each kind of volume left out
+/// written two ways, one; and at most [`KEPT_DIRS_MAX`], by name (the
+/// image's volumes come sorted by name). With them, a sentence for each kind of volume left out
 /// and why.
 pub fn kept_from_volumes(volumes: &[String]) -> (Vec<KeptDir>, Vec<String>) {
     let mut warnings = Vec::new();
@@ -467,7 +554,7 @@ pub fn kept_from_volumes(volumes: &[String]) -> (Vec<KeptDir>, Vec<String>) {
             .map(ToString::to_string)
             .collect();
         warnings.push(format!(
-            "The image declares {} directories a session could keep, and an agent keeps at most {KEPT_DIRS_MAX}: the draft keeps the first {KEPT_DIRS_MAX} and leaves out {}. Keep under keep.files those that hold what a session must find again.",
+            "The image declares {} directories a session could keep, and an agent keeps at most {KEPT_DIRS_MAX}: the draft keeps the first {KEPT_DIRS_MAX} by name and leaves out {}. Keep under keep.files those that hold what a session must find again.",
             KEPT_DIRS_MAX + over.len(),
             some_of(&over)
         ));
@@ -572,6 +659,11 @@ pub fn complete_agent(
         } else {
             read.push(format!("it exposes port {AGENT_PORT}"));
         }
+        if i.health_tls {
+            warnings.push(format!(
+                "The image's health check asks over TLS (`https`), and Agent Substrate's readiness check is plain HTTP on port {AGENT_PORT}, so the check that the image passes may not be the one the platform makes."
+            ));
+        }
         if let Some(port) = i.health_port.filter(|p| *p != AGENT_PORT) {
             warnings.push(format!(
                 "The image's health check asks port {port}, and Agent Substrate sends requests and its readiness check to port {AGENT_PORT}."
@@ -627,7 +719,7 @@ pub fn complete_agent(
         let (files, left_out) = kept_from_volumes(&i.volumes);
         warnings.extend(left_out);
         if !files.is_empty() {
-            let names: Vec<String> = files.iter().map(ToString::to_string).collect();
+            let names: Vec<String> = files.iter().map(dir_shown).collect();
             read.push(format!(
                 "it declares the volume{} {}, which each session keeps",
                 if names.len() == 1 { "" } else { "s" },
@@ -740,8 +832,15 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
     };
     let _ = writeln!(out, "Staged:          {staged}");
     // One architecture's image is staged, not the index: a node of another
-    // cannot run it.
-    if let Some(i) = &card.found.inspection {
+    // cannot run it. Said when it is true: the image was staged, or the
+    // draft names the inspected manifest. An image declared by an index
+    // digest and not staged keeps the whole index.
+    if let Some(i) = card
+        .found
+        .inspection
+        .as_ref()
+        .filter(|i| card.found.staged.is_some() || w.image.digest() == Some(i.digest.as_str()))
+    {
         let _ = writeln!(
             out,
             "                 for {}/{} alone: nodes of another architecture cannot run it",
@@ -778,7 +877,7 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
         out,
         "Keeps true:      each answer within {answer}, or the door ends it · {ready}"
     );
-    let files: Vec<String> = w.kept_files().iter().map(ToString::to_string).collect();
+    let files: Vec<String> = w.kept_files().iter().map(dir_shown).collect();
     let default = |text: &str| Duration::parse(text).unwrap_or_else(|e| unreachable!("{e}"));
     let kept = if files.is_empty() {
         "no files: nothing of a session is kept across a suspend".to_owned()
@@ -1165,6 +1264,22 @@ mod tests {
     use super::*;
     use crate::run::EXIT_CODE_FROM;
 
+    #[test]
+    fn a_hold_s_status_line_keeps_the_cause_bounded_and_unmarked() {
+        let reason = "Tenir could not read the image:\n\n```text\nreg.example/x: the registry did not give the image: <!-- tenir:x --> Denied\nsecond\nthird\n```";
+        let line = hold_line(reason);
+        assert_eq!(
+            line,
+            "Tenir could not read the image: reg.example/x: the registry did not give the image: <! --  tenir:x -- > Denied"
+                .replace("<! --  tenir", "<! -- tenir")
+        );
+        assert!(!line.contains('\n') && !line.contains("```") && !line.contains("<!--"));
+        assert_eq!(hold_line("one line"), "one line");
+        let long = hold_line(&"x".repeat(5000));
+        assert_eq!(long.chars().count(), HOLD_LINE_CHARS_MAX + 1);
+        assert!(long.ends_with('…'));
+    }
+
     fn draft() -> Allocation {
         Allocation {
             cpu: Quantity::parse("1").unwrap(),
@@ -1194,6 +1309,21 @@ mod tests {
             memory_limit: None,
             output: String::new(),
         }
+    }
+
+    #[test]
+    fn a_card_too_long_says_which_lines_made_it_long() {
+        let body = format!(
+            "short\n{}\nmiddling line\n{}",
+            "a".repeat(900),
+            "b".repeat(70_000)
+        );
+        let said = longest_lines(&body);
+        assert!(
+            said.contains("(70000 characters)") && said.contains("(900 characters)"),
+            "{said}"
+        );
+        assert!(said.chars().count() < 400, "{said}");
     }
 
     #[test]
@@ -1506,6 +1636,7 @@ mod tests {
                 health_check: false,
                 health_path: None,
                 health_port: None,
+                health_tls: false,
                 cut: Vec::new(),
             }),
             ..Found::default()

@@ -619,6 +619,31 @@ async fn an_agent_whose_image_exposes_no_port_80_and_asks_no_path_is_drafted_wit
     assert_eq!(agent.completed.allocation.unwrap().at_once, 4);
 }
 
+/// A health check over TLS warns whatever its port, `https://localhost:80`
+/// too; a plain one on port 80 does not.
+#[tokio::test]
+async fn an_agent_s_health_check_over_tls_always_warns() {
+    let charter = charter(&host(&TempDir::new().unwrap())).await;
+    let declared: tenir_record::workload::Workload = tenir_record::parse::from_yaml(
+        "kind: Workload\nversion: v1alpha1\ntype: agent\nteam: growth\nimage: ghcr.io/acme/helper:1.0\n",
+    )
+    .unwrap();
+    for tls in [true, false] {
+        let mut inspection = notes_inspection("ghcr.io/acme/helper:1.0");
+        inspection.health_check = true;
+        inspection.health_path = Some("/healthz".into());
+        inspection.health_port = Some(80);
+        inspection.health_tls = tls;
+        let found = tenir_keeper::draft::Found {
+            inspection: Some(inspection),
+            ..Default::default()
+        };
+        let agent = tenir_keeper::draft::complete_agent(&declared, &found, &charter, &[]);
+        let all = agent.warnings.join("\n");
+        assert_eq!(all.contains("asks over TLS"), tls, "{all}");
+    }
+}
+
 /// A health check in a form whose meaning Tenir does not know gives no
 /// ready path, and the card says so: it never states a guess as a reading
 /// (review finding 6).
@@ -928,8 +953,8 @@ async fn an_agent_s_image_with_thousands_of_volumes_gives_a_bounded_card() {
         .unwrap_or_else(|| panic!("no card: {said:#?}"));
     assert!(card.chars().count() < 16_000, "{} characters", card.len());
     for words in [
-        "The image lists 5000 volumes, and Tenir takes at most 64: it took the first 64.",
-        "The image lists 3000 exposed ports, and Tenir takes at most 64: it took the first 64.",
+        "The image lists 5000 volumes, and Tenir takes at most 64: it took the first 64 by name.",
+        "The image lists 3000 exposed ports, and Tenir takes at most 64: it took the first 64 by name.",
         "The image declares 64 directories a session could keep, and an agent keeps at most 31",
     ] {
         assert!(card.contains(words), "{words}\n{card}");
@@ -1072,6 +1097,8 @@ async fn an_agent_staged_elsewhere_or_under_another_digest_gets_no_draft() {
 struct Reads {
     file: PathBuf,
     asked: std::sync::Mutex<u32>,
+    /// What it says for the n-th try, when not the fixed sentence.
+    reason: Option<fn(u32) -> String>,
 }
 
 impl tenir_keeper::trial::Trials for Reads {
@@ -1100,7 +1127,11 @@ impl tenir_keeper::trial::Trials for Reads {
         Box<dyn std::future::Future<Output = tenir_keeper::trial::Progress> + Send + 'a>,
     > {
         Box::pin(async move {
-            *self.asked.lock().unwrap() += 1;
+            let n = {
+                let mut asked = self.asked.lock().unwrap();
+                *asked += 1;
+                *asked
+            };
             let found = if self.file.exists() {
                 let digest = format!("sha256:{}", "c".repeat(64));
                 let inspection = serde_json::from_value(serde_json::json!({
@@ -1116,7 +1147,10 @@ impl tenir_keeper::trial::Trials for Reads {
                 }
             } else {
                 tenir_keeper::draft::Found {
-                    unread: Some("Tenir could not read the image: <!-- tenir:declaration drafted --> Not authorized.".into()),
+                    unread: Some(match self.reason {
+                        Some(reason) => reason(n),
+                        None => "Tenir could not read the image: <!-- tenir:declaration drafted --> Not authorized.".into(),
+                    }),
                     ..Default::default()
                 }
             };
@@ -1137,6 +1171,7 @@ fn reading(host: LocalHost, file: &Path) -> (Keeper<LocalHost, GitDir>, std::syn
     let reads = std::sync::Arc::new(Reads {
         file: file.to_owned(),
         asked: std::sync::Mutex::new(0),
+        reason: None,
     });
     let mut keeper = Keeper::new(
         Name::new("lab").unwrap(),
@@ -1306,4 +1341,280 @@ async fn the_keeper_waits_for_a_secret_that_comes_after_its_pod() {
     keeper.tick().await;
     assert!(drafted(&said(&keeper, &alice).await).is_some());
     assert!(keeper.sign_in.as_ref().unwrap().missing().is_none());
+}
+
+/// What an image's config says reaches a hold's comment fenced and cut, and
+/// its log line cut, at the one place every hold of an agent's draft passes
+/// (second review, finding 1).
+#[tokio::test]
+async fn a_hold_says_what_an_image_said_fenced_and_bounded() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let helper = host
+        .open_change_as(agent_declaration("growth", "helper"), "alice")
+        .unwrap();
+    let (keeper, stages) = staging(host);
+    let said_words = format!("li\nnux @octocat <!-- tenir:x --> {}", "o".repeat(100_000));
+    let why = format!("Tenir could not read the image:\n\n```text\n{said_words}\n```");
+    *stages.ends.lock().unwrap() = Some(tenir_keeper::draft::Found {
+        unread: Some(why),
+        ..Default::default()
+    });
+    keeper.tick().await;
+    let said = said(&keeper, &helper).await;
+    let held: Vec<&String> = said
+        .iter()
+        .filter(|b| b.contains("Tenir has not drafted `growth/helper` yet"))
+        .collect();
+    assert_eq!(held.len(), 1, "{said:#?}");
+    let held = held[0];
+    assert!(
+        held.chars().count() < tenir_githost::COMMENT_CHARS_MAX,
+        "{}",
+        held.len()
+    );
+    assert!(held.chars().count() < 6000, "{}", held.chars().count());
+    assert_eq!(held.matches("```").count() % 2, 0, "fence closed");
+    assert!(!held.contains("<!-- tenir:x"), "{held}");
+}
+
+/// An image within the bounds whose 31 kept directories are 1,024
+/// characters each still gets its card: the lines that only show them cut
+/// each at 120 characters, and the drafted file keeps them whole (second
+/// review, finding 2).
+#[tokio::test]
+async fn an_agent_s_card_with_31_long_kept_directories_is_posted() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let helper = host
+        .open_change_as(agent_declaration("growth", "helper"), "alice")
+        .unwrap();
+    let (keeper, stages) = staging(host);
+    let mut found = staged_found("ghcr.io/acme/helper:1.0");
+    let long: Vec<String> = (0..31)
+        .map(|n| format!("/{n:02}{}", "d".repeat(1021)))
+        .collect();
+    found.inspection.as_mut().unwrap().volumes = long.clone();
+    *stages.ends.lock().unwrap() = Some(found);
+    keeper.tick().await;
+    let said = said(&keeper, &helper).await;
+    let card = said
+        .iter()
+        .find(|b| tenir_githost::drafted::is_card(b))
+        .unwrap_or_else(|| {
+            panic!(
+                "no card: {:#?}",
+                said.iter()
+                    .map(|b| b.chars().take(300).collect::<String>())
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert!(card.chars().count() <= tenir_githost::COMMENT_CHARS_MAX);
+    assert!(
+        !card.contains(&long[0]) || card.matches(&long[0]).count() == 1,
+        "only the file holds it whole"
+    );
+    let draft = tenir_githost::drafted::Draft::read(card).unwrap();
+    let text =
+        String::from_utf8(draft.files["workloads/growth/helper/workload.yaml"].clone()).unwrap();
+    let workload: tenir_record::workload::Workload = tenir_record::parse::from_yaml(&text).unwrap();
+    assert_eq!(workload.kept_files().len(), 31);
+}
+
+/// A hold is said once for each head and reason: the same reason on the
+/// same head is not said again, a new one is, and the closing sentence is
+/// true of each (second review, finding 3).
+#[tokio::test]
+async fn a_hold_is_said_once_for_each_head_and_reason() {
+    use tenir_keeper::draft::Found;
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let helper = host
+        .open_change_as(agent_declaration("growth", "helper"), "alice")
+        .unwrap();
+    let (mut keeper, stages) = staging(host);
+    keeper.draft_again_after = std::time::Duration::ZERO;
+    let ends = |why: &str| {
+        *stages.ends.lock().unwrap() = Some(Found {
+            notes: vec![why.to_owned()],
+            ..Found::default()
+        });
+    };
+    let holds = |said: &[String]| {
+        said.iter()
+            .filter(|b| b.contains("Tenir has not drafted `growth/helper` yet"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    ends("Tenir could not read its Jobs: jobs.batch is forbidden.");
+    keeper.tick().await;
+    keeper.tick().await;
+    assert_eq!(holds(&said(&keeper, &helper).await).len(), 1);
+    ends("The stage reported another digest.");
+    keeper.tick().await;
+    keeper.tick().await;
+    let held = holds(&said(&keeper, &helper).await);
+    assert_eq!(held.len(), 2, "{held:#?}");
+    assert!(held[1].contains("The stage reported another digest."));
+    assert!(
+        held.iter()
+            .all(|h| !h.contains("until it has read the image")),
+        "{held:#?}"
+    );
+}
+
+/// The card's line about one architecture is printed when it is true: the
+/// image was staged, or the draft names the inspected manifest; an image
+/// declared by an index digest and not staged keeps the whole index (second
+/// review, finding 5).
+#[tokio::test]
+async fn the_card_says_one_architecture_only_when_that_is_what_the_draft_names() {
+    let charter = charter(&host(&TempDir::new().unwrap())).await;
+    let index = format!("sha256:{}", "7".repeat(64));
+    let line = "for linux/arm64 alone";
+    let card_for = |image: &str, staged: bool| {
+        let declared: tenir_record::workload::Workload = tenir_record::parse::from_yaml(&format!(
+            "kind: Workload\nversion: v1alpha1\ntype: agent\nteam: growth\nimage: {image}\n"
+        ))
+        .unwrap();
+        let mut found = staged_found("ghcr.io/acme/helper:1.0");
+        if !staged {
+            found.staged = None;
+        }
+        let agent = tenir_keeper::draft::complete_agent(&declared, &found, &charter, &[]);
+        let workload = tenir_record::values::WorkloadRef::parse("growth/helper").unwrap();
+        let drafted = tenir_githost::drafted::Draft {
+            on: tenir_githost::Revision("0".repeat(40)),
+            files: Default::default(),
+        };
+        tenir_keeper::draft::agent_card(
+            &tenir_keeper::draft::Card {
+                workload: &workload,
+                completed: &agent.completed,
+                found: &found,
+                charter: &charter,
+                needs_ops: &[],
+                scenarios: &[],
+                words: None,
+                drafted: &drafted,
+            },
+            &agent,
+            &declared,
+        )
+    };
+    let by_tag = card_for("ghcr.io/acme/helper:1.0", true);
+    assert!(by_tag.contains(line), "{by_tag}");
+    let by_index = card_for(&format!("ghcr.io/acme/helper@{index}"), false);
+    assert!(!by_index.contains(line), "{by_index}");
+    let by_manifest = card_for(&format!("ghcr.io/acme/helper@{STAGED_DIGEST}"), false);
+    assert!(by_manifest.contains(line), "{by_manifest}");
+}
+
+/// A reading with `reason` for its n-th try, tried every tick.
+fn reading_with(
+    host: LocalHost,
+    file: &Path,
+    reason: fn(u32) -> String,
+) -> (Keeper<LocalHost, GitDir>, std::sync::Arc<Reads>) {
+    let source = GitDir(host.repository().to_owned());
+    let reads = std::sync::Arc::new(Reads {
+        file: file.to_owned(),
+        asked: std::sync::Mutex::new(0),
+        reason: Some(reason),
+    });
+    let mut keeper = Keeper::new(
+        Name::new("lab").unwrap(),
+        host,
+        source,
+        Index::builtin().unwrap(),
+    )
+    .with_trials(reads.clone());
+    keeper.draft_again_after = std::time::Duration::ZERO;
+    (keeper, reads)
+}
+
+fn holds(said: &[String]) -> Vec<&String> {
+    said.iter()
+        .filter(|b| b.contains("has not drafted `growth/notes` yet"))
+        .collect()
+}
+
+/// A reason whose letters change on every try (a digest in letters) is
+/// said three times on a head, the last time with the promise of silence,
+/// and then only logged; a new head starts the count again.
+#[tokio::test]
+async fn a_reason_that_changes_each_try_is_said_at_most_three_times_for_a_head() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let alice = host
+        .open_change_as(declaration("growth", "notes"), "alice")
+        .unwrap();
+    let file = dir.path().join("read.json");
+    let (keeper, reads) = reading_with(host, &file, |n| {
+        let letters: String = n
+            .to_string()
+            .chars()
+            .map(|c| char::from(b'a' + c.to_digit(10).unwrap() as u8))
+            .collect();
+        format!("Tenir could not read the image: registry answered {letters}x{letters}")
+    });
+    for _ in 0..12 {
+        keeper.tick().await;
+    }
+    assert_eq!(*reads.asked.lock().unwrap(), 12);
+    let said_now = said(&keeper, &alice).await;
+    let held = holds(&said_now);
+    assert_eq!(held.len(), 3, "{said_now:#?}");
+    assert!(held[2].contains("last comment on this head"), "{held:?}");
+    assert!(!held[1].contains("last comment on this head"), "{held:?}");
+
+    let before_head = keeper.host.change(&alice).await.unwrap().head;
+    keeper
+        .host
+        .push_to_change_as(
+            &alice,
+            [(
+                "workloads/growth/notes/workload.yaml".to_owned(),
+                Some(b"kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/notes-agent:1.1\n".to_vec()),
+            )]
+            .into(),
+            "alice",
+        )
+        .unwrap();
+    assert_ne!(keeper.host.change(&alice).await.unwrap().head, before_head);
+    for _ in 0..12 {
+        keeper.tick().await;
+    }
+    let said_now = said(&keeper, &alice).await;
+    assert_eq!(
+        holds(&said_now).len(),
+        6,
+        "a new head counts again: {said_now:#?}"
+    );
+}
+
+/// Two reasons that stay the same on one head are each said once, however
+/// many tries there are.
+#[tokio::test]
+async fn two_fixed_reasons_on_one_head_are_each_said_once() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let alice = host
+        .open_change_as(declaration("growth", "notes"), "alice")
+        .unwrap();
+    let file = dir.path().join("read.json");
+    let (keeper, _) = reading_with(host, &file, |n| {
+        if n % 2 == 0 {
+            "Tenir could not read the image: first fixed reason".into()
+        } else {
+            "Tenir could not read the image: second fixed reason".into()
+        }
+    });
+    for _ in 0..10 {
+        keeper.tick().await;
+    }
+    let said_now = said(&keeper, &alice).await;
+    let held = holds(&said_now);
+    assert_eq!(held.len(), 2, "{said_now:#?}");
+    assert!(held.iter().all(|b| !b.contains("last comment")), "{held:?}");
 }
