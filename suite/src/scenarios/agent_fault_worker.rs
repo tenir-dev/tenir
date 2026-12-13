@@ -80,6 +80,14 @@ const WORKERS: &str = "tenir-workers";
 /// process (the Dockerfile's `EXIT_PATH`).
 pub(super) const EXIT_PATH: &str = "/test/exit-now";
 
+/// The note caller-a writes in `fault-1`, and reads back from another
+/// worker. A body goes to the caller's pod inside a shell's single quotes,
+/// so it holds no quote (`Caller::call_in` refuses one).
+const NOTE: &str = "a note kept across the end of its worker";
+
+/// The note caller-a writes in `fault-2` before its process ends.
+const DEAD_NOTE: &str = "a note before its process ends";
+
 /// How long after the worker pod's deletion the session must read
 /// `SUSPENDED`.
 const SUSPENDED_WITHIN: Duration = Duration::from_secs(30);
@@ -293,7 +301,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     }
 
     // 1. A note in fault-1, on a worker.
-    let note = "a note kept across its worker's end";
+    let note = NOTE;
     let (wrote, _) = patiently(
         &mut calls,
         "fault-1",
@@ -506,7 +514,7 @@ async fn dead_process(
         a,
         "POST",
         &format!("{base}/notes"),
-        Some("a note before its process ends"),
+        Some(DEAD_NOTE),
     )?;
     ensure!(
         wrote.status == 201,
@@ -653,4 +661,29 @@ async fn dead_process(
         "cannot observe what the door's log carried: the caller read 503 and the driver's log has no line for it within 15 s"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the scenario sends passes the caller's helper, which a real
+    /// run alone would show otherwise: no quote in a body, and session
+    /// names of letters, digits and '-' (run 49122893878 failed on
+    /// "a body with a quote" before its first note).
+    #[test]
+    fn what_the_scenario_sends_passes_the_caller_s_helper() {
+        for body in [NOTE, DEAD_NOTE] {
+            assert!(!body.contains('\''), "{body}");
+        }
+        for session in ["fault-1", "fault-2"] {
+            assert!(
+                session
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                "{session}"
+            );
+        }
+        assert!(EXIT_PATH.bytes().all(|b| b != b'\''));
+    }
 }
