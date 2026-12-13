@@ -413,6 +413,41 @@ pub fn held_reason(reason: &str) -> String {
     text
 }
 
+/// The most characters of a hold's one-line summary in an agent's status.
+pub const HOLD_LINE_CHARS_MAX: usize = 300;
+
+/// A hold's reason as one line for a status: the first two lines that say
+/// something, outside the fence's own lines, so that the cause stays; cut
+/// at [`HOLD_LINE_CHARS_MAX`] characters and with nothing in it that reads
+/// as one of Tenir's marks.
+pub fn hold_line(reason: &str) -> String {
+    let mut line = String::new();
+    let said = reason
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+        .take(2);
+    for part in said {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.extend(part.chars().take(HOLD_LINE_CHARS_MAX + 1));
+        if line.chars().count() >= HOLD_LINE_CHARS_MAX {
+            break;
+        }
+    }
+    let mut cut: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(HOLD_LINE_CHARS_MAX + 1)
+        .collect();
+    if cut.chars().count() > HOLD_LINE_CHARS_MAX {
+        cut = cut.chars().take(HOLD_LINE_CHARS_MAX).collect();
+        cut.push('…');
+    }
+    unmarked(&cut)
+}
+
 /// A kept directory as the card's lines that only show it print it: cut at
 /// [`SHOWN_CHARS_MAX`] characters. The drafted file keeps it whole.
 fn dir_shown(dir: &KeptDir) -> String {
@@ -1223,6 +1258,22 @@ fn tail(out: &mut String, card: &Card<'_>) {
 mod tests {
     use super::*;
     use crate::run::EXIT_CODE_FROM;
+
+    #[test]
+    fn a_hold_s_status_line_keeps_the_cause_bounded_and_unmarked() {
+        let reason = "Tenir could not read the image:\n\n```text\nreg.example/x: the registry did not give the image: <!-- tenir:x --> Denied\nsecond\nthird\n```";
+        let line = hold_line(reason);
+        assert_eq!(
+            line,
+            "Tenir could not read the image: reg.example/x: the registry did not give the image: <! --  tenir:x -- > Denied"
+                .replace("<! --  tenir", "<! -- tenir")
+        );
+        assert!(!line.contains('\n') && !line.contains("```") && !line.contains("<!--"));
+        assert_eq!(hold_line("one line"), "one line");
+        let long = hold_line(&"x".repeat(5000));
+        assert_eq!(long.chars().count(), HOLD_LINE_CHARS_MAX + 1);
+        assert!(long.ends_with('…'));
+    }
 
     fn draft() -> Allocation {
         Allocation {

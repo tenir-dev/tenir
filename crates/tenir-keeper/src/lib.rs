@@ -2356,7 +2356,7 @@ where
                     unread
                         .get(&status.change.number)
                         .filter(|u| u.head == status.head)
-                        .map(|u| u.why.lines().next().unwrap_or_default().to_owned())
+                        .map(|u| draft::hold_line(&u.why))
                 }),
                 drafted: card.is_some(),
                 card: card.unwrap_or_default(),
