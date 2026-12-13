@@ -328,61 +328,332 @@ fn agent_declaration(team: &str, name: &str) -> NewChange {
     }
 }
 
-/// The draft sizes a finish time, which an agent has none of: a declared
-/// agent is not drafted as a task, so its pull request waits as it is and
-/// the keeper does not loop over it.
-#[tokio::test]
-async fn a_declared_agent_is_not_drafted_as_a_task() {
-    let dir = TempDir::new().unwrap();
-    let host = host(&dir);
-    let helper = host
-        .open_change_as(agent_declaration("growth", "helper"), "alice")
-        .unwrap();
-    let notes = host
-        .open_change_as(declaration("growth", "notes"), "alice")
-        .unwrap();
+/// The digest the stand-in stage gives every image.
+const STAGED_DIGEST: &str =
+    "sha256:5555555555555555555555555555555555555555555555555555555555555555";
+
+/// A stage that reads an agent's image as the notes sample's: port 80, the
+/// volume /data, a health check that asks /healthz; and copies it into the
+/// lab charter's registry. A task's declaration only moves on.
+#[derive(Default)]
+struct Stages(std::sync::Mutex<Vec<(u64, bool)>>);
+
+fn notes_inspection(reference: &str) -> tenir_oci::Inspection {
+    serde_json::from_value(serde_json::json!({
+        "reference": reference,
+        "pinned": format!("ghcr.io/acme/helper@{STAGED_DIGEST}"),
+        "digest": STAGED_DIGEST, "os": "linux", "architecture": "arm64",
+        "entrypoint": ["/notes"], "layers": 1, "size": 1,
+        "exposedPorts": ["80/tcp"], "volumes": ["/data"], "healthPath": "/healthz",
+    }))
+    .unwrap()
+}
+
+impl tenir_keeper::trial::Trials for Stages {
+    fn wrap<'a>(
+        &'a self,
+        _key: &'a str,
+        _image: &'a str,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = tenir_keeper::trial::Wrap> + Send + 'a>>
+    {
+        Box::pin(async { tenir_keeper::trial::Wrap::Failed("no wraps here".into()) })
+    }
+    fn clean_wrap<'a>(
+        &'a self,
+        _key: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+    fn advance<'a>(
+        &'a self,
+        declaration: &'a tenir_keeper::declare::Declaration,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = tenir_keeper::trial::Progress> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let agent = declaration.declared.is_agent();
+            self.0
+                .lock()
+                .unwrap()
+                .push((declaration.change.number, agent));
+            if !agent {
+                return tenir_keeper::trial::Progress::Running;
+            }
+            tenir_keeper::trial::Progress::Done(Box::new(tenir_keeper::draft::Found {
+                inspection: Some(notes_inspection(&declaration.image)),
+                staged: Some(format!(
+                    "ghcr.io/acme/agents/helper:stage-5555555555555555@{STAGED_DIGEST}"
+                )),
+                ..Default::default()
+            }))
+        })
+    }
+    fn clean<'a>(
+        &'a self,
+        _declaration: &'a tenir_keeper::declare::Declaration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+}
+
+/// A declaration of an agent with what its owner wrote besides the image.
+fn agent_declaration_with(team: &str, name: &str, more: &str) -> NewChange {
+    let mut change = agent_declaration(team, name);
+    let path = format!("workloads/{team}/{name}/workload.yaml");
+    let mut text = String::from_utf8(change.files[&path].clone().unwrap()).unwrap();
+    text.push_str(more);
+    change.files.insert(path, Some(text.into_bytes()));
+    change
+}
+
+/// A keeper on `host` whose stage is [`Stages`].
+fn staging(host: LocalHost) -> (Keeper<LocalHost, GitDir>, std::sync::Arc<Stages>) {
     let source = GitDir(host.repository().to_owned());
-    let tries = std::sync::Arc::new(Tries::default());
+    let stages = std::sync::Arc::new(Stages::default());
     let keeper = Keeper::new(
         Name::new("lab").unwrap(),
         host,
         source,
         Index::builtin().unwrap(),
     )
-    .with_trials(tries.clone());
+    .with_trials(stages.clone());
+    (keeper, stages)
+}
+
+/// The draft of an agent: inspected and staged, never wrapped or run, with
+/// the card that says what this release does and does not do; once, and
+/// what its owner wrote stays theirs.
+#[tokio::test]
+async fn a_declared_agent_is_drafted_from_its_staged_image_and_inspection() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let helper = host
+        .open_change_as(
+            agent_declaration_with(
+                "growth",
+                "helper",
+                "serve:\n  callers: [\"pod:support/helpdesk\"]\n  answerWithin: 1m\n",
+            ),
+            "alice",
+        )
+        .unwrap();
+    let notes = host
+        .open_change_as(declaration("growth", "notes"), "alice")
+        .unwrap();
+    let (keeper, stages) = staging(host);
     for _ in 0..3 {
         keeper.tick().await;
     }
+    // The task's draft moves on every tick; the agent is staged once and
+    // drafted once.
+    let steps = stages.0.lock().unwrap().clone();
     assert_eq!(
-        *tries.0.lock().unwrap(),
-        [notes.number, notes.number, notes.number],
-        "the task's draft moves on every tick; the agent's never does"
+        steps
+            .iter()
+            .filter(|(n, agent)| *n == helper.number && *agent)
+            .count(),
+        1,
+        "{steps:?}"
+    );
+    assert_eq!(
+        steps.iter().filter(|(n, _)| *n == notes.number).count(),
+        3,
+        "{steps:?}"
     );
     let said = said(&keeper, &helper).await;
     assert!(
-        !said.iter().any(|b| tenir_githost::drafted::is_card(b)),
-        "no card for an agent: {said:#?}"
-    );
-    // One comment, in plain words, and none that says Tenir is drafting it
-    // or marks it for the draft.
-    assert_eq!(said.len(), 1, "said once: {said:#?}");
-    assert!(
-        said[0].contains("`growth/helper` is an agent, and Tenir does not draft agents yet")
-            && said[0].contains("This pull request stays as it is")
+        said[0].contains("Tenir is drafting the agent `growth/helper`")
+            && said[0]
+                .contains("copies it into ghcr.io/acme/agents by its digest with nothing added")
+            && said[0].contains("It does not run the image yet")
+            && said[0].contains(DRAFTING)
             && said[0].contains(tenir_keeper::declare::AGENT),
         "{}",
         said[0]
     );
-    assert!(
-        !said[0].contains("is drafting") && !said[0].contains(DRAFTING),
-        "{}",
-        said[0]
+    let cards: Vec<&String> = said
+        .iter()
+        .filter(|b| tenir_githost::drafted::is_card(b))
+        .collect();
+    assert_eq!(cards.len(), 1, "drafted once: {said:#?}");
+    let card = cards[0];
+    let draft = tenir_githost::drafted::Draft::read(card).expect("the drafted files");
+    let text =
+        String::from_utf8(draft.files["workloads/growth/helper/workload.yaml"].clone()).unwrap();
+    let workload: tenir_record::workload::Workload = tenir_record::parse::from_yaml(&text).unwrap();
+    // The staged image, by its digest, in the charter's registry.
+    assert_eq!(
+        workload.image.to_string(),
+        format!("ghcr.io/acme/agents/helper:stage-5555555555555555@{STAGED_DIGEST}")
     );
-    let tasks_said = self::said(&keeper, &notes).await;
+    let serve = workload.serve.clone().unwrap();
+    assert_eq!(
+        serve.ready.unwrap().to_string(),
+        "/healthz",
+        "from the health check"
+    );
+    assert_eq!(
+        workload
+            .kept_files()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["/data"],
+        "from the image's volume"
+    );
+    assert_eq!(serve.resume_within.unwrap().to_string(), "8s", "proposed");
+    // What alice wrote stays hers.
+    assert_eq!(serve.answer_within.unwrap().to_string(), "1m");
+    assert_eq!(
+        serve
+            .callers
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["pod:support/helpdesk"]
+    );
+    // The charter's draft allocation for each session; growth's 4 CPU and
+    // 8Gi, less release-notes' share, hold that many.
+    let allocation = workload.allocation.clone().unwrap();
+    assert_eq!(
+        (allocation.cpu.as_str(), allocation.memory.as_str()),
+        ("1", "2Gi")
+    );
     assert!(
-        tasks_said[0].contains("Tenir is drafting `growth/notes`")
-            && tasks_said[0].contains(DRAFTING),
-        "a task is as it was: {tasks_said:#?}"
+        text.starts_with("# Drafted by Tenir from its inspection of the image, with no trial run."),
+        "{text}"
+    );
+    for line in [
+        "helper · proposed",
+        "Serves:          ghcr.io/acme/agents/helper:stage-5555555555555555@sha256:5555",
+        "Staged:          ghcr.io/acme/helper:1.0 copied into ghcr.io/acme/agents by its digest, nothing added",
+        "Read from image: it exposes port 80 · its health check asks /healthz, which becomes serve.ready · it declares the volume /data, which each session keeps",
+        "Called by:       pods of support/helpdesk · nobody else",
+        "Keeps true:      each answer within 1m, or the door ends it",
+        "Proposed:        resumeWithin 8s, the longest Tenir allows · 1 CPU and 2Gi for each running session, the charter's draft allocation",
+        "Still to prove:  that the image serves: no trial run yet, it has not run · no scenario yet · the resume time of 8s: not measured",
+        "Not covered:     the quality of answers · token spend · work that goes on after an answer · new versions and retiring, which are not built",
+        "Runs on:         Agent Substrate actors · gVisor · Tenir's door",
+        "Accept it with `tenir accept growth/helper`",
+    ] {
+        assert!(card.contains(line), "{line}\n{card}");
+    }
+    assert!(!card.contains("Measured:"), "nothing was measured: {card}");
+    // The console's rows of the card read every line.
+    let rows = tenir_keeper::draft::card_lines(card);
+    assert!(rows.iter().any(|r| r.label == "Staged"), "{rows:?}");
+    // Its status names what it waits for.
+    let view = keeper.last_views().unwrap().workloads;
+    let helper_view = view.iter().find(|w| w.workload == "growth/helper").unwrap();
+    assert!(
+        helper_view.because.contains("Tenir drafted the agent in #")
+            && helper_view
+                .because
+                .contains("it waits for its team to accept the draft"),
+        "{helper_view:?}"
+    );
+}
+
+/// An image that says nothing of serving: the draft is still made, and the
+/// card says in plain words what to do before accepting.
+#[tokio::test]
+async fn an_agent_whose_image_exposes_no_port_80_and_asks_no_path_is_drafted_with_what_to_do() {
+    let found = tenir_keeper::draft::Found {
+        inspection: Some(
+            serde_json::from_value(serde_json::json!({
+                "reference": "ghcr.io/acme/helper:1.0",
+                "pinned": format!("ghcr.io/acme/helper@{STAGED_DIGEST}"),
+                "digest": STAGED_DIGEST, "os": "linux", "architecture": "arm64",
+                "entrypoint": ["/helper"], "layers": 1, "size": 1,
+                "exposedPorts": ["8080/tcp"],
+            }))
+            .unwrap(),
+        ),
+        staged: None,
+        ..Default::default()
+    };
+    let charter = charter(&host(&TempDir::new().unwrap())).await;
+    let declared: tenir_record::workload::Workload = tenir_record::parse::from_yaml(
+        "kind: Workload\nversion: v1alpha1\ntype: agent\nteam: growth\nimage: ghcr.io/acme/helper:1.0\n",
+    )
+    .unwrap();
+    let agent = tenir_keeper::draft::complete_agent(&declared, &found, &charter, &[]);
+    // Unstaged, it is pinned where its owner keeps it, as a task's is.
+    assert_eq!(
+        agent.completed.image.to_string(),
+        format!("ghcr.io/acme/helper@{STAGED_DIGEST}")
+    );
+    assert!(agent.completed.serve.as_ref().unwrap().ready.is_none());
+    assert!(agent.completed.kept_files().is_empty());
+    let all = agent.warnings.join("\n");
+    for words in [
+        "The image exposes 8080/tcp, not port 80",
+        "Make it listen on `$PORT`, or on port 80",
+        "Name serve.ready yourself before you accept",
+        "Name its callers under serve.callers before you accept",
+    ] {
+        assert!(all.contains(words), "{words}\n{all}");
+    }
+    // 4 sessions of 1 CPU and 2Gi fill growth's 4 CPU and 8Gi.
+    assert_eq!(agent.completed.allocation.unwrap().at_once, 4);
+}
+
+/// What the owner wrote is never overridden, the image's digest aside: the
+/// staged image carries the owner's digest from the charter's registry.
+#[tokio::test]
+async fn what_the_owner_wrote_of_an_agent_stays() {
+    let charter = charter(&host(&TempDir::new().unwrap())).await;
+    let declared: tenir_record::workload::Workload = tenir_record::parse::from_yaml(
+        "kind: Workload\nversion: v1alpha1\ntype: agent\nteam: growth\nimage: ghcr.io/acme/helper:1.0\nserve: { ready: /live, resumeWithin: 3s, callers: [growth/notes] }\nkeep: { files: [/state], saveEvery: 30m }\nallocation: { cpu: 500m, memory: 512Mi, atOnce: 2 }\n",
+    )
+    .unwrap();
+    let found = tenir_keeper::draft::Found {
+        inspection: Some(notes_inspection("ghcr.io/acme/helper:1.0")),
+        staged: Some(format!(
+            "ghcr.io/acme/agents/helper:stage-5@{STAGED_DIGEST}"
+        )),
+        ..Default::default()
+    };
+    let agent = tenir_keeper::draft::complete_agent(&declared, &found, &charter, &[]);
+    let mut expected = declared.clone();
+    expected.image = tenir_record::values::ImageRef::parse(&format!(
+        "ghcr.io/acme/agents/helper:stage-5@{STAGED_DIGEST}"
+    ))
+    .unwrap();
+    assert_eq!(agent.completed, expected);
+    assert!(agent.proposed.is_empty(), "{:?}", agent.proposed);
+    assert!(agent.warnings.is_empty(), "{:?}", agent.warnings);
+}
+
+/// A declaration of an agent that a keeper before this one answered with
+/// "not drafted yet" is drafted now.
+#[tokio::test]
+async fn an_agent_an_older_keeper_did_not_draft_is_drafted_now() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let helper = host
+        .open_change_as(agent_declaration("growth", "helper"), "alice")
+        .unwrap();
+    host.comment_as(
+        &helper,
+        "tenir[bot]",
+        &format!(
+            "`growth/helper` is an agent, and Tenir does not draft agents yet.\n\n{}",
+            tenir_keeper::declare::AGENT
+        ),
+    )
+    .unwrap();
+    let (keeper, stages) = staging(host);
+    keeper.tick().await;
+    assert_eq!(*stages.0.lock().unwrap(), [(helper.number, true)]);
+    let said = said(&keeper, &helper).await;
+    assert!(
+        said.iter().any(|b| tenir_githost::drafted::is_card(b)),
+        "{said:#?}"
     );
 }
 

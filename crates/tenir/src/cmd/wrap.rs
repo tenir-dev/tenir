@@ -5,7 +5,9 @@
 //! a build and pushes the result to the charter's registry; the keeper runs
 //! it as a Job that holds the push credential. `tenir check-wrap` checks that
 //! a wrapped image is its original plus exactly that layer, reading only
-//! manifests and configs.
+//! manifests and configs. `tenir stage` copies an agent's image into the
+//! charter's registry by its digest, with nothing added: an agent's image is
+//! never wrapped. The keeper runs it as a Job too.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,6 +25,17 @@ pub struct Wrap {
     #[arg(long)]
     pub runner: String,
     /// The charter's registry path to push to, such as ghcr.io/acme/tenir.
+    #[arg(long)]
+    pub to: String,
+    #[command(flatten)]
+    pub common: Common,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct Stage {
+    /// The owner's image, such as ghcr.io/acme/release-helper:1.4.
+    pub image: String,
+    /// The charter's registry path to copy to, such as ghcr.io/acme/tenir.
     #[arg(long)]
     pub to: String,
     #[command(flatten)]
@@ -109,6 +122,33 @@ pub fn run(args: &Wrap) -> anyhow::Result<ExitCode> {
             wrapped.original,
             wrapped.layer,
             match wrapped.copied {
+                1 => "1 blob".to_owned(),
+                n => format!("{n} blobs"),
+            }
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn run_stage(args: &Stage) -> anyhow::Result<ExitCode> {
+    let (architecture, credentials) = (args.common.architecture(), args.common.credentials());
+    let staged = runtime()?
+        .block_on(tenir_oci::stage(&tenir_oci::Stage {
+            image: &args.image,
+            to: &args.to,
+            architecture: &architecture,
+            credentials: &credentials,
+            endpoints: &args.common.endpoint,
+        }))
+        .with_context(|| format!("staging {}", args.image))?;
+    if args.common.json {
+        println!("{}", serde_json::to_string_pretty(&staged)?);
+    } else {
+        println!("{}", staged.staged);
+        eprintln!(
+            "{} as it is; {} copied",
+            staged.original,
+            match staged.copied {
                 1 => "1 blob".to_owned(),
                 n => format!("{n} blobs"),
             }

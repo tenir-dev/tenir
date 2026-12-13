@@ -183,6 +183,8 @@ enum Command {
     Wrap(cmd::wrap::Wrap),
     /// Check that a wrapped image is its original plus exactly the runner layer.
     CheckWrap(cmd::wrap::CheckWrap),
+    /// Copy an agent's image into the charter's registry by its digest, as it is.
+    Stage(cmd::wrap::Stage),
     /// Copy every image this release runs into the charter's registry, by digest.
     #[command(
         after_help = "Examples:\n  tenir copy-images --to registry.example.com/acme --list\n  tenir copy-images --to registry.example.com/acme --registry-config push.json"
@@ -280,6 +282,7 @@ fn main() -> ExitCode {
         Some(Command::HeldImages(args)) => cmd::held_images::run(&args),
         Some(Command::CopyImages(args)) => cmd::copy_images::run(&args),
         Some(Command::CheckWrap(args)) => cmd::wrap::run_check(&args),
+        Some(Command::Stage(args)) => cmd::wrap::run_stage(&args),
         Some(Command::EnsureSecret(args)) => cmd::ensure_secret::run(&args),
         Some(Command::RunDriver(args)) => cmd::run_driver::run(&args),
         Some(Command::SessionDriver(args)) => cmd::session_driver::run(&args),

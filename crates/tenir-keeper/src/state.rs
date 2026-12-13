@@ -378,9 +378,6 @@ impl Shared {
                 crate::declare::PickedUp::Refused {
                     change, workload, ..
                 } => format!("#{} {workload}: refused", change.number),
-                crate::declare::PickedUp::NotDrafted {
-                    change, workload, ..
-                } => format!("#{} {workload}: an agent, not drafted yet", change.number),
             })
             .collect();
     }
@@ -513,7 +510,7 @@ pub struct OpenWorkload {
     pub waits: Option<String>,
     /// The rows of that card, as Tenir posted them.
     pub card: Vec<CardLine>,
-    /// Whether it declares an agent, which Tenir does not draft yet.
+    /// Whether it declares an agent, whose draft has no trial run.
     pub agent: bool,
 }
 
@@ -851,18 +848,23 @@ pub fn workload_views(
             WorkloadView {
                 workload: o.workload.to_string(),
                 state: WorkloadState::Proposed,
-                because: if o.agent {
-                    format!(
-                        "it is an agent, and Tenir does not draft agents yet: #{} waits as it is",
-                        o.change
-                    )
-                } else if let Some(why) = &o.waits {
+                because: if let Some(why) = &o.waits {
                     format!(
                         "Tenir has not drafted it yet in #{}, and tries again: {why}",
                         o.change
                     )
+                } else if o.drafted && o.agent {
+                    format!(
+                        "Tenir drafted the agent in #{}, from its image, with no trial run: it waits for its team to accept the draft, and Tenir places it once accepted",
+                        o.change
+                    )
                 } else if o.drafted {
                     format!("Tenir drafted it in #{}; nobody has accepted it", o.change)
+                } else if o.agent {
+                    format!(
+                        "Tenir is drafting the agent in #{}: it inspects the image, and copies it into the charter's registry when the charter names one",
+                        o.change
+                    )
                 } else {
                     format!("Tenir is drafting it in #{}", o.change)
                 },

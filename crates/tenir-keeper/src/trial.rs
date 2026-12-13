@@ -12,6 +12,12 @@
 //! On a cluster without a platform there is nothing to run on: the draft then
 //! rests on inspection alone, read without credentials, and the trial waits
 //! for the build.
+//!
+//! An agent's image is not wrapped and not run yet: a Job of the same shape
+//! as the wrap's stages it, copying it into the charter's registry by its
+//! digest and inspecting it, and the draft rests on that inspection. It
+//! needs no platform. A charter that names no registry gets what a task gets
+//! there: inspection alone, and the image is not copied.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -36,7 +42,13 @@ use tenir_record::{Name, Snapshot};
 use crate::declare::Declaration;
 use crate::draft::Found;
 use crate::run::RunResult;
-use crate::wrap::{JOB_LABEL, WrapJob, job as wrap_job, result as wrap_result};
+use crate::wrap::{
+    JOB_LABEL, StageJob, WrapJob, job as wrap_job, result as wrap_result, stage_job, stage_result,
+};
+
+/// What the draft of an agent says when the charter names no registry, as
+/// a task's says it could not wrap the image there.
+pub const NO_REGISTRY_FOR_AGENTS: &str = "The charter names no registry, so Tenir did not stage the image: the draft names it where its owner keeps it, pinned by its digest, and the cluster's nodes pull it from there.";
 
 /// The label that ties a Job to the declaration's pull request.
 pub const DECLARATION_LABEL: &str = "tenir.dev/declaration";
@@ -99,6 +111,8 @@ impl TrialSettings {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Progress {
     Wrapping,
+    /// An agent's image is being copied into the charter's registry.
+    Staging,
     Running,
     /// What the trial found, for the draft.
     Done(Box<Found>),
@@ -328,12 +342,87 @@ impl ClusterTrials {
         }))
     }
 
+    /// An agent's image staged into the charter's registry and inspected,
+    /// one step on each tick: no wrap, no run.
+    async fn stage(
+        &self,
+        declaration: &Declaration,
+        record: &Snapshot,
+        cluster: &Name,
+    ) -> Progress {
+        let Some(charter) = record.charters.get(cluster) else {
+            return done(vec!["The cluster has no charter.".into()]);
+        };
+        let Some(registry) = charter.registry() else {
+            return self
+                .inspected(declaration, NO_REGISTRY_FOR_AGENTS.into())
+                .await;
+        };
+        let jobs = match self.jobs(declaration).await {
+            Ok(jobs) => jobs,
+            Err(e) => return done(vec![format!("Tenir could not read its Jobs: {e}.")]),
+        };
+        let Some(job) = jobs.iter().find(|j| kind(j) == Some("stage")) else {
+            let architecture = match self.architecture().await {
+                Ok(architecture) => architecture,
+                Err(e) => {
+                    return done(vec![format!(
+                        "Tenir could not read the cluster's nodes: {e}."
+                    )]);
+                }
+            };
+            let labels = labels(declaration, "stage");
+            let job = stage_job(&StageJob {
+                namespace: &self.settings.namespace,
+                tenir: &self.settings.tenir_image,
+                image: &declaration.image,
+                to: registry.wraps().as_str(),
+                architecture: &architecture,
+                credential: registry.push_secret(),
+                pull_secret: registry.pull_secret(),
+                endpoints: &self.settings.job_endpoints,
+                memory: &self.settings.wrap_memory,
+                labels: &labels,
+            });
+            return match self.writer.start_job(&self.settings.namespace, &job).await {
+                Ok(_) => Progress::Staging,
+                Err(e) => done(vec![format!("Tenir could not start the stage: {e}.")]),
+            };
+        };
+        match result_of(job).state {
+            JobState::Running => Progress::Staging,
+            JobState::Failed { .. } | JobState::Succeeded => {
+                match stage_result(&self.log(job).await) {
+                    Ok(staged) => Progress::Done(Box::new(Found {
+                        inspection: Some(staged.inspection),
+                        staged: Some(staged.staged),
+                        ..Found::default()
+                    })),
+                    Err(tail) => {
+                        let why = format!(
+                            "Tenir could not stage the image into {}:\n\n```text\n{tail}\n```",
+                            registry.wraps()
+                        );
+                        Progress::Done(Box::new(Found {
+                            notes: vec![why.clone()],
+                            unread: Some(why),
+                            ..Found::default()
+                        }))
+                    }
+                }
+            }
+        }
+    }
+
     async fn advance(
         &self,
         declaration: &Declaration,
         record: &Snapshot,
         cluster: &Name,
     ) -> Progress {
+        if declaration.declared.is_agent() {
+            return self.stage(declaration, record, cluster).await;
+        }
         let Some(charter) = record.charters.get(cluster) else {
             return done(vec!["The cluster has no charter.".into()]);
         };
@@ -435,6 +524,7 @@ impl ClusterTrials {
                 Err(e) => Progress::Done(Box::new(Found {
                     inspection: Some(wrapped.inspection),
                     wrapped: Some(wrapped.wrapped),
+                    staged: None,
                     notes: vec![format!("Tenir could not start the trial: {e}.")],
                     result: None,
                     unread: None,
@@ -455,6 +545,7 @@ impl ClusterTrials {
         Progress::Done(Box::new(Found {
             inspection: Some(wrapped.inspection),
             wrapped: Some(wrapped.wrapped),
+            staged: None,
             result,
             notes,
             unread: None,

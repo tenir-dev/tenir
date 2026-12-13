@@ -75,6 +75,7 @@ fn no_planted_secret_reaches_a_bundle() {
     let found = Found {
         inspection: Some(inspection),
         wrapped: None,
+        staged: None,
         result: Some(result(all.clone())),
         notes: Vec::new(),
         unread: None,
