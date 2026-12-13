@@ -211,7 +211,9 @@ impl Inspection {
 /// asks: `["CMD", …]` or `["CMD-SHELL", "…"]`, as an image's config holds
 /// it. Only an HTTP address on this machine counts, the one form whose
 /// meaning is known; a bare argument that looks like a path is not read as
-/// one. `["NONE"]`, or a check that asks no such address, gives nothing.
+/// one. An address with user information (`@`) or a port that is no
+/// number is not on this machine, and `https` with no port is port 443.
+/// `["NONE"]`, or a check that asks no such address, gives nothing.
 pub fn health_path(test: &[String]) -> Option<(String, Option<u16>)> {
     let (form, rest) = test.split_first()?;
     let words: Vec<&str> = match form.as_str() {
@@ -221,21 +223,29 @@ pub fn health_path(test: &[String]) -> Option<(String, Option<u16>)> {
     };
     for word in &words {
         let word = word.trim_matches(|c| c == '\'' || c == '"');
-        let Some(after) = word
-            .strip_prefix("http://")
-            .or_else(|| word.strip_prefix("https://"))
-        else {
-            continue;
+        let (secure, after) = match (word.strip_prefix("http://"), word.strip_prefix("https://")) {
+            (Some(after), _) => (false, after),
+            (None, Some(after)) => (true, after),
+            (None, None) => continue,
         };
         let (authority, path) = match after.find('/') {
             Some(at) => (&after[..at], &after[at..]),
             None => (after, "/"),
         };
+        // An authority with user information is another host than the
+        // one before the '@': `localhost:1@evil.example`.
+        if authority.contains('@') {
+            continue;
+        }
         let (host, port) = match authority.rfind(':') {
             Some(at) if !authority[at..].contains(']') => {
-                (&authority[..at], authority[at + 1..].parse::<u16>().ok())
+                let Ok(port) = authority[at + 1..].parse::<u16>() else {
+                    continue;
+                };
+                (&authority[..at], Some(port))
             }
-            _ => (authority, None),
+            // No port: `https` runs on 443, over TLS.
+            _ => (authority, secure.then_some(443)),
         };
         let local = matches!(
             host,
@@ -664,6 +674,28 @@ mod tests {
         assert_eq!(test(&["CMD-SHELL", "/bin/check /healthz"]), None);
         assert_eq!(test(&["NONE"]), None);
         assert_eq!(test(&[]), None);
+    }
+
+    #[test]
+    fn a_health_check_with_user_information_or_tls_is_not_read_as_port_80() {
+        let test = |word: &str| health_path(&["CMD".into(), "curl".into(), word.into()]);
+        // The host is what follows the '@'.
+        assert_eq!(test("http://localhost:1@evil.example/healthz"), None);
+        assert_eq!(test("http://localhost@evil.example/healthz"), None);
+        assert_eq!(test("http://localhost:x/healthz"), None);
+        // `https` with no port runs on 443, over TLS.
+        assert_eq!(
+            test("https://localhost/healthz"),
+            Some(("/healthz".into(), Some(443)))
+        );
+        assert_eq!(
+            test("https://localhost:8443/healthz"),
+            Some(("/healthz".into(), Some(8443)))
+        );
+        assert_eq!(
+            test("http://localhost/healthz"),
+            Some(("/healthz".into(), None))
+        );
     }
 
     #[test]
