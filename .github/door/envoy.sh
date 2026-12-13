@@ -2774,7 +2774,8 @@ else
   tries=1
   got=503
   while [[ "${got}" != 200 && $(($(now_ms) - t0)) -lt 40000 ]]; do
-    sleep "$(got_header retry-after)"
+    retry=$(got_header retry-after)
+    sleep "${retry:-2}"
     tries=$((tries + 1))
     got=$(curl -sk -o "${work}/body" -D "${work}/head" -w '%{http_code}' -H "Authorization: Bearer ${listed_pod}" \
       -H "Tenir-Session: slow-reads" "${door}/growth/release-helper/whoami")

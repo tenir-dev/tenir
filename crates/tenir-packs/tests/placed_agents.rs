@@ -329,10 +329,11 @@ fn the_driver_s_deployment_is_what_design_19_9_says() {
             .template
             .spec
             .unwrap()
-            .containers
+            .init_containers
+            .unwrap_or_default()
             .iter()
-            .any(|c| c.image.as_deref() == Some(KEEPER_IMAGE)),
-        "the key relay runs the same image"
+            .any(|c| c.name == "key-relay" && c.image.as_deref() == Some(KEEPER_IMAGE)),
+        "the key relay, a sidecar of the door's pod, runs the same image"
     );
     let env: BTreeMap<_, _> = container
         .env

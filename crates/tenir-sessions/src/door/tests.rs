@@ -609,6 +609,145 @@ async fn an_open_goes_on_after_envoy_gives_up_and_the_retry_finds_it() {
     assert_eq!(r.door.stats().opened, 1);
 }
 
+/// S47 d: with a slow Agent Substrate, the reads before an open, and the
+/// find of a session that exists but is not in memory (as after a change of
+/// the leading replica), outlast Envoy's deadline. They go on after Envoy
+/// gives up, and the retry finds the session in memory.
+#[tokio::test]
+async fn a_find_that_outlasts_envoy_goes_on_and_the_retry_finds_the_session() {
+    let r = rig().await;
+    // One session that exists and the server does not hold, as another
+    // replica opened it before a handover, and one that is new.
+    let there = serving("whoami", Claims::Pod(LISTED_POD), Some("there"));
+    let caller = caller_of(&there);
+    let file = notes();
+    let ask = Ask {
+        caller: &caller,
+        route: &Route::Serving,
+        session: Some("there"),
+        tenant: None,
+    };
+    r.driver.open_session(&file, &ask).await.unwrap();
+    let new = serving("whoami", Claims::Pod(LISTED_POD), Some("new"));
+    // Each read takes longer than Envoy waits: the two together twice as
+    // long.
+    r.fake.delay("GetActor", Duration::from_millis(400));
+    r.fake
+        .delay("GetActorEgressPolicy", Duration::from_millis(400));
+    for q in [there, new] {
+        let actor = r.actor_of(&q);
+        let mut asked = tonic::Request::new(q.clone());
+        asked.set_timeout(Duration::from_millis(200));
+        let gave_up = AuthorizationClient::new(r.channel().await)
+            .check(asked)
+            .await;
+        assert!(gave_up.is_err(), "{gave_up:?}");
+        // A retry while the work is under way waits on it, and is let in.
+        let retried = r.ask(q.clone()).await;
+        assert_eq!(target(&retried), Some(format!("growth/{actor}")));
+        assert!(r.door.knows(&actor), "the find did not keep the session");
+        r.fake.forget_calls();
+        let again = r.ask(q).await;
+        assert_eq!(target(&again), Some(format!("growth/{actor}")));
+        assert_eq!(r.fake.calls(), Vec::<String>::new(), "from memory");
+    }
+    assert_eq!(r.door.opening(), 0);
+}
+
+/// S47 d: Envoy gives up on every question while the find runs, as with a
+/// Substrate slower than the door's deadline on each try: the find still
+/// ends, once, and a later retry is let in from memory.
+#[tokio::test]
+async fn retries_that_envoy_gives_up_on_do_not_start_the_find_again() {
+    let r = rig().await;
+    r.fake.delay("GetActor", Duration::from_millis(500));
+    r.fake
+        .delay("GetActorEgressPolicy", Duration::from_millis(500));
+    let q = serving("whoami", Claims::Pod(LISTED_POD), Some("slow-reads"));
+    let actor = r.actor_of(&q);
+    for _ in 0..4 {
+        let mut asked = tonic::Request::new(q.clone());
+        asked.set_timeout(Duration::from_millis(150));
+        let gave_up = AuthorizationClient::new(r.channel().await)
+            .check(asked)
+            .await;
+        assert!(gave_up.is_err(), "{gave_up:?}");
+    }
+    for _ in 0..100 {
+        if r.door.knows(&actor) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(r.door.knows(&actor), "no try reached the open");
+    assert_eq!(r.fake.count("CreateActor"), 1);
+    let retry = r.ask(q).await;
+    assert_eq!(target(&retry), Some(format!("growth/{actor}")));
+}
+
+/// Agents of which the driver serves none: each is "not read yet" or gone,
+/// as the test sets it.
+struct Unserved(Missing);
+
+impl Agents for Unserved {
+    fn agent(&self, _agent: &Name) -> Option<Arc<DriverFile>> {
+        None
+    }
+
+    fn missing<'a>(
+        &'a self,
+        _agent: &'a Name,
+        _asked: Instant,
+    ) -> Pin<Box<dyn Future<Output = Missing> + Send + 'a>> {
+        Box::pin(std::future::ready(self.0.clone()))
+    }
+}
+
+/// S47 b: an agent the driver has not read is "try later" with a fixed
+/// sentence and the request's id, and only one it knows to be gone is 404.
+#[tokio::test]
+async fn an_agent_not_read_yet_is_503_with_retry_after_and_one_gone_404() {
+    let r = rig().await;
+    let q = with_id("s1", "req-7");
+    let not_read = Door::new(
+        r.driver.clone(),
+        Arc::new(Unserved(Missing::NotRead("its file cannot be read".into()))),
+    );
+    let Decision::Refused(refused) = not_read.decide(&q).await else {
+        panic!("allowed");
+    };
+    assert_eq!((refused.status, refused.retry_after), (503, Some(2)));
+    assert_eq!(
+        refused.body,
+        "growth's session driver has not read this agent's file: try again later; the driver's log has the cause under the request id req-7"
+    );
+    assert!(
+        !refused.body.contains("cannot be read"),
+        "the cause stays in the log"
+    );
+    let gone = Door::new(r.driver.clone(), Arc::new(Unserved(Missing::Gone)));
+    let Decision::Refused(refused) = gone.decide(&q).await else {
+        panic!("allowed");
+    };
+    assert_eq!((refused.status, refused.retry_after), (404, None));
+    assert!(
+        refused.body.contains("serves no agent notes"),
+        "{}",
+        refused.body
+    );
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+}
+
+/// The door's own 503 when the driver does not answer says the driver's
+/// `Retry-After` for a passing condition (S47 a): one number in two crates.
+#[test]
+fn the_door_s_retry_after_without_the_driver_is_the_driver_s_own() {
+    assert_eq!(
+        u64::from(tenir_packs::render::door::DRIVER_RETRY_AFTER_SECONDS),
+        RETRY_AFTER_SECONDS
+    );
+}
+
 #[tokio::test]
 async fn each_typed_refusal_has_its_status_and_no_target() {
     let mut full = notes_file();

@@ -40,11 +40,33 @@ spec:
         - info
         - --concurrency
         - "2"
+        - --drain-strategy
+        - immediate
         image: ghcr.io/acme/agents/envoy-dataplane:v1.0.1@sha256:6f59332e4e45da4b1600cf1f0c2104c595d875b661be86b4b8c5b16603ad8191
         lifecycle:
           preStop:
-            sleep:
-              seconds: 10
+            exec:
+              command:
+              - /bin/bash
+              - -c
+              - |
+                # The door's stop: Envoy drains, and the pod waits for the requests in flight.
+                ask() {
+                  local line
+                  exec 3<>/dev/tcp/127.0.0.1/8082 || return 1
+                  printf '%s %s HTTP/1.1\r\nhost: stop\r\nconnection: close\r\ncontent-length: 0\r\n\r\n' "$1" "$2" >&3
+                  while IFS= read -r line || [ -n "$line" ]; do
+                    line=${line%$'\r'}
+                    case "$line" in http.door.downstream_rq_active:*) echo "${line##*: }" ;; esac
+                  done <&3
+                  exec 3<&-
+                }
+                ask POST /drain >/dev/null
+                sleep 10
+                while [ "$SECONDS" -lt 315 ]; do
+                  [ "$(ask GET /active)" = 0 ] && exit 0
+                  sleep 1
+                done
         name: envoy
         ports:
         - containerPort: 8443
@@ -88,6 +110,7 @@ spec:
           readOnly: true
         - mountPath: /run/door/admin
           name: admin
+      initContainers:
       - args:
         - key-relay
         - --listen
@@ -107,10 +130,6 @@ spec:
         - --issuer
         - https://kubernetes.default.svc.cluster.local
         image: ghcr.io/tenir-dev/tenir:0.8.2
-        lifecycle:
-          preStop:
-            sleep:
-              seconds: 11
         name: key-relay
         resources:
           limits:
@@ -118,6 +137,7 @@ spec:
           requests:
             cpu: 10m
             memory: 32Mi
+        restartPolicy: Always
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -135,7 +155,7 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       serviceAccountName: door
-      terminationGracePeriodSeconds: 40
+      terminationGracePeriodSeconds: 330
       topologySpreadConstraints:
       - labelSelector:
           matchLabels:

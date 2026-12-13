@@ -27,8 +27,8 @@
 //!    puts in the check's context (`route`: `<team>/<agent>`, or
 //!    `<team>/<agent>/_candidate`), never from a header or the path. A route
 //!    of another team is refused (403); an agent this driver does not hold is
-//!    404, or 503 with `Retry-After` before the driver has read its agents
-//!    once. The candidate route's version is the path's segment after
+//!    404 only when the driver knows it does not exist, and otherwise 503
+//!    with `Retry-After` ([`Missing`], S47 b). The candidate route's version is the path's segment after
 //!    `_candidate/`, which the door's route requires; the agent's file must
 //!    hold it ([`Driver::admit`]).
 //! 3. **Who asks.** [`VerifiedCaller::from_door`], from the verified claims
@@ -55,9 +55,10 @@
 //!    session this server found whole, in this term of the lease, is
 //!    answered from memory with no call to Substrate. Any other is looked
 //!    for with [`Driver::find_session`], and kept when found whole; a
-//!    session that is not there is opened with [`Driver::open_session`], one
-//!    open at a time for one session, so that a caller's ten requests for a
-//!    new session make one actor.
+//!    session that is not there is opened with [`Driver::open_session`]. The
+//!    find and the open run as one task, one at a time for one session, so
+//!    that a caller's ten requests for a new session make one actor, and the
+//!    door's deadline drops neither ([`Door::find_or_open`]).
 //! 7. **A place to run** (design 6.4 step 3). A session that does not run
 //!    takes a place of the agent's `atOnce` when its request is let in, and
 //!    the router resumes it. With every place taken, the running session
@@ -79,7 +80,8 @@
 //! | Allowed | (the door passes it on) | | request: `ate-target-actor` |
 //! | Not acting | 503 | this replica does not lead | `Retry-After`, `content-type` |
 //! | Another team's route, no route, a path not under the route | 403 | why | `content-type` |
-//! | An agent the driver does not hold | 404 (503 and `Retry-After` before its first read) | why | `content-type` |
+//! | An agent no ConfigMap names, in a read begun at most [`READ_FRESH`] before the question | 404 | why | `content-type` |
+//! | An agent the driver serves no file of and that may exist: no read yet, a file not taken yet or that cannot be read, a read that failed or ran out of time | 503 | a fixed sentence ([`Sentence::NotRead`]) | `Retry-After`, `content-type` |
 //! | A caller refused: both keys, neither, no `sub`, not a subject, not listed, the candidate route | 403 ([`Answer::Refuse`]) | the rule | `content-type` |
 //! | No `Tenir-Session`, a header the agent does not take, a bad name | 400 ([`Answer::BadRequest`]) | why | `content-type` |
 //! | `DELETE …/_tenir/session`: the session ended | 204 | | |
@@ -102,13 +104,18 @@
 //!
 //! The door gives up on a question after its filter's timeout, 3 s
 //! (`DRIVER_ANSWER_TIMEOUT` in the door's render), and refuses the request
-//! 503 (`status_on_error`). An open that takes longer goes on: it runs in a
-//! task of its own, which the handler only waits for, so Envoy dropping the
-//! handler drops the wait and not the open. When the open ends the session
-//! is kept as found, so the caller's retry is answered from memory. So a
-//! caller of a new session that is slow to make sees one 503 and gets the
-//! session on its retry; the design tells callers of a new session to
-//! retry on 503 (section 6.5).
+//! 503 with `Retry-After` and a sentence of its own (`status_on_error` and
+//! the door's mapping of its local replies, S47 a). The find of a session
+//! this server does not hold in memory, and the open after it when the
+//! session is not there, run as one task of their own, which the handler
+//! only waits for ([`Door::find_or_open`], S47 d): Envoy dropping the
+//! handler drops the wait and not the reads or the open. When they end the
+//! session is kept as found, so the caller's retry is answered from memory,
+//! and a retry that comes while they run waits on the same task. So a
+//! caller of a session that is slow to find or to make, a new one or any
+//! one after a change of the leading replica, sees one 503 and gets the
+//! session on its retry; the design tells callers of a new session to retry
+//! on 503 (section 6.5).
 //!
 //! # What the server keeps in memory, and what bounds it
 //!
@@ -147,9 +154,11 @@
 //! Substrate once for every request it sends with a new session name, an
 //! agent at `sessions.max` or `atOnce` included (each then ends in 429 or
 //! 503). The sessions it can make are bounded by `atOnce` (S44). That is bounded
-//! by the caller's own request rate; the opens it starts are bounded by the sessions' count and the client's
-//! requests in flight to Substrate. Envoy gives up a question after its
-//! 3 s and drops the find with it.
+//! by the caller's own request rate; the finds and opens it starts are
+//! bounded by the sessions' count and the client's requests in flight to
+//! Substrate, one at a time for one session name. Envoy gives up a question
+//! after its 3 s; the find goes on, so the name's next request finds it
+//! done.
 //!
 //! # `atOnce` at run time
 //!
@@ -286,13 +295,43 @@ pub const IN_FLIGHT_MOST: usize = 100_000;
 /// is given up: the time its log line takes to arrive.
 pub const LOG_SLACK: Duration = Duration::from_secs(5);
 
+/// How recent a read of the team's agent ConfigMaps must be for the driver
+/// to answer that an agent it does not serve does not exist (S47 b): one
+/// that began at most this long before the question arrived. An older read
+/// is made again, at most one at a time, so a caller that asks for an agent
+/// that is gone costs at most about one list of the ConfigMaps a second.
+pub const READ_FRESH: Duration = Duration::from_secs(1);
+
+/// Why a driver serves no file of an agent the door asks about (S47 b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Missing {
+    /// The driver knows the agent does not exist: a read of the team's
+    /// agent ConfigMaps that began at most [`READ_FRESH`] before the
+    /// question arrived found none that names it, by its label or by its
+    /// file. 404.
+    Gone,
+    /// The agent may exist, and the driver has no file of it to serve from:
+    /// no read has ended since this replica started; a ConfigMap names the
+    /// agent and its file is not taken yet (a new agent before the next
+    /// pass, or a file that cannot be read after a restart, design 19.1); or
+    /// the driver could not read the ConfigMaps in time to tell. The words
+    /// are the cause, for the driver's log: 503 with `Retry-After` and a
+    /// fixed sentence ([`Sentence::NotRead`]).
+    NotRead(String),
+}
+
 /// The agents a driver serves, as the server asks for them.
 pub trait Agents: Send + Sync + 'static {
     /// The file `agent` is served from, if the driver holds one.
     fn agent(&self, agent: &Name) -> Option<Arc<DriverFile>>;
-    /// Whether the driver has read its agents once since it started: before
-    /// that, an agent it does not hold may be one it has not read yet.
-    fn read_once(&self) -> bool;
+    /// Why the driver serves no file of `agent`, for a question that
+    /// arrived at `asked`. It may read the team's agent ConfigMaps; the
+    /// server bounds its wait.
+    fn missing<'a>(
+        &'a self,
+        agent: &'a Name,
+        asked: Instant,
+    ) -> Pin<Box<dyn Future<Output = Missing> + Send + 'a>>;
 }
 
 /// A fixed set of agents, for a harness and the tests.
@@ -315,8 +354,13 @@ impl Agents for Fixed {
         self.0.get(agent).cloned()
     }
 
-    fn read_once(&self) -> bool {
-        true
+    /// A fixed set names every agent there is.
+    fn missing<'a>(
+        &'a self,
+        _agent: &'a Name,
+        _asked: Instant,
+    ) -> Pin<Box<dyn Future<Output = Missing> + Send + 'a>> {
+        Box::pin(std::future::ready(Missing::Gone))
     }
 }
 
@@ -579,6 +623,10 @@ pub enum Sentence {
     Fault,
     /// A passing condition: 503 with `Retry-After`.
     Later,
+    /// An agent whose file the driver has not read, or cannot take yet,
+    /// and which may exist ([`Missing::NotRead`], S47 b): 503 with
+    /// `Retry-After`.
+    NotRead,
     /// A version that cannot be used: 503 without `Retry-After`; its owner
     /// reads why in the agent's `VersionUnusable` Event.
     VersionUnusable,
@@ -609,6 +657,9 @@ impl Sentence {
             Sentence::Later => {
                 format!("{team}'s session driver cannot answer now: try again later{id}")
             }
+            Sentence::NotRead => format!(
+                "{team}'s session driver has not read this agent's file: try again later{id}"
+            ),
             Sentence::VersionUnusable => format!(
                 "the version this agent gives new sessions cannot be used now, and its owner sees why in the agent's events{id}"
             ),
@@ -658,7 +709,7 @@ impl Refused {
     fn fixed(kind: Sentence, cause: String) -> Self {
         let (status, retry_after) = match kind {
             Sentence::Fault => (500, None),
-            Sentence::Later => (503, Some(RETRY_AFTER_SECONDS)),
+            Sentence::Later | Sentence::NotRead => (503, Some(RETRY_AFTER_SECONDS)),
             Sentence::VersionUnusable | Sentence::Crashed => (503, None),
             Sentence::NoSession => (404, None),
             Sentence::SharedTenant => (403, None),
@@ -1125,7 +1176,8 @@ impl<L: Lease> Door<L> {
     }
 
     async fn decision(&self, request: &envoy::CheckRequest) -> Result<String, Refused> {
-        let deadline = Instant::now() + WAIT_MOST;
+        let asked = Instant::now();
+        let deadline = asked + WAIT_MOST;
         let team = self.driver().atespace().to_owned();
         let not_acting = || {
             Refused::later(format!(
@@ -1149,15 +1201,28 @@ impl<L: Lease> Door<L> {
         let context = attributes.map_or(&empty, |a| &a.context_extensions);
         let question = self.read_route(http, context)?;
         let Some(file) = self.inner.agents.agent(&question.agent) else {
-            return Err(if self.inner.agents.read_once() {
-                Refused::new(
+            // 404 only for an agent the driver knows not to exist; "try
+            // later" for one it may not have read yet (S47 b).
+            let missing = tokio::time::timeout_at(
+                deadline,
+                self.inner.agents.missing(&question.agent, asked),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Missing::NotRead(format!(
+                    "the read of the agents' ConfigMaps took longer than {} s",
+                    WAIT_MOST.as_secs()
+                ))
+            });
+            return Err(match missing {
+                Missing::Gone => Refused::new(
                     404,
                     format!("{team}'s session driver serves no agent {}", question.agent),
-                )
-            } else {
-                Refused::later(format!(
-                    "{team}'s session driver has not read its agents yet: try again"
-                ))
+                ),
+                Missing::NotRead(cause) => Refused::fixed(
+                    Sentence::NotRead,
+                    format!("agent {}: {cause}", question.agent),
+                ),
             });
         };
         // Who asks: the door's verified claims, and nothing else.
@@ -1187,22 +1252,8 @@ impl<L: Lease> Door<L> {
         if lock(&self.inner.known).holds(term, &actor) {
             bump(&self.inner.counters.from_memory);
         } else {
-            match self.driver().find_session(&file, &ask).await? {
-                Some(whole) if whole.actor.state() == ate::ActorState::Crashed => {
-                    lock(&self.inner.flight).life.crash(&actor, Instant::now());
-                    return Err(Refused::fixed(
-                        Sentence::Crashed,
-                        format!("session {actor} is crashed"),
-                    ));
-                }
-                Some(_whole) => {
-                    lock(&self.inner.known).keep(term, &actor, Instant::now());
-                }
-                None => {
-                    self.open(&file, &caller, &question.route, &ask, &actor, term)
-                        .await?
-                }
-            }
+            self.find_or_open(&file, &caller, &question.route, &ask, &actor, term)
+                .await?;
         }
         // Anything above may have waited: a replica that stopped acting
         // meanwhile refuses.
@@ -1215,10 +1266,22 @@ impl<L: Lease> Door<L> {
         Ok(actor)
     }
 
-    /// Opens the session `actor`, one open at a time for one session, in a
-    /// task of its own, so that Envoy giving up on the question does not stop
-    /// the open (the module's "Envoy's deadline").
-    async fn open(
+    /// Finds the session `actor`, and opens it when it is not there, as one
+    /// task of its own, one at a time for one session (S47 d). Envoy giving up
+    /// on the question drops the handler's wait and not the task: the reads
+    /// of the find, `GetActor` and `GetActorEgressPolicy`, and the open after
+    /// them go on, and the session is kept as found when they end. So a
+    /// caller's retry finds the session in memory, or waits on the same
+    /// task's lock while the work is under way and then finds it there,
+    /// however slow Agent Substrate is: no retry starts the find again from
+    /// nothing while one runs.
+    ///
+    /// What holds the bounds is where it was: `sessions.max` is checked by
+    /// the open under the agent's lock, a full agent is refused from memory
+    /// before that lock by the find ([`Driver::find_session`]), and a place
+    /// to run is given after this, by [`Door::place`], under the server's
+    /// one lock. The task's lock is the session's own, not the agent's.
+    async fn find_or_open(
         &self,
         file: &Arc<DriverFile>,
         caller: &VerifiedCaller,
@@ -1239,7 +1302,7 @@ impl<L: Lease> Door<L> {
         let tenant = ask.tenant.map(str::to_owned);
         let actor = actor.to_owned();
         let task = tokio::spawn(async move {
-            let opened = {
+            let done = {
                 let _held = gate.lock().await;
                 if lock(&door.inner.known).holds(term, &actor) {
                     Ok(())
@@ -1250,14 +1313,7 @@ impl<L: Lease> Door<L> {
                         session: session.as_deref(),
                         tenant: tenant.as_deref(),
                     };
-                    match door.driver().open_session(&file, &ask).await {
-                        Ok(_) => {
-                            bump(&door.inner.counters.opened);
-                            lock(&door.inner.known).keep(term, &actor, Instant::now());
-                            Ok(())
-                        }
-                        Err(e) => Err(Refused::from(e)),
-                    }
+                    door.find_else_open(&file, &ask, &actor, term).await
                 }
             };
             // The lock goes once nobody else holds or waits for it: the
@@ -1270,14 +1326,45 @@ impl<L: Lease> Door<L> {
             {
                 opening.remove(&actor);
             }
-            opened
+            done
         });
         match task.await {
             Ok(opened) => opened,
             Err(e) => Err(Refused::fixed(
                 Sentence::Fault,
-                format!("opening the session failed: {e}"),
+                format!("finding or opening the session failed: {e}"),
             )),
+        }
+    }
+
+    /// The work of [`Door::find_or_open`], with the session's lock held: a
+    /// session Substrate holds whole is kept, a crashed one refused, and one
+    /// that is not there opened.
+    async fn find_else_open(
+        &self,
+        file: &DriverFile,
+        ask: &Ask<'_>,
+        actor: &str,
+        term: u64,
+    ) -> Result<(), Refused> {
+        match self.driver().find_session(file, ask).await? {
+            Some(whole) if whole.actor.state() == ate::ActorState::Crashed => {
+                lock(&self.inner.flight).life.crash(actor, Instant::now());
+                Err(Refused::fixed(
+                    Sentence::Crashed,
+                    format!("session {actor} is crashed"),
+                ))
+            }
+            Some(_whole) => {
+                lock(&self.inner.known).keep(term, actor, Instant::now());
+                Ok(())
+            }
+            None => {
+                self.driver().open_session(file, ask).await?;
+                bump(&self.inner.counters.opened);
+                lock(&self.inner.known).keep(term, actor, Instant::now());
+                Ok(())
+            }
         }
     }
 

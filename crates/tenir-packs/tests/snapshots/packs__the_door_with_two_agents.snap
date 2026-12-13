@@ -1,6 +1,5 @@
 ---
 source: crates/tenir-packs/tests/packs.rs
-assertion_line: 721
 expression: text
 ---
 === platform/lab/system/door/config.yaml
@@ -125,7 +124,7 @@ data:
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       connect_timeout: 2s
       load_assignment:
-        cluster_name: routes-e869361f31cd4fa4f149dbda0fd2febe86e2399250e0cfe5cbb002f0620fd00d
+        cluster_name: routes-41f57fc96696cd7eaacffb8135ed7cefc482f2a6c269ec9fbae2f97fcebd2e5b
         endpoints:
         - lb_endpoints:
           - endpoint:
@@ -133,7 +132,7 @@ data:
                 socket_address:
                   address: "127.0.0.1"
                   port_value: 8081
-      name: routes-e869361f31cd4fa4f149dbda0fd2febe86e2399250e0cfe5cbb002f0620fd00d
+      name: routes-41f57fc96696cd7eaacffb8135ed7cefc482f2a6c269ec9fbae2f97fcebd2e5b
       type: STATIC
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       cluster_type:
@@ -391,7 +390,7 @@ data:
           - name: envoy.filters.http.upstream_codec
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.upstream_codec.v3.UpstreamCodec
-    version_info: e869361f31cd4fa4f149dbda0fd2febe86e2399250e0cfe5cbb002f0620fd00d
+    version_info: 41f57fc96696cd7eaacffb8135ed7cefc482f2a6c269ec9fbae2f97fcebd2e5b
   lds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.listener.v3.Listener
@@ -721,6 +720,32 @@ data:
                     key: tenir-door-foreign
                     value: "1"
                 status_code: 403
+              - body_format_override:
+                  content_type: text/plain; charset=utf-8
+                  text_format_source:
+                    inline_string: |
+                      this agent's session driver did not answer the door: try again later; this request's id is %REQ(X-REQUEST-ID)%
+                filter:
+                  and_filter:
+                    filters:
+                    - response_flag_filter:
+                        flags:
+                        - UAEX
+                    - extension_filter:
+                        name: envoy.access_loggers.extension_filters.cel
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.access_loggers.filters.cel.v3.ExpressionFilter
+                          expression: response.code_details == 'ext_authz_error'
+                headers_to_add:
+                - append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                  header:
+                    key: tenir-door-refusal
+                    value: no-driver
+                - append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                  header:
+                    key: retry-after
+                    value: "2"
+                status_code: 503
               - filter:
                   response_flag_filter:
                     flags:
@@ -779,6 +804,7 @@ data:
         transport_socket_connect_timeout: 5s
       name: door
       per_connection_buffer_limit_bytes: 32768
+      traffic_direction: INBOUND
     - "@type": type.googleapis.com/envoy.config.listener.v3.Listener
       address:
         socket_address:
@@ -838,7 +864,7 @@ data:
                     append_action: OVERWRITE_IF_EXISTS_OR_ADD
                     header:
                       key: tenir-door-status
-                      value: e869361f31cd4fa4f149dbda0fd2febe86e2399250e0cfe5cbb002f0620fd00d
+                      value: 41f57fc96696cd7eaacffb8135ed7cefc482f2a6c269ec9fbae2f97fcebd2e5b
             http_filters:
             - name: envoy.filters.http.router
               typed_config:
@@ -855,7 +881,64 @@ data:
             stat_prefix: status
       ignore_global_conn_limit: true
       name: status
-    version_info: e869361f31cd4fa4f149dbda0fd2febe86e2399250e0cfe5cbb002f0620fd00d
+    - "@type": type.googleapis.com/envoy.config.listener.v3.Listener
+      address:
+        socket_address:
+          address: "127.0.0.1"
+          port_value: 8082
+      bypass_overload_manager: true
+      filter_chains:
+      - filters:
+        - name: envoy.filters.network.http_connection_manager
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+            codec_type: HTTP1
+            http_filters:
+            - name: envoy.filters.http.router
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                suppress_envoy_headers: true
+            route_config:
+              name: stop
+              virtual_hosts:
+              - domains:
+                - "*"
+                name: stop
+                routes:
+                - match:
+                    headers:
+                    - name: ":path"
+                      string_match:
+                        exact: /drain
+                    - name: ":method"
+                      string_match:
+                        exact: POST
+                    path: /drain
+                  route:
+                    cluster: admin
+                    prefix_rewrite: /drain_listeners?graceful&inboundonly
+                    timeout: 5s
+                - match:
+                    headers:
+                    - name: ":path"
+                      string_match:
+                        exact: /active
+                    - name: ":method"
+                      string_match:
+                        exact: GET
+                    path: /active
+                  route:
+                    cluster: admin
+                    prefix_rewrite: /stats?filter=http.door.downstream_rq_active
+                    timeout: 5s
+                - direct_response:
+                    status: 404
+                  match:
+                    prefix: /
+            stat_prefix: stop
+      ignore_global_conn_limit: true
+      name: stop
+    version_info: 41f57fc96696cd7eaacffb8135ed7cefc482f2a6c269ec9fbae2f97fcebd2e5b
   rds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
@@ -873,10 +956,10 @@ data:
             headers:
             - name: tenir-door-status
               string_match:
-                exact: e869361f31cd4fa4f149dbda0fd2febe86e2399250e0cfe5cbb002f0620fd00d
-            path: /routes/e869361f31cd4fa4f149dbda0fd2febe86e2399250e0cfe5cbb002f0620fd00d
+                exact: 41f57fc96696cd7eaacffb8135ed7cefc482f2a6c269ec9fbae2f97fcebd2e5b
+            path: /routes/41f57fc96696cd7eaacffb8135ed7cefc482f2a6c269ec9fbae2f97fcebd2e5b
           route:
-            cluster: routes-e869361f31cd4fa4f149dbda0fd2febe86e2399250e0cfe5cbb002f0620fd00d
+            cluster: routes-41f57fc96696cd7eaacffb8135ed7cefc482f2a6c269ec9fbae2f97fcebd2e5b
             prefix_rewrite: /ready
             timeout: 5s
           typed_per_filter_config:
@@ -1270,9 +1353,9 @@ data:
           typed_per_filter_config:
             hold_to_team:
               "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
-    version_info: e869361f31cd4fa4f149dbda0fd2febe86e2399250e0cfe5cbb002f0620fd00d
+    version_info: 41f57fc96696cd7eaacffb8135ed7cefc482f2a6c269ec9fbae2f97fcebd2e5b
   routes-version: |
-    e869361f31cd4fa4f149dbda0fd2febe86e2399250e0cfe5cbb002f0620fd00d
+    41f57fc96696cd7eaacffb8135ed7cefc482f2a6c269ec9fbae2f97fcebd2e5b
   sds-client.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
@@ -1347,11 +1430,33 @@ spec:
         - info
         - --concurrency
         - "2"
+        - --drain-strategy
+        - immediate
         image: ghcr.io/agent-substrate/substrate/envoy-dataplane:v1.0.1@sha256:6f59332e4e45da4b1600cf1f0c2104c595d875b661be86b4b8c5b16603ad8191
         lifecycle:
           preStop:
-            sleep:
-              seconds: 10
+            exec:
+              command:
+              - /bin/bash
+              - -c
+              - |
+                # The door's stop: Envoy drains, and the pod waits for the requests in flight.
+                ask() {
+                  local line
+                  exec 3<>/dev/tcp/127.0.0.1/8082 || return 1
+                  printf '%s %s HTTP/1.1\r\nhost: stop\r\nconnection: close\r\ncontent-length: 0\r\n\r\n' "$1" "$2" >&3
+                  while IFS= read -r line || [ -n "$line" ]; do
+                    line=${line%$'\r'}
+                    case "$line" in http.door.downstream_rq_active:*) echo "${line##*: }" ;; esac
+                  done <&3
+                  exec 3<&-
+                }
+                ask POST /drain >/dev/null
+                sleep 10
+                while [ "$SECONDS" -lt 315 ]; do
+                  [ "$(ask GET /active)" = 0 ] && exit 0
+                  sleep 1
+                done
         name: envoy
         ports:
         - containerPort: 8443
@@ -1395,6 +1500,7 @@ spec:
           readOnly: true
         - mountPath: /run/door/admin
           name: admin
+      initContainers:
       - args:
         - key-relay
         - --listen
@@ -1414,10 +1520,6 @@ spec:
         - --issuer
         - https://kubernetes.default.svc.cluster.local
         image: ghcr.io/tenir-dev/tenir:0.8.2
-        lifecycle:
-          preStop:
-            sleep:
-              seconds: 11
         name: key-relay
         resources:
           limits:
@@ -1425,6 +1527,7 @@ spec:
           requests:
             cpu: 10m
             memory: 32Mi
+        restartPolicy: Always
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -1442,7 +1545,7 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       serviceAccountName: door
-      terminationGracePeriodSeconds: 40
+      terminationGracePeriodSeconds: 330
       topologySpreadConstraints:
       - labelSelector:
           matchLabels:

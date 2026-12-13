@@ -31,8 +31,9 @@
 //!   stand-in takes 2.6 s, longer than the server waits for a suspend
 //!   (`WAIT_MOST`, 2 s) and shorter than the door's 3 s. While it holds
 //!   `unread`, the agent is one the driver serves no file of and a
-//!   ConfigMap names, as after a restart with a file it cannot read; while
-//!   it holds `gone`, one that no ConfigMap names. While it holds `slow-reads`, every
+//!   ConfigMap names, as after a restart with a file it cannot read
+//!   ([`Missing::NotRead`]); while it holds `gone`, one that no ConfigMap
+//!   names ([`Missing::Gone`]). While it holds `slow-reads`, every
 //!   `GetActor` of the stand-in takes 3.5 s and every
 //!   `GetActorEgressPolicy` 1 s: the find of a session the server does not
 //!   hold outlasts the door's 3 s alone.
@@ -46,7 +47,9 @@
 //! router would.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -54,7 +57,7 @@ use std::time::Duration;
 use tenir_record::Name;
 use tenir_record::agent::{AgentFile, DriverFile};
 use tenir_sessions::door::tls::{Tls, TlsFiles};
-use tenir_sessions::door::{Agents, Door, SWEEP_EVERY};
+use tenir_sessions::door::{Agents, Door, Missing, SWEEP_EVERY};
 use tenir_sessions::leader::memory::Memory;
 use tenir_sessions::{Driver, Leadership, Timing};
 use tenir_substrate::control::{ActorExt, Config, Control, Limits, Retry, ate};
@@ -81,8 +84,17 @@ impl Agents for Switched {
         }
     }
 
-    fn read_once(&self) -> bool {
-        true
+    fn missing<'a>(
+        &'a self,
+        _agent: &'a Name,
+        _asked: tokio::time::Instant,
+    ) -> Pin<Box<dyn Future<Output = Missing> + Send + 'a>> {
+        let missing = if self.said() == "unread" {
+            Missing::NotRead("a ConfigMap names this agent, as the switch says".to_owned())
+        } else {
+            Missing::Gone
+        };
+        Box::pin(std::future::ready(missing))
     }
 }
 

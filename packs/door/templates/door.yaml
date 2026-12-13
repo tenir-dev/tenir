@@ -40,10 +40,10 @@ spec:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
-      # The new pod serves before the old one goes, and a request in flight
-      # has a moment to finish: Envoy does not drain a stream that outlasts
-      # the grace period.
-      terminationGracePeriodSeconds: 40
+      # A stopping pod drains and waits for its requests in flight, at most
+      # 315 s, then Envoy gets SIGTERM; the grace period is that wait and 15 s
+      # for Envoy and then the key relay to exit (door.rs, STOP_GRACE_SECONDS).
+      terminationGracePeriodSeconds: {{ door.stopGrace }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -51,6 +51,35 @@ spec:
           labelSelector:
             matchLabels:
               app.kubernetes.io/name: door
+      # The key relay: Tenir's image, the one the keeper's own Deployment
+      # runs, which reads the API server's signing keys with this pod's
+      # account and serves them to Envoy on the pod's loopback address, and
+      # does nothing else. It sees no request, and holds no certificate: the
+      # door's identity towards the router is mounted into Envoy alone. Its
+      # image and arguments come from crates/tenir-packs/src/render/door.rs
+      # (tenir_image, KEY_RELAY). It has no readiness probe: the door is
+      # ready while Envoy serves, and Envoy holds the keys it last fetched.
+      # It is a sidecar (an init container that restarts always), so it
+      # starts before Envoy and the kubelet stops it only after Envoy has
+      # exited: Envoy can fetch keys for as long as it serves, through the
+      # whole of its stop (design 19.4).
+      initContainers:
+        - name: key-relay
+          image: {{ door.relayImage }}
+          args: {{ door.relay | tojson }}
+          restartPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 64Mi }
+          volumeMounts:
+            - { name: api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
       containers:
         - name: envoy
           image: {{ images.envoy }}
@@ -58,7 +87,10 @@ spec:
           # team's handshakes and requests do not share one core, and pinned
           # so that the door's connections to the router and its memory do
           # not follow the node's cores (door.rs, WORKERS).
-          command: [/usr/local/bin/envoy, -c, /etc/door/bootstrap.yaml, --log-level, info, --concurrency, "2"]
+          # A drain tells every caller's connection at once to move to the
+          # other pod (Connection: close, GOAWAY), not a share that grows
+          # over the drain time: the pod's stop below starts it.
+          command: [/usr/local/bin/envoy, -c, /etc/door/bootstrap.yaml, --log-level, info, --concurrency, "2", --drain-strategy, immediate]
           securityContext:
             allowPrivilegeEscalation: false
             runAsNonRoot: true
@@ -79,10 +111,16 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 5
             failureThreshold: 3
+          # The pod's stop (S47 c, door.rs, stop_command): Envoy drains the
+          # agents' listener, so callers move to the other pod, and the
+          # kubelet sends SIGTERM once no agent's request is in flight, after
+          # 10 s at least and 315 s at most. A request that reached the pod
+          # in its first 10 s and is answered within its agent's answer time,
+          # 5 minutes at most, finishes; one still in flight at 315 s is cut.
           lifecycle:
             preStop:
-              sleep:
-                seconds: 10
+              exec:
+                command: {{ door.stop | tojson }}
           resources:
             requests: { cpu: 100m, memory: 128Mi }
             limits: { memory: 512Mi }
@@ -93,37 +131,6 @@ spec:
             - { name: servicedns-ca, mountPath: /run/door/servicedns-ca, readOnly: true }
             # Envoy's admin socket, in a volume that no other container mounts.
             - { name: admin, mountPath: /run/door/admin }
-        # The key relay: Tenir's image, the one the keeper's own Deployment
-        # runs, which reads the API server's signing keys with this pod's
-        # account and serves them to Envoy on the pod's loopback address, and
-        # does nothing else. It sees no request, and holds no certificate: the
-        # door's identity towards the router is mounted into Envoy alone. Its
-        # image and arguments come from crates/tenir-packs/src/render/door.rs
-        # (tenir_image, KEY_RELAY). It has no readiness probe: the door is
-        # ready while Envoy serves, and Envoy holds the keys it last fetched.
-        # It stops after Envoy does: it waits a second longer than Envoy's
-        # container before it ends, so that Envoy can fetch keys for as long
-        # as it serves (design 19.4). The wait is the kubelet's own sleep:
-        # the image has no shell.
-        - name: key-relay
-          image: {{ door.relayImage }}
-          args: {{ door.relay | tojson }}
-          lifecycle:
-            preStop:
-              sleep:
-                seconds: 11
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            runAsNonRoot: true
-            runAsUser: 10001
-            capabilities:
-              drop: [ALL]
-          resources:
-            requests: { cpu: 10m, memory: 32Mi }
-            limits: { memory: 64Mi }
-          volumeMounts:
-            - { name: api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
       volumes:
         - name: config
           configMap:

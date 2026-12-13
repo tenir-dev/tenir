@@ -47,11 +47,27 @@
 //!    once it has had no request for `expireAfter`: it is gone from Agent
 //!    Substrate between 5 s before and 30 s after `expireAfter` from the
 //!    answer to its last request, by the scenario's clock.
+//! 6. A change of the leading session driver (design 19.9, register S47 a
+//!    and b): the second caller ends its sessions, caller-a writes a note
+//!    in a new session, and the pod that holds the driver's lease is
+//!    deleted. Until the other replica leads, every answer to caller-a's
+//!    reads of that session is 503 with `Retry-After` and a sentence (the
+//!    door's own when no replica serves, `tenir-door-refusal: no-driver`,
+//!    or the driver's when a question reaches a replica that does not
+//!    lead), never a bare 503 and never a 404; each read waits the
+//!    `Retry-After` it was given. Then the session answers with its note,
+//!    within 30 s of the delete: a replica that stops hands the lease back
+//!    and the other takes it at its next look, a second or two, and the
+//!    door uses it within 2 s of its first `SERVING`; a leader that crashed
+//!    would leave up to 15 s. The step prints how long it took, and the
+//!    lease's holder before and after. It is the first change of the
+//!    leading driver on a real Agent Substrate.
 //!
 //! What it adds to the job: about 4 minutes, mostly waiting: up to
 //! `suspendAfter` and a margin for the idle suspend, and `expireAfter` for
 //! the expiry; up to `expireAfter` more when a session of agent-first's
-//! cannot be ended by its caller.
+//! cannot be ended by its caller; a few seconds for the change of leader,
+//! 30 s at most.
 //!
 //! A call that the driver answers 503 with `Retry-After` (a place being
 //! made, a suspend under way) is tried again after the wait it asks, five
@@ -63,7 +79,7 @@ use anyhow::{Context, ensure};
 use tenir_record::agent::AgentFile;
 use tenir_substrate::control::{ActorExt, ate};
 
-use super::{AGENT, CALLERS, Caller, Calls, RUNS, SESSION, TEAM, Trace, notes_of};
+use super::{AGENT, CALLERS, Caller, Calls, LEASE, RUNS, SESSION, TEAM, Trace, notes_of};
 use crate::cluster::Cluster;
 use crate::substrate::Api;
 
@@ -724,9 +740,167 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         gone.as_secs_f64(),
         expire_after.as_secs()
     );
+    // 6. A change of the leading driver while a session exists.
+    leader_change(cluster, trace, &mut calls, &a, &b, &base, max)?;
     trace.say(format!(
         "agent-sessions took {:.0} s",
         began.elapsed().as_secs_f64()
     ));
+    Ok(())
+}
+
+/// How long the session may take to answer again after the leading
+/// driver's pod is deleted: a stop hands the lease back and the other
+/// replica takes it within a second or two, a crash leaves up to the
+/// lease's 15 s, and the door uses a new leader within 2 s of its first
+/// `SERVING` (design 19.9); the rest is the caller's own waits and
+/// `kubectl exec`.
+const LEADER_CHANGE_WITHIN: Duration = Duration::from_secs(30);
+
+/// The holder of the driver's lease, as the API server has it.
+fn lease_holder(cluster: &Cluster) -> anyhow::Result<String> {
+    Ok(cluster
+        .kubectl(&[
+            "-n",
+            RUNS,
+            "get",
+            "lease",
+            LEASE,
+            "-o",
+            "jsonpath={.spec.holderIdentity}",
+        ])?
+        .trim()
+        .to_owned())
+}
+
+/// Step 6: the leading driver's pod is deleted while caller-a's session
+/// `lead-1` exists. Every answer until the session answers again is 503
+/// with `Retry-After` and a sentence; then the session reads its note.
+fn leader_change(
+    cluster: &Cluster,
+    trace: &Trace,
+    calls: &mut Calls<'_>,
+    a: &Caller<'_>,
+    b: &Caller<'_>,
+    base: &str,
+    max: usize,
+) -> anyhow::Result<()> {
+    // The second caller's sessions of step 2 hold places of sessions.max:
+    // it ends them, so that lead-1 opens.
+    for n in 1..=max {
+        let session = format!("max-{n}");
+        let (ended, _) = patiently(
+            calls,
+            &session,
+            &format!("{} ends session {session}", b.pod),
+            b,
+            "DELETE",
+            &format!("{base}/_tenir/session"),
+            None,
+        )?;
+        ensure!(
+            matches!(ended.status, 204 | 404),
+            "{}'s end of {session}: {} {}",
+            b.pod,
+            ended.status,
+            ended.body
+        );
+    }
+    let note = "a note kept across a change of the leading driver";
+    let (wrote, _) = patiently(
+        calls,
+        "lead-1",
+        "caller-a writes a note in session lead-1",
+        a,
+        "POST",
+        &format!("{base}/notes"),
+        Some(note),
+    )?;
+    ensure!(
+        wrote.status == 201,
+        "caller-a's note in lead-1: {} {}",
+        wrote.status,
+        wrote.body
+    );
+    let holder = lease_holder(cluster)?;
+    ensure!(
+        !holder.is_empty(),
+        "the driver's lease {LEASE} has no holder"
+    );
+    cluster.kubectl(&["-n", RUNS, "delete", "pod", &holder, "--wait=false"])?;
+    let deleted = Instant::now();
+    trace.say(format!(
+        "LEADER: deleted the pod {holder}, which held the lease {LEASE}"
+    ));
+    let mut waits = Vec::new();
+    let answered = loop {
+        let (got, _) = calls.make_in(
+            "lead-1",
+            "caller-a reads lead-1 while the leading driver changes",
+            a,
+            "GET",
+            &format!("{base}/notes"),
+            None,
+            true,
+        )?;
+        let at = deleted.elapsed();
+        if got.status == 200 {
+            break got;
+        }
+        let wait = retry_after(&got.headers);
+        let door = got.headers.lines().any(|l| {
+            l.to_ascii_lowercase()
+                .starts_with("tenir-door-refusal: no-driver")
+        });
+        ensure!(
+            got.status == 503 && wait.is_some() && !got.body.trim().is_empty(),
+            "while the leading driver changed, caller-a's read of lead-1 answered {} with {} and the body {:?} at {:.1} s: only 503 with Retry-After and a sentence is right",
+            got.status,
+            if wait.is_some() {
+                "Retry-After"
+            } else {
+                "no Retry-After"
+            },
+            got.body,
+            at.as_secs_f64()
+        );
+        waits.push(format!(
+            "{:.1} s: 503, Retry-After {}, {}: {}",
+            at.as_secs_f64(),
+            wait.unwrap_or_default(),
+            if door { "the door's" } else { "the driver's" },
+            got.body.trim()
+        ));
+        ensure!(
+            at < LEADER_CHANGE_WITHIN,
+            "lead-1 did not answer within {} s of the delete of {holder}: {waits:#?}",
+            LEADER_CHANGE_WITHIN.as_secs()
+        );
+        std::thread::sleep(Duration::from_secs(wait.unwrap_or(1).min(5)));
+    };
+    let took = deleted.elapsed();
+    ensure!(
+        notes_of(&answered.body)? == [note],
+        "after the change of leader, lead-1 read {:?}",
+        answered.body
+    );
+    let after = lease_holder(cluster)?;
+    let line = format!(
+        "the session answered with its note {:.1} s after the delete of the leading driver's pod {holder} (at most {} s); the lease is held by {after}; before that, {} answer(s), each 503 with Retry-After and a sentence: {}",
+        took.as_secs_f64(),
+        LEADER_CHANGE_WITHIN.as_secs(),
+        waits.len(),
+        if waits.is_empty() {
+            "none".to_owned()
+        } else {
+            waits.join("; ")
+        }
+    );
+    trace.say(format!("LEADER: {line}"));
+    notice("agent-sessions change of leader", &line);
+    ensure!(
+        after != holder,
+        "the lease is still held by the deleted pod {holder}"
+    );
     Ok(())
 }
