@@ -2794,6 +2794,8 @@ else
     saves=$(real_state '.suspend_actor')
     echo "save $1" >"${work}/switch-growth"
     wait_state ".suspend_actor > ${saves}" 5 || fail "real driver: $2: no save of $1"
+    # The harness acts on a new content of the switch alone.
+    echo normal >"${work}/switch-growth"
     sleep 2.5
   }
   # Asks the switch `$1 $2`, once.
@@ -2931,6 +2933,14 @@ else
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: moving" "${door}/growth/release-helper/whoami"
   wait_state ".placed[\"${moving}\"][1] == \"w2\"" 5 ||
     fail "real driver: drain: ${moving} resumed on '$(real_state ".placed[\"${moving}\"][1]")', not w2"
+  # The cases above leave their sessions taking places of atOnce; their
+  # callers end them, so that the cases below start with places free.
+  for name in never-saved crash-me dead late during third moving; do
+    code=$(curl -sk -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer ${listed_pod}" \
+      -H "Tenir-Session: ${name}" "${door}/growth/release-helper/_tenir/session")
+    echo "real driver: faults: helpdesk ends session ${name}: ${code}"
+    [[ "${code}" == 204 || "${code}" == 404 ]] || fail "real driver: faults: the end of session ${name} got ${code}"
+  done
 
   echo "-- real driver: an agent whose file the driver has not read is try later, and one it knows gone is 404 (S47 b)"
   # The switch makes release-helper an agent the driver serves no file of:

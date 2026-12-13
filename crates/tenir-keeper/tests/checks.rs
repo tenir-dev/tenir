@@ -642,7 +642,7 @@ async fn a_worker_that_holds_sigterm_back_passes_the_drain_hook_check() {
     assert!(found.evidence.contains("150 s"), "{}", found.evidence);
     // A longer hold is more than was asked for.
     assert_eq!(
-        drain_hook(&[("worker", 45)]).await.result,
+        drain_hook(&[("worker", 180)]).await.result,
         CheckResult::Passed
     );
 }

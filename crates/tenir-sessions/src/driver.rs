@@ -1999,7 +1999,7 @@ impl<L: Lease> Driver<L> {
     /// path in the driver that reverts.
     ///
     /// A suspend and a revert of one session never run at once: each holds
-    /// the session's lock ([`Driver::act_on`]), and a suspend is marked
+    /// the session's lock (`Driver::act_on`), and a suspend is marked
     /// before it waits for it, so a revert that waited for a suspend finds
     /// it (register S40 d).
     ///

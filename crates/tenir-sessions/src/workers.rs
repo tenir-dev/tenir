@@ -75,7 +75,7 @@ impl Workers for Pods {
 pub fn draining_of(pod: &Pod) -> Option<Draining> {
     let meta = &pod.metadata;
     let deletion = meta.deletion_timestamp.as_ref()?;
-    let at = SystemTime::try_from(deletion.0).ok();
+    let at = Some(SystemTime::from(deletion.0));
     let grace = meta
         .deletion_grace_period_seconds
         .and_then(|s| u64::try_from(s).ok())
