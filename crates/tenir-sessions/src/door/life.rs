@@ -85,11 +85,14 @@ pub(super) struct Restored {
 }
 
 /// A session on a worker Agent Substrate drains (design section 7).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct Draining {
     /// When its suspend is due whatever is in flight: 2 minutes after the
     /// worker was marked, on this replica's clock.
     pub by: Instant,
+    /// The worker's pod: at most [`super::DRAIN_AT_ONCE`] of its sessions
+    /// are suspended at once.
+    pub worker: String,
 }
 
 /// The sessions' life, as the server knows it, in one term of the lease.

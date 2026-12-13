@@ -1074,9 +1074,14 @@ impl<L: Lease> Door<L> {
     /// the session on another worker; a request still in flight at the
     /// moment is cut, as a suspend cuts one (C5).
     ///
-    /// The bound, from the worker's mark to the start of the last suspend
-    /// of its sessions: [`super::DRAIN_WAIT`], plus one sweep
-    /// ([`super::SWEEP_EVERY`]) and its two reads. A replica that has acted
+    /// At most [`super::DRAIN_AT_ONCE`] sessions of one worker are
+    /// suspended at once, and a session past its moment is suspended
+    /// whatever its backoff after a failed suspend says. The bound, from the
+    /// worker's mark to the start of the last suspend of its sessions:
+    /// [`super::DRAIN_WAIT`], plus one sweep ([`super::SWEEP_EVERY`]) and its
+    /// two reads, plus the waves of [`super::DRAIN_AT_ONCE`] suspends that
+    /// the sessions busy until that moment take (its docs give the worst
+    /// case in numbers). A replica that has acted
     /// for less than the agent's answer limit cannot count every request in
     /// flight, and waits for that or for the moment, whichever comes first.
     pub(super) async fn drain(&self) {
@@ -1118,7 +1123,9 @@ impl<L: Lease> Door<L> {
                 {
                     continue;
                 }
-                let Some(marked) = crate::workers::pod_of(actor).and_then(|p| pods.get(p)) else {
+                let Some((worker, marked)) =
+                    crate::workers::pod_of(actor).and_then(|p| pods.get_key_value(p))
+                else {
                     continue;
                 };
                 // Since the mark, by the API server's clock against this
@@ -1129,15 +1136,17 @@ impl<L: Lease> Door<L> {
                     .min(wait);
                 let by = now + (wait - since);
                 eprintln!(
-                    "tenir session-driver: session {} runs on worker pod {}, which is draining: suspended within {} ms",
+                    "tenir session-driver: session {} runs on worker pod {worker}, which is draining: suspended within {} ms",
                     actor.name(),
-                    crate::workers::pod_of(actor).unwrap_or_default(),
                     (wait - since).as_millis()
                 );
-                flight
-                    .life
-                    .draining
-                    .insert(actor.name().to_owned(), super::life::Draining { by });
+                flight.life.draining.insert(
+                    actor.name().to_owned(),
+                    super::life::Draining {
+                        by,
+                        worker: worker.clone(),
+                    },
+                );
                 // It runs, whatever this server knew of it.
                 if !flight.life.running.contains_key(actor.name()) {
                     flight.life.resumed(actor.name(), now);
@@ -1148,26 +1157,39 @@ impl<L: Lease> Door<L> {
         let mut due = Vec::new();
         {
             let mut flight = lock(&self.inner.flight);
-            let draining: Vec<(String, Instant)> = flight
-                .life
-                .draining
-                .iter()
-                .map(|(a, d)| (a.clone(), d.by))
-                .collect();
-            for (actor, by) in draining {
+            // The drain suspends under way, by worker.
+            let mut under_way: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            let mut ready = Vec::new();
+            for (actor, d) in &flight.life.draining {
                 let life = &flight.life;
-                if life.busy.contains_key(&actor) || life.backing_off(&actor, now) {
+                if life.busy.get(actor) == Some(&Busy::Suspending) {
+                    *under_way.entry(d.worker.clone()).or_default() += 1;
+                }
+                // Past its deadline, a session is suspended whatever its
+                // backoff says: the worker will not wait.
+                if life.busy.contains_key(actor) || (now < d.by && life.backing_off(actor, now)) {
                     continue;
                 }
-                let Some(file) = self.file_of(&actor) else {
+                let Some(file) = self.file_of(actor) else {
                     continue;
                 };
-                let free = flight.actors.get(&actor).is_none_or(|(n, _)| *n == 0)
+                let free = flight.actors.get(actor).is_none_or(|(n, _)| *n == 0)
                     && self.settled(&file, now);
-                if free || now >= by {
-                    let marked = self.mark(&mut flight, &actor, Busy::Suspending);
-                    due.push((file, actor, marked, !free));
+                if free || now >= d.by {
+                    ready.push((d.by, !free, actor.clone(), d.worker.clone(), file));
                 }
+            }
+            // Earliest deadline first, a free session before a cut one.
+            ready.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+            for (_, cut, actor, worker, file) in ready {
+                let n = under_way.entry(worker).or_default();
+                if *n >= super::DRAIN_AT_ONCE {
+                    continue;
+                }
+                *n += 1;
+                let marked = self.mark(&mut flight, &actor, Busy::Suspending);
+                due.push((file, actor, marked, cut));
             }
         }
         for (file, actor, marked, cut) in due {

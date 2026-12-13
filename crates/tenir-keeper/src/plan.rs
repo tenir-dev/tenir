@@ -35,7 +35,8 @@ const TRY_AGAIN: &str = "tryAgain";
 /// (`tenir_sessions::door::DRAIN_WAIT`, design section 7), sees the drain
 /// within its sweep of a second, and a synchronous suspend took 0.5 to
 /// 1.6 s (cluster check C6b): 150 s leaves 28 s for the suspends of every
-/// session on the worker after the longest wait.
+/// session on the worker after the longest wait, four at once
+/// (`tenir_sessions::door::DRAIN_AT_ONCE`, whose docs give the worst case).
 const DRAIN_SECONDS: u32 = 150;
 
 /// The door's identity for Agent Substrate's router: the account `door` in

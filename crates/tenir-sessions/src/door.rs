@@ -318,6 +318,31 @@ pub const SWEEP_EVERY: Duration = Duration::from_secs(1);
 /// `SIGTERM` back longer than this and the time to see the mark and make
 /// the suspends (`preStopSeconds`, 150 s).
 pub const DRAIN_WAIT: Duration = Duration::from_secs(120);
+/// How many sessions of one draining worker are suspended at once (design
+/// section 7): the others wait for a place, earliest deadline first, a
+/// session with no request in flight before one whose request is cut.
+///
+/// The cluster checks timed one synchronous suspend at a time: 0.5 s with
+/// a few files, 1.3 to 1.6 s with 100 MB kept (C5, C6b), 3.3 s when it cut
+/// a request in flight (C5); suspends in parallel on one worker were not
+/// tried, and five session starts at once on the workers took 11.4 s where
+/// one took 8.4 s (C11): they share the node's CPU and disk. Four at once
+/// keeps that sharing small, and is the number to measure on a cluster.
+///
+/// The worst case is every session on the worker busy until its deadline,
+/// [`DRAIN_WAIT`] after the mark: with the pool's `preStopSeconds`, 150 s,
+/// the sweep of a second and its reads, about 29 s are left before
+/// `SIGTERM`. At 3.3 s for each suspend, four at once suspend 4 × 8 = 32
+/// such sessions in that time (72 at 1.6 s), if four take no longer than
+/// one, which no check measured. Sessions that become free before their
+/// deadline are suspended as they do, four at a time, so a worker of
+/// sessions that are not all busy for 2 minutes drains far more. Past the
+/// bound, a suspend still to run when the worker gets `SIGTERM` fails (the
+/// worker is unavailable, C6): Agent Substrate reads the session crashed,
+/// and the driver reverts it to its last durable save, losing what it
+/// wrote since; one with no durable save is refused, and its caller ends
+/// it.
+pub const DRAIN_AT_ONCE: usize = 4;
 /// How long the server waits before it asks again a suspend that failed or
 /// found its session between two states; the wait doubles at each failure
 /// in a row, up to [`SUSPEND_BACKOFF_MOST`]. The session keeps its place

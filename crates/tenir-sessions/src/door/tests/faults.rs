@@ -286,3 +286,73 @@ async fn a_session_on_a_draining_worker_is_suspended_when_the_wait_is_over_with_
         "suspended with its request in flight"
     );
 }
+
+/// The review of tenir-dev/tenir#325, finding 4: a draining session whose
+/// moment has passed is suspended whatever its backoff after a failed
+/// suspend says, since the worker does not wait. Order held: the worker is
+/// marked; the session's drain suspend fails, which backs it off 2 s; its
+/// moment, 400 ms after the mark, passes; the next sweep suspends it. Fails
+/// when the backoff holds it past its moment.
+#[tokio::test]
+async fn a_draining_session_past_its_moment_is_suspended_whatever_its_backoff_says() {
+    let r = two_workers(kept()).await;
+    r.door.set_drain_wait(Duration::from_millis(400));
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.fail(
+        "SuspendActor",
+        tonic::Code::Unavailable,
+        "the worker is unavailable",
+        1,
+    );
+    r.fake.drain_worker("w1");
+    r.door.sweep().await;
+    assert!(until(Duration::from_secs(1), || r.fake.count("SuspendActor") == 1).await);
+    assert_eq!(state(&r, &one), ActorState::Running);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    r.door.sweep().await;
+    assert!(
+        until(Duration::from_secs(1), || state(&r, &one)
+            == ActorState::Suspended)
+        .await,
+        "suspended once its moment passed, within the backoff of {:?}",
+        SUSPEND_BACKOFF_FIRST
+    );
+}
+
+/// The review of tenir-dev/tenir#325, finding 4: the drain suspends of one
+/// worker run [`DRAIN_AT_ONCE`] at a time, and the others follow as places
+/// free; every session is suspended. Fails when every session's suspend
+/// starts at once.
+#[tokio::test]
+async fn a_draining_worker_s_sessions_are_suspended_at_most_four_at_once() {
+    let r = two_workers(kept()).await;
+    let mut sessions = Vec::new();
+    for n in 0..DRAIN_AT_ONCE + 2 {
+        let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), &format!("s{n}")).await;
+        r.door.logged(&line(&id, 200));
+        assert_eq!(worker_of(&r, &actor).as_deref(), Some("w1"));
+        sessions.push(actor);
+    }
+    r.fake.delay("SuspendActor", Duration::from_millis(400));
+    r.fake.drain_worker("w1");
+    r.door.sweep().await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    r.door.sweep().await;
+    assert_eq!(r.fake.count("SuspendActor"), DRAIN_AT_ONCE);
+    let all = || {
+        sessions
+            .iter()
+            .all(|s| state(&r, s) == ActorState::Suspended)
+    };
+    for _ in 0..20 {
+        if all() {
+            break;
+        }
+        r.door.sweep().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(all(), "every session suspended");
+    assert_eq!(r.fake.count("SuspendActor"), DRAIN_AT_ONCE + 2);
+    assert_eq!(r.fake.most_at_once("SuspendActor"), DRAIN_AT_ONCE);
+}
