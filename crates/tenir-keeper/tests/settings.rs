@@ -4178,6 +4178,11 @@ async fn a_driver_lost_after_the_pause_past_its_time_fails_the_step_and_the_undo
         .find(|d| d.is_open() && d.cause.starts_with("check/tenir-workers/"))
         .expect("ops' decision");
     assert!(
+        decision.options[0].cost.contains("Answer retry only once every team's session driver has led again for a minute: the keeper counts a driver seen without a leader again only then, so a retry before then fails again as soon as the step's checks run."),
+        "{:#?}",
+        decision.options
+    );
+    assert!(
         decision
             .question
             .contains("session-drivers: the session driver of growth"),
@@ -4231,6 +4236,13 @@ async fn a_driver_lost_after_agent_substrate_s_pause_past_its_time_fails_the_ste
         .values()
         .find(|d| d.is_open() && d.cause.starts_with("check/agent-substrate/"))
         .expect("ops' decision");
+    assert!(
+        decision.options[0].cost.contains(
+            "Answer retry only once every team's session driver has led again for a minute"
+        ),
+        "{:#?}",
+        decision.options
+    );
     for words in [
         "session-drivers: the session driver of growth",
         "Every task's schedule stays paused while ops decide, and answering leave keeps them paused; they resume when the upgrade ends.",

@@ -4945,6 +4945,7 @@ where
             .map(|c| format!("{}: {}", c.name, c.evidence))
             .collect();
         let evidence = evidence.join("; ");
+        let drivers_failed = drivers_failed(&checks);
         let words = self.paused_words(record, change).await;
         let at = now();
         changelog::finish(
@@ -4983,6 +4984,9 @@ where
             retry.cost = "The schedules pause again until the runs in flight end.".into();
             leave.summary = format!("Keep {name}'s settings as they are for now.");
             leave.cost = "The plan waits: nothing that needs these settings opens.".into();
+            if drivers_failed {
+                retry.cost = format!("{} {DRIVERS_RETRY}", retry.cost);
+            }
         }
         decision.fallback = format!("{name} keeps its settings, and the plan waits.");
         let decision_id = Id::new(execute::failed_decision_id(id, plan::PAUSE_STEP, 1))
@@ -6028,6 +6032,7 @@ where
             .map(|c| format!("{}: {}", c.name, c.evidence))
             .collect();
         let evidence = evidence.join("; ");
+        let drivers_failed = drivers_failed(&checks);
         changelog::finish(
             &mut entry,
             step.id.as_str(),
@@ -6068,6 +6073,12 @@ where
         } else {
             String::new()
         };
+        // The keeper counts a driver that was seen without a leader again
+        // only once it has led for `drivers_lead_for`, so a retry before
+        // then fails at once: the decision says what to wait for.
+        if drivers_failed && let Some(retry) = decision.options.first_mut() {
+            retry.cost = format!("{} {DRIVERS_RETRY}", retry.cost);
+        }
         let decision_id = Id::new(execute::failed_decision_id(id, step.id.as_str(), tries))
             .map_err(|e| Error::Change(e.to_string()))?;
         let undo_branch = format!(
@@ -6241,6 +6252,18 @@ const DRIVERS_PAUSE_LIFTS: &str = "The pause step's undo lifts the pause, so eve
 /// drivers after its pause: they stay paused, as after any of its failed
 /// steps.
 const DRIVERS_PAUSE_STAYS: &str = "Every task's schedule stays paused while ops decide, and answering leave keeps them paused; they resume when the upgrade ends.";
+
+/// What ops read of `retry` in a decision about a step that failed for the
+/// drivers: a driver seen without a leader counts again only once it has
+/// led for a minute (`DRIVERS_LEAD_FOR`).
+const DRIVERS_RETRY: &str = "Answer retry only once every team's session driver has led again for a minute: the keeper counts a driver seen without a leader again only then, so a retry before then fails again as soon as the step's checks run.";
+
+/// Whether the drivers' check is among `checks`, failed.
+fn drivers_failed(checks: &[CheckRecord]) -> bool {
+    checks
+        .iter()
+        .any(|c| c.name == DRIVERS_CHECK && c.result == CheckResult::Failed)
+}
 
 /// What ops read of a wait for the drivers inside a change under way.
 const DRIVERS_UNDER_WAY: &str = "This change is under way, so nothing else of the platform moves while it waits, neither a release of Tenir nor a workload's coming-off. An agent cannot be taken off yet: mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace, and the keeper goes on by itself.";
