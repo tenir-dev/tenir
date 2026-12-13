@@ -3461,3 +3461,72 @@ async fn tenir_s_release_moves_while_a_pool_change_waits_for_the_drivers() {
         "{opened}"
     );
 }
+
+/// A repair of Tenir's that renders the pool's workers as they were
+/// restarts them: open while a team's driver does not lead, it is not
+/// merged but closed, as Tenir closes a pull request the record no longer
+/// leads to, and the status names the repair.
+#[tokio::test]
+async fn a_repair_that_restarts_the_pool_s_workers_waits_for_the_drivers() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    checks.driver_down(
+        "growth",
+        "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
+    );
+    let files = with_a_placed_agent(record(all, false, built_for_all));
+    let keeper = keeper_with(
+        &dir,
+        &files,
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    let (snapshot, errors) = Snapshot::from_files(
+        files
+            .iter()
+            .filter_map(|(path, bytes)| Some((path.clone(), bytes.clone()?)))
+            .collect(),
+    );
+    assert!(errors.is_empty(), "{errors:#?}");
+    let mut before = snapshot.platforms[&lab()].clone();
+    before
+        .components
+        .iter_mut()
+        .find(|c| c.name.as_str() == "tenir-workers")
+        .unwrap()
+        .parameters
+        .insert("workerCpu".into(), Parameter::Text("750m".into()));
+    let reverted = tenir_keeper::execute::platform_files(
+        &snapshot,
+        &lab(),
+        &Index::builtin().unwrap(),
+        &before,
+    )
+    .unwrap();
+    let repair = keeper
+        .host
+        .open_change(NewChange {
+            branch: "tenir/repair/repair-growth-release-notes-1".into(),
+            title: "Revert Tenir's change settings-tenir-workers-1".into(),
+            body: "A repair.".into(),
+            files: reverted,
+        })
+        .await
+        .unwrap();
+    match keeper.tick().await {
+        Status::AwaitingDrivers { step, .. } => assert_eq!(
+            step,
+            "The repair \"Revert Tenir's change settings-tenir-workers-1\""
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(open(&keeper).await.is_empty(), "closed, not merged");
+    let said = keeper.host.comments(&repair).await.unwrap();
+    assert!(
+        said.last().unwrap().body.starts_with(
+            "Tenir closes this pull request without a merge: it restarts the worker pool's workers"
+        ),
+        "{said:?}"
+    );
+}

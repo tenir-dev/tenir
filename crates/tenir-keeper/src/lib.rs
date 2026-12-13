@@ -1267,6 +1267,9 @@ where
             if !open.change.branch.starts_with(&prefix) || !self.own(record, &open) {
                 continue;
             }
+            if let Some(held) = self.held_merge(record, &open).await? {
+                return Ok(Some(held));
+            }
             if open.gate == Gate::Passed {
                 let revision = self.host.merge(&open.change).await?;
                 return Ok(Some(Status::Merged {
@@ -1380,10 +1383,27 @@ where
                     let Some(before) = self.platform_before(record, reverted).await? else {
                         continue;
                     };
-                    files.extend(
+                    let reverted_files =
                         execute::platform_files(record, &self.cluster, &self.packs, &before)
-                            .map_err(Error::Change)?,
-                    );
+                            .map_err(Error::Change)?;
+                    // A revert that renders the pool's workers as they were
+                    // restarts them, as the change it reverts did: it waits
+                    // for every team's session driver to lead (design 11).
+                    // The task whose run it repairs fails meanwhile, which a
+                    // session's lost work would cost more than.
+                    if self.pool_changes(record, platform, &reverted_files)
+                        && let Some(held) = self
+                            .drivers_wait(
+                                record,
+                                platform,
+                                &format!("The repair that reverts {reverted}"),
+                                "",
+                            )
+                            .await
+                    {
+                        return Ok(Some(held));
+                    }
+                    files.extend(reverted_files);
                 }
                 repair::Repair::RaiseMemory { to, .. } => {
                     let memory = tenir_record::values::Quantity::parse(&format!("{to}Mi"))
@@ -3635,6 +3655,16 @@ where
         found: &ChangeStatus,
     ) -> Option<(String, Option<InChange>)> {
         let branch = found.change.branch.as_str();
+        // A repair that reverts a change of the pool renders its workers as
+        // they were.
+        if branch.starts_with(&format!("{}repair/", self.branch_prefix)) {
+            let pools = self.pool_files(platform);
+            return found
+                .paths
+                .iter()
+                .any(|p| pools.contains(p))
+                .then(|| (format!("The repair \"{}\"", found.title), None));
+        }
         let under_way: Vec<&Component> = platform
             .components
             .iter()
@@ -3701,6 +3731,39 @@ where
             }
         }
         None
+    }
+
+    /// The worker pools' files that hold the workers' template and their
+    /// count, one for each worker pool on `platform`: a change of one of
+    /// them restarts or removes workers.
+    fn pool_files(&self, platform: &Platform) -> Vec<String> {
+        platform
+            .components
+            .iter()
+            .filter(|c| c.pack.as_str() == tenir_packs::index::WORKER_POOL)
+            .map(|c| {
+                format!(
+                    "platform/{}/system/{}/workerpool.yaml",
+                    self.cluster, c.name
+                )
+            })
+            .collect()
+    }
+
+    /// Whether `files`, the platform's files as a change would write them,
+    /// change a worker pool's workers from what `platform` renders now.
+    fn pool_changes(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        files: &tenir_githost::Files,
+    ) -> bool {
+        let Ok(now) = execute::platform_files(record, &self.cluster, &self.packs, platform) else {
+            return true;
+        };
+        self.pool_files(platform)
+            .iter()
+            .any(|path| files.get(path) != now.get(path))
     }
 
     /// Holds the merge of `found`, an open pull request of Tenir's whose
@@ -5681,6 +5744,13 @@ where
         // schedules running. Other upgrades' steps, AX's and Agent
         // Substrate's from their backup on, undo by restoring, which this
         // release cannot render.
+        //
+        // No undo here restarts the pool's workers, so none waits for the
+        // drivers: the steps that roll them (`worker-pools`, the pool's own
+        // `pool` step, a settings change's step that brings its settings)
+        // undo by restoring, which renders nothing, and a revert of a step
+        // before them (a pause, or an earlier step of Agent Substrate's)
+        // leaves the pool as it is. A repair's revert can, and waits.
         if step.undo == tenir_record::UndoKind::Revert {
             let whole = steps
                 .iter()
