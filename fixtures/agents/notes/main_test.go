@@ -154,6 +154,21 @@ func TestExitPathOnlyWhenBuiltWithIt(t *testing.T) {
 	}
 }
 
+// The path the agent answers 503 on exists only in a build that names it.
+func TestAnswer503PathOnlyWhenBuiltWithIt(t *testing.T) {
+	srv, _ := start(t, t.TempDir())
+	if code, _ := do(t, "GET", srv.URL+"/test/answer-503", ""); code != 404 {
+		t.Errorf("without ANSWER_503_PATH: %d, want 404", code)
+	}
+	answer503Path = "/test/answer-503"
+	t.Cleanup(func() { answer503Path = "" })
+	srv, _ = start(t, t.TempDir())
+	code, body := do(t, "GET", srv.URL+"/test/answer-503", "")
+	if code != 503 || body != answer503Body {
+		t.Errorf("with ANSWER_503_PATH: %d %q, want 503 %q", code, body, answer503Body)
+	}
+}
+
 func TestNotesSurviveARestart(t *testing.T) {
 	dir := t.TempDir()
 	first, s1 := start(t, dir)

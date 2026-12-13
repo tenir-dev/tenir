@@ -17,7 +17,7 @@ A scenario uses it to check that a session keeps what it wrote: call it twice wi
 | `GET /slow?seconds=<n>` | Answers after `n` seconds (at most 300), with one line a second: `second 1 of 3`. For long answers and requests in flight. |
 | anything else | 404. A method other than GET and POST, or POST on a path that only reads, is 405. |
 
-A build with the argument `EXIT_PATH` (`docker build --build-arg EXIT_PATH=/test/exit-now …`) has one more path: a request to it ends the process at once, with exit code 3 and no answer, so that a test can make an agent's process die inside a sandbox that runs (the suite's `agent-fault-worker`). The image built without it, as above, has no such path.
+A build with the argument `EXIT_PATH` (`docker build --build-arg EXIT_PATH=/test/exit-now …`) has one more path: a request to it ends the process at once, with exit code 3 and no answer, so that a test can make an agent's process die inside a sandbox that runs (the suite's `agent-fault-worker`). The image built without it, as above, has no such path. A build with the argument `ANSWER_503_PATH` (`--build-arg ANSWER_503_PATH=/test/answer-503`) has another: the agent answers a request to it 503 itself, with the body `notes answers 503 itself, as this path asks`, so that a test can record what the door's log carries for an agent's own 503 (the suite's `agent-fault-worker`). The image built without it has no such path either.
 
 It needs no token and trusts no header: the door in front of it has already checked the caller. It never logs a request, and so never a request's headers.
 

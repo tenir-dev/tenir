@@ -42,6 +42,17 @@ const (
 // is no such path.
 var exitPath string
 
+// answer503Path is a path whose request the agent answers 503 itself, with
+// a body of its own: set only by a build that asks for it
+// (`-X main.answer503Path=…`, the Dockerfile's ANSWER_503_PATH), so that a
+// test can record what the door's log carries for an agent's own 503 beside
+// what it carries for one its process could not give. Empty, as every other
+// build leaves it, there is no such path.
+var answer503Path string
+
+// answer503Body is what the agent answers on answer503Path.
+const answer503Body = "notes answers 503 itself, as this path asks\n"
+
 // exit ends the process: os.Exit, or a test's stand-in.
 var exit = os.Exit
 
@@ -425,6 +436,13 @@ func (s *store) handler() http.Handler {
 		mux.HandleFunc(exitPath, func(w http.ResponseWriter, r *http.Request) {
 			log.Printf("notes ends its process, as a request to %s asks", exitPath)
 			exit(3)
+		})
+	}
+	if answer503Path != "" {
+		mux.HandleFunc(answer503Path, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			io.WriteString(w, answer503Body)
 		})
 	}
 	// Anything else is a 404 for GET and POST, and a 405 for other methods.

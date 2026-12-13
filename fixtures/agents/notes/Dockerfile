@@ -8,7 +8,11 @@ COPY go.mod main.go ./
 # A path whose request ends the process, for a test that needs an agent's
 # process to die inside its sandbox. Empty, the image has no such path.
 ARG EXIT_PATH=""
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.exitPath=${EXIT_PATH}" -o /notes . \
+# A path the agent answers 503 on itself, for a test that records what the
+# door's log carries for an agent's own 503. Empty, the image has no such
+# path.
+ARG ANSWER_503_PATH=""
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.exitPath=${EXIT_PATH} -X main.answer503Path=${ANSWER_503_PATH}" -o /notes . \
     && mkdir /data
 
 FROM scratch

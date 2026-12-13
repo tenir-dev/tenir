@@ -67,12 +67,15 @@
 //!    minute and a half.
 //!
 //! 5. A dead process, recorded and judged by nothing. Caller-a ends
-//!    `fault-1`, writes a note in session `fault-2`, then asks its process to end: the notes
-//!    image agent-first builds has the path [`EXIT_PATH`], which ends the
+//!    `fault-1`, writes a note in session `fault-2`, asks the agent for a
+//!    503 of its own, then asks its process to end: the notes image
+//!    agent-first builds has the path [`ANSWER_503_PATH`], which the agent
+//!    answers 503 itself, and the path [`EXIT_PATH`], which ends the
 //!    process at once inside its sandbox, with no answer (the image's
 //!    `EXIT_PATH` build argument; the sample built without it has no such
-//!    path). The scenario records what the caller reads, what the session
-//!    driver's log says the door's access-log line carried for each 503
+//!    path, nor the other). The scenario records what the caller reads, what
+//!    the session driver's log says the door's access-log line carried for
+//!    the agent's own 503 and for each 503 after the exit
 //!    (status, response flags, Envoy's details, the body's length, the
 //!    router's `x-envoy-upstream-service-time`, when the router's first
 //!    byte came), what the caller reads on its next request, and what Agent
@@ -83,8 +86,9 @@
 //!    reached the process, so the exit request is asked again, up to five
 //!    times. It fails only when it cannot observe: no session to end, no
 //!    answer from the door, a refusal of the exit request each time (said
-//!    as `NOT OBSERVED`), no line of the driver's for the 503, the path
-//!    missing from the image. An end of `fault-2` that fails is said in the
+//!    as `NOT OBSERVED`), no line of the driver's for a 503, a path
+//!    missing from the image. The driver writes a line for a 503 alone, so
+//!    an agent's 200 is not recorded. An end of `fault-2` that fails is said in the
 //!    block and then fails the scenario: it is the suite's only end of a
 //!    session whose process died. A later change reads these facts to tell a dead process from
 //!    the door's own reply and from an agent's answer.
@@ -114,6 +118,10 @@ const WORKERS: &str = "tenir-workers";
 /// The path of the notes image agent-first builds that ends the agent's
 /// process (the Dockerfile's `EXIT_PATH`).
 pub(super) const EXIT_PATH: &str = "/test/exit-now";
+
+/// The path of the notes image agent-first builds that the agent answers
+/// 503 on itself (the Dockerfile's `ANSWER_503_PATH`).
+pub(super) const ANSWER_503_PATH: &str = "/test/answer-503";
 
 /// The note caller-a writes in `fault-1`, and reads back from another
 /// worker. A body goes to the caller's pod inside a shell's single quotes,
@@ -775,6 +783,25 @@ async fn new_leader_case(
     Ok(())
 }
 
+/// The lines of the session driver's log that hold `said`, but for those of
+/// `seen`, once there is one, within 15 s; none after that.
+async fn lines_said(cluster: &Cluster, said: &str, seen: &[String]) -> anyhow::Result<Vec<String>> {
+    let waited = Instant::now();
+    loop {
+        let log = driver_log(cluster)?;
+        let lines: Vec<String> = log
+            .lines()
+            .filter(|l| l.contains(said))
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !seen.contains(l))
+            .collect();
+        if !lines.is_empty() || waited.elapsed() >= Duration::from_secs(15) {
+            return Ok(lines);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Step 5: what a dead process gives on this Agent Substrate, recorded.
 /// Fails only when it cannot observe.
 async fn dead_process(
@@ -839,6 +866,43 @@ async fn dead_process(
     )];
     let before = session(cluster, api, &actor).await?;
     block.push(format!("before: Agent Substrate reads {before:?}"));
+    let said = format!("the door answered 503 for session {actor},");
+    // Before its process ends, the agent answers a 503 itself: what the
+    // door's line carries for it, beside what it carries below for the 503
+    // of a process that is gone.
+    let (own, _) = patiently(
+        calls,
+        "fault-2",
+        "caller-a asks the notes agent of fault-2 for a 503 of its own",
+        a,
+        "GET",
+        &format!("{base}{ANSWER_503_PATH}"),
+        None,
+    )?;
+    ensure!(
+        own.status == 503 && super::sessions::retry_after(&own.headers).is_none(),
+        "cannot observe the agent's own 503: GET {ANSWER_503_PATH} got {} {}: the notes image has no such path (agent-first builds it with ANSWER_503_PATH), or the door or the driver refused it",
+        own.status,
+        own.body
+    );
+    let own_lines = lines_said(cluster, &said, &[]).await?;
+    block.push(format!(
+        "the agent's own 503, before its process ends: the caller read {} in {:.3} s, a body of {} bytes: {:?}; the driver's log of the door's line for it ({}): {}",
+        own.status,
+        own.seconds,
+        own.body.len(),
+        own.body.trim(),
+        own_lines.len(),
+        if own_lines.is_empty() {
+            "none".to_owned()
+        } else {
+            own_lines.join("\n    ")
+        }
+    ));
+    ensure!(
+        !own_lines.is_empty(),
+        "cannot observe what the door's log carried for the agent's own 503: the driver's log has no line for it within 15 s"
+    );
     let asked = Instant::now();
     // A refusal of the door or the driver ("try later": 503 with
     // `Retry-After`) never reached the process, so it is asked again, up to
@@ -907,21 +971,7 @@ async fn dead_process(
         "Agent Substrate reads the session: {}",
         states.join("; ")
     ));
-    let said = format!("the door answered 503 for session {actor},");
-    let mut lines = Vec::new();
-    let waited = Instant::now();
-    while waited.elapsed() < Duration::from_secs(15) {
-        let log = driver_log(cluster)?;
-        lines = log
-            .lines()
-            .filter(|l| l.contains(&said))
-            .map(|l| l.trim().to_owned())
-            .collect();
-        if !lines.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    let lines = lines_said(cluster, &said, &own_lines).await?;
     let exit_said = refused || exit.status != 503 || !lines.is_empty();
     block.push(format!(
         "the driver's log of the door's lines for its 503s ({}): {}",
@@ -1005,5 +1055,6 @@ mod tests {
             );
         }
         assert!(EXIT_PATH.bytes().all(|b| b != b'\''));
+        assert!(ANSWER_503_PATH.bytes().all(|b| b != b'\''));
     }
 }
