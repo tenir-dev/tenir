@@ -297,7 +297,10 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             .into_iter()
             .collect();
         return Plan {
-            summary: settings.iter().flat_map(settings_words).collect(),
+            summary: settings
+                .iter()
+                .flat_map(|s| settings_words(s, !placed_agents.is_empty()))
+                .collect(),
             settings,
             components: removals(record, cluster, packs, tasks, agents),
             blocked: router_keeps_the_door(record, cluster, packs, inputs)
@@ -663,7 +666,10 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
                 .map_or(0, |p| p.pin.needs.len()),
         )
     });
-    let mut summary = settings.iter().flat_map(settings_words).collect::<Vec<_>>();
+    let mut summary = settings
+        .iter()
+        .flat_map(|s| settings_words(s, !placed_agents.is_empty()))
+        .collect::<Vec<_>>();
     summary.extend(self::summary(&components, packs, &size));
     Plan {
         copies,
@@ -913,8 +919,9 @@ fn plain(value: Option<&Parameter>) -> String {
 }
 
 /// A settings change in words for ops: what changes, what runs again, and
-/// what it lets whom do.
-pub(crate) fn settings_words(settings: &Settings) -> Vec<String> {
+/// what it lets whom do. `agents` when the platform has a placed agent: only
+/// then do the words say that the change waits for the session drivers.
+pub(crate) fn settings_words(settings: &Settings, agents: bool) -> Vec<String> {
     let component = &settings.component;
     let names: Vec<&str> = settings
         .changes
@@ -1070,7 +1077,10 @@ pub(crate) fn settings_words(settings: &Settings) -> Vec<String> {
         } else {
             "The record has no task, so no run is cut and no schedule pauses.".to_owned()
         });
-        lines.push("While a team has a placed agent, the change waits until every such team's session driver leads, since a driver saves the sessions on a worker that ends: nothing of it opens, pauses or merges before then, and a pull request of it that is open meanwhile is closed by Tenir and opened again once they lead.".to_owned());
+        // A platform with tasks alone says what it said before agents.
+        if agents {
+            lines.push("While a team has a placed agent, the change waits until every such team's session driver leads, since a driver saves the sessions on a worker that ends: nothing of it opens, pauses or merges before then, and a pull request of it that is open meanwhile stays open, with its merge held. Once it is under way, a driver that does not lead again within an hour fails its step, and a decision asks ops, who can have the change undone.".to_owned());
+        }
         let hooked = settings
             .changes
             .iter()

@@ -3108,6 +3108,12 @@ async fn a_pool_change_with_every_driver_leading_goes_on_as_today() {
         "Change tenir-workers's settings: the pause step"
     );
     assert!(*checks.drivers_asked.lock().unwrap() > 0, "asked");
+    let pause = titled(&keeper, "Change tenir-workers's settings: the pause step").await;
+    let said = body(&dir, &pause);
+    assert!(
+        said.contains("While a team has a placed agent, the change waits until every such team's session driver leads"),
+        "{said}"
+    );
 }
 
 /// With a team whose driver holds no fresh lease the pool's change does not
@@ -3214,7 +3220,8 @@ async fn a_pool_change_waits_for_a_team_whose_driver_does_not_lead_and_says_whic
 }
 
 /// A platform with tasks alone has no team with a driver: the keeper never
-/// asks about drivers, and the pool's change plans what it planned.
+/// asks about drivers, the pool's change plans what it planned, and its
+/// words for ops say nothing of drivers.
 #[tokio::test]
 async fn a_platform_with_tasks_alone_never_asks_about_drivers() {
     let dir = TempDir::new().unwrap();
@@ -3227,7 +3234,20 @@ async fn a_platform_with_tasks_alone_never_asks_about_drivers() {
         checks.clone(),
         Applies::default(),
     );
-    through_the_pool(&keeper).await;
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    let pause = titled(&keeper, "Change tenir-workers's settings: the pause step").await;
+    let said = body(&dir, &pause);
+    assert!(said.contains("For ops:"), "{said}");
+    assert!(!said.contains("While a team has a placed agent"), "{said}");
+    for title in [
+        "Change tenir-workers's settings: the pool step",
+        "Change tenir-workers's settings: done",
+    ] {
+        assert_eq!(next_opened(&keeper).await, title);
+    }
     assert_eq!(*checks.drivers_asked.lock().unwrap(), 0);
 }
 

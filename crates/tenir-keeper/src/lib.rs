@@ -2948,7 +2948,7 @@ where
         let change = tenir_githost::NewChange {
             branch: branch.clone(),
             title: title.clone(),
-            body: settings_body(settings),
+            body: settings_body(settings, !platform.agents.is_empty()),
             files,
         };
         match self.closed.branch(&self.host, &branch).await? {
@@ -3047,7 +3047,7 @@ where
         let title = format!("{}: the {} step", entry.summary, plan::PAUSE_STEP);
         let body = format!(
             "{}\n\nThis pull request pauses every task's schedule and changes nothing else: the change is under way on `{name}`, at its {} step, which the gate judges. Once it is applied, Tenir waits for the runs in flight to end, and opens the pull request that brings the new settings. The schedules go on only once every worker is the new one. If ops close that pull request, Tenir lifts the pause and records the decline; if the wait or the roll fails, the decision for ops says that the schedules are paused, and since when.",
-            settings_body(settings),
+            settings_body(settings, !platform.agents.is_empty()),
             step.id
         );
         self.open(
@@ -6219,8 +6219,9 @@ fn settings_step(step: &Step, component: &Component) -> Step {
 }
 
 /// The body of a settings change's pull request: what changes, with each
-/// parameter's class and undo, and the words for ops.
-fn settings_body(settings: &plan::Settings) -> String {
+/// parameter's class and undo, and the words for ops. `agents` when the
+/// platform has a placed agent.
+fn settings_body(settings: &plan::Settings, agents: bool) -> String {
     let mut body = format!(
         "The accepted workloads change what `{}` should have. Tenir changes its parameters in `platform.yaml`, at the version it is at. The gate judges each by its own class; Argo CD applies the objects again, and runs again the Jobs that changed.\n",
         settings.component.name
@@ -6236,7 +6237,7 @@ fn settings_body(settings: &plan::Settings) -> String {
         ));
     }
     body.push_str("\n\nFor ops:\n");
-    for line in plan::settings_words(settings) {
+    for line in plan::settings_words(settings, agents) {
         body.push_str(&format!("\n- {line}"));
     }
     body
