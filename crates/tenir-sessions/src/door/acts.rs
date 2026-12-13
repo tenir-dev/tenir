@@ -38,7 +38,7 @@
 //! **What it cannot count.** The requests the other replica let in before
 //! this one started to act: their log lines may go nowhere. So for the
 //! agent's answer limit and [`super::LOG_SLACK`] after this replica starts
-//! to act ([`Door::settled`]), it suspends no session of that agent, for no
+//! to act (`Door::settled`), it suspends no session of that agent, for no
 //! reason, and a request that needs a place when none is free is refused.
 //! Nor can it count a request's upload once the answer limit has passed: a
 //! request that is still uploading its body when its answer limit and
@@ -582,7 +582,7 @@ impl<L: Lease> Door<L> {
     /// deleted. At most [`SWEEP_IN_FLIGHT`] at once. A replica that does not
     /// act does nothing, and one that has acted for less than the agent's
     /// answer limit and [`LOG_SLACK`] neither suspends nor deletes
-    /// ([`Door::settled`]). A session whose suspend failed, or found it
+    /// (`Door::settled`). A session whose suspend failed, or found it
     /// between two states, keeps its place and is asked again only after a
     /// wait that doubles at each failure ([`super::SUSPEND_BACKOFF_FIRST`]
     /// up to [`super::SUSPEND_BACKOFF_MOST`]).
@@ -590,7 +590,7 @@ impl<L: Lease> Door<L> {
     /// A session's time without a request is the time since its last
     /// request here, or, for one whose requests this server did not see,
     /// since Agent Substrate last changed it ([`Seen::changed`]); never
-    /// longer than this replica has acted ([`quiet_for`]).
+    /// longer than this replica has acted (`quiet_for` in this module).
     pub async fn sweep(&self) -> Swept {
         if !self.acting() || self.ensure_listed().await.is_err() {
             return Swept::default();

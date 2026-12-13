@@ -2595,12 +2595,12 @@ async fn room_whose_suspend_outlasts_the_wait_is_503_and_the_retry_finds_the_pla
     );
     // The suspend goes on, and holds the place it frees for "one".
     for _ in 0..200 {
-        if r.door.running() == [one.clone()] {
+        if r.door.running() == std::slice::from_ref(&one) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(r.door.running(), [one.clone()]);
+    assert_eq!(r.door.running(), std::slice::from_ref(&one));
     assert_eq!(state(&r, &two), ActorState::Suspended);
     let suspends = r.fake.count("SuspendActor");
     let (again, _) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
@@ -2622,7 +2622,11 @@ async fn a_suspend_that_fails_keeps_the_place_and_is_asked_again_only_after_its_
     assert_eq!(r.door.sweep().await, Swept::default());
     assert_eq!(r.fake.count("SuspendActor"), 1);
     assert_eq!(state(&r, &one), ActorState::Running);
-    assert_eq!(r.door.running(), [one.clone()], "it keeps its place");
+    assert_eq!(
+        r.door.running(),
+        std::slice::from_ref(&one),
+        "it keeps its place"
+    );
     // No room is made with it, and the next sweeps ask nothing.
     let (status, _, retry) = refusal(
         &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
@@ -2651,7 +2655,11 @@ async fn a_suspend_that_finds_its_session_between_two_states_keeps_the_place_and
     r.fake.forget_calls();
     assert_eq!(r.door.sweep().await, Swept::default());
     assert_eq!(r.fake.count("SuspendActor"), 0);
-    assert_eq!(r.door.running(), [one.clone()], "it keeps its place");
+    assert_eq!(
+        r.door.running(),
+        std::slice::from_ref(&one),
+        "it keeps its place"
+    );
     let looked = r.fake.calls().len();
     assert_eq!(r.door.sweep().await, Swept::default());
     assert_eq!(r.fake.calls().len(), looked, "backing off: no read either");
