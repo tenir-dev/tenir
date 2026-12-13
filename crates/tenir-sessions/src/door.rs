@@ -787,7 +787,9 @@ pub const LINES_503_PER_MINUTE: usize = 10;
 /// [`LINES_503_PER_MINUTE`] for each agent in a minute, a minute that
 /// starts with the agent's first line after the last one ended. The lines
 /// left out are counted, and the first line of the next minute says how
-/// many. The lines are there for the suite's `agent-fault-worker`, which
+/// many; with no such line, the sweep writes the count once the minute has
+/// ended ([`Said503::due`]), so an agent's count is written at most once a
+/// minute and none is kept for ever. The lines are there for the suite's `agent-fault-worker`, which
 /// records what the door's line carries when an agent's process dies, and
 /// for the later change that will tell a dead process apart from them;
 /// nothing acts on them. Without the bound, a caller or an agent that
@@ -799,12 +801,32 @@ struct Said503 {
     agents: HashMap<String, (Instant, usize, usize)>,
 }
 
+/// A minute of [`Said503`].
+const MINUTE: Duration = Duration::from_secs(60);
+
 impl Said503 {
+    /// The agents whose minute has ended at `now` with lines left out, each
+    /// with how many, for the sweep to write: they are forgotten, so the
+    /// agent's next line starts a new minute and says nothing of them.
+    fn due(&mut self, now: Instant) -> Vec<(String, usize)> {
+        let mut due = Vec::new();
+        self.agents.retain(|agent, (began, _, left)| {
+            if now.saturating_duration_since(*began) < MINUTE {
+                return true;
+            }
+            if *left > 0 {
+                due.push((agent.clone(), *left));
+            }
+            false
+        });
+        due.sort();
+        due
+    }
+
     /// Whether a line for a 503 of `agent` at `now` is written: `Some`
     /// with the lines left out in the minute before, which it says, or
     /// `None` when it is left out.
     fn admit(&mut self, agent: &str, now: Instant) -> Option<usize> {
-        const MINUTE: Duration = Duration::from_secs(60);
         self.agents.retain(|_, (began, _, left)| {
             now.saturating_duration_since(*began) < MINUTE || *left > 0
         });

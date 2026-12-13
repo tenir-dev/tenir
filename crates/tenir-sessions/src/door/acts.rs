@@ -965,6 +965,14 @@ impl<L: Lease> Door<L> {
     /// since Agent Substrate last changed it ([`Seen::changed`]); never
     /// longer than this replica has acted (`quiet_for` in this module).
     pub async fn sweep(&self) -> Swept {
+        // The 503 lines left out in a minute that no later line told
+        // (`Said503`).
+        let left_out = lock(&self.inner.said_503).due(Instant::now());
+        for (agent, left) in left_out {
+            eprintln!(
+                "tenir session-driver: {left} lines of agent {agent} for the 503s the door answered were left out in the minute before"
+            );
+        }
         if !self.acting() || self.ensure_listed().await.is_err() {
             return Swept::default();
         }

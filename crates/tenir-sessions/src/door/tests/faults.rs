@@ -749,3 +749,24 @@ fn the_line_for_a_503_is_bounded_for_each_agent_each_minute() {
     assert_eq!(said.admit("notes", at(60_000)), Some(25));
     assert_eq!(said.admit("notes", at(60_001)), Some(0));
 }
+
+/// The lines for a 503
+/// left out in an agent's minute are counted and written by the sweep once
+/// the minute has ended, when no later line of that agent comes to say so;
+/// once, and then forgotten. Fails when only the agent's next line says
+/// them.
+#[test]
+fn the_left_out_503_lines_are_written_by_the_sweep_with_no_later_line() {
+    let mut said = Said503::default();
+    let start = tokio::time::Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    for n in 0..LINES_503_PER_MINUTE + 7 {
+        said.admit("notes", at(n as u64));
+    }
+    assert_eq!(said.admit("other", at(100)), Some(0));
+    assert_eq!(said.due(at(59_999)), []);
+    assert_eq!(said.due(at(60_000)), [("notes".to_owned(), 7)]);
+    assert_eq!(said.due(at(120_000)), []);
+    assert!(said.agents.is_empty());
+    assert_eq!(said.admit("notes", at(120_001)), Some(0));
+}
