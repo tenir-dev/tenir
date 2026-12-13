@@ -222,10 +222,16 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 3 }
     let placed_two_trusted = PlacedAgent::of(&w, &two, None).unwrap();
     let swapped = trusting("\"pod:helpdesk/bot\", \"pod:helpdesk/web\"");
     assert!(placed_two_trusted.same_version(&swapped));
+    // An order is no change at all: the entry is placed as accepted.
+    assert_eq!(placed_two_trusted.differs(&swapped), Vec::<&str>::new());
     // Kept directories in another order are the same ones.
     let two = file(&|t| t.replace("files: [/data]", "files: [/data, /cache]"));
     let placed_two = PlacedAgent::of(&w, &two, None).unwrap();
     let swapped = file(&|t| t.replace("files: [/data]", "files: [/cache, /data]"));
     assert_eq!(placed_two.new_version(&swapped), Vec::<&str>::new());
     assert!(placed_two.same_version(&swapped));
+    assert_eq!(placed_two.differs(&swapped), Vec::<&str>::new());
+    assert_eq!(placed_two.besides_new_version(&swapped), Vec::<&str>::new());
+    // A directory dropped is still a change.
+    assert_eq!(placed_two.differs(&file(&|t| t.to_owned())), ["keep"]);
 }
