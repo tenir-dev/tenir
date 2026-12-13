@@ -921,6 +921,7 @@ where
     /// The card of an agent's draft, with its completed files: from what the
     /// stage read of the image, the charter on main and the team's other
     /// accepted workloads there.
+    #[allow(clippy::too_many_arguments)]
     async fn agent_card(
         &self,
         main: &Snapshot,
