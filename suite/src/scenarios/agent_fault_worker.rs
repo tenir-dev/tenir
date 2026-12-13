@@ -75,10 +75,15 @@
 //!    byte came), what the caller reads on its next request, and what Agent
 //!    Substrate reads of the session over 30 s (`RUNNING` or `CRASHED`);
 //!    then caller-a ends the session. All of it goes into the traces
-//!    (`dead-process.txt`) and into the job's log, as one block. It fails
-//!    only when it cannot observe: no session to end, no answer from the
-//!    door, no line of the driver's for the 503, the path missing from the
-//!    image. A later change reads these facts to tell a dead process from
+//!    (`dead-process.txt`) and into the job's log, as one block. A refusal
+//!    of the door or the driver ("try later", 503 with `Retry-After`) never
+//!    reached the process, so the exit request is asked again, up to five
+//!    times. It fails only when it cannot observe: no session to end, no
+//!    answer from the door, a refusal of the exit request each time (said
+//!    as `NOT OBSERVED`), no line of the driver's for the 503, the path
+//!    missing from the image. An end of `fault-2` that fails is said in the
+//!    block and fails nothing: it is the last session, and its expiry
+//!    takes it. A later change reads these facts to tell a dead process from
 //!    the door's own reply and from an agent's answer.
 //!
 //! It prints the times: from the deletion to `SUSPENDED`, to the answer,
@@ -821,15 +826,20 @@ async fn dead_process(
     let before = session(cluster, api, &actor).await?;
     block.push(format!("before: Agent Substrate reads {before:?}"));
     let asked = Instant::now();
-    let (exit, _) = calls.make_in(
+    // A refusal of the door or the driver ("try later": 503 with
+    // `Retry-After`) never reached the process, so it is asked again, up to
+    // five times; the router's 503 has no `Retry-After`, and is the answer
+    // to record.
+    let (exit, _) = patiently(
+        calls,
         "fault-2",
         "caller-a asks the notes process of fault-2 to end",
         a,
         "GET",
         &format!("{base}{EXIT_PATH}"),
         None,
-        true,
     )?;
+    let refused = exit.status == 503 && super::sessions::retry_after(&exit.headers).is_some();
     ensure!(
         exit.status != 404 && exit.status != 0,
         "cannot observe a dead process: GET {EXIT_PATH} got {} {}: the notes image has no such path (agent-first builds it with EXIT_PATH)",
@@ -898,7 +908,7 @@ async fn dead_process(
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    let exit_said = exit.status != 503 || !lines.is_empty();
+    let exit_said = refused || exit.status != 503 || !lines.is_empty();
     block.push(format!(
         "the driver's log of the door's lines for its 503s ({}): {}",
         lines.len(),
@@ -917,11 +927,24 @@ async fn dead_process(
         &format!("{base}/_tenir/session"),
         None,
     )?;
+    let end_failed = ended.status != 204;
     block.push(format!(
-        "caller-a ends the session: {} {}",
+        "caller-a ends the session: {} {}{}",
         ended.status,
-        ended.body.trim()
+        ended.body.trim(),
+        if end_failed {
+            " (the end failed: the session is left to its expiry)"
+        } else {
+            ""
+        }
     ));
+    if refused {
+        block.push(format!(
+            "NOT OBSERVED: the door or the session driver refused the exit request each time, {} {:?}, so the process was never asked to end",
+            exit.status,
+            exit.body.trim()
+        ));
+    }
     let text = block.join("\n  ") + "\n";
     trace.write("dead-process.txt", &text);
     for line in &block {
@@ -930,6 +953,12 @@ async fn dead_process(
     super::sessions::notice(
         "agent-fault-worker, a dead process",
         &block[1..].join(" / "),
+    );
+    ensure!(
+        !refused,
+        "cannot observe a dead process: the door or the session driver refused the exit request each time ({} {:?})",
+        exit.status,
+        exit.body.trim()
     );
     ensure!(
         exit_said,

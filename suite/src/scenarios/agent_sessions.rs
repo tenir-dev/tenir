@@ -155,7 +155,7 @@ pub(super) fn patiently(
 }
 
 /// The seconds an answer's `Retry-After` asks for.
-fn retry_after(headers: &str) -> Option<u64> {
+pub(super) fn retry_after(headers: &str) -> Option<u64> {
     headers.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         name.trim()
