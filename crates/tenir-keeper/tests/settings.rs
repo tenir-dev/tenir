@@ -3306,7 +3306,11 @@ async fn an_approved_pull_request_that_restarts_workers_keeps_its_approval_throu
         "The pull request stays open, and keeps its approval",
         "A person can still merge it by hand: it keeps its approval and its gate passed, since the gate does not read the cluster. Merged by hand, it restarts the workers while a team's session driver does not lead, and the sessions of that team lose what they wrote since their last save.",
     ] {
-        assert!(said[0].body.contains(words), "{words:?} in {}", said[0].body);
+        assert!(
+            said[0].body.contains(words),
+            "{words:?} in {}",
+            said[0].body
+        );
     }
     checks.driver_leads("growth");
     match keeper.tick().await {
