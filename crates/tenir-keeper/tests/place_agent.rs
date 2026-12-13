@@ -356,6 +356,7 @@ async fn each_accepted_agent_is_placed_by_a_change_of_its_own_and_nothing_is_wra
             "platform/lab/system/tenir-credentials/restart.yaml",
             "platform/lab/system/tenir-runs-growth/namespace.yaml",
             "platform/lab/system/tenir-runs-growth/scenario.yaml",
+            "platform/lab/system/tenir-runs-growth/session-driver-workers.yaml",
             "platform/lab/system/tenir-runs-growth/session-driver.yaml",
         ]
         .map(String::from)
