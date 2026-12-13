@@ -14,10 +14,10 @@ COPY --from=build --chown=10001:10001 /data /data
 
 # Tenir's inspection of an image reads these three to draft the agent's
 # settings: the port, the kept directory and the ready path, which the
-# health check's command carries.
+# health check carries as an HTTP address on this machine.
 EXPOSE 80
 VOLUME /data
-HEALTHCHECK --interval=10s --timeout=3s --start-period=2s CMD ["/notes", "healthcheck", "/healthz"]
+HEALTHCHECK --interval=10s --timeout=3s --start-period=2s CMD ["/notes", "healthcheck", "http://localhost/healthz"]
 
 USER 10001:10001
 ENTRYPOINT ["/notes"]

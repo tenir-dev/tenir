@@ -196,9 +196,11 @@ impl Run {
 /// suspends a session idle for `suspendAfter`, saves one that runs past
 /// `saveEvery`, deletes one idle for `sessions.expireAfter`, ends one at its
 /// caller's `DELETE …/_tenir/session`, and keeps at most `atOnce` running by
-/// suspending the quietest. It does not yet draft an agent, run a trial of
-/// one, place a new version over a placed agent, take one off, measure a
-/// resume, or restore a crashed session. So `resumeWithin` and
+/// suspending the quietest. Tenir drafts a declared agent from its image,
+/// which it copies into the charter's registry by its digest and inspects.
+/// It does not yet run a trial of an agent, place a new version over a
+/// placed agent, take one off, measure a resume, or restore a crashed
+/// session. So `resumeWithin` and
 /// `moveEveryone` are accepted and not acted on yet. A change of a placed
 /// agent's `callers`, `resumeWithin`, `answerWithin`, `suspendAfter`,
 /// `sessions` or `moveEveryone`, here, of `keep.saveEvery`, of the hosts,

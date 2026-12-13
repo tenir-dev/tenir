@@ -7,6 +7,7 @@
 
 use anyhow::{Context, anyhow, bail};
 use tenir_githost::NewChange;
+use tenir_record::agent::Caller;
 use tenir_record::charter::Charter;
 use tenir_record::decision::{Answer, Crew, Decision};
 use tenir_record::parse::from_yaml;
@@ -88,6 +89,59 @@ pub fn declare(
         &format!("declare {team}/{name}"),
     )?;
     declaration(image, team, name)
+}
+
+/// Declare an agent: what the owner points at, the callers that may use
+/// it, and nothing Tenir drafts.
+pub fn declare_agent(
+    record: &Snapshot,
+    login: &Login,
+    image: &str,
+    team: &Name,
+    name: &Name,
+    callers: &[Caller],
+) -> anyhow::Result<NewChange> {
+    may(
+        charter(record)?,
+        &Crew::Team(team.clone()),
+        login,
+        &format!("declare {team}/{name}"),
+    )?;
+    agent_declaration(image, team, name, callers)
+}
+
+/// The declaration of an agent, as `tenir declare --agent --dry-run` shows
+/// it: its image and its callers. Tenir drafts the rest from the image.
+pub fn agent_declaration(
+    image: &str,
+    team: &Name,
+    name: &Name,
+    callers: &[Caller],
+) -> anyhow::Result<NewChange> {
+    let mut text = format!(
+        "# Declared with tenir declare. Tenir drafts the rest of this file in its card on this pull request.\nkind: Workload\nversion: v1alpha1\ntype: agent\nteam: {team}\nimage: {image}\n"
+    );
+    if !callers.is_empty() {
+        let listed: Vec<String> = callers.iter().map(|c| format!("\"{c}\"")).collect();
+        text.push_str(&format!("serve:\n  callers: [{}]\n", listed.join(", ")));
+    }
+    let workload: Workload = from_yaml(&text).map_err(|errors| {
+        let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        anyhow!("the workload file would not read: {}", lines.join("; "))
+    })?;
+    debug_assert_eq!(workload.completeness(0), Completeness::Declared);
+    Ok(NewChange {
+        branch: format!("declare/{team}/{name}"),
+        title: format!("Declare {team}/{name}"),
+        body: format!(
+            "Declared with `tenir declare --agent` from `{image}`. Tenir inspects the image, copies it into the charter's registry by its digest, and posts the completed workload file on this pull request; it does not run an agent's image yet."
+        ),
+        files: [(
+            format!("workloads/{team}/{name}/workload.yaml"),
+            Some(text.into_bytes()),
+        )]
+        .into(),
+    })
 }
 
 /// The declaration itself, as `tenir declare --dry-run` shows it.

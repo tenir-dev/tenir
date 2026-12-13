@@ -51,6 +51,7 @@ A command line that `tenir` cannot parse, such as an unknown flag or a missing a
 | [`starts`](#tenir-starts) | Prints the commit each change under way began from | Anyone; the gate's workflow runs it | A local clone of the record |
 | [`wrap`](#tenir-wrap) | Appends the runner layer to an image and pushes it | The keeper's wrap Job | A registry |
 | [`check-wrap`](#tenir-check-wrap) | Checks a wrapped image against its original | Anyone | A registry |
+| [`stage`](#tenir-stage) | Copies an agent's image into the charter's registry by its digest, as it is | The keeper's stage Job | Registries |
 
 ### Inside the cluster
 
@@ -182,13 +183,15 @@ Declare an image as a team's workload, in a pull request in your name.
 tenir declare [OPTIONS] --team <TEAM> <IMAGE>
 ```
 
-It opens a pull request from `declare/<team>/<name>` that adds a minimal `workloads/<team>/<name>/workload.yaml`. The keeper picks it up, drafts the rest of the file and posts it in its card on the pull request. Tenir pushes nothing onto the pull request: [`tenir accept`](#tenir-accept) commits the draft in your name and accepts it.
+It opens a pull request from `declare/<team>/<name>` that adds a minimal `workloads/<team>/<name>/workload.yaml`. The keeper picks it up, drafts the rest of the file and posts it in its card on the pull request. For a task it wraps the image and runs it once. For an agent it copies the image into the charter's registry by its digest with [`tenir stage`](#tenir-stage), reads the ports it exposes, its volumes and its health check's path, and runs nothing yet. Tenir pushes nothing onto the pull request: [`tenir accept`](#tenir-accept) commits the draft in your name and accepts it.
 
 | Argument or flag | Meaning |
 | --- | --- |
 | `<IMAGE>` | The image, such as `ghcr.io/acme/agent:1.4`. |
 | `--team <TEAM>` | The team that owns the workload. |
-| `--name <NAME>` | The workload's name. Without it, the image's last name: `notes-agent` for `ghcr.io/acme/notes-agent:1.0`. At most 42 characters. |
+| `--name <NAME>` | The workload's name. Without it, the image's last name: `notes-agent` for `ghcr.io/acme/notes-agent:1.0`. At most 42 characters, and at most 40 for an agent. |
+| `--agent` | The image serves HTTP on port 80 as an agent, rather than running as a task. |
+| `--caller <CALLER>` | With `--agent`: who may call it, `team/name` for a Tenir task or agent or `pod:namespace/account` for a pod's service account. Repeat it for each caller. Tenir does not guess callers: an agent with none cannot be accepted. |
 | `--dry-run` | Print the file instead of opening the pull request. It needs no sign-in. |
 | `--as`, `--repo`, `--api`, `--token`, `--local` | See [Acting in your name](#acting-in-your-name). |
 
@@ -904,6 +907,29 @@ It reads only manifests and configs, and exits with status 1 when the wrapped im
 ```bash
 tenir check-wrap ghcr.io/acme/tenir/notes-agent@sha256:<digest> \
   --original ghcr.io/acme/notes-agent:1.0 --runner "$RUNNER_LAYER" --arch arm64
+```
+
+## `tenir stage`
+
+Copy an agent's image into the charter's registry by its digest, as it is.
+
+```text
+tenir stage [OPTIONS] --to <TO> <IMAGE>
+```
+
+Agent Substrate runs an agent's image as it is, so Tenir never wraps it: it copies it, by its digest, into the registry the cluster's nodes pull from, and the draft names that copy. It reads the image for the cluster's node architecture, copies its manifest and layers to `<TO>/<the image's last name>` under the same digest, beside a tag made of `stage-` and the first 16 hexadecimal characters of that digest, such as `stage-3f9a1c0e7b2d4a65`, and prints what it read of the image: its command, the ports it exposes, its volumes and its health check's path, which it reads only from an HTTP address on the image's own machine, such as `http://localhost/healthz`. Only the image for that one architecture is copied, not an index of several: nodes of another architecture cannot run the copy. The config it reads is at most 4 MiB, and what it prints of an agent's image is bounded: at most 64 volumes, 64 ports, 128 labels, 128 variable names and 64 arguments, each value at most 1024 characters, with a sentence for each bound that cut. A second run copies nothing. The keeper runs it as a Job that holds the push credential, when a team declares an agent.
+
+| Argument or flag | Meaning |
+| --- | --- |
+| `<IMAGE>` | The owner's image, such as `ghcr.io/acme/release-helper:1.4`. |
+| `--to <TO>` | The charter's registry path to copy to, such as `ghcr.io/acme/tenir`. |
+| `--arch <ARCH>` | The cluster's node architecture, such as `arm64`. Without it, this machine's. |
+| `--registry-config <FILE>` | A Docker configuration file whose `auths` hold the registries' credentials. Without it, `$DOCKER_CONFIG/config.json` or `~/.docker/config.json`. Read as a file alone: an entry left to a credential helper is refused. |
+| `--endpoint <REGISTRY=URL>` | Reach a registry elsewhere than at its name, such as `localhost:5001=http://kind-registry:5000` in kind. |
+| `--json` | Print the result as JSON. |
+
+```bash
+tenir stage ghcr.io/acme/release-helper:1.4 --to ghcr.io/acme/tenir --arch arm64
 ```
 
 ## `tenir copy-images`

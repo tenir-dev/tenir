@@ -117,7 +117,7 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 [[ -n "${healthy}" ]] || { echo "the notes agent never became healthy" >&2; docker inspect -f '{{json .State.Health}}' "${tag}-notes" >&2; exit 1; }
-test "$(docker inspect -f '{{json .Config.Healthcheck.Test}}' "${tag}-notes")" = '["CMD","/notes","healthcheck","/healthz"]'
+test "$(docker inspect -f '{{json .Config.Healthcheck.Test}}' "${tag}-notes")" = '["CMD","/notes","healthcheck","http://localhost/healthz"]'
 
 # On a stop it ends by itself and promptly: it traps no SIGTERM, and the
 # platform relies on that. Go's runtime ends a process that took SIGTERM with

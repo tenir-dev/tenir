@@ -37,6 +37,7 @@ The gate, and each step by hand:
   starts       The commit each change under way began from, at a revision
   wrap         Append the runner layer to an owner's image and push the result
   check-wrap   Check that a wrapped image is its original plus exactly the runner layer
+  stage        Copy an agent's image into the charter's registry by its digest, as it is
 
 Inside the cluster:
   keeper       Run the keeper, inside the cluster
