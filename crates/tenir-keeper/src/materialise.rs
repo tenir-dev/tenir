@@ -53,8 +53,9 @@ pub fn agent_change(placed: &PlacedAgent, accepted: &Workload) -> String {
     let rest = placed.besides_new_version(accepted);
     match (version.is_empty(), rest.is_empty()) {
         (true, _) => format!(
-            "its change of {} is no new version, so Tenir places it again; until that placement merges and the door serves it, the agent serves as it was placed before, with the callers, reach and atOnce placed then",
-            rest.join(", ")
+            "its change of {} is no new version, so Tenir places it again; until that placement merges and the door serves it, the agent serves as it was placed before, with the callers, reach and atOnce placed then{}",
+            rest.join(", "),
+            lowered_at_once(placed, accepted)
         ),
         (false, true) => format!(
             "its change of {} is a new version: {NEW_VERSION_WAITS}",
@@ -65,6 +66,19 @@ pub fn agent_change(placed: &PlacedAgent, accepted: &Workload) -> String {
             version.join(", "),
             rest.join(", ")
         ),
+    }
+}
+
+/// What a status adds when a change placed again lowers `atOnce`: once it
+/// holds, the session driver refuses every new session while as many run
+/// as the lower `atOnce` allows, and nothing in this release ends a
+/// session, so the count does not fall by itself.
+fn lowered_at_once(placed: &PlacedAgent, accepted: &Workload) -> String {
+    match accepted.allocation.as_ref().map(|a| a.at_once) {
+        Some(lower) if lower < placed.allocation.at_once => format!(
+            "; once it holds, every new session is refused, with 503, while {lower} or more sessions run, until their count falls below {lower}, and nothing ends a session yet"
+        ),
+        _ => String::new(),
     }
 }
 
@@ -452,7 +466,7 @@ pub async fn materialise<H: GitHost + Sync>(
                     said.insert(
                         (*workload).clone(),
                         format!(
-                            "#{}, which places it again on {cluster}, was closed without a merge; to let Tenir go on, reopen it",
+                            "#{0}, which places it again on {cluster}, was closed without a merge; to let Tenir go on, change the agent's file again, and Tenir places it again in a change of its own, or reopen #{0}, which was made on main as it was then and may no longer merge",
                             found.change.number
                         ),
                     );

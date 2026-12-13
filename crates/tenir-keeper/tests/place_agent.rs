@@ -2645,9 +2645,13 @@ async fn a_change_that_is_no_new_version_is_placed_again() {
         assert!(placed.same_version(file), "{what}");
         // The status, before: what the change is and what holds meanwhile.
         let fields = placed.differs(file).join(", ");
-        let words = format!(
+        let mut words = format!(
             "its change of {fields} is no new version, so Tenir places it again; until that placement merges and the door serves it, the agent serves as it was placed before, with the callers, reach and atOnce placed then"
         );
+        // A lowered atOnce says what it does to new sessions.
+        if what == "a lowered atOnce" {
+            words.push_str("; once it holds, every new session is refused, with 503, while 4 or more sessions run, until their count falls below 4, and nothing ends a session yet");
+        }
         assert_eq!(agent_change(placed, file), words, "{what}");
         assert_eq!(
             helper_says(&record),
@@ -3115,7 +3119,7 @@ async fn a_placement_again_that_a_person_closed_is_said_and_a_later_change_opens
     assert_eq!(
         said[&workload("growth/release-helper")],
         format!(
-            "#{number}, which places it again on lab, was closed without a merge; to let Tenir go on, reopen it"
+            "#{number}, which places it again on lab, was closed without a merge; to let Tenir go on, change the agent's file again, and Tenir places it again in a change of its own, or reopen #{number}, which was made on main as it was then and may no longer merge"
         )
     );
     // The owner changes the file again, and it merges: its own change
