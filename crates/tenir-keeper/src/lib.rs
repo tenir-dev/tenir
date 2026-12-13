@@ -3892,7 +3892,7 @@ where
         let said = self.host.comments(&found.change).await?;
         if !said.iter().any(|c| c.body.contains(&key)) {
             let body = format!(
-                "{HELD_MERGE}: it restarts the worker pool's workers, and it must not be merged while a team's session driver does not lead. {key} {why}\n\nThe pull request stays open, and keeps its approval: Tenir merges it once every team's driver leads. Do not merge it by hand meanwhile."
+                "{HELD_MERGE}: it restarts the worker pool's workers, and it must not be merged while a team's session driver does not lead. {key} {why}\n\nThe pull request stays open, and keeps its approval: Tenir merges it once every team's driver leads. {HELD_BY_HAND}"
             );
             self.host.comment(&found.change, &body).await?;
         }
@@ -6204,6 +6204,10 @@ const DRIVERS_CHECK: &str = "session-drivers";
 /// main it was made on, and while it is the plan's step
 /// (`close_moved_hold`).
 const HELD_MERGE: &str = "Tenir holds the merge of this pull request";
+
+/// What a merge by hand of a pull request held for the drivers does, as
+/// Tenir says it on that pull request. The gate does not read the cluster.
+const HELD_BY_HAND: &str = "A person can still merge it by hand: it keeps its approval and its gate passed, since the gate does not read the cluster. Merged by hand, it restarts the workers while a team's session driver does not lead, and the sessions of that team lose what they wrote since their last save.";
 
 /// What ops read of a wait for the drivers before a change starts.
 const DRIVERS_BEFORE: &str = "Nothing of the change has begun and nothing is paused: it waits until every team's driver leads, whatever time passes, and no word of a person's lifts that, since only a team's driver saves the sessions on a worker that goes away. A release of Tenir and a workload's coming-off still move meanwhile. An agent cannot be taken off yet, so for a team whose driver cannot be brought back the way out is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace: the keeper then goes on by itself.";
