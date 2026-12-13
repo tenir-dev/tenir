@@ -3285,7 +3285,10 @@ async fn an_approved_pull_request_that_restarts_workers_keeps_its_approval_throu
             other => panic!("{other:?}"),
         }
         let still = titled(&keeper, "Change tenir-workers's settings: the pause step").await;
-        assert_eq!(still.change.number, pause.change.number, "the same pull request");
+        assert_eq!(
+            still.change.number, pause.change.number,
+            "the same pull request"
+        );
         assert_eq!(still.gate, Gate::Passed, "it keeps its approval");
     }
     let said = keeper.host.comments(&pause.change).await.unwrap();
@@ -3295,7 +3298,11 @@ async fn an_approved_pull_request_that_restarts_workers_keeps_its_approval_throu
         "{}",
         said[0].body
     );
-    assert!(said[0].body.contains("The pull request stays open, and keeps its approval"));
+    assert!(
+        said[0]
+            .body
+            .contains("The pull request stays open, and keeps its approval")
+    );
     checks.driver_leads("growth");
     match keeper.tick().await {
         Status::Merged { change, .. } => assert_eq!(change, pause.change.number),
@@ -3481,7 +3488,11 @@ async fn an_overdue_wait_whose_post_fails_is_told_again_at_the_next_tick() {
             other => panic!("{other:?}"),
         }
     }
-    assert!(said[0].contains("ops are not told yet: the post failed ("), "{}", said[0]);
+    assert!(
+        said[0].contains("ops are not told yet: the post failed ("),
+        "{}",
+        said[0]
+    );
     assert!(said[0].contains("4 more times"), "{}", said[0]);
     assert!(said[1].contains("3 more times"), "{}", said[1]);
     for why in &said[2..] {
@@ -3734,8 +3745,7 @@ impl tenir_keeper::checks::run::RunChecks for Runs {
 /// they were, so with a team's driver down it opens nothing, and it opens
 /// once the driver leads.
 #[tokio::test]
-async fn a_repair_that_would_revert_the_pool_s_change_opens_nothing_while_a_driver_does_not_lead()
-{
+async fn a_repair_that_would_revert_the_pool_s_change_opens_nothing_while_a_driver_does_not_lead() {
     use tenir_keeper::checks::run::{Cause, Finding, RunCheck};
     let dir = TempDir::new().unwrap();
     let checks = Checks::default();
@@ -4150,7 +4160,9 @@ async fn a_driver_lost_after_the_pause_past_its_time_fails_the_step_and_the_undo
         .find(|d| d.is_open() && d.cause.starts_with("check/tenir-workers/"))
         .expect("ops' decision");
     assert!(
-        decision.question.contains("session-drivers: the session driver of growth"),
+        decision
+            .question
+            .contains("session-drivers: the session driver of growth"),
         "{}",
         decision.question
     );
@@ -4202,7 +4214,9 @@ async fn a_driver_lost_after_agent_substrate_s_pause_past_its_time_fails_the_ste
         .find(|d| d.is_open() && d.cause.starts_with("check/agent-substrate/"))
         .expect("ops' decision");
     assert!(
-        decision.question.contains("session-drivers: the session driver of growth"),
+        decision
+            .question
+            .contains("session-drivers: the session driver of growth"),
         "{}",
         decision.question
     );

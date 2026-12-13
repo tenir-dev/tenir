@@ -2649,9 +2649,7 @@ where
             // every team's session driver leads. Its pull request stays
             // open meanwhile. Inside a change under way nothing else of the
             // platform moves; before a change starts, its ways out do.
-            if let MergeHold::Held { status, under_way } =
-                self.held_merge(&record, change).await?
-            {
+            if let MergeHold::Held { status, under_way } = self.held_merge(&record, change).await? {
                 if under_way {
                     return Ok(status);
                 }
@@ -3945,7 +3943,11 @@ where
                     (None, None) => {}
                 }
             }
-            (earliest, seen.keys().cloned().collect::<Vec<String>>(), said)
+            (
+                earliest,
+                seen.keys().cloned().collect::<Vec<String>>(),
+                said,
+            )
         };
         let late = past(earliest, self.drivers_within, at);
         Some(DriversDown {
@@ -6149,7 +6151,10 @@ struct DriverSeen {
 enum MergeHold {
     /// Its merge waits for the drivers: `status` says why. `under_way` when
     /// it is a step of a change already under way.
-    Held { status: Status, under_way: bool },
+    Held {
+        status: Status,
+        under_way: bool,
+    },
     Free,
 }
 
