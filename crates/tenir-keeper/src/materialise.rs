@@ -256,7 +256,7 @@ pub enum PlaceAgain {
     /// The change makes a new version: it waits whole.
     NewVersion,
     /// The entry to place again, or why none can be made.
-    Place(Result<PlacedAgent, String>),
+    Place(Result<Box<PlacedAgent>, String>),
 }
 
 /// The one place that says which change places a placed agent again, and
@@ -273,7 +273,7 @@ pub fn place_again(placed: &PlacedAgent, workload: &WorkloadRef, file: &Workload
     } else {
         // An agent placed again keeps the time it was first placed: its
         // sessions run on as they were.
-        PlaceAgain::Place(PlacedAgent::of(workload, file, placed.placed_at))
+        PlaceAgain::Place(PlacedAgent::of(workload, file, placed.placed_at).map(Box::new))
     }
 }
 
@@ -463,9 +463,9 @@ pub async fn materialise<H: GitHost + Sync>(
             }
             // An agent placed again keeps the time it was first placed: its
             // sessions run on as they were.
-            let entry = match again_entry
-                .unwrap_or_else(|| PlacedAgent::of(workload, file, Some(crate::now())))
-            {
+            let entry = match again_entry.unwrap_or_else(|| {
+                PlacedAgent::of(workload, file, Some(crate::now())).map(Box::new)
+            }) {
                 Ok(entry) => entry,
                 Err(why) => {
                     said.insert((*workload).clone(), format!("it cannot be placed: {why}"));
@@ -504,9 +504,9 @@ pub async fn materialise<H: GitHost + Sync>(
             let mut next = platform.clone();
             let fields = again.map(|placed| placed.differs(file).join(", "));
             match next.agents.iter_mut().find(|p| &p.workload == *workload) {
-                Some(placed) => *placed = entry,
+                Some(placed) => *placed = *entry,
                 None => {
-                    next.agents.push(entry);
+                    next.agents.push(*entry);
                     next.agents.sort_by(|a, b| a.workload.cmp(&b.workload));
                 }
             }
