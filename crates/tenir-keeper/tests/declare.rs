@@ -122,6 +122,14 @@ async fn a_member_s_declaration_is_picked_up_once_and_an_outsider_s_is_refused()
     let on_alice = comments(&alice).await;
     assert_eq!(on_alice.len(), 1);
     assert!(on_alice[0].body.contains(DRAFTING), "{on_alice:?}");
+    // The draft comes as a card: Tenir pushes nothing onto the pull request.
+    assert!(
+        on_alice[0].body.contains(
+            "then posts its card here with the drafted files, which `tenir accept` commits in your name"
+        ) && !on_alice[0].body.contains("push"),
+        "{}",
+        on_alice[0].body
+    );
     let on_mallory = comments(&mallory).await;
     assert_eq!(on_mallory.len(), 1);
     assert!(on_mallory[0].body.contains(REFUSED), "{on_mallory:?}");

@@ -163,7 +163,7 @@ where
                     )
                 } else {
                     format!(
-                        "Tenir is drafting `{workload}`: it inspects `{image}`, wraps it, runs it once under the draft allocation, and pushes the completed workload file to this pull request with what it measured.\n\n{DRAFTING}"
+                        "Tenir is drafting `{workload}`: it inspects `{image}`, wraps it, runs it once under the draft allocation, then posts its card here with the drafted files, which `tenir accept` commits in your name.\n\n{DRAFTING}"
                     )
                 };
                 host.comment(&status.change, &said).await?;
