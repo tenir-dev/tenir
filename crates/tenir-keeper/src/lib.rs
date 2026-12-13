@@ -1140,7 +1140,7 @@ where
                 },
             );
         }
-        let mark = draft::unread_mark(&status.head);
+        let mark = draft::unread_mark(&status.head, &why);
         // Nothing that a registry or a log says reads as one of Tenir's marks.
         let why = why.replace("<!--", "<! --");
         if !declare::marked(comments, charter, &mark) {
@@ -1148,7 +1148,7 @@ where
                 .comment(
                     &status.change,
                     &format!(
-                        "Tenir has not drafted `{workload}` yet. {why}\n\nThe declaration stays open, and Tenir tries again by itself. Nothing is drafted until it has read the image.\n\n{mark}"
+                        "Tenir has not drafted `{workload}` yet. {why}\n\nThe declaration stays open, and Tenir tries again by itself. Nothing is drafted while this holds.\n\n{mark}"
                     ),
                 )
                 .await?;

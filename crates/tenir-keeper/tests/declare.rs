@@ -1385,3 +1385,45 @@ async fn an_agent_s_card_with_31_long_kept_directories_is_posted() {
     let workload: tenir_record::workload::Workload = tenir_record::parse::from_yaml(&text).unwrap();
     assert_eq!(workload.kept_files().len(), 31);
 }
+
+/// A hold is said once for each head and reason: the same reason on the
+/// same head is not said again, a new one is, and the closing sentence is
+/// true of each (second review, finding 3).
+#[tokio::test]
+async fn a_hold_is_said_once_for_each_head_and_reason() {
+    use tenir_keeper::draft::Found;
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let helper = host
+        .open_change_as(agent_declaration("growth", "helper"), "alice")
+        .unwrap();
+    let (mut keeper, stages) = staging(host);
+    keeper.draft_again_after = std::time::Duration::ZERO;
+    let ends = |why: &str| {
+        *stages.ends.lock().unwrap() = Some(Found {
+            notes: vec![why.to_owned()],
+            ..Found::default()
+        });
+    };
+    let holds = |said: &[String]| {
+        said.iter()
+            .filter(|b| b.contains("Tenir has not drafted `growth/helper` yet"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    ends("Tenir could not read its Jobs: jobs.batch is forbidden.");
+    keeper.tick().await;
+    keeper.tick().await;
+    assert_eq!(holds(&said(&keeper, &helper).await).len(), 1);
+    ends("The stage reported another digest.");
+    keeper.tick().await;
+    keeper.tick().await;
+    let held = holds(&said(&keeper, &helper).await);
+    assert_eq!(held.len(), 2, "{held:#?}");
+    assert!(held[1].contains("The stage reported another digest."));
+    assert!(
+        held.iter()
+            .all(|h| !h.contains("until it has read the image")),
+        "{held:#?}"
+    );
+}

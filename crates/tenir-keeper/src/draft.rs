@@ -57,9 +57,18 @@ pub struct Found {
 }
 
 /// On Tenir's comment on a declaration whose image it could not read. It
-/// names the head, so each head is told once.
-pub fn unread_mark(head: &tenir_githost::Revision) -> String {
-    format!("<!-- tenir:declaration unread {} -->", head.0)
+/// names the head and the reason, so each head is told each reason once. A
+/// reason is told by its words without their digits: a log's times and
+/// counts do not make it a new reason.
+pub fn unread_mark(head: &tenir_githost::Revision, reason: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let words: String = reason.chars().filter(|c| !c.is_ascii_digit()).collect();
+    let hash: String = Sha256::digest(words.as_bytes())
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("<!-- tenir:declaration unread {} {hash} -->", head.0)
 }
 
 /// The draft on Tenir's card when its workload file holds no digest, as a
