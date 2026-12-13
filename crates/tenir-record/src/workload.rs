@@ -200,8 +200,15 @@ impl Run {
 /// one, place a new version over a placed agent, take one off, measure a
 /// resume, or restore a crashed session. So `resumeWithin` and
 /// `moveEveryone` are accepted and not acted on yet. A change of a placed
-/// agent's `callers`, its reach or its `atOnce` passes the gate and does not
-/// take effect: the placed ones stay in force.
+/// agent's `callers`, `resumeWithin`, `answerWithin`, `suspendAfter`,
+/// `sessions` or `moveEveryone`, here, of `keep.saveEvery`, of the hosts,
+/// repositories and agents it reaches, or of its `atOnce` is no new
+/// version: once it is accepted, Tenir places the agent again, and the
+/// change holds once the door serves the new placement and the team's
+/// session driver has read it. A change of `per`, `tenantsFrom` or `ready`
+/// here, or of its image, its limits, its kept directories or its model is
+/// a new version, and a change that holds one waits whole, the placed
+/// callers and reach staying in force.
 ///
 /// What a caller sees. A request that comes while its session is being
 /// suspended waits for the suspend, up to 2 seconds, and is then let in, and

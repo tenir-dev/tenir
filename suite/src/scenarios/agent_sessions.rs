@@ -7,7 +7,8 @@
 //! platform agent-first leaves, in the same job, after it: the notes sample,
 //! placed with short settings (`suspendAfter` 45 s, `sessions.max` 3,
 //! `expireAfter` 2 m, `atOnce` 2, in `fixtures/records/agent-first`), its team's
-//! session driver, and the callers caller-a and caller-b. Run alone on a
+//! session driver, and two callers it lists: caller-a and a second one
+//! (stranger, once agent-first has changed notes' callers). Run alone on a
 //! cluster without that platform, it says so and fails.
 //!
 //! What it shows, from the callers' pods through the door, and from Agent
@@ -33,9 +34,9 @@
 //!    reason, while Agent Substrate holds exactly `sessions.max` serving
 //!    sessions of notes, and no more than `atOnce` of them run.
 //! 3. Room under `atOnce` (design 6.4 step 3): with `atOnce` 2 and three
-//!    sessions, caller-b's second session made room by suspending life-1,
+//!    sessions, the second caller's second session made room by suspending life-1,
 //!    the quietest; life-1's next read makes room again, by suspending the
-//!    quietest of caller-b's, and reads its note back. Each suspend counts
+//!    quietest of the second caller's, and reads its note back. Each suspend counts
 //!    as room only while less than `suspendAfter` has passed since the
 //!    suspended session's last request: no idle suspend could have made it.
 //! 4. `DELETE …/_tenir/session` ends the caller's session: 204, and the
@@ -260,11 +261,38 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             && at_once < max,
         "agent-sessions needs notes' short settings (suspendAfter at most 2 m, expireAfter at most 5 m, atOnce under sessions.max), as fixtures/records/agent-first gives them"
     );
+    // The pods the agent lists as callers now: agent-first ends with a
+    // change of them, which drops caller-b and lists stranger.
+    let listed: Vec<&str> = settings
+        .callers
+        .iter()
+        .filter_map(|c| match c {
+            tenir_record::agent::Caller::Pod { namespace, account }
+                if namespace.as_str() == CALLERS =>
+            {
+                Some(account.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let second = *listed
+        .iter()
+        .find(|pod| **pod != "caller-a")
+        .with_context(|| {
+            format!("agent-sessions needs caller-a and a second pod caller of {CALLERS} listed by notes, which lists {listed:?}")
+        })?;
+    ensure!(
+        listed.contains(&"caller-a"),
+        "agent-sessions needs caller-a listed by notes, which lists {listed:?}"
+    );
     cluster
-        .kubectl(&["-n", CALLERS, "get", "pod", "caller-a", "caller-b"])
+        .kubectl(&["-n", CALLERS, "get", "pod", "caller-a", second])
         .context(
             "agent-sessions runs on the platform agent-first leaves: its callers are not there",
         )?;
+    trace.say(format!(
+        "notes lists the pod callers {listed:?}: caller-a and {second} make this scenario's calls"
+    ));
     let a = Caller {
         cluster,
         namespace: CALLERS,
@@ -273,7 +301,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let b = Caller {
         cluster,
         namespace: CALLERS,
-        pod: "caller-b",
+        pod: second,
     };
     let api = Api::default();
     let mut calls = Calls { trace, n: 0 };
@@ -289,18 +317,6 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             .collect::<Vec<_>>()
     ));
     if !left.is_empty() {
-        let listed: Vec<&str> = settings
-            .callers
-            .iter()
-            .filter_map(|c| match c {
-                tenir_record::agent::Caller::Pod { namespace, account }
-                    if namespace.as_str() == CALLERS =>
-                {
-                    Some(account.as_str())
-                }
-                _ => None,
-            })
-            .collect();
         for pod in &listed {
             let caller = Caller {
                 cluster,
@@ -461,7 +477,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     notice("agent-sessions resume", &verdict);
 
     // 2. sessions.max.
-    // The first of caller-b's sessions opens now: none of them can be idle
+    // The first of the second caller's sessions opens now: none of them can be idle
     // for suspendAfter before this has.
     let max_began = Instant::now();
     let mut refused = None;
@@ -470,7 +486,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         let (got, _) = patiently(
             &mut calls,
             &session,
-            &format!("caller-b opens session {session}"),
+            &format!("{second} opens session {session}"),
             &b,
             "GET",
             &format!("{base}/notes"),
@@ -482,7 +498,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
                 refused = Some((session, got));
                 break;
             }
-            other => anyhow::bail!("caller-b's session {session}: {other} {}", got.body),
+            other => anyhow::bail!("{second}'s session {session}: {other} {}", got.body),
         }
     }
     let (session, got) = refused.with_context(|| {
@@ -506,7 +522,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         at_refusal.len()
     );
     trace.say(format!(
-        "MAX: caller-b's session {session} was refused 429 ({}), with {max} serving sessions in Agent Substrate",
+        "MAX: {second}'s session {session} was refused 429 ({}), with {max} serving sessions in Agent Substrate",
         got.body.trim()
     ));
     let running = at_refusal
@@ -522,7 +538,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         "{running} sessions run, over atOnce {at_once}"
     );
 
-    // 3. Room under atOnce: caller-b's sessions made room by suspending
+    // 3. Room under atOnce: the second caller's sessions made room by suspending
     // life-1, the quietest; its read now makes room by suspending one of
     // theirs.
     let was = at_refusal
@@ -542,12 +558,12 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     );
     ensure!(
         was.state == ate::ActorState::Suspended && running_before.len() == at_once,
-        "caller-b's sessions should have made room by suspending life-1, the quietest, within seconds of its read and well before suspendAfter: life-1 reads {}, and {} of atOnce {at_once} sessions run: {at_refusal:?}",
+        "{second}'s sessions should have made room by suspending life-1, the quietest, within seconds of its read and well before suspendAfter: life-1 reads {}, and {} of atOnce {at_once} sessions run: {at_refusal:?}",
         was.state.as_str_name(),
         running_before.len()
     );
     trace.say(format!(
-        "ROOM: with atOnce {at_once}, caller-b's sessions made room by suspending life-1 ({}), at most {:.0} s after its read, under suspendAfter {} s: no idle suspend",
+        "ROOM: with atOnce {at_once}, {second}'s sessions made room by suspending life-1 ({}), at most {:.0} s after its read, under suspendAfter {} s: no idle suspend",
         life.name,
         life_quiet.as_secs_f64(),
         suspend_after.as_secs()
@@ -568,12 +584,12 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         again_read.body
     );
     let after_room = sessions(cluster, &api, trace, "after life-1 made room").await?;
-    // No session of caller-b's had been quiet longer than this when the
+    // No session of the second caller's had been quiet longer than this when the
     // list was read.
     let b_quiet = max_began.elapsed();
     ensure!(
         b_quiet < suspend_after,
-        "life-1's read made room {:.0} s after caller-b's first session opened, not under suspendAfter {} s: a suspend of one of them may be an idle one, and shows no room",
+        "life-1's read made room {:.0} s after {second}'s first session opened, not under suspendAfter {} s: a suspend of one of them may be an idle one, and shows no room",
         b_quiet.as_secs_f64(),
         suspend_after.as_secs()
     );
@@ -594,7 +610,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         running_before.iter().map(|s| &s.name).collect::<Vec<_>>()
     );
     trace.say(format!(
-        "ROOM: life-1's read made room by suspending {}, at most {:.0} s after caller-b's first session opened, under suspendAfter {} s: no idle suspend; it read its note back; {running_after} of atOnce {at_once} sessions run",
+        "ROOM: life-1's read made room by suspending {}, at most {:.0} s after {second}'s first session opened, under suspendAfter {} s: no idle suspend; it read its note back; {running_after} of atOnce {at_once} sessions run",
         made_room[0].name,
         b_quiet.as_secs_f64(),
         suspend_after.as_secs()
