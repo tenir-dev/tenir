@@ -398,8 +398,8 @@ fn the_engine_s_wording_follows_the_card() {
     );
 }
 
-/// An agent is not a task: what is said of it names no run, no finish time and
-/// no placement, which Tenir does not make for an agent yet.
+/// An agent is not a task: what is said of it names no run and no finish
+/// time, and a declared one says what its draft waits for.
 #[test]
 fn an_agent_is_not_described_as_a_task() {
     let root =
@@ -454,13 +454,25 @@ fn an_agent_is_not_described_as_a_task() {
         "500m CPU, 1Gi memory per session, 10 running at once"
     );
     assert!(!card.contains_key("runs"), "{card:?}");
-    // Declared in an open pull request: not drafted.
+    // Declared in an open pull request: its status says what it waits for.
     let declared = view("growth/helper");
     assert_eq!(declared.state, WorkloadState::Proposed);
-    assert!(
-        declared.because.contains("does not draft agents yet"),
-        "{}",
-        declared.because
+    assert_eq!(
+        declared.because,
+        "Tenir is drafting the agent in #10: it inspects the image, and copies it into the charter's registry when the charter names one"
+    );
+    let open = [OpenWorkload {
+        drafted: true,
+        ..open[0].clone()
+    }];
+    let views = workload_views(&record, &lab, &open, &[]);
+    let drafted = views
+        .iter()
+        .find(|v| v.workload == "growth/helper")
+        .unwrap();
+    assert_eq!(
+        drafted.because,
+        "Tenir drafted the agent in #10, from its image, with no trial run: it waits for its team to accept the draft, and Tenir places it once accepted"
     );
     // A task of the same record is as it was.
     let task = view("growth/release-notes");

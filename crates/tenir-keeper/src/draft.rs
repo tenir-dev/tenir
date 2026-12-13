@@ -14,6 +14,8 @@ use tenir_charter::{Outcome, Request, Revision, verdict};
 use tenir_oci::Inspection;
 use tenir_packs::Index;
 use tenir_packs::sizing::{HEADROOM, MEMORY_STEP};
+use tenir_record::agent::template::{KEPT_DIRS_MAX, READY_PATH_CHARS_MAX};
+use tenir_record::agent::{KeptDir, UrlPath};
 use tenir_record::charter::{Allocation, Charter, DRAFT};
 use tenir_record::parse::from_yaml;
 use tenir_record::scenario::Scenario;
@@ -43,6 +45,9 @@ pub struct Found {
     pub inspection: Option<Inspection>,
     /// The wrapped image, when the image was wrapped.
     pub wrapped: Option<String>,
+    /// An agent's image as staged in the charter's registry, by digest,
+    /// when it was staged.
+    pub staged: Option<String>,
     pub result: Option<RunResult>,
     /// What the owner should know: why there was no trial, or what failed.
     pub notes: Vec<String>,
@@ -285,6 +290,596 @@ pub fn file(workload: &Workload) -> String {
     format!(
         "# Drafted by Tenir from a trial run. Change what you know better; what you write stays.\n{body}"
     )
+}
+
+/// The port Agent Substrate sends an actor's requests to, with `PORT` set
+/// to it (design 4, "How it is declared").
+pub const AGENT_PORT: u16 = 80;
+
+/// The resume time the draft of an agent proposes when its owner names
+/// none: the longest the gate accepts, and the longest a cold start may
+/// take at the CPU limit before the trial refuses the image (design 4,
+/// step 4). Not measured: the trial is not built yet.
+pub const PROPOSED_RESUME: &str = "8s";
+
+/// Why an agent's draft is held, when it is: the image was not read, or,
+/// where the charter names a registry, it was not staged there. Each path
+/// that ends without an inspection says why in its notes.
+pub fn agent_held(found: &Found, charter: &Charter) -> Option<String> {
+    if let Some(why) = &found.unread {
+        return Some(why.clone());
+    }
+    let notes = || {
+        if found.notes.is_empty() {
+            None
+        } else {
+            Some(found.notes.join(" "))
+        }
+    };
+    if found.inspection.is_none() {
+        return Some(notes().unwrap_or_else(|| "Tenir has not read the image.".to_owned()));
+    }
+    if let Some(registry) = charter.registry() {
+        let Some(staged) = &found.staged else {
+            return Some(notes().unwrap_or_else(|| {
+                format!("Tenir has not staged the image into {}.", registry.wraps())
+            }));
+        };
+        // The stage Job runs Tenir's own image, but what it reports is
+        // checked all the same: the staged image lies under the charter's
+        // registry and is the inspected image, by its digest.
+        let under = format!("{}/", registry.wraps().as_str().trim_end_matches('/'));
+        let inspected = found.inspection.as_ref().map(|i| i.digest.as_str());
+        let digest = ImageRef::parse(staged)
+            .ok()
+            .and_then(|i| i.digest().map(str::to_owned));
+        if !staged.starts_with(&under) || digest.is_none() || digest.as_deref() != inspected {
+            return Some(format!(
+                "The stage reported the image {staged:?}, which is not the inspected image ({}) under {}: Tenir drafts nothing from it.",
+                inspected.unwrap_or("no digest"),
+                registry.wraps()
+            ));
+        }
+    }
+    None
+}
+
+/// The most characters of one value from an image that Tenir shows.
+pub const SHOWN_CHARS_MAX: usize = 120;
+
+/// A value read from an image, as Tenir shows it on a card, in a comment
+/// or in a log line: in a code span, so that no link, mention, image or
+/// HTML in it renders; on one line, every control character shown as `?`;
+/// with no backtick, which would close the span; cut at
+/// [`SHOWN_CHARS_MAX`] characters; and with nothing that reads as one of
+/// Tenir's marks.
+pub fn shown(value: &str) -> String {
+    shown_within(value, SHOWN_CHARS_MAX)
+}
+
+/// The most characters of a note on an image's label that Tenir shows.
+pub const NOTE_CHARS_MAX: usize = 400;
+
+/// [`shown`], cut at `max` characters.
+pub fn shown_within(value: &str, max: usize) -> String {
+    let mut text: String = value
+        .chars()
+        .take(max)
+        .map(|c| match c {
+            '`' => '\'',
+            c if c.is_control() => '?',
+            c => c,
+        })
+        .collect();
+    if value.chars().count() > max {
+        text.push('…');
+    }
+    format!("`{}`", unmarked(&text))
+}
+
+/// `text` with nothing in it that reads as one of Tenir's marks, which are
+/// HTML comments: what an image, a registry or a log says never starts or
+/// ends one.
+pub fn unmarked(text: &str) -> String {
+    text.replace("<!--", "<! --").replace("-->", "-- >")
+}
+
+/// How many of the directories a draft leaves out it names; the others
+/// it counts.
+const NAMED_AT_MOST: usize = 5;
+
+/// `items` named, at most [`NAMED_AT_MOST`] of them, and the others counted.
+fn some_of(items: &[String]) -> String {
+    if items.len() <= NAMED_AT_MOST {
+        return crate::build::and_list(items);
+    }
+    format!(
+        "{} and {} more",
+        items[..NAMED_AT_MOST].join(", "),
+        items.len() - NAMED_AT_MOST
+    )
+}
+
+/// The directories a draft keeps from an image's volumes, so that the file
+/// passes the record's check and the gate: of the directories that lie one
+/// inside the other, the outermost; of those that are the same directory
+/// written two ways, one; and at most [`KEPT_DIRS_MAX`], in the order the
+/// image lists them. With them, a sentence for each kind of volume left out
+/// and why.
+pub fn kept_from_volumes(volumes: &[String]) -> (Vec<KeptDir>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut parsed = Vec::new();
+    let mut unkept = Vec::new();
+    for volume in volumes {
+        match KeptDir::parse(volume) {
+            Ok(dir) => parsed.push(dir),
+            Err(_) => unkept.push(shown(volume)),
+        }
+    }
+    if !unkept.is_empty() {
+        warnings.push(format!(
+            "The image declares {} {}, which a session cannot keep: a kept directory is an absolute path of letters, digits, '.', '_', '-' and '/', with no '.' or '..' part, not the root and not under /run/ate.",
+            if unkept.len() == 1 {
+                "the volume"
+            } else {
+                "the volumes"
+            },
+            some_of(&unkept),
+        ));
+    }
+    // The outermost first: a directory is kept unless one kept already is
+    // it or holds it.
+    let mut by_depth: Vec<&KeptDir> = parsed.iter().collect();
+    by_depth.sort_by_key(|d| (d.as_str().matches('/').count(), d.as_str().to_owned()));
+    let mut outermost: Vec<&KeptDir> = Vec::new();
+    let mut inside = Vec::new();
+    let mut twice = Vec::new();
+    for dir in by_depth {
+        match outermost.iter().find(|k| k.overlaps(dir)) {
+            Some(k) if *k == dir => twice.push(dir.to_string()),
+            Some(k) => inside.push(format!("{dir} (inside {k})")),
+            None => outermost.push(dir),
+        }
+    }
+    let mut kept: Vec<KeptDir> = Vec::new();
+    for dir in &parsed {
+        if outermost.contains(&dir) && !kept.contains(dir) {
+            kept.push(dir.clone());
+        }
+    }
+    if !twice.is_empty() {
+        twice.dedup();
+        warnings.push(format!(
+            "The image declares {} more than once, written two ways: the draft keeps each once.",
+            some_of(&twice)
+        ));
+    }
+    if !inside.is_empty() {
+        warnings.push(format!(
+            "The draft leaves out {}: a session keeps a directory with all it holds, so the record takes no directory inside another.",
+            some_of(&inside)
+        ));
+    }
+    if kept.len() > KEPT_DIRS_MAX {
+        let over: Vec<String> = kept
+            .split_off(KEPT_DIRS_MAX)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        warnings.push(format!(
+            "The image declares {} directories a session could keep, and an agent keeps at most {KEPT_DIRS_MAX}: the draft keeps the first {KEPT_DIRS_MAX} and leaves out {}. Keep under keep.files those that hold what a session must find again.",
+            KEPT_DIRS_MAX + over.len(),
+            some_of(&over)
+        ));
+    }
+    (kept, warnings)
+}
+
+/// The draft of an agent, from its inspection and its stage, with no trial.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentDraft {
+    pub completed: Workload,
+    /// What Tenir proposed where the owner wrote nothing and nothing was
+    /// read from the image, with the rule it came from: none of it is
+    /// measured.
+    pub proposed: Vec<String>,
+    /// What the inspection read and the draft took from the image.
+    pub read: Vec<String>,
+    /// What the owner should do before accepting: said under the card. None
+    /// of it stops the draft.
+    pub warnings: Vec<String>,
+}
+
+/// How many sessions of `cpu` and `memory` fit in the team's allocation
+/// next to its other accepted workloads, at their own `atOnce`: at most
+/// `max`, and 0 when none fits. With no allocation for the team, `None`.
+/// Where none fits the draft proposes 1, and the gate sends the room for it
+/// to ops.
+pub fn sessions_that_fit(
+    cpu: &Quantity,
+    memory: &Quantity,
+    share: Option<&Allocation>,
+    others: &[&Workload],
+    max: u32,
+) -> Option<u32> {
+    let share = share?;
+    let held = |f: fn(&WorkloadAllocation) -> u128| {
+        others
+            .iter()
+            .filter_map(|o| o.allocation.as_ref())
+            .map(|o| f(o) * u128::from(o.at_once))
+            .sum::<u128>()
+    };
+    let free_cpu = share.cpu.millis().saturating_sub(held(|o| o.cpu.millis()));
+    let free_memory = share
+        .memory
+        .millis()
+        .saturating_sub(held(|o| o.memory.millis()));
+    let fit = (free_cpu / cpu.millis().max(1)).min(free_memory / memory.millis().max(1));
+    Some(u32::try_from(fit).unwrap_or(u32::MAX).min(max.max(1)))
+}
+
+fn listed_or(items: &[String], none: &str) -> String {
+    if items.is_empty() {
+        none.to_owned()
+    } else {
+        crate::build::and_list(items)
+    }
+}
+
+/// The declaration of an agent with what is missing filled in, from what
+/// the inspection read of the image and from the charter, and never over
+/// what the owner wrote:
+///
+/// - the image: the staged one, in the charter's registry by its digest;
+///   with no registry, the owner's pinned by digest, as a task's is;
+/// - `serve.ready`: the path the image's health check asks;
+/// - `keep.files`: the directories the image declares as volumes;
+/// - `serve.resumeWithin`: [`PROPOSED_RESUME`];
+/// - the allocation: the charter's draft allocation for each session's CPU
+///   and memory, as a task's draft proposes where its trial measured
+///   nothing, and as many sessions at once as fit in the team's allocation
+///   next to its other workloads, at most `sessions.max`.
+///
+/// `others` are the team's other accepted workloads, as main holds them.
+pub fn complete_agent(
+    declared: &Workload,
+    found: &Found,
+    charter: &Charter,
+    others: &[&Workload],
+) -> AgentDraft {
+    let mut workload = declared.clone();
+    let mut proposed = Vec::new();
+    let mut read = Vec::new();
+    let mut warnings = Vec::new();
+    let inspection = found.inspection.as_ref();
+    if let Some(staged) = found.staged.as_ref().and_then(|s| ImageRef::parse(s).ok()) {
+        workload.image = staged;
+    } else if workload.image.digest().is_none()
+        && let Some(pinned) = inspection.and_then(|i| ImageRef::parse(&i.pinned).ok())
+    {
+        workload.image = pinned;
+    }
+    let mut serve = workload.serve.take().unwrap_or_default();
+    if let Some(i) = inspection {
+        warnings.extend(i.cut.iter().cloned());
+        let ports: Vec<String> = i.exposed_ports.iter().map(|p| shown(p)).collect();
+        if !i.exposes(AGENT_PORT) {
+            warnings.push(format!(
+                "The image exposes {}, not port {AGENT_PORT}. Agent Substrate sends each request to port {AGENT_PORT} of the agent, with `PORT={AGENT_PORT}` set, so an agent that listens elsewhere fails every request. Make it listen on `$PORT`, or on port {AGENT_PORT}, and declare it with `EXPOSE {AGENT_PORT}`. Tenir does not run the image yet, so nothing has checked where it listens.",
+                listed_or(&ports, "no port")
+            ));
+        } else {
+            read.push(format!("it exposes port {AGENT_PORT}"));
+        }
+        if let Some(port) = i.health_port.filter(|p| *p != AGENT_PORT) {
+            warnings.push(format!(
+                "The image's health check asks port {port}, and Agent Substrate sends requests and its readiness check to port {AGENT_PORT}."
+            ));
+        }
+    }
+    match (&serve.ready, inspection.and_then(|i| i.health_path.as_deref())) {
+        (Some(_), _) => {}
+        (None, Some(path)) => match UrlPath::parse(path) {
+            Ok(path) if path.as_str().len() > READY_PATH_CHARS_MAX => warnings.push(format!(
+                "The image's health check asks a path of {} characters, and Agent Substrate's wakeup probe takes at most {READY_PATH_CHARS_MAX}, so the draft names no ready path. Write serve.ready yourself before you accept.",
+                path.as_str().len()
+            )),
+            Ok(path) => {
+                read.push(format!(
+                    "its health check asks {path}, which becomes serve.ready"
+                ));
+                serve.ready = Some(path);
+            }
+            Err(_) => warnings.push(format!(
+                "The image's health check asks {}, which Tenir cannot take as the ready path: a ready path starts with a single '/' and holds no space and no '#'. Write serve.ready yourself before you accept.",
+                shown(path)
+            )),
+        },
+        (None, None) => warnings.push(format!(
+            "{} so the draft names no ready path. Write serve.ready yourself before you accept: the path that answers 200 once the agent can take requests. Without it the gate refuses the file, since Agent Substrate would send requests before the agent listens.",
+            if inspection.is_some_and(|i| i.health_check) {
+                "The image's health check gives no path: Tenir reads one only from an HTTP address on this machine in it, such as `http://localhost/healthz`,"
+            } else {
+                "The image has no health check,"
+            }
+        )),
+    }
+    if serve.resume_within.is_none() {
+        serve.resume_within =
+            Some(Duration::parse(PROPOSED_RESUME).unwrap_or_else(|e| unreachable!("{e}")));
+        proposed.push(format!(
+            "resumeWithin {PROPOSED_RESUME}, the longest Tenir allows"
+        ));
+    }
+    if serve.callers.is_empty() {
+        warnings.push(
+            "The declaration names no caller, and Tenir does not guess who may call an agent. Name its callers under serve.callers before you accept: `team/name` for a Tenir task or agent, `pod:namespace/account` for a pod's service account."
+                .to_owned(),
+        );
+    }
+    let max = serve.sessions_max();
+    workload.serve = Some(serve);
+    if workload.kept_files().is_empty()
+        && let Some(i) = inspection
+        && !i.volumes.is_empty()
+    {
+        let (files, left_out) = kept_from_volumes(&i.volumes);
+        warnings.extend(left_out);
+        if !files.is_empty() {
+            let names: Vec<String> = files.iter().map(ToString::to_string).collect();
+            read.push(format!(
+                "it declares the volume{} {}, which each session keeps",
+                if names.len() == 1 { "" } else { "s" },
+                crate::build::and_list(&names)
+            ));
+            let mut keep = workload.keep.take().unwrap_or_default();
+            keep.files = files;
+            workload.keep = Some(keep);
+        }
+    }
+    if workload.allocation.is_none() {
+        let draft = charter
+            .allocations
+            .get(&Name::new(DRAFT).unwrap_or_else(|e| unreachable!("{e}")));
+        let cpu = draft.map_or_else(|| quantity("1".into()), |a| a.cpu.clone());
+        let memory = draft.map_or_else(|| quantity("2Gi".into()), |a| a.memory.clone());
+        let share = charter.team_allocation(&workload.team);
+        let fit = sessions_that_fit(&cpu, &memory, share, others, max);
+        let at_once = fit.unwrap_or(1).max(1);
+        proposed.push(format!(
+            "{cpu} CPU and {memory} for each running session, the charter's draft allocation"
+        ));
+        let team = &workload.team;
+        proposed.push(match fit {
+            None => format!(
+                "1 running at once: {team} has no allocation in the charter, so the gate asks ops for one"
+            ),
+            Some(0) => format!(
+                "1 running at once: none fits in {team}'s allocation next to its other workloads, so 1 is proposed and the gate asks ops for the room"
+            ),
+            Some(n) => format!(
+                "{n} running at once, what {team}'s allocation holds next to its other workloads, at most its {max} sessions"
+            ),
+        });
+        workload.allocation = Some(WorkloadAllocation {
+            cpu,
+            memory,
+            at_once,
+        });
+    }
+    AgentDraft {
+        completed: workload,
+        proposed,
+        read,
+        warnings,
+    }
+}
+
+/// The completed workload file of an agent.
+pub fn agent_file(workload: &Workload) -> String {
+    let body = serde_saphyr::to_string(workload).unwrap_or_default();
+    format!(
+        "# Drafted by Tenir from its inspection of the image, with no trial run. Change what you know better; what you write stays.\n{body}"
+    )
+}
+
+fn caller_words(caller: &tenir_record::agent::Caller) -> String {
+    match caller {
+        tenir_record::agent::Caller::Workload(w) => w.to_string(),
+        tenir_record::agent::Caller::Pod { namespace, account } => {
+            format!("pods of {namespace}/{account}")
+        }
+    }
+}
+
+fn ask_words(ask: &tenir_record::workload::AskFirst) -> &'static str {
+    use tenir_record::workload::AskFirst;
+    match ask {
+        AskFirst::Image => "image",
+        AskFirst::Model => "model",
+        AskFirst::Tools => "tool",
+        AskFirst::Hosts => "host",
+        AskFirst::Repositories => "repository",
+        AskFirst::Agents => "agent",
+        AskFirst::Callers => "caller",
+    }
+}
+
+/// The card of an agent's draft, as a pull request comment: what is true
+/// of the file and the charter in this release, and plainly what this
+/// release does not do yet.
+pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> String {
+    let w = card.completed;
+    let serve = w.serve.clone().unwrap_or_default();
+    let mut out = String::new();
+    let _ = writeln!(out, "```text");
+    let _ = writeln!(out, "{} · proposed", card.workload.name);
+    let _ = writeln!(
+        out,
+        "Serves:          {} as an agent, one copy per {},",
+        w.image, serve.per
+    );
+    let _ = writeln!(
+        out,
+        "                 at https://agents.tenir-door.svc/{}/{}/",
+        card.workload.team, card.workload.name
+    );
+    // The keeper drafts no agent that the charter's registry should hold
+    // and does not: "not staged" is said only where it names none.
+    let staged = match card.charter.registry() {
+        Some(registry) => format!(
+            "{} copied into {} by its digest, nothing added",
+            declared.image,
+            registry.wraps()
+        ),
+        None => format!(
+            "not staged: the charter names no registry, so the nodes pull {} from where its owner keeps it",
+            w.image
+        ),
+    };
+    let _ = writeln!(out, "Staged:          {staged}");
+    // One architecture's image is staged, not the index: a node of another
+    // cannot run it.
+    if let Some(i) = &card.found.inspection {
+        let _ = writeln!(
+            out,
+            "                 for {}/{} alone: nodes of another architecture cannot run it",
+            i.os, i.architecture
+        );
+    }
+    let _ = writeln!(
+        out,
+        "Read from image: {}",
+        if agent.read.is_empty() {
+            "nothing the draft could take".to_owned()
+        } else {
+            agent.read.join(" · ")
+        }
+    );
+    let mut callers: Vec<String> = serve.callers.iter().map(caller_words).collect();
+    if callers.is_empty() {
+        callers.push("nobody yet: name its callers before you accept".to_owned());
+    } else {
+        callers.push("nobody else".to_owned());
+    }
+    let _ = writeln!(out, "Called by:       {}", callers.join(" · "));
+    let answer = serve.answer_within.as_ref().map_or_else(
+        || format!("{}m", tenir_record::agent::ANSWER_LIMIT_SECONDS / 60),
+        ToString::to_string,
+    );
+    let ready = serve
+        .ready
+        .as_ref()
+        .map_or("no ready path yet".to_owned(), |r| {
+            format!("Agent Substrate waits for {r} to answer 200 before it sends a request")
+        });
+    let _ = writeln!(
+        out,
+        "Keeps true:      each answer within {answer}, or the door ends it · {ready}"
+    );
+    let files: Vec<String> = w.kept_files().iter().map(ToString::to_string).collect();
+    let default = |text: &str| Duration::parse(text).unwrap_or_else(|e| unreachable!("{e}"));
+    let kept = if files.is_empty() {
+        "no files: nothing of a session is kept across a suspend".to_owned()
+    } else {
+        let save = w
+            .keep
+            .as_ref()
+            .and_then(|k| k.save_every.clone())
+            .unwrap_or_else(|| default(tenir_record::agent::SAVE_EVERY_DEFAULT));
+        format!(
+            "files under {}, across its suspends · saved at least every {save} · not memory · not a session whose worker died: a crashed session is not restored yet",
+            crate::build::and_list(&files)
+        )
+    };
+    let _ = writeln!(out, "Each session keeps: {kept}");
+    let limits = serve.session_limits();
+    let suspend = serve
+        .suspend_after
+        .clone()
+        .unwrap_or_else(|| default(tenir_record::agent::SUSPEND_AFTER_DEFAULT));
+    let _ = writeln!(
+        out,
+        "Suspended:       after {suspend} without a request · deleted with its files after {} idle · {} sessions at most",
+        limits.expire_after, limits.max
+    );
+    let mut reach: Vec<String> = Vec::new();
+    if let Some(model) = &w.reach.model {
+        reach.push(format!("its model through {model}"));
+    }
+    reach.extend(w.reach.hosts.iter().map(|h| h.as_str().to_owned()));
+    reach.extend(w.reach.agents.iter().map(|a| format!("the agent {a}")));
+    reach.push("nothing else".to_owned());
+    let _ = writeln!(out, "May reach:       {}", reach.join(" · "));
+    if let Some(a) = &w.allocation {
+        let _ = writeln!(
+            out,
+            "May use:         {} CPU, {} per running session · {} running at once · from the {} allocation",
+            a.cpu, a.memory, a.at_once, w.team
+        );
+    }
+    if !agent.proposed.is_empty() {
+        let _ = writeln!(
+            out,
+            "Proposed:        {} · none of it measured",
+            agent.proposed.join(" · ")
+        );
+    }
+    // New versions are not built: a new image is no change Tenir asks
+    // about yet, so the card does not list it.
+    let asks: Vec<&str> = w
+        .ask_first
+        .iter()
+        .filter(|a| **a != tenir_record::workload::AskFirst::Image)
+        .map(ask_words)
+        .collect();
+    let asks = match asks.split_last() {
+        Some((last, [])) => format!("a new {last}"),
+        Some((last, rest)) => format!("a new {} or {last}", rest.join(", ")),
+        None => "nothing".to_owned(),
+    };
+    let _ = writeln!(out, "Asks you first:  {asks}");
+    let _ = writeln!(
+        out,
+        "Not covered:     the quality of answers · token spend · work that goes on after an answer · new versions and retiring, which are not built: a placed agent stays as first placed"
+    );
+    let resume = serve
+        .resume_within
+        .as_ref()
+        .map_or_else(String::new, |r| format!(" of {r}"));
+    let scenarios = if card.scenarios.is_empty() {
+        "no scenario yet".to_owned()
+    } else {
+        format!("your {} scenarios: none is run yet", card.scenarios.len())
+    };
+    let _ = writeln!(
+        out,
+        "Still to prove:  that the image serves: no trial run yet, it has not run · {scenarios} · the resume time{resume}: not measured"
+    );
+    if card.needs_ops.is_empty() {
+        let _ = writeln!(out, "Needs ops:       nothing");
+    } else {
+        for (i, need) in card.needs_ops.iter().enumerate() {
+            let label = if i == 0 { "Needs ops:" } else { "" };
+            let _ = writeln!(out, "{label:<17}{need}");
+        }
+    }
+    let _ = writeln!(
+        out,
+        "Runs on:         Agent Substrate actors · gVisor · Tenir's door"
+    );
+    let _ = writeln!(out, "```");
+    // Every value of the image in them is shown already; what else they
+    // say of it reads as no mark of Tenir's either.
+    for warning in &agent.warnings {
+        let _ = writeln!(out, "\n{}", unmarked(&tenir_secrets::filter(warning).text));
+    }
+    for note in &card.found.notes {
+        let _ = writeln!(out, "\n{}", unmarked(&tenir_secrets::filter(note).text));
+    }
+    tail(&mut out, card);
+    out
 }
 
 /// What a dry run of the gate says about the pull request with the draft,
@@ -537,6 +1132,13 @@ pub fn card(card: &Card<'_>) -> String {
     for note in &card.found.notes {
         let _ = writeln!(out, "\n{}", tenir_secrets::filter(note).text);
     }
+    tail(&mut out, card);
+    out
+}
+
+/// What every card ends with: the engine's words, how to accept, and
+/// Tenir's mark with the drafted files.
+fn tail(out: &mut String, card: &Card<'_>) {
     if let Some(words) = card.words {
         out.push_str(words);
     }
@@ -556,7 +1158,6 @@ pub fn card(card: &Card<'_>) -> String {
             );
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -900,6 +1501,12 @@ mod tests {
                 labels: Default::default(),
                 layers: 1,
                 size: 1,
+                exposed_ports: Vec::new(),
+                volumes: Vec::new(),
+                health_check: false,
+                health_path: None,
+                health_port: None,
+                cut: Vec::new(),
             }),
             ..Found::default()
         };
