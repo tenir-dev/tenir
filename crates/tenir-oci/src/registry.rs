@@ -381,9 +381,18 @@ fn empty_layer() -> Vec<u8> {
     vec![0; 1024]
 }
 
+/// The most characters of a registry's answer kept in an [`Access`].
+const ACCESS_REASON_CHARS_MAX: usize = 1024;
+
 /// What a registry's error says about access.
 pub fn access(error: &OciDistributionError) -> Access {
-    let reason = error.to_string();
+    // A registry's answer can hold a whole page: it is cut before it is
+    // carried on.
+    let reason: String = error
+        .to_string()
+        .chars()
+        .take(ACCESS_REASON_CHARS_MAX)
+        .collect();
     match error {
         OciDistributionError::ImageManifestNotFoundError(_) => Access::Missing,
         OciDistributionError::UnauthorizedError { .. }
@@ -430,6 +439,15 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn a_registry_s_long_answer_is_cut_before_it_is_carried() {
+        let error = OciDistributionError::GenericError(Some("x".repeat(100_000)));
+        let Access::Failed { reason } = access(&error) else {
+            panic!("a generic error is a failure");
+        };
+        assert_eq!(reason.chars().count(), ACCESS_REASON_CHARS_MAX);
+    }
 
     fn config_file(contents: &str) -> tempfile::NamedTempFile {
         let mut file = tempfile::NamedTempFile::new().expect("temp file");
