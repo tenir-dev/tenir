@@ -2191,12 +2191,18 @@ async fn a_new_leader_deletes_nothing_before_it_has_acted_for_the_answer_limit()
     assert_eq!(r.door.sweep().await.expired, vec![actor.clone()]);
 }
 
+/// Review point 11 of #312: the sweep's own marks, not a direct call. The
+/// last list read the session suspended; a request resumed it behind the
+/// server's back since; the sweep's expiry finds it running and keeps it.
 #[tokio::test]
 async fn an_expiry_keeps_a_session_that_a_request_resumed_since_the_list() {
-    let r = rig_with(quick(|f| f.settings.sessions.expire_after = every("1s"))).await;
+    let file = quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.sessions.expire_after = every("1s");
+    });
+    let r = settled_rig(file.clone()).await;
     r.fake
         .set_time(std::time::SystemTime::now() - Duration::from_secs(3600));
-    let file = quick(|f| f.settings.sessions.expire_after = every("1s"));
     let helpdesk = tenir_record::agent::Caller::parse("pod:support/helpdesk").unwrap();
     let opened = r
         .driver
@@ -2204,18 +2210,71 @@ async fn an_expiry_keeps_a_session_that_a_request_resumed_since_the_list() {
         .await
         .unwrap();
     let actor = opened.actor.name().to_owned();
-    // Resumed behind the driver's back, after its own read.
+    pass(&r).await;
+    // Resumed behind the server's back, after the list.
     assert_eq!(r.fake.request("growth", &actor).status, 200);
+    r.fake.forget_calls();
+    assert_eq!(r.door.sweep().await, Swept::default());
     assert_eq!(
-        r.driver
-            .end_session(&file, &actor, crate::driver::EndFor::Expired)
-            .await
-            .unwrap(),
-        crate::driver::Ended::Running {
-            state: "running".to_owned()
-        }
+        r.fake.count("GetActor"),
+        1,
+        "the expiry read it: {:?}",
+        r.fake.calls()
     );
-    assert!(r.fake.actor("growth", &actor).is_some());
+    assert_eq!(r.fake.count("DeleteActor"), 0);
+    assert_eq!(state(&r, &actor), ActorState::Running);
+    assert!(
+        lock(&r.door.inner.flight).life.busy.is_empty(),
+        "the sweep's mark is gone"
+    );
+}
+
+/// Review point 11 of #312: a request whose log line never comes is given
+/// up after its answer limit, and only then does its session's idle time
+/// start: the suspend comes `suspendAfter` later, and the late line changes
+/// nothing.
+#[tokio::test]
+async fn a_lost_log_line_lets_the_count_expire_and_the_suspend_come_after_suspend_after() {
+    let r = settled_rig(quick(|_| {})).await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(r.door.sweep().await, Swept::default(), "in flight");
+    // Given up at 1 s; idle from then.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(r.door.sweep().await, Swept::default(), "idle for 0.2 s");
+    assert_eq!(r.door.stats().given_up, 1);
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(actor.clone(), SuspendFor::Idle)]
+    );
+    r.door.logged(&line(&id, 200));
+    assert_eq!(r.door.stats().unmatched, 1);
+    assert_eq!(r.door.in_flight(&actor), 0);
+}
+
+/// Review point 11 of #312: `DELETE` with a request of the session in
+/// flight ends the session at once, at its caller's word; the request's
+/// count goes with its line, and the name opens a new session meanwhile.
+#[tokio::test]
+async fn delete_with_a_request_in_flight_ends_the_session_and_the_count_goes_with_its_line() {
+    let r = settled_rig(notes()).await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    let uid = r.fake.actor("growth", &actor).unwrap().uid().to_owned();
+    assert_eq!(r.door.in_flight(&actor), 1);
+    assert_eq!(
+        refusal(&r.ask(end_of(Claims::Pod(LISTED_POD), "s1")).await).0,
+        204
+    );
+    assert!(r.fake.actor("growth", &actor).is_none());
+    assert!(r.door.running().is_empty());
+    let (again, _) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    assert_eq!(again, actor);
+    assert_ne!(r.fake.actor("growth", &actor).unwrap().uid(), uid);
+    assert_eq!(r.door.in_flight(&actor), 2, "the cut request, and the new");
+    r.door.logged(&line(&id, 503));
+    assert_eq!(r.door.in_flight(&actor), 1);
 }
 
 #[tokio::test]
