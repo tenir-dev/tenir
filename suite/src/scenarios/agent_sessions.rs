@@ -6,7 +6,8 @@
 //! on sessions, an end at the caller's request, and expiry. It runs on the
 //! platform agent-first leaves, in the same job, after it: the notes sample,
 //! placed with short settings (`suspendAfter` 45 s, `sessions.max` 3,
-//! `expireAfter` 2 m, `atOnce` 2, in `fixtures/records/agent-first`), its team's
+//! `atOnce` 2, in `fixtures/records/agent-first`, and `expireAfter` 2 m, which
+//! agent-first's last change places), its team's
 //! session driver, and two callers it lists: caller-a and a second one
 //! (stranger, once agent-first has changed notes' callers). Run alone on a
 //! cluster without that platform, it says so and fails.
@@ -259,7 +260,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         suspend_after <= Duration::from_secs(120)
             && expire_after <= Duration::from_secs(300)
             && at_once < max,
-        "agent-sessions needs notes' short settings (suspendAfter at most 2 m, expireAfter at most 5 m, atOnce under sessions.max), as fixtures/records/agent-first gives them"
+        "agent-sessions needs notes' short settings (suspendAfter at most 2 m, expireAfter at most 5 m, atOnce under sessions.max), as fixtures/records/agent-first and agent-first's last change give them"
     );
     // The pods the agent lists as callers now: agent-first ends with a
     // change of them, which drops caller-b and lists stranger.

@@ -3,9 +3,11 @@
 # one before the record is made. Two callers of agent-callers are listed; a
 # third account there, stranger, is not. Its sessions' settings are short,
 # for agent-sessions, which runs on the platform agent-first leaves: an idle
-# session is suspended after 45 s, at most 3 sessions exist and 2 run at
-# once, so a third makes room, and one left alone is deleted 2 minutes
-# after its last request.
+# session is suspended after 45 s, and at most 3 sessions exist and 2 run at
+# once, so a third makes room. One left alone is deleted an hour after its
+# last request, longer than agent-first's steps may take between two
+# requests of a session; agent-first ends by placing notes again with 2
+# minutes, for agent-sessions' expiry.
 kind: Workload
 version: v1alpha1
 type: agent
@@ -18,7 +20,7 @@ serve:
   resumeWithin: 5s
   answerWithin: 1m
   suspendAfter: 45s
-  sessions: { max: 3, expireAfter: 2m }
+  sessions: { max: 3, expireAfter: 1h }
 keep: { files: [/data], saveEvery: 1h }
 reach:
   hosts: []

@@ -33,7 +33,11 @@
 //!   with the driver's words for a caller the agent does not list, and
 //!   stranger an answer, each within `CHANGE_HOLDS_WITHIN` of that,
 //!   their times from the merge kept, and caller-a still reads its note.
-//!   The reach is not changed here: the sample calls no host.
+//!   The reach is not changed here: the sample calls no host;
+//! - last, growth's change of notes' `expireAfter` from the fixture's hour to
+//!   2 minutes is placed again the same way, for agent-sessions, which runs
+//!   next on this platform. Until then no session of agent-first's can
+//!   expire, however long its steps take.
 //!
 //! It also keeps what the findings register waits to see on a cluster: the
 //! template as Substrate holds it beside the one the driver sent (S22), the
@@ -1142,6 +1146,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         &two,
     )
     .await?;
+    // agent-sessions, which runs next on this platform, needs a short
+    // expiry; agent-first's own sessions kept the fixture's long one.
+    short_expiry(cluster, trace, &keeper).await?;
     Ok(())
 }
 
@@ -1177,57 +1184,19 @@ where
     G: tenir_cluster::gitops::GitOpsEngine + Sync,
     C: tenir_keeper::execute::Checker + Sync,
 {
-    use tenir_githost::GitHost;
-
-    let path = "workloads/growth/notes/workload.yaml";
-    let head = common::head_record(keeper.host.repository())?;
-    let text = String::from_utf8(head.files.get(path).cloned().context("notes' file")?)?;
     let was = "callers: [\"pod:agent-callers/caller-a\", \"pod:agent-callers/caller-b\"]";
     let now = "callers: [\"pod:agent-callers/caller-a\", \"pod:agent-callers/stranger\"]";
-    let changed = text.replace(was, now);
-    ensure!(
-        changed != text,
-        "notes' callers are not the fixture's: {text}"
-    );
-    let owners = keeper.host.open_change_as(
-        tenir_githost::NewChange {
-            branch: "growth/notes-callers".into(),
-            title: "notes: drop caller-b, list stranger".into(),
-            body: "Growth drops caller-b from notes' callers and lists stranger.".into(),
-            files: tenir_githost::Files::from([(path.to_owned(), Some(changed.into_bytes()))]),
-        },
-        "alice",
-    )?;
-    let gate = keeper.host.change(&owners).await?.gate;
-    ensure!(
-        gate == tenir_githost::Gate::Passed,
-        "the gate on growth's change of notes' callers: {gate:?}"
-    );
-    keeper.host.merge(&owners).await?;
-    crate::record::publish(keeper.host.repository(), cluster)?;
-    let merged = Instant::now();
-    trace.say(format!(
-        "T28: alice's change of notes' callers passed the gate and merged: {was} became {now}"
-    ));
-
-    let opened = drive_watched(
-        keeper,
+    let (merged, idle) = place_again(
         cluster,
-        "avery",
-        Duration::from_secs(900),
-        Some(ONE_STATUS),
+        trace,
+        keeper,
+        (was, now),
+        "growth/notes-callers",
+        "notes: drop caller-b, list stranger",
+        "Growth drops caller-b from notes' callers and lists stranger.",
+        "T28: alice's change of notes' callers",
     )
     .await?;
-    let idle = merged.elapsed().as_secs_f64();
-    for title in &opened {
-        trace.say(format!("the keeper opened: {title}"));
-    }
-    ensure!(
-        opened == ["Place growth/notes again on lab"],
-        "the keeper did not place notes again, alone: {opened:?}"
-    );
-    // The class `workload-same-version`, which the charter lets apply alone.
-    crate::keeper::waited_for_ops(&|_| false)?;
     let said = keeper
         .agents_said()
         .get(
@@ -1329,6 +1298,135 @@ where
     );
     trace.write("keeper/callers-change-times.txt", &(line.clone() + "\n"));
     trace.say(line);
+    Ok(())
+}
+
+/// Growth's owner, alice, changes notes' file from `was` to `now` (each
+/// text found once in it), the change passes the gate and merges, and the
+/// keeper places notes again, alone, in a change of the class
+/// `workload-same-version`, which the charter lets apply alone, and goes
+/// idle once the door serves it. `what` names the change in the trace.
+/// Returns when it merged, and how long after that the keeper went idle.
+#[allow(clippy::too_many_arguments)]
+async fn place_again<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+    (was, now): (&str, &str),
+    branch: &str,
+    title: &str,
+    body: &str,
+    what: &str,
+) -> anyhow::Result<(Instant, f64)>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    use tenir_githost::GitHost;
+
+    let path = "workloads/growth/notes/workload.yaml";
+    let head = common::head_record(keeper.host.repository())?;
+    let text = String::from_utf8(head.files.get(path).cloned().context("notes' file")?)?;
+    ensure!(
+        text.matches(was).count() == 1,
+        "notes' file does not say {was:?} once: {text}"
+    );
+    let changed = text.replace(was, now);
+    let owners = keeper.host.open_change_as(
+        tenir_githost::NewChange {
+            branch: branch.into(),
+            title: title.into(),
+            body: body.into(),
+            files: tenir_githost::Files::from([(path.to_owned(), Some(changed.into_bytes()))]),
+        },
+        "alice",
+    )?;
+    let gate = keeper.host.change(&owners).await?.gate;
+    ensure!(
+        gate == tenir_githost::Gate::Passed,
+        "the gate on {what}: {gate:?}"
+    );
+    keeper.host.merge(&owners).await?;
+    crate::record::publish(keeper.host.repository(), cluster)?;
+    let merged = Instant::now();
+    trace.say(format!(
+        "{what} passed the gate and merged: {was} became {now}"
+    ));
+
+    let opened = drive_watched(
+        keeper,
+        cluster,
+        "avery",
+        Duration::from_secs(900),
+        Some(ONE_STATUS),
+    )
+    .await?;
+    let idle = merged.elapsed().as_secs_f64();
+    for title in &opened {
+        trace.say(format!("the keeper opened: {title}"));
+    }
+    ensure!(
+        opened == ["Place growth/notes again on lab"],
+        "the keeper did not place notes again, alone, after {what}: {opened:?}"
+    );
+    // The class `workload-same-version`, which the charter lets apply alone.
+    crate::keeper::waited_for_ops(&|_| false)?;
+    Ok((merged, idle))
+}
+
+/// The expiry agent-sessions runs with, which it needs short: it shows a
+/// session deleted once it has had no request for `expireAfter`.
+const SHORT_EXPIRY: &str = "expireAfter: 2m";
+
+/// Places notes again with [`SHORT_EXPIRY`] for agent-sessions. The
+/// fixture's expiry, an hour, is more than twice the sum of the time limits
+/// of agent-first's steps between two requests of caller-a's session (the
+/// keeper's 900 s after the callers' change, the two passes and the door's
+/// and network's readouts before it, `CHANGE_HOLDS_WITHIN` twice after it):
+/// so no session of agent-first's expires during it however slow the
+/// runner, and its check that caller-a still reads its note after the
+/// placement fails only if the placement lost the session. Its sessions may
+/// expire once this is placed; agent-sessions ends or waits out those it
+/// finds.
+async fn short_expiry<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+) -> anyhow::Result<()>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    let (_, idle) = place_again(
+        cluster,
+        trace,
+        keeper,
+        ("expireAfter: 1h", SHORT_EXPIRY),
+        "growth/notes-short-expiry",
+        "notes: keep an idle session 2 minutes",
+        "Growth keeps an idle session of notes 2 minutes, for agent-sessions.",
+        "alice's change of notes' expiry for agent-sessions",
+    )
+    .await?;
+    let head = common::head_record(keeper.host.repository())?;
+    let placed = head
+        .platforms
+        .get(&lab())
+        .and_then(|p| {
+            p.agents
+                .iter()
+                .find(|e| e.workload.to_string() == "growth/notes")
+        })
+        .and_then(|e| e.serve.sessions.as_ref())
+        .and_then(|s| s.expire_after.as_ref())
+        .map(tenir_record::values::Duration::seconds);
+    ensure!(
+        placed == Some(120),
+        "notes is placed with expireAfter {placed:?} s, not 120"
+    );
+    trace.say(format!(
+        "notes placed again with {SHORT_EXPIRY} for agent-sessions; the keeper went idle {idle:.0} s after the merge (the runner's clock)"
+    ));
     Ok(())
 }
 
