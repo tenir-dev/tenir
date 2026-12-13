@@ -39,9 +39,28 @@
 //!    deleted. Expected within the resume time of the agent's CPU limit
 //!    (C1: 8.4 s at 250m on a runner), with up to five tries.
 //!
+//! 4. A dead process, recorded and judged by nothing. Caller-a ends
+//!    `fault-1`, writes a note in session `fault-2`, then asks its process to end: the notes
+//!    image agent-first builds has the path [`EXIT_PATH`], which ends the
+//!    process at once inside its sandbox, with no answer (the image's
+//!    `EXIT_PATH` build argument; the sample built without it has no such
+//!    path). The scenario records what the caller reads, what the session
+//!    driver's log says the door's access-log line carried for each 503
+//!    (status, response flags, Envoy's details, the body's length, the
+//!    router's `x-envoy-upstream-service-time`, when the router's first
+//!    byte came), what the caller reads on its next request, and what Agent
+//!    Substrate reads of the session over 30 s (`RUNNING` or `CRASHED`);
+//!    then caller-a ends the session. All of it goes into the traces
+//!    (`dead-process.txt`) and into the job's log, as one block. It fails
+//!    only when it cannot observe: no session to end, no answer from the
+//!    door, no line of the driver's for the 503, the path missing from the
+//!    image. A later change reads these facts to tell a dead process from
+//!    the door's own reply and from an agent's answer.
+//!
 //! It prints the times: from the deletion to `SUSPENDED`, to the answer,
-//! and how long the old pod had left. It adds about a minute to the job,
-//! up to `expireAfter` more when agent-sessions left every place taken.
+//! and how long the old pod had left. It adds about a minute and a half to
+//! the job, up to `expireAfter` more when agent-sessions left every place
+//! taken.
 
 use std::time::{Duration, Instant};
 
@@ -56,6 +75,10 @@ use crate::substrate::Api;
 
 /// The worker pool's namespace, the pack's default.
 const WORKERS: &str = "tenir-workers";
+
+/// The path of the notes image agent-first builds that ends the agent's
+/// process (the Dockerfile's `EXIT_PATH`).
+pub(super) const EXIT_PATH: &str = "/test/exit-now";
 
 /// How long after the worker pod's deletion the session must read
 /// `SUSPENDED`.
@@ -440,9 +463,194 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         },
         deleted.elapsed().as_secs_f64()
     ));
+
+    // 4. A dead process, recorded.
+    dead_process(cluster, trace, &api, &mut calls, &a, &base).await?;
     trace.say(format!(
         "agent-fault-worker took {:.0} s",
         began.elapsed().as_secs_f64()
     ));
+    Ok(())
+}
+
+/// Step 4: what a dead process gives on this Agent Substrate, recorded.
+/// Fails only when it cannot observe.
+async fn dead_process(
+    cluster: &Cluster,
+    trace: &Trace,
+    api: &Api,
+    calls: &mut Calls<'_>,
+    a: &Caller<'_>,
+    base: &str,
+) -> anyhow::Result<()> {
+    // Its place: fault-1 is ended first.
+    let (ended, _) = patiently(
+        calls,
+        "fault-1",
+        "caller-a ends session fault-1",
+        a,
+        "DELETE",
+        &format!("{base}/_tenir/session"),
+        None,
+    )?;
+    ensure!(
+        matches!(ended.status, 204 | 404),
+        "cannot observe a dead process: caller-a's end of fault-1 got {} {}",
+        ended.status,
+        ended.body
+    );
+    let (wrote, _) = patiently(
+        calls,
+        "fault-2",
+        "caller-a writes a note in session fault-2",
+        a,
+        "POST",
+        &format!("{base}/notes"),
+        Some("a note before its process ends"),
+    )?;
+    ensure!(
+        wrote.status == 201,
+        "cannot observe a dead process: caller-a's note in fault-2 got {} {}",
+        wrote.status,
+        wrote.body
+    );
+    let control = api.control(cluster).await?;
+    let actor = control
+        .list_actors(TEAM)
+        .await?
+        .into_iter()
+        .filter(|x| x.name().starts_with(&format!("{AGENT}--")))
+        .filter(|x| x.state() == ate::ActorState::Running)
+        .max_by_key(|x| {
+            x.metadata
+                .as_ref()
+                .and_then(|m| m.create_time.as_ref())
+                .map_or(0, |t| t.seconds)
+        })
+        .context(
+            "cannot observe a dead process: no running session of notes after the note in fault-2",
+        )?
+        .name()
+        .to_owned();
+    let mut block = vec![format!(
+        "DEAD PROCESS, as this Agent Substrate gives it (session fault-2, actor {actor}; recorded, judged by nothing)"
+    )];
+    let before = session(cluster, api, &actor).await?;
+    block.push(format!("before: Agent Substrate reads {before:?}"));
+    let asked = Instant::now();
+    let (exit, _) = calls.make_in(
+        "fault-2",
+        "caller-a asks the notes process of fault-2 to end",
+        a,
+        "GET",
+        &format!("{base}{EXIT_PATH}"),
+        None,
+        true,
+    )?;
+    ensure!(
+        exit.status != 404 && exit.status != 0,
+        "cannot observe a dead process: GET {EXIT_PATH} got {} {}: the notes image has no such path (agent-first builds it with EXIT_PATH)",
+        exit.status,
+        exit.body
+    );
+    block.push(format!(
+        "the exit request: the caller read {} in {:.3} s, a body of {} bytes: {:?}; its headers: {}",
+        exit.status,
+        exit.seconds,
+        exit.body.len(),
+        exit.body.trim(),
+        exit.headers.trim().replace('\n', " | ")
+    ));
+    let mut states = Vec::new();
+    let mut next = None;
+    for at in [0u64, 2, 5, 10, 20, 30] {
+        let due = asked + Duration::from_secs(at);
+        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+            tokio::time::sleep(wait).await;
+        }
+        let now = session(cluster, api, &actor).await?;
+        states.push(format!(
+            "+{:.1} s {}",
+            asked.elapsed().as_secs_f64(),
+            now.as_ref()
+                .map_or_else(|| "gone".to_owned(), |(s, p)| format!("{s:?} on {p}"))
+        ));
+        if at == 2 {
+            let (read, _) = calls.make_in(
+                "fault-2",
+                "caller-a reads its notes in fault-2 after its process ended",
+                a,
+                "GET",
+                &format!("{base}/notes"),
+                None,
+                true,
+            )?;
+            next = Some(format!(
+                "the next request, GET /notes at +{:.1} s: the caller read {} in {:.3} s, a body of {} bytes: {:?}",
+                asked.elapsed().as_secs_f64(),
+                read.status,
+                read.seconds,
+                read.body.len(),
+                read.body.trim()
+            ));
+        }
+    }
+    block.extend(next);
+    block.push(format!(
+        "Agent Substrate reads the session: {}",
+        states.join("; ")
+    ));
+    let said = format!("the door answered 503 for session {actor},");
+    let mut lines = Vec::new();
+    let waited = Instant::now();
+    while waited.elapsed() < Duration::from_secs(15) {
+        let log = driver_log(cluster)?;
+        lines = log
+            .lines()
+            .filter(|l| l.contains(&said))
+            .map(|l| l.trim().to_owned())
+            .collect();
+        if !lines.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let exit_said = exit.status != 503 || !lines.is_empty();
+    block.push(format!(
+        "the driver's log of the door's lines for its 503s ({}): {}",
+        lines.len(),
+        if lines.is_empty() {
+            "none".to_owned()
+        } else {
+            lines.join("\n    ")
+        }
+    ));
+    let (ended, _) = patiently(
+        calls,
+        "fault-2",
+        "caller-a ends session fault-2",
+        a,
+        "DELETE",
+        &format!("{base}/_tenir/session"),
+        None,
+    )?;
+    block.push(format!(
+        "caller-a ends the session: {} {}",
+        ended.status,
+        ended.body.trim()
+    ));
+    let text = block.join("\n  ") + "\n";
+    trace.write("dead-process.txt", &text);
+    for line in &block {
+        trace.say(line.clone());
+    }
+    super::sessions::notice(
+        "agent-fault-worker, a dead process",
+        &block[1..].join(" / "),
+    );
+    ensure!(
+        exit_said,
+        "cannot observe what the door's log carried: the caller read 503 and the driver's log has no line for it within 15 s"
+    );
     Ok(())
 }

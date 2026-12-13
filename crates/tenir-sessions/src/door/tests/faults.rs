@@ -356,3 +356,44 @@ async fn a_draining_worker_s_sessions_are_suspended_at_most_four_at_once() {
     assert_eq!(r.fake.count("SuspendActor"), DRAIN_AT_ONCE + 2);
     assert_eq!(r.fake.most_at_once("SuspendActor"), DRAIN_AT_ONCE);
 }
+
+/// What the driver logs of a 503 the door answered for a request it let in,
+/// for the cluster check that records a dead process on a real Agent
+/// Substrate: the line's flags, Envoy's details, the body's length and the
+/// router's `x-envoy-upstream-service-time` from the door's metadata, and
+/// nothing of another status.
+#[test]
+fn the_driver_logs_what_the_door_s_line_says_of_a_503() {
+    let mut message = terminated_line("r1", Duration::ZERO);
+    let entry = &mut message.http_logs.as_mut().unwrap().log_entry[0];
+    entry.response.as_mut().unwrap().response_code_details = "via_upstream".into();
+    let common = entry.common_properties.get_or_insert_default();
+    common.response_flags = Some(ResponseFlags {
+        upstream_connection_termination: true,
+        downstream_connection_termination: true,
+        ..Default::default()
+    });
+    common.metadata = Some(Metadata {
+        filter_metadata: [(
+            "tenir.door.answer".to_owned(),
+            Struct {
+                fields: [(
+                    "upstream_service_time".to_owned(),
+                    Value {
+                        kind: Some(ValueKind::StringValue("7".into())),
+                    },
+                )]
+                .into(),
+            },
+        )]
+        .into(),
+    });
+    assert_eq!(
+        facts_of_503(entry).as_deref(),
+        Some(
+            "response flags UC,DC, details \"via_upstream\", body 95 bytes, x-envoy-upstream-service-time \"7\", router's first byte after none, connection failure \"none\""
+        )
+    );
+    entry.response.as_mut().unwrap().response_code = Some(200);
+    assert_eq!(facts_of_503(entry), None);
+}

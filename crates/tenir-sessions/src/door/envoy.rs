@@ -34,9 +34,10 @@
 //! | `StreamAccessLogsMessage.Identifier` | `log_name` 2 |
 //! | `StreamAccessLogsMessage.HTTPAccessLogEntries` | `log_entry` 1 |
 //! | `data.accesslog.v3.HTTPAccessLogEntry` | `common_properties` 1, `request` 3, `response` 4 |
-//! | `data.accesslog.v3.AccessLogCommon` | `route_name` 19 |
+//! | `data.accesslog.v3.AccessLogCommon` | `start_time` 5, `time_to_first_upstream_rx_byte` 9, `time_to_last_downstream_tx_byte` 12, `response_flags` 16, `metadata` 17, `upstream_transport_failure_reason` 18, `route_name` 19, `duration` 23 |
+//! | `data.accesslog.v3.ResponseFlags` | the `bool` fields 2 to 9, 15 to 17, 19, 20, 23, 24, 26, 28 ([`ResponseFlags`]) |
 //! | `data.accesslog.v3.HTTPRequestProperties` | `path` 5, `request_id` 9, `request_headers` 13 |
-//! | `data.accesslog.v3.HTTPResponseProperties` | `response_code` 1 (`UInt32Value`), `response_body_bytes` 3 |
+//! | `data.accesslog.v3.HTTPResponseProperties` | `response_code` 1 (`UInt32Value`), `response_body_bytes` 3, `response_code_details` 6 |
 //! | `grpc.health.v1.HealthCheckRequest` | `service` 1 |
 //! | `grpc.health.v1.HealthCheckResponse` | `status` 1 |
 
@@ -233,6 +234,95 @@ pub struct AccessLogCommon {
     /// The route's name: `<team>/<agent>`, or the candidate route's.
     #[prost(string, tag = "19")]
     pub route_name: String,
+    /// From `start_time` to the first byte of the router's answer: none
+    /// when the door got no answer from the router.
+    #[prost(message, optional, tag = "9")]
+    pub time_to_first_upstream_rx_byte: Option<prost_types::Duration>,
+    /// What went wrong with the request, in Envoy's words.
+    #[prost(message, optional, tag = "16")]
+    pub response_flags: Option<ResponseFlags>,
+    /// The request's dynamic metadata. The driver reads the door's own
+    /// namespace, `tenir.door.answer`, alone: whether the answer carried
+    /// the router's `x-envoy-upstream-service-time`.
+    #[prost(message, optional, tag = "17")]
+    pub metadata: Option<Metadata>,
+    /// Why the connection to the router failed, when it did.
+    #[prost(string, tag = "18")]
+    pub upstream_transport_failure_reason: String,
+}
+
+/// `envoy.data.accesslog.v3.ResponseFlags`: the flags this server names in
+/// its log, each by Envoy's short code.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ResponseFlags {
+    #[prost(bool, tag = "2")]
+    pub no_healthy_upstream: bool,
+    #[prost(bool, tag = "3")]
+    pub upstream_request_timeout: bool,
+    #[prost(bool, tag = "4")]
+    pub local_reset: bool,
+    #[prost(bool, tag = "5")]
+    pub upstream_remote_reset: bool,
+    #[prost(bool, tag = "6")]
+    pub upstream_connection_failure: bool,
+    #[prost(bool, tag = "7")]
+    pub upstream_connection_termination: bool,
+    #[prost(bool, tag = "8")]
+    pub upstream_overflow: bool,
+    #[prost(bool, tag = "9")]
+    pub no_route_found: bool,
+    #[prost(bool, tag = "15")]
+    pub downstream_connection_termination: bool,
+    #[prost(bool, tag = "16")]
+    pub upstream_retry_limit_exceeded: bool,
+    #[prost(bool, tag = "17")]
+    pub stream_idle_timeout: bool,
+    #[prost(bool, tag = "19")]
+    pub downstream_protocol_error: bool,
+    #[prost(bool, tag = "20")]
+    pub upstream_max_stream_duration_reached: bool,
+    #[prost(bool, tag = "23")]
+    pub duration_timeout: bool,
+    #[prost(bool, tag = "24")]
+    pub upstream_protocol_error: bool,
+    #[prost(bool, tag = "26")]
+    pub overload_manager: bool,
+    #[prost(bool, tag = "28")]
+    pub downstream_remote_reset: bool,
+}
+
+impl ResponseFlags {
+    /// The flags set, by Envoy's short codes, as its text access log
+    /// writes them: `UC,DC`, or `-` for none.
+    pub fn codes(&self) -> String {
+        let codes: Vec<&str> = [
+            (self.no_healthy_upstream, "UH"),
+            (self.upstream_request_timeout, "UT"),
+            (self.local_reset, "LR"),
+            (self.upstream_remote_reset, "UR"),
+            (self.upstream_connection_failure, "UF"),
+            (self.upstream_connection_termination, "UC"),
+            (self.upstream_overflow, "UO"),
+            (self.no_route_found, "NR"),
+            (self.downstream_connection_termination, "DC"),
+            (self.upstream_retry_limit_exceeded, "URX"),
+            (self.stream_idle_timeout, "SI"),
+            (self.downstream_protocol_error, "DPE"),
+            (self.upstream_max_stream_duration_reached, "UMSDR"),
+            (self.duration_timeout, "DT"),
+            (self.upstream_protocol_error, "UPE"),
+            (self.overload_manager, "OM"),
+            (self.downstream_remote_reset, "DR"),
+        ]
+        .into_iter()
+        .filter_map(|(set, code)| set.then_some(code))
+        .collect();
+        if codes.is_empty() {
+            "-".to_owned()
+        } else {
+            codes.join(",")
+        }
+    }
 }
 
 /// `envoy.data.accesslog.v3.HTTPRequestProperties`.
@@ -255,12 +345,17 @@ pub struct HttpResponseProperties {
     /// A `google.protobuf.UInt32Value`.
     #[prost(message, optional, tag = "1")]
     pub response_code: Option<u32>,
-    /// The bytes of the answer's body sent to the caller: how the driver
-    /// tells Agent Substrate's router's `503 … connection termination`
-    /// ([`CONNECTION_TERMINATION`]) from another 503, since the access log
-    /// carries no body.
+    /// The bytes of the answer's body sent to the caller: the access log
+    /// carries no body, and Agent Substrate's router's
+    /// `503 … connection termination` ([`CONNECTION_TERMINATION`]) is 95.
     #[prost(uint64, tag = "3")]
     pub response_body_bytes: u64,
+    /// Why the door answered with this status, in Envoy's words:
+    /// `via_upstream` for an answer the router sent, else the door's own
+    /// reply, such as
+    /// `upstream_reset_before_response_started{connection_termination}`.
+    #[prost(string, tag = "6")]
+    pub response_code_details: String,
 }
 
 /// The body of the answer Agent Substrate's router, an Envoy, gives a

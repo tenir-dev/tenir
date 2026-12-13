@@ -756,6 +756,51 @@ fn line_age(common: Option<&envoy::AccessLogCommon>, wall: std::time::SystemTime
         .unwrap_or(Duration::ZERO)
 }
 
+/// What the door's log line says of a 503 it answered for a request this
+/// server let in, for the driver's log: what a later change needs to tell a
+/// dead process from the door's own reply and from an agent's answer (the
+/// suite's `agent-fault-worker` records it on a real Agent Substrate). Its
+/// response flags, Envoy's details of the status (`via_upstream`: the
+/// router's answer, passed on), the body's length, whether the answer
+/// carried the router's `x-envoy-upstream-service-time` (in the door's
+/// metadata, `tenir.door.answer`), when the router's first byte came, and
+/// why the connection to the router failed. No header of the request, no
+/// body, no claim. `None` for another status.
+fn facts_of_503(entry: &envoy::HttpAccessLogEntry) -> Option<String> {
+    let response = entry.response.as_ref()?;
+    if response.response_code != Some(503) {
+        return None;
+    }
+    let common = entry.common_properties.as_ref();
+    let flags = common
+        .and_then(|c| c.response_flags.as_ref())
+        .map_or_else(|| "-".to_owned(), envoy::ResponseFlags::codes);
+    let service_time = common
+        .and_then(|c| c.metadata.as_ref())
+        .and_then(|m| m.filter_metadata.get("tenir.door.answer"))
+        .and_then(|s| s.fields.get("upstream_service_time"))
+        .and_then(|v| match &v.kind {
+            Some(prost_types::value::Kind::StringValue(text)) => Some(format!("{text:?}")),
+            Some(prost_types::value::Kind::NumberValue(n)) => Some(n.to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "none".to_owned());
+    let first_byte = common
+        .and_then(|c| c.time_to_first_upstream_rx_byte.as_ref())
+        .map_or_else(
+            || "none".to_owned(),
+            |d| format!("{} ms", d.seconds * 1000 + i64::from(d.nanos / 1_000_000)),
+        );
+    let failure = common
+        .map(|c| c.upstream_transport_failure_reason.as_str())
+        .filter(|r| !r.is_empty())
+        .unwrap_or("none");
+    Some(format!(
+        "response flags {flags}, details {:?}, body {} bytes, x-envoy-upstream-service-time {service_time}, router's first byte after {first_byte}, connection failure {failure:?}",
+        response.response_code_details, response.response_body_bytes
+    ))
+}
+
 /// A refusal, as the door gets it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
@@ -1649,6 +1694,7 @@ impl<L: Lease> Door<L> {
         let wall = std::time::SystemTime::now();
         let mut flight = lock(&self.inner.flight);
         let mut quiet = Vec::new();
+        let mut said = Vec::new();
         for entry in &logs.log_entry {
             bump(&self.inner.counters.log_lines);
             let id = entry.request.as_ref().map_or("", |r| r.request_id.as_str());
@@ -1657,6 +1703,11 @@ impl<L: Lease> Door<L> {
                 flight.unmatched += 1;
             } else if let Some(actor) = flight.open.get(id).map(|o| o.actor.clone()) {
                 flight.end(id, now, age);
+                if let Some(facts) = facts_of_503(entry) {
+                    said.push(format!(
+                        "tenir session-driver: the door answered 503 for session {actor}, request {id}, and the driver does nothing for it: {facts}"
+                    ));
+                }
                 if flight.actors.get(&actor).is_some_and(|(n, _)| *n == 0) {
                     quiet.push(actor);
                 }
@@ -1713,6 +1764,9 @@ impl<L: Lease> Door<L> {
         // with no request in flight (design section 7): this one.
         let due = self.due_saves(&mut flight, &quiet, now);
         drop(flight);
+        for line in said {
+            eprintln!("{line}");
+        }
         for (file, actor, busy) in due {
             let door = self.clone();
             tokio::spawn(async move {

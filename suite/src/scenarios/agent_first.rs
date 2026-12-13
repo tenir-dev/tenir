@@ -621,8 +621,14 @@ impl Calls<'_> {
 }
 
 async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
-    // The images: the sample agent, and the callers' client.
-    let notes = image(AGENT, &root().join("fixtures/agents/notes"), &[])?;
+    // The images: the sample agent, with the path that ends its process,
+    // which agent-fault-worker asks once (its step 4), and the callers'
+    // client.
+    let notes = image(
+        AGENT,
+        &root().join("fixtures/agents/notes"),
+        &[format!("EXIT_PATH={}", fault_worker::EXIT_PATH)],
+    )?;
     let client = image_from(
         "door-caller",
         ALPINE,

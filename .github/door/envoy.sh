@@ -2889,6 +2889,13 @@ else
   if grep -F "session ${dead}" "${real}/driver.log" | grep -E 'revert|left crashed'; then
     fail "real driver: dead process: the driver's log names a revert of ${dead}"
   fi
+  # What the door's log line carried, as the driver writes it: the router's
+  # own reply has no x-envoy-upstream-service-time, which the door notes for
+  # its log before it drops the header from every answer.
+  grep -F "the door answered 503 for session ${dead}," "${real}/driver.log" ||
+    fail "real driver: dead process: the driver's log has no line of the door's 503"
+  grep -F "the door answered 503 for session ${dead}," "${real}/driver.log" | grep -qF 'x-envoy-upstream-service-time none' ||
+    fail "real driver: dead process: the driver's line does not say the router's reply had no x-envoy-upstream-service-time"
   expect 204 "real driver: dead process, helpdesk, DELETE _tenir/session of dead" -X DELETE \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: dead" "${door}/growth/release-helper/_tenir/session"
   expect 200 "real driver: dead process, helpdesk, session dead again, a new session" \

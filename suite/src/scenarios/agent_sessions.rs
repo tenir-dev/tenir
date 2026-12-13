@@ -167,7 +167,7 @@ fn retry_after(headers: &str) -> Option<u64> {
 
 /// A line for the job's page, where a reader sees it without opening the
 /// traces: a notice, when the suite runs in GitHub Actions.
-fn notice(title: &str, line: &str) {
+pub(super) fn notice(title: &str, line: &str) {
     if std::env::var_os("GITHUB_ACTIONS").is_some() {
         println!("::notice title={title}::{}", line.replace('\n', " "));
     }
