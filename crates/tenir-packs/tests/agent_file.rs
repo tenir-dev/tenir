@@ -763,10 +763,17 @@ fn an_agent_is_placed_again_only_when_its_templates_stay_the_same() {
         ("serve.suspendAfter", same, |t| {
             t.replace("suspendAfter: 10m", "suspendAfter: 5m")
         }),
-        ("serve.sessions", same, |t| {
+        // A case's name is the field, then a word on what changes in it.
+        ("serve.sessions max", same, |t| {
             t.replace(
                 "{ max: 100, expireAfter: 7d }",
-                "{ max: 50, expireAfter: 1d }",
+                "{ max: 50, expireAfter: 7d }",
+            )
+        }),
+        ("serve.sessions expireAfter", same, |t| {
+            t.replace(
+                "{ max: 100, expireAfter: 7d }",
+                "{ max: 100, expireAfter: 1d }",
             )
         }),
         ("serve.moveEveryone", same, |t| {
@@ -868,10 +875,19 @@ fn an_agent_is_placed_again_only_when_its_templates_stay_the_same() {
     }
     let changed: std::collections::BTreeSet<String> = through
         .iter()
-        .map(|(field, ..)| (*field).to_owned())
+        .map(|(case, ..)| case.split(' ').next().unwrap_or(case).to_owned())
         .collect();
     // Two of the fields the rule names are also changed, in another order,
-    // above.
+    // above: the rule compares them as sets.
+    let mut allowed = let_through.clone();
+    allowed.extend(["keep.files".to_owned(), "serve.tenantsFrom".to_owned()]);
+    // A case named for a field that is none, as by a misspelling, fails
+    // here, as a field no case changes does below.
+    let unknown: Vec<_> = changed.difference(&allowed).collect();
+    assert!(
+        unknown.is_empty(),
+        "cases are named for {unknown:?}, which are no field the rule lets through"
+    );
     let uncovered: Vec<_> = let_through.difference(&changed).collect();
     assert!(
         uncovered.is_empty(),
