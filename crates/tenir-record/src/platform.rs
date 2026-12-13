@@ -74,8 +74,8 @@ pub struct Platform {
     pub agents: Vec<PlacedAgent>,
 }
 
-/// An agent as it was placed: everything of its accepted file that renders
-/// (design 19.13). Its file, in a ConfigMap under `apps/`, the door's route
+/// An agent as it was placed: everything of its accepted file that renders.
+/// Its file, in a ConfigMap under `apps/`, the door's route
 /// to it, and its team's session driver under `system/` are rendered from
 /// this entry and the charter, never from the workload's file as it stands.
 /// So an owner's later change to the file waits in the record until Tenir
@@ -194,8 +194,8 @@ impl PlacedAgent {
     /// version: [`Self::new_version`] names no field. Then Tenir places the
     /// agent again with `accepted`'s entry over this one, the template that
     /// renders from it is the template this entry renders, and its sessions
-    /// stay on the version they run (design 19.13 holds a placed agent as
-    /// placed only for a new version).
+    /// stay on the version they run (a placed agent is held as placed only
+    /// for a new version).
     pub fn same_version(&self, accepted: &Workload) -> bool {
         self.new_version(accepted).is_empty()
     }

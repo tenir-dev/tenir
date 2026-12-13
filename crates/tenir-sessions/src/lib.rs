@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The session driver's core (spec sections 5 to 7): what a team's driver
+//! The session driver's core: what a team's driver
 //! does in Agent Substrate for the agents that serve one actor per session
 //! or tenant.
 //!
@@ -34,7 +34,7 @@
 //! - **Lifecycle**: idle suspends, saves, expiry, the idle delete of
 //!   candidate sessions, the end of a session at its caller's request and
 //!   room under `atOnce` are the door's server's ([`door::Door::sweep`]),
-//!   timed from the requests in flight it counts. Left to later slices:
+//!   timed from the requests in flight it counts. Not built yet:
 //!   draining workers, reverts after crashes ([`Driver::revert`]) and moving
 //!   sessions to a new version ([`Driver::move_to`]).
 

@@ -364,7 +364,7 @@ async fn the_keeper_reads_a_private_registry_with_the_read_secret_s_file() {
 /// With a charter that names no registry the keeper reads an agent's image
 /// itself, and an image config of another platform whose `os` holds a
 /// newline, a mention and 100,000 characters gives a reason that is fenced,
-/// on one quoted line and bounded (second review, finding 1).
+/// on one quoted line and bounded.
 #[tokio::test]
 async fn an_agent_image_of_another_platform_gives_a_fenced_and_bounded_reason() {
     let os = format!(

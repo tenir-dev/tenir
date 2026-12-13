@@ -609,7 +609,7 @@ async fn an_open_goes_on_after_envoy_gives_up_and_the_retry_finds_it() {
     assert_eq!(r.door.stats().opened, 1);
 }
 
-/// S47 d: with a slow Agent Substrate, the reads before an open, and the
+/// With a slow Agent Substrate, the reads before an open, and the
 /// find of a session that exists but is not in memory (as after a change of
 /// the leading replica), outlast Envoy's deadline. They go on after Envoy
 /// gives up, and the retry finds the session in memory.
@@ -654,7 +654,7 @@ async fn a_find_that_outlasts_envoy_goes_on_and_the_retry_finds_the_session() {
     assert_eq!(r.door.opening(), 0);
 }
 
-/// S47 d: Envoy gives up on every question while the find runs, as with a
+/// Envoy gives up on every question while the find runs, as with a
 /// Substrate slower than the door's deadline on each try: the find still
 /// ends, once, and a later retry is let in from memory.
 #[tokio::test]
@@ -685,7 +685,7 @@ async fn retries_that_envoy_gives_up_on_do_not_start_the_find_again() {
     assert_eq!(target(&retry), Some(format!("growth/{actor}")));
 }
 
-/// Review of #317, finding 1: while Agent Substrate does not answer, the
+/// While Agent Substrate does not answer, the
 /// questions Envoy gives up on leave at most one task for each session's
 /// name, whatever their number; the ones that waited go with their
 /// questions, and nothing is left once Substrate answers.
@@ -762,7 +762,7 @@ impl Agents for Unserved {
     }
 }
 
-/// S47 b: an agent the driver has not read is "try later" with a fixed
+/// An agent the driver has not read is "try later" with a fixed
 /// sentence and the request's id, and only one it knows to be gone is 404.
 #[tokio::test]
 async fn an_agent_not_read_yet_is_503_with_retry_after_and_one_gone_404() {
@@ -798,7 +798,7 @@ async fn an_agent_not_read_yet_is_503_with_retry_after_and_one_gone_404() {
 }
 
 /// The door's own 503 when the driver does not answer says the driver's
-/// `Retry-After` for a passing condition (S47 a): one number in two crates.
+/// `Retry-After` for a passing condition: one number in two crates.
 #[test]
 fn the_door_s_retry_after_without_the_driver_is_the_driver_s_own() {
     assert_eq!(
@@ -999,7 +999,7 @@ async fn the_driver_s_own_paths_are_answered_by_the_driver_and_get_no_target() {
         assert_eq!(status, 405, "{path}");
     }
     // On the candidate route too: the Job that opened a candidate session
-    // ends it (design 19.10).
+    // ends it.
     let scenario = "system:serviceaccount:tenir-runs-growth:tenir-scenario";
     let q = question(
         "growth/notes/_candidate",
@@ -1082,7 +1082,7 @@ async fn a_replica_that_does_not_act_refuses_every_question() {
     assert_eq!((status, retry.as_deref()), (503, Some("2")));
 }
 
-/// S39 e: a replica that stops acting while a question waits on Substrate
+/// A replica that stops acting while a question waits on Substrate
 /// refuses it, and does not count it in flight.
 #[tokio::test]
 async fn a_replica_that_stops_acting_during_an_open_refuses_the_question() {
@@ -1106,7 +1106,7 @@ async fn a_replica_that_stops_acting_during_an_open_refuses_the_question() {
     assert_eq!(r.door.stats().in_flight, 0);
 }
 
-/// S41 e: the second look at the lease, after a wait, is what refuses. The
+/// The second look at the lease, after a wait, is what refuses. The
 /// session exists and is not in memory, so the question finds it, and a
 /// find is a read: it answers whole whether the replica acts or not. The
 /// replica stops during the find, and only the look after it can refuse.
@@ -1564,7 +1564,7 @@ async fn a_rotated_certificate_is_used_from_the_next_connection() {
     let _ = &r.dir;
 }
 
-/// S41 g: aborting the task the server runs in stops its own tasks too, the
+/// Aborting the task the server runs in stops its own tasks too, the
 /// one that accepts connections and the one that reads the files again:
 /// both let go of the files, and the port refuses connections.
 #[tokio::test]
@@ -1735,7 +1735,7 @@ async fn candidate_sessions_take_room_from_at_once_and_a_delete_gives_it_back() 
     assert_eq!(r.fake.count("CreateActor"), 3);
 }
 
-/// S46 a: an agent that runs all it may, with no session free to suspend,
+/// An agent that runs all it may, with no session free to suspend,
 /// refuses a new session from the server's own count, before any call and
 /// before the agent's lock. A hundred new names, asked at once while the
 /// agent's lock is held elsewhere, are each refused with no call at all: no
@@ -1988,7 +1988,7 @@ async fn a_version_substrate_refuses_says_a_fixed_sentence_without_substrate_s_t
     r.fake.take_refusals();
 }
 
-// A session's life (design section 7, 6.3, 6.4 step 3): the server's
+// A session's life: the server's
 // sweep, the save at a request's end, the end at a caller's request, room
 // under atOnce and a crashed session.
 
@@ -2152,7 +2152,7 @@ async fn under_way(r: &Rig, method: &str) {
     panic!("no {method} under way");
 }
 
-/// Findings 3 and 8 of the review of #312: a request that comes while its
+/// A request that comes while its
 /// session is being suspended waits for the suspend, and is let in once the
 /// save is made, for the router to resume: the caller sees one resume.
 #[tokio::test]
@@ -2330,8 +2330,7 @@ async fn a_session_idle_for_expire_after_is_deleted_and_its_name_opens_a_new_emp
     assert_eq!(r.fake.count("CreateActor"), 2);
 }
 
-/// Point 13 of the round on #312: idle is no request (design section 7),
-/// so where the server saw the last request, `expireAfter` counts from it,
+/// Idle is no request, so where the server saw the last request, `expireAfter` counts from it,
 /// not from the suspend that came `suspendAfter` later.
 #[tokio::test]
 async fn expiry_counts_from_the_last_request_the_server_saw_not_from_the_suspend() {
@@ -2390,8 +2389,8 @@ async fn a_candidate_session_expires_after_ten_idle_minutes_and_a_serving_one_ke
     );
 }
 
-/// Finding 8 of the review of #312: a candidate session's 10 idle minutes
-/// hold whatever `expireAfter` says, a shorter one too (design 19.10).
+/// A candidate session's 10 idle minutes
+/// hold whatever `expireAfter` says, a shorter one too.
 #[tokio::test]
 async fn a_candidate_session_keeps_its_ten_idle_minutes_when_expire_after_is_shorter() {
     let file = quick(|f| {
@@ -2434,8 +2433,8 @@ async fn a_candidate_session_keeps_its_ten_idle_minutes_when_expire_after_is_sho
     );
 }
 
-/// A replica that starts with old sessions whose `update_time` never moved
-/// (finding 1 of the review of #312): Substrate's times say an hour without
+/// A replica that starts with old sessions whose `update_time` never moved:
+/// Substrate's times say an hour without
 /// a change, and the replica deletes nothing before it has itself watched
 /// for `expireAfter`.
 #[tokio::test]
@@ -2466,7 +2465,7 @@ async fn a_new_replica_deletes_no_session_before_it_has_watched_it_for_expire_af
     assert!(r.fake.actor("growth", &actor).is_none());
 }
 
-/// Finding 4 of the review of #312: after a change of leader, expiry
+/// After a change of leader, expiry
 /// waits, as suspends do, until the replica has acted for the answer
 /// limit: a request the other replica let in may still be on its way.
 #[tokio::test]
@@ -2494,7 +2493,7 @@ async fn a_new_leader_deletes_nothing_before_it_has_acted_for_the_answer_limit()
     assert_eq!(r.door.sweep().await.expired, vec![actor.clone()]);
 }
 
-/// Review point 11 of #312: the sweep's own marks, not a direct call. The
+/// The sweep's own marks, not a direct call. The
 /// last list read the session suspended; a request resumed it behind the
 /// server's back since; the sweep's expiry finds it running and keeps it.
 #[tokio::test]
@@ -2532,7 +2531,7 @@ async fn an_expiry_keeps_a_session_that_a_request_resumed_since_the_list() {
     );
 }
 
-/// Review point 11 of #312: a request whose log line never comes is given
+/// A request whose log line never comes is given
 /// up after its answer limit, and only then does its session's idle time
 /// start: the suspend comes `suspendAfter` later, and the late line changes
 /// nothing.
@@ -2557,7 +2556,7 @@ async fn a_lost_log_line_lets_the_count_expire_and_the_suspend_come_after_suspen
     assert_eq!(r.door.in_flight(&actor), 0);
 }
 
-/// Review point 11 of #312: `DELETE` with a request of the session in
+/// `DELETE` with a request of the session in
 /// flight ends the session at once, at its caller's word; the request's
 /// count goes with its line, and the name opens a new session meanwhile.
 #[tokio::test]
@@ -2636,7 +2635,7 @@ async fn delete_on_the_session_path_ends_the_caller_s_own_session_and_no_other()
     assert_eq!(r.fake.count("CreateActor"), before + 1);
 }
 
-/// Finding 5 of the review of #312: `DELETE` for sessions that do not
+/// `DELETE` for sessions that do not
 /// exist is answered from one read each, before the agent's lock and with
 /// no task: a caller sending fresh names queues nothing.
 #[tokio::test]
@@ -2765,7 +2764,7 @@ async fn room_goes_to_the_session_whose_last_answer_ended_first_whatever_order_t
     );
 }
 
-/// Finding 2 of the review of #312: N requests at once for one suspended
+/// N requests at once for one suspended
 /// session, with the agent at `atOnce`, suspend one session, not N.
 #[tokio::test]
 async fn requests_at_once_for_one_suspended_session_make_room_once() {
@@ -2839,7 +2838,7 @@ async fn with_every_running_session_busy_a_session_past_at_once_is_503_with_retr
     assert_eq!(state(&r, &one), ActorState::Suspended);
 }
 
-/// Finding 3 of the review of #312: a suspend that makes room and
+/// A suspend that makes room and
 /// outlasts [`WAIT_MOST`] gives the caller try again later, with
 /// `Retry-After`, inside the door's 3 s; it goes on, and the place it frees
 /// is held for the caller's retry.
@@ -2891,7 +2890,7 @@ fn is_at_once(decision: &Decision) -> bool {
         if r.status == 503 && r.retry_after == Some(AT_ONCE_RETRY_AFTER_SECONDS))
 }
 
-/// Finding 1 of the second review of #312: the victim's own request waits
+/// The victim's own request waits
 /// through the suspend that makes room for another session. The place goes
 /// to the session it was made for, in one step with the suspend's end: that
 /// session gets in, and the victim's request is told to come back later as
@@ -2937,7 +2936,7 @@ async fn the_victim_s_own_request_waiting_through_a_room_suspend_does_not_take_t
     assert_eq!(state(&r, &one), ActorState::Suspended);
 }
 
-/// Finding 1 of the second review of #312: a request that waits through
+/// A request that waits through
 /// its own session's idle suspend gets in, though another session asked
 /// for a place as the suspend ended: the session keeps its place, and the
 /// caller sees nothing.
@@ -2976,7 +2975,7 @@ async fn a_request_waiting_through_its_session_s_idle_suspend_keeps_the_place_fr
     assert_eq!(state(&r, &other), ActorState::Suspended);
 }
 
-/// Finding 1 of the second review of #312: a place held for a session that
+/// A place held for a session that
 /// never comes back for it is no victim while the session may still come
 /// back, and is given up after, with no call: a caller who never returns
 /// holds nothing.
@@ -3025,7 +3024,7 @@ async fn a_held_place_nobody_comes_back_for_is_given_up() {
     assert_eq!(state(&r, &one), ActorState::Suspended);
 }
 
-/// Findings 9 and 11 of the review of #312: a suspend that fails keeps the
+/// A suspend that fails keeps the
 /// session's place, makes no room, and is not asked again before its
 /// backoff ([`SUSPEND_BACKOFF_FIRST`]); then it is.
 #[tokio::test]

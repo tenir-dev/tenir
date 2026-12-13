@@ -1,11 +1,10 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The names of the actors the driver makes in Substrate (design sections 5
-//! and 19.10).
+//! The names of the actors the driver makes in Substrate.
 //!
 //! A session of an agent's serving route is `<agent>--<hash>`, and a
-//! candidate session (design 19.10) `<agent>--p<hash>`. The hash is of the
+//! candidate session `<agent>--p<hash>`. The hash is of the
 //! caller and session, or of the tenant, so a name reveals neither, and a
 //! candidate's hash covers its version too: the same session name on two
 //! versions gives two actors, and never the serving session's. The mark `p`
@@ -14,7 +13,7 @@
 //! ([`tenir_record::actor`]), beside the shapes of the keeper's runs, so that
 //! the names Tenir makes and the driver's reading of them cannot drift. A
 //! template's name is not made here: the renderer writes it into the agent's
-//! file (design section 19.2).
+//! file.
 
 use sha2::{Digest, Sha256};
 use tenir_record::Name;
@@ -28,7 +27,7 @@ use crate::caller::{CallerKind, VerifiedCaller};
 /// [`SESSION_HASH_LEN`].
 ///
 /// **The hash is what makes a session its caller's, so it is long; never
-/// shorten it for looks** (design 19.3). A session's actor is found by its
+/// shorten it for looks**. A session's actor is found by its
 /// name alone, since Substrate's actors carry no labels, and the name is a
 /// hash of things a caller knows or chooses: the agent, the caller's own
 /// identity, which the agent's file lists, and the session's name. With a
@@ -47,7 +46,7 @@ const SESSION_NAME_MAX: usize = 64;
 
 /// Who an actor serves. Each holds the verified caller that asks, with its
 /// kind: a proof (a scenario run, a trial run, a candidate session) reaches
-/// actors apart from those of real runs and serving sessions (design 19.3).
+/// actors apart from those of real runs and serving sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Subject<'a> {
     /// A session of an agent that serves per session: the caller and the
@@ -106,7 +105,7 @@ impl<'a> Subject<'a> {
 }
 
 /// Which route a session is on: the agent's serving route, or the candidate
-/// route of a version (design 19.10).
+/// route of a version.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Route {
     /// `/<team>/<agent>/`: the version new sessions get.
@@ -185,7 +184,7 @@ pub fn actor_name(agent: &Name, subject: &Subject<'_>, route: &Route) -> Result<
             .field(agent.as_str().as_bytes())
             .field(version.as_str().as_bytes()),
     };
-    // The caller's kind is in every hash (design 19.3): a proof never
+    // The caller's kind is in every hash: a proof never
     // shares a session with real runs. A named tenant leaves the caller out,
     // so that every trusted caller that names it reaches one actor, and
     // keeps whether the caller is a proof, and which kind.
@@ -370,7 +369,7 @@ mod tests {
     fn an_agent_whose_actors_would_not_fit_is_refused() {
         let c = caller("support/nightly-triage");
         let subject = Subject::session(&c, "x").unwrap();
-        // The record's one limit (G7), and no other.
+        // The record's one limit, and no other.
         assert_eq!(AGENT_NAME_MAX, 40);
         let longest = agent(&"a".repeat(AGENT_NAME_MAX));
         let name = actor_name(&longest, &subject, &S).unwrap();
@@ -404,8 +403,8 @@ mod tests {
         assert_eq!(agent_of("--0123456789abcdef0123"), None);
         // A run of a task is a workload's actor, and no session.
         assert_eq!(agent_of("nightly--20261206t030200-7f3c"), None);
-        // An AX task is named for its workload and a run id with one hyphen
-        // (C12), which is not a session of anything.
+        // An AX task is named for its workload and a run id with one hyphen,
+        // which is not a session of anything.
         assert_eq!(agent_of("nightly-20261206t030200-7f3c"), None);
         // An agent's name holds no `--`.
         assert_eq!(agent_of("a--b--0123456789abcdef0123"), None);
@@ -440,7 +439,7 @@ mod tests {
 
     #[test]
     fn a_session_s_hash_is_80_bits_and_never_shrinks() {
-        // The hash alone makes a session its caller's (design 19.3): at 48
+        // The hash alone makes a session its caller's: at 48
         // bits a listed caller could search, in about 2^48 tries, for a
         // session name of its own that names another caller's actor, and get
         // its files. 20 hexadecimal digits put that out of reach. A shorter

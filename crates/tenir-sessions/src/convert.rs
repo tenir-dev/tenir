@@ -1,8 +1,8 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The one conversion from the agent's file to Substrate's messages (design
-//! section 19.2): a version's template and the egress rules, as the file
+//! The one conversion from the agent's file to Substrate's messages: a
+//! version's template and the egress rules, as the file
 //! holds them. The driver builds no template: it converts the one the
 //! renderer wrote.
 //!
@@ -261,7 +261,7 @@ fn header(h: &ReplaceHeader) -> ate::CredentialHeader {
 }
 
 /// What Substrate compares when it repoints an actor: the volumes, and each
-/// container's volume mounts (C8).
+/// container's volume mounts.
 pub fn same_files(a: &ate::ActorTemplate, b: &ate::ActorTemplate) -> bool {
     let mounts = |t: &ate::ActorTemplate| -> Vec<(String, Vec<ate::VolumeMount>)> {
         t.containers
@@ -306,7 +306,7 @@ pub fn same_files(a: &ate::ActorTemplate, b: &ate::ActorTemplate) -> bool {
 /// Substrate fills by itself, it is added to the list above then, with that
 /// run's trace as the evidence.
 ///
-/// **A field that a newer Substrate adds is invisible here** (S21 e). The
+/// **A field that a newer Substrate adds is invisible here**. The
 /// held template is decoded with this pin's proto, and a field this proto
 /// does not know is dropped by the decode, so two templates that differ
 /// only in it compare equal. A Substrate upgrade that adds a field to

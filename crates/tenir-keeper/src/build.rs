@@ -235,7 +235,7 @@ where
 
     /// What the build's change and the keeper's status say of the room, when
     /// the cluster seems to lack it for what a build that serves agents
-    /// installs (design section 10, "Room is said, and is no gate"). The
+    /// installs. Room is said, and is no gate. The
     /// count is the sum that `tenir preflight` judges, `platform/room`: the
     /// packs' rooms, the worker pool as the plan sizes it, the door's pods
     /// and a session driver's two pods for each team with an accepted agent,
@@ -902,11 +902,10 @@ where
             }
             if !past_wave(step.wave) {
                 let checked = now();
-                // In a build that serves agents, a pod of the step that
-                // waits for a node says so, with the scheduler's words and
-                // the nodes' room (design section 10, "Room is said, and is
-                // no gate"). A build of a platform of tasks alone reads
-                // nothing more.
+                // In a build that serves agents, a pod of the step that waits
+                // for a node says so, with the scheduler's words and the nodes'
+                // room: room is said, and is no gate. A build of a platform of
+                // tasks alone reads nothing more.
                 let unscheduled = if steps.iter().any(|s| s.component.pack.as_str() == "door") {
                     self.checker
                         .unschedulable(&self.cluster, &step.component, step.pack, step.step)

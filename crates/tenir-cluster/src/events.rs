@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Kubernetes Events (`core/v1`), as a team's session driver writes them in
-//! its own namespace (design section 8: the keeping counts crashes,
-//! refusals and saves from them). Each write names its namespace and is
+//! its own namespace: the keeping counts crashes, refusals and saves
+//! from them. Each write names its namespace and is
 //! refused before it is sent when the writer's scope does not hold it, as
 //! every other write of [`Writer`]. The keeper writes none.
 //!

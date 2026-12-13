@@ -267,7 +267,7 @@ async fn an_actor_goes_through_its_states() {
 
 #[tokio::test]
 async fn an_actor_without_a_durable_directory_cannot_be_suspended() {
-    // C1: its synchronous suspend fails and the actor ends crashed.
+    // Its synchronous suspend fails and the actor ends crashed.
     let r = rig().await;
     r.fake.add_worker("w1", ate::WorkerState::Active);
     r.control
@@ -323,7 +323,7 @@ async fn an_actor_is_pointed_at_another_template_only_when_suspended_and_alike()
     assert_eq!(moved.template(), "notes-2");
     assert_eq!(moved.metadata.unwrap().version, 2);
 
-    // The mount of another path, and no durable directory, are refused (C8).
+    // The mount of another path, and no durable directory, are refused.
     for refused in ["other-1", "none-1"] {
         let error = r
             .control
@@ -571,7 +571,7 @@ async fn unavailable_and_aborted_are_retried_until_they_clear() {
 
 #[tokio::test]
 async fn unavailable_is_not_retried_for_a_suspend_a_resume_or_a_revert() {
-    // S17: each may have acted before its answer was lost, and a repeat meets
+    // Each may have acted before its answer was lost, and a repeat meets
     // the state it left. ABORTED, which means the write did not land, is.
     for call in ["SuspendActor", "ResumeActor", "RevertActor"] {
         assert_eq!(repeat_of(call), Repeat::Once, "{call}");
@@ -757,13 +757,13 @@ async fn each_class_of_call_has_its_own_limit() {
 fn the_default_limits_allow_the_blocking_calls() {
     let limits = Limits::default();
     // A resume waits for the probe's 30 s (the template's own limit) and the
-    // measured starts take 8.4 s at 250m (C1, C9).
+    // starts measured on a cluster take 8.4 s at 250m.
     assert!(limits.resume > Duration::from_secs(30));
-    // A synchronous suspend of 100 MB took about a second (C5).
+    // A synchronous suspend of 100 MB took about a second on a cluster.
     assert!(limits.suspend >= Duration::from_secs(60));
     assert!(
         limits.call >= Duration::from_secs(10),
-        "CreateActor: 130 ms (C11)"
+        "CreateActor: 130 ms on a cluster"
     );
     assert!(limits.connect <= Duration::from_secs(10));
 }
@@ -885,8 +885,8 @@ fn pki(names: &[&str]) -> (String, String, String) {
     (authority.as_ref().pem(), leaf.pem(), key.serialize_pem())
 }
 
-/// The API's serving certificate names Services, not the address dialled
-/// (C9): the client verifies it against Substrate's trust bundle with the
+/// The API's serving certificate names Services, not the address dialled:
+/// the client verifies it against Substrate's trust bundle with the
 /// server name it is told, and trusts nothing else.
 #[tokio::test]
 async fn the_api_is_verified_against_the_trust_bundle_with_the_service_name() {
@@ -1001,7 +1001,7 @@ impl Drop for Relay {
     }
 }
 
-/// S7: the trust bundle is read again for every new connection. Substrate's
+/// The trust bundle is read again for every new connection. Substrate's
 /// CA rotates: the connection that works goes on serving while the file
 /// changes, a half-written bundle included; the next connection, to a
 /// server with a certificate of the new CA, is verified against the bundle
@@ -1134,7 +1134,7 @@ impl Guard for Switch {
 
 #[tokio::test]
 async fn a_guarded_write_asks_the_guard_before_each_repeat() {
-    // S33 b: the client repeats a safe write on UNAVAILABLE; the guard is
+    // The client repeats a safe write on UNAVAILABLE; the guard is
     // asked again first, so a replica that lost its lease between two
     // attempts sends nothing more.
     let r = rig().await;
@@ -1162,7 +1162,7 @@ async fn a_guarded_write_asks_the_guard_before_each_repeat() {
 
 #[tokio::test]
 async fn a_guarded_write_in_flight_is_given_up_when_the_guard_lapses() {
-    // S2: a synchronous suspend can last minutes; a replica whose lease
+    // A synchronous suspend can last minutes; a replica whose lease
     // lapses gives it up, and does not wait for the answer.
     let r = rig_with(|c| c.limits.call = Duration::from_secs(60)).await;
     r.control

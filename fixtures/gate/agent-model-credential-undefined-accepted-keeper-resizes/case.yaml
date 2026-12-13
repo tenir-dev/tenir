@@ -1,5 +1,5 @@
 # The same record, and Tenir itself resizes the agent inside growth's allocation: the charter lets Tenir do that alone for an agent whose file
-# renders, but this one never could, so the gate refuses the keeper's own change too. (Row T24.)
+# renders, but this one never could, so the gate refuses the keeper's own change too.
 base: agents-credential-missing
 author: tenir[bot]
 approvals: []

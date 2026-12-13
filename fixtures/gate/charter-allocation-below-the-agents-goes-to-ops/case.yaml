@@ -1,5 +1,5 @@
 # growth's memory goes from 16Gi to 2Gi: ten sessions of release-helper at 1Gi no longer fit. The agent's file still renders, so the gate does
-# what it does for a task (charter-allocation-below-the-tasks): ops decide, and avery is ops. The agent is judged at its own next change. (Row T19.)
+# what it does for a task (charter-allocation-below-the-tasks): ops decide, and avery is ops. The agent is judged at its own next change.
 base: agents-accepted
 author: avery
 approvals: []
