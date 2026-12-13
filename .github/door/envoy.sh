@@ -324,10 +324,19 @@ workers=$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[] |
   "${work}/door.yaml")
 [[ "${workers}" =~ ^[0-9]+$ ]] || { echo "the envoy container's --concurrency is '${workers}', not a number"; exit 1; }
 echo "the envoy container's worker threads: ${workers} (the runner has $(nproc) cores)"
+# And with the pod's own drain strategy, when it names one: the pod's stop
+# (case "the door's stop") drains with it.
+# shellcheck disable=SC2016 # yq's own variables
+drain_strategy=$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[] | select(.name == "envoy") |
+  .command as $c | ($c | to_entries | .[] | select(.value == "--drain-strategy") | .key) as $i | $c[$i + 1]' \
+  "${work}/door.yaml")
+drain_args=()
+[[ -n "${drain_strategy}" && "${drain_strategy}" != null ]] && drain_args=(--drain-strategy "${drain_strategy}")
+echo "the envoy container's drain strategy: ${drain_strategy:-none, so Envoy default}"
 docker run -d --name door-envoy --network host --user 65532 --memory "${limit%Mi}m" --memory-swap "${limit%Mi}m" \
   "${hosts[@]}" "${mounts[@]}" \
   --entrypoint /usr/local/bin/envoy "${image}" \
-  -c /etc/door/bootstrap.yaml --log-level info --concurrency "${workers}" \
+  -c /etc/door/bootstrap.yaml --log-level info --concurrency "${workers}" "${drain_args[@]}" \
   --component-log-level config:debug,jwt:debug,ext_authz:debug,rbac:debug,hc:debug \
   >/dev/null
 admin() { sudo curl -s --unix-socket "${work}/admin/admin.sock" "http://localhost$1"; }

@@ -58,7 +58,7 @@
 //!    session that is not there is opened with [`Driver::open_session`]. The
 //!    find and the open run as one task, one at a time for one session, so
 //!    that a caller's ten requests for a new session make one actor, and the
-//!    door's deadline drops neither ([`Door::find_or_open`]).
+//!    door's deadline drops neither (`Door::find_or_open`).
 //! 7. **A place to run** (design 6.4 step 3). A session that does not run
 //!    takes a place of the agent's `atOnce` when its request is let in, and
 //!    the router resumes it. With every place taken, the running session
@@ -108,7 +108,7 @@
 //! the door's mapping of its local replies, S47 a). The find of a session
 //! this server does not hold in memory, and the open after it when the
 //! session is not there, run as one task of their own, which the handler
-//! only waits for ([`Door::find_or_open`], S47 d): Envoy dropping the
+//! only waits for (`Door::find_or_open`, S47 d): Envoy dropping the
 //! handler drops the wait and not the reads or the open. When they end the
 //! session is kept as found, so the caller's retry is answered from memory,
 //! and a retry that comes while they run waits on the same task. So a

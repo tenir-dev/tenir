@@ -758,8 +758,9 @@ const MARK_FOREIGN_FILTER: &str = "mark_foreign_answers";
 /// The filter of each team's cluster towards the router that drops every
 /// [`DOOR_PREFIX`] header from the agent's answer.
 const AGENT_STRIP_FILTER: &str = "strip_agent_door_headers";
-/// The mark of every answer that is not the door's own refusal for a full
-/// budget ([`mark_foreign_filter`]); [`drop_foreign_filter`] removes it.
+/// The mark of every answer that is not the door's own refusal, for a full
+/// budget or without the driver ([`mark_foreign_filter`]);
+/// [`drop_foreign_filter`] removes it.
 const FOREIGN_MARK: &str = "tenir-door-foreign";
 const DROP_LOCATION_FILTER: &str = "drop_driver_location";
 const TEAM_FILTER: &str = "hold_to_team";
@@ -1702,23 +1703,31 @@ fn answer_mutation_unless(name: &str, mutations: Value, skip: Value) -> Value {
 }
 
 /// The filter that marks, with [`FOREIGN_MARK`], every answer but the door's
-/// own refusal for a full budget. It comes after the drivers' filters, so it
-/// sees an answer before they add the driver's headers to it, and what it
-/// sees with [`REFUSAL_HEADER`] at [`REFUSAL_TEAM_FULL`] is the door's own
-/// refusal alone: an agent's answer lost its [`DOOR_PREFIX`] headers in its
+/// own refusals, for a full budget and without the driver (S47 a). It comes
+/// after the drivers' filters, so it sees an answer before they add the
+/// driver's headers to it, and what it sees with [`REFUSAL_HEADER`] at
+/// [`REFUSAL_TEAM_FULL`] or [`REFUSAL_NO_DRIVER`] is the door's own refusal
+/// alone (the second is a local reply of the authorisation filter that no
+/// driver answered, mapped by [`local_replies`] with no mark): an agent's answer lost its [`DOOR_PREFIX`] headers in its
 /// team's cluster (`team_router_cluster`), and a driver's refusal carries the
 /// mark already ([`local_replies`]). A driver's answer can add headers to
 /// an answer and cannot remove one, so the mark stays on every answer it
 /// was put on, and [`drop_foreign_filter`] then removes every
 /// [`DOOR_PREFIX`] header from it, the driver's too.
 fn mark_foreign_filter() -> Value {
+    let refusal = |value: &str| {
+        json!({ "single_predicate": {
+            "input": answer_header(REFUSAL_HEADER),
+            "value_match": { "exact": value },
+        } })
+    };
     answer_mutation_unless(
         MARK_FOREIGN_FILTER,
         json!([{ "append": foreign_mark() }]),
-        json!({ "single_predicate": {
-            "input": answer_header(REFUSAL_HEADER),
-            "value_match": { "exact": REFUSAL_TEAM_FULL },
-        } }),
+        json!({ "or_matcher": { "predicate": [
+            refusal(REFUSAL_TEAM_FULL),
+            refusal(REFUSAL_NO_DRIVER),
+        ] } }),
     )
 }
 
@@ -3866,14 +3875,31 @@ mod tests {
             } }] })
         );
         let skip = &mark["typed_config"]["xds_matcher"]["matcher_list"]["matchers"][0];
+        let either = skip["predicate"]["or_matcher"]["predicate"]
+            .as_array()
+            .unwrap();
+        let skipped: Vec<(&Value, &Value)> = either
+            .iter()
+            .map(|p| {
+                (
+                    &p["single_predicate"]["input"]["typed_config"]["header_name"],
+                    &p["single_predicate"]["value_match"]["exact"],
+                )
+            })
+            .collect();
         assert_eq!(
-            skip["predicate"]["single_predicate"]["input"]["typed_config"]["header_name"],
-            REFUSAL_HEADER
-        );
-        assert_eq!(
-            skip["predicate"]["single_predicate"]["value_match"],
-            serde_json::json!({ "exact": "team-full" }),
-            "skipped on the door's own refusal alone"
+            skipped,
+            [
+                (
+                    &serde_json::json!(REFUSAL_HEADER),
+                    &serde_json::json!("team-full")
+                ),
+                (
+                    &serde_json::json!(REFUSAL_HEADER),
+                    &serde_json::json!("no-driver")
+                ),
+            ],
+            "skipped on the door's own refusals alone"
         );
         let drop = named(&filters, DROP_FOREIGN_FILTER);
         assert_eq!(
