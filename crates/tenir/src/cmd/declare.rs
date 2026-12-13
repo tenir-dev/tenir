@@ -4,7 +4,9 @@
 //! `tenir declare <image> --team <team>`: a pull request in the caller's
 //! name that adds a minimal workload file at
 //! `workloads/<team>/<name>/workload.yaml`. Tenir picks it up and drafts the
-//! rest. The charter lets only a member of the team declare.
+//! rest. The charter lets only a member of the team declare. With
+//! `--agent`, the image serves HTTP as an agent, and `--caller` names who
+//! may call it.
 
 use std::process::ExitCode;
 
@@ -28,6 +30,13 @@ pub struct Declare {
     /// The workload's name. Without it, the image's last name.
     #[arg(long)]
     pub name: Option<String>,
+    /// The image serves HTTP on port 80 as an agent, rather than running as a task.
+    #[arg(long)]
+    pub agent: bool,
+    /// Who may call the agent: team/name for a Tenir task or agent, or
+    /// pod:namespace/account for a pod's service account. Repeat it for each.
+    #[arg(long, value_name = "CALLER", requires = "agent")]
+    pub caller: Vec<String>,
     /// Print the file instead of opening the pull request.
     #[arg(long)]
     pub dry_run: bool,
@@ -76,7 +85,22 @@ pub fn run(args: &Declare) -> anyhow::Result<ExitCode> {
     if name.as_str().len() > MAX_NAME {
         bail!("--name: at most {MAX_NAME} characters, so that its tasks' names fit AX's 63");
     }
-    let change = tenir_api::actions::declaration(&args.image, &team, &name)?;
+    let callers = args
+        .caller
+        .iter()
+        .map(|c| tenir_record::agent::Caller::parse(c).map_err(|e| anyhow!("--caller: {e}")))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    if args.agent && name.as_str().len() > tenir_record::agent::AGENT_NAME_MAX {
+        bail!(
+            "--name: an agent's name is at most {} characters",
+            tenir_record::agent::AGENT_NAME_MAX
+        );
+    }
+    let change = if args.agent {
+        tenir_api::actions::agent_declaration(&args.image, &team, &name, &callers)?
+    } else {
+        tenir_api::actions::declaration(&args.image, &team, &name)?
+    };
     if args.dry_run {
         println!("{} on a branch {}", change.title, change.branch);
         for (path, content) in &change.files {
@@ -90,7 +114,18 @@ pub fn run(args: &Declare) -> anyhow::Result<ExitCode> {
     }
     let session = args.on.session()?;
     let record = session.record()?;
-    let change = tenir_api::actions::declare(&record, &session.login, &args.image, &team, &name)?;
+    let change = if args.agent {
+        tenir_api::actions::declare_agent(
+            &record,
+            &session.login,
+            &args.image,
+            &team,
+            &name,
+            &callers,
+        )?
+    } else {
+        tenir_api::actions::declare(&record, &session.login, &args.image, &team, &name)?
+    };
     let title = change.title.clone();
     let opened = session
         .open_only(change)
@@ -135,5 +170,31 @@ mod tests {
         let workload: Workload = from_yaml(&text).unwrap();
         assert_eq!(workload.completeness(0), Completeness::Declared);
         assert_eq!(workload.image.to_string(), "ghcr.io/acme/notes-agent:1.0");
+    }
+
+    #[test]
+    fn an_agent_s_declaration_names_its_type_and_callers_and_is_declared() {
+        let team = Name::new("growth").unwrap();
+        let name = Name::new("notes").unwrap();
+        let callers = [
+            tenir_record::agent::Caller::parse("pod:agent-callers/caller-a").unwrap(),
+            tenir_record::agent::Caller::parse("support/triage").unwrap(),
+        ];
+        let change =
+            tenir_api::actions::agent_declaration("ghcr.io/acme/notes:1.0", &team, &name, &callers)
+                .unwrap();
+        let text = String::from_utf8(
+            change.files["workloads/growth/notes/workload.yaml"]
+                .clone()
+                .unwrap(),
+        )
+        .unwrap();
+        let workload: Workload = from_yaml(&text).unwrap();
+        assert!(workload.is_agent());
+        assert_eq!(workload.completeness(0), Completeness::Declared);
+        let serve = workload.serve.unwrap();
+        assert_eq!(serve.callers, callers);
+        assert!(serve.ready.is_none() && serve.resume_within.is_none());
+        assert!(workload.allocation.is_none() && workload.keep.is_none());
     }
 }

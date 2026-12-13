@@ -341,8 +341,14 @@ struct Unread {
     head: Revision,
     why: String,
     tries: u32,
+    /// How many hold comments Tenir made on this head.
+    said: u32,
     at: std::time::Instant,
 }
+
+/// The most hold comments Tenir makes on one head: past it, a reason whose
+/// letters change on every try is only logged.
+const HOLD_COMMENTS_MAX: u32 = 3;
 
 /// How long the keeper waits, by default, before it tries again to read a
 /// declared image: twice as long each time, and at most ten minutes.
@@ -773,12 +779,6 @@ where
             if dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared {
                 continue;
             }
-            // The draft is a task's: it sizes a finish time, which an agent
-            // does not have. A declared agent waits, with its pull request
-            // open, until the draft of agents exists.
-            if dir.workload.is_agent() {
-                continue;
-            }
             // Nothing is drafted over what a person changed since the card.
             if let Some(before) = &again
                 && !self.unchanged_since(before, &head, &workload).await?
@@ -821,6 +821,60 @@ where
             else {
                 continue;
             };
+            // An agent is drafted from its inspection and its stage alone:
+            // its trial is not built yet.
+            // An agent whose image was not read, or not staged where the
+            // charter names a registry, gets no draft: Tenir says why once
+            // and tries again, as for a task.
+            if dir.workload.is_agent() {
+                // What the keeper takes of the image stays within an
+                // agent's bounds, whatever the stage printed.
+                let mut found = *found;
+                found.inspection = found.inspection.take().map(tenir_oci::Inspection::bounded);
+                let card = match draft::agent_held(&found, charter) {
+                    Some(why) => Err(why),
+                    None => {
+                        self.agent_card(main, &head, dir, &workload, &status, charter, found)
+                            .await
+                    }
+                };
+                // A card the host refuses holds this declaration alone:
+                // the others in the tick are drafted all the same.
+                let card = match card {
+                    Ok(body) if body.chars().count() > tenir_githost::COMMENT_CHARS_MAX => {
+                        Err(format!(
+                            "The card would be {} characters, and the Git host takes at most {} in a comment. Its longest lines: {}.",
+                            body.chars().count(),
+                            tenir_githost::COMMENT_CHARS_MAX,
+                            draft::longest_lines(&body)
+                        ))
+                    }
+                    Ok(body) => match self.host.comment(&status.change, &body).await {
+                        Ok(()) => Ok(()),
+                        Err(e) => Err(format!("The Git host refused the card: {e}.")),
+                    },
+                    Err(why) => Err(why),
+                };
+                match card {
+                    Ok(()) => {
+                        if let Ok(mut unread) = self.unread.lock() {
+                            unread.remove(&number);
+                        }
+                    }
+                    Err(why) => {
+                        if let Err(e) = self
+                            .hold_agent_draft(&status, &workload, &comments, charter, why)
+                            .await
+                        {
+                            self.say_once(format!(
+                                "#{number}, {workload}: Tenir could not say why it holds the draft: {e}"
+                            ));
+                        }
+                    }
+                }
+                trials.clean(&declaration).await;
+                continue;
+            }
             let draft_allocation = charter
                 .allocations
                 .get(
@@ -905,6 +959,100 @@ where
         Ok(())
     }
 
+    /// The card of an agent's draft, with its completed files: from what the
+    /// stage read of the image, the charter on main and the team's other
+    /// accepted workloads there. A draft whose image names no digest is
+    /// not made: why, instead.
+    #[allow(clippy::too_many_arguments)]
+    async fn agent_card(
+        &self,
+        main: &Snapshot,
+        head: &Snapshot,
+        dir: &tenir_record::snapshot::WorkloadDir,
+        workload: &tenir_record::values::WorkloadRef,
+        status: &ChangeStatus,
+        charter: &tenir_record::charter::Charter,
+        mut found: draft::Found,
+    ) -> Result<String, String> {
+        use tenir_record::workload::Completeness;
+        let others: Vec<&tenir_record::workload::Workload> = main
+            .workloads
+            .iter()
+            .filter(|(other, d)| {
+                other.team == workload.team
+                    && *other != workload
+                    && d.workload.completeness(d.scenarios.len()) != Completeness::Declared
+            })
+            .map(|(_, d)| &d.workload)
+            .collect();
+        let mut agent = draft::complete_agent(&dir.workload, &found, charter, &others);
+        if agent.completed.image.digest().is_none() {
+            return Err(format!(
+                "Tenir read the image, but the draft would name {} with no digest, which the gate refuses.",
+                agent.completed.image
+            ));
+        }
+        let labelled = found
+            .inspection
+            .as_ref()
+            .map(|i| draft::labelled(&i.labels))
+            .unwrap_or_default();
+        draft::reach_from(&mut agent.completed, &labelled.hosts, charter);
+        let mut drafted = tenir_githost::drafted::Draft {
+            on: status.head.clone(),
+            files: std::collections::BTreeMap::new(),
+        };
+        let mut scenarios: Vec<Name> = dir.scenarios.keys().cloned().collect();
+        for (name, scenario) in &labelled.scenarios {
+            if dir.scenarios.contains_key(name) {
+                continue;
+            }
+            drafted.files.insert(
+                format!(
+                    "workloads/{}/{}/scenarios/{name}/scenario.yaml",
+                    workload.team, workload.name
+                ),
+                draft::scenario_file(name, scenario).into_bytes(),
+            );
+            scenarios.push(name.clone());
+        }
+        scenarios.sort();
+        draft::pass_for(&mut agent.completed, scenarios.len(), &labelled);
+        drafted.files.insert(
+            format!(
+                "workloads/{}/{}/workload.yaml",
+                workload.team, workload.name
+            ),
+            draft::agent_file(&agent.completed).into_bytes(),
+        );
+        let mut files = head.files.clone();
+        files.extend(drafted.files.clone());
+        let (with_draft, _) = Snapshot::from_files(files);
+        let needs_ops = draft::dry_run(main, &with_draft, &status.author, &self.packs);
+        // A note on a label names the label as the image wrote it.
+        found.notes.extend(
+            labelled
+                .notes
+                .iter()
+                .map(|n| draft::shown_within(n, draft::NOTE_CHARS_MAX)),
+        );
+        let words = self.draft_words(workload, &found).await;
+        Ok(draft::agent_card(
+            &draft::Card {
+                workload,
+                completed: &agent.completed,
+                found: &found,
+                charter,
+                needs_ops: &needs_ops,
+                scenarios: &scenarios,
+                words: words.as_deref(),
+                drafted: &drafted,
+            },
+            &agent,
+            &dir.workload,
+        ))
+    }
+
     /// Whether the workload's files at the head are those that Tenir drafted
     /// from, or the draft's own, committed as they were: nobody changed them
     /// since the card.
@@ -940,15 +1088,67 @@ where
         charter: &tenir_record::charter::Charter,
         why: String,
     ) -> Result<(), Error> {
+        let line = why.clone();
+        self.hold_draft_said(status, workload, comments, charter, why, line)
+            .await
+    }
+
+    /// [`Self::hold_draft`] for an agent, whose reason may hold what its
+    /// image or its stage's log says: its log line is one line, and nothing
+    /// in its comment reads as one of Tenir's marks.
+    async fn hold_agent_draft(
+        &self,
+        status: &ChangeStatus,
+        workload: &tenir_record::values::WorkloadRef,
+        comments: &[tenir_githost::Comment],
+        charter: &tenir_record::charter::Charter,
+        why: String,
+    ) -> Result<(), Error> {
+        let line: String = why
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(draft::HOLD_CHARS_MAX)
+            .collect();
+        let why = draft::held_reason(&why);
+        self.hold_draft_said(status, workload, comments, charter, why, line)
+            .await
+    }
+
+    async fn hold_draft_said(
+        &self,
+        status: &ChangeStatus,
+        workload: &tenir_record::values::WorkloadRef,
+        comments: &[tenir_githost::Comment],
+        charter: &tenir_record::charter::Charter,
+        why: String,
+        line: String,
+    ) -> Result<(), Error> {
         self.say_once(format!(
-            "#{}, {workload}: no draft yet: {why}",
+            "#{}, {workload}: no draft yet: {line}",
             status.change.number
         ));
-        if let Ok(mut unread) = self.unread.lock() {
-            let tries = unread
+        let mut tries = 0;
+        let mut said = 0;
+        if let Ok(unread) = self.unread.lock()
+            && let Some(u) = unread
                 .get(&status.change.number)
                 .filter(|u| u.head == status.head)
-                .map_or(0, |u| u.tries);
+        {
+            tries = u.tries;
+            said = u.said;
+        }
+        let mark = draft::unread_mark(&status.head, &why);
+        // Nothing that a registry or a log says reads as one of Tenir's marks.
+        let shown = why.replace("<!--", "<! --");
+        let comment = !declare::marked(comments, charter, &mark);
+        let last = comment && said + 1 == HOLD_COMMENTS_MAX;
+        if comment && said >= HOLD_COMMENTS_MAX {
+            eprintln!(
+                "tenir keeper: #{} still holds {workload}, and says nothing more on this head",
+                status.change.number
+            );
+        }
+        if let Ok(mut unread) = self.unread.lock() {
             let wait = self
                 .draft_again_after
                 .saturating_mul(1 << tries.min(10))
@@ -959,19 +1159,22 @@ where
                     head: status.head.clone(),
                     why: why.clone(),
                     tries: tries + 1,
+                    said: said + u32::from(comment && said < HOLD_COMMENTS_MAX),
                     at: std::time::Instant::now() + wait,
                 },
             );
         }
-        let mark = draft::unread_mark(&status.head);
-        // Nothing that a registry or a log says reads as one of Tenir's marks.
-        let why = why.replace("<!--", "<! --");
-        if !declare::marked(comments, charter, &mark) {
+        if comment && said < HOLD_COMMENTS_MAX {
+            let more = if last {
+                "\n\nThis is the last comment on this head: Tenir goes on trying and says nothing more until the head changes or the draft comes."
+            } else {
+                ""
+            };
             self.host
                 .comment(
                     &status.change,
                     &format!(
-                        "Tenir has not drafted `{workload}` yet. {why}\n\nThe declaration stays open, and Tenir tries again by itself. Nothing is drafted until it has read the image.\n\n{mark}"
+                        "Tenir has not drafted `{workload}` yet. {shown}\n\nThe declaration stays open, and Tenir tries again by itself. Nothing is drafted while this holds.{more}\n\n{mark}"
                     ),
                 )
                 .await?;
@@ -2152,7 +2355,7 @@ where
                     unread
                         .get(&status.change.number)
                         .filter(|u| u.head == status.head)
-                        .map(|u| u.why.lines().next().unwrap_or_default().to_owned())
+                        .map(|u| draft::hold_line(&u.why))
                 }),
                 drafted: card.is_some(),
                 card: card.unwrap_or_default(),

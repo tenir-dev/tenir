@@ -17,26 +17,46 @@ use crate::leader::Timing;
 use crate::leader::memory::{Memory, MemoryLease};
 use crate::testing::{file, session};
 
-/// Agents that are given, as a ConfigMap read would give them.
-struct Fixed(Mutex<Loaded>);
+/// Agents that are given, as a ConfigMap read would give them, with the
+/// reads counted, and the next read made to fail when asked.
+struct Fixed(Mutex<Loaded>, Mutex<(u32, bool)>);
 
 impl Fixed {
     fn of(agents: &[&str]) -> Self {
-        Self(Mutex::new(Loaded {
-            agents: agents
-                .iter()
-                .map(|a| Found {
-                    config_map: (*a).to_owned(),
-                    file: file(a, &[("v1", &["/data"])], "v1", 10),
-                })
-                .collect(),
-            refused: Vec::new(),
-        }))
+        Self(
+            Mutex::new(Loaded {
+                agents: agents
+                    .iter()
+                    .map(|a| Found {
+                        config_map: (*a).to_owned(),
+                        file: file(a, &[("v1", &["/data"])], "v1", 10),
+                    })
+                    .collect(),
+                refused: Vec::new(),
+            }),
+            Mutex::new((0, false)),
+        )
+    }
+
+    fn reads(&self) -> u32 {
+        self.1.lock().unwrap().0
+    }
+
+    fn fail_next(&self) {
+        self.1.lock().unwrap().1 = true;
     }
 }
 
 impl AgentSource for Fixed {
     async fn agents(&self) -> Result<Loaded, Error> {
+        let fail = {
+            let mut reads = self.1.lock().unwrap();
+            reads.0 += 1;
+            std::mem::take(&mut reads.1)
+        };
+        if fail {
+            return Err(Error::Invalid("the API server did not answer".into()));
+        }
         Ok(self.0.lock().unwrap().clone())
     }
 }
@@ -239,6 +259,62 @@ async fn after_a_restart_an_unreadable_file_leaves_its_agent_unserved() {
     let tick = service.tick().await.unwrap();
     assert_eq!(tick.agents.len(), 2);
     assert!(service.agent(&Name::new("notes").unwrap()).is_some());
+}
+
+/// An agent the driver serves no file of is "not read yet" while a
+/// ConfigMap names it or before any read, and gone only when a fresh read
+/// names it nowhere.
+#[tokio::test]
+async fn an_agent_not_served_is_gone_only_when_a_fresh_read_names_it_nowhere() {
+    let r = rig().await;
+    let source = Fixed::of(&["notes", "todos"]);
+    unreadable(&source);
+    let service = service(r.driver, source);
+    let notes = Name::new("notes").unwrap();
+    let other = Name::new("other").unwrap();
+    // Before any read: nothing can be told.
+    assert!(matches!(
+        service.missing(&other, Instant::now()).await,
+        Missing::NotRead(_)
+    ));
+    service.tick().await.unwrap();
+    // After a restart, notes' file cannot be read: not served, and not gone.
+    assert!(service.agent(&notes).is_none());
+    let Missing::NotRead(why) = service.missing(&notes, Instant::now()).await else {
+        panic!("notes is named by a ConfigMap");
+    };
+    assert!(why.contains("ConfigMap names"), "{why}");
+    // An agent no ConfigMap names, asked just after the pass: gone, from
+    // the pass's read, with no read of its own.
+    let reads = service.source.reads();
+    assert_eq!(service.missing(&other, Instant::now()).await, Missing::Gone);
+    assert_eq!(service.source.reads(), reads);
+    // A new agent's ConfigMap after the pass: the next question, later than
+    // READ_FRESH after the pass's read, reads again and finds it named.
+    tokio::time::sleep(READ_FRESH + Duration::from_millis(100)).await;
+    let fixed = Fixed::of(&["other"]);
+    let found = fixed.0.lock().unwrap().agents.remove(0);
+    service.source.0.lock().unwrap().agents.push(found);
+    assert!(matches!(
+        service.missing(&other, Instant::now()).await,
+        Missing::NotRead(_)
+    ));
+    assert_eq!(service.source.reads(), reads + 1);
+    // Questions that arrive at once for an agent that is gone share one
+    // read.
+    tokio::time::sleep(READ_FRESH + Duration::from_millis(100)).await;
+    let gone = Name::new("gone").unwrap();
+    let asked = Instant::now();
+    let all = futures::future::join_all((0..10).map(|_| service.missing(&gone, asked))).await;
+    assert!(all.iter().all(|m| *m == Missing::Gone), "{all:?}");
+    assert_eq!(service.source.reads(), reads + 2);
+    // A read that fails cannot tell.
+    tokio::time::sleep(READ_FRESH + Duration::from_millis(100)).await;
+    service.source.fail_next();
+    let Missing::NotRead(why) = service.missing(&gone, Instant::now()).await else {
+        panic!("a failed read told");
+    };
+    assert!(why.contains("reading"), "{why}");
 }
 
 #[tokio::test]

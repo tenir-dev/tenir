@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 use tenir_record::RecordPath;
 use tenir_record::values::Timestamp;
 
+/// The most characters a comment holds: GitHub refuses a longer body.
+pub const COMMENT_CHARS_MAX: usize = 65_536;
+
 /// A commit of the record repository, in full.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Revision(pub String);
@@ -204,6 +207,7 @@ pub trait GitHost {
     fn run_gate(&self, change: &ChangeRef) -> impl Future<Output = Result<(), Error>> + Send;
     /// Closes a pull request without a merge. Its branch stays.
     fn close_change(&self, change: &ChangeRef) -> impl Future<Output = Result<(), Error>> + Send;
+    /// Adds a comment of at most [`COMMENT_CHARS_MAX`] characters.
     fn comment(
         &self,
         change: &ChangeRef,

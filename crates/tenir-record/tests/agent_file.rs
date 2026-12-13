@@ -840,7 +840,7 @@ fn a_template_s_limits_are_what_the_version_holds_whole_and_above_zero() {
     );
 }
 
-// ---- the template's own rules, in the driver's read too (T15) ----
+// ---- the template's own rules, in the driver's read too ----
 
 /// `release-helper` with `change` made to its second template, named again
 /// from its content, as a writer of the ConfigMap could.

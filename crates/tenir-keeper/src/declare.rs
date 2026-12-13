@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Declarations: open pull requests that add an incomplete workload file,
-//! from `tenir declare` or written by hand. One from a member of the
-//! workload's team is picked up for drafting; one from anyone else gets a
-//! comment that says why, and nothing else. Each is picked up once: Tenir's
+//! from `tenir declare` or written by hand, of a task or of an agent. One
+//! from a member of the workload's team is picked up for drafting; one from
+//! anyone else gets a comment that says why, and nothing else. Each is picked up once: Tenir's
 //! comment carries a mark, so a restarted keeper does not pick it up again,
 //! and the draft finds the declarations that wait for it by their
 //! `drafting` mark.
@@ -21,8 +21,10 @@ use crate::{Error, RecordSource};
 pub const DRAFTING: &str = "<!-- tenir:declaration drafting -->";
 /// On Tenir's comment on a declaration it refuses.
 pub const REFUSED: &str = "<!-- tenir:declaration refused -->";
-/// On Tenir's comment on a declaration of an agent, which it does not draft
-/// yet.
+/// On Tenir's comment on a declaration of an agent, beside [`DRAFTING`]: the
+/// status of its pull request says what an agent's draft waits for. A
+/// keeper before this one wrote it alone, on a declaration it did not
+/// draft; such a declaration is picked up again and drafted.
 pub const AGENT: &str = "<!-- tenir:declaration agent -->";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,13 +51,6 @@ pub enum PickedUp {
         author: String,
         reason: String,
     },
-    /// An agent, from a member of the team: Tenir does not draft agents yet.
-    /// It says so on the pull request, which stays as it is.
-    NotDrafted {
-        change: ChangeRef,
-        workload: WorkloadRef,
-        author: String,
-    },
 }
 
 /// Whether a comment by the charter's bot carries `mark`. A mark that
@@ -66,11 +61,10 @@ pub fn marked(comments: &[Comment], charter: &Charter, mark: &str) -> bool {
         .any(|c| charter.bot.matches(&c.author) && c.body.contains(mark))
 }
 
-/// Whether Tenir has already answered this declaration.
+/// Whether Tenir has already answered this declaration. An agent that an
+/// older keeper said it did not draft is not answered: it is drafted now.
 pub fn answered(comments: &[Comment], charter: &Charter) -> bool {
-    marked(comments, charter, DRAFTING)
-        || marked(comments, charter, REFUSED)
-        || marked(comments, charter, AGENT)
+    marked(comments, charter, DRAFTING) || marked(comments, charter, REFUSED)
 }
 
 /// Why Tenir does not draft `workload` for `author`, when it does not:
@@ -154,28 +148,25 @@ where
                     author: status.author.clone(),
                     reason,
                 });
-            } else if dir.workload.is_agent() {
-                host.comment(
-                    &status.change,
-                    &format!(
-                        "`{workload}` is an agent, and Tenir does not draft agents yet: it will not inspect the image, run it or complete the file. This pull request stays as it is. Write the whole workload file yourself, with `serve`, `keep`, an allocation and its callers, and the gate judges it as it stands; or wait until Tenir drafts agents.\n\n{AGENT}"
-                    ),
-                )
-                .await?;
-                picked.push(PickedUp::NotDrafted {
-                    change: status.change.clone(),
-                    workload,
-                    author: status.author.clone(),
-                });
             } else {
                 let image = dir.workload.image.to_string();
-                host.comment(
-                    &status.change,
-                    &format!(
+                let said = if dir.workload.is_agent() {
+                    let stage = match charter.registry() {
+                        Some(registry) => format!(
+                            "copies it into {} by its digest with nothing added",
+                            registry.wraps()
+                        ),
+                        None => "does not copy it, since the charter names no registry".to_owned(),
+                    };
+                    format!(
+                        "Tenir is drafting the agent `{workload}`: it inspects `{image}`, {stage}, and posts the completed workload file on this pull request with what it read of the image. It does not run the image yet: an agent's trial run is not built.\n\n{DRAFTING}\n{AGENT}"
+                    )
+                } else {
+                    format!(
                         "Tenir is drafting `{workload}`: it inspects `{image}`, wraps it, runs it once under the draft allocation, and pushes the completed workload file to this pull request with what it measured.\n\n{DRAFTING}"
-                    ),
-                )
-                .await?;
+                    )
+                };
+                host.comment(&status.change, &said).await?;
                 picked.push(PickedUp::Draft(Box::new(Declaration {
                     change: status.change.clone(),
                     workload,

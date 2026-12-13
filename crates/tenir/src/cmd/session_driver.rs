@@ -62,6 +62,11 @@
 //! Whether this replica leads is [`Leadership::serving`], which the door
 //! asks by gRPC's health check on its port.
 //!
+//! Beside the door's server runs its sweep, every second
+//! ([`tenir_sessions::door::Door::sweep`]): while this replica acts, it
+//! suspends idle sessions, saves sessions that run long, and deletes
+//! sessions that have expired.
+//!
 //! The replica that acts writes Kubernetes Events in its own namespace
 //! ([`tenir_sessions::events`]). Its writer acts in that namespace alone;
 //! its Role needs `events` `create` and `patch` there, beside the lease's
@@ -88,7 +93,7 @@ use tenir_cluster::{Reader, Scope, Writer};
 use tenir_record::Name;
 use tenir_record::agent::DRIVER_SERVE_LEAD_MS;
 use tenir_sessions::door::tls::{Tls, TlsFiles};
-use tenir_sessions::door::{Agents, Door};
+use tenir_sessions::door::{Agents, Door, SWEEP_EVERY};
 use tenir_sessions::{
     ConfigMaps, Driver, EgressOutcome, Events, KubeEvents, KubeLease, Leadership, Lease, Made,
     ReachOutcome, Service, Tick, Timing,
@@ -293,11 +298,13 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
         let driver = Arc::new(Driver::new(control, &team, leadership).with_events(events));
         let service = Arc::new(Service::new(driver.clone(), ConfigMaps::new(reader, &namespace)));
         let agents: Arc<dyn Agents> = service.clone();
-        let door = tokio::spawn(Door::new(driver, agents).serve(
-            door_listener,
-            tls,
-            std::future::pending(),
-        ));
+        let server = Door::new(driver, agents);
+        // The sessions' life: it acts only while this replica acts.
+        let life = {
+            let server = server.clone();
+            tokio::spawn(async move { server.run_life(SWEEP_EVERY, std::future::pending()).await })
+        };
+        let door = tokio::spawn(server.serve(door_listener, tls, std::future::pending()));
         eprintln!(
             "tenir session-driver {} serves team {team} from {namespace}, a pass every {}s, the door on {}, a lease of {}s whose lead is {} ms",
             env!("CARGO_PKG_VERSION"),
@@ -326,6 +333,7 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
             // The door's port refuses every question from the stop on, and
             // its log streams ended within a tenth of a second of it.
             probes.abort();
+            life.abort();
         })
         .await
     })?;

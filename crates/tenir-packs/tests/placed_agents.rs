@@ -328,10 +328,11 @@ fn the_driver_s_pod_has_its_account_image_client_and_probes() {
             .template
             .spec
             .unwrap()
-            .containers
+            .init_containers
+            .unwrap_or_default()
             .iter()
-            .any(|c| c.image.as_deref() == Some(KEEPER_IMAGE)),
-        "the key relay runs the same image"
+            .any(|c| c.name == "key-relay" && c.image.as_deref() == Some(KEEPER_IMAGE)),
+        "the key relay, a sidecar of the door's pod, runs the same image"
     );
     let env: BTreeMap<_, _> = container
         .env

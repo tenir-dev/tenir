@@ -246,7 +246,8 @@ tenir="${TENIR:-${root}/target/debug/tenir}"
 [[ -x "${tenir}" ]] || { echo "no tenir binary at ${tenir}"; exit 1; }
 awk '$0 == "=== platform/lab/system/door/door.yaml" { on = 1; next } /^=== / { on = 0 } on' \
   "${snapshot}" >"${work}/door.yaml"
-mapfile -t rendered < <(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[] |
+# The relay is a sidecar of the pod, among its init containers.
+mapfile -t rendered < <(yq 'select(.kind == "Deployment") | (.spec.template.spec.containers + (.spec.template.spec.initContainers // []))[] |
   select(.name == "key-relay") | .args[]' "${work}/door.yaml")
 echo "the relay's rendered arguments: ${rendered[*]}"
 [[ "${rendered[0]:-}" == key-relay ]] || { echo "no key relay in the snapshot's door"; exit 1; }
@@ -323,10 +324,19 @@ workers=$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[] |
   "${work}/door.yaml")
 [[ "${workers}" =~ ^[0-9]+$ ]] || { echo "the envoy container's --concurrency is '${workers}', not a number"; exit 1; }
 echo "the envoy container's worker threads: ${workers} (the runner has $(nproc) cores)"
+# And with the pod's own drain strategy, when it names one: the pod's stop
+# (case "the door's stop") drains with it.
+# shellcheck disable=SC2016 # yq's own variables
+drain_strategy=$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[] | select(.name == "envoy") |
+  .command as $c | ($c | to_entries | .[] | select(.value == "--drain-strategy") | .key) as $i | $c[$i + 1]' \
+  "${work}/door.yaml")
+drain_args=()
+[[ -n "${drain_strategy}" && "${drain_strategy}" != null ]] && drain_args=(--drain-strategy "${drain_strategy}")
+echo "the envoy container's drain strategy: ${drain_strategy:-none, so Envoy default}"
 docker run -d --name door-envoy --network host --user 65532 --memory "${limit%Mi}m" --memory-swap "${limit%Mi}m" \
   "${hosts[@]}" "${mounts[@]}" \
   --entrypoint /usr/local/bin/envoy "${image}" \
-  -c /etc/door/bootstrap.yaml --log-level info --concurrency "${workers}" \
+  -c /etc/door/bootstrap.yaml --log-level info --concurrency "${workers}" "${drain_args[@]}" \
   --component-log-level config:debug,jwt:debug,ext_authz:debug,rbac:debug,hc:debug \
   >/dev/null
 admin() { sudo curl -s --unix-socket "${work}/admin/admin.sock" "http://localhost$1"; }
@@ -425,6 +435,7 @@ admin /stats | grep -E '^cluster\.driver_(claims|growth)\.(upstream_cx_total|ups
 envoy_checked=0
 envoy_from_agent=0
 envoy_from_driver=0
+door_refusal_expected=""
 expect() {
   local want="$1" what="$2"
   shift 2
@@ -447,6 +458,11 @@ no_envoy_header() {
   # header is the door's. The door's mark of the answers that are not its
   # refusal reaches no caller either.
   found=$(grep -iE '^tenir-door-(refusal|foreign):' "${work}/head" | tr -d '\r' | tr '\n' ' ')
+  # The door's own 503 when the driver does not answer carries the header
+  # too, with its own value: a case that expects it says so.
+  if [[ -n "${door_refusal_expected}" && "${found}" == "tenir-door-refusal: ${door_refusal_expected} " ]]; then
+    found=""
+  fi
   [[ -z "${found}" ]] || fail "$1: an answer that is no full budget's refusal carried ${found}"
   if grep -qi '^x-test-envoy-sent-by-agent:' "${work}/head"; then envoy_from_agent=$((envoy_from_agent + 1)); fi
   if grep -qi '^x-test-envoy-sent-by-driver:' "${work}/head"; then envoy_from_driver=$((envoy_from_driver + 1)); fi
@@ -469,6 +485,26 @@ checked() {
 # A response header of the last request, kept by `expect ... -D`: its
 # values on one line, or nothing.
 got_header() { grep -i "^$1:" "${work}/head" | cut -d: -f2- | tr -d '\r' | sed 's/^ *//' | tr '\n' ' ' | sed 's/ $//'; }
+# The door's own answer when it could not get the driver's (S47 a), as
+# `expect` checks one: 503, tenir-door-refusal: no-driver, retry-after: 2,
+# and the fixed sentence with the door's own request id, which the router
+# never saw.
+no_driver_sentence="this agent's session driver did not answer the door: try again later; this request's id is "
+expect_no_driver() {
+  local what="$1" id
+  shift
+  door_refusal_expected=no-driver
+  expect 503 "${what}" "$@"
+  door_refusal_expected=""
+  id=$(sed -n "s/^${no_driver_sentence}\([0-9a-f-]*\)\$/\1/p" "${work}/body")
+  echo "${what}: tenir-door-refusal '$(got_header tenir-door-refusal)', retry-after '$(got_header retry-after)'," \
+    "content-type '$(got_header content-type)', request id '${id}'"
+  [[ "$(got_header tenir-door-refusal)" == no-driver ]] || fail "${what}: no tenir-door-refusal: no-driver"
+  [[ "$(got_header retry-after)" == 2 ]] || fail "${what}: retry-after is '$(got_header retry-after)', not 2"
+  [[ "$(got_header content-type)" == "text/plain; charset=utf-8" ]] || fail "${what}: content-type '$(got_header content-type)'"
+  [[ "$(wc -l <"${work}/body" | tr -d ' ')" == 1 && "${id}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
+    fail "${what}: the body is not the door's sentence with a request id: $(head -c 300 "${work}/body")"
+}
 # The answer that `what` names carried no set-cookie, and each marker named
 # after it arrived: the stand-in that sent the marker sent a set-cookie
 # beside it, and the door removed the one and not the other.
@@ -758,6 +794,49 @@ nothing_routed "${before}" "the driver's forged allow for claims"
 forged "the team check's refusal of the driver's allow" x-test-refusal-sent-by-driver
 echo "forged: ${forged_sent} answers were sent with tenir-door-refusal: team-full, 1 by the agent and" \
   "$((forged_sent - 1)) by the driver; none reached the caller"
+
+echo "== no caller, agent or driver can forge the door's refusal without the driver (S47 a, review of #317)"
+# The same cases with the door's other value, no-driver: the stand-ins set
+# tenir-door-refusal: no-driver (x-test-forge-value), the agent with the
+# door's retry-after: 2, beside their markers. `expect` fails on the header
+# on any answer here, since no case expects the door's own refusal: the
+# caller gets the marker and not the header. A caller's request with the
+# header reaches neither the driver nor the agent with it.
+forged_sent=0
+nd=(-H "x-test-forge-value: no-driver")
+before=$(routed)
+expect 503 "no-driver: the agent answers with the door's refusal header" "${auth[@]}" "${nd[@]}" \
+  -H "x-test-answer: own" -H "x-test-forge-refusal: agent" "${door}/growth/release-helper/whoami"
+[[ "$(routed)" -eq "$((before + 1))" ]] || fail "no-driver: the agent's forged refusal did not reach the router"
+forged "no-driver: the agent's 503" x-test-refusal-sent-by-agent
+grep -qF "${no_driver_sentence}" "${work}/body" && fail "no-driver: the agent's 503 carries the door's sentence"
+expect 200 "no-driver: the driver adds the door's refusal header to its allow" "${auth[@]}" "${nd[@]}" \
+  -H "x-test-answer: own" -H "x-test-forge-refusal: driver" "${door}/growth/release-helper/whoami"
+forged "no-driver: the driver's allow" x-test-refusal-sent-by-driver
+expect 403 "no-driver: the driver refuses with the door's refusal header" "${auth[@]}" "${nd[@]}" \
+  -H "x-test-answer: deny" -H "x-test-forge-refusal: driver" "${door}/growth/release-helper/whoami"
+grep -q 'denied by the driver' "${work}/body" || fail "no-driver: the driver's forged refusal: not the driver's refusal"
+forged "no-driver: the driver's refusal" x-test-refusal-sent-by-driver
+expect 403 "no-driver: the driver redirects with the door's refusal header" "${auth[@]}" "${nd[@]}" \
+  -H "x-test-answer: redirect" -H "x-test-forge-refusal: driver" "${door}/growth/release-helper/whoami"
+grep -q 'redirected by the driver' "${work}/body" || fail "no-driver: the driver's forged redirect: not the driver's refusal"
+forged "no-driver: the driver's redirect" x-test-refusal-sent-by-driver
+before=$(routed)
+expect 403 "no-driver: the driver allows with the door's refusal header and names claims' actor" "${auth[@]}" \
+  "${nd[@]}" -H "x-test-answer: other" -H "x-test-forge-refusal: driver" "${door}/growth/release-helper/whoami"
+grep -q 'RBAC: access denied' "${work}/body" || fail "no-driver: the driver's forged allow for claims: not refused by the team check"
+nothing_routed "${before}" "no-driver: the driver's forged allow for claims"
+forged "no-driver: the team check's refusal of the driver's allow" x-test-refusal-sent-by-driver
+expect 200 "no-driver: a caller sends the door's refusal header" "${auth[@]}" -H "tenir-door-refusal: no-driver" \
+  -H "x-test-answer: own" "${door}/growth/release-helper/whoami"
+clean "no-driver: the caller's header" growth/release-helper--s1 growth/release-helper
+[[ "$(echoed '.headers["tenir-door-refusal"]')" == null ]] ||
+  fail "no-driver: the caller's tenir-door-refusal reached the router: $(echoed '.headers["tenir-door-refusal"]')"
+last_check=$(checked growth)
+jq -e '.headers["tenir-door-refusal"] == null' <<<"${last_check}" >/dev/null ||
+  fail "no-driver: the driver saw the caller's tenir-door-refusal: ${last_check}"
+echo "forged no-driver: ${forged_sent} answers were sent with tenir-door-refusal: no-driver, 1 by the agent and" \
+  "$((forged_sent - 1)) by the driver, and 1 request by a caller; none reached the caller or the agent as the door's"
 
 echo "== the candidate route"
 expect 200 "a session on a version" "${auth[@]}" -H "x-test-answer: own" \
@@ -1851,8 +1930,8 @@ volley() {
     i=$((i + 1))
     (
       start=$(now_ms)
-      result=$(curl -sk -m 8 -o /dev/null -w '%{http_code} %{time_total}' "${auth[@]}" -H "x-test-answer: own" \
-        "${door}/claims/triage-helper/${tag}-${i}")
+      result=$(curl -sk -m 8 -o /dev/null -D "${work}/head-${tag}-${i}" -w '%{http_code} %{time_total}' "${auth[@]}" \
+        -H "x-test-answer: own" "${door}/claims/triage-helper/${tag}-${i}")
       echo "${start} ${result% *} /claims/triage-helper/${tag}-${i} ${result#* }" >>"${work}/run-${tag}"
     ) &
     started+=($!)
@@ -1978,11 +2057,13 @@ errors=$(admin /stats | awk -F': ' '$1 == "http.door.ext_authz.error" { print $2
 burst none 2
 leader refused none
 # The refusal when no driver answers: the authorisation filter cannot ask,
-# and refuses with its status on error and no body of its own.
-expect 503 "claims' route, no replica serves" "${auth[@]}" -H "x-test-answer: own" -D "${work}/head" \
+# and refuses with its status on error; the door's mapping of its own
+# replies gives it what the driver gives a passing condition (S47 a): a
+# sentence with the request's id, retry-after and the door's refusal
+# header. Before that, it was Envoy's 503 with no body and no header.
+expect_no_driver "door's answer without the driver: no replica serves" "${auth[@]}" -H "x-test-answer: own" \
   "${door}/claims/triage-helper/none"
-echo "none serves: the body is $(wc -c <"${work}/body" | tr -d ' ') byte(s); the headers: $(tr -d '\r' <"${work}/head" | tail -n +2 | tr '\n' ' ')"
-[[ ! -s "${work}/body" ]] || fail "none serves: the refusal has a body: $(head -c 200 "${work}/body")"
+echo "none serves: the headers: $(tr -d '\r' <"${work}/head" | tail -n +2 | tr '\n' ' ')"
 nothing_routed "${before}" "none serves"
 errors_after=$(admin /stats | awk -F': ' '$1 == "http.door.ext_authz.error" { print $2 }')
 sent=$(($(lines "${work}/run-none") + 1))
@@ -2016,8 +2097,50 @@ wait "${stopped}"
 echo "claims' hosts: $(claims_hosts)"
 nothing_routed "${before}" "stopped"
 leader stopped stopped driver-claims-b "${t_stop}" "${dropped}" "${answer_timeout}" "${ka_bound}"
+# Every 503 of the volley is the door's own answer without the driver (S47
+# a): those sent while the door still took the stopped replica as serving,
+# whose questions it could not get answered, and those after it dropped it,
+# when no replica served.
+unreached=0
+unreached_bare=0
+for head in "${work}"/head-stopped-*; do
+  grep -q '^HTTP/[0-9.]* 503' "${head}" || continue
+  unreached=$((unreached + 1))
+  if ! grep -qi '^tenir-door-refusal: no-driver' "${head}" || ! grep -qi '^retry-after: 2' "${head}"; then
+    unreached_bare=$((unreached_bare + 1))
+  fi
+done
+echo "door's answer without the driver: a replica that cannot answer: ${unreached} 503(s) in the volley, ${unreached_bare} without tenir-door-refusal: no-driver and retry-after: 2"
+[[ "${unreached}" -ge 1 ]] || fail "door's answer without the driver: the volley got no 503 to look at"
+[[ "${unreached_bare}" -eq 0 ]] || fail "door's answer without the driver: ${unreached_bare} 503(s) of a stopped replica were Envoy's bare answer"
 kill -CONT "${replica_pid[driver-claims-b]}"
 wait_flags 127.0.0.7 healthy 5 || fail "stopped: 127.0.0.7 is not healthy again 5 s after its process went on"
+
+echo "-- door's answer without the driver: the driver answers later than the door's deadline (S47 a)"
+# The serving replica answers 3.5 s after the question came, past the
+# filter's 3 s: the door gives the question up and answers itself.
+before=$(routed)
+t0=$(now_ms)
+expect_no_driver "door's answer without the driver: the driver answers after 3.5 s" "${auth[@]}" \
+  -H "x-test-answer: slow:3500" "${door}/claims/triage-helper/slow-driver"
+took=$(($(now_ms) - t0))
+echo "door's answer without the driver: answered after ${took} ms"
+[[ "${took}" -ge 2900 && "${took}" -lt 3500 ]] || fail "door's answer without the driver: answered after ${took} ms, not at the door's 3 s"
+nothing_routed "${before}" "door's answer without the driver: slow"
+
+echo "-- door's answer without the driver: what the driver, the agent and the router answer stays theirs"
+# A driver's own 503 for a passing condition: its body and retry-after, and
+# not the door's sentence or header.
+expect 503 "a driver's own 503 with retry-after" "${auth[@]}" -H "x-test-answer: later" \
+  "${door}/claims/triage-helper/driver-later"
+grep -qx 'the driver says try later' "${work}/body" || fail "a driver's own 503: the body is not the driver's: $(head -c 200 "${work}/body")"
+[[ "$(got_header retry-after)" == 2 && -z "$(got_header tenir-door-refusal)" ]] ||
+  fail "a driver's own 503: retry-after '$(got_header retry-after)', tenir-door-refusal '$(got_header tenir-door-refusal)'"
+# An agent's own 503 comes from upstream: its body, the echo.
+expect 503 "an agent's own 503" "${auth[@]}" -H "x-test-answer: own" -H "x-test-forge-refusal: agent" \
+  "${door}/claims/triage-helper/agent-503"
+[[ "$(echoed .path)" == '"/agent-503"' ]] || fail "an agent's own 503: the body is not the agent's echo: $(head -c 200 "${work}/body")"
+if grep -qF "${no_driver_sentence}" "${work}/body"; then fail "an agent's own 503 carries the door's sentence"; fi
 
 echo "-- a leader whose node is gone: HTTP/2 keepalive ends its log stream"
 # Claims' leader holds the access log's stream, and its process stops, as
@@ -2242,7 +2365,9 @@ echo "== the real session driver, for growth"
 # (tenir-substrate's fake) and a lease kept in memory, serving the fixture
 # fixtures/agents/files/release-helper.yaml, whose callers are
 # support/nightly-triage and pod:support/helpdesk, with its atOnce set to 3
-# here, so that a case can fill it (S44). Claims keeps its
+# here, so that a case can fill it (S44), and its answerWithin to 5 s, so
+# that the driver, which suspends nothing for its answer limit after it
+# starts to lead, may make room within the job. Claims keeps its
 # stand-ins. The server writes its counts to state.json every 100 ms, and
 # stops, as on SIGTERM, once its switch file says `stop`.
 real="${out}/real-driver-growth"
@@ -2296,7 +2421,7 @@ else
   sleep 1
   echo "real driver: growth's connections after its stand-in stopped: $(growth_cx)"
   cat "${pki}/driver-growth.key" "${pki}/driver-growth.pem" >"${work}/driver-growth-bundle.pem"
-  yq '.settings.atOnce = 3' "${root}/fixtures/agents/files/release-helper.yaml" >"${work}/release-helper.yaml"
+  yq '.settings.atOnce = 3 | .settings.answerWithin = "5s"' "${root}/fixtures/agents/files/release-helper.yaml" >"${work}/release-helper.yaml"
   "${door_driver}" --listen 127.0.0.3:9001 --team growth \
     --agent "${work}/release-helper.yaml" \
     --bundle "${work}/driver-growth-bundle.pem" --client-ca "${pki}/ca.pem" \
@@ -2434,8 +2559,8 @@ else
   expect 400 "real driver: helpdesk, no Tenir-Session" -H "Authorization: Bearer ${listed_pod}" \
     "${door}/growth/release-helper/whoami"
   refused_sent=$((refused_sent + 1))
-  expect 501 "real driver: helpdesk, _tenir/session" -X DELETE -H "Authorization: Bearer ${listed_pod}" \
-    -H "Tenir-Session: one" "${door}/growth/release-helper/_tenir/session"
+  expect 501 "real driver: helpdesk, _tenir/suspend, not built" -X POST -H "Authorization: Bearer ${listed_pod}" \
+    -H "Tenir-Session: one" "${door}/growth/release-helper/_tenir/suspend"
   nothing_routed "${before}" "real driver: refused requests"
 
   echo "-- real driver: the log lines arrive and the requests in flight return to zero"
@@ -2517,26 +2642,92 @@ else
   grep -F "refused request ${busy_id} 503" "${real}/driver.log" ||
     fail "real driver: fixed sentence: the driver's log has no cause under the request id ${busy_id}"
 
-  echo "-- real driver: atOnce, a new session past it gets 503 with Retry-After and no actor"
+  echo "-- real driver: room under atOnce, the quietest idle session is suspended for a new one"
   # release-helper runs with atOnce 3 here, and helpdesk's and
   # nightly-triage's sessions "one" hold two places: helpdesk's session
-  # "two" takes the last, and "three" finds none. Until the driver suspends
-  # idle sessions, no running session can make room (design 6.4 step 3).
+  # "two" takes the last, and "three" finds every place taken. Each running
+  # session is idle, so the driver suspends the one quiet longest and gives
+  # its place (design 6.4 step 3). The door-driver example plays the
+  # router: each second it resumes, in the stand-in Substrate, the sessions
+  # the server let a request in for, so the suspend finds the actor running
+  # and asks for it; what shows the room is that "three" gets in.
   expect 200 "real driver: atOnce, helpdesk, session two, the last place" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: two" "${door}/growth/release-helper/whoami"
   wait_state '.create_actor == 3' 2 || fail "real driver: atOnce: $(real_state '.create_actor') actors, not 3"
-  before=$(routed)
-  expect 503 "real driver: atOnce, helpdesk, session three, past atOnce" -D "${work}/head" \
+  expect 200 "real driver: room under atOnce, helpdesk, session three, a place made by a suspend" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: three" "${door}/growth/release-helper/whoami"
-  echo "real driver: atOnce: retry-after '$(got_header retry-after)'"
+  wait_state '.create_actor == 4' 2 || fail "real driver: room under atOnce: $(real_state '.create_actor') actors, not 4"
+  grep -F 'suspended session release-helper--' "${real}/driver.log" | grep -F '(Room)' ||
+    fail "real driver: room under atOnce: the driver's log says no suspend to make room"
+
+  echo "-- real driver: atOnce, with every running session busy, a session past it gets 503 with Retry-After"
+  # Three requests whose agent answers after 6 s hold sessions one, two
+  # and three in flight; none of the three places can be freed, so a
+  # fourth session is refused, and no actor is created for it. The
+  # driver's lines from here to the refusal are printed: which session it
+  # suspended for which, and what it read of each running one.
+  busy_from=$(($(wc -l <"${real}/driver.log") + 1))
+  rm -f "${work}/busy-"*
+  busy_pids=()
+  for name in one two three; do
+    curl -sk -o "${work}/busy-${name}.body" -w '%{http_code}' -H "Authorization: Bearer ${listed_pod}" \
+      -H "Tenir-Session: ${name}" -H "x-test-slow: 6000" "${door}/growth/release-helper/whoami" \
+      >"${work}/busy-${name}.code" &
+    busy_pids+=($!)
+    sleep 0.3
+  done
+  wait_state '.in_flight >= 3' 3 || fail "real driver: atOnce, busy: $(real_state '.in_flight') requests in flight, not 3"
+  made_before=$(real_state '.create_actor')
+  before=$(routed)
+  expect 503 "real driver: atOnce, every session busy, helpdesk, session four" -D "${work}/head" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: four" "${door}/growth/release-helper/whoami"
+  echo "real driver: atOnce, busy: retry-after '$(got_header retry-after)'"
+  tail -n "+${busy_from}" "${real}/driver.log" | grep -F 'tenir session-driver:' | sed 's/^/real driver: atOnce, busy: /'
   grep -qF 'release-helper runs as many sessions as it may at once (3, its atOnce)' "${work}/body" ||
-    fail "real driver: atOnce: the 503 does not say the agent runs as many sessions as it may"
-  [[ "$(got_header retry-after)" == 30 ]] ||
-    fail "real driver: atOnce: Retry-After is '$(got_header retry-after)', not 30"
-  nothing_routed "${before}" "real driver: atOnce, past it"
+    fail "real driver: atOnce, busy: the 503 does not say the agent runs as many sessions as it may"
+  [[ "$(got_header retry-after)" == 5 ]] ||
+    fail "real driver: atOnce, busy: Retry-After is '$(got_header retry-after)', not 5"
+  nothing_routed "${before}" "real driver: atOnce, busy"
+  # The server writes its state every 100 ms: read it once it is written
+  # after the answer, so that an actor opened for "four" is counted.
   sleep 0.3
-  [[ "$(real_state '.create_actor')" == 3 ]] ||
-    fail "real driver: atOnce: an actor was created past atOnce ($(real_state '.create_actor'))"
+  [[ "$(real_state '.create_actor')" == "${made_before}" ]] ||
+    fail "real driver: atOnce, busy: an actor was created for a session refused before its open ($(real_state '.create_actor'))"
+  for pid in "${busy_pids[@]}"; do wait "${pid}"; done
+  for name in one two three; do
+    [[ "$(cat "${work}/busy-${name}.code")" == 200 ]] ||
+      fail "real driver: atOnce, busy: the held request of session ${name} got $(cat "${work}/busy-${name}.code")"
+  done
+  wait_state '.in_flight == 0' 5 || fail "real driver: atOnce, busy: $(real_state '.in_flight') still in flight"
+
+  echo "-- real driver: room whose suspend outlasts the driver's wait: 503 with Retry-After inside the door's 3 s, and the retry finds the place"
+  # Sessions one, two and three run, idle now, and take every place. The
+  # stand-in's SuspendActor now takes 2.6 s: the driver waits for the
+  # suspend that makes room for session four up to 2 s from the question's
+  # arrival, then answers 503 with Retry-After itself, before the door's
+  # 3 s deadline would answer its bare 503. The suspend goes on, and holds
+  # the place it frees for four: the retry gets in with no other suspend.
+  echo slow-suspend >"${work}/switch-growth"
+  sleep 0.3
+  suspends_before=$(real_state '.suspend_actor')
+  room_asked=$(date +%s.%N)
+  expect 503 "real driver: room past the wait, helpdesk, session four" -D "${work}/head" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: four" "${door}/growth/release-helper/whoami"
+  took=$(awk -v from="${room_asked}" -v to="$(date +%s.%N)" 'BEGIN { printf "%.3f", to - from }')
+  echo "real driver: room past the wait: answered in ${took} s, retry-after '$(got_header retry-after)'"
+  [[ "$(got_header retry-after)" == 2 ]] ||
+    fail "real driver: room past the wait: Retry-After is '$(got_header retry-after)', not the driver's 2"
+  grep -qF "growth's session driver cannot answer now: try again later" "${work}/body" ||
+    fail "real driver: room past the wait: the 503 is not the driver's fixed sentence"
+  awk -v took="${took}" 'BEGIN { exit !(took < 2.9) }' || fail "real driver: room past the wait: answered after ${took} s"
+  sleep 2
+  echo normal >"${work}/switch-growth"
+  [[ "$(real_state '.suspend_actor')" == $((suspends_before + 1)) ]] ||
+    fail "real driver: room past the wait: $(real_state '.suspend_actor') suspends, not $((suspends_before + 1))"
+  expect 200 "real driver: room past the wait, helpdesk, session four again, the place held for it" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: four" "${door}/growth/release-helper/whoami"
+  [[ "$(real_state '.suspend_actor')" == $((suspends_before + 1)) ]] ||
+    fail "real driver: room past the wait: the retry made room again ($(real_state '.suspend_actor') suspends)"
   echo "-- real driver: a pod's token that lives over an hour, or is bound to no pod, gets 403"
   # The token itself passes the door's filter (signature, issuer, audience,
   # expiry); the driver reads its life and its binding from the claims the
@@ -2558,6 +2749,107 @@ else
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
   [[ "$(echoed '.headers["ate-target-actor"][0]')" == "${first_target}" ]] ||
     fail "real driver: atOnce: session one reached $(echoed '.headers["ate-target-actor"][0]'), not ${first_target}"
+
+  echo "-- real driver: a caller ends its session, and the name opens a new one"
+  expect 200 "real driver: end, helpdesk, session end-me, opened" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: end-me" "${door}/growth/release-helper/whoami"
+  end_target=$(echoed '.headers["ate-target-actor"][0]')
+  made_before=$(real_state '.create_actor')
+  deleted_before=$(real_state '.delete_actor')
+  before=$(routed)
+  expect 204 "real driver: end, helpdesk, DELETE _tenir/session of end-me" -X DELETE \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: end-me" "${door}/growth/release-helper/_tenir/session"
+  nothing_routed "${before}" "real driver: end"
+  [[ ! -s "${work}/body" ]] || fail "real driver: end: the 204 has a body: $(head -c 200 "${work}/body")"
+  wait_state ".delete_actor == $((deleted_before + 1))" 2 ||
+    fail "real driver: end: $(real_state '.delete_actor') actors deleted, not $((deleted_before + 1))"
+  expect 404 "real driver: end, helpdesk, DELETE again, no such session" -X DELETE \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: end-me" "${door}/growth/release-helper/_tenir/session"
+  grep -qF 'there is no session of yours under this name to end' "${work}/body" ||
+    fail "real driver: end: the 404 is not the driver's fixed sentence"
+  expect 405 "real driver: end, helpdesk, GET on _tenir/session" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: end-me" "${door}/growth/release-helper/_tenir/session"
+  expect 200 "real driver: end, helpdesk, session end-me again, a new session" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: end-me" "${door}/growth/release-helper/whoami"
+  [[ "$(echoed '.headers["ate-target-actor"][0]')" == "${end_target}" ]] ||
+    fail "real driver: end: the name reached $(echoed '.headers["ate-target-actor"][0]'), not its actor's name ${end_target}"
+  wait_state ".create_actor == $((made_before + 1))" 2 ||
+    fail "real driver: end: $(real_state '.create_actor') actors created, not $((made_before + 1)): the name did not open a new session"
+
+  echo "-- real driver: a session Agent Substrate reads crashed is refused with a fixed sentence, and can be ended"
+  echo crash >"${work}/switch-growth"
+  sleep 2.5
+  before=$(routed)
+  expect 503 "real driver: crashed, helpdesk, session two" -D "${work}/head" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: two" "${door}/growth/release-helper/whoami"
+  grep -qF 'this session has crashed' "${work}/body" ||
+    fail "real driver: crashed: the 503 is not the driver's fixed sentence"
+  [[ -z "$(got_header retry-after)" ]] || fail "real driver: crashed: the 503 carries Retry-After"
+  nothing_routed "${before}" "real driver: crashed"
+  expect 204 "real driver: crashed, helpdesk, DELETE _tenir/session of two" -X DELETE \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: two" "${door}/growth/release-helper/_tenir/session"
+  expect 200 "real driver: crashed, helpdesk, session two again, a new session" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: two" "${door}/growth/release-helper/whoami"
+
+  echo "-- real driver: an agent whose file the driver has not read is try later, and one it knows gone is 404 (S47 b)"
+  # The switch makes release-helper an agent the driver serves no file of:
+  # `unread`, one a ConfigMap names and whose file it has not taken, as
+  # after a restart with a file it cannot read or before the pass that reads
+  # a new agent's file; `gone`, one that no ConfigMap names.
+  echo unread >"${work}/switch-growth"
+  sleep 0.3
+  before=$(routed)
+  expect 503 "real driver: not read yet, helpdesk, session one" -D "${work}/head" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  unread_id=$(sed -n 's/.*the driver'"'"'s log has the cause under the request id \([0-9a-f-]*\).*/\1/p' "${work}/body")
+  echo "real driver: not read yet: retry-after '$(got_header retry-after)', request id '${unread_id}'"
+  grep -qF "growth's session driver has not read this agent's file: try again later; the driver's log has the cause under the request id ${unread_id}" "${work}/body" ||
+    fail "real driver: not read yet: the 503 is not the driver's fixed sentence"
+  [[ -n "${unread_id}" ]] || fail "real driver: not read yet: the 503 names no request id"
+  [[ "$(got_header retry-after)" == 2 ]] || fail "real driver: not read yet: retry-after '$(got_header retry-after)', not 2"
+  nothing_routed "${before}" "real driver: not read yet"
+  echo gone >"${work}/switch-growth"
+  sleep 0.3
+  expect 404 "real driver: gone, helpdesk, session one" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  grep -qF "growth's session driver serves no agent release-helper" "${work}/body" ||
+    fail "real driver: gone: the 404 is not the driver's"
+  : >"${work}/switch-growth"
+  sleep 0.3
+  expect 200 "real driver: read again, helpdesk, a new session" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: read-again" "${door}/growth/release-helper/whoami"
+
+  echo "-- real driver: with a slow Agent Substrate, a new session's find goes on past the door's deadline and a retry gets in (S47 d)"
+  # The switch makes each GetActor of the stand-in Substrate take 3.5 s and
+  # each GetActorEgressPolicy 1 s: the find of a session the server does not
+  # hold outlasts the door's 3 s alone. The door answers without the driver
+  # (S47 a); the find, and the open after it, go on, and the caller's
+  # retries, each after the retry-after it was given, get in once they end.
+  echo slow-reads >"${work}/switch-growth"
+  sleep 0.3
+  made_before=$(real_state '.create_actor')
+  t0=$(now_ms)
+  expect_no_driver "real driver: door's answer without the driver: a new session while Substrate is slow" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: slow-reads" "${door}/growth/release-helper/whoami"
+  tries=1
+  got=503
+  while [[ "${got}" != 200 && $(($(now_ms) - t0)) -lt 40000 ]]; do
+    retry=$(got_header retry-after)
+    sleep "${retry:-2}"
+    tries=$((tries + 1))
+    got=$(curl -sk -o "${work}/body" -D "${work}/head" -w '%{http_code}' -H "Authorization: Bearer ${listed_pod}" \
+      -H "Tenir-Session: slow-reads" "${door}/growth/release-helper/whoami")
+    echo "real driver: slow reads: try ${tries} at $(($(now_ms) - t0)) ms: ${got} tenir-door-refusal '$(got_header tenir-door-refusal)'"
+    if [[ "${got}" == 503 && "$(got_header tenir-door-refusal)" != no-driver ]]; then
+      fail "real driver: slow reads: try ${tries} is a 503 that is not the door's answer without the driver"
+    fi
+  done
+  echo "real driver: slow reads: the session answered ${got} on try ${tries}, $(($(now_ms) - t0)) ms after the first; actors created $(real_state '.create_actor')"
+  [[ "${got}" == 200 ]] || fail "real driver: slow reads: no retry got in within 40 s: each try started the find again"
+  [[ "$(real_state '.create_actor')" -eq $((made_before + 1)) ]] ||
+    fail "real driver: slow reads: $(real_state '.create_actor') actors created, not $((made_before + 1))"
+  : >"${work}/switch-growth"
+  sleep 0.3
 
   echo "-- real driver: a client without the door's certificate cannot ask"
   grpc_probe() {
@@ -2611,8 +2903,8 @@ else
   wait_state '.serving == false' 2 || fail "real driver: the server still says it serves"
   asked=$(real_state '.checks')
   before=$(routed)
-  expect 503 "real driver: helpdesk, session one, no replica serves" -H "Authorization: Bearer ${listed_pod}" \
-    -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  expect_no_driver "real driver: door's answer without the driver: helpdesk, session one, no replica serves" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
   nothing_routed "${before}" "real driver: stopped"
   sleep 0.5
   [[ "$(real_state '.checks')" == "${asked}" ]] || fail "real driver: a question reached the stopped server"
@@ -2620,6 +2912,135 @@ else
 
   cp "${real}/state.json" "${real}/state-at-the-end.json"
   echo "real driver: its state at the end: $(cat "${real}/state-at-the-end.json")"
+fi
+
+echo "-- the door's stop: Envoy drains, and a request in flight longer than the least wait finishes (S47 c)"
+# The envoy container's pre-stop, as the snapshot renders it, run in Envoy's
+# own container as the kubelet runs it when the pod is deleted; the kubelet
+# sends SIGTERM once it ends. A request is under way when the stop begins,
+# its agent answering after 14 s, longer than the least wait. It must finish, 200, before the pre-stop ends; a request sent during
+# the drain is answered, with connection: close, so its caller moves on; and
+# the pre-stop ends once nothing is in flight, not at its bound. A pre-stop
+# that is the kubelet's sleep alone, as before S47 c, is followed by SIGTERM
+# after its seconds.
+stop_long_ms=14000
+answer driver-claims SERVING
+answer driver-claims-b NOT_SERVING
+wait_flags 127.0.0.2 healthy 5 || fail "stop: 127.0.0.2 is not healthy 5 s after it serves"
+sleep 1
+stop_kind=$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[] | select(.name == "envoy") |
+  .lifecycle.preStop | keys | .[0]' "${work}/door.yaml")
+grace=$(yq 'select(.kind == "Deployment") | .spec.template.spec.terminationGracePeriodSeconds' "${work}/door.yaml")
+echo "stop: the envoy container's pre-stop is ${stop_kind}; the pod's grace period ${grace} s"
+(
+  curl -sk -m 60 -o "${work}/stop-long.body" -w '%{http_code}' "${auth[@]}" -H "x-test-answer: own" \
+    -H "x-test-slow: ${stop_long_ms}" "${door}/claims/triage-helper/stop-long" >"${work}/stop-long.code"
+  now_ms >"${work}/stop-long.done"
+) &
+stop_long=$!
+sleep 1
+stop_began=$(now_ms)
+case "${stop_kind}" in
+  exec)
+    [[ "$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[] | select(.name == "envoy") |
+      .lifecycle.preStop.exec.command[0:2] | join(" ")' "${work}/door.yaml")" == "/bin/bash -c" ]] ||
+      fail "stop: the pre-stop is not a bash script"
+    yq 'select(.kind == "Deployment") | .spec.template.spec.containers[] | select(.name == "envoy") |
+      .lifecycle.preStop.exec.command[2]' "${work}/door.yaml" >"${work}/stop.sh"
+    echo "stop: the pre-stop's script:"
+    cat "${work}/stop.sh"
+    (
+      docker exec door-envoy /bin/bash -c "$(cat "${work}/stop.sh")" >"${out}/stop.log" 2>&1
+      echo $? >"${work}/stop.exit"
+      now_ms >"${work}/stop.done"
+    ) &
+    ;;
+  sleep)
+    seconds=$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[] | select(.name == "envoy") |
+      .lifecycle.preStop.sleep.seconds' "${work}/door.yaml")
+    ( sleep "${seconds}"; echo 0 >"${work}/stop.exit"; now_ms >"${work}/stop.done" ) &
+    ;;
+  *) fail "stop: a pre-stop of kind '${stop_kind}'" ;;
+esac
+stop_pid=$!
+sleep 2
+# A request sent during the drain, on a connection of its own.
+door_refusal_expected=""
+expect 200 "stop: a request sent during the drain" "${auth[@]}" -H "x-test-answer: own" \
+  "${door}/claims/triage-helper/stop-during"
+echo "stop: the request sent during the drain got connection '$(got_header connection)'"
+[[ "$(got_header connection)" == close ]] || fail "stop: a request sent during the drain did not get connection: close"
+wait "${stop_pid}"
+stop_done=$(cat "${work}/stop.done")
+if [[ "${stop_kind}" == sleep ]]; then
+  # The kubelet's SIGTERM, once the pre-stop ended.
+  docker kill -s TERM door-envoy >/dev/null 2>&1
+fi
+wait "${stop_long}"
+long_code=$(cat "${work}/stop-long.code" 2>/dev/null)
+long_done=$(cat "${work}/stop-long.done" 2>/dev/null)
+echo "stop: the pre-stop ran $((stop_done - stop_began)) ms, exit $(cat "${work}/stop.exit");" \
+  "the request under way answered ${long_code:-nothing} $((long_done - stop_began)) ms after the stop began"
+[[ "${long_code}" == 200 ]] || fail "stop: the request under way was cut: ${long_code:-no answer}"
+[[ "${long_done}" -le "${stop_done}" ]] || fail "stop: the pre-stop ended before the request under way was answered"
+[[ $((stop_done - stop_began)) -ge 10000 ]] || fail "stop: the pre-stop ended after $((stop_done - stop_began)) ms, before its least wait"
+[[ $((stop_done - long_done)) -lt 3000 ]] ||
+  fail "stop: the pre-stop ended $((stop_done - long_done)) ms after the last request, not once nothing was in flight"
+[[ "$(cat "${work}/stop.exit")" == 0 ]] || fail "stop: the pre-stop exited $(cat "${work}/stop.exit")"
+[[ "${grace}" -gt 315 ]] || fail "stop: the grace period ${grace} s does not hold the pre-stop's bound"
+echo "stop: Envoy's drain: $(admin /stats | grep -E '^(http\.door\.downstream_cx_drain_close|listener_manager\.total_filter_chains_draining|server\.state):' | tr '\n' ' ')"
+
+echo "-- the door's stop when the stop listener cannot start the drain: it waits 10 s and ends, within its bound"
+# The same pre-stop, in Envoy's container, against a stop listener that
+# refuses the connection, one that answers 404, and one that takes the
+# connection and never answers, as after a roll back to an older listeners
+# file or when Envoy refused one. Each is a stand-in on a port of the host's
+# loopback address (the container shares the host's network): the script's
+# port is the one thing changed. Each must end, exit 0, after the 10 s that
+# the pod waited before the drain, and within 10 s and the 5 s a read of
+# the stop listener may wait, far under the grace period.
+if [[ "${stop_kind}" == exec ]]; then
+  python3 - "${work}" <<'PY' &
+import socket, sys, threading, time
+def stand_in(port, answer):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port))
+    s.listen(16)
+    def serve(c):
+        c.recv(4096)
+        if answer is None:
+            time.sleep(600)
+            return
+        c.sendall(answer)
+        c.close()
+    while True:
+        c, _ = s.accept()
+        threading.Thread(target=serve, args=(c,), daemon=True).start()
+threading.Thread(target=stand_in, args=(18083, b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"), daemon=True).start()
+threading.Thread(target=stand_in, args=(18084, None), daemon=True).start()
+open(sys.argv[1] + "/stop-stand-ins.up", "w").close()
+time.sleep(600)
+PY
+  stand_ins=$!
+  for _ in $(seq 1 50); do [[ -f "${work}/stop-stand-ins.up" ]] && break; sleep 0.1; done
+  [[ -f "${work}/stop-stand-ins.up" ]] || fail "stop: the stand-in stop listeners did not start"
+  grep -qF "/dev/tcp/127.0.0.1/8082 " "${work}/stop.sh" || fail "stop: the pre-stop does not speak to 127.0.0.1:8082"
+  for case in "refuses:18082" "answers 404:18083" "never answers:18084"; do
+    what=${case%:*}
+    port=${case##*:}
+    sed "s#/dev/tcp/127.0.0.1/8082 #/dev/tcp/127.0.0.1/${port} #" "${work}/stop.sh" >"${work}/stop-${port}.sh"
+    began=$(now_ms)
+    docker exec door-envoy /bin/bash -c "$(cat "${work}/stop-${port}.sh")" >"${out}/stop-${port}.log" 2>&1
+    code=$?
+    took=$(($(now_ms) - began))
+    echo "stop: a stop listener that ${what}: the pre-stop exited ${code} after ${took} ms"
+    [[ "${code}" == 0 ]] || fail "stop: with a stop listener that ${what}, the pre-stop exited ${code}"
+    [[ "${took}" -ge 10000 ]] || fail "stop: with a stop listener that ${what}, the pre-stop ended after ${took} ms, before the 10 s the pod waited before the drain"
+    [[ "${took}" -lt 17000 ]] || fail "stop: with a stop listener that ${what}, the pre-stop ran ${took} ms, past 10 s and its 5 s read"
+  done
+  kill "${stand_ins}" 2>/dev/null
+  wait "${stand_ins}" 2>/dev/null
 fi
 
 echo "-- what the relay said"

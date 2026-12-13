@@ -43,7 +43,7 @@ An image's start counts at every resume, and under gVisor at a small CPU limit i
 
 It does nothing for `SIGTERM`: Go's default ends the process, as in most plain images. The platform's own drain hook keeps a plain image's session safe, and a sample must not hide a need for it.
 
-The image is `scratch` and the binary, runs as user 10001, declares `EXPOSE 80`, `VOLUME /data` and a `HEALTHCHECK` (`/notes healthcheck /healthz`, because there is no shell or curl; the command carries the ready path as its argument). An inspection of the image reads the port from `EXPOSE`, the kept directory from `VOLUME` and the ready path from that command, and drafts the agent's settings from them. Its root file system can be read-only.
+The image is `scratch` and the binary, runs as user 10001, declares `EXPOSE 80`, `VOLUME /data` and a `HEALTHCHECK` (`/notes healthcheck http://localhost/healthz`, because there is no shell or curl; the command carries the ready path as an HTTP address on this machine, and asks it on `$PORT`). An inspection of the image reads the port from `EXPOSE`, the kept directory from `VOLUME` and the ready path from that address, the one form of health check whose meaning it knows, and drafts the agent's settings from them. Its root file system can be read-only.
 
 ## Running it as an agent
 
