@@ -14,7 +14,9 @@ use tenir_record::agent::Per;
 use tenir_substrate::control::ActorExt;
 use tonic::Code;
 
-use super::tests::{Rig, caller, notes, notes_file, open_calls, rig, rig_on, template_of, v};
+use super::tests::{
+    Rig, caller, driver_of, notes, notes_file, open_calls, rig, rig_on, template_of, v,
+};
 use super::*;
 use crate::ask::{Answer, BadRequest, OpenError, Refusal};
 use crate::caller::{DoorClaims, VerifiedCaller};
@@ -1889,25 +1891,132 @@ async fn a_revert_that_did_not_happen_is_not_counted() {
     );
 }
 
-/// The review of tenir-dev/tenir#325, finding 3: a replica that has led for
-/// less than ten minutes does not know the reverts the other replica made
-/// before it took the lease, and reverts a crashed session once, not three
-/// more times. Fails when a new leader starts its count from nothing.
+/// The second review of tenir-dev/tenir#325, finding 1, scenario A: a
+/// replica that has not led alone for ten minutes reverts a crashed session
+/// once, since it cannot know the reverts another replica made before it
+/// took the lease; the next crash is not left for good but reverted late,
+/// once the replica has led alone for the window. Fails when a new leader
+/// starts its count from nothing (three more reverts), or gives the session
+/// up after one.
 #[tokio::test]
-async fn a_new_leader_reverts_a_crashed_session_once_in_its_first_ten_minutes() {
-    let r = rig().await;
+async fn a_new_leader_reverts_a_second_crash_late_not_never() {
+    let mut r = rig().await;
+    let window = Duration::from_secs(2);
+    r.driver.set_crash_window(window);
     let agent = notes();
     let live = saved_running(&r, &agent, "live").await;
     let done = crash_and_revert(&r, &agent, &live).await.unwrap();
     assert!(matches!(done, Reverted::Done(_)), "{done:?}");
     r.control.resume_actor(TEAM, &live).await.unwrap();
+    let alone_since = r.driver.leadership().alone_since().unwrap();
     assert_eq!(
         crash_and_revert(&r, &agent, &live).await.unwrap(),
-        Reverted::GivenUp {
-            crashes: CRASHES_MOST_NEW_LEADER
+        Reverted::NotYet {
+            crashes: CRASHES_MOST_NEW_LEADER,
+            until: alone_since + window,
         }
     );
     assert_eq!(r.fake.count("RevertActor"), 1);
+    assert_eq!(state(&r, &live), ate::ActorState::Crashed);
+    tokio::time::sleep_until(alone_since + window).await;
+    let late = r
+        .driver
+        .revert(&agent, &live, RevertFor::Crash)
+        .await
+        .unwrap();
+    assert!(matches!(late, Reverted::Done(_)), "{late:?}");
+    assert_eq!(r.fake.count("RevertActor"), 2);
+}
+
+/// The second review of tenir-dev/tenir#325, finding 1, scenario B: a lease
+/// that lapses and comes back to the same replica, with no other holder
+/// seen in between, starts a new term but no new memory: the replica knows
+/// its own reverts, so a session it reverted before the lapse is reverted
+/// again after it, up to [`CRASHES_MOST`]. Fails when every new term counts
+/// as a new leader that forgot.
+#[tokio::test]
+async fn a_lease_that_comes_back_to_the_same_replica_keeps_what_it_knows_of_crashes() {
+    let r = led_past(Duration::from_secs(2)).await;
+    let agent = notes();
+    let live = saved_running(&r, &agent, "live").await;
+    let done = crash_and_revert(&r, &agent, &live).await.unwrap();
+    assert!(matches!(done, Reverted::Done(_)), "{done:?}");
+    r.control.resume_actor(TEAM, &live).await.unwrap();
+    let (term, alone_since) = (
+        r.driver.leadership().term(),
+        r.driver.leadership().alone_since(),
+    );
+    r.driver.leadership().give_back().await.unwrap();
+    r.driver.leadership().renew().await.unwrap();
+    assert_eq!(r.driver.leadership().term(), term + 1);
+    assert_eq!(r.driver.leadership().alone_since(), alone_since);
+    for _ in 1..CRASHES_MOST {
+        let done = crash_and_revert(&r, &agent, &live).await.unwrap();
+        assert!(matches!(done, Reverted::Done(_)), "{done:?}");
+        r.control.resume_actor(TEAM, &live).await.unwrap();
+    }
+    assert_eq!(
+        crash_and_revert(&r, &agent, &live).await.unwrap(),
+        Reverted::GivenUp {
+            crashes: CRASHES_MOST
+        }
+    );
+    assert_eq!(r.fake.count("RevertActor"), CRASHES_MOST);
+}
+
+/// The second review of tenir-dev/tenir#325, finding 1, scenario C: a
+/// session that crash-loops while the lease goes from replica to replica,
+/// back and forth and to a new pod as a roll makes one, is reverted once by
+/// each replica, and no more, while none has led alone for the window: a
+/// replica that takes the lease back remembers its own revert. Fails when a
+/// replica that took the lease from another keeps its old memory as if it
+/// had led alone, or starts a fresh count of three.
+#[tokio::test]
+async fn a_crash_loop_across_changes_of_leader_is_reverted_once_by_each_replica() {
+    let window = Duration::from_secs(60);
+    let mut r = rig().await;
+    r.driver.set_crash_window(window);
+    let mut b = driver_of(&r.control, &r.lease, "driver-b").await;
+    b.set_crash_window(window);
+    let mut c = driver_of(&r.control, &r.lease, "driver-c").await;
+    c.set_crash_window(window);
+    let agent = notes();
+    let live = saved_running(&r, &agent, "live").await;
+    let order = [&r.driver, &b, &r.driver, &b, &c, &r.driver];
+    for (term, leader) in order.iter().enumerate() {
+        if term > 0 {
+            // Every replica reads the lease as the leader's; then the
+            // leader gives it back and the next takes it.
+            for d in [&r.driver, &b, &c] {
+                if !d.leadership().acting() {
+                    d.leadership().renew().await.unwrap();
+                }
+            }
+            order[term - 1].leadership().give_back().await.unwrap();
+            leader.leadership().renew().await.unwrap();
+            assert!(leader.leadership().acting());
+        }
+        loop {
+            if state(&r, &live) != ate::ActorState::Crashed {
+                r.fake.kill_sandbox(TEAM, &live);
+            }
+            match leader
+                .revert(&agent, &live, RevertFor::Crash)
+                .await
+                .unwrap()
+            {
+                Reverted::Done(_) => {
+                    r.control.resume_actor(TEAM, &live).await.unwrap();
+                }
+                Reverted::NotYet { crashes, .. } => {
+                    assert_eq!(crashes, CRASHES_MOST_NEW_LEADER);
+                    break;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    assert_eq!(r.fake.count("RevertActor"), 3 * CRASHES_MOST_NEW_LEADER);
 }
 
 /// The review of tenir-dev/tenir#325, finding 3: a session's crash count

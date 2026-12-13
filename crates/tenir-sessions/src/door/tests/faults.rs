@@ -173,6 +173,66 @@ async fn a_503_the_door_reports_is_acted_on_by_nothing() {
     assert_eq!(refusal(&ended).0, 204);
 }
 
+/// The second review of tenir-dev/tenir#325, finding 1: a session that
+/// crashes again after a revert by a replica that has not led alone for the
+/// crash window is not left crashed for the term. Its caller reads a fixed
+/// sentence with a `Retry-After` until the window has passed, and the sweep
+/// then reverts it, so its answers carry `Tenir-Session-Restored`. (A
+/// window of 2 s here.) Fails when such a session is given up.
+#[tokio::test]
+async fn a_session_a_new_leader_will_not_revert_yet_is_reverted_once_it_may() {
+    let file = quick(|_| {});
+    let window = Duration::from_secs(2);
+    let r = rig_tuned(file.clone(), |d| {
+        d.set_suspend_quiet(QUIET);
+        d.set_crash_window(window);
+    })
+    .await;
+    r.door.set_slack(Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (one, id, save) = saved(&r, &file, "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.kill_sandbox("growth", &one);
+    pass(&r).await;
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let id = request_id(&q);
+    assert_eq!(restored_of(&r.ask(q).await), Some(restored_value(save)));
+    // The router resumes it for the request.
+    assert_eq!(r.fake.request("growth", &one).status, 200);
+    r.door.logged(&line(&id, 200));
+    assert_eq!(r.fake.count("RevertActor"), 1);
+    // It crashes again within the window, in the replica's first.
+    r.fake.kill_sandbox("growth", &one);
+    pass(&r).await;
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let id = request_id(&q);
+    let (status, body, retry_after) = refusal(&r.ask(q).await);
+    assert_eq!(status, 503);
+    assert_eq!(
+        body,
+        format!("{}\n", Sentence::RestoredLater.sentence("growth", &id))
+    );
+    let retry_after: u64 = retry_after.unwrap().parse().unwrap();
+    assert!(
+        (1..=window.as_secs() + 1).contains(&retry_after),
+        "{retry_after}"
+    );
+    assert_eq!(r.fake.count("RevertActor"), 1);
+    // The sweep does not revert it before its time.
+    r.door.sweep().await;
+    assert_eq!(r.fake.count("RevertActor"), 1);
+    // Once the replica has led alone for the window, the sweep reverts it.
+    let since = r.driver.leadership().alone_since().unwrap();
+    tokio::time::sleep_until(since + window + Duration::from_millis(20)).await;
+    r.door.sweep().await;
+    assert_eq!(r.fake.count("RevertActor"), 2);
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+    let answer = r
+        .ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+        .await;
+    assert_eq!(restored_of(&answer), Some(restored_value(save)));
+}
+
 /// The draining workers as the stand-in Substrate reads them: what the
 /// driver learns from the worker pods in a cluster, where a pod marked for
 /// deletion is a `DRAINING` worker (C6b).

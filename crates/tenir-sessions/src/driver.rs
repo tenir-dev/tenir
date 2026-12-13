@@ -371,18 +371,40 @@ pub enum RevertFor {
 /// counts once it has succeeded.
 pub const CRASHES_MOST: usize = 3;
 
-/// How many crashes of one session a replica reverts while it has led for
-/// less than [`CRASH_WINDOW`]: the reverts the other replica made before it
-/// took the lease are known to neither, so a session that crash-loops
-/// across a change of leader is reverted at most [`CRASHES_MOST`] + 1 times
-/// in ten minutes, not three more at every change. The driver's `Reverted`
-/// Events cannot rebuild the count: they are kept for each agent and
-/// reason, one series with a count and the last message, not for each
-/// session, and a write that fails is not tried again.
+/// How many crashes of one session a replica reverts at once while it has
+/// not known the team's driver alone for [`CRASH_WINDOW`]
+/// ([`crate::leader::Leadership::alone_since`]): the reverts another replica
+/// made before this one took the lease are known to neither, and the
+/// driver's `Reverted` Events cannot rebuild the count (they are kept for
+/// each agent and reason, one series with a count and the last message, not
+/// for each session, and a write that fails is not tried again). A session
+/// that crashes again after these is not left crashed: it is reverted late
+/// ([`Reverted::NotYet`]), once the replica has known the driver alone for
+/// the window, when its own count then allows it. So a session that
+/// crash-loops is reverted at most [`CRASHES_MOST`] times within the window
+/// by a replica that led alone through it, and at most once by each replica
+/// that has not: a replica that takes the lease back remembers its own
+/// reverts, and a lease that lapses and comes back to the same replica with
+/// no other holder seen in between starts no new memory
+/// ([`crate::leader::Leadership::alone_since`]).
 pub const CRASHES_MOST_NEW_LEADER: usize = 1;
 
 /// The window [`CRASHES_MOST`] counts in.
 pub const CRASH_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// Whether a replica may revert one more crash of a session
+/// (`Driver::crashes_spent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spent {
+    May,
+    /// [`CRASHES_MOST`] reverted within [`CRASH_WINDOW`], or more.
+    All(usize),
+    /// [`Reverted::NotYet`].
+    NotYet {
+        crashes: usize,
+        until: tokio::time::Instant,
+    },
+}
 
 /// What a revert came to.
 #[derive(Debug, Clone, PartialEq)]
@@ -409,11 +431,18 @@ pub enum Reverted {
     /// reverted such a session (C4 reverted sessions saved synchronously
     /// first), and the driver asks none: the session is left crashed.
     NoSave,
-    /// Not reverted: this replica reverted the session `crashes` times
-    /// within [`CRASH_WINDOW`], [`CRASHES_MOST`], or
-    /// [`CRASHES_MOST_NEW_LEADER`] while it has led for less than that
-    /// window, and it is left crashed.
+    /// Not reverted: this replica reverted the session [`CRASHES_MOST`]
+    /// times within [`CRASH_WINDOW`], and it is left crashed.
     GivenUp { crashes: usize },
+    /// Not reverted yet: this replica reverted the session `crashes` times,
+    /// [`CRASHES_MOST_NEW_LEADER`] or more and fewer than [`CRASHES_MOST`],
+    /// while it has not known the team's driver alone for [`CRASH_WINDOW`].
+    /// It is reverted at `until` or later, when this replica's own count
+    /// then allows it: late, never left for good on this account.
+    NotYet {
+        crashes: usize,
+        until: tokio::time::Instant,
+    },
 }
 
 /// How long after a suspend of a session ends, and after this replica
@@ -953,28 +982,32 @@ impl<L: Lease> Driver<L> {
             .copied()
     }
 
-    /// How many crashes of `actor` this replica reverted within
-    /// [`CRASH_WINDOW`] before `now`, when that is as many as it may revert
-    /// now: [`CRASHES_MOST`], or [`CRASHES_MOST_NEW_LEADER`] while it has led
-    /// for less than the window. `None` when it may revert one more.
-    fn crashes_spent(&self, actor: &str, now: tokio::time::Instant) -> Option<usize> {
+    /// Whether this replica may revert one more crash of `actor` at `now`,
+    /// by the crashes of it that it reverted within [`CRASH_WINDOW`] before
+    /// `now`: up to [`CRASHES_MOST`] once it has known the team's driver
+    /// alone for the window, and up to [`CRASHES_MOST_NEW_LEADER`] before,
+    /// after which the next is reverted late ([`Spent::NotYet`]).
+    fn crashes_spent(&self, actor: &str, now: tokio::time::Instant) -> Spent {
         let window = self.crash_window;
         let mut crashes = self.crashes.lock().unwrap_or_else(|e| e.into_inner());
         crashes.retain(|_, at| {
             at.retain(|t| now.saturating_duration_since(*t) < window);
             !at.is_empty()
         });
-        let new_leader = self
-            .leadership
-            .term_since()
-            .is_none_or(|term| now.saturating_duration_since(term) < window);
-        let most = if new_leader {
-            CRASHES_MOST_NEW_LEADER
-        } else {
-            CRASHES_MOST
-        };
         let reverted = crashes.get(actor).map_or(0, Vec::len);
-        (reverted >= most).then_some(reverted)
+        if reverted >= CRASHES_MOST {
+            return Spent::All(reverted);
+        }
+        let alone_since = self.leadership.alone_since();
+        let known = alone_since.is_some_and(|since| now.saturating_duration_since(since) >= window);
+        if !known && reverted >= CRASHES_MOST_NEW_LEADER {
+            let until = alone_since.map_or(now + window, |since| since + window);
+            return Spent::NotYet {
+                crashes: reverted,
+                until,
+            };
+        }
+        Spent::May
     }
 
     /// Counts a revert of `actor`'s crash that succeeded at `now`.
@@ -2070,7 +2103,10 @@ impl<L: Lease> Driver<L> {
     ///   reverted, however often it is asked;
     /// - one with no durable snapshot is not reverted ([`Reverted::NoSave`]);
     /// - one that crashed [`CRASHES_MOST`] times within [`CRASH_WINDOW`] is
-    ///   not reverted again ([`Reverted::GivenUp`]).
+    ///   not reverted again ([`Reverted::GivenUp`]);
+    /// - one this replica reverted [`CRASHES_MOST_NEW_LEADER`] times before
+    ///   it has known the team's driver alone for [`CRASH_WINDOW`] is
+    ///   reverted later ([`Reverted::NotYet`]).
     ///
     /// Any other state is an error that names it. The guard is asked again
     /// right before the revert is sent.
@@ -2138,16 +2174,32 @@ impl<L: Lease> Driver<L> {
             );
             return Ok(Reverted::NoSave);
         }
-        if let Some(crashes) = self.crashes_spent(actor, tokio::time::Instant::now()) {
-            self.note(
-                agent.agent.as_str(),
-                Reason::Crashed,
-                format!(
-                    "session {actor} is left crashed: it crashed again after {crashes} restores within {} minutes ({crash})",
-                    CRASH_WINDOW.as_secs() / 60
-                ),
-            );
-            return Ok(Reverted::GivenUp { crashes });
+        let now = tokio::time::Instant::now();
+        match self.crashes_spent(actor, now) {
+            Spent::May => {}
+            Spent::All(crashes) => {
+                self.note(
+                    agent.agent.as_str(),
+                    Reason::Crashed,
+                    format!(
+                        "session {actor} is left crashed: it crashed again after {crashes} restores within {} minutes ({crash})",
+                        CRASH_WINDOW.as_secs() / 60
+                    ),
+                );
+                return Ok(Reverted::GivenUp { crashes });
+            }
+            Spent::NotYet { crashes, until } => {
+                self.note(
+                    agent.agent.as_str(),
+                    Reason::Crashed,
+                    format!(
+                        "session {actor} is restored in {} s: it crashed again after {crashes} restores by this replica of the session driver, which has not yet led alone for {} minutes and cannot know the restores another made ({crash})",
+                        until.saturating_duration_since(now).as_secs(),
+                        CRASH_WINDOW.as_secs() / 60
+                    ),
+                );
+                return Ok(Reverted::NotYet { crashes, until });
+            }
         }
         self.leadership.require()?;
         if let (ate::ActorState::Running, RevertFor::ConnectionTermination { seen }) =

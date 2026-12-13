@@ -569,6 +569,23 @@ impl<L: Lease> Door<L> {
                         crate::driver::CRASH_WINDOW.as_secs() / 60
                     ),
                 )),
+                Some(Left::NotYet { until }) => {
+                    let mut refused = Refused::fixed(
+                        Sentence::RestoredLater,
+                        format!(
+                            "session {actor} is crashed, as Agent Substrate reads it, again after a restore, and this replica restores it in {} ms, once it has led alone for {} minutes",
+                            until.saturating_duration_since(Instant::now()).as_millis(),
+                            crate::driver::CRASH_WINDOW.as_secs() / 60
+                        ),
+                    );
+                    refused.retry_after = Some(
+                        until
+                            .saturating_duration_since(Instant::now())
+                            .as_secs()
+                            .saturating_add(1),
+                    );
+                    Place::No(refused)
+                }
                 None if !self.acting() => Place::No(Refused::fixed(
                     Sentence::Later,
                     format!("session {actor} is crashed, and this replica does not act"),
@@ -862,14 +879,14 @@ impl<L: Lease> Door<L> {
                     "tenir session-driver: no revert of session {actor} ({why:?}): it is {state}"
                 );
             }
-            Ok(left @ (Reverted::NoSave | Reverted::GivenUp { .. })) => {
+            Ok(left @ (Reverted::NoSave | Reverted::GivenUp { .. } | Reverted::NotYet { .. })) => {
                 flight.life.crash(actor, now);
                 flight.life.left.insert(
                     actor.to_owned(),
-                    if *left == Reverted::NoSave {
-                        Left::NoSave
-                    } else {
-                        Left::TooOften
+                    match left {
+                        Reverted::NoSave => Left::NoSave,
+                        Reverted::NotYet { until, .. } => Left::NotYet { until: *until },
+                        _ => Left::TooOften,
                     },
                 );
                 marked.release(&mut flight);
@@ -969,12 +986,16 @@ impl<L: Lease> Door<L> {
             let crashed: Vec<String> = flight.life.crashed.keys().cloned().collect();
             for actor in crashed {
                 let life = &flight.life;
-                if life.busy.contains_key(&actor)
-                    || life.left.contains_key(&actor)
-                    || life.backing_off(&actor, now)
-                {
+                // One not reverted yet is reverted once its time has come.
+                let left = match life.left.get(&actor) {
+                    Some(Left::NotYet { until }) => *until > now,
+                    Some(_) => true,
+                    None => false,
+                };
+                if life.busy.contains_key(&actor) || left || life.backing_off(&actor, now) {
                     continue;
                 }
+                flight.life.left.remove(&actor);
                 let Some(file) = self.file_of(&actor) else {
                     continue;
                 };

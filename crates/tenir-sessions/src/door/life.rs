@@ -68,10 +68,11 @@ pub(super) enum Left {
     /// Agent Substrate holds no durable save of it.
     NoSave,
     /// It crashed again after the restores the driver makes within ten
-    /// minutes ([`crate::driver::CRASHES_MOST`], or
-    /// [`crate::driver::CRASHES_MOST_NEW_LEADER`] while this replica has led
-    /// for less).
+    /// minutes ([`crate::driver::CRASHES_MOST`]).
     TooOften,
+    /// Not reverted before `until` ([`crate::driver::Reverted::NotYet`]):
+    /// the sweep reverts it then, when the driver's count allows it.
+    NotYet { until: Instant },
 }
 
 /// A session reverted, whose answers carry `Tenir-Session-Restored` until it

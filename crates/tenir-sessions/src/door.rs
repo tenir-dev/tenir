@@ -87,7 +87,8 @@
 //! | `DELETE …/_tenir/session`: the session ended | 204 | | |
 //! | `DELETE …/_tenir/session`: no such session of the caller's; a tenant named in `Tenir-Tenant`; another method | 404, 403, 405 | a fixed sentence ([`Sentence`]) | `content-type` |
 //! | Another call under `_tenir/` | 501 | not built yet | `content-type` |
-//! | A session Agent Substrate reads crashed with no durable save, or crashed again after three reverts in ten minutes (after one, while the replica has led for less) | 503 | a fixed sentence ([`Sentence::Crashed`], [`Sentence::CrashedOften`]) | `content-type` |
+//! | A session Agent Substrate reads crashed with no durable save, or crashed again after three reverts in ten minutes | 503 | a fixed sentence ([`Sentence::Crashed`], [`Sentence::CrashedOften`]) | `content-type` |
+//! | A session that crashed again after one revert by a replica that has not led alone for ten minutes: reverted when it has | 503 | a fixed sentence ([`Sentence::RestoredLater`]) | `Retry-After` (the seconds until then), `content-type` |
 //! | A session with an end under way; one with a suspend under way, or a place being made for it, past [`WAIT_MOST`] | 503 ([`Answer::TryLater`]) | a fixed sentence | `Retry-After`, `content-type` |
 //! | `sessions.max` | 429 ([`Answer::Full`]) | why | `content-type` |
 //! | `atOnce`: a session that does not run, of an agent with `atOnce` sessions running and none of them free to suspend | 503 ([`Answer::AtOnce`]) | why | `Retry-After` ([`AT_ONCE_RETRY_AFTER_SECONDS`]), `content-type` |
@@ -208,7 +209,10 @@
 //!   `Tenir-Session-Restored` until it is saved again. One with no durable
 //!   save, or that crashed [`crate::driver::CRASHES_MOST`] times within
 //!   [`crate::driver::CRASH_WINDOW`], is refused with a fixed sentence,
-//!   holds no place, and its caller may end it. Each signal is Agent
+//!   holds no place, and its caller may end it. One that a replica will
+//!   not revert yet ([`crate::driver::Reverted::NotYet`]) is refused the same way, with
+//!   its own sentence and a `Retry-After`, and reverted once the replica
+//!   may. Each signal is Agent
 //!   Substrate's own word: a list, a read, a suspend's answer.
 //!
 //! # Not here
@@ -835,10 +839,13 @@ pub enum Sentence {
     /// A session Agent Substrate reads crashed and holds no durable save
     /// of: 503 without `Retry-After`. The caller ends it and starts again.
     Crashed,
-    /// A session that crashed again after three reverts in ten minutes, or
-    /// after one while the replica has led for less:
+    /// A session that crashed again after three reverts in ten minutes:
     /// 503 without `Retry-After`. The caller ends it and starts again.
     CrashedOften,
+    /// A session that crashed again after a revert by a replica that has
+    /// not yet led alone for ten minutes ([`crate::driver::Reverted::NotYet`]): 503 with
+    /// `Retry-After`, the seconds until that replica reverts it.
+    RestoredLater,
     /// `DELETE …/_tenir/session` for a session of the caller's that does
     /// not exist: 404.
     NoSession,
@@ -874,6 +881,9 @@ impl Sentence {
             ),
             Sentence::CrashedOften => format!(
                 "this session has crashed again soon after it was restored, and {team}'s session driver restores it no more: end it with DELETE on its _tenir/session path, and the same name then opens a new, empty session{id}"
+            ),
+            Sentence::RestoredLater => format!(
+                "this session has crashed again soon after it was restored, and {team}'s session driver, which began to lead lately, restores it once it has led for ten minutes: try again after the seconds Retry-After gives, or end it with DELETE on its _tenir/session path to start a new, empty session at once{id}"
             ),
             Sentence::NoSession => {
                 format!("there is no session of yours under this name to end{id}")
@@ -918,7 +928,9 @@ impl Refused {
     fn fixed(kind: Sentence, cause: String) -> Self {
         let (status, retry_after) = match kind {
             Sentence::Fault => (500, None),
-            Sentence::Later | Sentence::NotRead => (503, Some(RETRY_AFTER_SECONDS)),
+            Sentence::Later | Sentence::NotRead | Sentence::RestoredLater => {
+                (503, Some(RETRY_AFTER_SECONDS))
+            }
             Sentence::VersionUnusable | Sentence::Crashed | Sentence::CrashedOften => (503, None),
             Sentence::NoSession => (404, None),
             Sentence::SharedTenant => (403, None),

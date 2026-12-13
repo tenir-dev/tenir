@@ -236,9 +236,12 @@ impl Run {
 /// starts to lead. It is the session driver's alone: the door drops a
 /// `Tenir-Session-Restored` that the agent sets on its own answer. A session with no durable save (one that crashed before its
 /// first save), and one that crashed again after three restores within ten
-/// minutes (after one, while the leading session driver has led for less
-/// than ten minutes), is not restored: it is refused 503 with no `Retry-After`, and a
-/// retry gets the same answer until its caller ends it. A session whose
+/// minutes, is not restored: it is refused 503 with no `Retry-After`, and a
+/// retry gets the same answer until its caller ends it. One that crashed
+/// again after a restore by a session driver that began to lead less than
+/// ten minutes before is restored when that driver has led for ten
+/// minutes: until then it is refused 503 with a `Retry-After` of the
+/// seconds left. A session whose
 /// process exited while its sandbox runs is not restored either: Agent
 /// Substrate still reads it running, so each of its requests gets 503 with
 /// Agent Substrate's router's words, `upstream connect error or

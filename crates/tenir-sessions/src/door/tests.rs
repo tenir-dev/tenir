@@ -121,6 +121,16 @@ async fn rig_with(file: DriverFile) -> Rig {
 /// A rig whose driver's quiet time after a suspend is `quiet`, or
 /// [`crate::driver::SUSPEND_QUIET`].
 async fn rig_quiet(file: DriverFile, quiet: Option<Duration>) -> Rig {
+    rig_tuned(file, |driver| {
+        if let Some(quiet) = quiet {
+            driver.set_suspend_quiet(quiet);
+        }
+    })
+    .await
+}
+
+/// A rig whose driver `tune` sets before the door takes it.
+async fn rig_tuned(file: DriverFile, tune: impl FnOnce(&mut Driver<MemoryLease>)) -> Rig {
     let fake = Fake::new();
     fake.add_worker("w1", tenir_substrate::control::ate::WorkerState::Active);
     let serving = fake.serve().await;
@@ -129,9 +139,7 @@ async fn rig_quiet(file: DriverFile, quiet: Option<Duration>) -> Rig {
         .unwrap();
     let lease = Memory::new();
     let mut driver = driver_of(&control, &lease, "driver-a").await;
-    if let Some(quiet) = quiet {
-        driver.set_suspend_quiet(quiet);
-    }
+    tune(&mut driver);
     let driver = Arc::new(driver);
     let door = Door::new(driver.clone(), Arc::new(Fixed::of([file])));
     let pki = pki();
