@@ -1989,3 +1989,32 @@ fn grants_come_last_and_the_hook_goes_after_the_door() {
         &retired
     ));
 }
+
+/// A declared agent runs once before it is proposed (design 4, step 3), so
+/// the platform that serves it comes with its declaration: Agent Substrate
+/// with its team's atespace, the worker pool sized for the allocation its
+/// owner declared, and the door.
+#[test]
+fn a_declared_agent_s_trial_brings_the_platform_for_its_team() {
+    let packs = Index::builtin().unwrap();
+    let mut record = agents_only();
+    let accepted = record.workloads.values().next().unwrap().workload.clone();
+    record.workloads.clear();
+    let declared = Inputs {
+        agent_trials: vec![tenir_keeper::plan::AgentTrial {
+            team: "growth".into(),
+            allocation: accepted.allocation.clone(),
+        }],
+        ..inputs(true)
+    };
+    let nothing = plan(&record, &lab(), &packs, &inputs(true));
+    assert!(installs(&nothing).is_empty(), "{:?}", installs(&nothing));
+    let for_trial = plan(&record, &lab(), &packs, &declared);
+    let as_accepted = plan(&agents_only(), &lab(), &packs, &inputs(true));
+    assert_eq!(installs(&for_trial), installs(&as_accepted));
+    let substrate = &for_trial.components[0].component.parameters;
+    assert_eq!(substrate["agentTeams"], text("growth"));
+    // The pool is the one the accepted agent gets: no change of its size
+    // when the owner accepts what was declared.
+    assert_eq!(pool(&for_trial), pool(&as_accepted));
+}

@@ -267,6 +267,124 @@ mod tests {
 
     fn same(_: &mut PlacedAgent) {}
 
+    /// The record with release-helper only declared, its file reduced to
+    /// what an owner declares, and the platform's agents `entries`.
+    fn declared_with(entries: Vec<PlacedAgent>) -> Snapshot {
+        let mut record = record(&[], &same);
+        let w = WorkloadRef::parse("growth/release-helper").unwrap();
+        let dir = record.workloads.get_mut(&w).unwrap();
+        dir.workload.allocation = None;
+        record.platforms.get_mut(&lab()).unwrap().agents = entries;
+        record
+    }
+
+    /// A trial's entry for release-helper, as Tenir makes it: no caller,
+    /// one session, no model, its image under the charter's registry.
+    fn trial_entry() -> PlacedAgent {
+        let accepted = record(&["growth/release-helper"], &same);
+        let mut entry = accepted.platforms[&lab()].agents[0].clone();
+        entry.serve.callers.clear();
+        entry.serve.tenants_from.clear();
+        entry.serve.sessions = Some(tenir_record::workload::Sessions {
+            max: Some(1),
+            expire_after: None,
+        });
+        entry.allocation.at_once = 1;
+        entry.reach.model = None;
+        entry.trial = Some(7);
+        entry
+    }
+
+    #[test]
+    fn a_trial_s_entry_serves_nobody_runs_one_session_and_reaches_no_model() {
+        let base = declared_with(Vec::new());
+        let head = declared_with(vec![trial_entry()]);
+        assert!(
+            placements(&base, &head).is_empty(),
+            "{:#?}",
+            placements(&base, &head)
+        );
+        // A team's first agent's trial brings its team: the class `team`.
+        let seen = changes(&base, &head);
+        assert!(
+            seen.iter().any(|c| matches!(c,
+                Change::WorkloadPlaced { workload, new_team: true, .. }
+                    if workload.to_string() == "growth/release-helper")),
+            "{seen:#?}"
+        );
+        let wrongs: [(&dyn Fn(&mut PlacedAgent), &str); 4] = [
+            (
+                &|e| {
+                    e.serve.callers =
+                        vec![tenir_record::agent::Caller::parse("support/nightly-triage").unwrap()]
+                },
+                "with callers",
+            ),
+            (&|e| e.allocation.at_once = 2, "a trial runs one session"),
+            (
+                &|e| e.reach.model = Some(tenir_record::Name::new("growth-openai").unwrap()),
+                "reaches a model",
+            ),
+            (
+                &|e| {
+                    e.image =
+                        ImageRef::parse(&HELPER.replace("ghcr.io/acme/agents", "docker.io/acme"))
+                            .unwrap()
+                },
+                "not staged under",
+            ),
+        ];
+        for (edit, said) in wrongs {
+            let mut entry = trial_entry();
+            edit(&mut entry);
+            let errors = placements(&base, &declared_with(vec![entry]));
+            assert_eq!(errors.len(), 1, "{errors:#?}");
+            assert!(errors[0].message.contains(said), "{errors:#?}");
+        }
+    }
+
+    #[test]
+    fn no_trial_over_an_accepted_or_placed_agent_and_the_accepted_one_is_placed_over_its_trial() {
+        // Over an accepted file: refused.
+        let accepted = record(&[], &same);
+        let mut head = accepted.clone();
+        head.platforms.get_mut(&lab()).unwrap().agents = vec![trial_entry()];
+        let errors = placements(&accepted, &head);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("which is accepted")),
+            "{errors:#?}"
+        );
+        // Over a placed agent: refused.
+        let placed = record(&["growth/release-helper"], &same);
+        let mut over = placed.clone();
+        over.platforms.get_mut(&lab()).unwrap().agents = vec![trial_entry()];
+        let errors = placements(&placed, &over);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("over the placed agent")),
+            "{errors:#?}"
+        );
+        // The accepted agent placed over its trial's entry is a first
+        // placement, held to its accepted file, and its team is not new.
+        let mut tried = accepted.clone();
+        tried.platforms.get_mut(&lab()).unwrap().agents = vec![trial_entry()];
+        assert!(
+            placements(&tried, &placed).is_empty(),
+            "{:#?}",
+            placements(&tried, &placed)
+        );
+        let seen = changes(&tried, &placed);
+        assert!(
+            !seen
+                .iter()
+                .any(|c| matches!(c, Change::WorkloadPlaced { new_team: true, .. })),
+            "{seen:#?}"
+        );
+    }
+
     #[test]
     fn an_agent_is_placed_as_it_was_accepted_and_the_gate_sees_the_placement() {
         let none = record(&[], &same);

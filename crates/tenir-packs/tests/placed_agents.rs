@@ -980,3 +980,49 @@ fn a_team_with_an_agent_may_reach_agent_substrate_s_api_and_a_task_team_may_not(
         assert_eq!(labels["ate.dev/api-access"], "true", "{team}: {labels:?}");
     }
 }
+
+/// A trial's entry renders as a placed agent does, its file, its routes and
+/// its team's driver, except that its one caller is the team's scenario
+/// account, which the session driver refuses on the serving route: nothing
+/// reaches the draft version but the door's candidate route (design 4, step
+/// 3; 19.10). Its draft version's template is the one the accepted agent's
+/// would be with the same image, limits, ready path and files.
+#[test]
+fn a_trial_s_entry_admits_the_team_s_scenario_account_alone() {
+    let accepted = placed(&[RELEASE_HELPER]);
+    let mut platform = accepted.platforms[&lab()].clone();
+    let entry = &mut platform.agents[0];
+    entry.serve.callers.clear();
+    entry.serve.tenants_from.clear();
+    entry.reach.model = None;
+    entry.allocation.at_once = 1;
+    entry.trial = Some(7);
+    let mut files = accepted.files.clone();
+    files.insert(
+        "platform/lab/platform.yaml".into(),
+        serde_saphyr::to_string(&platform).unwrap().into_bytes(),
+    );
+    let (trial, errors) = Snapshot::from_files(files);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let tree = rendered(&trial);
+    let config: ConfigMap =
+        serde_json::from_value(only(&tree, "platform/lab/apps/growth/release-helper.yaml"))
+            .unwrap();
+    let text = config.data.unwrap()["agent.yaml"].clone();
+    let file = AgentFile::read(&text).expect("the file the gate reads");
+    assert_eq!(
+        file.settings.callers,
+        [tenir_record::agent::scenario_caller(&Name::new("growth").unwrap()).unwrap()]
+    );
+    assert!(file.settings.tenants_from.is_empty());
+    assert_eq!(file.settings.at_once, 1);
+    assert_eq!(file.settings.versions[0].name.as_str(), "v4be1a3c5");
+    // The team's driver and scenario account come with it.
+    assert!(
+        agent_paths(&tree)
+            .iter()
+            .any(|p| p.ends_with("system/tenir-runs-growth/session-driver.yaml")),
+        "{:#?}",
+        agent_paths(&tree)
+    );
+}
