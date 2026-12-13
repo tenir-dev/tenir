@@ -74,8 +74,9 @@ pub fn fenced_tail(text: &str) -> String {
     tail
 }
 
-/// The most characters of the end of a failed stage's log said on the
-/// pull request.
+/// The most characters said on the pull request of a failed stage's log.
+/// What is kept is the start of the log's last five lines, each line once,
+/// cut at this many characters (see [`fenced_tail`]).
 pub const STAGE_TAIL_CHARS_MAX: usize = 4000;
 
 /// The most bytes of the stage pod's log the keeper reads.
@@ -455,10 +456,17 @@ impl ClusterTrials {
                     })),
                     Err(tail) => {
                         let tail = fenced_tail(&tail);
-                        let why = format!(
-                            "Tenir could not stage the image into {}:\n\n```text\n{tail}\n```",
-                            registry.wraps()
-                        );
+                        let why = if tail.is_empty() {
+                            format!(
+                                "Tenir could not stage the image into {}: the stage Job ended with no log.",
+                                registry.wraps()
+                            )
+                        } else {
+                            format!(
+                                "Tenir could not stage the image into {}:\n\n```text\n{tail}\n```",
+                                registry.wraps()
+                            )
+                        };
                         Progress::Done(Box::new(Found {
                             notes: vec![why.clone()],
                             unread: Some(why),
@@ -939,6 +947,16 @@ mod tests {
     use tenir_githost::{ChangeRef, Revision};
     use tenir_record::values::WorkloadRef;
     use tenir_record::workload::Workload;
+
+    #[test]
+    fn a_stage_log_is_fenced_said_once_cut_and_empty_when_there_is_none() {
+        assert_eq!(fenced_tail(""), "");
+        assert_eq!(fenced_tail("  \n\n"), "");
+        assert_eq!(fenced_tail("a\nb\na\n```\nc"), "a\nb\n\'\'\'\nc");
+        let long = fenced_tail(&"x".repeat(STAGE_TAIL_CHARS_MAX + 10));
+        assert_eq!(long.chars().count(), STAGE_TAIL_CHARS_MAX + 1);
+        assert!(long.ends_with('…'));
+    }
 
     fn declaration(workload: &str, number: u64) -> Declaration {
         let w = WorkloadRef::parse(workload).unwrap();
