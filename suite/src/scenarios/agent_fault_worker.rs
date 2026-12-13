@@ -60,8 +60,11 @@
 //!    comes first (3 s either side for the clocks, and 12 s for the sweep
 //!    and the suspend), not before, and while the worker pod is still
 //!    there; the driver's log says `Draining` and no other suspend; caller-a
-//!    reads its note from another worker, then ends `fault-3`. It adds
-//!    about a minute and a half.
+//!    reads its note from another worker, then ends `fault-3`. The
+//!    deletion must have landed more than 3 s before that replica settles,
+//!    or the step fails: it would show the settled case of steps 2 and 3,
+//!    not a drain under a leader that has not settled. It adds about a
+//!    minute and a half.
 //!
 //! 5. A dead process, recorded and judged by nothing. Caller-a ends
 //!    `fault-1`, writes a note in session `fault-2`, then asks its process to end: the notes
@@ -82,8 +85,8 @@
 //!    answer from the door, a refusal of the exit request each time (said
 //!    as `NOT OBSERVED`), no line of the driver's for the 503, the path
 //!    missing from the image. An end of `fault-2` that fails is said in the
-//!    block and fails nothing: it is the last session, and its expiry
-//!    takes it. A later change reads these facts to tell a dead process from
+//!    block and then fails the scenario: it is the suite's only end of a
+//!    session whose process died. A later change reads these facts to tell a dead process from
 //!    the door's own reply and from an agent's answer.
 //!
 //! It prints the times: from the deletion to `SUSPENDED`, to the answer,
@@ -521,6 +524,17 @@ async fn drain_case(
     let deleted = Instant::now();
     let deleted_wall = jiff::Timestamp::now();
     cluster.kubectl(&["-n", WORKERS, "delete", "pod", &pod, "--wait=false"])?;
+    if let Some(settle) = settle {
+        // The deletion has landed by now; a leader that settles too soon
+        // after it would show the settled case instead.
+        let landed = jiff::Timestamp::now();
+        let margin = jiff::SignedDuration::try_from(SETTLE_MARGIN)?;
+        ensure!(
+            landed.checked_add(margin)? < settle,
+            "the worker pod {pod} of session {name} was deleted at {landed}, not {} s or more before the new leader settles at {settle}: this step would show the drain under a settled leader, not under one that has not settled",
+            SETTLE_MARGIN.as_secs()
+        );
+    }
     let (earliest, latest) = match settle {
         None => (Duration::ZERO, SUSPENDED_WITHIN),
         Some(settle) => {
@@ -932,11 +946,7 @@ async fn dead_process(
         "caller-a ends the session: {} {}{}",
         ended.status,
         ended.body.trim(),
-        if end_failed {
-            " (the end failed: the session is left to its expiry)"
-        } else {
-            ""
-        }
+        if end_failed { " (the end failed)" } else { "" }
     ));
     if refused {
         block.push(format!(
@@ -963,6 +973,12 @@ async fn dead_process(
     ensure!(
         exit_said,
         "cannot observe what the door's log carried: the caller read 503 and the driver's log has no line for it within 15 s"
+    );
+    ensure!(
+        !end_failed,
+        "caller-a's end of session fault-2, whose process ended, failed: {} {}",
+        ended.status,
+        ended.body.trim()
     );
     Ok(())
 }
