@@ -197,11 +197,17 @@ impl Run {
 /// `saveEvery`, deletes one idle for `sessions.expireAfter`, ends one at its
 /// caller's `DELETE …/_tenir/session`, and keeps at most `atOnce` running by
 /// suspending the quietest. Tenir drafts a declared agent from its image,
-/// which it copies into the charter's registry by its digest and inspects.
-/// It does not yet run a trial of an agent, place a new version over a
-/// placed agent, take one off, measure a resume, or restore a crashed
-/// session. So `resumeWithin` and
-/// `moveEveryone` are accepted and not acted on yet. A change of a placed
+/// which it copies into the charter's registry by its digest and inspects,
+/// and runs it once before it proposes it: one session of a draft version
+/// that serves nobody, under the agent's own limits, through the door's
+/// candidate route. The trial times the cold start at the agent's CPU limit
+/// and reads the ready path; an image that does not answer 200 there on port
+/// 80, or that takes more than 8 seconds to start, is not proposed, and the
+/// draft proposes `resumeWithin` from the measured start. It does not yet
+/// run an agent's scenarios, place a new version over a placed agent, take
+/// one off, measure a resume, or restore a crashed session. So
+/// `resumeWithin` and `moveEveryone` are accepted and not acted on yet. A
+/// change of a placed
 /// agent's `callers`, `resumeWithin`, `answerWithin`, `suspendAfter`,
 /// `sessions` or `moveEveryone`, here, of `keep.saveEvery`, of the hosts,
 /// repositories and agents it reaches, or of its `atOnce` is no new
@@ -261,9 +267,11 @@ pub struct Serve {
     /// `Tenir-Tenant`. Without it, each caller is its own tenant.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tenants_from: Vec<Caller>,
-    /// How soon a suspended session answers again, at most 8 seconds.
-    /// Accepted and not acted on yet: sessions are suspended and resumed,
-    /// and Tenir does not yet measure a resume against it.
+    /// How soon a suspended session answers again, at most 8 seconds. A
+    /// declared agent's draft proposes it from the cold start its trial
+    /// measured, and the card says when a declared one cannot hold. Accepted
+    /// and not acted on yet: sessions are suspended and resumed, and Tenir
+    /// does not yet time a resume against it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_within: Option<Duration>,
     /// How long one answer may take, at most 5 minutes.

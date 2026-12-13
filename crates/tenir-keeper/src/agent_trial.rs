@@ -230,7 +230,7 @@ pub fn seconds(ms: u64) -> String {
 /// A quantity of millicores as the record writes a CPU: `300m`, or `2` for
 /// whole CPUs.
 pub fn cpu_words(millis: u64) -> String {
-    if millis % 1000 == 0 {
+    if millis.is_multiple_of(1000) {
         format!("{}", millis / 1000)
     } else {
         format!("{millis}m")

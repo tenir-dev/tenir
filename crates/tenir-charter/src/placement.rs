@@ -312,7 +312,8 @@ mod tests {
                     if workload.to_string() == "growth/release-helper")),
             "{seen:#?}"
         );
-        let wrongs: [(&dyn Fn(&mut PlacedAgent), &str); 4] = [
+        type Edit<'a> = &'a dyn Fn(&mut PlacedAgent);
+        let wrongs: [(Edit, &str); 4] = [
             (
                 &|e| {
                     e.serve.callers =

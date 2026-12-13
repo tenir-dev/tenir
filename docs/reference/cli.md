@@ -183,7 +183,7 @@ Declare an image as a team's workload, in a pull request in your name.
 tenir declare [OPTIONS] --team <TEAM> <IMAGE>
 ```
 
-It opens a pull request from `declare/<team>/<name>` that adds a minimal `workloads/<team>/<name>/workload.yaml`. The keeper picks it up, drafts the rest of the file and posts it in its card on the pull request. For a task it wraps the image and runs it once. For an agent it copies the image into the charter's registry by its digest with [`tenir stage`](#tenir-stage), reads the ports it exposes, its volumes and its health check's path, and runs nothing yet. Tenir pushes nothing onto the pull request: [`tenir accept`](#tenir-accept) commits the draft in your name and accepts it.
+It opens a pull request from `declare/<team>/<name>` that adds a minimal `workloads/<team>/<name>/workload.yaml`. The keeper picks it up, drafts the rest of the file and posts it in its card on the pull request. For a task it wraps the image and runs it once. For an agent it copies the image into the charter's registry by its digest with [`tenir stage`](#tenir-stage), reads the ports it exposes, its volumes and its health check's path, and runs it once, as one session of a draft version that serves nobody, through the door's candidate route: an image that does not answer 200 on its ready path on port 80, or that takes more than 8 seconds to start at its CPU limit, is not proposed, and the pull request says why. Tenir pushes nothing onto the pull request: [`tenir accept`](#tenir-accept) commits the draft in your name and accepts it.
 
 | Argument or flag | Meaning |
 | --- | --- |
@@ -990,6 +990,7 @@ Eight more commands are hidden from `tenir --help`. Tenir's own Jobs and pods ru
 | `tenir run-driver --workload <WORKLOAD> --deadline <DEADLINE> [OPTIONS]` | A workload's run Job | Runs the workload's task once through AX, reads the runner's exit record from the task's log, writes the result onto the Job and deletes the task. |
 | `tenir session-driver --team <TEAM> [OPTIONS]` | The pods of a team's session driver | Creates the templates and sessions of the team's agents in Agent Substrate, and answers the door about each request for one of them. |
 | `tenir key-relay --issuer <ISSUER> [OPTIONS]` | The door's pods, beside Envoy | Serves the API server's signing keys to the door's Envoy on the pod's loopback address, and nothing else. |
+| `tenir agent-trial --url <URL> --ready <PATH> [OPTIONS]` | A declared agent's trial Job, in the team's runs namespace | Calls the draft version's ready path once through the door's candidate route with the pod's token, again while the router says the session is still resuming, ends the session, and prints what it saw as one line for the keeper. |
 | `tenir restart-deployment --namespace <NAMESPACE> --name <NAME> --reason <REASON>` | The Job that follows a change of the credential provider's policy | Restarts a Deployment, stamping the reason on its pod template. |
 | `tenir engine-job --keeper <KEEPER> --job <JOB> --token <TOKEN> --key <KEY> --url <URL> --model <MODEL> [OPTIONS]` | A pod the keeper starts | Runs one engine job against the model, through OpenAI's API or Anthropic's, and hands its answer back to the keeper. |
 
