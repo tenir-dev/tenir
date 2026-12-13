@@ -277,7 +277,7 @@ async fn run() -> Result<(), String> {
         client_identity: args
             .get("identity")
             .cloned()
-            .unwrap_or_else(|| "spiffe://cluster.local/ns/tenir-door/sa/door".to_owned()),
+            .unwrap_or_else(|| tenir_sessions::door::tls::DOOR_IDENTITY.to_owned()),
     }));
     tls.reload().map_err(|e| e.to_string())?;
     let listen = get("listen")?;

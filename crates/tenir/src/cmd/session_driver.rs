@@ -193,7 +193,7 @@ pub struct SessionDriver {
     pub door_ca_file: PathBuf,
     /// The one client the door's port admits: a URI name of its
     /// certificate.
-    #[arg(long, default_value = "spiffe://cluster.local/ns/tenir-door/sa/door")]
+    #[arg(long, default_value = tenir_sessions::door::tls::DOOR_IDENTITY)]
     pub door_identity: String,
 }
 

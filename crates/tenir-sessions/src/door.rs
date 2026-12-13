@@ -286,6 +286,9 @@ pub const REQUEST_ID_HEADER: &str = "x-request-id";
 /// The header of an answer from a session reverted to its last save, until
 /// it is saved again.
 pub const RESTORED_HEADER: &str = "tenir-session-restored";
+/// The namespace of the door's metadata in which it notes, for its access
+/// log, what the router's own Envoy said of an answer.
+pub const ANSWER_METADATA: &str = "tenir.door.answer";
 
 /// What `Tenir-Session-Restored` says for a save at `save`: the time in
 /// RFC 3339, UTC, to the second, rounded down, so never later than the save.
@@ -872,7 +875,7 @@ fn facts_of_503(entry: &envoy::HttpAccessLogEntry) -> Option<String> {
         .map_or_else(|| "-".to_owned(), envoy::ResponseFlags::codes);
     let service_time = common
         .and_then(|c| c.metadata.as_ref())
-        .and_then(|m| m.filter_metadata.get("tenir.door.answer"))
+        .and_then(|m| m.filter_metadata.get(ANSWER_METADATA))
         .and_then(|s| s.fields.get("upstream_service_time"))
         .and_then(|v| match &v.kind {
             Some(prost_types::value::Kind::StringValue(text)) => Some(format!("{text:?}")),

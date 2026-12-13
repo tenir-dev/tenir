@@ -38,7 +38,7 @@ use crate::leader::memory::{Memory, MemoryLease};
 use crate::leader::{Leadership, Timing};
 use crate::testing::read;
 
-const DOOR: &str = "spiffe://cluster.local/ns/tenir-door/sa/door";
+const DOOR: &str = super::tls::DOOR_IDENTITY;
 const HOST: &str = "session-driver.tenir-runs-growth.svc";
 /// A listed pod, `pod:support/helpdesk`, and a listed task's run,
 /// `support/nightly-triage`.
@@ -3380,3 +3380,4 @@ async fn a_list_read_before_a_session_opened_keeps_when_its_last_answer_ended() 
 }
 
 mod faults;
+mod names;
