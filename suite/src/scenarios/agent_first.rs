@@ -403,7 +403,7 @@ struct Answer {
 struct Caller<'a> {
     cluster: &'a Cluster,
     namespace: &'static str,
-    pod: &'static str,
+    pod: &'a str,
 }
 
 impl Caller<'_> {

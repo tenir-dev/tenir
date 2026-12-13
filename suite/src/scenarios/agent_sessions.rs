@@ -13,6 +13,12 @@
 //! What it shows, from the callers' pods through the door, and from Agent
 //! Substrate's own list:
 //!
+//! 0. It starts from no session of notes. agent-first leaves sessions,
+//!    which count towards `sessions.max`: each caller the agent lists ends
+//!    its session of agent-first's name (`DELETE …/_tenir/session`, 204 or
+//!    404), and the scenario waits, `expireAfter` and a minute at most,
+//!    until none is left, for a session of a caller the agent no longer
+//!    lists expires. So no step rests on how long agent-first took.
 //! 1. A note written in a session is read back after the driver suspended
 //!    the session for being idle: the actor reads `SUSPENDED` within
 //!    `suspendAfter` and a margin of the write, and the next request,
@@ -40,7 +46,8 @@
 //!
 //! What it adds to the job: about 4 minutes, mostly waiting: up to
 //! `suspendAfter` and a margin for the idle suspend, and `expireAfter` for
-//! the expiry.
+//! the expiry; up to `expireAfter` more when a session of agent-first's
+//! cannot be ended by its caller.
 //!
 //! A call that the driver answers 503 with `Retry-After` (a place being
 //! made, a suspend under way) is tried again after the wait it asks, five
@@ -52,7 +59,7 @@ use anyhow::{Context, ensure};
 use tenir_record::agent::AgentFile;
 use tenir_substrate::control::{ActorExt, ate};
 
-use super::{AGENT, CALLERS, Caller, Calls, RUNS, TEAM, Trace, notes_of};
+use super::{AGENT, CALLERS, Caller, Calls, RUNS, SESSION, TEAM, Trace, notes_of};
 use crate::cluster::Cluster;
 use crate::substrate::Api;
 
@@ -156,11 +163,9 @@ async fn sessions(
 ) -> anyhow::Result<Vec<Session>> {
     let control = api.control(cluster).await?;
     let listed = control.list_actors(TEAM).await?;
-    let serving = format!("{AGENT}--");
-    let candidate = format!("{AGENT}--p");
     let mut found: Vec<Session> = listed
         .iter()
-        .filter(|a| a.name().starts_with(&serving) && !a.name().starts_with(&candidate))
+        .filter(|a| serving_of_notes(a.name()))
         .filter(|a| a.state() != ate::ActorState::Deleting)
         .map(Session::of)
         .collect();
@@ -173,6 +178,12 @@ async fn sessions(
         &format!("{when}: {} actors in {TEAM}\n{listed:#?}\n", listed.len()),
     );
     Ok(found)
+}
+
+/// Whether the actor `name` is a serving session of notes, not a candidate
+/// one.
+fn serving_of_notes(name: &str) -> bool {
+    name.starts_with(&format!("{AGENT}--")) && !name.starts_with(&format!("{AGENT}--p"))
 }
 
 /// Polls Agent Substrate every 2 s until `done` holds of notes' serving
@@ -265,14 +276,74 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let api = Api::default();
     let mut calls = Calls { trace, n: 0 };
     let base = format!("/{TEAM}/{AGENT}");
-    let before = sessions(cluster, &api, trace, "before agent-sessions").await?;
+
+    // 0. No session of notes left from agent-first: they count towards
+    // sessions.max, and step 2 would find no room under atOnce.
+    let left = sessions(cluster, &api, trace, "left by agent-first").await?;
     trace.say(format!(
-        "notes' serving sessions before: {:?}",
-        before
-            .iter()
+        "notes' serving sessions left by agent-first: {:?}",
+        left.iter()
             .map(|s| (&s.name, s.state.as_str_name()))
             .collect::<Vec<_>>()
     ));
+    if !left.is_empty() {
+        let listed: Vec<&str> = settings
+            .callers
+            .iter()
+            .filter_map(|c| match c {
+                tenir_record::agent::Caller::Pod { namespace, account }
+                    if namespace.as_str() == CALLERS =>
+                {
+                    Some(account.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        for pod in &listed {
+            let caller = Caller {
+                cluster,
+                namespace: CALLERS,
+                pod,
+            };
+            let (ended, _) = patiently(
+                &mut calls,
+                SESSION,
+                &format!("{pod} ends its session {SESSION}, left by agent-first"),
+                &caller,
+                "DELETE",
+                &format!("{base}/_tenir/session"),
+                None,
+            )?;
+            ensure!(
+                matches!(ended.status, 204 | 404),
+                "{pod}'s end of its session {SESSION}: {} {}",
+                ended.status,
+                ended.body
+            );
+            trace.say(format!(
+                "START: {pod}'s DELETE of its session {SESSION} answered {}",
+                ended.status
+            ));
+        }
+        let waited = wait_for(
+            cluster,
+            &api,
+            trace,
+            "no session of notes is left",
+            expire_after + Duration::from_secs(60),
+            |now| !now.iter().any(|s| serving_of_notes(&s.name)),
+        )
+        .await?;
+        trace.say(format!(
+            "START: no session of notes is left after {:.0} s, its listed callers {listed:?} having ended theirs",
+            waited.as_secs_f64()
+        ));
+    }
+    let before = sessions(cluster, &api, trace, "before agent-sessions").await?;
+    ensure!(
+        before.is_empty(),
+        "agent-sessions starts from no session of notes, and Agent Substrate holds {before:?}"
+    );
 
     // 1. A note survives an idle suspend and the resume after it.
     let note = "a note kept across an idle suspend";
