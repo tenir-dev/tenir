@@ -1135,6 +1135,7 @@ impl<L: Lease> Door<L> {
         if !draining.is_empty() {
             let pods: std::collections::HashMap<String, Option<SystemTime>> =
                 draining.into_iter().map(|d| (d.pod, d.marked)).collect();
+            let read_at = Instant::now();
             let actors = match self.driver().actors().await {
                 Ok(actors) => actors,
                 Err(e) => {
@@ -1155,6 +1156,15 @@ impl<L: Lease> Door<L> {
                         ate::ActorState::Running | ate::ActorState::Resuming
                     )
                     || flight.life.draining.contains_key(actor.name())
+                    // Suspended by this server after the list was read, as
+                    // a drain's suspend that ended meanwhile: what the list
+                    // reads running is over, and brought back, it would be
+                    // suspended a second time.
+                    || flight
+                        .life
+                        .stopped
+                        .get(actor.name())
+                        .is_some_and(|at| *at >= read_at)
                 {
                     continue;
                 }

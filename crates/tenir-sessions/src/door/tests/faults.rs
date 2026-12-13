@@ -467,6 +467,40 @@ async fn a_session_on_a_draining_worker_is_suspended_when_the_wait_is_over_with_
     );
 }
 
+/// A list of the draining
+/// worker's sessions read before a drain's suspend ended, and answered
+/// after it, reads the session running: the drain does not take it back,
+/// so it is not suspended a second time. Fails when the drain puts back a
+/// session this server suspended after the list was read (a second
+/// suspend reads it again).
+#[tokio::test]
+async fn a_list_read_before_a_drain_s_suspend_ended_does_not_put_the_session_back() {
+    let r = two_workers(kept()).await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.delay("SuspendActor", Duration::from_millis(300));
+    r.fake.drain_worker("w1");
+    r.door.sweep().await;
+    assert!(
+        until(Duration::from_secs(1), || r.fake.in_server("SuspendActor")
+            == 1)
+        .await
+    );
+    r.fake.forget_calls();
+    // This sweep's list is read now, while the suspend is under way, and
+    // answered after it ended.
+    r.fake
+        .delay_answer("ListActors", Duration::from_millis(600));
+    r.door.sweep().await;
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(r.fake.count("GetActor"), 0, "{:?}", r.fake.calls());
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+    let flight = lock(&r.door.inner.flight);
+    assert!(!flight.life.draining.contains_key(&one));
+    assert!(!flight.life.running.contains_key(&one));
+}
+
 /// A draining session whose
 /// moment has passed is suspended whatever its backoff after a failed
 /// suspend says, since the worker does not wait. Order held: the worker is

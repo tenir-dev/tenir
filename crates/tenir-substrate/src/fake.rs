@@ -257,6 +257,9 @@ struct State {
     after_lost_revert: Option<AfterLostRevert>,
     /// The actors whose next reads say `REVERTING`, and how many more.
     reads_reverting: BTreeMap<Key, u32>,
+    /// The calls, by method, whose answer waits once the state is read
+    /// ([`Fake::delay_answer`]).
+    answer_delays: BTreeMap<String, Duration>,
 }
 
 /// What follows a revert whose answer the stand-in lost
@@ -838,6 +841,13 @@ impl Fake {
     /// ([`Fake::lose_answers`]).
     pub fn after_lost_revert(&self, then: AfterLostRevert) {
         self.lock().after_lost_revert = Some(then);
+    }
+
+    /// Every call of `method` reads the state and then waits `by` before it
+    /// answers, so that what it answers may be stale by then. Only
+    /// `ListActors` takes it so far.
+    pub fn delay_answer(&self, method: &str, by: Duration) {
+        self.lock().answer_delays.insert(method.to_owned(), by);
     }
 
     /// Every call of `method` waits `by` before it answers.
@@ -2065,14 +2075,24 @@ impl Service for Fake {
     ) -> Result<Response<ate::ListActorsResponse>, Status> {
         self.enter("ListActors", &request).await?;
         let r = request.get_ref();
-        let s = self.lock();
-        let all: Vec<ate::Actor> = s
-            .actors
-            .iter()
-            .filter(|((a, _), _)| r.atespace.is_empty() || *a == r.atespace)
-            .map(|(_, v)| v.clone())
-            .collect();
-        let (actors, next_page_token) = page(&all, &r.options, s.page_size);
+        let (actors, next_page_token, late) = {
+            let s = self.lock();
+            let all: Vec<ate::Actor> = s
+                .actors
+                .iter()
+                .filter(|((a, _), _)| r.atespace.is_empty() || *a == r.atespace)
+                .map(|(_, v)| v.clone())
+                .collect();
+            let (actors, next_page_token) = page(&all, &r.options, s.page_size);
+            (
+                actors,
+                next_page_token,
+                s.answer_delays.get("ListActors").copied(),
+            )
+        };
+        if let Some(late) = late {
+            tokio::time::sleep(late).await;
+        }
         Ok(Response::new(ate::ListActorsResponse {
             actors,
             next_page_token,
