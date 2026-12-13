@@ -2131,6 +2131,50 @@ async fn a_candidate_session_expires_after_ten_idle_minutes_and_a_serving_one_ke
     );
 }
 
+/// Finding 8 of the review of #312: a candidate session's 10 idle minutes
+/// hold whatever `expireAfter` says, a shorter one too (design 19.10).
+#[tokio::test]
+async fn a_candidate_session_keeps_its_ten_idle_minutes_when_expire_after_is_shorter() {
+    let file = quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.sessions.expire_after = every("1s");
+    });
+    let r = rig_with(file.clone()).await;
+    r.door.set_slack(Duration::ZERO);
+    // 10 minutes, here 2 s.
+    r.door.set_candidate_idle(Duration::from_secs(2));
+    r.fake
+        .set_time(std::time::SystemTime::now() - Duration::from_secs(3600));
+    let helpdesk = tenir_record::agent::Caller::parse("pod:support/helpdesk").unwrap();
+    let serving = r
+        .driver
+        .open_session(&file, &crate::testing::session(&helpdesk, "s").ask())
+        .await
+        .unwrap();
+    let candidate = r
+        .driver
+        .open_session(
+            &file,
+            &crate::testing::session(&crate::testing::scenario(), "p")
+                .on("v2")
+                .ask(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        r.door.sweep().await.expired,
+        [serving.actor.name().to_owned()],
+        "the serving session's expireAfter, 1 s"
+    );
+    assert!(r.fake.actor("growth", candidate.actor.name()).is_some());
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(
+        r.door.sweep().await.expired,
+        [candidate.actor.name().to_owned()]
+    );
+}
+
 /// A replica that starts with old sessions whose `update_time` never moved
 /// (finding 1 of the review of #312): Substrate's times say an hour without
 /// a change, and the replica deletes nothing before it has itself watched

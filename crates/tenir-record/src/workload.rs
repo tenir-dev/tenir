@@ -202,6 +202,24 @@ impl Run {
 /// `moveEveryone` are accepted and not acted on yet. A change of a placed
 /// agent's `callers`, its reach or its `atOnce` passes the gate and does not
 /// take effect: the placed ones stay in force.
+///
+/// What a caller sees. A request that comes while its session is being
+/// suspended waits for the suspend, up to 2 seconds, and is then let in, and
+/// the router resumes the session; past that, and while its session is being
+/// ended, it gets 503 with `Retry-After: 2`. An end cuts the session's
+/// requests in flight. A request still uploading its body after
+/// `answerWithin` (5 minutes without it) and 5 seconds is no longer counted
+/// in flight, so the session's next suspend can cut it. A crashed session
+/// is refused 503 with no `Retry-After`: a retry gets the same answer until
+/// its caller ends it. Candidate sessions do not count towards
+/// `sessions.max` and have a cap of their own, as many, and each is deleted
+/// after 10 minutes without a request, whatever `expireAfter` says. After a
+/// change of the leading session driver, an agent that runs `atOnce`
+/// sessions refuses to resume a suspended one, 503 with `Retry-After: 5`,
+/// for up to `answerWithin` and 5 seconds, since the new leader cannot yet
+/// know which running session is quiet; and no session is deleted before
+/// the new leader has itself seen it go without a request for
+/// `expireAfter`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Serve {

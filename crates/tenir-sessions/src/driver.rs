@@ -297,20 +297,9 @@ pub enum Ended {
 }
 
 /// How long a candidate session may go without a request before it is
-/// deleted, whatever `expireAfter` says (design 19.10): a scenario Job that
-/// died leaves nothing behind.
+/// deleted, whatever `expireAfter` says, shorter or longer (design 19.10):
+/// a scenario Job that died leaves nothing behind.
 pub const CANDIDATE_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-
-/// How long a candidate session of `agent` may go without a request: the
-/// shorter of [`CANDIDATE_IDLE`] and its `expireAfter`.
-pub fn candidate_expiry(agent: &DriverFile) -> tenir_record::values::Duration {
-    let expire = agent.settings.sessions.expire_after.clone();
-    if expire.seconds() <= CANDIDATE_IDLE.as_secs() {
-        expire
-    } else {
-        tenir_record::values::Duration::parse("10m").expect("a fixed duration")
-    }
-}
 
 /// What a suspend came to.
 #[derive(Debug, Clone, PartialEq)]
@@ -1592,7 +1581,7 @@ impl<L: Lease> Driver<L> {
             EndFor::Expired => format!(
                 "removed session {actor}: it had no request for {}, its {}",
                 if kind_of(&agent.agent, actor) == Some(Kind::Candidate) {
-                    candidate_expiry(agent).to_string()
+                    "10m".to_owned()
                 } else {
                     agent.settings.sessions.expire_after.to_string()
                 },

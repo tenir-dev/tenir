@@ -652,7 +652,8 @@ impl<L: Lease> Door<L> {
                 let expire = Duration::from_secs(file.settings.sessions.expire_after.seconds());
                 let limit = match kind {
                     Kind::Serving => expire,
-                    Kind::Candidate => (*lock(&self.inner.candidate_idle)).min(expire),
+                    // Whatever expireAfter says (design 19.10).
+                    Kind::Candidate => *lock(&self.inner.candidate_idle),
                 };
                 let Some(quiet) = quiet_for(&flight, &actor, &seen, term_age, now, wall) else {
                     continue;
