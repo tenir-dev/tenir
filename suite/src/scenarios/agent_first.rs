@@ -1065,7 +1065,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     ));
 
     // S22: the template as Substrate holds it, beside the one the driver sent.
-    let template = template_read_back(cluster, &api, trace).await?;
+    let template = template_read_back(cluster, &api, trace, &staged).await?;
 
     // caller-b, the same session name: an actor of its own.
     let note_b = "a note of caller-b in session s1";
@@ -1953,7 +1953,15 @@ async fn actors(
 /// The template the driver created, read back from Agent Substrate whole,
 /// and compared with the one the agent's file holds as the driver compares
 /// them. Gives the template's name.
-async fn template_read_back(cluster: &Cluster, api: &Api, trace: &Trace) -> anyhow::Result<String> {
+/// `staged` is the image Tenir staged and the draft names: the image of
+/// the template's container, as Substrate holds it, is that image by its
+/// digest.
+async fn template_read_back(
+    cluster: &Cluster,
+    api: &Api,
+    trace: &Trace,
+    staged: &str,
+) -> anyhow::Result<String> {
     let text = cluster.kubectl(&[
         "-n",
         RUNS,
@@ -2002,6 +2010,28 @@ async fn template_read_back(cluster: &Cluster, api: &Api, trace: &Trace) -> anyh
         "S22: Substrate holds another template than the driver sent: {differs:?}"
     );
     ensure!(all.len() == 1, "S22: growth has {} templates", all.len());
+    // The actor's own image: not only the placement's, which a template
+    // that named another image would leave as it is.
+    let images: Vec<&str> = held.containers.iter().map(|c| c.image.as_str()).collect();
+    let by_digest = |image: &str| {
+        image.split_once('@').map(|(name, digest)| {
+            let repository = match name.rsplit_once(':') {
+                Some((repository, tag)) if !tag.contains('/') => repository,
+                _ => name,
+            };
+            (repository.to_owned(), digest.to_owned())
+        })
+    };
+    trace.say(format!(
+        "S22: the template's container runs {}, the staged image is {staged}",
+        images.join(", ")
+    ));
+    ensure!(
+        images.len() == 1
+            && by_digest(images[0]).is_some()
+            && by_digest(images[0]) == by_digest(staged),
+        "S22: the template Substrate holds runs {images:?}, not the staged image {staged} by its digest"
+    );
     Ok(sent.name.clone())
 }
 
