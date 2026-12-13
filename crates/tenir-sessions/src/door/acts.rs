@@ -587,10 +587,10 @@ impl<L: Lease> Door<L> {
     /// wait that doubles at each failure ([`super::SUSPEND_BACKOFF_FIRST`]
     /// up to [`super::SUSPEND_BACKOFF_MOST`]).
     ///
-    /// A session's time without a request is the shortest of what this
-    /// server counted, the time since Agent Substrate last changed it (its
-    /// suspend: [`Seen::changed`]), and the time since this replica started
-    /// to act ([`quiet_for`]).
+    /// A session's time without a request is the time since its last
+    /// request here, or, for one whose requests this server did not see,
+    /// since Agent Substrate last changed it ([`Seen::changed`]); never
+    /// longer than this replica has acted ([`quiet_for`]).
     pub async fn sweep(&self) -> Swept {
         if !self.acting() || self.ensure_listed().await.is_err() {
             return Swept::default();
@@ -816,9 +816,13 @@ impl<L: Lease> Door<L> {
     }
 }
 
-/// How long `actor`, listed as `seen`, has had no request, for its expiry:
-/// the shortest of the time since its last request ended here, the time
-/// since Agent Substrate last changed it, and `term_age`, the time since
+/// How long `actor`, listed as `seen`, has had no request, for its expiry
+/// (design section 7: idle for `expireAfter` is no request for it). Where
+/// this server saw its last request, the time since that request started
+/// or ended here, whichever came last: so a session with `suspendAfter`
+/// 45 s and `expireAfter` 2 m goes about 2 minutes after its last request,
+/// not 2 minutes after its suspend. Where it did not, the time since Agent
+/// Substrate last changed it. Either way at most `term_age`, the time since
 /// this replica started to act. `None` before this replica acts.
 ///
 /// **The floor, `term_age`.** After a restart or a change of leader, this
@@ -847,16 +851,15 @@ fn quiet_for(
     wall: SystemTime,
 ) -> Option<Duration> {
     let term_age = term_age?;
-    let by_substrate = seen.changed.and_then(|t| wall.duration_since(t).ok());
     let by_memory = flight
         .actors
         .get(actor)
         .map(|(_, last)| now.saturating_duration_since(*last));
+    let by_substrate = || seen.changed.and_then(|t| wall.duration_since(t).ok());
     Some(
-        [by_substrate, by_memory]
-            .into_iter()
-            .flatten()
-            .fold(term_age, Duration::min),
+        by_memory
+            .or_else(by_substrate)
+            .map_or(term_age, |quiet| quiet.min(term_age)),
     )
 }
 

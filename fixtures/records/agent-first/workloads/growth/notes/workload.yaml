@@ -4,7 +4,7 @@
 # third account there, stranger, is not. Its sessions' settings are short,
 # for agent-sessions, which runs on the platform agent-first leaves: an idle
 # session is suspended after 45 s, at most 3 sessions exist, and one left
-# alone is deleted 2 minutes after its suspend.
+# alone is deleted 2 minutes after its last request.
 kind: Workload
 version: v1alpha1
 type: agent

@@ -27,12 +27,14 @@
 //! 3. `DELETE …/_tenir/session` ends the caller's session: 204, and the
 //!    actor is gone from Agent Substrate; the same name then opens a new,
 //!    empty session, an actor of another uid with no note.
-//! 4. That new session, left alone, is suspended and then deleted once it
-//!    has had no request for `expireAfter`: it is gone from Agent Substrate.
+//! 4. That new session, left alone, reads `SUSPENDED` and is then deleted
+//!    once it has had no request for `expireAfter`: it is gone from Agent
+//!    Substrate between 5 s before and 30 s after `expireAfter` from the
+//!    answer to its last request, by the scenario's clock.
 //!
-//! What it adds to the job: about 5 minutes, mostly waiting: up to
-//! `suspendAfter` and a pass for the idle suspend, and `suspendAfter`, a
-//! pass (30 s) and `expireAfter` for the expiry.
+//! What it adds to the job: about 4 minutes, mostly waiting: up to
+//! `suspendAfter` and a margin for the idle suspend, and `expireAfter` for
+//! the expiry.
 
 use std::time::{Duration, Instant};
 
@@ -415,6 +417,8 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         None,
         true,
     )?;
+    // The new life-1's last request: its expiry counts from here.
+    let last_request = Instant::now();
     ensure!(
         fresh.status == 200,
         "caller-a's read after the end: {} {}",
@@ -441,23 +445,47 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         again.name, again.uid
     ));
 
-    // 4. Expiry.
-    let left = Instant::now();
-    let took = wait_for(
+    // 4. Expiry: idle is no request (design section 7), so the new life-1
+    // goes about expireAfter after its last request, suspended first.
+    let early = Duration::from_secs(5);
+    let late = Duration::from_secs(30);
+    let suspended_at = std::cell::Cell::new(None::<Duration>);
+    wait_for(
         cluster,
         &api,
         trace,
         "the new life-1 has expired",
-        suspend_after + expire_after + Duration::from_secs(30) + margin + margin,
-        |now| !now.iter().any(|s| s.uid == again.uid),
+        (expire_after + late).saturating_sub(last_request.elapsed()),
+        |now| {
+            if suspended_at.get().is_none()
+                && now
+                    .iter()
+                    .any(|s| s.uid == again.uid && s.state == ate::ActorState::Suspended)
+            {
+                suspended_at.set(Some(last_request.elapsed()));
+            }
+            !now.iter().any(|s| s.uid == again.uid)
+        },
     )
     .await?;
+    let gone = last_request.elapsed();
+    let suspended_at = suspended_at
+        .get()
+        .context("the new life-1 went without reading SUSPENDED in Agent Substrate first")?;
     trace.say(format!(
-        "EXPIRY: the new life-1, left alone, is gone from Agent Substrate {:.0} s after its last request (suspendAfter {} s, then expireAfter {} s from its suspend, seen by a pass every 30 s)",
-        left.elapsed().as_secs_f64().max(took.as_secs_f64()),
-        suspend_after.as_secs(),
-        expire_after.as_secs()
+        "EXPIRY: the new life-1, left alone, read SUSPENDED {:.0} s and was gone from Agent Substrate {:.0} s after the answer to its last request, by this scenario's clock (the driver counts from that request's line in the door's log, a little earlier); expireAfter {} s, so between {} and {} s",
+        suspended_at.as_secs_f64(),
+        gone.as_secs_f64(),
+        expire_after.as_secs(),
+        expire_after.saturating_sub(early).as_secs(),
+        (expire_after + late).as_secs()
     ));
+    ensure!(
+        gone + early >= expire_after,
+        "the new life-1 was gone {:.0} s after its last request, before its expireAfter of {} s",
+        gone.as_secs_f64(),
+        expire_after.as_secs()
+    );
     trace.say(format!(
         "agent-sessions took {:.0} s",
         began.elapsed().as_secs_f64()

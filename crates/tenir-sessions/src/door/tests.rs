@@ -2094,6 +2094,29 @@ async fn a_session_idle_for_expire_after_is_deleted_and_its_name_opens_a_new_emp
     assert_eq!(r.fake.count("CreateActor"), 2);
 }
 
+/// Point 13 of the round on #312: idle is no request (design section 7),
+/// so where the server saw the last request, `expireAfter` counts from it,
+/// not from the suspend that came `suspendAfter` later.
+#[tokio::test]
+async fn expiry_counts_from_the_last_request_the_server_saw_not_from_the_suspend() {
+    let r = settled_rig(quick(|f| f.settings.sessions.expire_after = every("2s"))).await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    r.door.logged(&line(&id, 200));
+    let ended = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(actor.clone(), SuspendFor::Idle)]
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(r.door.sweep().await, Swept::default(), "1.6 s after it");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    // 2.2 s after the last request, 1.1 s after the suspend.
+    assert_eq!(r.door.sweep().await.expired, vec![actor.clone()]);
+    assert!(ended.elapsed() < Duration::from_millis(2900));
+    assert!(r.fake.actor("growth", &actor).is_none());
+}
+
 #[tokio::test]
 async fn a_candidate_session_expires_after_ten_idle_minutes_and_a_serving_one_keeps_expire_after() {
     // An answer limit of 1 s, so that the replica is settled.

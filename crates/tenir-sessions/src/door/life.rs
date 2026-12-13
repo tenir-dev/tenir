@@ -153,10 +153,15 @@ impl Life {
     pub fn suspended(&mut self, actor: &str) {
         self.backoff.remove(actor);
         self.running.remove(actor);
-        if let Some(seen) = self.listed.get_mut(actor) {
-            seen.state = ate::ActorState::Suspended;
-            seen.changed = Some(std::time::SystemTime::now());
-        }
+        // Known suspended from now, for its expiry, without waiting for the
+        // next pass's list.
+        let seen = self.listed.entry(actor.to_owned()).or_insert_with(|| Seen {
+            actor: actor.to_owned(),
+            state: ate::ActorState::Suspended,
+            changed: None,
+        });
+        seen.state = ate::ActorState::Suspended;
+        seen.changed = Some(std::time::SystemTime::now());
         self.gone.remove(actor);
         // A suspended session is no longer crashed, whatever a list said.
         self.crashed.remove(actor);
