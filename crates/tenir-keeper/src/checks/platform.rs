@@ -613,14 +613,16 @@ pub trait Probe {
     }
 }
 
-/// A Lease as the keeper reads it: who holds it, when the holder last
-/// renewed it, and how long it lasts without a renewal.
+/// A Lease as the keeper reads it: who holds it, what changes with each
+/// of its writes, and how long it lasts without a renewal. The holder's
+/// renewal time is not read: the keeper never compares the holder's clock
+/// with its own (design 19.9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseRead {
     /// Empty when the holder handed it back.
     pub holder: String,
-    /// Seconds since the Unix epoch.
-    pub renewed: Option<i64>,
+    /// Its `resourceVersion`, which every write changes, a renewal's too.
+    pub version: String,
     /// As the holder wrote it, in seconds.
     pub seconds: Option<i64>,
 }
@@ -708,6 +710,32 @@ pub struct PlatformChecks<P> {
     /// empties, which only makes the cause not known until the next failed
     /// pull is seen. A namespace's entries go with each read of it.
     pull_causes: std::sync::Mutex<BTreeMap<(String, String, String, String), String>>,
+    /// Each team's driver Lease as this keeper last read it, by team: its
+    /// version, when this keeper first read that version, on its own
+    /// monotonic clock, and whether it has seen the lease change. A cache
+    /// that a restart empties, which only makes the next look a first one.
+    leases: std::sync::Mutex<BTreeMap<String, LeaseLook>>,
+}
+
+/// What the keeper keeps of a team's driver Lease between looks.
+#[derive(Debug, Clone)]
+struct LeaseLook {
+    version: String,
+    since: std::time::Instant,
+    /// Whether this keeper has seen the lease written since its first look
+    /// at it: a first look alone proves nothing of a renewal.
+    renewed: bool,
+}
+
+/// What one look says of a team's driver Lease.
+enum Lease {
+    /// Renewed within its duration, as this keeper's own clock counts.
+    Fresh,
+    /// Unchanged for its duration or longer: its holder stopped renewing it.
+    Stale(Duration),
+    /// Not yet known: this keeper has not yet seen it written, and has not
+    /// yet seen it unchanged for its duration.
+    Unknown(Duration),
 }
 
 impl<P> PlatformChecks<P> {
@@ -717,6 +745,38 @@ impl<P> PlatformChecks<P> {
             attempts: 12,
             pause: Duration::from_secs(5),
             pull_causes: std::sync::Mutex::new(BTreeMap::new()),
+            leases: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Judges `read`, the team's driver Lease as read now, by what this
+    /// keeper saw of it before, and keeps what it saw. The lease is fresh
+    /// when it changed since the last look, or when this keeper has seen it
+    /// written before and has seen its current version for less than its
+    /// duration. No clock of the holder's is read.
+    fn judge(&self, team: &str, read: &LeaseRead, lasts: Duration) -> Lease {
+        let now = std::time::Instant::now();
+        let mut looks = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        let look = looks.entry(team.to_owned()).or_insert_with(|| LeaseLook {
+            version: read.version.clone(),
+            since: now,
+            renewed: false,
+        });
+        if look.version != read.version {
+            *look = LeaseLook {
+                version: read.version.clone(),
+                since: now,
+                renewed: true,
+            };
+            return Lease::Fresh;
+        }
+        let unchanged = now.duration_since(look.since);
+        if unchanged >= lasts {
+            Lease::Stale(unchanged)
+        } else if look.renewed {
+            Lease::Fresh
+        } else {
+            Lease::Unknown(unchanged)
         }
     }
 
@@ -896,8 +956,9 @@ impl<P: Probe + Sync> PlatformChecks<P> {
     /// Why a team's session driver has no replica that leads, or nothing
     /// when one does (design 11 and 19.9). A replica leads while it holds
     /// the driver's Lease and renews it, so the Lease must name a holder
-    /// and have been renewed within its duration, and the Deployment must
-    /// have a replica ready. The driver's own health service is the door's
+    /// that this keeper has seen renew it within its duration, by its own
+    /// monotonic clock ([`Self::judge`]), and the Deployment must have a
+    /// replica ready. The driver's own health service is the door's
     /// to ask: its port admits the door alone.
     pub(crate) async fn driver_down(&self, team: &Name) -> Option<String> {
         let namespace = render::runs_namespace(team);
@@ -920,29 +981,50 @@ impl<P: Probe + Sync> PlatformChecks<P> {
         }
         let name = render::session_driver::LEASE_NAME;
         let lease = format!("Lease {namespace}/{name}");
-        match self.probe.lease(&namespace, name).await {
-            Err(e) => Some(format!("{lease} could not be read: {e}")),
-            Ok(None) => Some(format!("{lease} does not exist")),
-            Ok(Some(read)) if read.holder.is_empty() => {
-                Some(format!("{lease} has no holder: no replica leads"))
-            }
-            Ok(Some(read)) => {
-                let lasts = read
-                    .seconds
+        // A first look proves nothing: the keeper looks again, a renewal
+        // apart, until it sees the lease written or unchanged for its
+        // duration, and at most `attempts` times. What is still not known
+        // then holds the step, and the next tick looks again.
+        let mut looks = 0;
+        loop {
+            let read = match self.probe.lease(&namespace, name).await {
+                Err(e) => return Some(format!("{lease} could not be read: {e}")),
+                Ok(None) => return Some(format!("{lease} does not exist")),
+                Ok(Some(read)) if read.holder.is_empty() => {
+                    return Some(format!("{lease} has no holder: no replica leads"));
+                }
+                Ok(Some(read)) => read,
+            };
+            let lasts = Duration::from_secs(
+                read.seconds
                     .filter(|s| *s > 0)
-                    .unwrap_or(render::session_driver::LEASE_SECONDS as i64);
-                let Some(renewed) = read.renewed else {
-                    return Some(format!("{lease} was never renewed by {}", read.holder));
-                };
-                let age = jiff::Timestamp::now().as_second() - renewed;
-                let renewed = jiff::Timestamp::from_second(renewed)
-                    .map_or_else(|_| renewed.to_string(), |t| t.to_string());
-                (age >= lasts).then(|| {
-                    format!(
-                        "{lease}, held by {}, was last renewed at {renewed}, {age} s ago, and lasts {lasts} s",
-                        read.holder
-                    )
-                })
+                    .and_then(|s| u64::try_from(s).ok())
+                    .unwrap_or(render::session_driver::LEASE_SECONDS),
+            );
+            match self.judge(team.as_str(), &read, lasts) {
+                Lease::Fresh => return None,
+                Lease::Stale(unchanged) => {
+                    return Some(format!(
+                        "{lease}, held by {}, has not changed in the {} s this keeper has seen it at version {}, and lasts {} s: its holder stopped renewing it",
+                        read.holder,
+                        unchanged.as_secs(),
+                        read.version,
+                        lasts.as_secs()
+                    ));
+                }
+                Lease::Unknown(unchanged) if looks >= self.attempts => {
+                    return Some(format!(
+                        "{lease}, held by {}, has not been seen renewed yet: this keeper has seen it at version {} for {} s of its {} s, and looks again",
+                        read.holder,
+                        read.version,
+                        unchanged.as_secs(),
+                        lasts.as_secs()
+                    ));
+                }
+                Lease::Unknown(_) => {
+                    looks += 1;
+                    tokio::time::sleep(self.pause).await;
+                }
             }
         }
     }

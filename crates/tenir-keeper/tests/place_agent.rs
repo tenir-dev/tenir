@@ -1420,15 +1420,18 @@ fn routes(record: &Snapshot) -> String {
 }
 
 impl tenir_keeper::checks::platform::Probe for Door {
-    /// Every team's session driver holds a lease it renews.
+    /// Every team's session driver holds a lease it renews: each read
+    /// finds it written again.
     async fn lease(
         &self,
         _: &str,
         _: &str,
     ) -> Result<Option<tenir_keeper::checks::platform::LeaseRead>, String> {
+        static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let version = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Some(tenir_keeper::checks::platform::LeaseRead {
             holder: "session-driver-0".into(),
-            renewed: Some(jiff::Timestamp::now().as_second()),
+            version: version.to_string(),
             seconds: Some(15),
         }))
     }

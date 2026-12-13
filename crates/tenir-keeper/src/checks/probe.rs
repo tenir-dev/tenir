@@ -873,7 +873,7 @@ impl Probe for KubeProbe {
                 let spec = l.spec.unwrap_or_default();
                 LeaseRead {
                     holder: spec.holder_identity.unwrap_or_default(),
-                    renewed: spec.renew_time.map(|t| t.0.as_second()),
+                    version: l.metadata.resource_version.unwrap_or_default(),
                     seconds: spec.lease_duration_seconds.map(i64::from),
                 }
             }))
