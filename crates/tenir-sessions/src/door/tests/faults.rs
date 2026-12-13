@@ -245,6 +245,10 @@ async fn a_new_leader_reverts_nothing_on_a_503_sent_in_its_first_quiet_time() {
         .unwrap();
     r.fake.request("growth", &one);
     r.fake.kill_process("growth", &one);
+    // Sent near the end of the term's quiet time, so that its line, which
+    // comes just after that time, is younger than the quiet time itself:
+    // only the new leader's rule explains it.
+    tokio::time::sleep_until(term + QUIET - Duration::from_millis(150)).await;
     let sent = tokio::time::Instant::now();
     assert!(sent < term + QUIET);
     tokio::time::sleep_until(term + QUIET + Duration::from_millis(50)).await;
