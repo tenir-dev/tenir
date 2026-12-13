@@ -11,8 +11,8 @@
 //! | A session has run for `saveEvery` | Suspends it synchronously at its first moment with no request in flight: when its last request's log line comes, or at a sweep | One resume, at the next request |
 //! | A session has had no request for `sessions.expireAfter` (a candidate session for 10 minutes) | Deletes it with its files, while Agent Substrate reads it suspended or crashed | A new, empty session if the caller comes back |
 //! | `DELETE …/_tenir/session` | Ends the caller's own session, whatever its state | 204; then a new, empty session under the same name |
-//! | A request needs a place to run and the agent runs `atOnce` sessions | Suspends the running session quiet longest with no request in flight, waits for the suspend, then lets the request in; one place for one session, however many of its requests come at once | The answer, later by the save; 503 with `Retry-After` when none can be suspended, or when the suspend outlasts [`super::WAIT_MOST`] (the place it frees is then held for the retry) |
-//! | A request for a session with a suspend under way | Waits for the suspend to end, up to [`super::WAIT_MOST`] from the question's arrival, then lets the request in, and the router resumes the session | Nothing at an idle suspend, one resume at a save; 503 with `Retry-After` past the wait |
+//! | A request needs a place to run and the agent runs `atOnce` sessions | Suspends the running session quiet longest with no request in flight, waits for the suspend, then lets the request in; one place for one session, however many of its requests come at once | The answer, later by the save; 503 with `Retry-After` when none can be suspended, or when the suspend outlasts [`super::WAIT_MOST`] (the place it frees is then held for the retry, [`super::HOLD_FOR`] at most) |
+//! | A request for a session with a suspend under way | Waits for the suspend to end, up to [`super::WAIT_MOST`] from the question's arrival, then lets the request in, and the router resumes the session; the session keeps its place through the suspend, for [`super::HOLD_FOR`] at most | Nothing at an idle suspend, one resume at a save; 503 with `Retry-After` past the wait |
 //! | A request for a session with an end under way | Lets nothing in | 503 with `Retry-After` |
 //! | A request for a session Agent Substrate reads crashed | Lets nothing in, and gives back its place | 503 with a fixed sentence: end the session |
 //!
@@ -63,6 +63,7 @@ use crate::leader::Lease;
 use crate::names::{Kind, agent_of};
 
 /// A suspend or an end marked under way for a session: the mark goes when
+/// it is released, under the lock that keeps what came of the work, or when
 /// this is dropped, whatever became of the work, a dropped future included.
 /// Never dropped with the server's lock held.
 pub(super) struct Marked<L> {
@@ -70,21 +71,57 @@ pub(super) struct Marked<L> {
     actor: String,
     /// The session whose place this suspend makes, if it makes one.
     room_for: Option<String>,
+    /// Whether the marks are gone already.
+    released: bool,
+}
+
+impl<L> Marked<L> {
+    /// Drops the marks, with the lock held: in the same step as what came
+    /// of the work is kept, so that no question finds the one without the
+    /// other. The questions that wait are told when this is dropped.
+    fn release(&mut self, flight: &mut Flight) {
+        if std::mem::replace(&mut self.released, true) {
+            return;
+        }
+        flight.life.busy.remove(&self.actor);
+        if let Some(waiting) = &self.room_for
+            && flight.life.making.get(waiting) == Some(&self.actor)
+        {
+            flight.life.making.remove(waiting);
+        }
+    }
 }
 
 impl<L> Drop for Marked<L> {
     fn drop(&mut self) {
-        {
-            let mut flight = lock(&self.door.inner.flight);
-            flight.life.busy.remove(&self.actor);
-            if let Some(waiting) = &self.room_for
-                && flight.life.making.get(waiting) == Some(&self.actor)
-            {
-                flight.life.making.remove(waiting);
-            }
+        if !self.released {
+            let inner = Arc::clone(&self.door.inner);
+            let mut flight = lock(&inner.flight);
+            self.release(&mut flight);
         }
         // The questions that wait for this suspend or end look again.
         self.door.inner.changed.notify_waiters();
+    }
+}
+
+/// A question counted as waiting for its session's suspend, under the lock
+/// that found the suspend under way, until this is dropped: its session
+/// keeps its place through the suspend. Never dropped with the server's
+/// lock held.
+pub(super) struct Waiting<L> {
+    door: Door<L>,
+    actor: String,
+}
+
+impl<L> Drop for Waiting<L> {
+    fn drop(&mut self) {
+        let mut flight = lock(&self.door.inner.flight);
+        if let Some(n) = flight.life.waiting.get_mut(&self.actor) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                flight.life.waiting.remove(&self.actor);
+            }
+        }
     }
 }
 
@@ -135,7 +172,23 @@ impl<L: Lease> Door<L> {
             door: self.clone(),
             actor: actor.to_owned(),
             room_for: None,
+            released: false,
         }
+    }
+
+    /// Counts a question for `actor` waiting for what holds its place, with
+    /// the lock held.
+    fn waiting(&self, flight: &mut Flight, actor: &str) -> Waiting<L> {
+        *flight.life.waiting.entry(actor.to_owned()).or_default() += 1;
+        Waiting {
+            door: self.clone(),
+            actor: actor.to_owned(),
+        }
+    }
+
+    /// How long a place freed by a suspend is held ([`super::HOLD_FOR`]).
+    fn hold(&self) -> Duration {
+        *lock(&self.inner.hold)
     }
 
     /// Marks `victim` being suspended to make room for `waiting`, with the
@@ -153,8 +206,14 @@ impl<L: Lease> Door<L> {
 
     /// Waits until nothing under way holds `actor`'s place
     /// ([`Door::waits`]), until `deadline` at most: then a refusal that asks
-    /// the caller to try again later.
-    async fn wait_turn(&self, actor: &str, deadline: Instant) -> Result<(), Refused> {
+    /// the caller to try again later. The question is counted waiting until
+    /// this returns (`_waiting`).
+    async fn wait_turn(
+        &self,
+        actor: &str,
+        deadline: Instant,
+        _waiting: Waiting<L>,
+    ) -> Result<(), Refused> {
         loop {
             let notified = self.inner.changed.notified();
             tokio::pin!(notified);
@@ -245,6 +304,7 @@ impl<L: Lease> Door<L> {
         if life.busy.contains_key(actor)
             || life.crashed.contains_key(actor)
             || life.backing_off(actor, now)
+            || life.held_for(actor, now, self.hold())
         {
             return None;
         }
@@ -296,14 +356,16 @@ impl<L: Lease> Door<L> {
     }
 
     /// The running session of `file`'s agent that has been quiet longest,
-    /// with no request in flight and nothing under way: the one that makes
-    /// room (design 6.4 step 3). None while this replica is not settled.
+    /// with no request in flight, nothing under way and no place held for
+    /// it: the one that makes room (design 6.4 step 3). None while this
+    /// replica is not settled.
     fn victim(&self, flight: &Flight, file: &DriverFile, now: Instant) -> Option<String> {
         if !self.settled(file, now) {
             return None;
         }
         let agent = file.agent.as_str();
         let life = &flight.life;
+        let hold = self.hold();
         life.running
             .iter()
             .filter(|(actor, _)| agent_of(actor).is_some_and(|(a, _)| a == agent))
@@ -311,6 +373,7 @@ impl<L: Lease> Door<L> {
                 !life.busy.contains_key(*actor)
                     && !life.crashed.contains_key(*actor)
                     && !life.backing_off(actor, now)
+                    && !life.held_for(actor, now, hold)
             })
             .filter_map(|(actor, run)| {
                 self.idle_since(flight, actor, run.seen)
@@ -362,21 +425,23 @@ impl<L: Lease> Door<L> {
         deadline: Instant,
     ) -> Result<(), Refused> {
         self.ensure_listed().await?;
+        let hold = self.hold();
         loop {
-            let place = {
-                let flight = lock(&self.inner.flight);
+            let waiting = {
+                let mut flight = lock(&self.inner.flight);
+                let now = Instant::now();
+                flight.life.give_up_held(now, hold);
                 match self.place_of(&flight, file, actor) {
-                    Place::Room if self.victim(&flight, file, Instant::now()).is_some() => {
-                        Place::Free
-                    }
-                    other => other,
+                    Place::No(refused) => return Err(refused),
+                    Place::Free => return Ok(()),
+                    Place::Room if self.victim(&flight, file, now).is_some() => return Ok(()),
+                    Place::Room => None,
+                    Place::Wait => Some(self.waiting(&mut flight, actor)),
                 }
             };
-            match place {
-                Place::No(refused) => return Err(refused),
-                Place::Free => return Ok(()),
-                Place::Wait => self.wait_turn(actor, deadline).await?,
-                Place::Room => return Err(self.at_once_refusal(file)),
+            match waiting {
+                Some(waiting) => self.wait_turn(actor, deadline, waiting).await?,
+                None => return Err(self.at_once_refusal(file)),
             }
         }
     }
@@ -424,24 +489,28 @@ impl<L: Lease> Door<L> {
         deadline: Instant,
     ) -> Result<(), Refused> {
         let limit = self.limit_of(file);
+        let hold = self.hold();
         let mut made_room = false;
         loop {
             self.ensure_listed().await?;
             let room = {
                 let mut flight = lock(&self.inner.flight);
                 let now = Instant::now();
+                flight.life.give_up_held(now, hold);
                 match self.place_of(&flight, file, actor) {
                     Place::No(refused) => return Err(refused),
                     Place::Free => {
                         if !flight.life.running.contains_key(actor) {
                             flight.life.resumed(actor, now);
                         }
+                        // It came back for a place held for it.
+                        flight.life.held.remove(actor);
                         if !request_id.is_empty() {
                             flight.start(request_id, actor, now, limit);
                         }
                         return Ok(());
                     }
-                    Place::Wait => None,
+                    Place::Wait => Some(Err(self.waiting(&mut flight, actor))),
                     Place::Room if made_room => {
                         return Err(Refused::fixed(
                             Sentence::Later,
@@ -451,18 +520,19 @@ impl<L: Lease> Door<L> {
                     Place::Room => match self.victim(&flight, file, now) {
                         Some(victim) => {
                             let marked = self.mark_room(&mut flight, &victim, actor);
-                            Some((victim, marked))
+                            Some(Ok((victim, marked)))
                         }
-                        None => {
-                            drop(flight);
-                            return Err(self.at_once_refusal(file));
-                        }
+                        None => None,
                     },
                 }
             };
-            let Some((victim, marked)) = room else {
-                self.wait_turn(actor, deadline).await?;
-                continue;
+            let (victim, marked) = match room {
+                Some(Ok(room)) => room,
+                Some(Err(waiting)) => {
+                    self.wait_turn(actor, deadline, waiting).await?;
+                    continue;
+                }
+                None => return Err(self.at_once_refusal(file)),
             };
             made_room = true;
             let door = self.clone();
@@ -504,16 +574,25 @@ impl<L: Lease> Door<L> {
         file: &DriverFile,
         actor: &str,
         why: SuspendFor,
-        marked: Marked<L>,
+        mut marked: Marked<L>,
     ) -> bool {
         let started = Instant::now();
         let done = self.driver().suspend(file, actor, why).await;
         let took = started.elapsed();
+        // What came of the suspend, the place it frees given, and the marks
+        // dropped, in one step: no question finds the place free between.
         let freed = match &done {
             Ok(Suspended::Done(_)) => {
                 let mut flight = lock(&self.inner.flight);
+                let now = Instant::now();
                 flight.life.suspended(actor);
-                self.hold_place(&mut flight, file, marked.room_for.as_deref());
+                if marked.room_for.is_none() && flight.life.waiting.contains_key(actor) {
+                    // Requests wait for this idle suspend or save: their
+                    // session keeps its place, and they see nothing.
+                    flight.life.hold(actor, now);
+                }
+                self.hold_place(&mut flight, file, marked.room_for.as_deref(), now);
+                marked.release(&mut flight);
                 drop(flight);
                 eprintln!(
                     "tenir session-driver: suspended session {actor} ({why:?}) in {} ms",
@@ -523,26 +602,30 @@ impl<L: Lease> Door<L> {
             }
             Ok(Suspended::Crashed { .. }) => {
                 let mut flight = lock(&self.inner.flight);
-                flight.life.crash(actor, Instant::now());
-                self.hold_place(&mut flight, file, marked.room_for.as_deref());
+                let now = Instant::now();
+                flight.life.crash(actor, now);
+                self.hold_place(&mut flight, file, marked.room_for.as_deref(), now);
+                marked.release(&mut flight);
                 drop(flight);
                 lock(&self.inner.known).sessions.remove(actor);
                 eprintln!("tenir session-driver: session {actor} is crashed ({why:?})");
                 true
             }
             Ok(Suspended::Later { state }) => {
-                lock(&self.inner.flight)
-                    .life
-                    .suspend_failed(actor, Instant::now());
+                let mut flight = lock(&self.inner.flight);
+                flight.life.suspend_failed(actor, Instant::now());
+                marked.release(&mut flight);
+                drop(flight);
                 eprintln!(
                     "tenir session-driver: session {actor} is {state}: its suspend ({why:?}) waits for a later look"
                 );
                 false
             }
             Err(e) => {
-                lock(&self.inner.flight)
-                    .life
-                    .suspend_failed(actor, Instant::now());
+                let mut flight = lock(&self.inner.flight);
+                flight.life.suspend_failed(actor, Instant::now());
+                marked.release(&mut flight);
+                drop(flight);
                 eprintln!("tenir session-driver: suspending session {actor} ({why:?}): {e}");
                 false
             }
@@ -553,12 +636,18 @@ impl<L: Lease> Door<L> {
 
     /// Gives the place a suspend freed to `waiting`, the session it was made
     /// for, with the lock held: it takes the place as a request let in
-    /// would, so that a question that stopped waiting for the suspend
-    /// ([`super::WAIT_MOST`]) finds it at its retry. A place held so and
-    /// never used goes as any other: a list that reads the session
-    /// suspended frees it, and so does the idle suspend after
-    /// `suspendAfter`, which finds the session suspended and calls nothing.
-    fn hold_place(&self, flight: &mut Flight, file: &DriverFile, waiting: Option<&str>) {
+    /// would, so that its question, or one that stopped waiting for the
+    /// suspend ([`super::WAIT_MOST`]) and retries, finds it. Until
+    /// [`super::HOLD_FOR`] has passed, the session is no victim and has no
+    /// idle suspend; then a place it did not come back for is given up with
+    /// no call, and a list that reads the session suspended frees it too.
+    fn hold_place(
+        &self,
+        flight: &mut Flight,
+        file: &DriverFile,
+        waiting: Option<&str>,
+        now: Instant,
+    ) {
         let Some(waiting) = waiting else {
             return;
         };
@@ -571,7 +660,7 @@ impl<L: Lease> Door<L> {
         {
             return;
         }
-        flight.life.resumed(waiting, Instant::now());
+        flight.life.hold(waiting, now);
     }
 
     /// One look at the sessions' life (design section 7): every running
@@ -609,6 +698,7 @@ impl<L: Lease> Door<L> {
                 return Swept::default();
             }
             flight.expire(now);
+            flight.life.give_up_held(now, self.hold());
             let running: Vec<String> = flight.life.running.keys().cloned().collect();
             for actor in running {
                 let Some(file) = self.file_of(&actor) else {

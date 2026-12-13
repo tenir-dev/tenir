@@ -2608,6 +2608,147 @@ async fn room_whose_suspend_outlasts_the_wait_is_503_and_the_retry_finds_the_pla
     assert_eq!(r.fake.count("SuspendActor"), suspends, "no other suspend");
 }
 
+/// Whether `decision` is the refusal for `atOnce`, which a retry cures:
+/// 503 with `Retry-After` of [`AT_ONCE_RETRY_AFTER_SECONDS`].
+fn is_at_once(decision: &Decision) -> bool {
+    matches!(decision, Decision::Refused(r)
+        if r.status == 503 && r.retry_after == Some(AT_ONCE_RETRY_AFTER_SECONDS))
+}
+
+/// Finding 1 of the second review of #312: the victim's own request waits
+/// through the suspend that makes room for another session. The place goes
+/// to the session it was made for, in one step with the suspend's end: that
+/// session gets in, and the victim's request is told to come back later as
+/// for any full agent, and no other suspend is asked.
+#[tokio::test]
+async fn the_victim_s_own_request_waiting_through_a_room_suspend_does_not_take_the_place() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 1;
+    }))
+    .await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    let (two, id) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    r.door.logged(&line(&id, 200));
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+    r.fake.delay("SuspendActor", Duration::from_millis(800));
+    let suspends = r.fake.count("SuspendActor");
+    // "one" makes room by suspending "two"; "two"'s own request comes
+    // during that suspend and waits for it.
+    let q_one = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let id_one = request_id(&q_one);
+    let door = r.door.clone();
+    let for_one = tokio::spawn(async move { door.decide(&q_one).await });
+    under_way(&r, "SuspendActor").await;
+    let door = r.door.clone();
+    let q_two = serving("x", Claims::Pod(LISTED_POD), Some("two"));
+    let for_two = tokio::spawn(async move { door.decide(&q_two).await });
+    let (for_one, for_two) = (for_one.await.unwrap(), for_two.await.unwrap());
+    assert_eq!(for_one, Decision::Allowed { actor: one.clone() });
+    assert!(is_at_once(&for_two), "{for_two:?}");
+    assert_eq!(
+        r.fake.count("SuspendActor"),
+        suspends + 1,
+        "no other suspend"
+    );
+    assert_eq!(state(&r, &two), ActorState::Suspended);
+    // Once "one"'s request ends, "two"'s retry makes its own room.
+    assert_eq!(r.fake.request("growth", &one).status, 200);
+    r.door.logged(&line(&id_one, 200));
+    let (again, _) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    assert_eq!(again, two);
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+}
+
+/// Finding 1 of the second review of #312: a request that waits through
+/// its own session's idle suspend gets in, though another session asked
+/// for a place as the suspend ended: the session keeps its place, and the
+/// caller sees nothing.
+#[tokio::test]
+async fn a_request_waiting_through_its_session_s_idle_suspend_keeps_the_place_from_another_session()
+{
+    let r = settled_rig(quick(|f| f.settings.at_once = 1)).await;
+    let (other, id) = let_in(&r, Claims::Pod(LISTED_POD), "other").await;
+    r.door.logged(&line(&id, 200));
+    let (s1, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    r.door.logged(&line(&id, 200));
+    assert_eq!(state(&r, &other), ActorState::Suspended);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    r.fake.delay("SuspendActor", Duration::from_millis(800));
+    // s1's request comes during its idle suspend and waits for it.
+    let door = r.door.clone();
+    let for_s1 = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        door.decide(&serving("x", Claims::Pod(LISTED_POD), Some("s1")))
+            .await
+    });
+    let swept = r.door.sweep().await;
+    assert_eq!(swept.suspended, [(s1.clone(), SuspendFor::Idle)]);
+    // "other" asks for a place the moment the suspend has ended, before
+    // s1's request has looked again.
+    let for_other = r
+        .door
+        .decide(&serving("x", Claims::Pod(LISTED_POD), Some("other")))
+        .await;
+    assert!(is_at_once(&for_other), "{for_other:?}");
+    assert_eq!(
+        for_s1.await.unwrap(),
+        Decision::Allowed { actor: s1.clone() }
+    );
+    assert_eq!(r.door.running(), std::slice::from_ref(&s1));
+    assert_eq!(state(&r, &other), ActorState::Suspended);
+}
+
+/// Finding 1 of the second review of #312: a place held for a session that
+/// never comes back for it is no victim while the session may still come
+/// back, and is given up after, with no call: a caller who never returns
+/// holds nothing.
+#[tokio::test]
+async fn a_held_place_nobody_comes_back_for_is_given_up() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 1;
+    }))
+    .await;
+    r.door.set_hold(Duration::from_millis(1500));
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    let (two, id) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    r.door.logged(&line(&id, 200));
+    // "one" makes room by suspending "two", slowly; its caller stops
+    // waiting and never comes back.
+    r.fake.delay("SuspendActor", Duration::from_millis(2600));
+    let (status, _, _) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+            .await,
+    );
+    assert_eq!(status, 503);
+    for _ in 0..200 {
+        if r.door.running() == std::slice::from_ref(&one) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(r.door.running(), std::slice::from_ref(&one), "held for one");
+    r.fake.delay("SuspendActor", Duration::ZERO);
+    let suspends = r.fake.count("SuspendActor");
+    // While the place is held, "one" is no victim.
+    let held = r
+        .door
+        .decide(&serving("x", Claims::Pod(LISTED_POD), Some("two")))
+        .await;
+    assert!(is_at_once(&held), "{held:?}");
+    assert_eq!(r.fake.count("SuspendActor"), suspends);
+    // After the hold, the place is free with no call.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    let (again, _) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    assert_eq!(again, two);
+    assert_eq!(r.fake.count("SuspendActor"), suspends, "no suspend of one");
+    assert_eq!(r.door.running(), std::slice::from_ref(&two));
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+}
+
 /// Findings 9 and 11 of the review of #312: a suspend that fails keeps the
 /// session's place, makes no room, and is not asked again before its
 /// backoff ([`SUSPEND_BACKOFF_FIRST`]); then it is.

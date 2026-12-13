@@ -253,6 +253,12 @@ pub const AT_ONCE_RETRY_AFTER_SECONDS: u64 = 5;
 /// under the door's 3-second deadline for the driver's answer
 /// (`DRIVER_ANSWER_TIMEOUT`), which leaves the rest of the answer a second.
 pub const WAIT_MOST: Duration = Duration::from_secs(2);
+/// How long a place a suspend frees is held for the session it was freed
+/// for, from the suspend's answer: the question's wait ([`WAIT_MOST`]), the
+/// `Retry-After` it is answered with ([`RETRY_AFTER_SECONDS`]) and a margin
+/// of two seconds. Until then the session is no victim and has no idle
+/// suspend; after, a place it did not come back for is given up.
+pub const HOLD_FOR: Duration = Duration::from_secs(WAIT_MOST.as_secs() + RETRY_AFTER_SECONDS + 2);
 /// How often the server looks at its sessions' life: idle suspends, saves
 /// and expiry ([`Door::sweep`]).
 pub const SWEEP_EVERY: Duration = Duration::from_secs(1);
@@ -694,6 +700,8 @@ struct Inner<L> {
     slack: Mutex<Duration>,
     /// [`crate::CANDIDATE_IDLE`], or less in a test.
     candidate_idle: Mutex<Duration>,
+    /// [`HOLD_FOR`], or less in a test.
+    hold: Mutex<Duration>,
     /// Woken each time a suspend or an end under way ends, for the
     /// questions that wait for one ([`WAIT_MOST`]).
     changed: tokio::sync::Notify,
@@ -847,6 +855,7 @@ impl<L: Lease> Door<L> {
             listing: tokio::sync::Mutex::new(()),
             slack: Mutex::new(LOG_SLACK),
             candidate_idle: Mutex::new(crate::driver::CANDIDATE_IDLE),
+            hold: Mutex::new(HOLD_FOR),
             changed: tokio::sync::Notify::new(),
             counters: Counters::default(),
             news: Mutex::new(None),
@@ -895,6 +904,12 @@ impl<L: Lease> Door<L> {
     #[cfg(test)]
     pub(crate) fn set_candidate_idle(&self, idle: Duration) {
         *lock(&self.inner.candidate_idle) = idle;
+    }
+
+    /// Another hold than [`HOLD_FOR`], for the tests that run in real time.
+    #[cfg(test)]
+    pub(crate) fn set_hold(&self, hold: Duration) {
+        *lock(&self.inner.hold) = hold;
     }
 
     fn driver(&self) -> &Driver<L> {

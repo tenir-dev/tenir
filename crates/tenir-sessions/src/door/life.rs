@@ -74,6 +74,17 @@ pub(super) struct Life {
     /// suspend makes it: one place for one session, however many of its
     /// requests come at once. Kept across terms, as `busy` is.
     pub making: HashMap<String, String>,
+    /// The places held for a session that has not come back for them yet,
+    /// each with the moment it was held, which is also its `Run::changed`:
+    /// the place a suspend made for it, or its own place kept through its
+    /// idle suspend or save for the requests that waited for it. Such a
+    /// session is no victim and has no idle suspend until it has had the
+    /// time to come back ([`super::HOLD_FOR`]); then the place is given up.
+    pub held: HashMap<String, Instant>,
+    /// How many questions wait now for each session's suspend: their
+    /// session keeps its place through the suspend. Kept across terms, as
+    /// `busy` is.
+    pub waiting: HashMap<String, usize>,
     /// What the last list said of each actor, for expiry.
     pub listed: HashMap<String, Seen>,
     /// The sessions this server ended or saw deleted, and when: a list read
@@ -94,6 +105,7 @@ impl Life {
             self.term = term;
             self.listed_at = None;
             self.running.clear();
+            self.held.clear();
             self.crashed.clear();
             self.listed.clear();
             self.gone.clear();
@@ -127,6 +139,42 @@ impl Life {
                 changed: now,
             },
         );
+    }
+
+    /// The server holds a place for `actor` at `now`: it takes it as a
+    /// request let in would, though Agent Substrate reads it suspended, and
+    /// keeps it until it comes back or the hold is given up
+    /// ([`Life::give_up_held`]).
+    pub fn hold(&mut self, actor: &str, now: Instant) {
+        self.resumed(actor, now);
+        self.held.insert(actor.to_owned(), now);
+    }
+
+    /// Whether a place is held for `actor` at `now`, less than `hold` ago,
+    /// and nothing changed its memory since.
+    pub fn held_for(&self, actor: &str, now: Instant, hold: std::time::Duration) -> bool {
+        self.held.get(actor).is_some_and(|at| {
+            self.running.get(actor).is_some_and(|r| r.changed == *at)
+                && now.saturating_duration_since(*at) < hold
+        })
+    }
+
+    /// Gives up every place held `hold` ago or longer that its session did
+    /// not come back for: the session is suspended, as Agent Substrate
+    /// reads it, so its place is free with no call. A hold whose session's
+    /// memory changed since is dropped and frees nothing.
+    pub fn give_up_held(&mut self, now: Instant, hold: std::time::Duration) {
+        let running = &mut self.running;
+        self.held.retain(|actor, at| {
+            if !running.get(actor).is_some_and(|r| r.changed == *at) {
+                return false;
+            }
+            if now.saturating_duration_since(*at) < hold {
+                return true;
+            }
+            running.remove(actor);
+            false
+        });
     }
 
     /// A suspend of `actor` failed, or found it between two states, at
