@@ -176,7 +176,11 @@
 //! When none can be suspended, the request is refused with 503 and
 //! `Retry-After`, from memory and before any call or lock of the driver's:
 //! a caller that sends new names to an agent that runs all it may
-//! queues nothing. A full `sessions.max` is refused as before.
+//! queues nothing. The session to suspend is reserved for the request
+//! before its session is found or opened, so of two new sessions that need
+//! the one place a suspend can free, the second is refused before an actor
+//! is opened for it, and leaves nothing that counts towards
+//! `sessions.max`. A full `sessions.max` is refused as before.
 //!
 //! # A session's life
 //!
@@ -1614,7 +1618,7 @@ impl<L: Lease> Door<L> {
         // What this server knows of the session's life, before any call: a
         // crashed session, one being suspended or ended, and an agent that
         // runs all it may with none to suspend are refused here.
-        self.before_find(&file, &actor, deadline).await?;
+        let reserved = self.before_find(&file, &actor, deadline).await?;
         let term = self.driver().leadership().term();
         if lock(&self.inner.known).holds(term, &actor) {
             bump(&self.inner.counters.from_memory);
@@ -1628,7 +1632,7 @@ impl<L: Lease> Door<L> {
             return Err(not_acting());
         }
         // A place to run, and the request counted in flight, in one step.
-        self.place(&file, &actor, question.request_id, deadline)
+        self.place(&file, &actor, question.request_id, deadline, reserved)
             .await?;
         Ok(actor)
     }

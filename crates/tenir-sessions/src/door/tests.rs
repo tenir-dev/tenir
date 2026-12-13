@@ -2749,6 +2749,74 @@ async fn a_request_past_at_once_suspends_the_quietest_idle_session_and_gets_in()
     assert_eq!(r.fake.suspend_modes(), [DurabilityMode::Synchronous]);
 }
 
+/// Two new sessions arrive at `atOnce`, with one session that can be
+/// suspended to make room. The first reserves that session before its find
+/// and its open; the second finds none to suspend and is refused before
+/// anything is opened for it: one actor is created, not two. Fails when
+/// the session to suspend is chosen only after the open: both open an
+/// actor, and the second is refused after its own was made.
+#[tokio::test]
+async fn of_two_new_sessions_for_one_place_the_second_is_refused_before_its_open() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 1;
+    }))
+    .await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    let made = r.fake.count("CreateActor");
+    r.fake.delay("CreateActor", Duration::from_millis(300));
+    let a = serving("x", Claims::Pod(LISTED_POD), Some("a"));
+    let b = serving("x", Claims::Pod(LISTED_POD), Some("b"));
+    // "a" is asked first, "b" while "a" is still being opened.
+    let (for_a, for_b) = tokio::join!(r.door.decide(&a), r.door.decide(&b));
+    assert!(
+        matches!(for_a, Decision::Allowed { .. }),
+        "{for_a:?} {for_b:?}"
+    );
+    assert!(is_at_once(&for_b), "{for_b:?}");
+    assert_eq!(
+        r.fake.count("CreateActor"),
+        made + 1,
+        "one actor, not one for the refused session too"
+    );
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+}
+
+/// The session reserved to make room for a new session whose open then
+/// fails is given back: while the find runs, it is no one else's to
+/// suspend, and another new session is refused; once the open has failed,
+/// the other's retry makes its room with it.
+#[tokio::test]
+async fn a_session_reserved_for_an_open_that_fails_is_given_back() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 1;
+    }))
+    .await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.delay("GetActor", Duration::from_millis(300));
+    r.fake
+        .fail("CreateActor", Code::Internal, "the open fails", 1);
+    let door = r.door.clone();
+    let a = serving("x", Claims::Pod(LISTED_POD), Some("a"));
+    let for_a = tokio::spawn(async move { door.decide(&a).await });
+    under_way(&r, "GetActor").await;
+    let for_b = r
+        .door
+        .decide(&serving("x", Claims::Pod(LISTED_POD), Some("b")))
+        .await;
+    assert!(is_at_once(&for_b), "one is reserved for a: {for_b:?}");
+    let for_a = for_a.await.unwrap();
+    assert!(matches!(for_a, Decision::Refused(_)), "{for_a:?}");
+    assert_eq!(r.door.running(), std::slice::from_ref(&one), "given back");
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+    r.fake.delay("GetActor", Duration::ZERO);
+    let (_b, _) = let_in(&r, Claims::Pod(LISTED_POD), "b").await;
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+}
+
 /// Run 49049056310 of the suite: the door's access log sends its lines in
 /// batches, a second apart by default and from each door pod on its own
 /// timer, so a line comes up to a second after its answer, and the lines of
