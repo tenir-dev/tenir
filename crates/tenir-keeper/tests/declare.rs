@@ -1427,3 +1427,50 @@ async fn a_hold_is_said_once_for_each_head_and_reason() {
         "{held:#?}"
     );
 }
+
+/// The card's line about one architecture is printed when it is true: the
+/// image was staged, or the draft names the inspected manifest; an image
+/// declared by an index digest and not staged keeps the whole index (second
+/// review, finding 5).
+#[tokio::test]
+async fn the_card_says_one_architecture_only_when_that_is_what_the_draft_names() {
+    let charter = charter(&host(&TempDir::new().unwrap())).await;
+    let index = format!("sha256:{}", "7".repeat(64));
+    let line = "for linux/arm64 alone";
+    let card_for = |image: &str, staged: bool| {
+        let declared: tenir_record::workload::Workload = tenir_record::parse::from_yaml(&format!(
+            "kind: Workload\nversion: v1alpha1\ntype: agent\nteam: growth\nimage: {image}\n"
+        ))
+        .unwrap();
+        let mut found = staged_found("ghcr.io/acme/helper:1.0");
+        if !staged {
+            found.staged = None;
+        }
+        let agent = tenir_keeper::draft::complete_agent(&declared, &found, &charter, &[]);
+        let workload = tenir_record::values::WorkloadRef::parse("growth/helper").unwrap();
+        let drafted = tenir_githost::drafted::Draft {
+            on: tenir_githost::Revision("0".repeat(40)),
+            files: Default::default(),
+        };
+        tenir_keeper::draft::agent_card(
+            &tenir_keeper::draft::Card {
+                workload: &workload,
+                completed: &agent.completed,
+                found: &found,
+                charter: &charter,
+                needs_ops: &[],
+                scenarios: &[],
+                words: None,
+                drafted: &drafted,
+            },
+            &agent,
+            &declared,
+        )
+    };
+    let by_tag = card_for("ghcr.io/acme/helper:1.0", true);
+    assert!(by_tag.contains(line), "{by_tag}");
+    let by_index = card_for(&format!("ghcr.io/acme/helper@{index}"), false);
+    assert!(!by_index.contains(line), "{by_index}");
+    let by_manifest = card_for(&format!("ghcr.io/acme/helper@{STAGED_DIGEST}"), false);
+    assert!(by_manifest.contains(line), "{by_manifest}");
+}

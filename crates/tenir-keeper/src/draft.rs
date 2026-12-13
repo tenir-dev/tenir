@@ -792,8 +792,15 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
     };
     let _ = writeln!(out, "Staged:          {staged}");
     // One architecture's image is staged, not the index: a node of another
-    // cannot run it.
-    if let Some(i) = &card.found.inspection {
+    // cannot run it. Said when it is true: the image was staged, or the
+    // draft names the inspected manifest. An image declared by an index
+    // digest and not staged keeps the whole index.
+    if let Some(i) = card
+        .found
+        .inspection
+        .as_ref()
+        .filter(|i| card.found.staged.is_some() || w.image.digest() == Some(i.digest.as_str()))
+    {
         let _ = writeln!(
             out,
             "                 for {}/{} alone: nodes of another architecture cannot run it",
