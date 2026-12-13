@@ -358,6 +358,12 @@ where
             // The change may have merged, or been closed, since the keeper
             // read it: say nothing on it then, as it is not closed by Tenir.
             if self.host.change(&change.change).await?.state != State::Open {
+                // The tick's list of open changes must not show it as open.
+                // self.forget_open();
+                eprintln!(
+                    "tenir keeper: #{}, {}, was merged or closed by someone else: nothing to close",
+                    change.change.number, change.title
+                );
                 return Ok(());
             }
             self.host.comment(&change.change, &body).await?;
