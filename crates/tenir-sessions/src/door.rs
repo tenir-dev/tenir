@@ -154,11 +154,15 @@
 //! Substrate once for every request it sends with a new session name, an
 //! agent at `sessions.max` or `atOnce` included (each then ends in 429 or
 //! 503). The sessions it can make are bounded by `atOnce` (S44). That is bounded
-//! by the caller's own request rate; the finds and opens it starts are
-//! bounded by the sessions' count and the client's requests in flight to
-//! Substrate, one at a time for one session name. Envoy gives up a question
-//! after its 3 s; the find goes on, so the name's next request finds it
-//! done.
+//! by the caller's own request rate. The finds and opens it starts run one
+//! at a time for one session name, under that name's lock. A question takes
+//! the lock in its own handler and starts a task only once it holds it, so
+//! the tasks that outlive their questions are at most one for each name,
+//! and never more than the questions that started them
+//! ([`Door::detached`]); a question waiting for the lock is the handler's
+//! own wait, bounded by the requests the door has in flight, and goes with
+//! the handler. Envoy gives up a question after its 3 s; the find goes on,
+//! so the name's next request finds it done, or waits for it.
 //!
 //! # `atOnce` at run time
 //!
@@ -210,7 +214,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -407,6 +411,66 @@ struct Counters {
 
 fn bump(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// One question's part in a session's lock ([`Door::find_or_open`]): its
+/// share of the lock while it waits, the lock once it holds it, and, once
+/// detached, the task that outlives the question. Dropped, it lets the lock
+/// go and takes the session's entry out of the map when nobody else holds
+/// or waits for it.
+struct Opening<L> {
+    door: Door<L>,
+    actor: String,
+    gate: Option<Arc<tokio::sync::Mutex<()>>>,
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+    detached: bool,
+}
+
+impl<L> Opening<L> {
+    fn of(door: &Door<L>, actor: &str) -> Self {
+        let gate = lock(&door.inner.opening)
+            .entry(actor.to_owned())
+            .or_default()
+            .clone();
+        Self {
+            door: door.clone(),
+            actor: actor.to_owned(),
+            gate: Some(gate),
+            held: None,
+            detached: false,
+        }
+    }
+
+    /// Waits for the session's lock, and holds it.
+    async fn wait(&mut self) {
+        if let Some(gate) = &self.gate {
+            self.held = Some(gate.clone().lock_owned().await);
+        }
+    }
+
+    /// Counted from now on as a task that may outlive its question.
+    fn detach(&mut self) {
+        self.detached = true;
+        self.door.inner.detached.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl<L> Drop for Opening<L> {
+    fn drop(&mut self) {
+        if self.detached {
+            self.door.inner.detached.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.held.take();
+        self.gate.take();
+        // The map's is then the one clone left.
+        let mut opening = lock(&self.door.inner.opening);
+        if opening
+            .get(&self.actor)
+            .is_some_and(|g| Arc::strong_count(g) == 1)
+        {
+            opening.remove(&self.actor);
+        }
+    }
 }
 
 /// The sessions this server found whole, in one term of the lease.
@@ -786,6 +850,9 @@ struct Inner<L> {
     known: Mutex<Known>,
     /// One lock for each session being opened, by actor.
     opening: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The finds and opens running as tasks: at most one for each name in
+    /// `opening`.
+    detached: AtomicUsize,
     flight: Mutex<Flight>,
     /// Held while the team's actors are listed for a term that has no list
     /// yet, so that the first questions of a term make one list.
@@ -945,6 +1012,7 @@ impl<L: Lease> Door<L> {
             agents,
             known: Mutex::new(Known::default()),
             opening: Mutex::new(HashMap::new()),
+            detached: AtomicUsize::new(0),
             flight: Mutex::new(Flight::default()),
             listing: tokio::sync::Mutex::new(()),
             slack: Mutex::new(LOG_SLACK),
@@ -1081,6 +1149,12 @@ impl<L: Lease> Door<L> {
     /// their opens end.
     pub fn opening(&self) -> usize {
         lock(&self.inner.opening).len()
+    }
+
+    /// How many finds and opens run now as tasks, each of which may outlive
+    /// the question that started it: at most one for each session's name.
+    pub fn detached(&self) -> usize {
+        self.inner.detached.load(Ordering::Relaxed)
     }
 
     /// Whether this server answers `actor` from memory now.
@@ -1267,14 +1341,19 @@ impl<L: Lease> Door<L> {
     }
 
     /// Finds the session `actor`, and opens it when it is not there, as one
-    /// task of its own, one at a time for one session (S47 d). Envoy giving up
-    /// on the question drops the handler's wait and not the task: the reads
+    /// task of its own, one at a time for one session (S47 d). The question
+    /// takes the session's lock itself, looks again whether the session is
+    /// known, and only then starts the task, with the lock moved into it. A
+    /// question that waits for the lock waits in its own handler, and goes
+    /// with it when Envoy gives up. Envoy giving up on the question that
+    /// started the task drops the handler's wait and not the task: the reads
     /// of the find, `GetActor` and `GetActorEgressPolicy`, and the open after
     /// them go on, and the session is kept as found when they end. So a
-    /// caller's retry finds the session in memory, or waits on the same
-    /// task's lock while the work is under way and then finds it there,
-    /// however slow Agent Substrate is: no retry starts the find again from
-    /// nothing while one runs.
+    /// caller's retry finds the session in memory, or waits on the task's
+    /// lock while the work is under way and then finds it there, however
+    /// slow Agent Substrate is: no retry starts the find again from nothing
+    /// while one runs, and at most one task outlives its question for one
+    /// session's name ([`Door::detached`]).
     ///
     /// What holds the bounds is where it was: `sessions.max` is checked by
     /// the open under the agent's lock, a full agent is refused from memory
@@ -1290,10 +1369,14 @@ impl<L: Lease> Door<L> {
         actor: &str,
         term: u64,
     ) -> Result<(), Refused> {
-        let gate = lock(&self.inner.opening)
-            .entry(actor.to_owned())
-            .or_default()
-            .clone();
+        let mut opening = Opening::of(self, actor);
+        // While it waits here, the question has started nothing: dropped by
+        // Envoy, it leaves nothing behind.
+        opening.wait().await;
+        if lock(&self.inner.known).holds(term, actor) {
+            return Ok(());
+        }
+        opening.detach();
         let door = self.clone();
         let file = file.clone();
         let caller = caller.clone();
@@ -1302,30 +1385,14 @@ impl<L: Lease> Door<L> {
         let tenant = ask.tenant.map(str::to_owned);
         let actor = actor.to_owned();
         let task = tokio::spawn(async move {
-            let done = {
-                let _held = gate.lock().await;
-                if lock(&door.inner.known).holds(term, &actor) {
-                    Ok(())
-                } else {
-                    let ask = Ask {
-                        caller: &caller,
-                        route: &route,
-                        session: session.as_deref(),
-                        tenant: tenant.as_deref(),
-                    };
-                    door.find_else_open(&file, &ask, &actor, term).await
-                }
+            let ask = Ask {
+                caller: &caller,
+                route: &route,
+                session: session.as_deref(),
+                tenant: tenant.as_deref(),
             };
-            // The lock goes once nobody else holds or waits for it: the
-            // map's is then the one clone left.
-            drop(gate);
-            let mut opening = lock(&door.inner.opening);
-            if opening
-                .get(&actor)
-                .is_some_and(|g| Arc::strong_count(g) == 1)
-            {
-                opening.remove(&actor);
-            }
+            let done = door.find_else_open(&file, &ask, &actor, term).await;
+            drop(opening);
             done
         });
         match task.await {

@@ -685,6 +685,65 @@ async fn retries_that_envoy_gives_up_on_do_not_start_the_find_again() {
     assert_eq!(target(&retry), Some(format!("growth/{actor}")));
 }
 
+/// Review of #317, finding 1: while Agent Substrate does not answer, the
+/// questions Envoy gives up on leave at most one task for each session's
+/// name, whatever their number; the ones that waited go with their
+/// questions, and nothing is left once Substrate answers.
+#[tokio::test]
+async fn questions_while_substrate_does_not_answer_leave_one_task_for_each_name() {
+    let r = rig().await;
+    r.fake.delay("GetActor", Duration::from_secs(3));
+    let channel = r.channel().await;
+    let given_up = |names: Vec<String>| {
+        let channel = channel.clone();
+        async move {
+            let asks = names.into_iter().map(|name| {
+                let mut client = AuthorizationClient::new(channel.clone());
+                async move {
+                    let mut asked = tonic::Request::new(serving(
+                        "whoami",
+                        Claims::Pod(LISTED_POD),
+                        Some(&name),
+                    ));
+                    asked.set_timeout(Duration::from_millis(100));
+                    client.check(asked).await
+                }
+            });
+            for answer in futures::future::join_all(asks).await {
+                assert!(answer.is_err(), "{answer:?}");
+            }
+        }
+    };
+    // Forty questions for one name, in two waves: one task.
+    for _ in 0..2 {
+        given_up(vec!["stuck".to_owned(); 20]).await;
+    }
+    assert_eq!(r.door.detached(), 1, "one task for one name");
+    assert_eq!(r.door.opening(), 1);
+    assert_eq!(r.fake.count("GetActor"), 1, "one find");
+    // Five names, four questions each: one task for each name, the first
+    // one's included, and fewer than the questions.
+    let names: Vec<String> = (0..5)
+        .flat_map(|n| std::iter::repeat_n(format!("name-{n}"), 4))
+        .collect();
+    let asked = names.len();
+    given_up(names).await;
+    assert_eq!(r.door.detached(), 6, "one task for each name");
+    assert!(r.door.detached() < asked);
+    assert_eq!(r.door.opening(), 6);
+    // Once Substrate answers, each task ends and leaves nothing.
+    r.fake.delay("GetActor", Duration::ZERO);
+    for _ in 0..200 {
+        if r.door.detached() == 0 && r.door.opening() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(r.door.detached(), 0);
+    assert_eq!(r.door.opening(), 0, "a question that waited left its lock");
+    assert_eq!(r.fake.count("CreateActor"), 6);
+}
+
 /// Agents of which the driver serves none: each is "not read yet" or gone,
 /// as the test sets it.
 struct Unserved(Missing);
