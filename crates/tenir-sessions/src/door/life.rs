@@ -1,0 +1,315 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the door's server knows of each session's life (design section 7):
+//! which sessions run, which Agent Substrate reads crashed, which have a
+//! suspend or an end under way, and what the last pass listed. It lives
+//! beside the requests in flight, under the same lock ([`super::Flight`]), so
+//! that the check "no request in flight, so suspend" and the check "no
+//! suspend under way, so let the request in" are one step each and never
+//! interleave: a suspend never starts while a request it would cut is
+//! counted, and no request is let in while a suspend of its session is under
+//! way.
+//!
+//! **Running.** A session runs, as the server reckons it, from the moment it
+//! lets a request in for it (the router resumes it) or a pass lists it
+//! `RUNNING` or `RESUMING`, until the server suspends or ends it, or a list
+//! read after the server's last word on it no longer says so. A new term of
+//! the lease forgets it all: the other replica may have acted meanwhile, so
+//! the first question of a term lists the team's actors before it gives a
+//! place to run ([`super::Door`]'s `relist`).
+//!
+//! The server's memory wins over a list read before its last change of a
+//! session, as with the sessions it found whole ([`super::Known`]): a list
+//! that was read before a request resumed a session still says
+//! `SUSPENDED`.
+
+use std::collections::HashMap;
+
+use tenir_substrate::control::ate;
+use tokio::time::Instant;
+
+use crate::driver::Seen;
+use crate::names::agent_of;
+
+/// A session the server takes to be running.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Run {
+    /// Since when it runs, as far as the server can tell: when it let a
+    /// request resume it, or, for a session first seen running in a list,
+    /// the earlier of that list's time and when Agent Substrate last changed
+    /// the actor. A save comes `saveEvery` after it; an earlier time only
+    /// makes a save come sooner.
+    pub since: Instant,
+    /// When the server first took it to be running: its idle time counts
+    /// from no earlier (design section 7, the driver's restart: every
+    /// running session counts as having had a request just now).
+    pub seen: Instant,
+    /// When the server's memory of it last changed.
+    pub changed: Instant,
+}
+
+/// What is under way for a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Busy {
+    Suspending,
+    Ending,
+}
+
+/// The sessions' life, as the server knows it, in one term of the lease.
+#[derive(Debug, Default)]
+pub(super) struct Life {
+    /// The term the memory below holds for.
+    pub term: u64,
+    /// When the last list applied in this term was read: `None` until one is.
+    pub listed_at: Option<Instant>,
+    pub running: HashMap<String, Run>,
+    /// The sessions Agent Substrate reads crashed, and when the server
+    /// learned it.
+    pub crashed: HashMap<String, Instant>,
+    /// The suspends and ends under way. Kept across terms: each ends with
+    /// the task that marked it.
+    pub busy: HashMap<String, Busy>,
+    /// The sessions a place is being made for, each with the session whose
+    /// suspend makes it: one place for one session, however many of its
+    /// requests come at once. Kept across terms, as `busy` is.
+    pub making: HashMap<String, String>,
+    /// The places held for a session that has not come back for them yet,
+    /// each with the moment it was held, which is also its `Run::changed`:
+    /// the place a suspend made for it, or its own place kept through its
+    /// idle suspend or save for the requests that waited for it. Such a
+    /// session is no victim and has no idle suspend until it has had the
+    /// time to come back ([`super::HOLD_FOR`]); then the place is given up.
+    pub held: HashMap<String, Instant>,
+    /// How many questions wait now for each session's suspend: their
+    /// session keeps its place through the suspend. Kept across terms, as
+    /// `busy` is.
+    pub waiting: HashMap<String, usize>,
+    /// What the last list said of each actor, for expiry.
+    pub listed: HashMap<String, Seen>,
+    /// The sessions this server ended or saw deleted, and when: a list read
+    /// before that does not bring them back.
+    pub gone: HashMap<String, Instant>,
+    /// The sessions whose last suspend failed or found them between two
+    /// states: no suspend is asked of them before the time kept, and the
+    /// wait doubles at each failure ([`super::SUSPEND_BACKOFF_FIRST`],
+    /// [`super::SUSPEND_BACKOFF_MOST`]).
+    pub backoff: HashMap<String, (Instant, std::time::Duration)>,
+}
+
+impl Life {
+    /// The memory of `term`: that of an older term is dropped, the suspends
+    /// and ends under way excepted.
+    pub fn of(&mut self, term: u64) -> &mut Self {
+        if self.term != term {
+            self.term = term;
+            self.listed_at = None;
+            self.running.clear();
+            self.held.clear();
+            self.crashed.clear();
+            self.listed.clear();
+            self.gone.clear();
+            self.backoff.clear();
+        }
+        self
+    }
+
+    /// Whether a list of this term has been applied.
+    pub fn knows(&self, term: u64) -> bool {
+        self.term == term && self.listed_at.is_some()
+    }
+
+    /// How many sessions of `agent` run, serving and candidate together.
+    pub fn running_of(&self, agent: &str) -> usize {
+        self.running
+            .keys()
+            .filter(|actor| agent_of(actor).is_some_and(|(a, _)| a == agent))
+            .count()
+    }
+
+    /// The server lets a request resume `actor`.
+    pub fn resumed(&mut self, actor: &str, now: Instant) {
+        self.crashed.remove(actor);
+        self.gone.remove(actor);
+        self.running.insert(
+            actor.to_owned(),
+            Run {
+                since: now,
+                seen: now,
+                changed: now,
+            },
+        );
+    }
+
+    /// The server holds a place for `actor` at `now`: it takes it as a
+    /// request let in would, though Agent Substrate reads it suspended, and
+    /// keeps it until it comes back or the hold is given up
+    /// ([`Life::give_up_held`]).
+    pub fn hold(&mut self, actor: &str, now: Instant) {
+        self.resumed(actor, now);
+        self.held.insert(actor.to_owned(), now);
+    }
+
+    /// Whether a place is held for `actor` at `now`, less than `hold` ago,
+    /// and nothing changed its memory since.
+    pub fn held_for(&self, actor: &str, now: Instant, hold: std::time::Duration) -> bool {
+        self.held.get(actor).is_some_and(|at| {
+            self.running.get(actor).is_some_and(|r| r.changed == *at)
+                && now.saturating_duration_since(*at) < hold
+        })
+    }
+
+    /// Gives up every place held `hold` ago or longer that its session did
+    /// not come back for: the session is suspended, as Agent Substrate
+    /// reads it, so its place is free with no call. A hold whose session's
+    /// memory changed since is dropped and frees nothing.
+    pub fn give_up_held(&mut self, now: Instant, hold: std::time::Duration) {
+        let running = &mut self.running;
+        self.held.retain(|actor, at| {
+            if !running.get(actor).is_some_and(|r| r.changed == *at) {
+                return false;
+            }
+            if now.saturating_duration_since(*at) < hold {
+                return true;
+            }
+            running.remove(actor);
+            false
+        });
+    }
+
+    /// A suspend of `actor` failed, or found it between two states, at
+    /// `now`: the next waits longer than the last.
+    pub fn suspend_failed(&mut self, actor: &str, now: Instant) {
+        let wait = self
+            .backoff
+            .get(actor)
+            .map_or(super::SUSPEND_BACKOFF_FIRST, |(_, last)| {
+                (*last * 2).min(super::SUSPEND_BACKOFF_MOST)
+            });
+        self.backoff.insert(actor.to_owned(), (now + wait, wait));
+    }
+
+    /// Whether a suspend of `actor` waits at `now` for an earlier one that
+    /// failed.
+    pub fn backing_off(&self, actor: &str, now: Instant) -> bool {
+        self.backoff
+            .get(actor)
+            .is_some_and(|(until, _)| *until > now)
+    }
+
+    /// The server suspended `actor`, or found it suspended.
+    pub fn suspended(&mut self, actor: &str) {
+        self.backoff.remove(actor);
+        self.running.remove(actor);
+        // Known suspended from now, for its expiry, without waiting for the
+        // next pass's list.
+        let seen = self.listed.entry(actor.to_owned()).or_insert_with(|| Seen {
+            actor: actor.to_owned(),
+            state: ate::ActorState::Suspended,
+            changed: None,
+        });
+        seen.state = ate::ActorState::Suspended;
+        seen.changed = Some(std::time::SystemTime::now());
+        self.gone.remove(actor);
+        // A suspended session is no longer crashed, whatever a list said.
+        self.crashed.remove(actor);
+    }
+
+    /// Agent Substrate reads `actor` crashed: it runs no more, and holds no
+    /// place of `atOnce` (design 6.4).
+    pub fn crash(&mut self, actor: &str, now: Instant) {
+        self.backoff.remove(actor);
+        self.running.remove(actor);
+        self.crashed.insert(actor.to_owned(), now);
+    }
+
+    /// `actor` was ended or deleted.
+    pub fn ended(&mut self, actor: &str, now: Instant) {
+        self.backoff.remove(actor);
+        self.running.remove(actor);
+        self.crashed.remove(actor);
+        self.listed.remove(actor);
+        self.gone.insert(actor.to_owned(), now);
+    }
+
+    /// A pass of `term` listed `seen`, after `since`: what changed since the
+    /// server's last word on a session is taken from it. A session with a
+    /// request in flight (`in_flight`) stays running whatever the list says:
+    /// the list may have been read between the moment the server let the
+    /// request in and the router's resume.
+    pub fn listed(
+        &mut self,
+        term: u64,
+        since: Instant,
+        seen: &[Seen],
+        in_flight: impl Fn(&str) -> bool,
+    ) {
+        if term < self.term {
+            return;
+        }
+        let life = self.of(term);
+        let now = Instant::now();
+        let wall = std::time::SystemTime::now();
+        let older = |changed: Instant| changed < since;
+        let mut listed = HashMap::with_capacity(seen.len());
+        for s in seen {
+            if agent_of(&s.actor).is_none() {
+                continue;
+            }
+            if life.gone.get(&s.actor).is_some_and(|at| !older(*at)) {
+                continue;
+            }
+            listed.insert(s.actor.clone(), s.clone());
+            match s.state {
+                ate::ActorState::Running | ate::ActorState::Resuming => {
+                    if !life.running.contains_key(&s.actor)
+                        && life.crashed.get(&s.actor).is_none_or(|at| older(*at))
+                    {
+                        life.crashed.remove(&s.actor);
+                        // The earlier of the list's time and the actor's last
+                        // change, for a save; now, for its idle time.
+                        let changed = s
+                            .changed
+                            .and_then(|t| wall.duration_since(t).ok())
+                            .and_then(|age| since.checked_sub(age))
+                            .unwrap_or(since);
+                        life.running.insert(
+                            s.actor.clone(),
+                            Run {
+                                since: changed.min(since),
+                                seen: now,
+                                changed: since,
+                            },
+                        );
+                    }
+                }
+                ate::ActorState::Crashed => {
+                    if life.running.get(&s.actor).is_none_or(|r| older(r.changed)) {
+                        life.running.remove(&s.actor);
+                        life.crashed.entry(s.actor.clone()).or_insert(since);
+                    }
+                }
+                _ => {
+                    if life.running.get(&s.actor).is_some_and(|r| older(r.changed))
+                        && !in_flight(&s.actor)
+                    {
+                        life.running.remove(&s.actor);
+                    }
+                    if life.crashed.get(&s.actor).is_some_and(|at| older(*at)) {
+                        life.crashed.remove(&s.actor);
+                    }
+                }
+            }
+        }
+        // A session the list lacks is gone, unless the server's word on it
+        // is newer than the list.
+        life.running.retain(|actor, run| {
+            listed.contains_key(actor) || !older(run.changed) || in_flight(actor)
+        });
+        life.crashed
+            .retain(|actor, at| listed.contains_key(actor) || !older(*at));
+        life.gone.retain(|_, at| !older(*at));
+        life.listed = listed;
+        life.listed_at = Some(life.listed_at.map_or(since, |at| at.max(since)));
+    }
+}

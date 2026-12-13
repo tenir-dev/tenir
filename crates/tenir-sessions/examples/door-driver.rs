@@ -24,7 +24,20 @@
 //!   `busy`, the stand-in Substrate answers its next `GetActor` calls
 //!   `UNAVAILABLE`, as many as the tries the driver's client makes of one
 //!   call (`Retry`'s default): a question for a session the server does not hold
-//!   is then refused by the server itself, 503 with `Retry-After`.
+//!   is then refused by the server itself, 503 with `Retry-After`. Once it
+//!   holds `crash`, every actor of the stand-in Substrate is made
+//!   `CRASHED`, as a memory kill leaves one (C4), and the next list tells
+//!   the server. While it holds `slow-suspend`, every `SuspendActor` of the
+//!   stand-in takes 2.6 s, longer than the server waits for a suspend
+//!   (`WAIT_MOST`, 2 s) and shorter than the door's 3 s.
+//!
+//! Beside the server run its sweep of the sessions' life, every second, as
+//! in `tenir session-driver`, and a list of the team's actors every second,
+//! as a pass makes one, so that the server learns what the stand-in holds.
+//! Since the router of CI's job is a stand-in that resumes nothing, the
+//! list's loop first resumes, in the stand-in Substrate, each session the
+//! server let a request in for (`Door::running`), as Agent Substrate's
+//! router would.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -35,10 +48,10 @@ use std::time::Duration;
 use tenir_record::Name;
 use tenir_record::agent::AgentFile;
 use tenir_sessions::door::tls::{Tls, TlsFiles};
-use tenir_sessions::door::{Door, Fixed};
+use tenir_sessions::door::{Door, Fixed, SWEEP_EVERY};
 use tenir_sessions::leader::memory::Memory;
 use tenir_sessions::{Driver, Leadership, Timing};
-use tenir_substrate::control::{Config, Control, Limits, Retry, ate};
+use tenir_substrate::control::{ActorExt, Config, Control, Limits, Retry, ate};
 use tenir_substrate::fake::Fake;
 
 fn args() -> Result<BTreeMap<String, String>, String> {
@@ -78,6 +91,9 @@ async fn run() -> Result<(), String> {
     let (state, switch) = (PathBuf::from(get("state")?), PathBuf::from(get("switch")?));
 
     let fake = Fake::new();
+    // The stand-in's clock reads now, so that its actors' times are not days
+    // old to the server's expiry.
+    fake.set_time(std::time::SystemTime::now());
     fake.add_worker("w1", ate::WorkerState::Active);
     let serving = fake.serve().await;
     let control = Control::connect(&Config {
@@ -110,7 +126,38 @@ async fn run() -> Result<(), String> {
         });
     }
     let driver = Arc::new(Driver::new(control, &team, leadership.clone()));
-    let door = Door::new(driver, Arc::new(Fixed::of([file])));
+    let door = Door::new(driver.clone(), Arc::new(Fixed::of([file])));
+    {
+        let door = door.clone();
+        tokio::spawn(async move { door.run_life(SWEEP_EVERY, std::future::pending()).await });
+    }
+    {
+        // A pass's list, every second. Before it, what the router does: the
+        // router here is a stand-in that resumes nothing, so each session the
+        // server let a request in for is resumed in the stand-in Substrate,
+        // as Agent Substrate's router resumes it.
+        let driver = driver.clone();
+        let door = door.clone();
+        let fake = fake.clone();
+        let team = team.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                for actor in door.running() {
+                    if fake
+                        .actor(team.as_str(), &actor)
+                        .is_some_and(|a| a.state() == ate::ActorState::Suspended)
+                    {
+                        fake.request(team.as_str(), &actor);
+                    }
+                }
+                let stamp = driver.count_stamp();
+                if let Ok(actors) = driver.actors().await {
+                    driver.recount(stamp, &actors);
+                }
+            }
+        });
+    }
     let tls = Arc::new(Tls::new(TlsFiles {
         bundle: PathBuf::from(get("bundle")?),
         client_ca: PathBuf::from(get("client-ca")?),
@@ -128,8 +175,23 @@ async fn run() -> Result<(), String> {
     tokio::spawn(door.clone().serve(listener, tls, std::future::pending()));
     let mut stopped = false;
     let mut busy = false;
+    let mut crashed = false;
+    let mut slow = false;
     loop {
         let said = std::fs::read_to_string(&switch).unwrap_or_default();
+        if slow != (said.trim() == "slow-suspend") {
+            slow = !slow;
+            let by = if slow {
+                Duration::from_millis(2600)
+            } else {
+                Duration::ZERO
+            };
+            eprintln!(
+                "door-driver: SuspendActor takes {} ms, as the switch says",
+                by.as_millis()
+            );
+            fake.delay("SuspendActor", by);
+        }
         if !stopped && said.trim() == "stop" {
             eprintln!("door-driver: stopping, as the switch says");
             leadership.stop();
@@ -147,6 +209,17 @@ async fn run() -> Result<(), String> {
                 calls,
             );
             busy = true;
+        }
+        if !crashed && said.trim() == "crash" {
+            let actors = fake.actors(team.as_str());
+            eprintln!(
+                "door-driver: {} actor(s) crashed, as the switch says",
+                actors.len()
+            );
+            for actor in &actors {
+                fake.set_state(team.as_str(), actor.name(), ate::ActorState::Crashed);
+            }
+            crashed = true;
         }
         let stats = door.stats();
         let calls = fake.calls();
@@ -166,6 +239,9 @@ async fn run() -> Result<(), String> {
             "health_serving": stats.health_serving,
             "health_not_serving": stats.health_not_serving,
             "create_actor": fake.count("CreateActor"),
+            "delete_actor": fake.count("DeleteActor"),
+            "suspend_actor": fake.count("SuspendActor"),
+            "actors": fake.actors(team.as_str()).iter().map(|a| a.name().to_owned()).collect::<Vec<_>>(),
             "calls": calls,
         });
         let next = state.with_extension("next");

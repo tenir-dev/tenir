@@ -583,20 +583,30 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
         "Keeps true:      each answer within {answer}, or the door ends it · {ready}"
     );
     let files: Vec<String> = w.kept_files().iter().map(ToString::to_string).collect();
+    let default = |text: &str| Duration::parse(text).unwrap_or_else(|e| unreachable!("{e}"));
     let kept = if files.is_empty() {
-        "no files: nothing of a session is kept".to_owned()
+        "no files: nothing of a session is kept across a suspend".to_owned()
     } else {
+        let save = w
+            .keep
+            .as_ref()
+            .and_then(|k| k.save_every.clone())
+            .unwrap_or_else(|| default(tenir_record::agent::SAVE_EVERY_DEFAULT));
         format!(
-            "files under {} while its worker runs · not memory",
+            "files under {}, across its suspends · saved at least every {save} · not memory · not a session whose worker died: a crashed session is not restored yet",
             crate::build::and_list(&files)
         )
     };
     let _ = writeln!(out, "Each session keeps: {kept}");
     let limits = serve.session_limits();
+    let suspend = serve
+        .suspend_after
+        .clone()
+        .unwrap_or_else(|| default(tenir_record::agent::SUSPEND_AFTER_DEFAULT));
     let _ = writeln!(
         out,
-        "Sessions:        {} at most · nothing suspends, saves or expires a session in this release",
-        limits.max
+        "Suspended:       after {suspend} without a request · deleted with its files after {} idle · {} sessions at most",
+        limits.expire_after, limits.max
     );
     let mut reach: Vec<String> = Vec::new();
     if let Some(model) = &w.reach.model {
