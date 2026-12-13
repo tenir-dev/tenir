@@ -1129,14 +1129,13 @@ where
         ));
         let mut tries = 0;
         let mut said = 0;
-        if let Ok(unread) = self.unread.lock() {
-            if let Some(u) = unread
+        if let Ok(unread) = self.unread.lock()
+            && let Some(u) = unread
                 .get(&status.change.number)
                 .filter(|u| u.head == status.head)
-            {
-                tries = u.tries;
-                said = u.said;
-            }
+        {
+            tries = u.tries;
+            said = u.said;
         }
         let mark = draft::unread_mark(&status.head, &why);
         // Nothing that a registry or a log says reads as one of Tenir's marks.

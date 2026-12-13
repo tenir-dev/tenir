@@ -1581,6 +1581,7 @@ async fn a_reason_that_changes_each_try_is_said_at_most_three_times_for_a_head()
             "alice",
         )
         .unwrap();
+    assert_ne!(keeper.host.change(&alice).await.unwrap().head, before_head);
     for _ in 0..12 {
         keeper.tick().await;
     }
