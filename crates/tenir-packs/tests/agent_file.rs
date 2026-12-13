@@ -693,6 +693,25 @@ fn an_agent_is_placed_again_only_when_its_templates_stay_the_same() {
             &["reach.model"],
             true,
         ),
+        // Refused though the template stays: the session driver keys each
+        // actor by `per` and `tenantsFrom`.
+        (
+            "per tenant",
+            |t| t.replace("per: session", "per: tenant"),
+            &["serve.per"],
+            false,
+        ),
+        (
+            "per tenant, a caller naming the tenant",
+            |t| {
+                t.replace("per: session", "per: tenant").replace(
+                    "  ready:",
+                    "  tenantsFrom: [\"pod:helpdesk/web\"]\n  ready:",
+                )
+            },
+            &["serve.per", "serve.tenantsFrom"],
+            false,
+        ),
         // Refused though the template stays: the rule names the field and
         // does not read the charter's credentials.
         (

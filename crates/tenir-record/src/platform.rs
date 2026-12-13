@@ -110,9 +110,11 @@ pub struct PlacedAgent {
 /// The fields of an agent's file that make a new version of a placed agent,
 /// by their names in the workload file: [`PlacedAgent::new_version`] says
 /// why each is one. A change of any other field is placed again.
-pub const NEW_VERSION_FIELDS: [&str; 6] = [
+pub const NEW_VERSION_FIELDS: [&str; 8] = [
     "image",
     "serve.ready",
+    "serve.per",
+    "serve.tenantsFrom",
     "allocation.cpu",
     "allocation.memory",
     "keep.files",
@@ -195,12 +197,22 @@ impl PlacedAgent {
     /// that running sessions' actors name. The charter's part, the
     /// credential's `env`, reaches the template through `reach.model` alone:
     /// the entry and the accepted file render with the same charter.
+    ///
+    /// `serve.per` and `serve.tenantsFrom` reach no template and are one all
+    /// the same (as a set, for `tenantsFrom`): the session driver keys each
+    /// actor by them. A switch of `per` would answer every running caller's
+    /// request with 400, and a caller dropped from `tenantsFrom` could no
+    /// longer name the tenants it opened sessions for, so their actors would
+    /// stay out of reach and counted under `atOnce`, and nothing ends a
+    /// session yet.
     pub fn new_version(&self, accepted: &Workload) -> Vec<&'static str> {
         if !accepted.is_agent() {
             return vec!["type"];
         }
         let serve = accepted.serve.as_ref();
         let allocation = accepted.allocation.as_ref();
+        let callers =
+            |callers: &[crate::agent::Caller]| callers.iter().cloned().collect::<BTreeSet<_>>();
         let files = |keep: Option<&Keep>| {
             keep.map_or(&[][..], |k| k.files.as_slice())
                 .iter()
@@ -210,6 +222,8 @@ impl PlacedAgent {
         let differs = [
             self.image != accepted.image,
             serve.and_then(|s| s.ready.as_ref()) != self.serve.ready.as_ref(),
+            serve.map(|s| s.per) != Some(self.serve.per),
+            serve.map(|s| callers(&s.tenants_from)) != Some(callers(&self.serve.tenants_from)),
             allocation.map(|a| &a.cpu) != Some(&self.allocation.cpu),
             allocation.map(|a| &a.memory) != Some(&self.allocation.memory),
             files(accepted.keep.as_ref()) != files(self.keep.as_ref()),
@@ -234,6 +248,8 @@ impl PlacedAgent {
         rest.image = self.image.clone();
         if let Some(serve) = rest.serve.as_mut() {
             serve.ready = self.serve.ready.clone();
+            serve.per = self.serve.per;
+            serve.tenants_from = self.serve.tenants_from.clone();
         }
         if let Some(allocation) = rest.allocation.as_mut() {
             allocation.cpu = self.allocation.cpu.clone();

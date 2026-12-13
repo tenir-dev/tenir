@@ -204,6 +204,24 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 3 }
     assert_eq!(placed.besides_new_version(&mixed), ["allocation"]);
     let cpu_alone = file(&|t| t.replace("cpu: 500m", "cpu: 750m"));
     assert_eq!(placed.besides_new_version(&cpu_alone), Vec::<&str>::new());
+    // `per` and `tenantsFrom` are new versions: the session driver keys
+    // each actor by them. `tenantsFrom` in another order is the same.
+    let tenant = file(&|t| t.replace("per: session", "per: tenant"));
+    assert_eq!(placed.new_version(&tenant), ["serve.per"]);
+    assert_eq!(placed.besides_new_version(&tenant), Vec::<&str>::new());
+    let trusting = |from: &'static str| {
+        file(&move |t| {
+            t.replace("per: session", "per: tenant")
+                .replace("  ready:", &format!("  tenantsFrom: [{from}]\n  ready:"))
+        })
+    };
+    let one = trusting("\"pod:helpdesk/web\"");
+    let placed_tenant = PlacedAgent::of(&w, &one, None).unwrap();
+    let two = trusting("\"pod:helpdesk/web\", \"pod:helpdesk/bot\"");
+    assert_eq!(placed_tenant.new_version(&two), ["serve.tenantsFrom"]);
+    let placed_two_trusted = PlacedAgent::of(&w, &two, None).unwrap();
+    let swapped = trusting("\"pod:helpdesk/bot\", \"pod:helpdesk/web\"");
+    assert!(placed_two_trusted.same_version(&swapped));
     // Kept directories in another order are the same ones.
     let two = file(&|t| t.replace("files: [/data]", "files: [/data, /cache]"));
     let placed_two = PlacedAgent::of(&w, &two, None).unwrap();

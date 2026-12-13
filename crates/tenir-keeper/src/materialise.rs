@@ -505,7 +505,7 @@ pub async fn materialise<H: GitHost + Sync>(
                 Some(fields) => (
                     format!("Place {workload} again on {cluster}"),
                     format!(
-                        "Tenir places the agent `{workload}` again, as it is now accepted. Its change of {fields} is no new version: its image `{}`, its ready path, its limits, its kept directories and its model stay, so the template its sessions' actors name stays and its sessions stay on the version they run. Its file under `apps/` and the door's files under `system/` come with it; the team's session driver takes the new file at its next pass, and the agent's callers, reach and `atOnce` then hold for every request and every session.",
+                        "Tenir places the agent `{workload}` again, as it is now accepted. Its change of {fields} is no new version: its image `{}`, its ready path, its per and tenantsFrom, its limits, its kept directories and its model stay, so the template its sessions' actors name stays and its sessions stay on the version they run. Its file under `apps/` and the door's files under `system/` come with it; the team's session driver takes the new file at its next pass, and the agent's callers, reach and `atOnce` then hold for every request and every session.",
                         file.image
                     ),
                 ),
