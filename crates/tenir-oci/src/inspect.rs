@@ -98,6 +98,26 @@ pub const ARGS_TAKEN_MAX: usize = 64;
 /// argument, the working directory, the user, the health check's path.
 pub const VALUE_CHARS_MAX: usize = 1024;
 
+/// The most platforms of an image's index that an error names.
+const PLATFORMS_NAMED_MAX: usize = 16;
+
+/// Adds a platform to the list an error names, up to
+/// [`PLATFORMS_NAMED_MAX`]; the others are only counted in `more`.
+fn name_platform(found: &mut Vec<String>, more: &mut usize, os: &str, arch: &str) {
+    if found.len() < PLATFORMS_NAMED_MAX {
+        found.push(format!("{}/{}", quoted(os), quoted(arch)));
+    } else {
+        *more += 1;
+    }
+}
+
+/// Ends the list with how many platforms it leaves out.
+fn close_platforms(found: &mut Vec<String>, more: usize) {
+    if more > 0 {
+        found.push(format!("and {more} more"));
+    }
+}
+
 fn long(value: &str) -> bool {
     value.chars().count() > VALUE_CHARS_MAX
 }
@@ -403,6 +423,7 @@ async fn inspect_within(
         OciManifest::Image(_) => (parsed.clone_with_digest(digest), None),
         OciManifest::ImageIndex(index) => {
             let mut found = Vec::new();
+            let mut more = 0usize;
             let mut chosen = None;
             for entry in &index.manifests {
                 let Some(platform) = &entry.platform else {
@@ -412,12 +433,13 @@ async fn inspect_within(
                 if os == "unknown" || arch == "unknown" {
                     continue;
                 }
-                found.push(format!("{}/{}", quoted(&os), quoted(&arch)));
+                name_platform(&mut found, &mut more, &os, &arch);
                 if chosen.is_none() && os == "linux" && arch == architecture {
                     chosen = Some(entry.digest.clone());
                 }
             }
             let Some(platform_digest) = chosen else {
+                close_platforms(&mut found, more);
                 return Err(InspectError::NoPlatform {
                     reference: reference.to_owned(),
                     wanted: architecture.to_owned(),
@@ -586,6 +608,22 @@ pub(crate) fn from_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_index_of_many_platforms_is_named_by_sixteen_and_a_count() {
+        let (mut found, mut more) = (Vec::new(), 0);
+        for n in 0..1000 {
+            name_platform(&mut found, &mut more, "linux", &format!("arch{n}"));
+        }
+        close_platforms(&mut found, more);
+        assert_eq!(found.len(), PLATFORMS_NAMED_MAX + 1);
+        assert_eq!(found[0], "linux/arch0");
+        assert_eq!(found[PLATFORMS_NAMED_MAX], "and 984 more");
+        let (mut few, mut none) = (Vec::new(), 0);
+        name_platform(&mut few, &mut none, "linux", "amd64");
+        close_platforms(&mut few, none);
+        assert_eq!(few, ["linux/amd64"]);
+    }
 
     #[test]
     fn the_command_is_the_entrypoint_then_the_command() {

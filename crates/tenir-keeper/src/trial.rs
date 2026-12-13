@@ -366,9 +366,14 @@ impl ClusterTrials {
                         let why = if declaration.declared.is_agent() {
                             // What the image's config says reaches the
                             // comment fenced and cut, as the stage's log does.
+                            let said: String = e
+                                .to_string()
+                                .chars()
+                                .take(STAGE_TAIL_CHARS_MAX + 1)
+                                .collect();
                             format!(
                                 "Tenir could not read the image:\n\n```text\n{}\n```",
-                                fenced_tail(&format!("{e}."))
+                                fenced_tail(&format!("{said}."))
                             )
                         } else {
                             format!("Tenir could not read the image: {e}.")
