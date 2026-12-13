@@ -3303,7 +3303,8 @@ async fn an_approved_pull_request_that_restarts_workers_keeps_its_approval_throu
         said[0].body
     );
     for words in [
-        "The pull request stays open, and keeps its approval",
+        "The pull request stays open, and keeps its approval: Tenir merges it once every team's driver leads.",
+        "It merges only on the main it was made on, and while it is the plan's step: if main moves past it meanwhile, as a release of Tenir or a workload's coming-off can move it, or the plan changes under it, Tenir closes it and opens the step again from main as it is, and the approval given to it does not carry over.",
         "A person can still merge it by hand: it keeps its approval and its gate passed, since the gate does not read the cluster. Merged by hand, it restarts the workers while a team's session driver does not lead, and the sessions of that team lose what they wrote since their last save.",
     ] {
         assert!(
@@ -4298,6 +4299,61 @@ async fn an_open_roll_whose_driver_is_lost_past_its_time_is_closed_and_its_step_
     assert!(
         opened[0].ends_with("the pause step failed its checks"),
         "{opened:#?}"
+    );
+}
+
+/// Inside a change under way, Tenir's comment on a held pull request says
+/// what becomes of it there: it stays open while the wait lasts, and once
+/// the wait is overdue Tenir closes it and the step before it fails.
+#[tokio::test]
+async fn a_roll_held_inside_a_change_says_that_it_is_closed_once_the_wait_is_overdue() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let keeper = keeper_with(
+        &dir,
+        &built_before(&["agent-substrate", "tenir-workers"]),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the worker-pools step")),
+    )
+    .await;
+    let roll = open(&keeper)
+        .await
+        .into_iter()
+        .find(|c| c.title.ends_with("the worker-pools step"))
+        .expect("the roll's pull request");
+    checks.driver_down(
+        "growth",
+        "Deployment tenir-runs-growth/session-driver has 0 of 2 replicas ready",
+    );
+    match keeper.tick().await {
+        Status::AwaitingDrivers { late, why, .. } => assert!(!late, "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let said = keeper.host.comments(&roll.change).await.unwrap();
+    assert_eq!(said.len(), 1, "{said:#?}");
+    for words in [
+        "This change is under way. The pull request stays open, and keeps its approval, while the wait lasts: Tenir merges it once every team's driver leads.",
+        "If they do not lead within 60m, Tenir closes it, the pause step of agent-substrate fails, and the decision for a failed step asks ops what to do.",
+        "It merges only on the main it was made on, and while it is the plan's step",
+        "Merged by hand, it restarts the workers while a team's session driver does not lead",
+    ] {
+        assert!(
+            said[0].body.contains(words),
+            "{words:?} in {}",
+            said[0].body
+        );
+    }
+    assert!(
+        !said[0]
+            .body
+            .contains("Tenir merges it once every team's driver leads. It merges"),
+        "not the words for a change that has not started: {}",
+        said[0].body
     );
 }
 

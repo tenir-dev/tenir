@@ -3891,8 +3891,17 @@ where
         let key = format!("Its merge waits for the drivers seen without a leader since {since}.");
         let said = self.host.comments(&found.change).await?;
         if !said.iter().any(|c| c.body.contains(&key)) {
+            // What becomes of it is not the same inside a change under way,
+            // which fails its step once the wait is overdue.
+            let then = match fails {
+                Some(fails) => format!(
+                    "This change is under way. The pull request stays open, and keeps its approval, while the wait lasts: Tenir merges it once every team's driver leads. If they do not lead within {}m, Tenir closes it, {fails} fails, and the decision for a failed step asks ops what to do.",
+                    self.drivers_within.as_secs() / 60
+                ),
+                None => "The pull request stays open, and keeps its approval: Tenir merges it once every team's driver leads.".to_owned(),
+            };
             let body = format!(
-                "{HELD_MERGE}: it restarts the worker pool's workers, and it must not be merged while a team's session driver does not lead. {key} {why}\n\nThe pull request stays open, and keeps its approval: Tenir merges it once every team's driver leads. {HELD_BY_HAND}"
+                "{HELD_MERGE}: it restarts the worker pool's workers, and it must not be merged while a team's session driver does not lead. {key} {why}\n\n{then} {HELD_MOVED} {HELD_BY_HAND}"
             );
             self.host.comment(&found.change, &body).await?;
         }
@@ -6204,6 +6213,10 @@ const DRIVERS_CHECK: &str = "session-drivers";
 /// main it was made on, and while it is the plan's step
 /// (`close_moved_hold`).
 const HELD_MERGE: &str = "Tenir holds the merge of this pull request";
+
+/// What becomes of a pull request held for the drivers when main moves
+/// past it, or the plan changes under it (`close_moved_hold`).
+const HELD_MOVED: &str = "It merges only on the main it was made on, and while it is the plan's step: if main moves past it meanwhile, as a release of Tenir or a workload's coming-off can move it, or the plan changes under it, Tenir closes it and opens the step again from main as it is, and the approval given to it does not carry over.";
 
 /// What a merge by hand of a pull request held for the drivers does, as
 /// Tenir says it on that pull request. The gate does not read the cluster.
