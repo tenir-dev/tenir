@@ -404,6 +404,29 @@ pub fn held_reason(reason: &str) -> String {
     text
 }
 
+/// A kept directory as the card's lines that only show it print it: cut at
+/// [`SHOWN_CHARS_MAX`] characters. The drafted file keeps it whole.
+fn dir_shown(dir: &KeptDir) -> String {
+    let text = dir.to_string();
+    match text.char_indices().nth(SHOWN_CHARS_MAX) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text,
+    }
+}
+
+/// The longest lines of a card that is too long for the Git host, three at
+/// most, each cut: what made it long, for its owner.
+pub fn longest_lines(body: &str) -> String {
+    let mut lines: Vec<&str> = body.lines().collect();
+    lines.sort_by_key(|l| std::cmp::Reverse(l.chars().count()));
+    lines
+        .iter()
+        .take(3)
+        .map(|l| format!("{} ({} characters)", shown_within(l, 50), l.chars().count()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// How many of the directories a draft leaves out it names; the others
 /// it counts.
 const NAMED_AT_MOST: usize = 5;
@@ -647,7 +670,7 @@ pub fn complete_agent(
         let (files, left_out) = kept_from_volumes(&i.volumes);
         warnings.extend(left_out);
         if !files.is_empty() {
-            let names: Vec<String> = files.iter().map(ToString::to_string).collect();
+            let names: Vec<String> = files.iter().map(dir_shown).collect();
             read.push(format!(
                 "it declares the volume{} {}, which each session keeps",
                 if names.len() == 1 { "" } else { "s" },
@@ -798,7 +821,7 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
         out,
         "Keeps true:      each answer within {answer}, or the door ends it · {ready}"
     );
-    let files: Vec<String> = w.kept_files().iter().map(ToString::to_string).collect();
+    let files: Vec<String> = w.kept_files().iter().map(dir_shown).collect();
     let default = |text: &str| Duration::parse(text).unwrap_or_else(|e| unreachable!("{e}"));
     let kept = if files.is_empty() {
         "no files: nothing of a session is kept across a suspend".to_owned()
@@ -1214,6 +1237,21 @@ mod tests {
             memory_limit: None,
             output: String::new(),
         }
+    }
+
+    #[test]
+    fn a_card_too_long_says_which_lines_made_it_long() {
+        let body = format!(
+            "short\n{}\nmiddling line\n{}",
+            "a".repeat(900),
+            "b".repeat(70_000)
+        );
+        let said = longest_lines(&body);
+        assert!(
+            said.contains("(70000 characters)") && said.contains("(900 characters)"),
+            "{said}"
+        );
+        assert!(said.chars().count() < 400, "{said}");
     }
 
     #[test]

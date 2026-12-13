@@ -837,9 +837,10 @@ where
                 let card = match card {
                     Ok(body) if body.chars().count() > tenir_githost::COMMENT_CHARS_MAX => {
                         Err(format!(
-                            "The card would be {} characters, and the Git host takes at most {} in a comment.",
+                            "The card would be {} characters, and the Git host takes at most {} in a comment. Its longest lines: {}.",
                             body.chars().count(),
-                            tenir_githost::COMMENT_CHARS_MAX
+                            tenir_githost::COMMENT_CHARS_MAX,
+                            draft::longest_lines(&body)
                         ))
                     }
                     Ok(body) => match self.host.comment(&status.change, &body).await {

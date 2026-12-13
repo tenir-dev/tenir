@@ -1342,3 +1342,46 @@ async fn a_hold_says_what_an_image_said_fenced_and_bounded() {
     assert_eq!(held.matches("```").count() % 2, 0, "fence closed");
     assert!(!held.contains("<!-- tenir:x"), "{held}");
 }
+
+/// An image within the bounds whose 31 kept directories are 1,024
+/// characters each still gets its card: the lines that only show them cut
+/// each at 120 characters, and the drafted file keeps them whole (second
+/// review, finding 2).
+#[tokio::test]
+async fn an_agent_s_card_with_31_long_kept_directories_is_posted() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let helper = host
+        .open_change_as(agent_declaration("growth", "helper"), "alice")
+        .unwrap();
+    let (keeper, stages) = staging(host);
+    let mut found = staged_found("ghcr.io/acme/helper:1.0");
+    let long: Vec<String> = (0..31)
+        .map(|n| format!("/{n:02}{}", "d".repeat(1021)))
+        .collect();
+    found.inspection.as_mut().unwrap().volumes = long.clone();
+    *stages.ends.lock().unwrap() = Some(found);
+    keeper.tick().await;
+    let said = said(&keeper, &helper).await;
+    let card = said
+        .iter()
+        .find(|b| tenir_githost::drafted::is_card(b))
+        .unwrap_or_else(|| {
+            panic!(
+                "no card: {:#?}",
+                said.iter()
+                    .map(|b| b.chars().take(300).collect::<String>())
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert!(card.chars().count() <= tenir_githost::COMMENT_CHARS_MAX);
+    assert!(
+        !card.contains(&long[0]) || card.matches(&long[0]).count() == 1,
+        "only the file holds it whole"
+    );
+    let draft = tenir_githost::drafted::Draft::read(card).unwrap();
+    let text =
+        String::from_utf8(draft.files["workloads/growth/helper/workload.yaml"].clone()).unwrap();
+    let workload: tenir_record::workload::Workload = tenir_record::parse::from_yaml(&text).unwrap();
+    assert_eq!(workload.kept_files().len(), 31);
+}
