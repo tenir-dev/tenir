@@ -273,11 +273,37 @@ fn a_placed_agent_s_objects_are_kubernetes_objects() {
         ["Namespace", "ResourceQuota"]
     );
     let _: Namespace = typed(object(&namespace, "Namespace", "tenir-runs-growth"));
-    let scenario: ServiceAccount = typed(&only(
-        &tree,
-        "platform/lab/system/tenir-runs-growth/scenario.yaml",
-    ));
+    // The scenario account, and the keeper's right to start an agent's
+    // trial in the team's namespace: Jobs and their logs, nothing else.
+    let scenario_file = "platform/lab/system/tenir-runs-growth/scenario.yaml";
+    assert_eq!(
+        kinds(&tree, scenario_file),
+        ["ServiceAccount", "Role", "RoleBinding"]
+    );
+    let in_scenario = objects(&tree, scenario_file);
+    let scenario: ServiceAccount = typed(object(&in_scenario, "ServiceAccount", "tenir-scenario"));
     assert_eq!(scenario.metadata.name.as_deref(), Some("tenir-scenario"));
+    let trial: Role = typed(object(&in_scenario, "Role", "tenir-keeper-trial"));
+    let rules = trial.rules.unwrap_or_default();
+    let granted: Vec<(Vec<String>, Vec<String>)> = rules
+        .iter()
+        .map(|r| (r.resources.clone().unwrap_or_default(), r.verbs.clone()))
+        .collect();
+    assert_eq!(
+        granted,
+        [
+            (
+                vec!["jobs".to_owned()],
+                vec!["create".to_owned(), "delete".to_owned()]
+            ),
+            (vec!["pods/log".to_owned()], vec!["get".to_owned()]),
+        ]
+    );
+    let binding: RoleBinding = typed(object(&in_scenario, "RoleBinding", "tenir-keeper-trial"));
+    let subjects = binding.subjects.unwrap_or_default();
+    assert_eq!(subjects.len(), 1);
+    assert_eq!(subjects[0].name, "tenir-keeper");
+    assert_eq!(subjects[0].namespace.as_deref(), Some("tenir-system"));
     let all = objects(&tree, DRIVER);
     assert_eq!(
         kinds(&tree, DRIVER),
