@@ -3158,8 +3158,21 @@ async fn a_pool_change_waits_for_a_team_whose_driver_does_not_lead_and_says_whic
         next_opened(&keeper).await,
         "Change tenir-workers's settings: the pause step"
     );
-    // The pause merged, the runs ended: the step that brings the settings
-    // waits when the driver fails again, and says the schedules are paused.
+    // The pause merges while the driver leads.
+    let mut merged = false;
+    for _ in 0..6 {
+        match keeper.tick().await {
+            Status::Merged { .. } => {
+                merged = true;
+                break;
+            }
+            Status::Failed { error } => panic!("{error}"),
+            _ => {}
+        }
+    }
+    assert!(merged, "the pause merged");
+    // The runs ended: the step that brings the settings waits when the
+    // driver fails again, and says the schedules are paused.
     checks.driver_down(
         "growth",
         "Deployment tenir-runs-growth/session-driver has 0 of 2 replicas ready",
@@ -3212,4 +3225,56 @@ async fn a_platform_with_tasks_alone_never_asks_about_drivers() {
     );
     through_the_pool(&keeper).await;
     assert_eq!(*checks.drivers_asked.lock().unwrap(), 0);
+}
+
+/// A pull request whose merge would restart the workers, open when a team's
+/// driver stops leading, is not merged: Tenir says why on it and closes it,
+/// as it closes one the record no longer leads to, so that nobody merges it
+/// by hand meanwhile, and the record holds no decline. Once the driver leads
+/// again, the same step opens again.
+#[tokio::test]
+async fn an_open_pull_request_that_restarts_workers_is_closed_while_a_driver_does_not_lead() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let keeper = keeper_with(
+        &dir,
+        &with_a_placed_agent(record(all, false, built_for_all)),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    let pause = titled(&keeper, "Change tenir-workers's settings: the pause step").await;
+    checks.driver_down(
+        "growth",
+        "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
+    );
+    match keeper.tick().await {
+        Status::AwaitingDrivers { teams, why, .. } => {
+            assert_eq!(teams, ["growth"]);
+            assert!(why.contains("has no holder"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(open(&keeper).await.is_empty(), "closed, not merged");
+    let said = keeper.host.comments(&pause.change).await.unwrap();
+    let said = &said.last().unwrap().body;
+    assert!(
+        said.starts_with("Tenir closes this pull request without a merge: it restarts the worker pool's workers, and it must not be merged while a team's session driver does not lead."),
+        "{said}"
+    );
+    assert!(said.contains("Tenir opens it again once every team's driver leads."));
+    // Held at its opening now, with nothing declined.
+    assert!(matches!(
+        keeper.tick().await,
+        Status::AwaitingDrivers { .. }
+    ));
+    checks.driver_leads("growth");
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
 }

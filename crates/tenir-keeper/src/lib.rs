@@ -2602,6 +2602,11 @@ where
         // with a comment that says why.
         self.catch_up(None);
         if let Some(change) = open.first() {
+            // A step that restarts the pool's workers merges only while
+            // every team's session driver leads (design 11).
+            if let Some(held) = self.held_merge(&record, change).await? {
+                return Ok(held);
+            }
             if change.gate == Gate::Passed {
                 let revision = self.host.merge(&change.change).await?;
                 return Ok(Status::Merged {
@@ -3558,20 +3563,9 @@ where
             }
         }
         // An upgrade of the worker pool restarts its workers, and so does
-        // a first step that rolls pools.
-        let rolls = planned.steps.first().is_some_and(|first| {
-            self.packs
-                .get(planned.component.pack.as_str())
-                .is_some_and(|pack| {
-                    execute::phase_steps(pack, planned.phase, &planned.component.version)
-                        .into_iter()
-                        .find(|s| s.id.as_str() == first.id)
-                        .is_some_and(|s| s.action == Some(Action::RollPools))
-                })
-        });
-        if (rolls
-            || (planned.phase == Phase::Upgrade
-                && planned.component.pack.as_str() == tenir_packs::index::WORKER_POOL))
+        // a first step that rolls pools, or that pauses the schedules for a
+        // later step that does.
+        if self.planned_restarts(planned)
             && let Some(held) = self
                 .drivers_wait(
                     platform,
@@ -3592,6 +3586,156 @@ where
             }
         }
         self.open_first(record, platform, planned, None).await
+    }
+
+    /// Whether the planned change's first pull request starts what restarts
+    /// the pool's workers: an upgrade of the worker pool, or a first step
+    /// that rolls the pools or pauses the schedules for a later one that
+    /// does.
+    fn planned_restarts(&self, planned: &Planned) -> bool {
+        if planned.phase == Phase::Upgrade
+            && planned.component.pack.as_str() == tenir_packs::index::WORKER_POOL
+        {
+            return true;
+        }
+        let Some(first) = planned.steps.first() else {
+            return false;
+        };
+        self.packs
+            .get(planned.component.pack.as_str())
+            .is_some_and(|pack| {
+                let steps = execute::phase_steps(pack, planned.phase, &planned.component.version);
+                steps
+                    .iter()
+                    .position(|s| s.id.as_str() == first.id)
+                    .is_some_and(|at| opens_a_roll(&steps, at))
+            })
+    }
+
+    /// The step, in words, that the merge of `found`, an open pull request
+    /// of Tenir's, starts and that restarts the pool's workers, with the
+    /// change under way whose schedules are paused, if any. The same pull
+    /// requests whose opening waits for the drivers: the step of a change
+    /// under way that rolls the pools or pauses the schedules for a later
+    /// step that does, the step of a paused settings change that brings its
+    /// settings, and the first pull request of a settings change that
+    /// restarts workers or of a change that `planned_restarts`.
+    fn restarts_on_merge(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        found: &ChangeStatus,
+    ) -> Option<(String, Option<InChange>)> {
+        let branch = found.change.branch.as_str();
+        let under_way: Vec<&Component> = platform
+            .components
+            .iter()
+            .filter(|c| c.change.is_some())
+            .collect();
+        for component in &under_way {
+            let change = component.change.as_ref().expect("a change under way");
+            if self.pausing(record, change) {
+                if branch == self.step_branch(&change.entry, change.step.as_str()) {
+                    return Some((
+                        format!(
+                            "The {} step of {}'s settings change",
+                            change.step, component.name
+                        ),
+                        Some(change.clone()),
+                    ));
+                }
+                continue;
+            }
+            let Some(pack) = self.packs.get(component.pack.as_str()) else {
+                continue;
+            };
+            let steps = execute::phase_steps(pack, change.phase, &component.version);
+            let Some(at) = steps.iter().position(|s| s.id == change.step) else {
+                continue;
+            };
+            if let Some(following) = steps.get(at + 1)
+                && opens_a_roll(&steps, at + 1)
+                && branch == self.step_branch(&change.entry, following.id.as_str())
+            {
+                return Some((
+                    format!("The {} step of {}", following.id, component.name),
+                    change.paused.then(|| change.clone()),
+                ));
+            }
+        }
+        if !under_way.is_empty() {
+            return None;
+        }
+        let plan = plan::plan(record, &self.cluster, &self.packs, &self.inputs_now());
+        if let Some(settings) = plan.settings.first()
+            && settings.restarts
+        {
+            let id = execute::entry_id(record, &self.cluster, &settings.stem());
+            let opens = if settings.pauses {
+                self.step_branch(&id, plan::PAUSE_STEP)
+            } else {
+                format!("{}{id}", self.branch_prefix)
+            };
+            if branch == opens {
+                return Some((
+                    format!("The change of {}'s settings", settings.component.name),
+                    None,
+                ));
+            }
+        }
+        if let (Some(planned), _) = self.next_planned(record)
+            && self.planned_restarts(&planned)
+            && let Some(first) = planned.steps.first()
+        {
+            let id = execute::entry_id(record, &self.cluster, &execute::stem(&planned));
+            if branch == self.step_branch(&id, &first.id) {
+                return Some((format!("The upgrade of {}", planned.component.name), None));
+            }
+        }
+        None
+    }
+
+    /// Holds the merge of `found`, an open pull request of Tenir's whose
+    /// merge would restart the pool's workers (`restarts_on_merge`), while
+    /// a team's session driver does not lead: Tenir says why on it and
+    /// closes it, as it closes a pull request the record no longer leads
+    /// to, so that nobody merges it by hand meanwhile and its branch is free
+    /// again. The step that opened it opens it again once every team's
+    /// driver leads.
+    async fn held_merge(
+        &self,
+        record: &Snapshot,
+        found: &ChangeStatus,
+    ) -> Result<Option<Status>, Error> {
+        let Some(platform) = record.platforms.get(&self.cluster) else {
+            return Ok(None);
+        };
+        if platform.agents.is_empty() {
+            return Ok(None);
+        }
+        let Some((step, paused)) = self.restarts_on_merge(record, platform, found) else {
+            return Ok(None);
+        };
+        let extra = match &paused {
+            Some(change) => self.paused_words(record, change).await,
+            None => String::new(),
+        };
+        let Some(held) = self.drivers_wait(platform, &step, &extra).await else {
+            return Ok(None);
+        };
+        let why = match &held {
+            Status::AwaitingDrivers { why, .. } => why.clone(),
+            other => format!("{other:?}"),
+        };
+        let said = format!(
+            "{}: it restarts the worker pool's workers, and it must not be merged while a team's session driver does not lead. {why}\n\nNobody declined it, so the record holds no decline. Tenir opens it again once every team's driver leads.",
+            branch::CLOSED_BY_TENIR
+        );
+        self.host.comment(&found.change, &said).await?;
+        self.host.close_change(&found.change).await?;
+        self.forget_open();
+        self.catch_up(None);
+        Ok(Some(held))
     }
 
     /// Design section 11, for a step that restarts the pool's workers: every
@@ -4281,8 +4425,8 @@ where
                 .is_some_and(|s| s.id.as_str() == plan::PAUSE_STEP && s.finished_at.is_none())
     }
 
-    /// When every task's schedule was paused for the settings change
-    /// `change`, in words: since the merge of its pause pull request, or the
+    /// When every task's schedule was paused for the settings change or the
+    /// upgrade `change`, at its pause step, in words: since the merge of its pause pull request, or the
     /// pause step's start when the host knows of no merge.
     async fn paused_words(&self, record: &Snapshot, change: &InChange) -> String {
         let started = record
@@ -4299,7 +4443,13 @@ where
             })) => format!("since #{} merged at {at}", pull.number),
             _ => started.map_or_else(|| "for this change".to_owned(), |at| format!("since {at}")),
         };
-        format!("Every task's schedule is paused {since}, for this change of the pool.")
+        if plan::is_settings(change.entry.as_str()) {
+            format!("Every task's schedule is paused {since}, for this change of the pool.")
+        } else {
+            format!(
+                "Every task's schedule is paused {since}, for this upgrade: they go on once the move is done."
+            )
+        }
     }
 
     /// A paused settings change whose pause failed: Argo CD did not apply
@@ -5241,17 +5391,27 @@ where
                 .expect("the component");
             if let Some(following) = steps.get(index + 1) {
                 // A step that rolls the worker pools waits for every team's
-                // session driver to lead (design 11).
-                if following.action == Some(Action::RollPools)
-                    && let Some(held) = self
+                // session driver to lead (design 11), and so does the step
+                // that pauses the schedules for it, so that nothing is paused
+                // for a roll that cannot go. A driver lost between the two
+                // holds the roll with the schedules paused: the status says
+                // so, and since when.
+                if opens_a_roll(&steps, index + 1) {
+                    let paused = if change.paused {
+                        self.paused_words(record, &change).await
+                    } else {
+                        String::new()
+                    };
+                    if let Some(held) = self
                         .drivers_wait(
                             platform,
                             &format!("The {} step of {}", following.id, component.name),
-                            "",
+                            &paused,
                         )
                         .await
-                {
-                    return Ok(held);
+                    {
+                        return Ok(held);
+                    }
                 }
                 // The next step is the new release's to render: its keeper,
                 // which the passed step started, continues from here.
@@ -5562,6 +5722,19 @@ fn router_words(phase: Phase) -> (&'static str, &'static str) {
 }
 
 /// Whether `within` has gone by since `since`, at `now`.
+/// Whether opening `steps[at]` starts what restarts the pool's workers:
+/// the step rolls the pools, or it pauses the schedules for a later step
+/// that does.
+fn opens_a_roll(steps: &[&Step], at: usize) -> bool {
+    match steps.get(at).and_then(|s| s.action) {
+        Some(Action::RollPools) => true,
+        Some(Action::PauseRuns) => steps[at + 1..]
+            .iter()
+            .any(|s| s.action == Some(Action::RollPools)),
+        _ => false,
+    }
+}
+
 fn past(since: Timestamp, within: std::time::Duration, now: Timestamp) -> bool {
     let within = i64::try_from(within.as_secs()).unwrap_or(i64::MAX);
     since.as_jiff().as_second().saturating_add(within) <= now.as_jiff().as_second()
