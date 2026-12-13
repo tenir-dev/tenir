@@ -94,7 +94,10 @@
 // driver's answer adds `tenir-door-refusal: <value>`, another header of the
 // door's, `tenir-door-from-the-driver: 1`, and the same marker. The door
 // removes the first and not the markers, so a marker that reached the caller
-// shows that the header was sent with it.
+// shows that the header was sent with it. With `x-test-forge-value: <value>`
+// on the request, the agent's and the plain driver's forgery set
+// `tenir-door-refusal: <value>` instead of `team-full`, and the agent's
+// `retry-after: 2`, as the door's own refusal without the driver does.
 //
 // It writes each check it got to <out>/checks.jsonl, with the request's
 // headers, path, context extensions and metadata, and each access log
@@ -279,8 +282,13 @@ func router(out string) http.Handler {
 		w.Header().Set("x-test-envoy-sent-by-agent", "1")
 		w.Header().Set("content-type", "application/json")
 		if r.Header.Get("x-test-forge-refusal") == "agent" {
-			w.Header().Set("tenir-door-refusal", "team-full")
-			w.Header().Set("retry-after", "1")
+			if value := r.Header.Get("x-test-forge-value"); value != "" {
+				w.Header().Set("tenir-door-refusal", value)
+				w.Header().Set("retry-after", "2")
+			} else {
+				w.Header().Set("tenir-door-refusal", "team-full")
+				w.Header().Set("retry-after", "1")
+			}
 			w.Header().Set("x-test-refusal-sent-by-agent", "1")
 			w.WriteHeader(http.StatusServiceUnavailable)
 		} else if r.Header.Get("x-test-redirect") != "" {
@@ -362,8 +370,12 @@ func (s *authServer) Check(ctx context.Context, req *auth.CheckRequest) (*auth.C
 	}
 	forge := req.GetAttributes().GetRequest().GetHttp().GetHeaders()["x-test-forge-refusal"]
 	if forge == "driver" {
+		forged := req.GetAttributes().GetRequest().GetHttp().GetHeaders()["x-test-forge-value"]
+		if forged == "" {
+			forged = "team-full"
+		}
 		added = append(added,
-			header("tenir-door-refusal", "team-full", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
+			header("tenir-door-refusal", forged, core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
 			header("x-test-refusal-sent-by-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD))
 	} else if value, ok := strings.CutPrefix(forge, "driver:"); ok {
 		added = append(added,

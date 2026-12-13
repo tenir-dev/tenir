@@ -795,6 +795,49 @@ forged "the team check's refusal of the driver's allow" x-test-refusal-sent-by-d
 echo "forged: ${forged_sent} answers were sent with tenir-door-refusal: team-full, 1 by the agent and" \
   "$((forged_sent - 1)) by the driver; none reached the caller"
 
+echo "== no caller, agent or driver can forge the door's refusal without the driver (S47 a, review of #317)"
+# The same cases with the door's other value, no-driver: the stand-ins set
+# tenir-door-refusal: no-driver (x-test-forge-value), the agent with the
+# door's retry-after: 2, beside their markers. `expect` fails on the header
+# on any answer here, since no case expects the door's own refusal: the
+# caller gets the marker and not the header. A caller's request with the
+# header reaches neither the driver nor the agent with it.
+forged_sent=0
+nd=(-H "x-test-forge-value: no-driver")
+before=$(routed)
+expect 503 "no-driver: the agent answers with the door's refusal header" "${auth[@]}" "${nd[@]}" \
+  -H "x-test-answer: own" -H "x-test-forge-refusal: agent" "${door}/growth/release-helper/whoami"
+[[ "$(routed)" -eq "$((before + 1))" ]] || fail "no-driver: the agent's forged refusal did not reach the router"
+forged "no-driver: the agent's 503" x-test-refusal-sent-by-agent
+grep -qF "${no_driver_sentence}" "${work}/body" && fail "no-driver: the agent's 503 carries the door's sentence"
+expect 200 "no-driver: the driver adds the door's refusal header to its allow" "${auth[@]}" "${nd[@]}" \
+  -H "x-test-answer: own" -H "x-test-forge-refusal: driver" "${door}/growth/release-helper/whoami"
+forged "no-driver: the driver's allow" x-test-refusal-sent-by-driver
+expect 403 "no-driver: the driver refuses with the door's refusal header" "${auth[@]}" "${nd[@]}" \
+  -H "x-test-answer: deny" -H "x-test-forge-refusal: driver" "${door}/growth/release-helper/whoami"
+grep -q 'denied by the driver' "${work}/body" || fail "no-driver: the driver's forged refusal: not the driver's refusal"
+forged "no-driver: the driver's refusal" x-test-refusal-sent-by-driver
+expect 403 "no-driver: the driver redirects with the door's refusal header" "${auth[@]}" "${nd[@]}" \
+  -H "x-test-answer: redirect" -H "x-test-forge-refusal: driver" "${door}/growth/release-helper/whoami"
+grep -q 'redirected by the driver' "${work}/body" || fail "no-driver: the driver's forged redirect: not the driver's refusal"
+forged "no-driver: the driver's redirect" x-test-refusal-sent-by-driver
+before=$(routed)
+expect 403 "no-driver: the driver allows with the door's refusal header and names claims' actor" "${auth[@]}" \
+  "${nd[@]}" -H "x-test-answer: other" -H "x-test-forge-refusal: driver" "${door}/growth/release-helper/whoami"
+grep -q 'RBAC: access denied' "${work}/body" || fail "no-driver: the driver's forged allow for claims: not refused by the team check"
+nothing_routed "${before}" "no-driver: the driver's forged allow for claims"
+forged "no-driver: the team check's refusal of the driver's allow" x-test-refusal-sent-by-driver
+expect 200 "no-driver: a caller sends the door's refusal header" "${auth[@]}" -H "tenir-door-refusal: no-driver" \
+  -H "x-test-answer: own" "${door}/growth/release-helper/whoami"
+clean "no-driver: the caller's header" growth/release-helper--s1 growth/release-helper
+[[ "$(echoed '.headers["tenir-door-refusal"]')" == null ]] ||
+  fail "no-driver: the caller's tenir-door-refusal reached the router: $(echoed '.headers["tenir-door-refusal"]')"
+last_check=$(checked growth)
+jq -e '.headers["tenir-door-refusal"] == null' <<<"${last_check}" >/dev/null ||
+  fail "no-driver: the driver saw the caller's tenir-door-refusal: ${last_check}"
+echo "forged no-driver: ${forged_sent} answers were sent with tenir-door-refusal: no-driver, 1 by the agent and" \
+  "$((forged_sent - 1)) by the driver, and 1 request by a caller; none reached the caller or the agent as the door's"
+
 echo "== the candidate route"
 expect 200 "a session on a version" "${auth[@]}" -H "x-test-answer: own" \
   "${door}/growth/release-helper/_candidate/v1a2b3c4d/whoami"
