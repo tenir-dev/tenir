@@ -775,7 +775,7 @@ fn line_age(common: Option<&envoy::AccessLogCommon>, wall: std::time::SystemTime
 }
 
 /// How many lines for a 503 the driver writes for each agent in a minute
-/// ([`Said503`]).
+/// (`Said503`).
 pub const LINES_503_PER_MINUTE: usize = 10;
 
 /// The bound on the driver's lines for the 503s the door answered: at most
