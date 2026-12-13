@@ -817,20 +817,29 @@ where
             };
             // An agent is drafted from its inspection and its stage alone:
             // its trial is not built yet.
+            // An agent whose image was not read, or not staged where the
+            // charter names a registry, gets no draft: Tenir says why once
+            // and tries again, as for a task.
             if dir.workload.is_agent() {
-                if let Some(why) = found.unread.clone() {
-                    self.hold_draft(&status, &workload, &comments, charter, why)
-                        .await?;
-                    trials.clean(&declaration).await;
-                    continue;
+                let card = match draft::agent_held(&found, charter) {
+                    Some(why) => Err(why),
+                    None => {
+                        self.agent_card(main, &head, dir, &workload, &status, charter, *found)
+                            .await
+                    }
+                };
+                match card {
+                    Err(why) => {
+                        self.hold_draft(&status, &workload, &comments, charter, why)
+                            .await?;
+                    }
+                    Ok(body) => {
+                        if let Ok(mut unread) = self.unread.lock() {
+                            unread.remove(&number);
+                        }
+                        self.host.comment(&status.change, &body).await?;
+                    }
                 }
-                if let Ok(mut unread) = self.unread.lock() {
-                    unread.remove(&number);
-                }
-                let body = self
-                    .agent_card(main, &head, dir, &workload, &status, charter, *found)
-                    .await;
-                self.host.comment(&status.change, &body).await?;
                 trials.clean(&declaration).await;
                 continue;
             }
@@ -920,7 +929,8 @@ where
 
     /// The card of an agent's draft, with its completed files: from what the
     /// stage read of the image, the charter on main and the team's other
-    /// accepted workloads there.
+    /// accepted workloads there. A draft whose image names no digest is
+    /// not made: why, instead.
     #[allow(clippy::too_many_arguments)]
     async fn agent_card(
         &self,
@@ -931,7 +941,7 @@ where
         status: &ChangeStatus,
         charter: &tenir_record::charter::Charter,
         mut found: draft::Found,
-    ) -> String {
+    ) -> Result<String, String> {
         use tenir_record::workload::Completeness;
         let others: Vec<&tenir_record::workload::Workload> = main
             .workloads
@@ -944,6 +954,12 @@ where
             .map(|(_, d)| &d.workload)
             .collect();
         let mut agent = draft::complete_agent(&dir.workload, &found, charter, &others);
+        if agent.completed.image.digest().is_none() {
+            return Err(format!(
+                "Tenir read the image, but the draft would name {} with no digest, which the gate refuses.",
+                agent.completed.image
+            ));
+        }
         let labelled = found
             .inspection
             .as_ref()
@@ -983,7 +999,7 @@ where
         let needs_ops = draft::dry_run(main, &with_draft, &status.author, &self.packs);
         found.notes.extend(labelled.notes);
         let words = self.draft_words(workload, &found).await;
-        draft::agent_card(
+        Ok(draft::agent_card(
             &draft::Card {
                 workload,
                 completed: &agent.completed,
@@ -996,7 +1012,7 @@ where
             },
             &agent,
             &dir.workload,
-        )
+        ))
     }
 
     /// Whether the workload's files at the head are those that Tenir drafted

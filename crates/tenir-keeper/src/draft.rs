@@ -301,6 +301,33 @@ pub const AGENT_PORT: u16 = 80;
 /// step 4). Not measured: the trial is not built yet.
 pub const PROPOSED_RESUME: &str = "8s";
 
+/// Why an agent's draft is held, when it is: the image was not read, or,
+/// where the charter names a registry, it was not staged there. Each path
+/// that ends without an inspection says why in its notes.
+pub fn agent_held(found: &Found, charter: &Charter) -> Option<String> {
+    if let Some(why) = &found.unread {
+        return Some(why.clone());
+    }
+    let notes = || {
+        if found.notes.is_empty() {
+            None
+        } else {
+            Some(found.notes.join(" "))
+        }
+    };
+    if found.inspection.is_none() {
+        return Some(notes().unwrap_or_else(|| "Tenir has not read the image.".to_owned()));
+    }
+    if let Some(registry) = charter.registry()
+        && found.staged.is_none()
+    {
+        return Some(notes().unwrap_or_else(|| {
+            format!("Tenir has not staged the image into {}.", registry.wraps())
+        }));
+    }
+    None
+}
+
 /// The draft of an agent, from its inspection and its stage, with no trial.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentDraft {
@@ -540,13 +567,15 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
         "                 at https://agents.tenir-door.svc/{}/{}/",
         card.workload.team, card.workload.name
     );
-    let staged = match (&card.found.staged, card.charter.registry()) {
-        (Some(_), Some(registry)) => format!(
+    // The keeper drafts no agent that the charter's registry should hold
+    // and does not: "not staged" is said only where it names none.
+    let staged = match card.charter.registry() {
+        Some(registry) => format!(
             "{} copied into {} by its digest, nothing added",
             declared.image,
             registry.wraps()
         ),
-        _ => format!(
+        None => format!(
             "not staged: the charter names no registry, so the nodes pull {} from where its owner keeps it",
             w.image
         ),

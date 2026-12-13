@@ -334,9 +334,24 @@ const STAGED_DIGEST: &str =
 
 /// A stage that reads an agent's image as the notes sample's: port 80, the
 /// volume /data, a health check that asks /healthz; and copies it into the
-/// lab charter's registry. A task's declaration only moves on.
+/// lab charter's registry. A task's declaration only moves on. While `ends`
+/// holds what a stage ended with, it ends with that instead.
 #[derive(Default)]
-struct Stages(std::sync::Mutex<Vec<(u64, bool)>>);
+struct Stages {
+    steps: std::sync::Mutex<Vec<(u64, bool)>>,
+    ends: std::sync::Mutex<Option<tenir_keeper::draft::Found>>,
+}
+
+/// What the stand-in stage finds of `image`: the notes sample, staged.
+fn staged_found(image: &str) -> tenir_keeper::draft::Found {
+    tenir_keeper::draft::Found {
+        inspection: Some(notes_inspection(image)),
+        staged: Some(format!(
+            "ghcr.io/acme/agents/helper:stage-5555555555555555@{STAGED_DIGEST}"
+        )),
+        ..Default::default()
+    }
+}
 
 fn notes_inspection(reference: &str) -> tenir_oci::Inspection {
     serde_json::from_value(serde_json::json!({
@@ -376,20 +391,20 @@ impl tenir_keeper::trial::Trials for Stages {
     > {
         Box::pin(async move {
             let agent = declaration.declared.is_agent();
-            self.0
+            self.steps
                 .lock()
                 .unwrap()
                 .push((declaration.change.number, agent));
             if !agent {
                 return tenir_keeper::trial::Progress::Running;
             }
-            tenir_keeper::trial::Progress::Done(Box::new(tenir_keeper::draft::Found {
-                inspection: Some(notes_inspection(&declaration.image)),
-                staged: Some(format!(
-                    "ghcr.io/acme/agents/helper:stage-5555555555555555@{STAGED_DIGEST}"
-                )),
-                ..Default::default()
-            }))
+            let found = self
+                .ends
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| staged_found(&declaration.image));
+            tenir_keeper::trial::Progress::Done(Box::new(found))
         })
     }
     fn clean<'a>(
@@ -450,7 +465,7 @@ async fn a_declared_agent_is_drafted_from_its_staged_image_and_inspection() {
     }
     // The task's draft moves on every tick; the agent is staged once and
     // drafted once.
-    let steps = stages.0.lock().unwrap().clone();
+    let steps = stages.steps.lock().unwrap().clone();
     assert_eq!(
         steps
             .iter()
@@ -650,12 +665,92 @@ async fn an_agent_an_older_keeper_did_not_draft_is_drafted_now() {
     .unwrap();
     let (keeper, stages) = staging(host);
     keeper.tick().await;
-    assert_eq!(*stages.0.lock().unwrap(), [(helper.number, true)]);
+    assert_eq!(*stages.steps.lock().unwrap(), [(helper.number, true)]);
     let said = said(&keeper, &helper).await;
     assert!(
         said.iter().any(|b| tenir_githost::drafted::is_card(b)),
         "{said:#?}"
     );
+}
+
+/// Each way a stage ends without the image read or staged, as the cluster's
+/// stage ends it: no charter, no Jobs, no nodes, a stage that cannot start,
+/// the nodes unread where the charter names no registry, and an image read
+/// but not staged where it names one. Over several ticks the keeper says
+/// why once and drafts nothing; once the cause has passed, the draft comes.
+#[tokio::test]
+async fn an_agent_whose_image_was_not_read_or_staged_gets_no_draft_until_it_is() {
+    use tenir_keeper::draft::Found;
+    let notes = |notes: &[&str]| Found {
+        notes: notes.iter().map(|n| (*n).to_owned()).collect(),
+        ..Found::default()
+    };
+    let paths = [
+        notes(&["The cluster has no charter."]),
+        notes(&["Tenir could not read its Jobs: jobs.batch is forbidden."]),
+        notes(&["Tenir could not read the cluster's nodes: nodes is forbidden."]),
+        notes(&["Tenir could not start the stage: jobs.batch is forbidden."]),
+        notes(&[
+            tenir_keeper::trial::NO_REGISTRY_FOR_AGENTS,
+            "Tenir could not read the cluster's nodes: nodes is forbidden.",
+        ]),
+        Found {
+            staged: None,
+            ..staged_found("ghcr.io/acme/helper:1.0")
+        },
+    ];
+    for (i, ends) in paths.into_iter().enumerate() {
+        let dir = TempDir::new().unwrap();
+        let host = host(&dir);
+        let helper = host
+            .open_change_as(agent_declaration("growth", "helper"), "alice")
+            .unwrap();
+        let (mut keeper, stages) = staging(host);
+        keeper.draft_again_after = std::time::Duration::ZERO;
+        let why = ends
+            .notes
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "has not staged the image into ghcr.io/acme/agents".into());
+        *stages.ends.lock().unwrap() = Some(ends);
+        for _ in 0..4 {
+            keeper.tick().await;
+        }
+        let tries = stages.steps.lock().unwrap().len();
+        assert_eq!(tries, 4, "path {i}: tried again by itself");
+        let before = said(&keeper, &helper).await;
+        assert!(
+            !before.iter().any(|b| tenir_githost::drafted::is_card(b)),
+            "path {i}: no draft: {before:#?}"
+        );
+        let held: Vec<&String> = before
+            .iter()
+            .filter(|b| b.contains("Tenir has not drafted `growth/helper` yet"))
+            .collect();
+        assert_eq!(held.len(), 1, "path {i}: said once: {before:#?}");
+        assert!(held[0].contains(&why), "path {i}: {why}\n{}", held[0]);
+        assert!(
+            !held[0].contains("not staged: the charter names no registry"),
+            "path {i}: {}",
+            held[0]
+        );
+        // The cause passes: the draft comes, once.
+        *stages.ends.lock().unwrap() = None;
+        keeper.tick().await;
+        keeper.tick().await;
+        let after = said(&keeper, &helper).await;
+        let cards: Vec<&String> = after
+            .iter()
+            .filter(|b| tenir_githost::drafted::is_card(b))
+            .collect();
+        assert_eq!(cards.len(), 1, "path {i}: drafted once: {after:#?}");
+        assert!(
+            cards[0].contains(&format!("@{STAGED_DIGEST}"))
+                && cards[0].contains("copied into ghcr.io/acme/agents by its digest"),
+            "path {i}: {}",
+            cards[0]
+        );
+    }
 }
 
 /// A trial that reads the image when `file` is there, and says otherwise
