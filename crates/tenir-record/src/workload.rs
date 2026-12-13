@@ -190,11 +190,13 @@ impl Run {
 /// How an agent is called and kept running. Without `per`, one actor serves
 /// each session.
 ///
-/// What this release does with an agent: Tenir places an accepted agent and
-/// its team's session driver, and a caller that the agent lists reaches it
-/// through the door, one actor for each session. It does not yet draft an
-/// agent, run a trial of one, place a new version over a placed agent, take
-/// one off, or suspend, save, expire or end a session. So `suspendAfter`,
+/// What this release does with an agent: Tenir drafts a declared agent from
+/// its image, which it copies into the charter's registry by its digest and
+/// inspects, places an accepted agent and its team's session driver, and a
+/// caller that the agent lists reaches it through the door, one actor for
+/// each session. It does not yet run a trial of an agent, place a new
+/// version over a placed agent, take one off, or suspend, save, expire or
+/// end a session. So `suspendAfter`,
 /// `resumeWithin`, `sessions.expireAfter` and `moveEveryone`, here, and
 /// `saveEvery`, under `keep`, are accepted and not acted on yet. A change of
 /// a placed agent's `callers`, `resumeWithin`, `answerWithin`,
