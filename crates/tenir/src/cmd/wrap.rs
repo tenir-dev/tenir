@@ -140,7 +140,11 @@ pub fn run_stage(args: &Stage) -> anyhow::Result<ExitCode> {
             credentials: &credentials,
             endpoints: &args.common.endpoint,
         }))
-        .with_context(|| format!("staging {}", args.image))?;
+        .map_err(|e| match e {
+            // It names the image and the registry already.
+            tenir_oci::StageError::Missing { .. } => anyhow::Error::new(e),
+            e => anyhow::Error::new(e).context(format!("staging {}", args.image)),
+        })?;
     if args.common.json {
         println!("{}", serde_json::to_string_pretty(&staged)?);
     } else {

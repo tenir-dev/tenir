@@ -55,6 +55,18 @@ pub struct Staged {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StageError {
+    /// The registry answered, without the image: said once, with what the
+    /// owner can act on.
+    #[error(
+        "The cluster could not find the image {reference} in the registry {registry}{at}: the registry answered that it has no such image. Push it there under that name, or declare a name the cluster's nodes can pull."
+    )]
+    Missing {
+        /// The image as asked, with the tag it was asked by.
+        reference: String,
+        registry: String,
+        /// Where the registry was reached, when an endpoint names it.
+        at: String,
+    },
     #[error(transparent)]
     Read(#[from] WrapError),
     #[error(transparent)]
@@ -79,7 +91,8 @@ pub async fn stage(stage: &Stage<'_>) -> Result<Staged, StageError> {
         stage.endpoints,
         CONFIG_BYTES_MAX,
     )
-    .await?;
+    .await
+    .map_err(|e| missing(stage, e))?;
     // What the stage prints of the image, which the keeper reads from its
     // log, stays within the bounds of an agent's inspection.
     let inspection = original.inspection(stage.architecture)?.bounded();
@@ -109,9 +122,76 @@ pub async fn stage(stage: &Stage<'_>) -> Result<Staged, StageError> {
     })
 }
 
+/// A read the registry answered without the image, as
+/// [`StageError::Missing`]; any other error as it is.
+fn missing(stage: &Stage<'_>, error: WrapError) -> StageError {
+    let WrapError::Unreadable {
+        access: crate::registry::Access::Missing,
+        ..
+    } = &error
+    else {
+        return error.into();
+    };
+    let Ok(name) = stage.image.parse::<oci_client::Reference>() else {
+        return error.into();
+    };
+    let registry = name.registry().to_owned();
+    let at = stage
+        .endpoints
+        .iter()
+        .find(|e| e.registry == registry)
+        .map(|e| {
+            let scheme = if e.plain_http { "http" } else { "https" };
+            format!(", reached at {scheme}://{}", e.host)
+        })
+        .unwrap_or_default();
+    StageError::Missing {
+        reference: name.whole(),
+        registry,
+        at,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_the_registry_does_not_have_is_said_once_with_what_to_do() {
+        let endpoints = ["localhost:5001=http://kind-registry:5000"
+            .parse::<Endpoint>()
+            .expect("endpoint")];
+        let credentials = CredentialSource::DockerConfig;
+        let stage = Stage {
+            image: "localhost:5001/tenir/samples/notes",
+            to: "172.18.0.4:5000/tenir",
+            architecture: "amd64",
+            credentials: &credentials,
+            endpoints: &endpoints,
+        };
+        let error = missing(
+            &stage,
+            WrapError::Unreadable {
+                reference: stage.image.into(),
+                access: crate::registry::Access::Missing,
+            },
+        );
+        assert_eq!(
+            error.to_string(),
+            "The cluster could not find the image localhost:5001/tenir/samples/notes:latest in the registry localhost:5001, reached at http://kind-registry:5000: the registry answered that it has no such image. Push it there under that name, or declare a name the cluster's nodes can pull."
+        );
+        // Another refusal is said as it was.
+        let denied = missing(
+            &stage,
+            WrapError::Unreadable {
+                reference: stage.image.into(),
+                access: crate::registry::Access::Denied {
+                    reason: "no".into(),
+                },
+            },
+        );
+        assert!(matches!(denied, StageError::Read(_)), "{denied:?}");
+    }
 
     #[test]
     fn the_tag_comes_from_the_digest() {

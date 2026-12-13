@@ -1545,8 +1545,15 @@ where
 {
     use tenir_githost::GitHost;
 
-    // An owner declares the tag they pushed; Tenir pins it.
-    let tag = notes.split('@').next().unwrap_or(notes);
+    // An owner declares the tag they pushed; Tenir pins it. With no tag
+    // the registry is asked for `latest`, which the suite never pushes (suite
+    // run 49071871546: "the registry did not give the image: Missing").
+    let tag = format!(
+        "{}:{}",
+        notes.split('@').next().unwrap_or(notes),
+        super::task::SAMPLE_TAG
+    );
+    let tag = tag.as_str();
     let digest = notes
         .split_once('@')
         .map(|(_, d)| d.to_owned())
@@ -1592,6 +1599,18 @@ where
             .find(|c| c.body.contains(tenir_keeper::draft::DRAFTED))
         {
             break card.body.clone();
+        }
+        // Tenir said why it holds the draft: no card comes until the cause
+        // passes, so the scenario fails at once with Tenir's reason.
+        if let Some(held) = comments
+            .iter()
+            .find(|c| c.author == "tenir[bot]" && c.body.contains("<!-- tenir:declaration unread "))
+        {
+            anyhow::bail!(
+                "Tenir holds alice's draft and says why, after {} s: {}",
+                started.elapsed().as_secs(),
+                held.body
+            );
         }
         ensure!(
             started.elapsed() < ONE_STATUS,

@@ -423,7 +423,16 @@ impl ClusterTrials {
                     Err(tail) => {
                         // What the log says may hold what the image's
                         // config says: it does not close the fence.
-                        let mut tail = tail.replace("```", "'''");
+                        let tail = tail.replace("```", "'''");
+                        // A Job that tried twice prints the same words
+                        // twice: they are said once.
+                        let mut lines: Vec<&str> = Vec::new();
+                        for line in tail.lines() {
+                            if !lines.contains(&line) {
+                                lines.push(line);
+                            }
+                        }
+                        let mut tail = lines.join("\n");
                         if let Some((at, _)) = tail.char_indices().nth(STAGE_TAIL_CHARS_MAX) {
                             tail.truncate(at);
                             tail.push('…');
