@@ -64,6 +64,8 @@ Stop it and run it again with the same volume: the note and the `id` are still t
 
 Without Docker, from this folder: `go test ./...`, then `PORT=8080 NOTES_DIR=/tmp/notes go run .`.
 
+`/notes --port 8080` listens on 8080 whatever `PORT` says. The suite's `agent-first` builds an image from the sample with that command to show that Tenir's trial refuses an agent that does not listen on the port Agent Substrate sends requests to.
+
 `fixtures/agents/plain.sh` builds the image and runs it this way, and CI runs that script and `go test` (job `samples`). Nothing pushes the image.
 
 ## Start time

@@ -56,8 +56,9 @@ use crate::{Error, Keeper, RecordSource, Status, execute, materialise};
 /// What the declared agents' trials need, as this tick's drafting found.
 #[derive(Debug, Default)]
 pub(crate) struct Trying {
-    /// The teams with an open declaration of an agent.
-    pub teams: BTreeSet<String>,
+    /// The open declarations of agents, as the planner counts them, by
+    /// declaration.
+    pub declared: BTreeMap<u64, crate::plan::AgentTrial>,
     /// The open declarations of agents, by number.
     open: BTreeSet<u64>,
     /// The entries to place, by agent: the declaration and the entry.
@@ -70,13 +71,24 @@ pub(crate) struct Trying {
 
 impl Trying {
     pub fn start_tick(&mut self) {
-        self.teams.clear();
+        self.declared.clear();
         self.open.clear();
         self.wants.clear();
     }
 
-    pub fn open(&mut self, workload: &WorkloadRef, number: u64) {
-        self.teams.insert(workload.team.to_string());
+    pub fn open(
+        &mut self,
+        workload: &WorkloadRef,
+        number: u64,
+        declared: &tenir_record::workload::Workload,
+    ) {
+        self.declared.insert(
+            number,
+            crate::plan::AgentTrial {
+                team: workload.team.to_string(),
+                allocation: declared.allocation.clone(),
+            },
+        );
         self.open.insert(number);
     }
 

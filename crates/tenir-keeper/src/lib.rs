@@ -536,9 +536,9 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
     fn inputs_now(&self) -> plan::Inputs {
         let mut inputs = self.inputs.clone();
         if let Ok(trying) = self.trying.lock() {
-            inputs.agent_trials.extend(trying.teams.iter().cloned());
-            inputs.agent_trials.sort();
-            inputs.agent_trials.dedup();
+            inputs
+                .agent_trials
+                .extend(trying.declared.values().cloned());
         }
         if inputs.today.is_some() {
             inputs.today = Some(jiff::Timestamp::now().strftime("%Y-%m-%d").to_string());
@@ -802,7 +802,7 @@ where
             if dir.workload.is_agent()
                 && let Ok(mut trying) = self.trying.lock()
             {
-                trying.open(&workload, status.change.number);
+                trying.open(&workload, status.change.number, &dir.workload);
             }
             // A head whose trial refused the image is not tried again.
             if self
