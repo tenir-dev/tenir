@@ -121,9 +121,12 @@ pub trait Checker {
     }
 
     /// The teams among `teams` whose session driver has no replica that
-    /// leads: its Lease has no holder or was not renewed within its
-    /// duration, or its Deployment has no replica ready. Empty when every
-    /// driver leads, and when the checker does not ask.
+    /// leads: its Lease has no holder, its holder is no ready pod of the
+    /// driver's Deployment, or the keeper has not seen it renewed within its
+    /// duration. Empty when every driver leads, and when the checker does
+    /// not ask: this default and `NoChecks` do not, and let every step that
+    /// restarts workers go, which suits checkers made for tests alone. The
+    /// keeper's production checker, `PlatformChecks`, asks the cluster.
     fn drivers_down(&self, _teams: &[Name]) -> impl Future<Output = Vec<DriverDown>> + Send {
         async { Vec::new() }
     }

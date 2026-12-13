@@ -1070,6 +1070,7 @@ pub(crate) fn settings_words(settings: &Settings) -> Vec<String> {
         } else {
             "The record has no task, so no run is cut and no schedule pauses.".to_owned()
         });
+        lines.push("While a team has a placed agent, the change waits until every such team's session driver leads, since a driver saves the sessions on a worker that ends: nothing of it opens, pauses or merges before then, and a pull request of it that is open meanwhile is closed by Tenir and opened again once they lead.".to_owned());
         let hooked = settings
             .changes
             .iter()

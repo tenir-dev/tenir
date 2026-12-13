@@ -959,18 +959,12 @@ enum PullRead {
 }
 
 impl<P: Probe + Sync> PlatformChecks<P> {
-    /// One look at the pods of `namespace` whose `container` cannot pull its
-    /// image, where `account` names a pull Secret. Only that container is
-    /// read: in the door's pods, the key relay, which runs Tenir's image.
-    /// Envoy's image comes from where the release pins it, or the charter's
-    /// mirror, so a pod whose Envoy cannot pull is left to `ready` and the
-    /// GitOps engine's words. Without a pull Secret, no pod is listed.
     /// Why a team's session driver has no replica that leads, or nothing
     /// when one does (design 11 and 19.9). A replica leads while it holds
-    /// the driver's Lease and renews it, so the Lease must name a holder
-    /// that this keeper has seen renew it within its duration, by its own
-    /// monotonic clock ([`Self::judge`]), and the Deployment must have a
-    /// replica ready. The driver's own health service is the door's
+    /// the driver's Lease and renews it, so the Deployment must have a
+    /// replica ready, the Lease's holder must be one of its pods that is
+    /// ready, by name, and this keeper must have seen the Lease renewed
+    /// within its duration, by its own monotonic clock ([`Self::judge`]). The driver's own health service is the door's
     /// to ask: its port admits the door alone.
     pub(crate) async fn driver_down(&self, team: &Name) -> Option<String> {
         let namespace = render::runs_namespace(team);
@@ -1061,6 +1055,12 @@ impl<P: Probe + Sync> PlatformChecks<P> {
         }
     }
 
+    /// One look at the pods of `namespace` whose `container` cannot pull its
+    /// image, where `account` names a pull Secret. Only that container is
+    /// read: in the door's pods, the key relay, which runs Tenir's image.
+    /// Envoy's image comes from where the release pins it, or the charter's
+    /// mirror, so a pod whose Envoy cannot pull is left to `ready` and the
+    /// GitOps engine's words. Without a pull Secret, no pod is listed.
     async fn pull_read(
         &self,
         namespace: &str,

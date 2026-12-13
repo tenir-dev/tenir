@@ -3840,7 +3840,12 @@ where
         let down = self.checker.drivers_down(&teams).await;
         let at = now();
         let (earliest, said) = {
-            let mut seen = self.drivers_since.lock().ok()?;
+            // A lock that a panic poisoned still holds what was seen: the
+            // step waits, never goes on for want of it.
+            let mut seen = self
+                .drivers_since
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             seen.retain(|team, _| down.iter().any(|d| d.team.as_str() == team));
             if down.is_empty() {
                 return None;
