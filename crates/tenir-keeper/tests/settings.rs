@@ -3200,6 +3200,10 @@ async fn a_pool_change_waits_for_a_team_whose_driver_does_not_lead_and_says_whic
     }
     let why = said.expect("the pool step is held");
     assert!(why.contains("pool step"), "{why}");
+    assert!(
+        why.contains("If they do not lead within 60m, the pause step of tenir-workers's settings change fails,"),
+        "{why}"
+    );
     assert!(why.contains("0 of 2 replicas ready"), "{why}");
     assert!(
         why.contains("Every task's schedule is paused since #"),
@@ -4029,6 +4033,13 @@ async fn a_driver_lost_before_agent_substrate_s_pause_holds_it_with_nothing_paus
     };
     assert_eq!(step, "The pause step of agent-substrate");
     assert!(!why.contains("schedule is paused"), "nothing paused: {why}");
+    // The step that fails is the one the upgrade is at, before the pause.
+    assert!(
+        why.contains(
+            "If they do not lead within 60m, the node-agent step of agent-substrate fails,"
+        ),
+        "{why}"
+    );
     for _ in 0..3 {
         assert!(matches!(
             keeper.tick().await,
@@ -4086,7 +4097,7 @@ async fn a_driver_lost_after_the_pause_holds_the_roll_and_says_the_schedules_are
     );
     for words in [
         "This change is under way, so nothing else of the platform moves while it waits, neither a release of Tenir nor a workload's coming-off.",
-        "If they do not lead within 60m, the step fails, and the decision for a failed step asks ops what to do.",
+        "If they do not lead within 60m, the pause step of agent-substrate fails, and the decision for a failed step asks ops what to do.",
     ] {
         assert!(why.contains(words), "{words:?} in {why}");
     }
@@ -4261,7 +4272,10 @@ async fn an_open_roll_whose_driver_is_lost_past_its_time_is_closed_and_its_step_
     match keeper.tick().await {
         Status::AwaitingDrivers { late, why, .. } => {
             assert!(late, "{why}");
-            assert!(why.contains("so the step fails"), "{why}");
+            assert!(
+                why.contains("so the pause step of agent-substrate fails"),
+                "{why}"
+            );
         }
         other => panic!("{other:?}"),
     }

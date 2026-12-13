@@ -1418,7 +1418,7 @@ where
                                 platform,
                                 &format!("The repair that reverts {reverted}"),
                                 "",
-                                false,
+                                None,
                             )
                             .await
                     {
@@ -2930,7 +2930,7 @@ where
                     platform,
                     &format!("The change of {}'s settings", settings.component.name),
                     "",
-                    false,
+                    None,
                 )
                 .await
         {
@@ -3638,7 +3638,7 @@ where
         // driver lost in the middle.
         if self.planned_restarts(planned)
             && let Some(held) = self
-                .drivers_wait(record, platform, &planned_words(planned), "", false)
+                .drivers_wait(record, platform, &planned_words(planned), "", None)
                 .await
         {
             return Ok(held);
@@ -3677,8 +3677,9 @@ where
 
     /// The step, in words, that the merge of `found`, an open pull request
     /// of Tenir's, starts and that restarts the pool's workers, with the
-    /// change it is a step of when that change is under way, and whether
-    /// that change's schedules are paused. The same pull
+    /// change it is a step of when that change is under way, with the step
+    /// that fails once its wait is overdue, and whether that change's
+    /// schedules are paused. The same pull
     /// requests whose opening waits for the drivers: the step of a change
     /// under way that rolls the pools or pauses the schedules for a later
     /// step that does, the step of a paused settings change that brings its
@@ -3689,7 +3690,7 @@ where
         record: &Snapshot,
         platform: &Platform,
         found: &ChangeStatus,
-    ) -> Option<(String, Option<InChange>, bool)> {
+    ) -> Option<Restarts> {
         let branch = found.change.branch.as_str();
         // A repair that reverts a change of the pool renders its workers as
         // they were.
@@ -3699,7 +3700,11 @@ where
                 .paths
                 .iter()
                 .any(|p| pools.contains(p))
-                .then(|| (format!("The repair \"{}\"", found.title), None, false));
+                .then(|| Restarts {
+                    step: format!("The repair \"{}\"", found.title),
+                    under_way: None,
+                    paused: false,
+                });
         }
         let under_way: Vec<&Component> = platform
             .components
@@ -3710,14 +3715,22 @@ where
             let change = component.change.as_ref().expect("a change under way");
             if self.pausing(record, change) {
                 if branch == self.step_branch(&change.entry, change.step.as_str()) {
-                    return Some((
-                        format!(
+                    // Its pause step fails, whose undo lifts the pause.
+                    return Some(Restarts {
+                        step: format!(
                             "The {} step of {}'s settings change",
                             change.step, component.name
                         ),
-                        Some(change.clone()),
-                        true,
-                    ));
+                        under_way: Some((
+                            change.clone(),
+                            format!(
+                                "the {} step of {}'s settings change",
+                                plan::PAUSE_STEP,
+                                component.name
+                            ),
+                        )),
+                        paused: true,
+                    });
                 }
                 continue;
             }
@@ -3732,11 +3745,15 @@ where
                 && opens_a_roll(&steps, at + 1)
                 && branch == self.step_branch(&change.entry, following.id.as_str())
             {
-                return Some((
-                    format!("The {} step of {}", following.id, component.name),
-                    Some(change.clone()),
-                    change.paused,
-                ));
+                // The step before it fails, the one the change is at.
+                return Some(Restarts {
+                    step: format!("The {} step of {}", following.id, component.name),
+                    under_way: Some((
+                        change.clone(),
+                        format!("the {} step of {}", change.step, component.name),
+                    )),
+                    paused: change.paused,
+                });
             }
         }
         if !under_way.is_empty() {
@@ -3753,11 +3770,11 @@ where
                 format!("{}{id}", self.branch_prefix)
             };
             if branch == opens {
-                return Some((
-                    format!("The change of {}'s settings", settings.component.name),
-                    None,
-                    false,
-                ));
+                return Some(Restarts {
+                    step: format!("The change of {}'s settings", settings.component.name),
+                    under_way: None,
+                    paused: false,
+                });
             }
         }
         if let (Some(planned), _) = self.next_planned(record)
@@ -3766,7 +3783,11 @@ where
         {
             let id = execute::entry_id(record, &self.cluster, &execute::stem(&planned));
             if branch == self.step_branch(&id, &first.id) {
-                return Some((planned_words(&planned), None, false));
+                return Some(Restarts {
+                    step: planned_words(&planned),
+                    under_way: None,
+                    paused: false,
+                });
             }
         }
         None
@@ -3821,16 +3842,22 @@ where
         if platform.agents.is_empty() {
             return Ok(MergeHold::Free);
         }
-        let Some((step, change, paused)) = self.restarts_on_merge(record, platform, found) else {
+        let Some(Restarts {
+            step,
+            under_way: change,
+            paused,
+        }) = self.restarts_on_merge(record, platform, found)
+        else {
             return Ok(MergeHold::Free);
         };
         let extra = match (&change, paused) {
-            (Some(change), true) => self.paused_words(record, change).await,
+            (Some((change, _)), true) => self.paused_words(record, change).await,
             _ => String::new(),
         };
         let under_way = change.is_some();
+        let fails = change.as_ref().map(|(_, fails)| fails.as_str());
         let Some(held) = self
-            .drivers_wait(record, platform, &step, &extra, under_way)
+            .drivers_wait(record, platform, &step, &extra, fails)
             .await
         else {
             return Ok(MergeHold::Free);
@@ -3882,24 +3909,21 @@ where
     /// status names the teams whose driver does not lead and since when
     /// this keeper saw it, with what it read, and `extra` after it.
     ///
-    /// For a step that starts a change (`under_way` false) the wait has no
-    /// end of its own: nothing of the change has begun, its ways out move,
-    /// and past `drivers_within` ops are told once. Inside a change under
-    /// way, the callers fail the step once the wait is overdue
-    /// (`drivers_seen`, `drivers_check`).
+    /// For a step that starts a change (`fails` none) the wait has no end
+    /// of its own: nothing of the change has begun, its ways out move, and
+    /// past `drivers_within` ops are told once. Inside a change under way,
+    /// `fails` names, in words, the step that fails once the wait is
+    /// overdue, which the callers fail (`drivers_seen`, `drivers_check`).
     async fn drivers_wait(
         &self,
         record: &Snapshot,
         platform: &Platform,
         step: &str,
         extra: &str,
-        under_way: bool,
+        fails: Option<&str>,
     ) -> Option<Status> {
         let down = self.drivers_seen(platform).await?;
-        Some(
-            self.drivers_status(record, &down, step, extra, under_way)
-                .await,
-        )
+        Some(self.drivers_status(record, &down, step, extra, fails).await)
     }
 
     /// The teams with a placed agent whose session driver does not lead, as
@@ -3981,14 +4005,15 @@ where
     /// Before a change starts, nothing of it has begun, its ways out move,
     /// and the wait has no end but the drivers leading: past its time, ops
     /// are told once. Inside a change under way nothing else of the platform
-    /// moves, and past its time the step fails.
+    /// moves, and past its time the step `fails` names fails: the step the
+    /// change is at, before the one that waits.
     async fn drivers_status(
         &self,
         record: &Snapshot,
         down: &DriversDown,
         step: &str,
         extra: &str,
-        under_way: bool,
+        fails: Option<&str>,
     ) -> Status {
         let minutes = self.drivers_within.as_secs() / 60;
         let mut why = format!(
@@ -3996,14 +4021,14 @@ where
             down.names.join(", "),
             down.said.join("; ")
         );
-        if under_way {
+        if let Some(fails) = fails {
             if down.late {
                 why.push_str(&format!(
-                    " This has lasted over {minutes}m inside a change under way, so the step fails as a step that cannot go on, and the decision for a failed step asks ops what to do. Nothing rolls by itself."
+                    " This has lasted over {minutes}m inside a change under way, so {fails} fails as a step that cannot go on, and the decision for a failed step asks ops what to do. Nothing rolls by itself."
                 ));
             } else {
                 why.push_str(&format!(
-                    " {DRIVERS_UNDER_WAY} If they do not lead within {minutes}m, the step fails, and the decision for a failed step asks ops what to do. Nothing rolls by itself."
+                    " {DRIVERS_UNDER_WAY} If they do not lead within {minutes}m, {fails} fails, and the decision for a failed step asks ops what to do. Nothing rolls by itself."
                 ));
             }
         } else if down.late {
@@ -5091,7 +5116,11 @@ where
                         step.id, component.name
                     ),
                     &words,
-                    true,
+                    Some(&format!(
+                        "the {} step of {}'s settings change",
+                        plan::PAUSE_STEP,
+                        component.name
+                    )),
                 )
                 .await);
         }
@@ -5838,7 +5867,7 @@ where
                         &down,
                         &format!("The {} step of {}", following.id, component.name),
                         &paused,
-                        true,
+                        Some(&format!("the {} step of {}", step.id, component.name)),
                     )
                     .await);
             }
@@ -6215,6 +6244,18 @@ struct DriverSeen {
     /// When it was first seen to lead again, at the ticks since the last
     /// one that saw it not lead.
     leads_since: Option<Timestamp>,
+}
+
+/// A pull request whose merge restarts the pool's workers, as
+/// `restarts_on_merge` finds it.
+struct Restarts {
+    /// Its step, in words.
+    step: String,
+    /// The change under way it is a step of, with the step that fails, in
+    /// words, once its wait for the drivers is overdue.
+    under_way: Option<(InChange, String)>,
+    /// Whether that change's schedules are paused.
+    paused: bool,
 }
 
 /// Whether an open pull request of Tenir's may merge as far as the drivers
