@@ -354,16 +354,24 @@ pub const SHOWN_CHARS_MAX: usize = 120;
 /// [`SHOWN_CHARS_MAX`] characters; and with nothing that reads as one of
 /// Tenir's marks.
 pub fn shown(value: &str) -> String {
+    shown_within(value, SHOWN_CHARS_MAX)
+}
+
+/// The most characters of a note on an image's label that Tenir shows.
+pub const NOTE_CHARS_MAX: usize = 400;
+
+/// [`shown`], cut at `max` characters.
+pub fn shown_within(value: &str, max: usize) -> String {
     let mut text: String = value
         .chars()
-        .take(SHOWN_CHARS_MAX)
+        .take(max)
         .map(|c| match c {
             '`' => '\'',
             c if c.is_control() => '?',
             c => c,
         })
         .collect();
-    if value.chars().count() > SHOWN_CHARS_MAX {
+    if value.chars().count() > max {
         text.push('…');
     }
     format!("`{}`", unmarked(&text))
@@ -555,6 +563,7 @@ pub fn complete_agent(
     }
     let mut serve = workload.serve.take().unwrap_or_default();
     if let Some(i) = inspection {
+        warnings.extend(i.cut.iter().cloned());
         let ports: Vec<String> = i.exposed_ports.iter().map(|p| shown(p)).collect();
         if !i.exposes(AGENT_PORT) {
             warnings.push(format!(
@@ -1473,6 +1482,7 @@ mod tests {
                 health_check: false,
                 health_path: None,
                 health_port: None,
+                cut: Vec::new(),
             }),
             ..Found::default()
         };

@@ -295,10 +295,71 @@ pub(crate) async fn open(
     credentials: &CredentialSource,
     endpoints: &[Endpoint],
 ) -> Result<(Client, Image), WrapError> {
+    open_within(given, architecture, credentials, endpoints, usize::MAX).await
+}
+
+/// [`open`], with the image's config read up to `config_max` bytes and
+/// refused past it.
+pub(crate) async fn open_within(
+    given: &str,
+    architecture: &str,
+    credentials: &CredentialSource,
+    endpoints: &[Endpoint],
+    config_max: usize,
+) -> Result<(Client, Image), WrapError> {
     let name = parse(given)?;
     let (client, auth, at) = client(&name, credentials, endpoints)?;
-    let image = read(&client, &auth, given, &name, &at, architecture).await?;
+    let image = read(&client, &auth, given, &name, &at, architecture, config_max).await?;
     Ok((client, image))
+}
+
+/// A buffer that takes at most `max` bytes, then refuses what is written.
+pub(crate) struct Bounded {
+    pub bytes: Vec<u8>,
+    max: usize,
+    /// Whether more than `max` bytes came.
+    pub over: bool,
+}
+
+impl Bounded {
+    pub fn new(max: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            max,
+            over: false,
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for Bounded {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.bytes.len().saturating_add(buf.len()) > self.max {
+            self.over = true;
+            return std::task::Poll::Ready(Err(std::io::Error::other(
+                "more bytes than Tenir reads",
+            )));
+        }
+        self.bytes.extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
 }
 
 /// Reads `given` for linux on `architecture`: from an index, the entry for
@@ -310,6 +371,7 @@ async fn read(
     name: &Reference,
     parsed: &Reference,
     architecture: &str,
+    config_max: usize,
 ) -> Result<Image, WrapError> {
     let unreadable = |error: oci_client::errors::OciDistributionError| WrapError::Unreadable {
         reference: given.to_owned(),
@@ -343,12 +405,31 @@ async fn read(
         .pointer("/config/digest")
         .and_then(Value::as_str)
         .ok_or_else(|| malformed(given, "its manifest names no config"))?;
-    let mut config = Vec::new();
-    client
+    let too_big = || {
+        malformed(
+            given,
+            format!("its config is larger than the {config_max} bytes Tenir reads of it"),
+        )
+    };
+    if manifest
+        .pointer("/config/size")
+        .and_then(Value::as_u64)
+        .is_some_and(|size| usize::try_from(size).map_or(true, |size| size > config_max))
+    {
+        return Err(too_big());
+    }
+    let mut config = Bounded::new(config_max);
+    if let Err(e) = client
         .pull_blob(&reference, config_digest, &mut config)
         .await
-        .map_err(unreadable)?;
-    let config = document(given, &config, "its config")?;
+    {
+        return Err(if config.over {
+            too_big()
+        } else {
+            unreadable(e)
+        });
+    }
+    let config = document(given, &config.bytes, "its config")?;
     let os = config.get("os").and_then(Value::as_str).unwrap_or_default();
     let arch = config
         .get("architecture")

@@ -73,6 +73,52 @@ pub struct Inspection {
     /// one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_port: Option<u16>,
+    /// What the bounds of an agent's inspection cut, one sentence for each
+    /// bound, for the owner: see [`Inspection::bounded`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut: Vec<String>,
+}
+
+/// The most bytes of an image's config read for an agent.
+pub const CONFIG_BYTES_MAX: usize = 4 << 20;
+/// The most volumes taken from an agent's image.
+pub const VOLUMES_TAKEN_MAX: usize = 64;
+/// The most exposed ports taken from an agent's image.
+pub const PORTS_TAKEN_MAX: usize = 64;
+/// The most labels taken from an agent's image.
+pub const LABELS_TAKEN_MAX: usize = 128;
+/// The most names of environment variables taken from an agent's image.
+pub const ENV_NAMES_TAKEN_MAX: usize = 128;
+/// The most arguments of its entrypoint and command, together, taken from
+/// an agent's image.
+pub const ARGS_TAKEN_MAX: usize = 64;
+/// The most characters of any one value taken from an agent's image: a
+/// volume, a port, a label's name or value, a variable's name, an
+/// argument, the working directory, the user, the health check's path.
+pub const VALUE_CHARS_MAX: usize = 1024;
+
+fn long(value: &str) -> bool {
+    value.chars().count() > VALUE_CHARS_MAX
+}
+
+/// `items` without those longer than [`VALUE_CHARS_MAX`], and at most `max`
+/// of the others, with a sentence in `cut` for each bound that cut.
+fn bound_list(items: &mut Vec<String>, max: usize, what: &str, cut: &mut Vec<String>) {
+    let before = items.len();
+    items.retain(|v| !long(v));
+    if before > items.len() {
+        cut.push(format!(
+            "Tenir left out {} {what} of the image longer than {VALUE_CHARS_MAX} characters.",
+            before - items.len()
+        ));
+    }
+    if items.len() > max {
+        cut.push(format!(
+            "The image lists {} {what}, and Tenir takes at most {max}: it took the first {max}.",
+            items.len()
+        ));
+        items.truncate(max);
+    }
 }
 
 impl Inspection {
@@ -83,6 +129,73 @@ impl Inspection {
             .chain(&self.command)
             .cloned()
             .collect()
+    }
+
+    /// This inspection within the bounds that hold for an agent's image,
+    /// whose values reach the card, the drafted file and the stage pod's
+    /// log: at most [`VOLUMES_TAKEN_MAX`] volumes, [`PORTS_TAKEN_MAX`]
+    /// ports, [`LABELS_TAKEN_MAX`] labels, [`ENV_NAMES_TAKEN_MAX`]
+    /// variable names and [`ARGS_TAKEN_MAX`] arguments, and no value longer
+    /// than [`VALUE_CHARS_MAX`] characters. Each bound that cuts adds a
+    /// sentence to `cut`, which names no value of the image. Bounding twice
+    /// cuts nothing more.
+    #[must_use]
+    pub fn bounded(mut self) -> Self {
+        let mut cut = std::mem::take(&mut self.cut);
+        bound_list(&mut self.volumes, VOLUMES_TAKEN_MAX, "volumes", &mut cut);
+        bound_list(
+            &mut self.exposed_ports,
+            PORTS_TAKEN_MAX,
+            "exposed ports",
+            &mut cut,
+        );
+        bound_list(
+            &mut self.env_names,
+            ENV_NAMES_TAKEN_MAX,
+            "environment variables",
+            &mut cut,
+        );
+        let before = self.labels.len();
+        self.labels.retain(|k, v| !long(k) && !long(v));
+        if before > self.labels.len() {
+            cut.push(format!(
+                "Tenir left out {} labels of the image longer than {VALUE_CHARS_MAX} characters.",
+                before - self.labels.len()
+            ));
+        }
+        if self.labels.len() > LABELS_TAKEN_MAX {
+            cut.push(format!(
+                "The image has {} labels, and Tenir takes at most {LABELS_TAKEN_MAX}: it took the first {LABELS_TAKEN_MAX} by name.",
+                self.labels.len()
+            ));
+            self.labels = std::mem::take(&mut self.labels)
+                .into_iter()
+                .take(LABELS_TAKEN_MAX)
+                .collect();
+        }
+        let args = self.entrypoint.len() + self.command.len();
+        if args > ARGS_TAKEN_MAX || self.entrypoint.iter().chain(&self.command).any(|a| long(a)) {
+            cut.push(format!(
+                "The image's command is longer than Tenir keeps of an agent's, {ARGS_TAKEN_MAX} arguments of at most {VALUE_CHARS_MAX} characters, so it is not kept: an agent runs its image's own command."
+            ));
+            self.entrypoint.clear();
+            self.command.clear();
+        }
+        for (value, what) in [
+            (&mut self.working_dir, "working directory"),
+            (&mut self.user, "user"),
+            (&mut self.health_path, "health check's path"),
+        ] {
+            if value.as_deref().is_some_and(long) {
+                cut.push(format!(
+                    "The image's {what} is longer than {VALUE_CHARS_MAX} characters, so Tenir did not take it."
+                ));
+                *value = None;
+            }
+        }
+        cut.dedup();
+        self.cut = cut;
+        self
     }
 
     /// Whether the image exposes `port` over TCP.
@@ -212,6 +325,36 @@ pub async fn inspect(
     credentials: &CredentialSource,
     endpoints: &[Endpoint],
 ) -> Result<Inspection, InspectError> {
+    inspect_within(reference, architecture, credentials, endpoints, None).await
+}
+
+/// [`inspect`], for an agent's image: its config read only up to
+/// [`CONFIG_BYTES_MAX`], refused past it, and the inspection
+/// [bounded](Inspection::bounded).
+pub async fn inspect_agent(
+    reference: &str,
+    architecture: &str,
+    credentials: &CredentialSource,
+    endpoints: &[Endpoint],
+) -> Result<Inspection, InspectError> {
+    inspect_within(
+        reference,
+        architecture,
+        credentials,
+        endpoints,
+        Some(CONFIG_BYTES_MAX),
+    )
+    .await
+    .map(Inspection::bounded)
+}
+
+async fn inspect_within(
+    reference: &str,
+    architecture: &str,
+    credentials: &CredentialSource,
+    endpoints: &[Endpoint],
+    config_max: Option<usize>,
+) -> Result<Inspection, InspectError> {
     let not_a_reference = |e: oci_client::ParseError| InspectError::Reference {
         reference: reference.to_owned(),
         reason: e.to_string(),
@@ -264,10 +407,43 @@ pub async fn inspect(
         }
     };
 
-    let (manifest, digest, config) = client
-        .pull_manifest_and_config(&image, &auth)
-        .await
-        .map_err(unreadable)?;
+    let (manifest, digest, config) = match config_max {
+        None => client
+            .pull_manifest_and_config(&image, &auth)
+            .await
+            .map_err(unreadable)?,
+        Some(max) => {
+            let (manifest, digest) = client
+                .pull_image_manifest(&image, &auth)
+                .await
+                .map_err(unreadable)?;
+            let too_big = || InspectError::Malformed {
+                reference: reference.to_owned(),
+                reason: format!(
+                    "its config is larger than the {max} bytes Tenir reads of an agent's image"
+                ),
+            };
+            if usize::try_from(manifest.config.size).map_or(true, |size| size > max) {
+                return Err(too_big());
+            }
+            let mut config = crate::wrap::Bounded::new(max);
+            if let Err(e) = client
+                .pull_blob(&image, &manifest.config, &mut config)
+                .await
+            {
+                return Err(if config.over {
+                    too_big()
+                } else {
+                    unreadable(e)
+                });
+            }
+            let config = String::from_utf8(config.bytes).map_err(|_| InspectError::Malformed {
+                reference: reference.to_owned(),
+                reason: "its config is not UTF-8".into(),
+            })?;
+            (manifest, digest, config)
+        }
+    };
     let pinned = format!(
         "{}/{}@{digest}",
         named.resolve_registry(),
@@ -359,6 +535,7 @@ pub(crate) fn from_config(
             .is_some_and(|form| form != "NONE"),
         health_path: health.as_ref().map(|(path, _)| path.clone()),
         health_port: health.and_then(|(_, port)| port),
+        cut: Vec::new(),
     })
 }
 
@@ -388,6 +565,7 @@ mod tests {
             health_check: false,
             health_path: None,
             health_port: None,
+            cut: Vec::new(),
         };
         assert_eq!(inspection.argv(), ["/agent", "--goal", "x"]);
     }
@@ -491,5 +669,58 @@ mod tests {
         ] {
             assert!(json.get(field).is_none(), "{field} in {json}");
         }
+    }
+
+    #[test]
+    fn an_agent_s_inspection_is_bounded_and_says_what_was_cut() {
+        let long = "x".repeat(VALUE_CHARS_MAX + 1);
+        let mut labels: BTreeMap<String, String> = (0..200)
+            .map(|n| (format!("l{n:03}"), "v".to_owned()))
+            .collect();
+        labels.insert(long.clone(), "v".into());
+        let inspection = Inspection {
+            reference: "r:1".into(),
+            pinned: "r@sha256:0".into(),
+            digest: "sha256:0".into(),
+            index_digest: None,
+            os: "linux".into(),
+            architecture: "arm64".into(),
+            entrypoint: vec!["/agent".into(); 100],
+            command: Vec::new(),
+            working_dir: Some(long.clone()),
+            user: None,
+            env_names: (0..500).map(|n| format!("E{n}")).collect(),
+            labels,
+            layers: 1,
+            size: 1,
+            exposed_ports: vec!["80/tcp".into(), long.clone()],
+            volumes: (0..1000).map(|n| format!("/v{n}")).collect(),
+            health_check: true,
+            health_path: Some(format!("/{long}")),
+            health_port: None,
+            cut: Vec::new(),
+        };
+        let bounded = inspection.bounded();
+        assert_eq!(bounded.volumes.len(), VOLUMES_TAKEN_MAX);
+        assert_eq!(bounded.exposed_ports, ["80/tcp"]);
+        assert_eq!(bounded.env_names.len(), ENV_NAMES_TAKEN_MAX);
+        assert_eq!(bounded.labels.len(), LABELS_TAKEN_MAX);
+        assert!(bounded.entrypoint.is_empty());
+        assert_eq!(bounded.working_dir, None);
+        assert_eq!(bounded.health_path, None);
+        assert_eq!(bounded.cut.len(), 8, "{:#?}", bounded.cut);
+        assert!(bounded.cut.iter().all(|c| !c.contains(&long)));
+        // Bounding twice cuts nothing more.
+        assert_eq!(bounded.clone().bounded(), bounded);
+    }
+
+    #[tokio::test]
+    async fn a_bounded_buffer_refuses_what_passes_its_bound() {
+        use tokio::io::AsyncWriteExt;
+        let mut buffer = crate::wrap::Bounded::new(4);
+        buffer.write_all(b"abcd").await.expect("within");
+        assert!(buffer.write_all(b"e").await.is_err());
+        assert!(buffer.over);
+        assert_eq!(buffer.bytes, b"abcd");
     }
 }

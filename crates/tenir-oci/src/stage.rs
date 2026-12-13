@@ -15,9 +15,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::copy::{CopyError, ImageCopy};
+use crate::inspect::CONFIG_BYTES_MAX;
 use crate::inspect::{InspectError, Inspection};
 use crate::registry::CredentialSource;
-use crate::wrap::{Endpoint, WrapError, open};
+use crate::wrap::{Endpoint, WrapError, open_within};
 
 /// Blobs copied at once.
 const JOBS: usize = 4;
@@ -71,14 +72,17 @@ pub fn tag(digest: &str) -> String {
 /// Copies `stage.image`, for `stage.architecture`, into `stage.to` by its
 /// digest.
 pub async fn stage(stage: &Stage<'_>) -> Result<Staged, StageError> {
-    let (_, original) = open(
+    let (_, original) = open_within(
         stage.image,
         stage.architecture,
         stage.credentials,
         stage.endpoints,
+        CONFIG_BYTES_MAX,
     )
     .await?;
-    let inspection = original.inspection(stage.architecture)?;
+    // What the stage prints of the image, which the keeper reads from its
+    // log, stays within the bounds of an agent's inspection.
+    let inspection = original.inspection(stage.architecture)?.bounded();
     let name = original
         .name
         .repository()

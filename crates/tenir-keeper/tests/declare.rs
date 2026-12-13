@@ -903,6 +903,93 @@ async fn an_agent_s_image_values_reach_the_card_escaped() {
     }
 }
 
+/// An image with thousands of volumes and ports gives a bounded card: the
+/// keeper takes at most 64 of each, the draft keeps at most 31, and the
+/// card says what each bound cut (review finding 4).
+#[tokio::test]
+async fn an_agent_s_image_with_thousands_of_volumes_gives_a_bounded_card() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let helper = host
+        .open_change_as(agent_declaration("growth", "helper"), "alice")
+        .unwrap();
+    let (keeper, stages) = staging(host);
+    let mut found = staged_found("ghcr.io/acme/helper:1.0");
+    let inspection = found.inspection.as_mut().unwrap();
+    inspection.volumes = (0..5000).map(|n| format!("/v{n:04}")).collect();
+    inspection.exposed_ports = (0..3000).map(|n| format!("{}/tcp", 1000 + n)).collect();
+    *stages.ends.lock().unwrap() = Some(found);
+    keeper.tick().await;
+    let said = said(&keeper, &helper).await;
+    let card = said
+        .iter()
+        .find(|b| tenir_githost::drafted::is_card(b))
+        .unwrap_or_else(|| panic!("no card: {said:#?}"));
+    assert!(card.chars().count() < 16_000, "{} characters", card.len());
+    for words in [
+        "The image lists 5000 volumes, and Tenir takes at most 64: it took the first 64.",
+        "The image lists 3000 exposed ports, and Tenir takes at most 64: it took the first 64.",
+        "The image declares 64 directories a session could keep, and an agent keeps at most 31",
+    ] {
+        assert!(card.contains(words), "{words}\n{card}");
+    }
+    let draft = tenir_githost::drafted::Draft::read(card).unwrap();
+    let text =
+        String::from_utf8(draft.files["workloads/growth/helper/workload.yaml"].clone()).unwrap();
+    let workload: tenir_record::workload::Workload = tenir_record::parse::from_yaml(&text).unwrap();
+    assert_eq!(workload.kept_files().len(), 31);
+}
+
+/// A card that the host refuses holds that one declaration, and the next
+/// declaration in the same tick is drafted; once the host takes comments
+/// again, the held one is drafted too (review finding 4).
+#[tokio::test]
+async fn an_agent_s_refused_card_holds_that_declaration_alone() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let helper = host
+        .open_change_as(agent_declaration("growth", "helper"), "alice")
+        .unwrap();
+    let scribe = host
+        .open_change_as(agent_declaration("growth", "scribe"), "alice")
+        .unwrap();
+    // Both were picked up: Tenir's marks are on them.
+    for change in [&helper, &scribe] {
+        host.comment_as(
+            change,
+            "tenir[bot]",
+            &format!(
+                "Tenir is drafting.\n\n{DRAFTING}\n{}",
+                tenir_keeper::declare::AGENT
+            ),
+        )
+        .unwrap();
+    }
+    host.refuse_comments(&helper, true);
+    let (mut keeper, _) = staging(host);
+    keeper.draft_again_after = std::time::Duration::ZERO;
+    keeper.tick().await;
+    let cards = |said: &[String]| {
+        said.iter()
+            .filter(|b| tenir_githost::drafted::is_card(b))
+            .count()
+    };
+    assert_eq!(cards(&said(&keeper, &helper).await), 0);
+    assert_eq!(
+        cards(&said(&keeper, &scribe).await),
+        1,
+        "drafted in the same tick"
+    );
+    keeper.host.refuse_comments(&helper, false);
+    keeper.tick().await;
+    assert_eq!(
+        cards(&said(&keeper, &helper).await),
+        1,
+        "drafted once it can"
+    );
+    assert_eq!(cards(&said(&keeper, &scribe).await), 1, "once");
+}
+
 /// What the stage Job reports is checked: a staged image outside the
 /// charter's registry, or with another digest than the inspected image's,
 /// holds the draft with the reason (review finding 10).

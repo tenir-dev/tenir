@@ -821,23 +821,48 @@ where
             // charter names a registry, gets no draft: Tenir says why once
             // and tries again, as for a task.
             if dir.workload.is_agent() {
+                // What the keeper takes of the image stays within an
+                // agent's bounds, whatever the stage printed.
+                let mut found = *found;
+                found.inspection = found.inspection.take().map(tenir_oci::Inspection::bounded);
                 let card = match draft::agent_held(&found, charter) {
                     Some(why) => Err(why),
                     None => {
-                        self.agent_card(main, &head, dir, &workload, &status, charter, *found)
+                        self.agent_card(main, &head, dir, &workload, &status, charter, found)
                             .await
                     }
                 };
-                match card {
-                    Err(why) => {
-                        self.hold_agent_draft(&status, &workload, &comments, charter, why)
-                            .await?;
+                // A card the host refuses holds this declaration alone:
+                // the others in the tick are drafted all the same.
+                let card = match card {
+                    Ok(body) if body.chars().count() > tenir_githost::COMMENT_CHARS_MAX => {
+                        Err(format!(
+                            "The card would be {} characters, and the Git host takes at most {} in a comment.",
+                            body.chars().count(),
+                            tenir_githost::COMMENT_CHARS_MAX
+                        ))
                     }
-                    Ok(body) => {
+                    Ok(body) => match self.host.comment(&status.change, &body).await {
+                        Ok(()) => Ok(()),
+                        Err(e) => Err(format!("The Git host refused the card: {e}.")),
+                    },
+                    Err(why) => Err(why),
+                };
+                match card {
+                    Ok(()) => {
                         if let Ok(mut unread) = self.unread.lock() {
                             unread.remove(&number);
                         }
-                        self.host.comment(&status.change, &body).await?;
+                    }
+                    Err(why) => {
+                        if let Err(e) = self
+                            .hold_agent_draft(&status, &workload, &comments, charter, why)
+                            .await
+                        {
+                            self.say_once(format!(
+                                "#{number}, {workload}: Tenir could not say why it holds the draft: {e}"
+                            ));
+                        }
                     }
                 }
                 trials.clean(&declaration).await;
@@ -997,7 +1022,13 @@ where
         files.extend(drafted.files.clone());
         let (with_draft, _) = Snapshot::from_files(files);
         let needs_ops = draft::dry_run(main, &with_draft, &status.author, &self.packs);
-        found.notes.extend(labelled.notes);
+        // A note on a label names the label as the image wrote it.
+        found.notes.extend(
+            labelled
+                .notes
+                .iter()
+                .map(|n| draft::shown_within(n, draft::NOTE_CHARS_MAX)),
+        );
         let words = self.draft_words(workload, &found).await;
         Ok(draft::agent_card(
             &draft::Card {
