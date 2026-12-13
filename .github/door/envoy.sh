@@ -1987,7 +1987,16 @@ echo "-- a leader that stops while its answer is slow"
 # into its timeout. Requests run all the while; nobody else serves. The
 # door may use the replica past the bound while Envoy tells its workers and
 # a question already on its way arrives: the case allows ${slow_allowance} ms.
-slow_margin=10
+# What the case must show is that the door stops using the replica within
+# the bound it renders, an interval and two timeouts after the replica
+# stopped, even when the last SERVING comes late in the timeout. How late
+# is the stand-in's to choose, not the door's: it sends its answer a fifth
+# of the timeout before the timeout runs out, 100 ms with the rendered
+# 500 ms, so that a runner that wakes it a few tens of ms late still lands
+# the answer inside the timeout (a margin of 10 ms once missed by 32 ms). The
+# bound the case checks is the rendered one, and a late answer only brings
+# the replica's last use closer to it.
+slow_margin=$((hc_timeout / 5))
 slow_allowance=100
 burst slow 5 &
 slow=$!
