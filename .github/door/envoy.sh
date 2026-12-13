@@ -2834,6 +2834,10 @@ else
   echo "real driver: crash reverted: tenir-session-restored '$(got_header tenir-session-restored)'"
   [[ "$(got_header tenir-session-restored)" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
     fail "real driver: crash reverted: no Tenir-Session-Restored with the save's time"
+  for _ in $(seq 30); do
+    grep -qF "reverted session ${restored}" "${real}/driver.log" && break
+    sleep 0.1
+  done
   grep -F "reverted session ${restored}" "${real}/driver.log" || fail "real driver: crash reverted: the driver's log says no revert"
 
   echo "-- real driver: a dead process behind 503 connection termination is reverted, and the next answer says Tenir-Session-Restored"
@@ -2928,6 +2932,12 @@ else
   wait_state ".placed[\"${moving}\"][0] == \"suspended\"" 10 ||
     fail "real driver: drain: ${moving} is $(real_state ".placed[\"${moving}\"][0]") 10 s after its worker drained"
   echo "real driver: drain: ${moving} suspended $(( $(now_ms) - drained_at )) ms after its worker was marked"
+  # The stand-in reads the actor suspended as the call ends; the driver
+  # writes its line once the call has returned.
+  for _ in $(seq 30); do
+    grep -qF "suspended session ${moving} (Draining)" "${real}/driver.log" && break
+    sleep 0.1
+  done
   grep -F "suspended session ${moving} (Draining)" "${real}/driver.log" || fail "real driver: drain: the driver's log says no drain suspend"
   expect 200 "real driver: drain, helpdesk, session moving, after the drain" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: moving" "${door}/growth/release-helper/whoami"
