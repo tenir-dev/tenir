@@ -29,8 +29,9 @@
 //!   401, and no third actor exists;
 //! - after growth's change of the agent's callers merges, dropping caller-b
 //!   and listing stranger (register T28), the keeper places notes again
-//!   alone and goes idle once the door serves it; then caller-b gets 403
-//!   and stranger an answer, each within `CHANGE_HOLDS_WITHIN` of that,
+//!   alone and goes idle once the door serves it; then caller-b gets 403,
+//!   with the driver's words for a caller the agent does not list, and
+//!   stranger an answer, each within `CHANGE_HOLDS_WITHIN` of that,
 //!   their times from the merge kept, and caller-a still reads its note.
 //!   The reach is not changed here: the sample calls no host.
 //!
@@ -1109,6 +1110,12 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What the session driver answers caller-b once notes no longer lists it:
+/// its refusal of a caller the agent does not list, "{caller} is not among
+/// the callers of {agent}" (`Refusal::NotACaller` in `tenir-sessions`),
+/// which the door passes on as the 403's body.
+const NOT_A_CALLER_OF_NOTES: &str = "pod:agent-callers/caller-b is not among the callers of notes";
+
 /// The longest the scenario gives a changed placement, once the keeper is
 /// idle, to hold at the door: the keeper waits until its team's driver has
 /// had two passes with the new file (60 s) before it goes idle, so the
@@ -1223,13 +1230,26 @@ where
     );
 
     // Each holds within CHANGE_HOLDS_WITHIN of the keeper going idle; each
-    // try is kept.
+    // try is kept. A refusal counts only with the driver's own words for
+    // it, so that a 403 for another reason, such as a token the door
+    // refuses, fails the step.
     let path_notes = format!("{base}/notes");
-    let mut held = |what: &str, caller: &Caller<'_>, want: u16| -> anyhow::Result<f64> {
+    let mut held = |what: &str,
+                    caller: &Caller<'_>,
+                    want: u16,
+                    says: Option<&str>|
+     -> anyhow::Result<f64> {
         let started = Instant::now();
         loop {
             let (answer, _) = calls.make(what, caller, "GET", &path_notes, None, true)?;
             if answer.status == want {
+                if let Some(says) = says {
+                    ensure!(
+                        answer.body.contains(says),
+                        "{what}: {want}, but not for the reason the step means: {}; it was to say {says:?}",
+                        answer.body
+                    );
+                }
                 return Ok(merged.elapsed().as_secs_f64());
             }
             ensure!(
@@ -1242,8 +1262,13 @@ where
             std::thread::sleep(Duration::from_secs(5));
         }
     };
-    let refused = held("caller-b, dropped, calls", b, 403)?;
-    let answered = held("stranger, listed now, calls", stranger, 200)?;
+    let refused = held(
+        "caller-b, dropped, calls",
+        b,
+        403,
+        Some(NOT_A_CALLER_OF_NOTES),
+    )?;
+    let answered = held("stranger, listed now, calls", stranger, 200, None)?;
     let (read_a, _) = calls.make(
         "caller-a reads its notes after the change",
         a,
