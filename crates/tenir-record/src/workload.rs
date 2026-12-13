@@ -228,7 +228,21 @@ impl Run {
 /// for up to `answerWithin` and 5 seconds, since the new leader cannot yet
 /// know which running session is quiet; and no session is deleted before
 /// the new leader has itself seen it go without a request for
-/// `expireAfter`.
+/// `expireAfter`. While no replica of the session driver leads, as during
+/// that change, and when the driver answers later than 3 seconds or cannot
+/// be reached, the door answers 503 itself, with `Retry-After: 2`,
+/// `tenir-door-refusal: no-driver` and a sentence that names the request's
+/// id: a retry is right. A session that the driver finds or opens slowly
+/// goes on being found or opened after the door gives up, and a retry gets
+/// in once it is. An agent whose file the session driver has not read yet,
+/// one just placed or one whose file it cannot read after a restart, is
+/// refused 503 with `Retry-After: 2`, and 404 means that a read of the
+/// team's agents within the last second found no such agent. A door pod
+/// that stops, as each release rolls them, tells its callers to move to the
+/// other pod and waits for its requests in flight, at least 10 seconds and
+/// at most 315: a request that reached it in its first 10 seconds and is
+/// answered within its `answerWithin` finishes, and one still in flight at
+/// 315 seconds is cut.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Serve {

@@ -39,6 +39,19 @@
 //! window ([`crate::events`]), so a stale last file is reminded, not
 //! reported once.
 //!
+//! An agent the door asks about and the driver serves no file of is
+//! answered 404 only when the driver knows it does not exist, and otherwise
+//! 503 with `Retry-After` (S47 b, [`Service::missing`]). The driver tells
+//! the two apart by the names the last read of the ConfigMaps found, by a
+//! ConfigMap's label, its file or the last file it gave, and when that read
+//! began: an agent named there is "not read yet" (a new agent before the
+//! pass that takes its file, or a file that cannot be read after a
+//! restart); an agent named nowhere is gone when the read began at most
+//! [`READ_FRESH`] before the question arrived, and otherwise the ConfigMaps
+//! are read again first. Before the first read, and when a read fails or
+//! does not end within the door's question, it cannot tell, and answers "not
+//! read yet".
+//!
 //! An agent has one ConfigMap (design section 19.1). When more than one
 //! names it, by its label or by the file it last gave, the driver takes none
 //! of their files as new: each is reported as refused, naming the others,
@@ -48,6 +61,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -55,9 +69,11 @@ use std::time::Duration;
 use futures::FutureExt;
 use tenir_record::Name;
 use tenir_record::agent::DriverFile;
+use tokio::time::Instant;
 
 use crate::Error;
 use crate::config::{AgentSource, Refused};
+use crate::door::{Missing, READ_FRESH};
 use crate::driver::{Driver, Made, Reach, TemplateOutcome};
 use crate::events::Reason;
 use crate::leader::{Leadership, Lease};
@@ -114,6 +130,19 @@ pub struct Service<S, L> {
     term_said: Mutex<u64>,
     /// Whether a pass has read the agents' ConfigMaps once.
     read_once: AtomicBool,
+    /// The agents that the last read of the ConfigMaps found named, by a
+    /// ConfigMap's label, its file or the last file it gave, and when that
+    /// read began: what tells an agent not read yet from one that does not
+    /// exist (S47 b).
+    named: Mutex<Option<Named>>,
+    /// One read of the ConfigMaps at a time for the door's questions.
+    reading: tokio::sync::Mutex<()>,
+}
+
+/// The agents a read of the ConfigMaps found named, and when it began.
+struct Named {
+    began: Instant,
+    agents: BTreeSet<Name>,
 }
 
 impl<S: AgentSource, L: Lease> Service<S, L> {
@@ -124,6 +153,8 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
             files: Mutex::new(BTreeMap::new()),
             term_said: Mutex::new(0),
             read_once: AtomicBool::new(false),
+            named: Mutex::new(None),
+            reading: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -146,6 +177,72 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
         self.files.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Keeps what a read that began at `began` found named, unless a later
+    /// read is kept already.
+    fn note_named(&self, began: Instant, agents: BTreeSet<Name>) {
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        if named.as_ref().is_none_or(|n| n.began <= began) {
+            *named = Some(Named { began, agents });
+        }
+    }
+
+    /// What the last read tells of `agent`, for a question that arrived at
+    /// `asked`: named by a ConfigMap, or named by none in a read fresh
+    /// enough; `None` when the last read is too old to tell.
+    fn told(&self, agent: &Name, asked: Instant) -> Option<Missing> {
+        let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let named = named.as_ref()?;
+        if named.agents.contains(agent) {
+            return Some(Missing::NotRead(
+                "a ConfigMap names this agent, and the driver has not taken its file: a pass has not read it yet, or it cannot be read".to_owned(),
+            ));
+        }
+        (named.began + READ_FRESH >= asked).then_some(Missing::Gone)
+    }
+
+    /// Why the driver serves no file of `agent` (S47 b). An agent named by
+    /// a ConfigMap in the last read is "not read yet", whatever the
+    /// question's time. An agent named by none is gone only when that read
+    /// began at most [`READ_FRESH`] before the question arrived; otherwise
+    /// the ConfigMaps are read again, one read at a time, and a question
+    /// that waited for another's read takes its answer. A read that fails
+    /// cannot tell: "not read yet".
+    pub async fn missing(&self, agent: &Name, asked: Instant) -> Missing {
+        if !self.read_once.load(Ordering::SeqCst) {
+            return Missing::NotRead(
+                "no pass has read the agents' ConfigMaps since this replica started".to_owned(),
+            );
+        }
+        if let Some(told) = self.told(agent, asked) {
+            return told;
+        }
+        let _one = self.reading.lock().await;
+        if let Some(told) = self.told(agent, asked) {
+            return told;
+        }
+        let began = Instant::now();
+        match self.source.agents().await {
+            Ok(loaded) => {
+                let agents = loaded
+                    .agents
+                    .iter()
+                    .map(|f| f.file.agent.clone())
+                    .chain(
+                        loaded
+                            .refused
+                            .iter()
+                            .filter_map(|r| r.agent.as_deref().and_then(|a| Name::new(a).ok())),
+                    )
+                    .collect();
+                self.note_named(began, agents);
+                self.told(agent, asked).unwrap_or_else(|| {
+                    Missing::NotRead("the agents' ConfigMaps were read too late to tell".to_owned())
+                })
+            }
+            Err(e) => Missing::NotRead(format!("reading the agents' ConfigMaps: {e}")),
+        }
+    }
+
     /// One pass. An agent whose templates cannot be made does not stop the
     /// others, and a version that cannot be used does not stop its agent; the
     /// pass says which, and why.
@@ -155,6 +252,7 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
     /// restart for a file that cannot be read. It reports nothing.
     pub async fn tick(&self) -> Result<Tick, Error> {
         let acting = self.leadership().acting();
+        let began = Instant::now();
         let loaded = self.source.agents().await?;
         let mut refused = loaded.refused;
         let mut served: Vec<(String, Arc<DriverFile>, bool)> = Vec::new();
@@ -226,6 +324,7 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                 }
             }
             *files = next;
+            self.note_named(began, naming.into_keys().collect());
         }
         // From now on an agent the door asks about and no file names is not
         // one still to be read.
@@ -437,8 +536,12 @@ impl<S: AgentSource + Send + Sync + 'static, L: Lease> crate::door::Agents for S
         Service::agent(self, agent)
     }
 
-    fn read_once(&self) -> bool {
-        self.read_once.load(Ordering::SeqCst)
+    fn missing<'a>(
+        &'a self,
+        agent: &'a Name,
+        asked: Instant,
+    ) -> Pin<Box<dyn Future<Output = Missing> + Send + 'a>> {
+        Box::pin(Service::missing(self, agent, asked))
     }
 }
 
