@@ -3093,6 +3093,79 @@ async fn changed_again_while_open() {
     assert!(open_numbers(&keeper.host).await.is_empty());
 }
 
+/// An added caller in a namespace the door did not admit before (register
+/// T28): the charter lets the team name callers from it, the owner lists
+/// one, and Tenir places the agent again with the door's network policy,
+/// which now admits that namespace, in the same change. The gate lets it
+/// merge as a placement of the class `workload-same-version`.
+#[tokio::test]
+async fn an_added_caller_in_a_namespace_the_door_did_not_admit_comes_with_the_door_s_policy() {
+    let base = with_charter(&placed_with_two_callers(), |t| {
+        t.replace(
+            "  growth:\n    namespaces: [helpdesk]",
+            "  growth:\n    namespaces: [helpdesk, billing]",
+        )
+    });
+    let record = edited(&base, |t| {
+        t.replace(
+            "\"pod:helpdesk/bot\"",
+            "\"pod:helpdesk/bot\", \"pod:billing/invoices\"",
+        )
+    });
+    let policy = "platform/lab/system/door/network-policy.yaml";
+    let admits = "kubernetes.io/metadata.name: billing";
+    let before = String::from_utf8(record.files[policy].clone()).unwrap();
+    assert!(!before.contains(admits), "{before}");
+
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let (number, title) = opened(next(&host, &record).await);
+    assert_eq!(title, "Place growth/release-helper again on lab");
+    assert_eq!(
+        paths(&host, number).await,
+        [
+            "platform/lab/apps/growth/release-helper.yaml",
+            "platform/lab/platform.yaml",
+            policy,
+        ]
+    );
+    let change = host
+        .change(&tenir_githost::ChangeRef {
+            number,
+            branch: String::new(),
+        })
+        .await
+        .unwrap();
+    let head = at(&host, &change.head.0);
+    let after = String::from_utf8(head.files[policy].clone()).unwrap();
+    assert!(after.contains(admits), "{after}");
+    // What a first placement of the file as it is now renders.
+    let first = with(
+        &record,
+        &build(
+            &record,
+            &["claims/intake", "growth/notes", "growth/release-helper"],
+        ),
+    );
+    assert!(head.files[policy] == first.files[policy]);
+    assert!(agent_file(&head, &workload("growth/release-helper")).contains("pod:billing/invoices"));
+    let report = tenir_packs::gate::judge(
+        host.repository(),
+        &change.base.0,
+        &change.head.0,
+        tenir_packs::gate::Asked {
+            actor: "tenir[bot]",
+            pushers: Some(&["tenir[bot]".to_owned()]),
+            approvals: &[],
+            now: Timestamp::parse("2026-12-12T09:00:00Z").unwrap(),
+        },
+        &packs(),
+        &|_, _| Vec::new(),
+    )
+    .unwrap();
+    assert!(report.passed, "{}", report.to_text());
+}
+
 /// A change placed again that a person closed is said, with the pull
 /// request to reopen, and nothing else opens for it; a later change of the
 /// file is a change of its own.
