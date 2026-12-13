@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use reqwest::Url;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
@@ -79,8 +80,14 @@ async fn trial(args: &AgentTrial) -> Seen {
             return seen;
         }
     };
-    let base = args.url.trim_end_matches('/');
-    let ready = format!("{base}{}", args.ready);
+    // The token goes over TLS alone, to the door's address and no other.
+    let (ready, end) = match urls(args) {
+        Ok(urls) => urls,
+        Err(e) => {
+            seen.error = Some(e);
+            return seen;
+        }
+    };
     let within = Duration::from_secs(args.within_seconds);
     let started = Instant::now();
     while seen.answers.len() < ANSWERS_MAX {
@@ -91,7 +98,7 @@ async fn trial(args: &AgentTrial) -> Seen {
         // The router itself waits 9 seconds for a resume and 5 for room:
         // each request may last that long and a little more.
         let answer = client
-            .get(&ready)
+            .get(ready.clone())
             .header(AUTHORIZATION, token.clone())
             .header(SESSION_HEADER, SESSION)
             .timeout(left.min(Duration::from_secs(20)))
@@ -122,13 +129,13 @@ async fn trial(args: &AgentTrial) -> Seen {
             // router's wait; one that could not connect is not.
             Err(e) if e.is_timeout() => continue,
             Err(e) => {
-                seen.error = Some(format!("asking {ready}: {}", chain(&e.without_url())));
+                seen.error = Some(format!("asking the door: {}", chain(&e.without_url())));
                 break;
             }
         }
     }
     let end = client
-        .delete(format!("{base}/_tenir/session"))
+        .delete(end)
         .header(AUTHORIZATION, token)
         .header(SESSION_HEADER, SESSION)
         .timeout(Duration::from_secs(30))
@@ -136,6 +143,31 @@ async fn trial(args: &AgentTrial) -> Seen {
         .await;
     seen.ended = end.ok().map(|a| a.status().as_u16());
     seen
+}
+
+/// The ready path's address and the session's, on the candidate route:
+/// `https`, with a host and no credentials of their own.
+fn urls(args: &AgentTrial) -> Result<(Url, Url), String> {
+    let base =
+        Url::parse(args.url.trim_end_matches('/')).map_err(|e| format!("--url: not a URL: {e}"))?;
+    if base.scheme() != "https" {
+        return Err("--url: not https; the trial sends its token over TLS alone".into());
+    }
+    if !base.username().is_empty() || base.password().is_some() || base.host_str().is_none() {
+        return Err("--url: a URL with credentials in it or no host".into());
+    }
+    if !args.ready.starts_with('/') {
+        return Err("--ready: a path starts with /".into());
+    }
+    let ready = Url::parse(&format!("{base}{}", args.ready))
+        .map_err(|e| format!("--ready: not a path: {e}"))?;
+    let end = Url::parse(&format!("{base}/_tenir/session")).map_err(|e| format!("--url: {e}"))?;
+    for url in [&ready, &end] {
+        if url.scheme() != "https" || url.host_str() != base.host_str() {
+            return Err("the trial's requests go to the door alone, over https".into());
+        }
+    }
+    Ok((ready, end))
 }
 
 /// The start of an answer's body, as text, at most [`SAID_CHARS_MAX`]
@@ -220,6 +252,36 @@ fn chain(e: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+
+    fn args(url: &str, ready: &str) -> super::AgentTrial {
+        super::AgentTrial {
+            url: url.into(),
+            ready: ready.into(),
+            token_file: "/t".into(),
+            ca_file: "/c".into(),
+            within_seconds: 45,
+        }
+    }
+
+    /// The token goes over TLS to the door's address alone.
+    #[test]
+    fn the_trial_asks_https_on_the_door_s_address_alone() {
+        let base = "https://agents.tenir-door.svc/growth/notes/_candidate/v1a2b3c4d";
+        let (ready, end) = super::urls(&args(base, "/healthz")).unwrap();
+        assert_eq!(ready.as_str(), format!("{base}/healthz"));
+        assert_eq!(end.as_str(), format!("{base}/_tenir/session"));
+        for (url, ready) in [
+            (
+                "http://agents.tenir-door.svc/growth/notes/_candidate/v1",
+                "/healthz",
+            ),
+            ("https://user:pw@agents.tenir-door.svc/x", "/healthz"),
+            (base, "healthz"),
+            (base, "@elsewhere.example/x"),
+        ] {
+            assert!(super::urls(&args(url, ready)).is_err(), "{url} {ready}");
+        }
+    }
 
     /// The arguments the keeper's Job writes parse with the command's own
     /// parser.
