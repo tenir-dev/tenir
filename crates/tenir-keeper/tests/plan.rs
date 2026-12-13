@@ -509,7 +509,7 @@ fn a_platform_with_tasks_gets_its_first_agent() {
                 vec![
                     changed(
                         "preStopSeconds",
-                        Some(text("30")),
+                        Some(text("150")),
                         ChangeClass::PlatformUpgrade
                     ),
                     changed(
@@ -551,7 +551,7 @@ fn a_platform_with_tasks_gets_its_first_agent() {
         "Its router lets the door reach every actor.",
         "Team growth gets an atespace of its own",
         "The keeper's account, system:serviceaccount:tenir-system:tenir-keeper, becomes a viewer of all of Agent Substrate",
-        "Each worker holds SIGTERM back 30 seconds",
+        "Each worker holds SIGTERM back 150 seconds",
         "The worker pool goes from ",
     ] {
         assert!(
