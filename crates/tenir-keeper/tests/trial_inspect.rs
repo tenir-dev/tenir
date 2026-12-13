@@ -72,6 +72,20 @@ async fn registry() -> (MockServer, String) {
 /// The same registry, answering only requests signed with `auth`, an
 /// `Authorization` header, when it is given.
 async fn registry_signed(auth: Option<&str>) -> (MockServer, String) {
+    registry_of(
+        auth,
+        json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "config": { "Entrypoint": ["/agent"] },
+            "rootfs": { "type": "layers", "diff_ids": [] },
+        }),
+    )
+    .await
+}
+
+/// The same registry, its image's configuration `config`.
+async fn registry_of(auth: Option<&str>, config: serde_json::Value) -> (MockServer, String) {
     let server = MockServer::start().await;
     let signed = |builder: wiremock::MockBuilder| match auth {
         Some(auth) => builder.and(header("authorization", auth)),
@@ -87,13 +101,7 @@ async fn registry_signed(auth: Option<&str>) -> (MockServer, String) {
             .mount(&server)
             .await;
     }
-    let config = serde_json::to_vec(&json!({
-        "architecture": "arm64",
-        "os": "linux",
-        "config": { "Entrypoint": ["/agent"] },
-        "rootfs": { "type": "layers", "diff_ids": [] },
-    }))
-    .unwrap();
+    let config = serde_json::to_vec(&config).unwrap();
     let manifest = serde_json::to_vec(&json!({
         "schemaVersion": 2,
         "mediaType": "application/vnd.oci.image.manifest.v1+json",
@@ -185,8 +193,12 @@ authority:
 }
 
 fn declaration() -> Declaration {
+    declaration_of("task")
+}
+
+fn declaration_of(kind: &str) -> Declaration {
     let declared = format!(
-        "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: {IMAGE}\nreach: {{ hosts: [api.github.com] }}\n"
+        "kind: Workload\nversion: v1alpha1\ntype: {kind}\nteam: growth\nimage: {IMAGE}\nreach: {{ hosts: [api.github.com] }}\n"
     );
     Declaration {
         change: ChangeRef {
@@ -213,6 +225,15 @@ async fn advance_reading(
     jobs: Option<&MockServer>,
     read: CredentialSource,
 ) -> Progress {
+    advance_declared(keeper, jobs, read, &declaration()).await
+}
+
+async fn advance_declared(
+    keeper: Option<&MockServer>,
+    jobs: Option<&MockServer>,
+    read: CredentialSource,
+    declaration: &Declaration,
+) -> Progress {
     let cluster = cluster().await;
     let dir = TempDir::new().unwrap();
     let kubeconfig = kubeconfig(&dir, &cluster);
@@ -234,7 +255,7 @@ async fn advance_reading(
         settings,
     };
     trials
-        .advance(&declaration(), &record(), &Name::new("lab").unwrap())
+        .advance(declaration, &record(), &Name::new("lab").unwrap())
         .await
 }
 
@@ -338,4 +359,50 @@ async fn the_keeper_reads_a_private_registry_with_the_read_secret_s_file() {
     assert!(found.inspection.is_none(), "read without credentials");
     let notes = format!("{:?}", found.notes);
     assert!(!notes.contains("read-token-0123456789"), "{notes}");
+}
+
+/// With a charter that names no registry the keeper reads an agent's image
+/// itself, and an image config of another platform whose `os` holds a
+/// newline, a mention and 100,000 characters gives a reason that is fenced,
+/// on one quoted line and bounded.
+#[tokio::test]
+async fn an_agent_image_of_another_platform_gives_a_fenced_and_bounded_reason() {
+    let os = format!(
+        "li\nnux @octocat [click](https://example.com) {}",
+        "o".repeat(100_000)
+    );
+    let (registry, _) = registry_of(
+        None,
+        json!({
+            "architecture": "arm64",
+            "os": os,
+            "config": { "Entrypoint": ["/agent"] },
+            "rootfs": { "type": "layers", "diff_ids": [] },
+        }),
+    )
+    .await;
+    let progress = advance_declared(
+        Some(&registry),
+        None,
+        CredentialSource::None,
+        &declaration_of("agent"),
+    )
+    .await;
+    let Progress::Done(found) = progress else {
+        panic!("no trial to wait for: {progress:?}");
+    };
+    let why = found.unread.expect("the image was not read");
+    assert!(
+        why.starts_with("Tenir could not read the image:\n\n```text\n") && why.ends_with("\n```"),
+        "{why}"
+    );
+    assert!(
+        why.chars().count() < 4600,
+        "{} characters",
+        why.chars().count()
+    );
+    let inside = &why["Tenir could not read the image:\n\n```text\n".len()..why.len() - 4];
+    assert!(!inside.contains('`'), "the fence stays closed: {why}");
+    assert_eq!(inside.lines().count(), 1, "one line: {why}");
+    assert!(inside.contains("li\\nnux @octocat"), "{why}");
 }

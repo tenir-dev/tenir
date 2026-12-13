@@ -5,7 +5,9 @@
 //! can be moved back, and a workload can leave the record, while a pull
 //! request about either is open. A workload can also come back, or leave
 //! the platform by a person's hand, while Tenir's pull request to take it
-//! off is open. Such a pull request would wait for a person, and everything
+//! off is open, and an agent's file can change again while Tenir's pull
+//! request to place it again is open. Such a pull request would wait for a
+//! person, or place what is no longer accepted, and everything
 //! else would wait behind it, so the keeper withdraws it: it says why on
 //! the pull request, then closes it. Whatever it cannot tell for certain
 //! stays open, and so does every decision that a person answered.
@@ -14,7 +16,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use tenir_cluster::gitops::GitOpsEngine;
-use tenir_githost::{ChangeStatus, GitHost, Revision};
+use tenir_githost::{ChangeStatus, GitHost, Revision, State};
 use tenir_record::changelog::Outcome;
 use tenir_record::values::WorkloadRef;
 use tenir_record::{RecordPath, Snapshot};
@@ -48,12 +50,13 @@ fn refused_commit(rest: &str) -> Option<&str> {
     (short.len() == SHORT && short.bytes().all(|b| b.is_ascii_hexdigit())).then_some(short)
 }
 
-/// The workload that the branch of a placement, a proof, a switch, a pause
-/// or a resume names.
-fn named_workload(rest: &str) -> Option<WorkloadRef> {
+/// The workload that the branch of a placement, a placement again, a
+/// proof, a switch, a pause or a resume names: `<kind>/<team>/<workload>`,
+/// with a suffix after a last dash for all but a pause and a resume.
+pub(crate) fn named_workload(rest: &str) -> Option<WorkloadRef> {
     let (kind, named) = rest.split_once('/')?;
     let named = match kind {
-        "place" | "prove" | "switch" => named.rsplit_once('-')?.0,
+        "place" | "place-again" | "prove" | "switch" => named.rsplit_once('-')?.0,
         "pause" | "resume" => named,
         _ => return None,
     };
@@ -150,6 +153,17 @@ where
             ))
         } else if let Some(why) = self.nothing_to_take_off(record, reads, rest) {
             Some(why)
+        } else if let Some(agent) = materialise::overtaken_again(
+            record,
+            &self.cluster,
+            &self.branch_prefix,
+            &change.change.branch,
+        )
+        .filter(|_| reads)
+        {
+            Some(format!(
+                "It places {agent} again as its file was when it opened, and the file changed since. Tenir places {agent} again as its file is now, in a change of its own, if anything of it is still to place."
+            ))
         } else if self.on_main(change, head).await? == Some(false) {
             Some(
                 "It was made on a commit that main no longer holds: merging it would bring that history back. Tenir opens it again, on main as it is, if the record still leads to it."
@@ -341,6 +355,17 @@ where
             .iter()
             .any(|c| c.author == change.author && c.body == body);
         if !said {
+            // The change may have merged, or been closed, since the keeper
+            // read it: say nothing on it then, as it is not closed by Tenir.
+            if self.host.change(&change.change).await?.state != State::Open {
+                // The tick's list of open changes must not show it as open.
+                self.forget_open();
+                eprintln!(
+                    "tenir keeper: #{}, {}, was merged or closed by someone else: nothing to close",
+                    change.change.number, change.title
+                );
+                return Ok(());
+            }
             self.host.comment(&change.change, &body).await?;
         }
         self.host.close_change(&change.change).await?;

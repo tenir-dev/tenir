@@ -296,6 +296,9 @@ func TestServeAndHealthcheck(t *testing.T) {
 	if got := healthcheck(port, "/healthz"); got != 0 {
 		t.Fatalf("healthcheck: %d", got)
 	}
+	if got := healthcheck(port, "http://localhost/healthz"); got != 0 {
+		t.Fatalf("healthcheck on the image's address: %d", got)
+	}
 	if got := healthcheck(port, "/nothing-here"); got != 1 {
 		t.Fatalf("healthcheck on a path that answers 404: %d", got)
 	}

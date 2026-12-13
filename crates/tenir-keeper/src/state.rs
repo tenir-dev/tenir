@@ -225,8 +225,8 @@ pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github_waits_until: Option<String>,
     /// What the build under way said of the room when it opened, while the
-    /// cluster seemed to lack it (design section 10, "Room is said, and is
-    /// no gate"): what was counted, what the schedulable nodes have free,
+    /// cluster seemed to lack it (room is said, and is no gate): what was
+    /// counted, what the schedulable nodes have free,
     /// and that the build went on. Kept until the build's entry closes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room: Option<String>,
@@ -378,9 +378,6 @@ impl Shared {
                 crate::declare::PickedUp::Refused {
                     change, workload, ..
                 } => format!("#{} {workload}: refused", change.number),
-                crate::declare::PickedUp::NotDrafted {
-                    change, workload, ..
-                } => format!("#{} {workload}: an agent, not drafted yet", change.number),
             })
             .collect();
     }
@@ -513,7 +510,7 @@ pub struct OpenWorkload {
     pub waits: Option<String>,
     /// The rows of that card, as Tenir posted them.
     pub card: Vec<CardLine>,
-    /// Whether it declares an agent, which Tenir does not draft yet.
+    /// Whether it declares an agent, whose draft has no trial run.
     pub agent: bool,
 }
 
@@ -684,7 +681,7 @@ pub fn workload_views(
     let agent_on = |w: &WorkloadRef| {
         platform.and_then(|p| p.agents.iter().find(|placed| &placed.workload == w))
     };
-    // What a placed agent's status says (design 19.13). The keeper adds
+    // What a placed agent's status says. The keeper adds
     // when the door was seen to serve it, or what it waits for ([`crate::served`]).
     let serving = format!("placed on {cluster}");
     // Why an accepted agent is where it is: placed as accepted, placed as
@@ -694,9 +691,9 @@ pub fn workload_views(
         Some(placed) if crate::materialise::agent_placed_as_accepted(placed, &dir.workload) => {
             serving.clone()
         }
-        Some(_) => format!(
+        Some(placed) => format!(
             "changed since it was placed on {cluster}: {}",
-            crate::materialise::NEW_VERSION_WAITS
+            crate::materialise::agent_change(placed, &dir.workload)
         ),
         None => format!("waiting to be placed on {cluster}, so it serves nowhere yet"),
     };
@@ -851,18 +848,23 @@ pub fn workload_views(
             WorkloadView {
                 workload: o.workload.to_string(),
                 state: WorkloadState::Proposed,
-                because: if o.agent {
-                    format!(
-                        "it is an agent, and Tenir does not draft agents yet: #{} waits as it is",
-                        o.change
-                    )
-                } else if let Some(why) = &o.waits {
+                because: if let Some(why) = &o.waits {
                     format!(
                         "Tenir has not drafted it yet in #{}, and tries again: {why}",
                         o.change
                     )
+                } else if o.drafted && o.agent {
+                    format!(
+                        "Tenir drafted the agent in #{}, from its image, with no trial run: it waits for its team to accept the draft, and Tenir places it once accepted",
+                        o.change
+                    )
                 } else if o.drafted {
                     format!("Tenir drafted it in #{}; nobody has accepted it", o.change)
+                } else if o.agent {
+                    format!(
+                        "Tenir is drafting the agent in #{}: it inspects the image, and copies it into the charter's registry when the charter names one",
+                        o.change
+                    )
                 } else {
                     format!("Tenir is drafting it in #{}", o.change)
                 },

@@ -609,6 +609,204 @@ async fn an_open_goes_on_after_envoy_gives_up_and_the_retry_finds_it() {
     assert_eq!(r.door.stats().opened, 1);
 }
 
+/// With a slow Agent Substrate, the reads before an open, and the
+/// find of a session that exists but is not in memory (as after a change of
+/// the leading replica), outlast Envoy's deadline. They go on after Envoy
+/// gives up, and the retry finds the session in memory.
+#[tokio::test]
+async fn a_find_that_outlasts_envoy_goes_on_and_the_retry_finds_the_session() {
+    let r = rig().await;
+    // One session that exists and the server does not hold, as another
+    // replica opened it before a handover, and one that is new.
+    let there = serving("whoami", Claims::Pod(LISTED_POD), Some("there"));
+    let caller = caller_of(&there);
+    let file = notes();
+    let ask = Ask {
+        caller: &caller,
+        route: &Route::Serving,
+        session: Some("there"),
+        tenant: None,
+    };
+    r.driver.open_session(&file, &ask).await.unwrap();
+    let new = serving("whoami", Claims::Pod(LISTED_POD), Some("new"));
+    // Each read takes longer than Envoy waits: the two together twice as
+    // long.
+    r.fake.delay("GetActor", Duration::from_millis(400));
+    r.fake
+        .delay("GetActorEgressPolicy", Duration::from_millis(400));
+    for q in [there, new] {
+        let actor = r.actor_of(&q);
+        let mut asked = tonic::Request::new(q.clone());
+        asked.set_timeout(Duration::from_millis(200));
+        let gave_up = AuthorizationClient::new(r.channel().await)
+            .check(asked)
+            .await;
+        assert!(gave_up.is_err(), "{gave_up:?}");
+        // A retry while the work is under way waits on it, and is let in.
+        let retried = r.ask(q.clone()).await;
+        assert_eq!(target(&retried), Some(format!("growth/{actor}")));
+        assert!(r.door.knows(&actor), "the find did not keep the session");
+        r.fake.forget_calls();
+        let again = r.ask(q).await;
+        assert_eq!(target(&again), Some(format!("growth/{actor}")));
+        assert_eq!(r.fake.calls(), Vec::<String>::new(), "from memory");
+    }
+    assert_eq!(r.door.opening(), 0);
+}
+
+/// Envoy gives up on every question while the find runs, as with a
+/// Substrate slower than the door's deadline on each try: the find still
+/// ends, once, and a later retry is let in from memory.
+#[tokio::test]
+async fn retries_that_envoy_gives_up_on_do_not_start_the_find_again() {
+    let r = rig().await;
+    r.fake.delay("GetActor", Duration::from_millis(500));
+    r.fake
+        .delay("GetActorEgressPolicy", Duration::from_millis(500));
+    let q = serving("whoami", Claims::Pod(LISTED_POD), Some("slow-reads"));
+    let actor = r.actor_of(&q);
+    for _ in 0..4 {
+        let mut asked = tonic::Request::new(q.clone());
+        asked.set_timeout(Duration::from_millis(150));
+        let gave_up = AuthorizationClient::new(r.channel().await)
+            .check(asked)
+            .await;
+        assert!(gave_up.is_err(), "{gave_up:?}");
+    }
+    for _ in 0..100 {
+        if r.door.knows(&actor) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(r.door.knows(&actor), "no try reached the open");
+    assert_eq!(r.fake.count("CreateActor"), 1);
+    let retry = r.ask(q).await;
+    assert_eq!(target(&retry), Some(format!("growth/{actor}")));
+}
+
+/// While Agent Substrate does not answer, the
+/// questions Envoy gives up on leave at most one task for each session's
+/// name, whatever their number; the ones that waited go with their
+/// questions, and nothing is left once Substrate answers.
+#[tokio::test]
+async fn questions_while_substrate_does_not_answer_leave_one_task_for_each_name() {
+    let r = rig().await;
+    r.fake.delay("GetActor", Duration::from_secs(3));
+    let channel = r.channel().await;
+    let given_up = |names: Vec<String>| {
+        let channel = channel.clone();
+        async move {
+            let asks = names.into_iter().map(|name| {
+                let mut client = AuthorizationClient::new(channel.clone());
+                async move {
+                    let mut asked = tonic::Request::new(serving(
+                        "whoami",
+                        Claims::Pod(LISTED_POD),
+                        Some(&name),
+                    ));
+                    asked.set_timeout(Duration::from_millis(100));
+                    client.check(asked).await
+                }
+            });
+            for answer in futures::future::join_all(asks).await {
+                assert!(answer.is_err(), "{answer:?}");
+            }
+        }
+    };
+    // Forty questions for one name, in two waves: one task.
+    for _ in 0..2 {
+        given_up(vec!["stuck".to_owned(); 20]).await;
+    }
+    assert_eq!(r.door.detached(), 1, "one task for one name");
+    assert_eq!(r.door.opening(), 1);
+    assert_eq!(r.fake.count("GetActor"), 1, "one find");
+    // Five names, four questions each: one task for each name, the first
+    // one's included, and fewer than the questions.
+    let names: Vec<String> = (0..5)
+        .flat_map(|n| std::iter::repeat_n(format!("name-{n}"), 4))
+        .collect();
+    let asked = names.len();
+    given_up(names).await;
+    assert_eq!(r.door.detached(), 6, "one task for each name");
+    assert!(r.door.detached() < asked);
+    assert_eq!(r.door.opening(), 6);
+    // Once Substrate answers, each task ends and leaves nothing.
+    r.fake.delay("GetActor", Duration::ZERO);
+    for _ in 0..200 {
+        if r.door.detached() == 0 && r.door.opening() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(r.door.detached(), 0);
+    assert_eq!(r.door.opening(), 0, "a question that waited left its lock");
+    assert_eq!(r.fake.count("CreateActor"), 6);
+}
+
+/// Agents of which the driver serves none: each is "not read yet" or gone,
+/// as the test sets it.
+struct Unserved(Missing);
+
+impl Agents for Unserved {
+    fn agent(&self, _agent: &Name) -> Option<Arc<DriverFile>> {
+        None
+    }
+
+    fn missing<'a>(
+        &'a self,
+        _agent: &'a Name,
+        _asked: Instant,
+    ) -> Pin<Box<dyn Future<Output = Missing> + Send + 'a>> {
+        Box::pin(std::future::ready(self.0.clone()))
+    }
+}
+
+/// An agent the driver has not read is "try later" with a fixed
+/// sentence and the request's id, and only one it knows to be gone is 404.
+#[tokio::test]
+async fn an_agent_not_read_yet_is_503_with_retry_after_and_one_gone_404() {
+    let r = rig().await;
+    let q = with_id("s1", "req-7");
+    let not_read = Door::new(
+        r.driver.clone(),
+        Arc::new(Unserved(Missing::NotRead("its file cannot be read".into()))),
+    );
+    let Decision::Refused(refused) = not_read.decide(&q).await else {
+        panic!("allowed");
+    };
+    assert_eq!((refused.status, refused.retry_after), (503, Some(2)));
+    assert_eq!(
+        refused.body,
+        "growth's session driver has not read this agent's file: try again later; the driver's log has the cause under the request id req-7"
+    );
+    assert!(
+        !refused.body.contains("cannot be read"),
+        "the cause stays in the log"
+    );
+    let gone = Door::new(r.driver.clone(), Arc::new(Unserved(Missing::Gone)));
+    let Decision::Refused(refused) = gone.decide(&q).await else {
+        panic!("allowed");
+    };
+    assert_eq!((refused.status, refused.retry_after), (404, None));
+    assert!(
+        refused.body.contains("serves no agent notes"),
+        "{}",
+        refused.body
+    );
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+}
+
+/// The door's own 503 when the driver does not answer says the driver's
+/// `Retry-After` for a passing condition: one number in two crates.
+#[test]
+fn the_door_s_retry_after_without_the_driver_is_the_driver_s_own() {
+    assert_eq!(
+        u64::from(tenir_packs::render::door::DRIVER_RETRY_AFTER_SECONDS),
+        RETRY_AFTER_SECONDS
+    );
+}
+
 #[tokio::test]
 async fn each_typed_refusal_has_its_status_and_no_target() {
     let mut full = notes_file();
@@ -781,24 +979,27 @@ async fn a_route_of_another_team_or_an_agent_not_held_is_refused() {
 }
 
 #[tokio::test]
-async fn the_driver_s_own_paths_are_refused_as_not_built_and_get_no_target() {
+async fn the_driver_s_own_paths_are_answered_by_the_driver_and_get_no_target() {
     let r = rig().await;
-    for path in [
-        "_tenir/session",
-        "_tenir",
-        "_TeNiR/suspend",
-        "%5Ftenir/session",
-        "%5ftEnIr",
-        "_t%65nir/x",
-    ] {
+    // The scenario's suspend, and any other call: not built.
+    for path in ["_tenir", "_TeNiR/suspend", "%5ftEnIr", "_t%65nir/x"] {
         let (status, body, _) = refusal(
             &r.ask(serving(path, Claims::Pod(LISTED_POD), Some("s1")))
                 .await,
         );
         assert_eq!(status, 501, "{path}: {body}");
-        assert!(body.contains("_tenir/"), "{body}");
+        assert!(body.contains("_tenir/suspend"), "{body}");
     }
-    // On the candidate route too.
+    // The session's path takes DELETE alone, in any spelling.
+    for path in ["_tenir/session", "%5Ftenir/session", "_TENIR/Session"] {
+        let (status, _, _) = refusal(
+            &r.ask(serving(path, Claims::Pod(LISTED_POD), Some("s1")))
+                .await,
+        );
+        assert_eq!(status, 405, "{path}");
+    }
+    // On the candidate route too: the Job that opened a candidate session
+    // ends it.
     let scenario = "system:serviceaccount:tenir-runs-growth:tenir-scenario";
     let q = question(
         "growth/notes/_candidate",
@@ -806,7 +1007,8 @@ async fn the_driver_s_own_paths_are_refused_as_not_built_and_get_no_target() {
         Claims::Pod(scenario),
         &[(SESSION_HEADER, "p")],
     );
-    assert_eq!(refusal(&r.ask(q).await).0, 501);
+    assert_eq!(refusal(&r.ask(q.clone()).await).0, 405);
+    assert_eq!(refusal(&r.ask(with_method(q, "DELETE")).await).0, 404);
     // `_tenirx` is the agent's own path.
     assert!(
         target(
@@ -880,7 +1082,7 @@ async fn a_replica_that_does_not_act_refuses_every_question() {
     assert_eq!((status, retry.as_deref()), (503, Some("2")));
 }
 
-/// S39 e: a replica that stops acting while a question waits on Substrate
+/// A replica that stops acting while a question waits on Substrate
 /// refuses it, and does not count it in flight.
 #[tokio::test]
 async fn a_replica_that_stops_acting_during_an_open_refuses_the_question() {
@@ -904,7 +1106,7 @@ async fn a_replica_that_stops_acting_during_an_open_refuses_the_question() {
     assert_eq!(r.door.stats().in_flight, 0);
 }
 
-/// S41 e: the second look at the lease, after a wait, is what refuses. The
+/// The second look at the lease, after a wait, is what refuses. The
 /// session exists and is not in memory, so the question finds it, and a
 /// find is a read: it answers whole whether the replica acts or not. The
 /// replica stops during the find, and only the look after it can refuse.
@@ -1064,6 +1266,7 @@ fn line(request_id: &str, status: u32) -> StreamAccessLogsMessage {
             log_entry: vec![HttpAccessLogEntry {
                 common_properties: Some(AccessLogCommon {
                     route_name: "growth/notes".to_owned(),
+                    ..Default::default()
                 }),
                 request: Some(HttpRequestProperties {
                     path: "/growth/notes/whoami".to_owned(),
@@ -1076,6 +1279,22 @@ fn line(request_id: &str, status: u32) -> StreamAccessLogsMessage {
             }],
         }),
     }
+}
+
+/// The line of `request_id` as the real door sends it: with the time the
+/// request came and the time its answer's last byte left, by the door's
+/// clock. Its answer ended `ended_ago` before now and took 10 ms.
+fn timed_line(request_id: &str, ended_ago: Duration) -> StreamAccessLogsMessage {
+    let took = Duration::from_millis(10);
+    let start = std::time::SystemTime::now() - ended_ago - took;
+    let mut message = line(request_id, 200);
+    let common = message.http_logs.as_mut().unwrap().log_entry[0]
+        .common_properties
+        .as_mut()
+        .unwrap();
+    common.start_time = Some(prost_types::Timestamp::from(start));
+    common.time_to_last_downstream_tx_byte = Some(prost_types::Duration::try_from(took).unwrap());
+    message
 }
 
 fn request_id(q: &CheckRequest) -> String {
@@ -1175,12 +1394,16 @@ fn a_request_whose_line_never_comes_is_given_up_after_the_answer_limit() {
     assert_eq!(flight.actors["notes--x"].0, 2, "a repeated id counts once");
     flight.expire(t0 + limit);
     assert_eq!((flight.actors["notes--x"].0, flight.given_up), (1, 1));
-    flight.end("b", t0 + Duration::from_secs(61));
+    flight.end("b", t0 + Duration::from_secs(61), Duration::ZERO);
     assert_eq!((flight.actors["notes--x"].0, flight.unmatched), (0, 0));
-    flight.end("a", t0 + Duration::from_secs(200));
+    flight.end("a", t0 + Duration::from_secs(200), Duration::ZERO);
     assert_eq!(flight.unmatched, 1, "a line after the request was given up");
-    // A pass that no longer lists an actor with nothing in flight forgets it.
-    flight.listed(&BTreeSet::new());
+    // A pass read before the actor's last request ended keeps it; one read
+    // after, that no longer lists an actor with nothing in flight, forgets
+    // it.
+    flight.listed(t0 + Duration::from_secs(60), &BTreeSet::new());
+    assert_eq!(flight.actors["notes--x"].0, 0);
+    flight.listed(t0 + Duration::from_secs(201), &BTreeSet::new());
     assert!(flight.actors.is_empty());
 }
 
@@ -1341,7 +1564,7 @@ async fn a_rotated_certificate_is_used_from_the_next_connection() {
     let _ = &r.dir;
 }
 
-/// S41 g: aborting the task the server runs in stops its own tasks too, the
+/// Aborting the task the server runs in stops its own tasks too, the
 /// one that accepts connections and the one that reads the files again:
 /// both let go of the files, and the port refuses connections.
 #[tokio::test]
@@ -1407,10 +1630,12 @@ fn candidate(session: &str) -> CheckRequest {
     )
 }
 
-/// What a caller reads when `notes` runs `n` sessions, its `atOnce`.
+/// What a caller reads when `notes` runs `n` sessions, its `atOnce`, and
+/// none can be suspended: in these tests the replica has led for less than
+/// the agent's answer limit (2 minutes), so it suspends nothing.
 fn at_once_words(n: u32) -> String {
     format!(
-        "notes runs as many sessions as it may at once ({n}, its atOnce): a new session is refused until one of its sessions ends; try again later\n"
+        "notes runs as many sessions as it may at once ({n}, its atOnce), and none of them can be suspended now to make room: try again later\n"
     )
 }
 
@@ -1426,7 +1651,7 @@ async fn the_at_once_th_session_is_made_and_the_next_is_503_with_retry_after_and
         &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("three")))
             .await,
     );
-    assert_eq!((status, retry.as_deref()), (503, Some("30")));
+    assert_eq!((status, retry.as_deref()), (503, Some("5")));
     assert_eq!(body, at_once_words(2));
     // Another listed caller's new session too: the bound is the agent's.
     let (status, body, _) = refusal(
@@ -1488,7 +1713,7 @@ async fn candidate_sessions_take_room_from_at_once_and_a_delete_gives_it_back() 
     );
     assert_eq!(
         (status, body.as_str(), retry.as_deref()),
-        (503, at_once_words(2).as_str(), Some("30"))
+        (503, at_once_words(2).as_str(), Some("5"))
     );
     assert_eq!(refusal(&r.ask(candidate("q")).await).0, 503);
     assert_eq!(r.fake.count("CreateActor"), 2);
@@ -1498,6 +1723,8 @@ async fn candidate_sessions_take_room_from_at_once_and_a_delete_gives_it_back() 
         r.driver.delete_candidate(&at_once(2), p).await.unwrap(),
         crate::driver::Deleted::Now
     );
+    // The server hears of the delete in a task of its own.
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         target(
             &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
@@ -1508,13 +1735,14 @@ async fn candidate_sessions_take_room_from_at_once_and_a_delete_gives_it_back() 
     assert_eq!(r.fake.count("CreateActor"), 3);
 }
 
-/// S46 a: a full agent refuses a new session after the one read that finds
-/// no such actor, before the agent's lock. A hundred new names, asked at once
-/// while the agent's lock is held elsewhere, are each refused after one
-/// `GetActor` and nothing else: no open starts, and nobody waits on the
-/// lock. A place the driver's own delete frees is then seen without a list.
+/// An agent that runs all it may, with no session free to suspend,
+/// refuses a new session from the server's own count, before any call and
+/// before the agent's lock. A hundred new names, asked at once while the
+/// agent's lock is held elsewhere, are each refused with no call at all: no
+/// open starts, and nobody waits on the lock. A place the driver's own
+/// delete frees is then seen without a list.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_full_agent_refuses_new_names_after_one_read_each_and_before_its_lock() {
+async fn a_full_agent_refuses_new_names_with_no_call_and_before_its_lock() {
     let file = at_once(2);
     let r = rig_with(file.clone()).await;
     let p = target(&r.ask(candidate("p")).await).unwrap();
@@ -1544,13 +1772,13 @@ async fn a_full_agent_refuses_new_names_after_one_read_each_and_before_its_lock(
         match decision {
             Decision::Refused(refused) => assert_eq!(
                 (refused.status, refused.body.as_str(), refused.retry_after),
-                (503, words, Some(30))
+                (503, words, Some(5))
             ),
             other => panic!("{other:?}"),
         }
     }
-    assert_eq!(r.fake.count("GetActor"), 100, "{:?}", r.fake.calls());
-    assert_eq!(r.fake.calls().len(), 100, "{:?}", r.fake.calls());
+    // The places to run are the server's own count: no call at all.
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
     assert_eq!(
         r.driver.lock_users(&file.agent),
         1,
@@ -1565,6 +1793,7 @@ async fn a_full_agent_refuses_new_names_after_one_read_each_and_before_its_lock(
         r.driver.delete_candidate(&file, p).await.unwrap(),
         crate::driver::Deleted::Now
     );
+    tokio::time::sleep(Duration::from_millis(100)).await;
     r.fake.forget_calls();
     assert!(
         target(
@@ -1606,8 +1835,10 @@ async fn two_new_sessions_that_race_for_the_last_place_make_one_actor() {
         .map(refusal)
         .collect();
     assert_eq!(refused[0].0, 503, "{refused:?}");
-    assert_eq!(refused[0].2.as_deref(), Some("30"));
-    assert_eq!(r.fake.count("CreateActor"), 2);
+    assert_eq!(refused[0].2.as_deref(), Some("5"));
+    // Both new sessions were made, suspended, within sessions.max; the last
+    // place to run went to one of them.
+    assert_eq!(r.fake.count("CreateActor"), 3);
 }
 
 #[tokio::test]
@@ -1755,4 +1986,1287 @@ async fn a_version_substrate_refuses_says_a_fixed_sentence_without_substrate_s_t
         "the version this agent gives new sessions cannot be used now, and its owner sees why in the agent's events; the driver's log has the cause under the request id req-unusable-1\n"
     );
     r.fake.take_refusals();
+}
+
+// A session's life: the server's
+// sweep, the save at a request's end, the end at a caller's request, room
+// under atOnce and a crashed session.
+
+/// `notes`, with an idle session suspended after 1 s and an answer limit
+/// of 1 s, then `change`.
+fn quick(change: impl FnOnce(&mut tenir_record::agent::AgentFile)) -> DriverFile {
+    let mut f = notes_file();
+    f.settings.suspend_after = tenir_record::values::Duration::parse("1s").unwrap();
+    f.settings.answer_within = tenir_record::values::Duration::parse("1s").unwrap();
+    change(&mut f);
+    read(&f)
+}
+
+fn every(text: &str) -> tenir_record::values::Duration {
+    tenir_record::values::Duration::parse(text).unwrap()
+}
+
+/// A rig whose server counts no slack after the answer limit, and whose
+/// replica has led for longer than the answer limit, 1 s: it may suspend.
+async fn settled_rig(file: DriverFile) -> Rig {
+    let r = rig_with(file).await;
+    r.door.set_slack(Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    r
+}
+
+/// A rig as [`settled_rig`] gives, for a file whose answer limit is
+/// `answer` seconds: a request stays counted in flight that long.
+async fn settled_rig_for(file: DriverFile, answer: u64) -> Rig {
+    let r = rig_with(file).await;
+    r.door.set_slack(Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(answer * 1000 + 100)).await;
+    r
+}
+
+/// One request of `who` in `session`, let in, and resumed by the stand-in
+/// router as the real one does: its actor and request id.
+async fn let_in(r: &Rig, who: Claims<'_>, session: &str) -> (String, String) {
+    let q = serving("x", who, Some(session));
+    let id = request_id(&q);
+    let answer = r.ask(q).await;
+    let actor = target(&answer)
+        .unwrap_or_else(|| panic!("{session}: {answer:?}"))
+        .strip_prefix("growth/")
+        .unwrap()
+        .to_owned();
+    assert_eq!(r.fake.request("growth", &actor).status, 200, "{session}");
+    (actor, id)
+}
+
+/// What Substrate reads of `actor`.
+fn state(r: &Rig, actor: &str) -> tenir_substrate::control::ate::ActorState {
+    r.fake.actor("growth", actor).unwrap().state()
+}
+
+/// A pass's list of the team's actors, as the server hears it.
+async fn pass(r: &Rig) {
+    let stamp = r.driver.count_stamp();
+    let actors = r.driver.actors().await.unwrap();
+    heard(r, stamp, &actors).await;
+}
+
+/// Hands the server `actors`, a pass's list read after `stamp`, as a pass
+/// does, and returns once the server has taken it: it hears the news in a
+/// task of its own.
+async fn heard(
+    r: &Rig,
+    stamp: crate::driver::CountStamp,
+    actors: &[tenir_substrate::control::ate::Actor],
+) {
+    let since = stamp.at();
+    r.driver.recount(stamp, actors);
+    for _ in 0..1000 {
+        if *lock(&r.door.inner.heard) == Some(since) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the server did not take the list");
+}
+
+fn with_method(mut q: CheckRequest, method: &str) -> CheckRequest {
+    let http = q
+        .attributes
+        .as_mut()
+        .unwrap()
+        .request
+        .as_mut()
+        .unwrap()
+        .http
+        .as_mut()
+        .unwrap();
+    http.method = method.to_owned();
+    http.headers.insert(":method".to_owned(), method.to_owned());
+    q
+}
+
+/// `DELETE …/_tenir/session` of `who`'s session `session`.
+fn end_of(who: Claims<'_>, session: &str) -> CheckRequest {
+    with_method(
+        question(
+            "growth/notes",
+            "/growth/notes/_tenir/session",
+            who,
+            &[(SESSION_HEADER, session)],
+        ),
+        "DELETE",
+    )
+}
+
+use tenir_substrate::control::ate::{ActorState, DurabilityMode};
+
+#[tokio::test]
+async fn an_idle_session_is_suspended_after_suspend_after_and_the_next_request_resumes_it() {
+    let r = settled_rig(quick(|_| {})).await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    r.door.logged(&line(&id, 200));
+    assert_eq!(
+        r.door.sweep().await,
+        Swept::default(),
+        "not idle for 1 s yet"
+    );
+    assert_eq!(state(&r, &actor), ActorState::Running);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let swept = r.door.sweep().await;
+    assert_eq!(swept.suspended, [(actor.clone(), SuspendFor::Idle)]);
+    assert_eq!(state(&r, &actor), ActorState::Suspended);
+    // notes keeps /data: synchronously.
+    assert_eq!(r.fake.suspend_modes(), [DurabilityMode::Synchronous]);
+    let (again, _) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    assert_eq!(again, actor);
+    assert_eq!(state(&r, &actor), ActorState::Running);
+    assert_eq!(r.fake.count("CreateActor"), 1);
+}
+
+#[tokio::test]
+async fn a_session_with_a_request_in_flight_is_not_suspended_until_its_log_line_comes() {
+    // A request is counted in flight for its answer limit, 3 s here.
+    let r = settled_rig_for(quick(|f| f.settings.answer_within = every("3s")), 3).await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(r.door.sweep().await, Swept::default());
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+    assert_eq!(state(&r, &actor), ActorState::Running);
+    r.door.logged(&line(&id, 200));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(actor.clone(), SuspendFor::Idle)]
+    );
+}
+
+/// Waits until the stand-in is answering one `method`.
+async fn under_way(r: &Rig, method: &str) {
+    for _ in 0..200 {
+        if r.fake.in_server(method) == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no {method} under way");
+}
+
+/// A request that comes while its
+/// session is being suspended waits for the suspend, and is let in once the
+/// save is made, for the router to resume: the caller sees one resume.
+#[tokio::test]
+async fn a_request_that_comes_during_its_session_s_suspend_waits_and_gets_in_after_the_save() {
+    let r = settled_rig(quick(|_| {})).await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    r.door.logged(&line(&id, 200));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    r.fake.delay("SuspendActor", Duration::from_millis(800));
+    let door = r.door.clone();
+    let sweeping = tokio::spawn(async move { door.sweep().await });
+    under_way(&r, "SuspendActor").await;
+    let answer = r
+        .ask(serving("x", Claims::Pod(LISTED_POD), Some("s1")))
+        .await;
+    assert_eq!(target(&answer), Some(format!("growth/{actor}")));
+    // It was let in once the suspend had answered: the save is whole.
+    assert_eq!(r.fake.in_server("SuspendActor"), 0);
+    assert_eq!(state(&r, &actor), ActorState::Suspended);
+    let swept = sweeping.await.unwrap();
+    assert_eq!(swept.suspended, [(actor.clone(), SuspendFor::Idle)]);
+    assert_eq!(r.fake.suspend_modes(), [DurabilityMode::Synchronous]);
+    // The router resumes it.
+    assert_eq!(r.fake.request("growth", &actor).status, 200);
+    assert_eq!(state(&r, &actor), ActorState::Running);
+    assert_eq!(r.fake.count("SuspendActor"), 1);
+}
+
+/// A suspend that outlasts [`WAIT_MOST`]: the request is told to try again
+/// later, with `Retry-After`, well inside the door's 3 s; the save goes on
+/// and the retry gets in.
+#[tokio::test]
+async fn a_request_whose_session_s_suspend_outlasts_the_wait_is_told_to_try_later() {
+    let r = settled_rig(quick(|_| {})).await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    r.door.logged(&line(&id, 200));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    r.fake.delay("SuspendActor", Duration::from_millis(2600));
+    let door = r.door.clone();
+    let sweeping = tokio::spawn(async move { door.sweep().await });
+    under_way(&r, "SuspendActor").await;
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("s1"));
+    let id = request_id(&q);
+    let asked = std::time::Instant::now();
+    let (status, body, retry) = refusal(&r.ask(q).await);
+    let took = asked.elapsed();
+    assert_eq!((status, retry.as_deref()), (503, Some("2")));
+    assert_eq!(
+        body,
+        format!("{}\n", Sentence::Later.sentence("growth", &id))
+    );
+    assert!(
+        took >= Duration::from_millis(1900) && took < Duration::from_millis(2600),
+        "answered after {took:?}"
+    );
+    let swept = sweeping.await.unwrap();
+    assert_eq!(swept.suspended, [(actor.clone(), SuspendFor::Idle)]);
+    assert_eq!(state(&r, &actor), ActorState::Suspended);
+    let (again, _) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    assert_eq!(again, actor);
+    assert_eq!(r.fake.count("SuspendActor"), 1);
+}
+
+/// A request for a session being ended keeps its answer: try again later,
+/// at once.
+#[tokio::test]
+async fn a_request_for_a_session_being_ended_is_told_to_try_later_at_once() {
+    let r = settled_rig(quick(|_| {})).await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.delay("DeleteActor", Duration::from_millis(800));
+    let door = r.door.clone();
+    let ending =
+        tokio::spawn(async move { door.decide(&end_of(Claims::Pod(LISTED_POD), "s1")).await });
+    under_way(&r, "DeleteActor").await;
+    let asked = std::time::Instant::now();
+    let (status, _, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("s1")))
+            .await,
+    );
+    assert_eq!((status, retry.as_deref()), (503, Some("2")));
+    assert!(asked.elapsed() < Duration::from_millis(500));
+    match ending.await.unwrap() {
+        Decision::Refused(r) => assert_eq!(r.status, 204),
+        other => panic!("{other:?}"),
+    }
+    assert!(r.fake.actor("growth", &actor).is_none());
+}
+
+#[tokio::test]
+async fn a_session_that_has_run_for_save_every_is_saved_at_its_first_moment_without_a_request() {
+    let r = settled_rig_for(
+        quick(|f| {
+            f.settings.suspend_after = every("1h");
+            f.settings.save_every = Some(every("1s"));
+            f.settings.answer_within = every("3s");
+        }),
+        3,
+    )
+    .await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        r.door.sweep().await,
+        Swept::default(),
+        "a request is in flight"
+    );
+    assert_eq!(state(&r, &actor), ActorState::Running);
+    // Its log line ends the last request in flight: the save starts then.
+    r.door.logged(&line(&id, 200));
+    // Until the save's task has kept what came of it, a request of the
+    // session is told to try again later.
+    let marked = || lock(&r.door.inner.flight).life.busy.contains_key(&actor);
+    for _ in 0..200 {
+        if state(&r, &actor) == ActorState::Suspended && !marked() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!marked(), "the save's mark is gone");
+    assert_eq!(state(&r, &actor), ActorState::Suspended);
+    assert_eq!(r.fake.suspend_modes(), [DurabilityMode::Synchronous]);
+    // A sweep saves one too, at a moment with no request in flight.
+    let (_, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    r.door.logged(&line(&id, 200));
+    assert_eq!(
+        r.door.sweep().await,
+        Swept::default(),
+        "it has run for less than 1 s"
+    );
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(actor.clone(), SuspendFor::Save)]
+    );
+}
+
+#[tokio::test]
+async fn a_session_idle_for_expire_after_is_deleted_and_its_name_opens_a_new_empty_session() {
+    let r = rig_with(quick(|f| f.settings.sessions.expire_after = every("2s"))).await;
+    // Substrate's times are an hour old: the server's own count decides.
+    r.fake
+        .set_time(std::time::SystemTime::now() - Duration::from_secs(3600));
+    r.door.set_slack(Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    let uid = r.fake.actor("growth", &actor).unwrap().uid().to_owned();
+    r.fake.write_file("growth", &actor, "/data/note", b"kept");
+    r.door.logged(&line(&id, 200));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(actor.clone(), SuspendFor::Idle)]
+    );
+    pass(&r).await;
+    assert_eq!(
+        r.door.sweep().await,
+        Swept::default(),
+        "idle for less than 2 s"
+    );
+    assert!(r.fake.actor("growth", &actor).is_some());
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(r.door.sweep().await.expired, vec![actor.clone()]);
+    assert!(
+        r.fake.actor("growth", &actor).is_none(),
+        "deleted, with its files"
+    );
+    let (again, _) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    assert_eq!(again, actor, "the same name");
+    assert_ne!(
+        r.fake.actor("growth", &actor).unwrap().uid(),
+        uid,
+        "a new session"
+    );
+    assert_eq!(r.fake.count("CreateActor"), 2);
+}
+
+/// Idle is no request, so where the server saw the last request, `expireAfter` counts from it,
+/// not from the suspend that came `suspendAfter` later.
+#[tokio::test]
+async fn expiry_counts_from_the_last_request_the_server_saw_not_from_the_suspend() {
+    let r = settled_rig(quick(|f| f.settings.sessions.expire_after = every("2s"))).await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    r.door.logged(&line(&id, 200));
+    let ended = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(actor.clone(), SuspendFor::Idle)]
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(r.door.sweep().await, Swept::default(), "1.6 s after it");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    // 2.2 s after the last request, 1.1 s after the suspend.
+    assert_eq!(r.door.sweep().await.expired, vec![actor.clone()]);
+    assert!(ended.elapsed() < Duration::from_millis(2900));
+    assert!(r.fake.actor("growth", &actor).is_none());
+}
+
+#[tokio::test]
+async fn a_candidate_session_expires_after_ten_idle_minutes_and_a_serving_one_keeps_expire_after() {
+    // An answer limit of 1 s, so that the replica is settled.
+    let file = quick(|f| f.settings.suspend_after = every("1h"));
+    let r = settled_rig(file.clone()).await;
+    r.door.set_candidate_idle(Duration::from_secs(1));
+    // Both sessions were made an hour ago, and had no request since.
+    r.fake
+        .set_time(std::time::SystemTime::now() - Duration::from_secs(3600));
+    let helpdesk = tenir_record::agent::Caller::parse("pod:support/helpdesk").unwrap();
+    let serving = r
+        .driver
+        .open_session(&file, &crate::testing::session(&helpdesk, "s").ask())
+        .await
+        .unwrap();
+    let candidate = r
+        .driver
+        .open_session(
+            &file,
+            &crate::testing::session(&crate::testing::scenario(), "p")
+                .on("v2")
+                .ask(),
+        )
+        .await
+        .unwrap();
+    pass(&r).await;
+    assert_eq!(
+        r.door.sweep().await.expired,
+        [candidate.actor.name().to_owned()]
+    );
+    assert!(r.fake.actor("growth", candidate.actor.name()).is_none());
+    assert!(
+        r.fake.actor("growth", serving.actor.name()).is_some(),
+        "a serving session keeps its expireAfter, 7 days"
+    );
+}
+
+/// A candidate session's 10 idle minutes
+/// hold whatever `expireAfter` says, a shorter one too.
+#[tokio::test]
+async fn a_candidate_session_keeps_its_ten_idle_minutes_when_expire_after_is_shorter() {
+    let file = quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.sessions.expire_after = every("1s");
+    });
+    let r = rig_with(file.clone()).await;
+    r.door.set_slack(Duration::ZERO);
+    // 10 minutes, here 2 s.
+    r.door.set_candidate_idle(Duration::from_secs(2));
+    r.fake
+        .set_time(std::time::SystemTime::now() - Duration::from_secs(3600));
+    let helpdesk = tenir_record::agent::Caller::parse("pod:support/helpdesk").unwrap();
+    let serving = r
+        .driver
+        .open_session(&file, &crate::testing::session(&helpdesk, "s").ask())
+        .await
+        .unwrap();
+    let candidate = r
+        .driver
+        .open_session(
+            &file,
+            &crate::testing::session(&crate::testing::scenario(), "p")
+                .on("v2")
+                .ask(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        r.door.sweep().await.expired,
+        [serving.actor.name().to_owned()],
+        "the serving session's expireAfter, 1 s"
+    );
+    assert!(r.fake.actor("growth", candidate.actor.name()).is_some());
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(
+        r.door.sweep().await.expired,
+        [candidate.actor.name().to_owned()]
+    );
+}
+
+/// A replica that starts with old sessions whose `update_time` never moved:
+/// Substrate's times say an hour without
+/// a change, and the replica deletes nothing before it has itself watched
+/// for `expireAfter`.
+#[tokio::test]
+async fn a_new_replica_deletes_no_session_before_it_has_watched_it_for_expire_after() {
+    let file = quick(|f| f.settings.sessions.expire_after = every("2s"));
+    let r = rig_with(file.clone()).await;
+    r.fake
+        .set_time(std::time::SystemTime::now() - Duration::from_secs(3600));
+    let helpdesk = tenir_record::agent::Caller::parse("pod:support/helpdesk").unwrap();
+    let opened = r
+        .driver
+        .open_session(&file, &crate::testing::session(&helpdesk, "s").ask())
+        .await
+        .unwrap();
+    let actor = opened.actor.name().to_owned();
+    // A new replica, after a restart: its own lease, its own memory.
+    let lease = Memory::new();
+    let driver = Arc::new(driver_of(&r.control, &lease, "driver-b").await);
+    let door = Door::new(driver, Arc::new(Fixed::of([file])));
+    door.set_slack(Duration::ZERO);
+    assert_eq!(door.sweep().await, Swept::default(), "it has just started");
+    // Settled (the answer limit, 1 s, has passed), and not yet 2 s.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(door.sweep().await, Swept::default(), "watched for 1 s");
+    assert!(r.fake.actor("growth", &actor).is_some());
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(door.sweep().await.expired, vec![actor.clone()]);
+    assert!(r.fake.actor("growth", &actor).is_none());
+}
+
+/// After a change of leader, expiry
+/// waits, as suspends do, until the replica has acted for the answer
+/// limit: a request the other replica let in may still be on its way.
+#[tokio::test]
+async fn a_new_leader_deletes_nothing_before_it_has_acted_for_the_answer_limit() {
+    let file = quick(|f| {
+        f.settings.answer_within = every("2s");
+        f.settings.sessions.expire_after = every("1s");
+    });
+    let r = rig_with(file.clone()).await;
+    r.door.set_slack(Duration::ZERO);
+    r.fake
+        .set_time(std::time::SystemTime::now() - Duration::from_secs(3600));
+    let helpdesk = tenir_record::agent::Caller::parse("pod:support/helpdesk").unwrap();
+    let opened = r
+        .driver
+        .open_session(&file, &crate::testing::session(&helpdesk, "s").ask())
+        .await
+        .unwrap();
+    let actor = opened.actor.name().to_owned();
+    // Watched for 1.2 s, its expireAfter, and not settled: kept.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(r.door.sweep().await, Swept::default());
+    assert!(r.fake.actor("growth", &actor).is_some());
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(r.door.sweep().await.expired, vec![actor.clone()]);
+}
+
+/// The sweep's own marks, not a direct call. The
+/// last list read the session suspended; a request resumed it behind the
+/// server's back since; the sweep's expiry finds it running and keeps it.
+#[tokio::test]
+async fn an_expiry_keeps_a_session_that_a_request_resumed_since_the_list() {
+    let file = quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.sessions.expire_after = every("1s");
+    });
+    let r = settled_rig(file.clone()).await;
+    r.fake
+        .set_time(std::time::SystemTime::now() - Duration::from_secs(3600));
+    let helpdesk = tenir_record::agent::Caller::parse("pod:support/helpdesk").unwrap();
+    let opened = r
+        .driver
+        .open_session(&file, &crate::testing::session(&helpdesk, "s").ask())
+        .await
+        .unwrap();
+    let actor = opened.actor.name().to_owned();
+    pass(&r).await;
+    // Resumed behind the server's back, after the list.
+    assert_eq!(r.fake.request("growth", &actor).status, 200);
+    r.fake.forget_calls();
+    assert_eq!(r.door.sweep().await, Swept::default());
+    assert_eq!(
+        r.fake.count("GetActor"),
+        1,
+        "the expiry read it: {:?}",
+        r.fake.calls()
+    );
+    assert_eq!(r.fake.count("DeleteActor"), 0);
+    assert_eq!(state(&r, &actor), ActorState::Running);
+    assert!(
+        lock(&r.door.inner.flight).life.busy.is_empty(),
+        "the sweep's mark is gone"
+    );
+}
+
+/// A request whose log line never comes is given
+/// up after its answer limit, and only then does its session's idle time
+/// start: the suspend comes `suspendAfter` later, and the late line changes
+/// nothing.
+#[tokio::test]
+async fn a_lost_log_line_lets_the_count_expire_and_the_suspend_come_after_suspend_after() {
+    let r = settled_rig(quick(|_| {})).await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(r.door.sweep().await, Swept::default(), "in flight");
+    // Given up at 1 s; idle from then.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(r.door.sweep().await, Swept::default(), "idle for 0.2 s");
+    assert_eq!(r.door.stats().given_up, 1);
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(actor.clone(), SuspendFor::Idle)]
+    );
+    r.door.logged(&line(&id, 200));
+    assert_eq!(r.door.stats().unmatched, 1);
+    assert_eq!(r.door.in_flight(&actor), 0);
+}
+
+/// `DELETE` with a request of the session in
+/// flight ends the session at once, at its caller's word; the request's
+/// count goes with its line, and the name opens a new session meanwhile.
+#[tokio::test]
+async fn delete_with_a_request_in_flight_ends_the_session_and_the_count_goes_with_its_line() {
+    let r = settled_rig(notes()).await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    let uid = r.fake.actor("growth", &actor).unwrap().uid().to_owned();
+    assert_eq!(r.door.in_flight(&actor), 1);
+    assert_eq!(
+        refusal(&r.ask(end_of(Claims::Pod(LISTED_POD), "s1")).await).0,
+        204
+    );
+    assert!(r.fake.actor("growth", &actor).is_none());
+    assert!(r.door.running().is_empty());
+    let (again, _) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    assert_eq!(again, actor);
+    assert_ne!(r.fake.actor("growth", &actor).unwrap().uid(), uid);
+    assert_eq!(r.door.in_flight(&actor), 2, "the cut request, and the new");
+    r.door.logged(&line(&id, 503));
+    assert_eq!(r.door.in_flight(&actor), 1);
+}
+
+#[tokio::test]
+async fn delete_on_the_session_path_ends_the_caller_s_own_session_and_no_other() {
+    let r = settled_rig(notes()).await;
+    let (mine, _) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    let (theirs, _) = let_in(&r, Claims::Actor(LISTED_ACTOR), "s1").await;
+    let uid = r.fake.actor("growth", &mine).unwrap().uid().to_owned();
+    let before = r.fake.count("CreateActor");
+    let answer = r.ask(end_of(Claims::Pod(LISTED_POD), "s1")).await;
+    assert_eq!(refusal(&answer), (204, String::new(), None));
+    assert!(target(&answer).is_none());
+    assert!(r.fake.actor("growth", &mine).is_none(), "the caller's own");
+    assert!(r.fake.actor("growth", &theirs).is_some(), "and no other");
+    // Again: there is nothing of the caller's to end.
+    let q = end_of(Claims::Pod(LISTED_POD), "s1");
+    let id = request_id(&q);
+    assert_eq!(
+        refusal(&r.ask(q).await),
+        (
+            404,
+            format!("{}\n", Sentence::NoSession.sentence("growth", &id)),
+            None
+        )
+    );
+    // Another method on the path, and the scenario's suspend, not built.
+    let q = with_method(end_of(Claims::Pod(LISTED_POD), "s1"), "GET");
+    let id = request_id(&q);
+    assert_eq!(
+        refusal(&r.ask(q).await),
+        (
+            405,
+            format!("{}\n", Sentence::OnlyDelete.sentence("growth", &id)),
+            None
+        )
+    );
+    let q = with_method(
+        question(
+            "growth/notes",
+            "/growth/notes/_tenir/suspend",
+            Claims::Pod(LISTED_POD),
+            &[(SESSION_HEADER, "s1")],
+        ),
+        "POST",
+    );
+    let (status, body, _) = refusal(&r.ask(q).await);
+    assert_eq!(status, 501);
+    assert!(
+        body.contains("_tenir/suspend") && !body.contains("ending a session"),
+        "{body}"
+    );
+    // The name opens a new, empty session.
+    let (again, _) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    assert_eq!(again, mine);
+    assert_ne!(r.fake.actor("growth", &mine).unwrap().uid(), uid);
+    assert_eq!(r.fake.count("CreateActor"), before + 1);
+}
+
+/// `DELETE` for sessions that do not
+/// exist is answered from one read each, before the agent's lock and with
+/// no task: a caller sending fresh names queues nothing.
+#[tokio::test]
+async fn delete_for_fresh_names_is_404_from_one_read_each_and_before_the_agent_s_lock() {
+    let file = notes();
+    let r = settled_rig(file.clone()).await;
+    let (kept, _) = let_in(&r, Claims::Pod(LISTED_POD), "kept").await;
+    r.fake.forget_calls();
+    let held = r.driver.hold_lock(&file.agent).await;
+    let questions: Vec<_> = (0..100)
+        .map(|i| end_of(Claims::Pod(LISTED_POD), &format!("new-{i}")))
+        .collect();
+    let decided = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join_all(questions.iter().map(|q| r.door.decide(q))),
+    )
+    .await
+    .expect("an end of a session that does not exist waited on the agent's lock");
+    for (decision, q) in decided.iter().zip(&questions) {
+        match decision {
+            Decision::Refused(refused) => assert_eq!(
+                (refused.status, refused.body.clone()),
+                (404, Sentence::NoSession.sentence("growth", &request_id(q)))
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(r.fake.count("GetActor"), 100, "{:?}", r.fake.calls());
+    assert_eq!(r.fake.calls().len(), 100, "{:?}", r.fake.calls());
+    assert_eq!(
+        r.driver.lock_users(&file.agent),
+        1,
+        "the test's guard alone"
+    );
+    drop(held);
+    // A session that exists is still ended.
+    assert_eq!(
+        refusal(&r.ask(end_of(Claims::Pod(LISTED_POD), "kept")).await).0,
+        204
+    );
+    assert!(r.fake.actor("growth", &kept).is_none());
+}
+
+#[tokio::test]
+async fn a_tenant_named_in_tenir_tenant_is_ended_by_no_caller() {
+    let mut f = notes_file();
+    f.settings.per = tenir_record::agent::Per::Tenant;
+    f.settings.tenants_from = f.settings.callers.clone();
+    let r = settled_rig(read(&f)).await;
+    let q = with_method(
+        question(
+            "growth/notes",
+            "/growth/notes/_tenir/session",
+            Claims::Pod(LISTED_POD),
+            &[(TENANT_HEADER, "acme")],
+        ),
+        "DELETE",
+    );
+    let id = request_id(&q);
+    assert_eq!(
+        refusal(&r.ask(q).await),
+        (
+            403,
+            format!("{}\n", Sentence::SharedTenant.sentence("growth", &id)),
+            None
+        )
+    );
+    assert_eq!(r.fake.count("DeleteActor"), 0);
+}
+
+#[tokio::test]
+async fn a_request_past_at_once_suspends_the_quietest_idle_session_and_gets_in() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 2;
+    }))
+    .await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    let (two, id) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    r.door.logged(&line(&id, 200));
+    let (three, _) = let_in(&r, Claims::Pod(LISTED_POD), "three").await;
+    assert_eq!(state(&r, &one), ActorState::Suspended, "the quietest");
+    assert_eq!(state(&r, &two), ActorState::Running);
+    assert_eq!(state(&r, &three), ActorState::Running);
+    assert_eq!(r.fake.suspend_modes(), [DurabilityMode::Synchronous]);
+}
+
+/// Run 49049056310 of the suite: the door's access log sends its lines in
+/// batches, a second apart by default and from each door pod on its own
+/// timer, so a line comes up to a second after its answer, and the lines of
+/// two sessions come in any order. The session quiet longest is the one
+/// whose last answer ended first, by the line's own times, not the one
+/// whose line came first. Here life-1, idle-suspended and resumed, ends its
+/// request a quarter of a second before max-1 ends its own, but max-1's
+/// line comes first.
+#[tokio::test]
+async fn room_goes_to_the_session_whose_last_answer_ended_first_whatever_order_the_lines_come_in() {
+    let r = settled_rig(quick(|f| f.settings.at_once = 2)).await;
+    let (life, id) = let_in(&r, Claims::Pod(LISTED_POD), "life-1").await;
+    r.door.logged(&line(&id, 200));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(life.clone(), SuspendFor::Idle)]
+    );
+    // Its caller reads it again: the router resumes it.
+    let (again, life_read) = let_in(&r, Claims::Pod(LISTED_POD), "life-1").await;
+    assert_eq!(again, life);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let (max_1, max_read) = let_in(&r, Claims::Pod(LISTED_POD), "max-1").await;
+    // max-1's line first, then life-1's: from two door pods' batches.
+    r.door
+        .logged(&timed_line(&max_read, Duration::from_millis(5)));
+    r.door
+        .logged(&timed_line(&life_read, Duration::from_millis(200)));
+    let (max_2, _) = let_in(&r, Claims::Pod(LISTED_POD), "max-2").await;
+    assert_eq!(
+        (state(&r, &life), state(&r, &max_1), state(&r, &max_2)),
+        (
+            ActorState::Suspended,
+            ActorState::Running,
+            ActorState::Running
+        ),
+        "life-1's answer ended first: it is the quietest"
+    );
+}
+
+/// N requests at once for one suspended
+/// session, with the agent at `atOnce`, suspend one session, not N.
+#[tokio::test]
+async fn requests_at_once_for_one_suspended_session_make_room_once() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 2;
+    }))
+    .await;
+    let (s, id) = let_in(&r, Claims::Pod(LISTED_POD), "s").await;
+    r.door.logged(&line(&id, 200));
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    let (two, id) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    r.door.logged(&line(&id, 200));
+    assert_eq!(state(&r, &s), ActorState::Suspended, "s made room for two");
+    assert_eq!(r.fake.count("SuspendActor"), 1);
+    // Five requests for s at once, while the suspend that makes its room
+    // takes 300 ms.
+    r.fake.delay("SuspendActor", Duration::from_millis(300));
+    let questions: Vec<CheckRequest> = (0..5)
+        .map(|_| serving("x", Claims::Pod(LISTED_POD), Some("s")))
+        .collect();
+    let answers = futures::future::join_all(questions.iter().map(|q| r.door.decide(q))).await;
+    for answer in &answers {
+        assert_eq!(
+            answer,
+            &Decision::Allowed { actor: s.clone() },
+            "{answers:?}"
+        );
+    }
+    assert_eq!(
+        r.fake.count("SuspendActor"),
+        2,
+        "one more suspend, not five"
+    );
+    let states = [state(&r, &one), state(&r, &two)];
+    assert_eq!(
+        states
+            .iter()
+            .filter(|st| **st == ActorState::Suspended)
+            .count(),
+        1,
+        "{states:?}"
+    );
+}
+
+#[tokio::test]
+async fn with_every_running_session_busy_a_session_past_at_once_is_503_with_retry_after_and_no_call()
+ {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 2;
+    }))
+    .await;
+    let (one, first) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    let (_two, _) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    r.fake.forget_calls();
+    let (status, body, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("three")))
+            .await,
+    );
+    assert_eq!((status, retry.as_deref()), (503, Some("5")));
+    assert_eq!(
+        body,
+        "notes runs as many sessions as it may at once (2, its atOnce), and none of them can be suspended now to make room: try again later\n"
+    );
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+    // Once one's request ends, it makes room.
+    r.door.logged(&line(&first, 200));
+    let (_three, _) = let_in(&r, Claims::Pod(LISTED_POD), "three").await;
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+}
+
+/// A suspend that makes room and
+/// outlasts [`WAIT_MOST`] gives the caller try again later, with
+/// `Retry-After`, inside the door's 3 s; it goes on, and the place it frees
+/// is held for the caller's retry.
+#[tokio::test]
+async fn room_whose_suspend_outlasts_the_wait_is_503_and_the_retry_finds_the_place() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 1;
+    }))
+    .await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    // "two" makes room by suspending "one"; then "one" makes room by
+    // suspending "two", slowly.
+    let (two, id) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    r.door.logged(&line(&id, 200));
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+    r.fake.delay("SuspendActor", Duration::from_millis(2600));
+    let asked = std::time::Instant::now();
+    let (status, _, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+            .await,
+    );
+    let took = asked.elapsed();
+    assert_eq!((status, retry.as_deref()), (503, Some("2")));
+    assert!(
+        took < Duration::from_millis(2600),
+        "answered after {took:?}"
+    );
+    // The suspend goes on, and holds the place it frees for "one".
+    for _ in 0..200 {
+        if r.door.running() == std::slice::from_ref(&one) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(r.door.running(), std::slice::from_ref(&one));
+    assert_eq!(state(&r, &two), ActorState::Suspended);
+    let suspends = r.fake.count("SuspendActor");
+    let (again, _) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    assert_eq!(again, one);
+    assert_eq!(r.fake.count("SuspendActor"), suspends, "no other suspend");
+}
+
+/// Whether `decision` is the refusal for `atOnce`, which a retry cures:
+/// 503 with `Retry-After` of [`AT_ONCE_RETRY_AFTER_SECONDS`].
+fn is_at_once(decision: &Decision) -> bool {
+    matches!(decision, Decision::Refused(r)
+        if r.status == 503 && r.retry_after == Some(AT_ONCE_RETRY_AFTER_SECONDS))
+}
+
+/// The victim's own request waits
+/// through the suspend that makes room for another session. The place goes
+/// to the session it was made for, in one step with the suspend's end: that
+/// session gets in, and the victim's request is told to come back later as
+/// for any full agent, and no other suspend is asked.
+#[tokio::test]
+async fn the_victim_s_own_request_waiting_through_a_room_suspend_does_not_take_the_place() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 1;
+    }))
+    .await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    let (two, id) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    r.door.logged(&line(&id, 200));
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+    r.fake.delay("SuspendActor", Duration::from_millis(800));
+    let suspends = r.fake.count("SuspendActor");
+    // "one" makes room by suspending "two"; "two"'s own request comes
+    // during that suspend and waits for it.
+    let q_one = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let id_one = request_id(&q_one);
+    let door = r.door.clone();
+    let for_one = tokio::spawn(async move { door.decide(&q_one).await });
+    under_way(&r, "SuspendActor").await;
+    let door = r.door.clone();
+    let q_two = serving("x", Claims::Pod(LISTED_POD), Some("two"));
+    let for_two = tokio::spawn(async move { door.decide(&q_two).await });
+    let (for_one, for_two) = (for_one.await.unwrap(), for_two.await.unwrap());
+    assert_eq!(for_one, Decision::Allowed { actor: one.clone() });
+    assert!(is_at_once(&for_two), "{for_two:?}");
+    assert_eq!(
+        r.fake.count("SuspendActor"),
+        suspends + 1,
+        "no other suspend"
+    );
+    assert_eq!(state(&r, &two), ActorState::Suspended);
+    // Once "one"'s request ends, "two"'s retry makes its own room.
+    assert_eq!(r.fake.request("growth", &one).status, 200);
+    r.door.logged(&line(&id_one, 200));
+    let (again, _) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    assert_eq!(again, two);
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+}
+
+/// A request that waits through
+/// its own session's idle suspend gets in, though another session asked
+/// for a place as the suspend ended: the session keeps its place, and the
+/// caller sees nothing.
+#[tokio::test]
+async fn a_request_waiting_through_its_session_s_idle_suspend_keeps_the_place_from_another_session()
+{
+    let r = settled_rig(quick(|f| f.settings.at_once = 1)).await;
+    let (other, id) = let_in(&r, Claims::Pod(LISTED_POD), "other").await;
+    r.door.logged(&line(&id, 200));
+    let (s1, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    r.door.logged(&line(&id, 200));
+    assert_eq!(state(&r, &other), ActorState::Suspended);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    r.fake.delay("SuspendActor", Duration::from_millis(800));
+    // s1's request comes during its idle suspend and waits for it.
+    let door = r.door.clone();
+    let for_s1 = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        door.decide(&serving("x", Claims::Pod(LISTED_POD), Some("s1")))
+            .await
+    });
+    let swept = r.door.sweep().await;
+    assert_eq!(swept.suspended, [(s1.clone(), SuspendFor::Idle)]);
+    // "other" asks for a place the moment the suspend has ended, before
+    // s1's request has looked again.
+    let for_other = r
+        .door
+        .decide(&serving("x", Claims::Pod(LISTED_POD), Some("other")))
+        .await;
+    assert!(is_at_once(&for_other), "{for_other:?}");
+    assert_eq!(
+        for_s1.await.unwrap(),
+        Decision::Allowed { actor: s1.clone() }
+    );
+    assert_eq!(r.door.running(), std::slice::from_ref(&s1));
+    assert_eq!(state(&r, &other), ActorState::Suspended);
+}
+
+/// A place held for a session that
+/// never comes back for it is no victim while the session may still come
+/// back, and is given up after, with no call: a caller who never returns
+/// holds nothing.
+#[tokio::test]
+async fn a_held_place_nobody_comes_back_for_is_given_up() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 1;
+    }))
+    .await;
+    r.door.set_hold(Duration::from_millis(1500));
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    let (two, id) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    r.door.logged(&line(&id, 200));
+    // "one" makes room by suspending "two", slowly; its caller stops
+    // waiting and never comes back.
+    r.fake.delay("SuspendActor", Duration::from_millis(2600));
+    let (status, _, _) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+            .await,
+    );
+    assert_eq!(status, 503);
+    for _ in 0..200 {
+        if r.door.running() == std::slice::from_ref(&one) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(r.door.running(), std::slice::from_ref(&one), "held for one");
+    r.fake.delay("SuspendActor", Duration::ZERO);
+    let suspends = r.fake.count("SuspendActor");
+    // While the place is held, "one" is no victim.
+    let held = r
+        .door
+        .decide(&serving("x", Claims::Pod(LISTED_POD), Some("two")))
+        .await;
+    assert!(is_at_once(&held), "{held:?}");
+    assert_eq!(r.fake.count("SuspendActor"), suspends);
+    // After the hold, the place is free with no call.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    let (again, _) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    assert_eq!(again, two);
+    assert_eq!(r.fake.count("SuspendActor"), suspends, "no suspend of one");
+    assert_eq!(r.door.running(), std::slice::from_ref(&two));
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+}
+
+/// A suspend that fails keeps the
+/// session's place, makes no room, and is not asked again before its
+/// backoff ([`SUSPEND_BACKOFF_FIRST`]); then it is.
+#[tokio::test]
+async fn a_suspend_that_fails_keeps_the_place_and_is_asked_again_only_after_its_backoff() {
+    let r = settled_rig(quick(|f| f.settings.at_once = 1)).await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    r.fake
+        .fail("SuspendActor", Code::Unavailable, "the worker is busy", 1);
+    assert_eq!(r.door.sweep().await, Swept::default());
+    assert_eq!(r.fake.count("SuspendActor"), 1);
+    assert_eq!(state(&r, &one), ActorState::Running);
+    assert_eq!(
+        r.door.running(),
+        std::slice::from_ref(&one),
+        "it keeps its place"
+    );
+    // No room is made with it, and the next sweeps ask nothing.
+    let (status, _, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
+            .await,
+    );
+    assert_eq!((status, retry.as_deref()), (503, Some("5")));
+    assert_eq!(r.door.sweep().await, Swept::default());
+    assert_eq!(r.fake.count("SuspendActor"), 1, "backing off");
+    tokio::time::sleep(SUSPEND_BACKOFF_FIRST).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(one.clone(), SuspendFor::Idle)]
+    );
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+}
+
+/// A suspend that finds its session between two states asks nothing, keeps
+/// the session's place, and looks again only after its backoff.
+#[tokio::test]
+async fn a_suspend_that_finds_its_session_between_two_states_keeps_the_place_and_backs_off() {
+    let r = settled_rig(quick(|_| {})).await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    r.fake.set_state("growth", &one, ActorState::Suspending);
+    r.fake.forget_calls();
+    assert_eq!(r.door.sweep().await, Swept::default());
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+    assert_eq!(
+        r.door.running(),
+        std::slice::from_ref(&one),
+        "it keeps its place"
+    );
+    let looked = r.fake.calls().len();
+    assert_eq!(r.door.sweep().await, Swept::default());
+    assert_eq!(r.fake.calls().len(), looked, "backing off: no read either");
+    r.fake.set_state("growth", &one, ActorState::Running);
+    tokio::time::sleep(SUSPEND_BACKOFF_FIRST).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(one.clone(), SuspendFor::Idle)]
+    );
+}
+
+#[tokio::test]
+async fn room_is_made_only_once_the_driver_has_led_for_the_answer_limit() {
+    let r = rig_with(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 1;
+    }))
+    .await;
+    r.door.set_slack(Duration::ZERO);
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    // The other replica's requests may still be in flight.
+    assert_eq!(
+        refusal(
+            &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
+                .await
+        )
+        .0,
+        503
+    );
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (_two, _) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+}
+
+#[tokio::test]
+async fn a_crashed_session_is_refused_with_a_fixed_sentence_gives_back_its_place_and_can_be_ended()
+{
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 1;
+    }))
+    .await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.crash_out_of_memory("growth", &one);
+    pass(&r).await;
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let id = request_id(&q);
+    assert_eq!(
+        refusal(&r.ask(q).await),
+        (
+            503,
+            format!("{}\n", Sentence::Crashed.sentence("growth", &id)),
+            None
+        )
+    );
+    // Its place is free: another session runs with no suspend.
+    let (_two, _) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+    // Its caller ends it.
+    assert_eq!(
+        refusal(&r.ask(end_of(Claims::Pod(LISTED_POD), "one")).await).0,
+        204
+    );
+    assert!(r.fake.actor("growth", &one).is_none());
+}
+
+#[tokio::test]
+async fn a_crashed_session_found_by_its_first_request_is_refused() {
+    let r = settled_rig(notes()).await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.crash_out_of_memory("growth", &one);
+    // A server that has not seen the session, as after a restart.
+    let fresh = Door::new(r.driver.clone(), Arc::new(Fixed::of([notes()])));
+    match fresh
+        .decide(&serving("x", Claims::Pod(LISTED_POD), Some("one")))
+        .await
+    {
+        Decision::Refused(refused) => assert_eq!(refused.status, 503),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A list read between the moment the server let a request in and the
+/// router's resume says `SUSPENDED`: the session keeps its place while its
+/// request is in flight, so `atOnce` holds.
+#[tokio::test]
+async fn a_list_read_before_the_router_resumed_a_session_does_not_free_its_place() {
+    let r = settled_rig_for(
+        quick(|f| {
+            f.settings.suspend_after = every("1h");
+            f.settings.at_once = 1;
+            f.settings.answer_within = every("3s");
+        }),
+        3,
+    )
+    .await;
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let first = request_id(&q);
+    let one = target(&r.ask(q).await).unwrap();
+    let one = one.strip_prefix("growth/").unwrap();
+    // The router has not resumed it yet.
+    assert_eq!(state(&r, one), ActorState::Suspended);
+    pass(&r).await;
+    let (status, _, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
+            .await,
+    );
+    assert_eq!((status, retry.as_deref()), (503, Some("5")));
+    assert_eq!(r.door.running(), [one.to_owned()]);
+    // Its request ends; a list now frees its place, and "two" gets in.
+    r.door.logged(&line(&first, 200));
+    pass(&r).await;
+    assert!(r.door.running().is_empty());
+    let (_two, _) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+}
+
+/// CI's job `door`, run 49072530550, case `real driver: atOnce, busy`: a
+/// pass listed the team's actors while the session the driver was about to
+/// suspend for room still ran, and the server took that list after the
+/// suspend. The list brought the suspended session back among the running
+/// ones, one more than `atOnce`; the next session that needed room chose it,
+/// "suspended" it again with no call, found no place freed, and was told
+/// "no place to run was left after a suspend" (503, `Retry-After: 2`) after
+/// an actor had been opened for it, instead of the refusal for `atOnce`.
+/// The server's word, a suspend after the list was read, wins over the list.
+#[tokio::test]
+async fn a_list_read_before_a_room_suspend_does_not_bring_the_victim_back() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 2;
+    }))
+    .await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    let (two, id) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    r.door.logged(&line(&id, 200));
+    // A pass reads the list while "one" runs ...
+    let stamp = r.driver.count_stamp();
+    let listed = r.driver.actors().await.unwrap();
+    // ... "three" makes room by suspending "one", and keeps its request in
+    // flight ...
+    let (three, _) = let_in(&r, Claims::Pod(LISTED_POD), "three").await;
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+    // ... and the server takes the pass's list only now.
+    heard(&r, stamp, &listed).await;
+    let mut running = vec![two.clone(), three.clone()];
+    running.sort();
+    assert_eq!(
+        r.door.running(),
+        running,
+        "one was suspended after the list was read"
+    );
+    // Every running session has a request in flight: a fourth is refused
+    // for atOnce, before any call.
+    let _ = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    r.fake.forget_calls();
+    let four = serving("x", Claims::Pod(LISTED_POD), Some("four"));
+    let decision = r.door.decide(&four).await;
+    assert!(is_at_once(&decision), "{decision:?}");
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+}
+
+/// The same race on the server's count of requests: a list read before a
+/// session was opened, taken after the session's first answer ended, must
+/// not make the server forget when that answer ended. Forgotten, the
+/// session counted as quiet since it was let in, and room went to it
+/// instead of to the session whose last answer ended first.
+#[tokio::test]
+async fn a_list_read_before_a_session_opened_keeps_when_its_last_answer_ended() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 2;
+    }))
+    .await;
+    let (early, early_id) = let_in(&r, Claims::Pod(LISTED_POD), "early").await;
+    // A pass reads the list: "late" is not opened yet.
+    let stamp = r.driver.count_stamp();
+    let listed = r.driver.actors().await.unwrap();
+    let (late, late_id) = let_in(&r, Claims::Pod(LISTED_POD), "late").await;
+    // "early"'s answer ends first, then "late"'s.
+    r.door.logged(&line(&early_id, 200));
+    r.door.logged(&line(&late_id, 200));
+    heard(&r, stamp, &listed).await;
+    let _ = let_in(&r, Claims::Pod(LISTED_POD), "third").await;
+    assert_eq!(
+        (state(&r, &early), state(&r, &late)),
+        (ActorState::Suspended, ActorState::Running),
+        "early's answer ended first: it is the quietest"
+    );
 }

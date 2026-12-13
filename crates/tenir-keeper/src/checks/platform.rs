@@ -1920,8 +1920,8 @@ fn readout_value<'a>(body: &'a str, readout: &str) -> Option<&'a str> {
 
 /// Whether a workload that a pack's `ready` check names is one of the two
 /// places Tenir's own image belongs: a Deployment of the `tenir` component
-/// (the keeper), and the door's Deployment, whose key relay runs it (design
-/// 19.4). Tenir's image in any other component's workload is an image no
+/// (the keeper), and the door's Deployment, whose key relay runs it.
+/// Tenir's image in any other component's workload is an image no
 /// pack pins, as any other image in the door's pod is.
 fn runs_tenir(pack: &Pack, kind: WorkloadKind, name: &str) -> bool {
     kind == WorkloadKind::Deployment

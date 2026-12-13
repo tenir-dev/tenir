@@ -246,8 +246,10 @@ fn the_door_runs_agent_substrate_s_envoy_and_rolls_with_it() {
             "info",
             "--concurrency",
             tenir_packs::render::door::WORKERS.to_string(),
+            "--drain-strategy",
+            "immediate",
         ]),
-        "Envoy's workers are the render's number, not the node's cores"
+        "Envoy's workers are the render's number, not the node's cores, and a drain tells every connection at once"
     );
     assert_eq!(
         container["resources"]["requests"]["cpu"], "100m",
@@ -423,7 +425,7 @@ fn a_door_with_no_agent_admits_only_the_keeper_to_its_status_and_answers_404_to_
     );
 }
 
-/// The door's namespace is fixed (design 19.6): the host, the tokens'
+/// The door's namespace is fixed: the host, the tokens'
 /// audience, the router's identity and the egress rule all name it, so the
 /// renderer refuses a door that sets one. The test sets the parameter on the
 /// record in memory, as a platform file would, and renders.
@@ -470,7 +472,14 @@ fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity()
         .iter()
         .map(|c| c["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["envoy", "key-relay"]);
+    assert_eq!(names, ["envoy"]);
+    // The key relay is a sidecar: an init container that restarts always,
+    // which starts before Envoy and which the kubelet stops after Envoy has
+    // exited, however long Envoy's stop takes.
+    let sidecars = pod["initContainers"].as_array().unwrap();
+    assert_eq!(sidecars.len(), 1);
+    assert_eq!(sidecars[0]["name"], "key-relay");
+    assert_eq!(sidecars[0]["restartPolicy"], "Always");
     let mounts = |c: &Value| -> Vec<(String, String)> {
         c["volumeMounts"]
             .as_array()
@@ -487,7 +496,7 @@ fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity()
             })
             .collect()
     };
-    let (envoy, relay) = (&containers[0], &containers[1]);
+    let (envoy, relay) = (&containers[0], &sidecars[0]);
     let envoy_mounts: Vec<String> = mounts(envoy).into_iter().map(|(n, _)| n).collect();
     assert_eq!(
         envoy_mounts,
@@ -532,27 +541,59 @@ fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity()
     );
     assert_eq!(sources[1]["configMap"]["name"], "kube-root-ca.crt");
     assert_eq!(sources.len(), 2);
-    // The relay stops after Envoy (design 19.4): a second longer wait
-    // before it ends, the kubelet's own sleep, since the image has no shell.
-    assert_eq!(
-        relay["lifecycle"]["preStop"],
-        serde_json::json!({ "sleep": { "seconds": 11 } })
-    );
-    let wait = |container: &serde_json::Value| {
-        container["lifecycle"]["preStop"]["sleep"]["seconds"]
-            .as_i64()
-            .unwrap()
-    };
-    assert_eq!(
-        wait(relay),
-        wait(envoy) + 1,
-        "the relay waits a second longer than Envoy before it ends"
-    );
-    let grace = pod["terminationGracePeriodSeconds"].as_i64().unwrap();
+    // The relay needs no wait of its own: as a sidecar it is stopped after
+    // Envoy.
+    assert!(relay.get("lifecycle").is_none(), "{relay}");
+    // The door's stop: Envoy drains every connection at once, and
+    // its pre-stop, the render's command, waits for the requests in flight
+    // within the grace period.
+    let command: Vec<&str> = envoy["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
     assert!(
-        grace > wait(relay),
-        "the wait fits the grace period, {grace}s"
+        command.ends_with(&["--drain-strategy", "immediate"]),
+        "{command:?}"
     );
+    assert_eq!(
+        envoy["lifecycle"]["preStop"]["exec"]["command"],
+        serde_json::json!(door::stop_command())
+    );
+    let script = &door::stop_command()[2];
+    for part in [
+        "/dev/tcp/127.0.0.1/8082",
+        "ask POST /drain",
+        "sleep 10\n",
+        "-lt 315 ]",
+        "ask GET /active",
+        "http.door.downstream_rq_active:*",
+        // Each read of the stop listener is bounded, and none goes past
+        // the bound; no drain is the old fixed wait, and an end.
+        "until=$((SECONDS + 5))",
+        "until=315",
+        "read -r -t \"$left\"",
+        "*) sleep 10; exit 0 ;;",
+        "= \"200 0\" ] && exit 0",
+    ] {
+        assert!(script.contains(part), "{part}: {script}");
+    }
+    assert_eq!(door::STOP_ASK_SECONDS, 5);
+    let grace = pod["terminationGracePeriodSeconds"].as_u64().unwrap();
+    assert_eq!(grace, door::STOP_GRACE_SECONDS);
+    assert_eq!(
+        (door::STOP_LEAST_SECONDS, door::STOP_MOST_SECONDS, grace),
+        (10, 315, 330),
+        "the numbers the template's comments and the reference give"
+    );
+    const {
+        assert!(
+            door::STOP_MOST_SECONDS
+                >= door::STOP_LEAST_SECONDS + tenir_record::agent::ANSWER_LIMIT_SECONDS,
+            "a request that reached the pod in its least wait and takes the longest answer time finishes"
+        );
+    }
     // The relay runs Tenir's own image, as the keeper runs it: with no
     // `tenir` component in this record, the release whose packs render.
     let packs = Index::builtin().unwrap();
@@ -1225,8 +1266,7 @@ fn a_worker_pool_for_each_sizing_case() {
     insta::assert_snapshot!(rendered("worker-pool/several").to_text());
 }
 
-/// What a pool with a drain hook renders (design section 10, the worker pool;
-/// review finding P2): the hook's objects, each as the Kubernetes kind it
+/// What a pool with a drain hook renders: the hook's objects, each as the Kubernetes kind it
 /// claims, with the Job's pod template as Kubernetes wants it.
 #[test]
 fn a_pool_with_a_drain_hook_renders_objects_kubernetes_accepts() {
@@ -3055,8 +3095,8 @@ fn pack_images_come_from_the_mirror_alone() {
 /// accounts in `tenir-system` name the charter's pull secret, and the door's
 /// key relay runs the image the keeper runs.
 ///
-/// The door's account, in `tenir-door`, names the charter's pull Secret too
-/// (design 19.6): the key relay runs Tenir's image. Tenir copies no Secret
+/// The door's account, in `tenir-door`, names the charter's pull Secret too:
+/// the key relay runs Tenir's image. Tenir copies no Secret
 /// there; the user makes it in `tenir-door` as in Tenir's own namespace.
 /// Without a pull Secret in the charter, the account names none.
 #[test]
@@ -3145,7 +3185,7 @@ fn the_door_s_account_names_the_charter_s_pull_secret_and_tenir_writes_no_secret
         deployment["spec"]["template"]["spec"]["serviceAccountName"],
         "door"
     );
-    let relay = deployment["spec"]["template"]["spec"]["containers"]
+    let relay = deployment["spec"]["template"]["spec"]["initContainers"]
         .as_array()
         .unwrap()
         .iter()

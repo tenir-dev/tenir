@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The agent's file (design 19.1): every fixture under `fixtures/agents/files`
+//! The agent's file: every fixture under `fixtures/agents/files`
 //! gets its verdict. A refused fixture names each error it must produce on a
 //! line of its own: `# expect: <field> | <part of the message>`.
 
@@ -840,7 +840,7 @@ fn a_template_s_limits_are_what_the_version_holds_whole_and_above_zero() {
     );
 }
 
-// ---- the template's own rules, in the driver's read too (T15) ----
+// ---- the template's own rules, in the driver's read too ----
 
 /// `release-helper` with `change` made to its second template, named again
 /// from its content, as a writer of the ConfigMap could.
@@ -883,8 +883,8 @@ fn the_driver_s_read_runs_the_template_s_own_rules_and_the_version_alone_pays() 
             Box::new(|t| t.resources.limits.memory_bytes = 0),
         ),
         (
-            // The driver's own read, not only the strict one, holds the floor
-            // of design 19.8: 512 bytes is a forgotten unit (S33 a).
+            // The driver's own read, not only the strict one, holds the floor:
+            // 512 bytes is a forgotten unit.
             "memory under 1 MiB",
             format!("{at}.resources.limits.memoryBytes"),
             Box::new(|t| t.resources.limits.memory_bytes = 512),

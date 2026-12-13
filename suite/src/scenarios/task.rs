@@ -60,11 +60,14 @@ pub fn tenir(args: &[&str]) -> anyhow::Result<String> {
     run(&binary, args)
 }
 
-/// Builds an image from a directory, pushes it to the kind registry and
-/// gives it pinned by digest.
+/// The tag the suite pushes its sample images under.
+pub const SAMPLE_TAG: &str = "suite";
+
+/// Builds an image from a directory, pushes it to the kind registry under
+/// [`SAMPLE_TAG`] and gives it pinned by digest.
 pub fn image(name: &str, dir: &Path, build_args: &[String]) -> anyhow::Result<String> {
     let registry = crate::images::registry();
-    let tag = format!("{registry}/tenir/samples/{name}:suite");
+    let tag = format!("{registry}/tenir/samples/{name}:{SAMPLE_TAG}");
     let mut args = vec!["build", "--quiet", "-t", &tag];
     for arg in build_args {
         args.push("--build-arg");

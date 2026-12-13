@@ -23,7 +23,7 @@ spec:
 {#- A worker holds SIGTERM back for a few seconds when its pod ends, so that
     the team's session drivers can suspend its sessions first: a plain image's
     process dies of the signal Agent Substrate forwards, and the suspend that
-    follows then fails (cluster checks C6 and C6b). The WorkerPool has no
+    follows then fails, as checks on a real cluster showed. The WorkerPool has no
     field for the hook, so a Job applies it to atecontroller's Deployment of
     the pool, which Argo CD does not own, server-side under Tenir's own field
     manager. atecontroller applies its own fields and leaves this one. Without
@@ -38,7 +38,7 @@ spec:
     renders no hook, so the Job, the ConfigMap, the Role and the account
     are pruned, and the right to patch the Deployment goes with them.
     The field the Job applied stays on the Deployment, on purpose: taking
-    it off would restart every worker (cluster check C6b), and it does
+    it off would restart every worker, and it does
     nothing but make a worker's end `preStopSeconds` longer. -#}
 {%- if params.preStopSeconds %}
 ---

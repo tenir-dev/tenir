@@ -57,3 +57,181 @@ fn platform_files_load_and_fail_as_expected() {
     );
     assert!(building.components.iter().all(|c| c.change.is_none()));
 }
+
+/// The record's own rule says which change of a placed agent is a new
+/// version: callers, the hosts it reaches and
+/// `atOnce` are none; each field that reaches the actor template, the
+/// image, the ready path, the limits, the kept directories and the model,
+/// is one, by its name. A mixed change names only the part that makes a
+/// new version, and what else of it would be none alone.
+#[test]
+fn a_placed_agent_s_change_is_a_new_version_only_by_the_record_s_own_rule() {
+    use tenir_record::platform::PlacedAgent;
+    use tenir_record::values::WorkloadRef;
+    use tenir_record::workload::Workload;
+
+    const ACCEPTED: &str = "kind: Workload
+version: v1alpha1
+type: agent
+team: growth
+image: ghcr.io/acme/agents/notes@sha256:4be1a3c5d7e9f0b2c4d6e8f1a3b5c7d9e0f2a4b6c8d0e1f3a5b7c9d1e3f5a7b9
+serve:
+  per: session
+  ready: /healthz
+  callers: [\"pod:helpdesk/web\", \"pod:helpdesk/bot\"]
+  resumeWithin: 5s
+keep: { files: [/data] }
+reach:
+  hosts: [api.github.com, example.com]
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 3 }
+";
+    let file = |edit: &dyn Fn(&str) -> String| -> Workload {
+        let text = edit(ACCEPTED);
+        tenir_record::from_yaml(&text).unwrap_or_else(|e| panic!("{text}\n{e:?}"))
+    };
+    let w = WorkloadRef::parse("growth/notes").unwrap();
+    let placed = PlacedAgent::of(&w, &file(&|t| t.to_owned()), None).unwrap();
+    type Case<'a> = (
+        &'a str,
+        &'a dyn Fn(&str) -> String,
+        Vec<&'a str>,
+        Vec<&'a str>,
+    );
+    let cases: [Case; 11] = [
+        (
+            "a dropped caller",
+            &|t| t.replace(", \"pod:helpdesk/bot\"", ""),
+            vec!["serve"],
+            vec![],
+        ),
+        (
+            "an added caller",
+            &|t| {
+                t.replace(
+                    "\"pod:helpdesk/bot\"",
+                    "\"pod:helpdesk/bot\", \"pod:helpdesk/ops\"",
+                )
+            },
+            vec!["serve"],
+            vec![],
+        ),
+        (
+            "a narrowed reach",
+            &|t| t.replace(", example.com", ""),
+            vec!["reach"],
+            vec![],
+        ),
+        (
+            "a lowered atOnce",
+            &|t| t.replace("atOnce: 3", "atOnce: 1"),
+            vec!["allocation"],
+            vec![],
+        ),
+        (
+            "a new image",
+            &|t| t.replace("@sha256:4be1", "@sha256:5be1"),
+            vec!["image"],
+            vec!["image"],
+        ),
+        (
+            "more CPU",
+            &|t| t.replace("cpu: 500m", "cpu: 750m"),
+            vec!["allocation"],
+            vec!["allocation.cpu"],
+        ),
+        (
+            "more memory",
+            &|t| t.replace("memory: 1Gi", "memory: 2Gi"),
+            vec!["allocation"],
+            vec!["allocation.memory"],
+        ),
+        (
+            "another ready path",
+            &|t| t.replace("ready: /healthz", "ready: /ready"),
+            vec!["serve"],
+            vec!["serve.ready"],
+        ),
+        (
+            "another kept directory",
+            &|t| t.replace("files: [/data]", "files: [/state]"),
+            vec!["keep"],
+            vec!["keep.files"],
+        ),
+        (
+            "a model reached",
+            &|t| t.replace("reach:\n", "reach:\n  model: openai\n"),
+            vec!["reach"],
+            vec!["reach.model"],
+        ),
+        (
+            "a new image and a dropped caller",
+            &|t| {
+                t.replace("@sha256:4be1", "@sha256:5be1")
+                    .replace(", \"pod:helpdesk/bot\"", "")
+            },
+            vec!["image", "serve"],
+            vec!["image"],
+        ),
+    ];
+    for (what, edit, differs, new_version) in cases {
+        let accepted = file(edit);
+        assert_eq!(placed.differs(&accepted), differs, "{what}");
+        assert_eq!(placed.new_version(&accepted), new_version, "{what}");
+        assert_eq!(
+            placed.same_version(&accepted),
+            new_version.is_empty(),
+            "{what}"
+        );
+        // What the record counts as one session version holds whenever the
+        // agent is placed again.
+        if placed.same_version(&accepted) {
+            assert!(
+                placed.form().same_session_version(&accepted),
+                "{what}: within the record's session version"
+            );
+        }
+    }
+    // A mixed change: what of it would be none alone.
+    let mixed = file(&|t| {
+        t.replace("cpu: 500m", "cpu: 750m")
+            .replace("atOnce: 3", "atOnce: 1")
+            .replace("reach:\n", "reach:\n  model: openai\n")
+    });
+    assert_eq!(
+        placed.new_version(&mixed),
+        ["allocation.cpu", "reach.model"]
+    );
+    assert_eq!(placed.besides_new_version(&mixed), ["allocation"]);
+    let cpu_alone = file(&|t| t.replace("cpu: 500m", "cpu: 750m"));
+    assert_eq!(placed.besides_new_version(&cpu_alone), Vec::<&str>::new());
+    // `per` and `tenantsFrom` are new versions: the session driver keys
+    // each actor by them. `tenantsFrom` in another order is the same.
+    let tenant = file(&|t| t.replace("per: session", "per: tenant"));
+    assert_eq!(placed.new_version(&tenant), ["serve.per"]);
+    assert_eq!(placed.besides_new_version(&tenant), Vec::<&str>::new());
+    let trusting = |from: &'static str| {
+        file(&move |t| {
+            t.replace("per: session", "per: tenant")
+                .replace("  ready:", &format!("  tenantsFrom: [{from}]\n  ready:"))
+        })
+    };
+    let one = trusting("\"pod:helpdesk/web\"");
+    let placed_tenant = PlacedAgent::of(&w, &one, None).unwrap();
+    let two = trusting("\"pod:helpdesk/web\", \"pod:helpdesk/bot\"");
+    assert_eq!(placed_tenant.new_version(&two), ["serve.tenantsFrom"]);
+    let placed_two_trusted = PlacedAgent::of(&w, &two, None).unwrap();
+    let swapped = trusting("\"pod:helpdesk/bot\", \"pod:helpdesk/web\"");
+    assert!(placed_two_trusted.same_version(&swapped));
+    // An order is no change at all: the entry is placed as accepted.
+    assert_eq!(placed_two_trusted.differs(&swapped), Vec::<&str>::new());
+    // Kept directories in another order are the same ones.
+    let two = file(&|t| t.replace("files: [/data]", "files: [/data, /cache]"));
+    let placed_two = PlacedAgent::of(&w, &two, None).unwrap();
+    let swapped = file(&|t| t.replace("files: [/data]", "files: [/cache, /data]"));
+    assert_eq!(placed_two.new_version(&swapped), Vec::<&str>::new());
+    assert!(placed_two.same_version(&swapped));
+    assert_eq!(placed_two.differs(&swapped), Vec::<&str>::new());
+    assert_eq!(placed_two.besides_new_version(&swapped), Vec::<&str>::new());
+    // A directory dropped is still a change.
+    assert_eq!(placed_two.differs(&file(&|t| t.to_owned())), ["keep"]);
+}

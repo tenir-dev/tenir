@@ -8,12 +8,11 @@
 //! laid out as a ConfigMap that the pod mounts at `/etc/door`. Listeners,
 //! clusters and routes are file-based resources with a watched directory, so
 //! that a new agent reloads them without a restart, and a stream open across
-//! the reload keeps flowing (cluster check C2). The files are what check C2
-//! ran on a cluster, with the stub that played the session driver replaced by
-//! each team's driver, and the fixes of the reviews of 2026-12-08 and of
-//! pull request 245.
+//! the reload keeps flowing, as a check on a real cluster showed. The files are
+//! what that check ran, with the stub that played the session driver replaced
+//! by each team's driver, and the fixes made since.
 //!
-//! What a request meets, in order (design 6 and 19.5):
+//! What a request meets, in order:
 //!
 //! 1. The door is the edge. Before a route is chosen, every header a caller
 //!    sent that begins with `ate-`, `x-envoy-` or `tenir-door-` is dropped
@@ -43,7 +42,7 @@
 //!    nor the agent gets a caller's `authorization` or `proxy-authorization`
 //!    ([`KEPT_FROM_UPSTREAM`]).
 //!
-//! No cookie passes the door, in either direction (design 19.5). Every
+//! No cookie passes the door, in either direction. Every
 //! team's agents are served from one host, [`HOST`], so a cookie that one
 //! team's agent or driver set would go, from a caller's cookie jar, to every
 //! other team's agent there. A caller's `cookie` goes before a route is
@@ -56,8 +55,8 @@
 //! What else a driver may set on the response is not held by the door: this
 //! Envoy's external authorisation, over gRPC, checks only that the response
 //! headers a driver sets are valid HTTP, and has no rule on their names. A
-//! driver is meant to set `Tenir-Session-Restored` on an allowed request
-//! (design 6.4), which the door must let through, and, on a refusal, the
+//! driver is meant to set `Tenir-Session-Restored` on an allowed request,
+//! which the door must let through, and, on a refusal, the
 //! status and a body. It could set another response header on an answer to
 //! its own team's callers, and so spoil its own team's requests. Through the
 //! door it reaches no other team's agent or callers: no cookie passes.
@@ -69,9 +68,9 @@
 //! (<https://www.envoyproxy.io/docs/envoy/v1.39.5/api-v3/extensions/filters/http/ext_authz/v3/ext_authz.proto>).
 //! So on a request it allows, a driver can replace the `location` of a
 //! redirect that the agent itself answers, and the door cannot tell the
-//! filter to stop it (design 19.5).
+//! filter to stop it.
 //!
-//! The door does not police an agent's redirects (design 19.5). A
+//! The door does not police an agent's redirects. A
 //! `location` that an agent sets on its answer reaches the caller as it was
 //! set, and may name any host. A caller that follows it to another host and
 //! sends its token there again hands that host a token the door accepts for
@@ -87,7 +86,7 @@
 //! 1.39.5: a driver's 307 reaches the caller as a 403 without `location`,
 //! and an agent's 302 with it.
 //!
-//! The door finds the replica of a team's driver that leads (design 19.9).
+//! The door finds the replica of a team's driver that leads.
 //! The team's Service is headless, and the door's cluster for the driver
 //! holds every ready replica and asks each, every second, by gRPC's health
 //! protocol, whether it leads ([`tenir_record::agent::DRIVER_HEALTH_SERVICE`]).
@@ -104,13 +103,13 @@
 //! [`DRIVER_PORT`], gRPC over TLS with a certificate of the `servicedns`
 //! signer. The API server's signing keys, which Envoy cannot fetch itself
 //! because it sends no token of its own, come from the key relay beside Envoy
-//! in the door's own pod ([`KEY_RELAY`]), never from a team's driver
-//! (design 19.4). The keeper asks the door's status listener
+//! in the door's own pod ([`KEY_RELAY`]), never from a team's driver.
+//! The keeper asks the door's status listener
 //! ([`STATUS_PORT`]) which routes Envoy holds and whether each issuer's keys
-//! can be fetched (design 19.6).
+//! can be fetched.
 //!
-//! The door bounds what one caller and one team can take from the others
-//! (design 19.5), and CI's job `door` shows each bound on Envoy 1.39.5:
+//! The door bounds what one caller and one team can take from the others,
+//! and CI's job `door` shows each bound on Envoy 1.39.5:
 //!
 //! - Each team's requests reach the router on a budget of the team's own
 //!   ([`team_budget`], `team_router_cluster`): a team whose agent answers
@@ -197,7 +196,7 @@ pub const ACCOUNT: &str = "door";
 pub const DEPLOYMENT: &str = "door";
 /// A team's session driver: the Service in the team's runs namespace.
 pub const DRIVER_SERVICE: &str = "session-driver";
-/// The one port of a driver (design 19.6): gRPC over TLS, for Envoy's
+/// The one port of a driver: gRPC over TLS, for Envoy's
 /// external authorisation and its access log service, and nothing else.
 pub const DRIVER_PORT: u16 = 9001;
 /// How long the door waits for a driver's answer before it refuses the
@@ -207,7 +206,7 @@ pub const DRIVER_PORT: u16 = 9001;
 /// retry finds the actor made.
 pub const DRIVER_ANSWER_TIMEOUT: &str = "3s";
 /// How often the door asks each replica of a team's driver whether it leads,
-/// and how long it waits for the answer (design 19.9).
+/// and how long it waits for the answer.
 ///
 /// Envoy sends the next check one interval after the answer to the last one
 /// arrived, or after its timeout ran out (CI's job `door`, case "a leader
@@ -223,8 +222,8 @@ pub const DRIVER_ANSWER_TIMEOUT: &str = "3s";
 /// thread then tells its workers, and a question already on its way still
 /// arrives. The job measures that tail, and allows it 100 ms past the 2 s.
 /// A question that arrives after the replica stopped acting is refused by
-/// the driver itself, with 503 and `Retry-After` (design 19.9: it "refuses
-/// every question once it is not acting"). So the cost of the tail is a
+/// the driver itself, with 503 and `Retry-After`: it refuses
+/// every question once it is not acting. So the cost of the tail is a
 /// refused request at the edge of a lost lease, never two replicas acting.
 ///
 /// A new leader is used as soon as the door has its first `SERVING`, at
@@ -233,7 +232,7 @@ pub const DRIVER_HEALTH_INTERVAL: &str = "1s";
 pub const DRIVER_HEALTH_TIMEOUT: &str = "0.5s";
 /// How often the door pings each connection to a driver's replica, by
 /// HTTP/2's PING, and how long it waits for the answer before it closes the
-/// connection (design 19.9). A replica whose node is gone answers nothing,
+/// connection. A replica whose node is gone answers nothing,
 /// and nothing else ends the streams the door holds on it, the access log's
 /// above all, until TCP gives up, which takes about 15 minutes. Envoy pings
 /// an interval after the last answer, plus up to 15 % of jitter (its
@@ -291,6 +290,24 @@ pub const REFUSAL_HEADER: &str = "tenir-door-refusal";
 /// [`REFUSAL_HEADER`]'s value when a team's budget towards the router is
 /// full.
 pub const REFUSAL_TEAM_FULL: &str = "team-full";
+/// [`REFUSAL_HEADER`]'s value when the door could not get the answer of the
+/// route's team's session driver: no replica serves, the driver did
+/// not answer within [`DRIVER_ANSWER_TIMEOUT`], or it could not be reached.
+/// A driver's own answers never carry it, nor the router's, nor an agent's.
+pub const REFUSAL_NO_DRIVER: &str = "no-driver";
+/// The `retry-after` of the door's 503 when the driver did not answer, in
+/// seconds: the driver's own for a passing condition
+/// (`tenir_sessions::door::RETRY_AFTER_SECONDS`, which a test of that
+/// crate holds equal), the time a handover of the lease leaves no replica
+/// serving. A leader that crashed leaves up to 15 s; a slow
+/// open goes on, and the retry finds it made.
+pub const DRIVER_RETRY_AFTER_SECONDS: u32 = 2;
+/// The sentence of the door's 503 when the driver did not answer, before
+/// the request's id, which the door writes after it (`%REQ(X-REQUEST-ID)%`,
+/// the id the door made itself): the same id names the request in the
+/// door's access log, which the route's team's driver receives.
+pub const NO_DRIVER_SENTENCE: &str =
+    "this agent's session driver did not answer the door: try again later; this request's id is ";
 /// The `retry-after` of the door's 503 for a full budget, in seconds: the
 /// least HTTP can say (RFC 9110, 10.2.3: whole seconds). A team's request
 /// in flight is an agent's answer, which takes seconds; past the budget the
@@ -420,17 +437,17 @@ pub const ROUTE_CONTEXT: &str = "route";
 /// router or the agent.
 pub const TOKEN_QUERY: &str = "access_token";
 /// The request headers the driver never gets: a caller's credentials. The
-/// door hands the driver the claims it verified instead (design 19.5).
+/// door hands the driver the claims it verified instead.
 pub const KEPT_FROM_DRIVER: &[&str] = &["authorization", "proxy-authorization", "cookie"];
 /// The request headers that neither the router nor the agent gets: a
 /// caller's credentials for the door, and its cookies, which the door drops
 /// before a route is chosen as well ([`COOKIE`]).
 pub const KEPT_FROM_UPSTREAM: &[&str] = &["authorization", "proxy-authorization", "cookie"];
 /// A caller's cookies, which the door drops before a route is chosen, so
-/// that neither a driver nor an agent sees them (design 19.5).
+/// that neither a driver nor an agent sees them.
 pub const COOKIE: &str = "cookie";
 /// The answer's cookies, which the door drops from every answer, an agent's,
-/// a driver's and its own (design 19.5).
+/// a driver's and its own.
 pub const SET_COOKIE: &str = "set-cookie";
 /// What a caller may write of its own address, and of the door's host and
 /// port as it reached them, which the door drops before a route is chosen.
@@ -460,20 +477,19 @@ pub const DOOR_PREFIX: &str = "tenir-door-";
 /// is an Envoy too, and its `x-envoy-upstream-service-time` would tell a
 /// caller how long the actor took, and so whether it was resumed. `server:
 /// envoy` stays: it names the door's software and no version, which every
-/// caller of the door knows from design 19.6 already.
+/// caller of the door knows already.
 pub const ENVOY_PREFIX: &str = "x-envoy-";
 /// The namespace of a route's own metadata, `{team, route}`: the team whose
 /// driver gets the route's access log, and `serving` or `candidate`. It is
 /// configuration, which no request and no driver can change.
 pub const ROUTE_METADATA: &str = "tenir.door";
-/// The path segment of the candidate route, `/<team>/<agent>/_candidate/<version>/`
-/// (design 6.7, 19.10).
+/// The path segment of the candidate route, `/<team>/<agent>/_candidate/<version>/`.
 pub const CANDIDATE: &str = "_candidate";
 /// Paths `/<team>/<agent>/_tenir` and under it (and a candidate's) are the
-/// driver's own calls, never passed on to the agent (design 19.5).
+/// driver's own calls, never passed on to the agent.
 pub const RESERVED: &str = "_tenir";
 
-/// The key relay (design 19.4): the command `tenir key-relay`, Tenir's
+/// The key relay: the command `tenir key-relay`, Tenir's
 /// image beside Envoy in the door's own pod, which does this and nothing
 /// else:
 ///
@@ -500,8 +516,8 @@ pub const RESERVED: &str = "_tenir";
 /// The door's Deployment runs `tenir` with these arguments, then `--issuer`
 /// and the API server's issuer ([`key_relay_args`]).
 ///
-/// **These arguments are a contract with every later release** (design
-/// 19.4). On a Tenir release the relay's container gets the new image before
+/// **These arguments are a contract with every later release**.
+/// On a Tenir release the relay's container gets the new image before
 /// the door's files are rendered again, so the new command meets the
 /// arguments this release wrote. A flag of the command, once released, is
 /// never removed, never made stricter, and never changes its default. A
@@ -547,7 +563,7 @@ pub const KEY_RELAY_MAX_BYTES: u32 = 64 * 1024;
 pub const READY_PORT: u16 = 8081;
 pub const READY_PATH: &str = "/ready";
 
-/// The door's status listener, for the keeper alone (design 19.6): the
+/// The door's status listener, for the keeper alone: the
 /// Service [`STATUS_SERVICE`], which the network policy admits from the
 /// keeper's namespace and nobody else. It serves its own routes, in the
 /// routes file, and nothing else:
@@ -622,8 +638,136 @@ pub const ROUTES_VERSION_KEY: &str = "routes-version";
 
 /// Envoy's admin interface: a Unix socket in a volume that only Envoy's
 /// container mounts, so that the key relay, which shares the pod's loopback
-/// address, cannot reach it.
+/// address, cannot reach it. Two fixed paths of it are reachable on the
+/// loopback address, for the pod's stop alone ([`STOP_PORT`]).
 pub const ADMIN_SOCKET: &str = "/run/door/admin/admin.sock";
+
+/// The door's stop listener, on the pod's loopback address alone:
+/// what the `envoy` container's pre-stop ([`stop_command`]) asks Envoy, and
+/// nothing else. `POST` [`STOP_DRAIN_PATH`] starts Envoy's graceful drain of
+/// the agents' listener (the admin interface's
+/// `/drain_listeners?graceful&inboundonly`: the agents' listener is the one
+/// marked `INBOUND`), and `GET` [`STOP_ACTIVE_PATH`] answers Envoy's count
+/// of the agents' requests in flight (`http.door.downstream_rq_active`).
+/// No Service names it and it is not on the pod's address: only the pod's
+/// own containers reach it, Envoy's and the key relay's.
+pub const STOP_PORT: u16 = 8082;
+pub const STOP_DRAIN_PATH: &str = "/drain";
+pub const STOP_ACTIVE_PATH: &str = "/active";
+/// What the stop listener's routes ask the admin interface.
+const DRAIN_ADMIN_PATH: &str = "/drain_listeners?graceful&inboundonly";
+const ACTIVE_ADMIN_PATH: &str = "/stats?filter=http.door.downstream_rq_active";
+/// Envoy's count of the agents' requests in flight, as the admin interface
+/// writes it, `<readout>: <count>`.
+pub const ACTIVE_READOUT: &str = "http.door.downstream_rq_active";
+/// How long a stopping door pod waits at least, after its drain began,
+/// before Envoy gets SIGTERM: the time the Service's endpoints and
+/// every node's proxy take to stop sending it new connections, as the
+/// 10-second sleep before it did.
+pub const STOP_LEAST_SECONDS: u64 = 10;
+/// How long a stopping door pod waits at most: the least wait, the
+/// longest answer time an agent may have
+/// ([`tenir_record::agent::ANSWER_LIMIT_SECONDS`], 5 minutes) and 5 seconds
+/// for the answer to be sent. A request that reached the pod within the
+/// least wait and is answered within its agent's `answerWithin` finishes; a
+/// request still in flight after this is cut when Envoy gets SIGTERM.
+pub const STOP_MOST_SECONDS: u64 =
+    STOP_LEAST_SECONDS + tenir_record::agent::ANSWER_LIMIT_SECONDS + 5;
+/// The door pod's `terminationGracePeriodSeconds`: the longest pre-stop and
+/// 15 seconds for Envoy to exit on SIGTERM and the key relay, a sidecar that
+/// the kubelet stops after Envoy, to exit after it.
+pub const STOP_GRACE_SECONDS: u64 = STOP_MOST_SECONDS + 15;
+/// How long the pod's stop waits at most for one answer of the stop
+/// listener ([`stop_command`]): a listener that takes the connection and
+/// never answers costs this, and not the pod's grace period.
+pub const STOP_ASK_SECONDS: u64 = 5;
+const _: () = assert!(
+    STOP_LEAST_SECONDS + STOP_ASK_SECONDS + 1 < STOP_MOST_SECONDS
+        && STOP_MOST_SECONDS + 2 < STOP_GRACE_SECONDS
+);
+
+/// The `envoy` container's pre-stop, a command the kubelet runs in
+/// that container when the pod is deleted, before Envoy gets SIGTERM: Envoy
+/// has no drain of its own on SIGTERM, and exits at once with every request
+/// in flight. The image is Ubuntu's, with `bash` and no HTTP client, so the
+/// command speaks HTTP/1.1 to the stop listener ([`STOP_PORT`]) through
+/// bash's own `/dev/tcp`. In order:
+///
+/// 1. It starts Envoy's drain of the agents' listener (`--drain-strategy
+///    immediate`, the Deployment's command): from then on every answer on
+///    an HTTP/1.1 connection carries `connection: close`, every HTTP/2
+///    connection gets GOAWAY, and a connection is closed once its requests
+///    end, so callers move to the other pod. Envoy goes on taking requests
+///    and new connections, and answers each.
+/// 2. It waits [`STOP_LEAST_SECONDS`].
+/// 3. It waits, reading Envoy's count once a second, until no agent's
+///    request is in flight, and ends there, or at [`STOP_MOST_SECONDS`]
+///    after it began. Envoy then gets SIGTERM and exits, and a request still
+///    in flight is cut: an HTTP/1.1 caller sees its connection closed
+///    without the answer, an HTTP/2 caller its stream reset.
+///
+/// When the drain cannot be started, because the stop listener refuses the
+/// connection, answers anything but 200, or takes the connection and never
+/// answers (an older listeners file, after a roll back, or one Envoy
+/// refused), it does what the pod did before the drain: it waits
+/// [`STOP_LEAST_SECONDS`] and ends, with no drain. Each read of the stop
+/// listener waits [`STOP_ASK_SECONDS`] at most, and none goes past
+/// [`STOP_MOST_SECONDS`], so the command ends within
+/// [`STOP_LEAST_SECONDS`] and [`STOP_ASK_SECONDS`] when it cannot drain,
+/// and within [`STOP_MOST_SECONDS`] and 2 seconds in every case, under the
+/// pod's grace period ([`STOP_GRACE_SECONDS`]).
+///
+/// So a pod with no request in flight stops in about
+/// [`STOP_LEAST_SECONDS`], and one with a long answer under way waits for
+/// it. CI's job `door` runs this command in the real Envoy's container, and
+/// against a stop listener that refuses, answers 404, and never answers.
+pub fn stop_command() -> Vec<String> {
+    let script = format!(
+        r#"# The door's stop: Envoy drains, and the pod waits for the requests in flight.
+# ask METHOD PATH: the stop listener's status and, when it gave one, Envoy's count;
+# each read waits {ask} s at most, and none goes past {most} s.
+ask() {{
+  local line code="" value="" rc left until=$((SECONDS + {ask}))
+  [ "$until" -le {most} ] || until={most}
+  exec 3<>/dev/tcp/127.0.0.1/{port} || return 1
+  printf '%s %s HTTP/1.1\r\nhost: stop\r\nconnection: close\r\ncontent-length: 0\r\n\r\n' "$1" "$2" >&3
+  while left=$((until - SECONDS)); [ "$left" -gt 0 ]; do
+    rc=0
+    IFS= read -r -t "$left" line <&3 || rc=$?
+    [ "$rc" -gt 128 ] && break
+    [ "$rc" -ne 0 ] && [ -z "$line" ] && break
+    line=${{line%$'\r'}}
+    case "$line" in
+      "HTTP/1."[01]" "*) [ -n "$code" ] || {{ code=${{line#* }}; code=${{code%% *}}; }} ;;
+      {readout}:*) value=${{line##*: }} ;;
+    esac
+    [ "$rc" -ne 0 ] && break
+  done
+  exec 3<&-
+  echo "${{code}}${{value:+ $value}}"
+}}
+# No drain, as when the stop listener refuses, answers anything but 200 or
+# never answers: wait as the pod did before the drain, and end.
+case "$(ask POST {drain})" in
+  200 | "200 "*) ;;
+  *) sleep {least}; exit 0 ;;
+esac
+sleep {least}
+while [ "$SECONDS" -lt {most} ]; do
+  [ "$(ask GET {active})" = "200 0" ] && exit 0
+  sleep 1
+done
+"#,
+        port = STOP_PORT,
+        readout = ACTIVE_READOUT,
+        drain = STOP_DRAIN_PATH,
+        active = STOP_ACTIVE_PATH,
+        least = STOP_LEAST_SECONDS,
+        most = STOP_MOST_SECONDS,
+        ask = STOP_ASK_SECONDS,
+    );
+    vec!["/bin/bash".to_owned(), "-c".to_owned(), script]
+}
 
 /// How long a lifetime an actor token asks for, in seconds. Egress mints it
 /// for 5 to 60 minutes and caches it. The session driver refuses an actor's
@@ -633,8 +777,8 @@ pub const ACTOR_TOKEN_SECONDS: u32 = tenir_record::actor::ACTOR_TOKEN_SECONDS;
 
 /// The shape of a name ([`Name`]) and of an actor's name, as a regular
 /// expression, without its length: a bounded repetition such as `{0,61}`
-/// makes RE2's program larger than Envoy allows (cluster check of the job
-/// `door`), and the driver, which knows the versions, and the router, which
+/// makes RE2's program larger than Envoy allows (as CI's job `door`
+/// showed), and the driver, which knows the versions, and the router, which
 /// knows the actors, refuse a name that is too long.
 const NAME_PATTERN: &str = "[a-z0-9]([a-z0-9-]*[a-z0-9])?";
 /// The largest RE2 program Envoy accepts in the door's regular expressions.
@@ -650,8 +794,9 @@ const MARK_FOREIGN_FILTER: &str = "mark_foreign_answers";
 /// The filter of each team's cluster towards the router that drops every
 /// [`DOOR_PREFIX`] header from the agent's answer.
 const AGENT_STRIP_FILTER: &str = "strip_agent_door_headers";
-/// The mark of every answer that is not the door's own refusal for a full
-/// budget ([`mark_foreign_filter`]); [`drop_foreign_filter`] removes it.
+/// The mark of every answer that is not the door's own refusal, for a full
+/// budget or without the driver ([`mark_foreign_filter`]);
+/// [`drop_foreign_filter`] removes it.
 const FOREIGN_MARK: &str = "tenir-door-foreign";
 const DROP_LOCATION_FILTER: &str = "drop_driver_location";
 const TEAM_FILTER: &str = "hold_to_team";
@@ -722,7 +867,7 @@ pub struct Agent {
 }
 
 /// The placed agents of the platform, by team and name, as their placement
-/// entries hold them (design 19.13). A route is rendered from the entry and
+/// entries hold them. A route is rendered from the entry and
 /// never from the workload's file as it stands, so an owner's change to an
 /// agent's callers or answer time reaches the door when Tenir places the
 /// agent again, as the rest of the agent does.
@@ -902,7 +1047,7 @@ pub fn config(agents: &[Agent], substrate: &str, issuer: &str) -> Config {
 /// Substrate's own form: the egress gateway puts a token for the calling
 /// actor in place of the placeholder in `Authorization`. It names the door's
 /// short name and its full name, because the actor's name resolution asks
-/// for both and the actor calls the short one (cluster check C3).
+/// for both and the actor calls the short one, as seen on a cluster.
 pub fn egress_rule() -> Value {
     json!({
         "https": {
@@ -1018,7 +1163,7 @@ fn bootstrap() -> Value {
 }
 
 /// The door's bound on connections, and how it sheds before the kubelet
-/// kills it (design 19.5), in Envoy's overload manager
+/// kills it, in Envoy's overload manager
 /// (<https://www.envoyproxy.io/docs/envoy/v1.39.5/configuration/operations/overload_manager/overload_manager>):
 ///
 /// - **Connections.** The monitor `global_downstream_max_connections` refuses
@@ -1323,6 +1468,10 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
                 "@type": format!("{TYPE_URL}/envoy.config.listener.v3.Listener"),
                 "name": "door",
                 "address": { "socket_address": { "address": "0.0.0.0", "port_value": 8443 } },
+                // The listener the pod's stop drains, and the only one
+                // (`inboundonly`, [`stop_command`]): the probe, status and
+                // stop listeners go on answering as they were.
+                "traffic_direction": "INBOUND",
                 // What the door buffers for one caller's connection, each
                 // way, before it stops reading.
                 "per_connection_buffer_limit_bytes": BUFFER_LIMIT_BYTES,
@@ -1392,6 +1541,7 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
             },
             ready_listener(),
             status_listener(version),
+            stop_listener(),
         ],
     })
 }
@@ -1400,7 +1550,7 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
 /// a team's driver (the authorisation filter's reply, response flag `UAEX`)
 /// with a status from 300 to 399 becomes a 403, marked with
 /// [`DRIVER_REDIRECT_MARK`] so that [`drop_location_filter`] removes its
-/// `location`. A driver has no use for a redirect (design 19.5). An agent's
+/// `location`. A driver has no use for a redirect. An agent's
 /// answer comes from upstream and is no local reply: its redirect reaches
 /// the caller as the agent sent it. A driver that cannot be asked gets its
 /// caller a 503 with the same flag, which no 3xx filter matches.
@@ -1428,6 +1578,46 @@ fn driver_redirect_to_refusal() -> Value {
     })
 }
 
+/// The door's own answer when it could not get the route's team's driver's
+/// answer: no replica serves, the driver took longer than
+/// [`DRIVER_ANSWER_TIMEOUT`], or it could not be reached. The authorisation
+/// filter answers each of them alike, with its `status_on_error` (503), the
+/// flag `UAEX` and the details `ext_authz_error`, and no body or header of
+/// its own; a driver's refusal has the same flag and the details
+/// `ext_authz_denied`. This mapper, matched by those details, gives the
+/// answer what the driver gives a passing condition when the question still
+/// reaches it: 503, `retry-after` ([`DRIVER_RETRY_AFTER_SECONDS`]), a fixed
+/// sentence with the request's id ([`NO_DRIVER_SENTENCE`]), and
+/// [`REFUSAL_HEADER`] at [`REFUSAL_NO_DRIVER`]. It comes before the mapper
+/// that marks a driver's refusals as foreign, which would remove that
+/// header: no driver answered, so no driver set a header on it. An agent's
+/// 503 and the router's (`503 still resuming`) come from upstream and are
+/// no local reply; a driver's own 503 has other details. CI's job `door`
+/// shows each of the three conditions on the real Envoy.
+fn no_driver_answer() -> Value {
+    json!({
+        "filter": { "and_filter": { "filters": [
+            { "response_flag_filter": { "flags": ["UAEX"] } },
+            { "extension_filter": {
+                "name": "envoy.access_loggers.extension_filters.cel",
+                "typed_config": {
+                    "@type": format!("{TYPE_URL}/envoy.extensions.access_loggers.filters.cel.v3.ExpressionFilter"),
+                    "expression": "response.code_details == 'ext_authz_error'",
+                },
+            } },
+        ] } },
+        "status_code": 503,
+        "body_format_override": {
+            "text_format_source": { "inline_string": format!("{NO_DRIVER_SENTENCE}%REQ(X-REQUEST-ID)%\n") },
+            "content_type": "text/plain; charset=utf-8",
+        },
+        "headers_to_add": [
+            { "header": { "key": REFUSAL_HEADER, "value": REFUSAL_NO_DRIVER }, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD" },
+            { "header": { "key": "retry-after", "value": DRIVER_RETRY_AFTER_SECONDS.to_string() }, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD" },
+        ],
+    })
+}
+
 /// [`FOREIGN_MARK`], as a local reply's mapper or a filter adds it.
 fn foreign_mark() -> Value {
     json!({ "header": { "key": FOREIGN_MARK, "value": "1" }, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD" })
@@ -1451,6 +1641,7 @@ fn local_replies() -> Value {
     let add = |key: &str, value: &str| json!({ "header": { "key": key, "value": value }, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD" });
     json!({ "mappers": [
         driver_redirect_to_refusal(),
+        no_driver_answer(),
         {
             "filter": { "response_flag_filter": { "flags": ["UAEX"] } },
             "headers_to_add": [foreign_mark()],
@@ -1548,23 +1739,31 @@ fn answer_mutation_unless(name: &str, mutations: Value, skip: Value) -> Value {
 }
 
 /// The filter that marks, with [`FOREIGN_MARK`], every answer but the door's
-/// own refusal for a full budget. It comes after the drivers' filters, so it
-/// sees an answer before they add the driver's headers to it, and what it
-/// sees with [`REFUSAL_HEADER`] at [`REFUSAL_TEAM_FULL`] is the door's own
-/// refusal alone: an agent's answer lost its [`DOOR_PREFIX`] headers in its
+/// own refusals, for a full budget and without the driver. It comes
+/// after the drivers' filters, so it sees an answer before they add the
+/// driver's headers to it, and what it sees with [`REFUSAL_HEADER`] at
+/// [`REFUSAL_TEAM_FULL`] or [`REFUSAL_NO_DRIVER`] is the door's own refusal
+/// alone (the second is a local reply of the authorisation filter that no
+/// driver answered, mapped by [`local_replies`] with no mark): an agent's answer lost its [`DOOR_PREFIX`] headers in its
 /// team's cluster (`team_router_cluster`), and a driver's refusal carries the
 /// mark already ([`local_replies`]). A driver's answer can add headers to
 /// an answer and cannot remove one, so the mark stays on every answer it
 /// was put on, and [`drop_foreign_filter`] then removes every
 /// [`DOOR_PREFIX`] header from it, the driver's too.
 fn mark_foreign_filter() -> Value {
+    let refusal = |value: &str| {
+        json!({ "single_predicate": {
+            "input": answer_header(REFUSAL_HEADER),
+            "value_match": { "exact": value },
+        } })
+    };
     answer_mutation_unless(
         MARK_FOREIGN_FILTER,
         json!([{ "append": foreign_mark() }]),
-        json!({ "single_predicate": {
-            "input": answer_header(REFUSAL_HEADER),
-            "value_match": { "exact": REFUSAL_TEAM_FULL },
-        } }),
+        json!({ "or_matcher": { "predicate": [
+            refusal(REFUSAL_TEAM_FULL),
+            refusal(REFUSAL_NO_DRIVER),
+        ] } }),
     )
 }
 
@@ -1625,6 +1824,59 @@ fn ready_listener() -> Value {
                                     "match": { "path": READY_PATH },
                                     "direct_response": { "status": 200, "body": { "inline_string": "serving\n" } },
                                 },
+                                {
+                                    "match": { "prefix": "/" },
+                                    "direct_response": { "status": 404 },
+                                },
+                            ],
+                        }],
+                    },
+                    "http_filters": [router_filter()],
+                },
+            }],
+        }],
+    })
+}
+
+/// The stop listener ([`STOP_PORT`]), on the loopback address: two fixed
+/// paths of the admin interface, each for one method and with no query, and
+/// 404 for anything else.
+fn stop_listener() -> Value {
+    let to_admin = |path: &str, method: &str, admin: &str| {
+        json!({
+            "match": {
+                "path": path,
+                "headers": [
+                    { "name": ":path", "string_match": { "exact": path } },
+                    { "name": ":method", "string_match": { "exact": method } },
+                ],
+            },
+            "route": { "cluster": ADMIN_CLUSTER, "prefix_rewrite": admin, "timeout": "5s" },
+        })
+    };
+    json!({
+        "@type": format!("{TYPE_URL}/envoy.config.listener.v3.Listener"),
+        "name": "stop",
+        "address": { "socket_address": { "address": "127.0.0.1", "port_value": STOP_PORT } },
+        // Answered while the agents' listener is at its cap of connections,
+        // and while the door sheds requests for memory, like the probe's.
+        "ignore_global_conn_limit": true,
+        "bypass_overload_manager": true,
+        "filter_chains": [{
+            "filters": [{
+                "name": "envoy.filters.network.http_connection_manager",
+                "typed_config": {
+                    "@type": format!("{TYPE_URL}/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager"),
+                    "stat_prefix": "stop",
+                    "codec_type": "HTTP1",
+                    "route_config": {
+                        "name": "stop",
+                        "virtual_hosts": [{
+                            "name": "stop",
+                            "domains": ["*"],
+                            "routes": [
+                                to_admin(STOP_DRAIN_PATH, "POST", DRAIN_ADMIN_PATH),
+                                to_admin(STOP_ACTIVE_PATH, "GET", ACTIVE_ADMIN_PATH),
                                 {
                                     "match": { "prefix": "/" },
                                     "direct_response": { "status": 404 },
@@ -1720,8 +1972,7 @@ fn tls_cluster(name: &str, host: &str, port: u16, client: bool, http2: bool) -> 
 }
 
 /// The cluster of a team's session driver, which holds every replica and
-/// sends the door's questions and access log to the one that leads
-/// (design 19.9).
+/// sends the door's questions and access log to the one that leads.
 ///
 /// - The team's Service is headless, so Envoy's DNS cluster extension,
 ///   with each address an endpoint of its own (`STRICT_DNS`'s way), makes
@@ -1820,7 +2071,7 @@ fn version_cluster(version: &str) -> String {
 
 /// A team's budget towards Agent Substrate's router: how many of the team's
 /// requests may be in flight there at once, and, as many again, how many may
-/// wait for their connection to the router to be made (design 19.5).
+/// wait for their connection to the router to be made.
 ///
 /// One running session of an agent can usefully have
 /// [`REQUESTS_PER_SESSION`] (8) requests in flight; at most `atOnce` of its
@@ -1861,7 +2112,7 @@ fn router_cluster(team: &Name) -> String {
 /// A team's own cluster towards Agent Substrate's router: the router's one
 /// address, over mTLS with the door's pod certificate, as every team's
 /// cluster, so that the router admits the door as it did before, by the
-/// door's SPIFFE identity (design 19.6). What differs is the budget: each
+/// door's SPIFFE identity. What differs is the budget: each
 /// team's requests count against its own thresholds, and a team whose agent
 /// answers slowly fills its own and no other's.
 ///
@@ -2038,7 +2289,7 @@ fn clusters(budgets: &BTreeMap<&Name, u32>, substrate: &str, version: &str) -> V
     ];
     // A team's session driver answers the door's questions and receives its
     // access log, on its one port, with the door's certificate: at the
-    // replica that leads, which the door finds itself (design 19.9). Each
+    // replica that leads, which the door finds itself. Each
     // team's requests go to Agent Substrate's router on a budget of the
     // team's own.
     for (team, budget) in budgets {
@@ -2954,7 +3205,7 @@ mod tests {
                 DEFAULT_ISSUER
             ]
         );
-        // The arguments say what the constants and design 19.4 say.
+        // The arguments say what the constants say.
         let arg = |flag: &str| {
             let at = KEY_RELAY.iter().position(|a| *a == flag).unwrap();
             KEY_RELAY[at + 1]
@@ -3148,8 +3399,8 @@ mod tests {
             .clone();
         assert_eq!(
             mappers.len(),
-            3,
-            "a driver's redirect, a driver's other refusals, a full team's budget, and every other local reply as it was"
+            4,
+            "a driver's redirect, no driver's answer, a driver's other refusals, a full team's budget, and every other local reply as it was"
         );
         let mapper = &mappers[0];
         assert_eq!(
@@ -3582,7 +3833,7 @@ mod tests {
         // a sentence of its own.
         let mappers = manager(&config)["local_reply_config"]["mappers"].clone();
         assert_eq!(
-            mappers[2],
+            mappers[3],
             serde_json::json!({
                 "filter": { "response_flag_filter": { "flags": ["UO"] } },
                 "body": { "inline_string": TEAM_FULL_BODY },
@@ -3659,14 +3910,31 @@ mod tests {
             } }] })
         );
         let skip = &mark["typed_config"]["xds_matcher"]["matcher_list"]["matchers"][0];
+        let either = skip["predicate"]["or_matcher"]["predicate"]
+            .as_array()
+            .unwrap();
+        let skipped: Vec<(&Value, &Value)> = either
+            .iter()
+            .map(|p| {
+                (
+                    &p["single_predicate"]["input"]["typed_config"]["header_name"],
+                    &p["single_predicate"]["value_match"]["exact"],
+                )
+            })
+            .collect();
         assert_eq!(
-            skip["predicate"]["single_predicate"]["input"]["typed_config"]["header_name"],
-            REFUSAL_HEADER
-        );
-        assert_eq!(
-            skip["predicate"]["single_predicate"]["value_match"],
-            serde_json::json!({ "exact": "team-full" }),
-            "skipped on the door's own refusal alone"
+            skipped,
+            [
+                (
+                    &serde_json::json!(REFUSAL_HEADER),
+                    &serde_json::json!("team-full")
+                ),
+                (
+                    &serde_json::json!(REFUSAL_HEADER),
+                    &serde_json::json!("no-driver")
+                ),
+            ],
+            "skipped on the door's own refusals alone"
         );
         let drop = named(&filters, DROP_FOREIGN_FILTER);
         assert_eq!(
@@ -3704,7 +3972,7 @@ mod tests {
             serde_json::json!({ "response_flag_filter": { "flags": ["UAEX"] } })
         );
         assert_eq!(
-            mappers[1],
+            mappers[2],
             serde_json::json!({
                 "filter": { "response_flag_filter": { "flags": ["UAEX"] } },
                 "headers_to_add": [{ "header": { "key": FOREIGN_MARK, "value": "1" },
@@ -3718,7 +3986,124 @@ mod tests {
                 .iter()
                 .any(|h| h["header"]["key"] == FOREIGN_MARK)
         );
-        assert!(mappers[2].get("status_code").is_none(), "Envoy's own 503");
+        assert!(mappers[3].get("status_code").is_none(), "Envoy's own 503");
+    }
+
+    #[test]
+    fn the_pod_s_stop_drains_the_agents_listener_alone_through_two_fixed_admin_paths() {
+        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
+        let listeners = resources(&config, "lds.yaml");
+        // The agents' listener is the one `inboundonly` drains.
+        for listener in &listeners {
+            let inbound = listener.get("traffic_direction") == Some(&serde_json::json!("INBOUND"));
+            assert_eq!(inbound, listener["name"] == "door", "{}", listener["name"]);
+        }
+        let stop = named(&listeners, "stop");
+        assert_eq!(
+            stop["address"],
+            serde_json::json!({ "socket_address": { "address": "127.0.0.1", "port_value": 8082 } }),
+            "the pod's own containers alone"
+        );
+        let routes =
+            stop["filter_chains"][0]["filters"][0]["typed_config"]["route_config"]["virtual_hosts"]
+                [0]["routes"]
+                .as_array()
+                .unwrap();
+        let to_admin: Vec<(String, String, String)> = routes
+            .iter()
+            .filter(|r| r["route"]["cluster"] == ADMIN_CLUSTER)
+            .map(|r| {
+                let headers = r["match"]["headers"].as_array().unwrap();
+                let exact = |name: &str| {
+                    headers.iter().find(|h| h["name"] == name).unwrap()["string_match"]["exact"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                };
+                assert_eq!(exact(":path"), r["match"]["path"], "no query");
+                (
+                    exact(":method"),
+                    exact(":path"),
+                    r["route"]["prefix_rewrite"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            to_admin,
+            [
+                (
+                    "POST".to_owned(),
+                    "/drain".to_owned(),
+                    "/drain_listeners?graceful&inboundonly".to_owned()
+                ),
+                (
+                    "GET".to_owned(),
+                    "/active".to_owned(),
+                    "/stats?filter=http.door.downstream_rq_active".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(routes.len(), 3, "and 404 for anything else");
+        assert_eq!(routes[2]["direct_response"]["status"], 404);
+        // The command speaks to that listener, and waits within its bounds.
+        let command = stop_command();
+        assert_eq!(command[..2], ["/bin/bash", "-c"]);
+        assert!(command[2].contains(&format!("/dev/tcp/127.0.0.1/{STOP_PORT}")));
+        const { assert!(STOP_GRACE_SECONDS > STOP_MOST_SECONDS) };
+    }
+
+    #[test]
+    fn the_door_answers_as_the_driver_would_when_the_driver_does_not_answer() {
+        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
+        let mappers = manager(&config)["local_reply_config"]["mappers"].clone();
+        // Before the mapper that marks a driver's refusals as foreign, which
+        // would drop the door's header, and after the redirect's, which
+        // matches no 503.
+        let mapper = &mappers[1];
+        assert_eq!(
+            mapper["filter"]["and_filter"]["filters"][0],
+            serde_json::json!({ "response_flag_filter": { "flags": ["UAEX"] } })
+        );
+        assert_eq!(
+            mapper["filter"]["and_filter"]["filters"][1]["extension_filter"]["typed_config"]["expression"],
+            "response.code_details == 'ext_authz_error'",
+            "the authorisation filter's error alone, not a driver's refusal (ext_authz_denied)"
+        );
+        assert_eq!(mapper["status_code"], 503);
+        assert_eq!(
+            mapper["body_format_override"],
+            serde_json::json!({
+                "text_format_source": { "inline_string":
+                    "this agent's session driver did not answer the door: try again later; this request's id is %REQ(X-REQUEST-ID)%\n" },
+                "content_type": "text/plain; charset=utf-8",
+            })
+        );
+        assert_eq!(
+            mapper["headers_to_add"],
+            serde_json::json!([
+                { "header": { "key": "tenir-door-refusal", "value": "no-driver" },
+                  "append_action": "OVERWRITE_IF_EXISTS_OR_ADD" },
+                { "header": { "key": "retry-after", "value": "2" },
+                  "append_action": "OVERWRITE_IF_EXISTS_OR_ADD" },
+            ])
+        );
+        // The filter's error is the 503 the mapper takes.
+        let lds = resources(&config, "lds.yaml");
+        let door = named(&lds, "door");
+        let filters = door["filter_chains"][0]["filters"][0]["typed_config"]["http_filters"]
+            .as_array()
+            .unwrap();
+        for team in ["claims", "growth"] {
+            let authz = filters
+                .iter()
+                .find(|f| f["name"] == format!("ext_authz_{team}"))
+                .unwrap();
+            assert_eq!(
+                authz["typed_config"]["status_on_error"]["code"],
+                "ServiceUnavailable"
+            );
+            assert_eq!(authz["typed_config"]["failure_mode_allow"], false);
+        }
     }
 
     #[test]
@@ -3822,7 +4207,7 @@ mod tests {
         // sheds; the agents' listener alone is refused.
         assert_eq!(bootstrap["admin"]["ignore_global_conn_limit"], true);
         let listeners = resources(&config, "lds.yaml");
-        for name in ["ready", "status"] {
+        for name in ["ready", "status", "stop"] {
             let listener = named(&listeners, name);
             assert_eq!(listener["ignore_global_conn_limit"], true, "{name}");
             assert_eq!(listener["bypass_overload_manager"], true, "{name}");
@@ -3908,7 +4293,9 @@ mod tests {
                         READY_PATH,
                         STATUS_POD_KEYS,
                         STATUS_ACTOR_KEYS,
-                        STATUS_LOADED
+                        STATUS_LOADED,
+                        STOP_DRAIN_PATH,
+                        STOP_ACTIVE_PATH,
                     ]
                     .contains(&path.as_str())
                     || path.starts_with(STATUS_ROUTES),

@@ -1,36 +1,56 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The first real answer from an agent: an accepted agent, the notes sample,
-//! is placed on a platform Tenir builds from a record that holds it, and
-//! callers in the cluster reach it through the door on a real Agent
-//! Substrate. Nothing is done by hand on the platform, but the suite does
-//! three things a real platform does not: the record is seeded with the
-//! agent already accepted, so it passes no gate and runs no trial; the
-//! agent's image is pulled from the suite's kind registry, over plain HTTP,
-//! by an address the suite writes into the record; and Tenir's image is
+//! The first real answer from an agent: a member of the team declares the
+//! notes sample, Tenir drafts it, the owner accepts the draft, and it is
+//! placed on a platform Tenir builds for it; callers in the cluster reach it
+//! through the door on a real Agent Substrate. Nothing is done by hand on
+//! the platform, but the suite does two things a real platform does not:
+//! the charter names the registry Tenir stages agents' images into by the
+//! kind registry's address on the cluster's Docker network, over plain
+//! HTTP, an address the suite writes into the record; and Tenir's image is
 //! loaded into the nodes rather than pulled (see the last paragraph).
 //!
 //! The record holds a charter that lets growth run agents and lets the pods
-//! of `agent-callers` call them, and `growth/notes`, accepted, with no trial
-//! run (an agent's proof is a later slice). Ops make the registry's two
-//! Secrets in `tenir-system`, as onboarding asks, and approve what waits for
+//! of `agent-callers` call them. Ops make the registry's two Secrets in
+//! `tenir-system`, as onboarding asks. alice, of growth, runs `tenir declare
+//! --agent` with the sample's tag and two callers, and adds what she knows
+//! (`fixtures/records/agent-first/declared/notes.yaml`), leaving out the
+//! digest, the ready path and the kept directory. The keeper stages the
+//! image into the charter's registry by its digest with a Job and posts its
+//! card; the scenario checks that the draft names the staged image, held in
+//! that registry under the sample's digest, and carries what the inspection
+//! read of the image: port 80, `/healthz` from its health check, `/data`
+//! from its volume. alice accepts with `tenir accept`, with no trial run (an
+//! agent has no trial or proof run yet). Ops approve what waits for
 //! them. Then the keeper builds Agent Substrate, the worker pool and the
-//! door, and no AX, places the agent with its team's session driver, and its
+//! door, and no AX, places the agent with its team's session driver, the
+//! placement entry and the actor template naming the staged image, and its
 //! platform checks pass. Then, from pods that call the door's address over
 //! TLS with the cluster's trust bundle and a projected token for the door's
-//! audience, as an owner's caller does (design 6.1, 6.2):
+//! audience, as an owner's caller does:
 //!
 //! - a listed caller writes a note and reads it back in one session: one
 //!   actor on Agent Substrate, read from Substrate;
 //! - a second listed caller with the same session name gets an actor of its
 //!   own, and neither reads the other's note;
 //! - an account the agent does not list gets 403, a request without a token
-//!   401, and no third actor exists.
+//!   401, and no third actor exists;
+//! - after growth's change of the agent's callers merges, dropping caller-b
+//!   and listing stranger, the keeper places notes again
+//!   alone and goes idle once the door serves it; then caller-b gets 403,
+//!   with the driver's words for a caller the agent does not list, and
+//!   stranger an answer, each within `CHANGE_HOLDS_WITHIN` of that,
+//!   their times from the merge kept, and caller-a still reads its note.
+//!   The reach is not changed here: the sample calls no host;
+//! - last, growth's change of notes' `expireAfter` from the fixture's hour to
+//!   2 minutes is placed again the same way, for agent-sessions, which runs
+//!   next on this platform. Until then no session of agent-first's can
+//!   expire, however long its steps take.
 //!
 //! It also keeps what the findings register waits to see on a cluster: the
-//! template as Substrate holds it beside the one the driver sent (S22), the
-//! non-root sample's port and kept directory (A1), the driver's pods, their
+//! template as Substrate holds it beside the one the driver sent, the
+//! non-root sample's port and kept directory, the driver's pods, their
 //! certificates, its lease and its log, the door's readouts of the driver,
 //! what the cluster's network plugin does with the driver's network policy,
 //! the pull Secret (B6), and the keeper's checks of a platform with agents
@@ -42,7 +62,13 @@
 //! platform names it. The suite runs the keeper in its own process, so the
 //! platform has no `tenir` component, and names the image of the release the
 //! `tenir` pack pins: the suite loads this checkout's image into the nodes
-//! under that tag before the build. So the answer holds for a release that
+//! under that tag before the build, and checks before the build that every
+//! node still holds it and no pod named it otherwise: the stage Job runs it
+//! under that tag too, since a kubelet that once pulls the same image with
+//! a pod's Secret pulls the tag from ghcr.io for the door and the driver.
+//! When the build or a rollout fails, the failure names each pod of the
+//! door and the driver that is not ready, its node, the image each of its
+//! containers ran and its last lines. So the answer holds for a release that
 //! carries this checkout, not for the release of that tag as published:
 //! 0.8.2's key relay asks the API server for the key set as
 //! `application/json`, which the API server refuses with 406 (suite run
@@ -74,20 +100,28 @@ use tenir_record::agent::AgentFile;
 use tenir_record::changelog::CheckResult;
 
 use super::common::{self, lab};
-use super::task::{image, image_from, root, run as command};
+
+#[path = "agent_sessions.rs"]
+pub(super) mod sessions;
+use super::task::{image, image_from, root, run as command, tenir as command_tenir};
 use crate::cluster::Cluster;
-use crate::keeper::drive_watched;
+use crate::keeper::{drive_watched, tick_once};
 use crate::substrate::Api;
 
 const TEAM: &str = "growth";
+/// What alice writes in her declaration of notes besides its image and its
+/// callers, in the fixture's record: the suite takes it out of the record.
+const DECLARED: &str = "declared/notes.yaml";
+/// The callers alice names when she declares notes.
+const DECLARED_CALLERS: [&str; 2] = ["pod:agent-callers/caller-a", "pod:agent-callers/caller-b"];
 const AGENT: &str = "notes";
 const RUNS: &str = "tenir-runs-growth";
 const DOOR: &str = "tenir-door";
 const CALLERS: &str = "agent-callers";
 const SESSION: &str = "s1";
-/// The door's address, as an owner's caller names it (design 6.1).
+/// The door's address, as an owner's caller names it.
 const DOOR_URL: &str = "https://agents.tenir-door.svc";
-/// The audience of a caller's token (design 19.6).
+/// The audience of a caller's token.
 const DOOR_AUDIENCE: &str = "https://agents.tenir-door.svc";
 /// The lease the team's session drivers hold.
 const LEASE: &str = "tenir-session-driver";
@@ -121,7 +155,17 @@ struct Trace {
 
 impl Trace {
     fn start(cluster: &Cluster) -> anyhow::Result<Self> {
-        let dir = cluster.work.join("agent-first");
+        Self::at(cluster.work.join("agent-first"))
+    }
+
+    /// A trace kept under `agent-first/<name>`, so that the suite's
+    /// artifact `agent-first` holds it too: for a scenario that runs on the
+    /// platform agent-first leaves.
+    fn under(cluster: &Cluster, name: &str) -> anyhow::Result<Self> {
+        Self::at(cluster.work.join("agent-first").join(name))
+    }
+
+    fn at(dir: PathBuf) -> anyhow::Result<Self> {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
         Ok(Self {
@@ -390,7 +434,7 @@ struct Answer {
 struct Caller<'a> {
     cluster: &'a Cluster,
     namespace: &'static str,
-    pod: &'static str,
+    pod: &'a str,
 }
 
 impl Caller<'_> {
@@ -410,13 +454,14 @@ impl Caller<'_> {
         ])
     }
 
-    /// One request to the door, as the pod's own client sends it: its
-    /// projected token for the door's audience unless `token` is false, the
-    /// session, and the cluster's trust bundle for the door's certificate.
-    /// The token never leaves the pod: the script reads it there, and curl
-    /// prints the answer's headers alone.
-    fn call(
+    /// One request to the door in the session `session`, as the pod's own
+    /// client sends it: its projected token for the door's audience unless
+    /// `token` is false, the session, and the cluster's trust bundle for the
+    /// door's certificate. The token never leaves the pod: the script reads
+    /// it there, and curl prints the answer's headers alone.
+    fn call_in(
         &self,
+        session: &str,
         method: &str,
         path: &str,
         body: Option<&str>,
@@ -425,7 +470,13 @@ impl Caller<'_> {
         let mut script = String::from(
             "d=$(mktemp -d); set -- --silent --show-error --max-time 70 --cacert /run/door/ca.pem -o \"$d/body\" -D \"$d/head\" -w '%{http_code} %{time_total}'",
         );
-        script.push_str(&format!(" -X {method} -H 'Tenir-Session: {SESSION}'"));
+        ensure!(
+            session
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "a session name with other characters than letters, digits and '-'"
+        );
+        script.push_str(&format!(" -X {method} -H 'Tenir-Session: {session}'"));
         if token {
             script.push_str("; set -- \"$@\" -H \"Authorization: Bearer $(cat /run/door/token)\"");
         }
@@ -479,7 +530,7 @@ struct Calls<'t> {
 
 impl Calls<'_> {
     /// A call, retried while the router answers that the session is still
-    /// resuming, as design 6.5 tells a caller of a new session to do. Each
+    /// resuming, as a caller of a new session is to do. Each
     /// try is kept. Gives the last answer and the time of all tries.
     fn make(
         &mut self,
@@ -490,9 +541,24 @@ impl Calls<'_> {
         body: Option<&str>,
         token: bool,
     ) -> anyhow::Result<(Answer, f64)> {
+        self.make_in(SESSION, what, caller, method, path, body, token)
+    }
+
+    /// [`Calls::make`], in the session `session`.
+    #[allow(clippy::too_many_arguments)]
+    fn make_in(
+        &mut self,
+        session: &str,
+        what: &str,
+        caller: &Caller<'_>,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        token: bool,
+    ) -> anyhow::Result<(Answer, f64)> {
         self.n += 1;
         let mut kept = format!(
-            "request: {method} {DOOR_URL}{path}\nfrom: the pod {CALLERS}/{pod}, service account {pod}\nheaders: Tenir-Session: {SESSION}{auth}{kind}\nbody: {body}\ntrust: the live ClusterTrustBundle of {signer}, projected into the pod\n",
+            "request: {method} {DOOR_URL}{path}\nfrom: the pod {CALLERS}/{pod}, service account {pod}\nheaders: Tenir-Session: {session}{auth}{kind}\nbody: {body}\ntrust: the live ClusterTrustBundle of {signer}, projected into the pod\n",
             pod = caller.pod,
             auth = if token {
                 format!(
@@ -513,7 +579,7 @@ impl Calls<'_> {
         let mut last = None;
         for attempt in 1..=6 {
             let at = jiff::Timestamp::now();
-            let answer = caller.call(method, path, body, token)?;
+            let answer = caller.call_in(session, method, path, body, token)?;
             kept.push_str(&format!(
                 "\n-- try {attempt}, sent {at}: status {}, {:.3} s (curl's time_total)\nanswer's headers:\n{}answer's body:\n{}\n",
                 answer.status, answer.seconds, answer.headers, answer.body
@@ -576,45 +642,44 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         "the sample runs as root: {user:?}"
     );
 
-    let tenir = provide_tenir_image(cluster, trace)?;
+    let (tenir, tenir_id) = provide_tenir_image(cluster, trace)?;
 
-    // The record: the charter and growth/notes, accepted, naming the image
-    // pushed in this run.
+    // The record: the charter alone. growth/notes comes from alice's
+    // `tenir declare`, Tenir's draft and her acceptance below.
     // Agent Substrate pulls an actor's image itself, from atelet's pod, with
     // go-containerregistry: `localhost:5001`, the name the kubelet's
     // containerd maps to the kind registry, is atelet's own loopback there
     // (suite run 48760276904: `dial tcp [::1]:5001: connect: connection
-    // refused`). An owner names an image by an address the cluster
-    // reaches: the record names the same repository and digest at the kind
-    // registry's address on the cluster's Docker network, which atelet
-    // reaches, and over plain HTTP since it is a private address.
-    let pulled = notes.replacen(&crate::images::registry(), &in_cluster_registry()?, 1);
-    ensure!(pulled != notes, "{notes} is not in the suite's registry");
+    // refused`). Tenir stages an agent's image into the charter's registry,
+    // which the cluster's nodes pull from: the charter names it at the kind
+    // registry's address on the cluster's Docker network, which atelet and
+    // the stage Job reach, over plain HTTP since it is a private address.
+    let in_cluster = in_cluster_registry()?;
+    let staging_registry = format!("{in_cluster}/tenir");
     trace.say(format!(
-        "the record names the sample's image as the cluster reaches it, an address the suite writes into the record, pulled over plain HTTP: {pulled}"
+        "the charter names the registry Tenir stages agents' images into as the cluster reaches it, an address the suite writes into the record, over plain HTTP: {staging_registry}"
     ));
     let mut files = common::agent_first_files()?;
-    let workload = "workloads/growth/notes/workload.yaml".to_owned();
-    let text = String::from_utf8(
+    let charter_path = "charter/lab.yaml".to_owned();
+    let charter_text = String::from_utf8(
         files
-            .get(&workload)
+            .get(&charter_path)
             .cloned()
             .flatten()
-            .context("the fixture's workload")?,
+            .context("the fixture's charter")?,
     )?;
-    let named: String = text
-        .lines()
-        .map(|l| {
-            if l.starts_with("image: ") {
-                format!("image: {pulled}")
-            } else {
-                l.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    files.insert(workload, Some(named.into_bytes()));
+    let wraps = format!("  wraps: {}/tenir\n", crate::images::registry());
+    ensure!(
+        charter_text.contains(&wraps),
+        "the fixture's charter does not name {wraps:?}"
+    );
+    let charter_text = charter_text.replacen(&wraps, &format!("  wraps: {staging_registry}\n"), 1);
+    files.insert(charter_path, Some(charter_text.into_bytes()));
+    // What alice writes in her declaration besides the image and callers.
+    let declared = files
+        .remove(DECLARED)
+        .flatten()
+        .context("the fixture's declaration")?;
     let (record, inputs) =
         common::prepare_from(cluster, files, true, common::ArgoImages::Installed)?;
     registry_secrets(cluster)?;
@@ -623,25 +688,54 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // The keeper builds and places, with nothing done by hand; ops approve
     // what waits for them.
     let reader: &'static Reader = Box::leak(Box::new(cluster.keeper_reader().await?));
-    let keeper_image = inputs.keeper_image.clone();
     let (mut keeper, bare, dir) = common::keeper(cluster, reader, record, inputs)?;
-    // The keeper places workloads only with its trials, as it runs in the
-    // cluster (crates/tenir/src/cmd/keeper.rs): without them it never
-    // places anything (suite run 48738340341 built the platform and stood
-    // idle). An agent's image is run as it is, never wrapped, and this
-    // platform has no AX; the settings are a task scenario's.
-    let mut trial = TrialSettings::new(keeper_image, "http://ax-server.ax-system.svc:8080");
-    trial.job_endpoints = vec![
-        format!("{}=http://kind-registry:5000", crate::images::registry())
-            .parse()
-            .map_err(|e| anyhow::anyhow!("{e}"))?,
-    ];
+    // The keeper stages a declared agent's image, and places workloads,
+    // only with its trials, as it runs in the cluster
+    // (crates/tenir/src/cmd/keeper.rs): without them it never places
+    // anything (suite run 48738340341 built the platform and stood idle). An
+    // agent's image is copied as it is, never wrapped or run, and this
+    // platform has no AX; the settings are a task scenario's, with the
+    // charter's registry reached over plain HTTP.
+    //
+    // The stage Job runs this checkout's image as loaded, under the
+    // release's tag, never as the keeper names it (`TENIR_SUITE_IMAGE`, in
+    // the kind registry): a kubelet that pulls that image with the Job's
+    // pull Secret records the pull, and from then on verifies the image on
+    // that node for every pod; the door's key relay, which has no such
+    // Secret, then pulls the release's tag from ghcr.io, the published
+    // release (suite run 49080087280: `Pulling image
+    // "ghcr.io/tenir-dev/tenir:0.8.2"` on tenir-suite-worker, after the stage
+    // Job, and the key relay's `unrecognized subcommand 'key-relay'`).
+    let mut trial = TrialSettings::new(tenir.clone(), "http://ax-server.ax-system.svc:8080");
+    trial.job_endpoints = [
+        format!("{}=http://kind-registry:5000", crate::images::registry()),
+        format!("{in_cluster}=http://{in_cluster}"),
+    ]
+    .iter()
+    .map(|e| e.parse().map_err(|e| anyhow::anyhow!("{e}")))
+    .collect::<anyhow::Result<_>>()?;
     keeper.trials = Some(Arc::new(ClusterTrials {
         reader: reader.clone(),
         writer: cluster.keeper_writer(Scope::tenir()).await?,
         settings: trial,
     }));
+    let local = dir.path().display().to_string();
     *trace.record.lock().unwrap_or_else(|p| p.into_inner()) = Some((bare.clone(), dir));
+
+    // alice declares notes, Tenir drafts it, and she accepts the draft.
+    let declared_at = Instant::now();
+    let staged = declare_and_accept(cluster, trace, &keeper, &local, &notes, &declared).await?;
+    trace.say(format!(
+        "from alice's tenir declare to her accepted draft: {} s (the runner's time)",
+        declared_at.elapsed().as_secs()
+    ));
+
+    // The door and the driver come with the build. Every node must hold
+    // this checkout's image under the release's tag before then, and no pod
+    // may have named it otherwise, or that node's kubelet pulls the
+    // published release for them.
+    tenir_image_held(cluster, trace, &tenir, &tenir_id)?;
+
     let build = Instant::now();
     let opened = drive_watched(
         &keeper,
@@ -650,7 +744,8 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         Duration::from_secs(5400),
         Some(ONE_STATUS),
     )
-    .await?;
+    .await
+    .map_err(|e| with_pods_not_ready(cluster, e))?;
     // The moment the keeper went idle: what a caller who acts on it meets is
     // timed from here.
     let idle = Instant::now();
@@ -667,8 +762,8 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             "the keeper went idle and opened no change that places notes; what it says of each agent: {said:?}"
         );
     }
-    rolled_out(cluster, DOOR, "door")?;
-    rolled_out(cluster, RUNS, "session-driver")?;
+    rolled_out(cluster, DOOR, "door").map_err(|e| with_pods_not_ready(cluster, e))?;
+    rolled_out(cluster, RUNS, "session-driver").map_err(|e| with_pods_not_ready(cluster, e))?;
     let built = build.elapsed();
     trace.say(format!(
         "the platform was built and notes placed, the door and the driver ready, in {} s (the runner's time), {} pull requests",
@@ -721,6 +816,27 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         .map(|a| a.workload.to_string())
         .collect();
     ensure!(placed == ["growth/notes"], "placed agents: {placed:?}");
+    let placed_image = platform.agents[0].image.to_string();
+    ensure!(
+        placed_image == staged,
+        "the placed image is {placed_image}, not the staged {staged}"
+    );
+    let agent_file = cluster.kubectl(&[
+        "-n",
+        RUNS,
+        "get",
+        "configmap",
+        AGENT,
+        "-o",
+        "jsonpath={.data.agent\\.yaml}",
+    ])?;
+    ensure!(
+        agent_file.contains(&staged),
+        "the agent's file in {RUNS} does not name the staged image {staged}"
+    );
+    trace.say(format!(
+        "the placement entry and the actor template in the agent's file name the staged image, {staged}"
+    ));
 
     // The keeper's checks: each step's, from the changelog, and the
     // platform's as it looks at it now.
@@ -732,7 +848,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // ONE_STATUS, each failing round kept; every check must pass.
     // How long after the keeper went idle every door pod held the routes:
     // the first round whose door/routes check passed, and the last before
-    // it that failed (review finding 2: the keeper does not wait for them).
+    // it that failed (the keeper does not wait for them).
     let asked = Instant::now();
     let mut rounds = String::new();
     let mut routes_failed_at: Option<f64> = None;
@@ -787,7 +903,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     }
     let routes_line = match (routes_held_at, routes_failed_at) {
         (Some(held), Some(failed)) => format!(
-            "the door's routes after the keeper went idle: door/routes failed at {failed:.0} s and passed at {held:.0} s (asked every 10 s, the runner's clock), so every door pod held the new routes between {failed:.0} and {held:.0} s after the keeper went idle; the keeper does not wait for them (review finding 2)"
+            "the door's routes after the keeper went idle: door/routes failed at {failed:.0} s and passed at {held:.0} s (asked every 10 s, the runner's clock), so every door pod held the new routes between {failed:.0} and {held:.0} s after the keeper went idle; the keeper does not wait for them"
         ),
         (Some(held), None) => format!(
             "the door's routes after the keeper went idle: door/routes passed at its first asking, {held:.0} s after the keeper went idle (the runner's clock)"
@@ -970,8 +1086,8 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         first.seconds, second.seconds
     ));
 
-    // S22: the template as Substrate holds it, beside the one the driver sent.
-    let template = template_read_back(cluster, &api, trace).await?;
+    // The template as Substrate holds it, beside the one the driver sent.
+    let template = template_read_back(cluster, &api, trace, &staged).await?;
 
     // caller-b, the same session name: an actor of its own.
     let note_b = "a note of caller-b in session s1";
@@ -1079,7 +1195,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     );
     trace.say("stranger got 403 and a request without a token 401, and no third actor exists");
 
-    // S22, on the driver's next passes: the version is still usable.
+    // On the driver's next passes: the version is still usable.
     still_usable(cluster, &api, trace, &template).await?;
 
     // The door finds the leader, and what the network plugin does.
@@ -1087,14 +1203,319 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     network_policies(cluster, trace, &a, &leader, &client)?;
     driver_log(cluster, trace)?;
     pull_secret(cluster, trace, &lines)?;
+
+    // The owner's merged change drops caller-b and lists
+    // stranger. Tenir places notes again, and the change holds.
+    callers_change(
+        cluster,
+        trace,
+        &keeper,
+        &mut calls,
+        &base,
+        (&a, &b, &stranger),
+        &two,
+    )
+    .await?;
+    // agent-sessions, which runs next on this platform, needs a short
+    // expiry; agent-first's own sessions kept the fixture's long one.
+    short_expiry(cluster, trace, &keeper).await?;
+    Ok(())
+}
+
+/// What the session driver answers caller-b once notes no longer lists it:
+/// its refusal of a caller the agent does not list, "{caller} is not among
+/// the callers of {agent}" (`Refusal::NotACaller` in `tenir-sessions`),
+/// which the door passes on as the 403's body.
+const NOT_A_CALLER_OF_NOTES: &str = "pod:agent-callers/caller-b is not among the callers of notes";
+
+/// The longest the scenario gives a changed placement, once the keeper is
+/// idle, to hold at the door: the keeper waits until its team's driver has
+/// had two passes with the new file (60 s) before it goes idle, so the
+/// first call after that is expected to see it.
+const CHANGE_HOLDS_WITHIN: Duration = Duration::from_secs(120);
+
+/// A merged change of growth's to notes' callers takes effect: caller-b,
+/// dropped, gets 403 and stranger, listed now, an answer, each within a time
+/// measured from the merge, and caller-a, whose session is on the version the
+/// agent was placed at, still reads its note from its own actor. The change is
+/// no new version, so the keeper places notes again, in a change of the class
+/// `workload-same-version`, which the charter lets apply alone, and goes idle
+/// only once the door serves it.
+async fn callers_change<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+    calls: &mut Calls<'_>,
+    base: &str,
+    (a, b, stranger): (&Caller<'_>, &Caller<'_>, &Caller<'_>),
+    before: &[String],
+) -> anyhow::Result<()>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    // The file is the draft alice accepted, as Tenir wrote it: one caller
+    // a line.
+    let was = "- pod:agent-callers/caller-b";
+    let now = "- pod:agent-callers/stranger";
+    let (merged, idle) = place_again(
+        cluster,
+        trace,
+        keeper,
+        (was, now),
+        "growth/notes-callers",
+        "notes: drop caller-b, list stranger",
+        "Growth drops caller-b from notes' callers and lists stranger.",
+        "alice's change of notes' callers",
+    )
+    .await?;
+    let said = keeper
+        .agents_said()
+        .get(
+            &tenir_record::values::WorkloadRef::parse("growth/notes")
+                .map_err(|e| anyhow::anyhow!(e))?,
+        )
+        .cloned()
+        .unwrap_or_default();
+    trace.write(
+        "keeper/after-the-callers-change.txt",
+        &(said.clone() + "\n"),
+    );
+    trace.say(format!(
+        "the keeper placed notes again and went idle {idle:.0} s after the merge (the runner's clock); it says of notes: {said}"
+    ));
+    let head = common::head_record(keeper.host.repository())?;
+    let entry = head
+        .platforms
+        .get(&lab())
+        .and_then(|p| {
+            p.agents
+                .iter()
+                .find(|e| e.workload.to_string() == "growth/notes")
+        })
+        .context("notes is not placed")?;
+    let listed: Vec<String> = entry
+        .serve
+        .callers
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    ensure!(
+        listed == ["pod:agent-callers/caller-a", "pod:agent-callers/stranger"],
+        "notes is placed with the callers {listed:?}"
+    );
+
+    // Each holds within CHANGE_HOLDS_WITHIN of the keeper going idle; each
+    // try is kept. A refusal counts only with the driver's own words for
+    // it, so that a 403 for another reason, such as a token the door
+    // refuses, fails the step.
+    let path_notes = format!("{base}/notes");
+    let mut held = |what: &str,
+                    caller: &Caller<'_>,
+                    want: u16,
+                    says: Option<&str>|
+     -> anyhow::Result<f64> {
+        let started = Instant::now();
+        loop {
+            let (answer, _) = calls.make(what, caller, "GET", &path_notes, None, true)?;
+            if answer.status == want {
+                if let Some(says) = says {
+                    ensure!(
+                        answer.body.contains(says),
+                        "{what}: {want}, but not for the reason the step means: {}; it was to say {says:?}",
+                        answer.body
+                    );
+                }
+                return Ok(merged.elapsed().as_secs_f64());
+            }
+            ensure!(
+                started.elapsed() < CHANGE_HOLDS_WITHIN,
+                "{what}: {} {} after {} s, still not {want}",
+                answer.status,
+                answer.body,
+                CHANGE_HOLDS_WITHIN.as_secs()
+            );
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    };
+    let refused = held(
+        "caller-b, dropped, calls",
+        b,
+        403,
+        Some(NOT_A_CALLER_OF_NOTES),
+    )?;
+    let answered = held("stranger, listed now, calls", stranger, 200, None)?;
+    let (read_a, _) = calls.make(
+        "caller-a reads its notes after the change",
+        a,
+        "GET",
+        &path_notes,
+        None,
+        true,
+    )?;
+    ensure!(
+        read_a.status == 200 && notes_of(&read_a.body)?.len() == 1,
+        "caller-a, after the change: {} {}",
+        read_a.status,
+        read_a.body
+    );
+    let api = Api::default();
+    let three = actors(cluster, &api, trace, "after the callers' change").await?;
+    ensure!(
+        three.len() == 3 && before.iter().all(|x| three.contains(x)),
+        "after the callers' change, Substrate holds {three:?}, before {before:?}"
+    );
+    let line = format!(
+        "after the merge of the callers' change, the keeper went idle at {idle:.0} s, caller-b got 403 at {refused:.0} s and stranger 200 at {answered:.0} s (the runner's clock, each from the merge, kubectl exec included); caller-a still reads its note; Substrate holds three actors, caller-a's and caller-b's from before and stranger's new one, since nothing ends a dropped caller's session yet"
+    );
+    trace.write("keeper/callers-change-times.txt", &(line.clone() + "\n"));
+    trace.say(line);
+    Ok(())
+}
+
+/// Growth's owner, alice, changes notes' file from `was` to `now` (each
+/// text found once in it), the change passes the gate and merges, and the
+/// keeper places notes again, alone, in a change of the class
+/// `workload-same-version`, which the charter lets apply alone, and goes
+/// idle once the door serves it. `what` names the change in the trace.
+/// Returns when it merged, and how long after that the keeper went idle.
+#[allow(clippy::too_many_arguments)]
+async fn place_again<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+    (was, now): (&str, &str),
+    branch: &str,
+    title: &str,
+    body: &str,
+    what: &str,
+) -> anyhow::Result<(Instant, f64)>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    use tenir_githost::GitHost;
+
+    let path = "workloads/growth/notes/workload.yaml";
+    let head = common::head_record(keeper.host.repository())?;
+    let text = String::from_utf8(head.files.get(path).cloned().context("notes' file")?)?;
+    ensure!(
+        text.matches(was).count() == 1,
+        "notes' file does not say {was:?} once: {text}"
+    );
+    let changed = text.replace(was, now);
+    let owners = keeper.host.open_change_as(
+        tenir_githost::NewChange {
+            branch: branch.into(),
+            title: title.into(),
+            body: body.into(),
+            files: tenir_githost::Files::from([(path.to_owned(), Some(changed.into_bytes()))]),
+        },
+        "alice",
+    )?;
+    let gate = keeper.host.change(&owners).await?.gate;
+    ensure!(
+        gate == tenir_githost::Gate::Passed,
+        "the gate on {what}: {gate:?}"
+    );
+    keeper.host.merge(&owners).await?;
+    crate::record::publish(keeper.host.repository(), cluster)?;
+    let merged = Instant::now();
+    trace.say(format!(
+        "{what} passed the gate and merged: {was} became {now}"
+    ));
+
+    let opened = drive_watched(
+        keeper,
+        cluster,
+        "avery",
+        Duration::from_secs(900),
+        Some(ONE_STATUS),
+    )
+    .await?;
+    let idle = merged.elapsed().as_secs_f64();
+    for title in &opened {
+        trace.say(format!("the keeper opened: {title}"));
+    }
+    ensure!(
+        opened == ["Place growth/notes again on lab"],
+        "the keeper did not place notes again, alone, after {what}: {opened:?}"
+    );
+    // The class `workload-same-version`, which the charter lets apply alone.
+    crate::keeper::waited_for_ops(&|_| false)?;
+    Ok((merged, idle))
+}
+
+/// The expiry agent-sessions runs with, which it needs short: it shows a
+/// session deleted once it has had no request for `expireAfter`.
+const SHORT_EXPIRY: &str = "expireAfter: 2m";
+
+/// Places notes again with [`SHORT_EXPIRY`] for agent-sessions. The
+/// fixture's expiry, an hour, is more than twice the sum of the time limits
+/// of agent-first's steps between two requests of caller-a's session (the
+/// keeper's 900 s after the callers' change, the two passes and the door's
+/// and network's readouts before it, `CHANGE_HOLDS_WITHIN` twice after it):
+/// so no session of agent-first's expires during it however slow the
+/// runner, and its check that caller-a still reads its note after the
+/// placement fails only if the placement lost the session. Its sessions may
+/// expire once this is placed; agent-sessions ends or waits out those it
+/// finds.
+async fn short_expiry<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+) -> anyhow::Result<()>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    let (_, idle) = place_again(
+        cluster,
+        trace,
+        keeper,
+        ("expireAfter: 1h", SHORT_EXPIRY),
+        "growth/notes-short-expiry",
+        "notes: keep an idle session 2 minutes",
+        "Growth keeps an idle session of notes 2 minutes, for agent-sessions.",
+        "alice's change of notes' expiry for agent-sessions",
+    )
+    .await?;
+    let head = common::head_record(keeper.host.repository())?;
+    let placed = head
+        .platforms
+        .get(&lab())
+        .and_then(|p| {
+            p.agents
+                .iter()
+                .find(|e| e.workload.to_string() == "growth/notes")
+        })
+        .and_then(|e| e.serve.sessions.as_ref())
+        .and_then(|s| s.expire_after.as_ref())
+        .map(tenir_record::values::Duration::seconds);
+    ensure!(
+        placed == Some(120),
+        "notes is placed with expireAfter {placed:?} s, not 120"
+    );
+    trace.say(format!(
+        "notes placed again with {SHORT_EXPIRY} for agent-sessions; the keeper went idle {idle:.0} s after the merge (the runner's clock)"
+    ));
     Ok(())
 }
 
 /// Tenir's image as a platform without the `tenir` component names it: the
 /// release the `tenir` pack pins. This checkout's image is loaded into every
 /// node under that name, so the door's key relay and the session driver run
-/// this checkout, as they would run the release built from it.
-fn provide_tenir_image(cluster: &Cluster, trace: &Trace) -> anyhow::Result<String> {
+/// this checkout, as they would run the release built from it. Gives that
+/// name and the image's id, which every node holds it under.
+///
+/// A kubelet takes a loaded image as present only while it has never pulled
+/// the same image itself: once it has, with a pod's pull Secret, it verifies
+/// the image for every pod on that node, and a pod without that Secret pulls
+/// the name from its registry (Kubernetes 1.35 and later,
+/// `KubeletEnsureSecretPulledImages`, policy `NeverVerifyPreloadedImages`).
+/// So no pod of the scenario names this checkout's image otherwise; see
+/// [`tenir_image_held`].
+fn provide_tenir_image(cluster: &Cluster, trace: &Trace) -> anyhow::Result<(String, String)> {
     let packs = common::packs()?;
     let named = tenir_packs::mirror::tenir_image(&packs, tenir_packs::mirror::TENIR_REPOSITORY)
         .context("the tenir pack pins no release")?;
@@ -1102,6 +1523,7 @@ fn provide_tenir_image(cluster: &Cluster, trace: &Trace) -> anyhow::Result<Strin
     command("docker", &["pull", "--quiet", &built])?;
     command("docker", &["tag", &built, &named])?;
     let nodes = cluster.kubectl(&["get", "nodes", "-o", "jsonpath={.items[*].metadata.name}"])?;
+    let mut ids = BTreeMap::new();
     for node in nodes.split_whitespace() {
         let mut save = Command::new("docker")
             .args(["save", &named])
@@ -1130,11 +1552,386 @@ fn provide_tenir_image(cluster: &Cluster, trace: &Trace) -> anyhow::Result<Strin
             "loading {named} into {node}: {}",
             String::from_utf8_lossy(&import.stderr)
         );
+        ids.insert(node.to_owned(), node_image_id(node, &named)?);
     }
+    let mut held: Vec<&String> = ids.values().collect();
+    held.dedup();
+    let [id] = held.as_slice() else {
+        anyhow::bail!("the nodes hold {named} as different images after the load: {ids:?}");
+    };
+    let id = (*id).clone();
     trace.say(format!(
-        "this checkout's image, {built}, is loaded into the nodes under the release's tag {named}, the image a platform without the tenir component names for the key relay and the driver: the key relay and the driver run this checkout, so the answer holds for a release that carries it, not for the published {named}, whose key relay asks for the key set as application/json and is refused 406 (suite run 48732380241)"
+        "this checkout's image, {built}, is loaded into the nodes {} under the release's tag {named}, the image a platform without the tenir component names for the key relay and the driver: each node holds it as {id}. The key relay and the driver run this checkout, so the answer holds for a release that carries it, not for the published {named}, whose key relay asks for the key set as application/json and is refused 406 (suite run 48732380241)",
+        ids.keys().cloned().collect::<Vec<_>>().join(", ")
     ));
-    Ok(named)
+    Ok((named, id))
+}
+
+/// The id of the image a node's container runtime holds under `name`, as
+/// the kubelet sees it.
+fn node_image_id(node: &str, name: &str) -> anyhow::Result<String> {
+    let out = command(
+        "docker",
+        &["exec", node, "crictl", "inspecti", "-o", "json", name],
+    )
+    .with_context(|| format!("{node} holds no image {name}"))?;
+    let image: Value =
+        serde_json::from_str(&out).with_context(|| format!("crictl inspecti {name} on {node}"))?;
+    image["status"]["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .with_context(|| format!("crictl inspecti {name} on {node} gives no id"))
+}
+
+/// Before the build, which starts the door's key relay and the session
+/// driver: every node still holds this checkout's image under the release's
+/// tag, and no pod in the cluster has named it otherwise (by the repository
+/// it was built into), so that no node's kubelet has pulled it and none
+/// verifies it and pulls the published release instead (see
+/// [`provide_tenir_image`]).
+fn tenir_image_held(cluster: &Cluster, trace: &Trace, named: &str, id: &str) -> anyhow::Result<()> {
+    let nodes = cluster.kubectl(&["get", "nodes", "-o", "jsonpath={.items[*].metadata.name}"])?;
+    let nodes: Vec<&str> = nodes.split_whitespace().collect();
+    for node in &nodes {
+        let held = node_image_id(node, named)?;
+        ensure!(
+            held == id,
+            "before the build, {node} holds {named} as {held}, not this checkout's {id}: the door's key relay or the driver on {node} would run another image"
+        );
+    }
+    let built = std::env::var("TENIR_SUITE_IMAGE").context("TENIR_SUITE_IMAGE is not set")?;
+    let repository = image_repository(&built);
+    let pods: Value =
+        serde_json::from_str(&cluster.kubectl(&["get", "pods", "-A", "-o", "json"])?)?;
+    let mut otherwise = Vec::new();
+    for pod in pods["items"].as_array().into_iter().flatten() {
+        let spec = &pod["spec"];
+        for container in ["initContainers", "containers"]
+            .iter()
+            .flat_map(|list| spec[*list].as_array().into_iter().flatten())
+        {
+            let image = container["image"].as_str().unwrap_or_default();
+            if image != named && image_repository(image) == repository {
+                otherwise.push(format!(
+                    "{}/{} on {} names {image}",
+                    pod["metadata"]["namespace"].as_str().unwrap_or("?"),
+                    pod["metadata"]["name"].as_str().unwrap_or("?"),
+                    spec["nodeName"].as_str().unwrap_or("no node"),
+                ));
+            }
+        }
+    }
+    ensure!(
+        otherwise.is_empty(),
+        "before the build, pods named this checkout's image otherwise than {named}, so their nodes' kubelets pulled it and will pull the published {named} for the door and the driver: {}",
+        otherwise.join("; ")
+    );
+    trace.say(format!(
+        "before the build, each of the nodes {} holds {named} as this checkout's image {id}, and no pod has named that image otherwise ({repository} or another tag): no kubelet pulled it, so none will pull the published {named} for the door's key relay or the driver",
+        nodes.join(", ")
+    ));
+    Ok(())
+}
+
+/// An image's repository: its name without tag or digest.
+fn image_repository(image: &str) -> &str {
+    let name = image.split('@').next().unwrap_or(image);
+    match name.rsplit_once(':') {
+        Some((repository, tag)) if !tag.contains('/') => repository,
+        _ => name,
+    }
+}
+
+/// A failure of the build or of a rollout, followed by what the pods of the
+/// door and the driver that are not ready say ([`not_ready_pods`]).
+fn with_pods_not_ready(cluster: &Cluster, e: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("{e:#}\n{}", not_ready_pods(cluster, &[DOOR, RUNS]))
+}
+
+/// The pods of `namespaces` that are not ready, each with its node, the
+/// image each container runs (by name and by the id the node ran) and the
+/// last lines its container wrote: for a failure of the build or of a
+/// rollout, so that a pod that ran another image says so.
+fn not_ready_pods(cluster: &Cluster, namespaces: &[&str]) -> String {
+    let mut out = Vec::new();
+    for namespace in namespaces {
+        let pods = match cluster
+            .kubectl(&["-n", namespace, "get", "pods", "-o", "json"])
+            .and_then(|o| Ok(serde_json::from_str::<Value>(&o)?))
+        {
+            Ok(pods) => pods,
+            Err(e) => {
+                out.push(format!("the pods of {namespace} could not be read: {e:#}"));
+                continue;
+            }
+        };
+        for pod in pods["items"].as_array().into_iter().flatten() {
+            let ready = pod["status"]["conditions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| c["type"] == "Ready" && c["status"] == "True");
+            if ready {
+                continue;
+            }
+            let name = pod["metadata"]["name"].as_str().unwrap_or("?");
+            let node = pod["spec"]["nodeName"].as_str().unwrap_or("no node");
+            let mut line = format!("pod {namespace}/{name} on {node} is not ready");
+            let statuses = ["initContainerStatuses", "containerStatuses"]
+                .iter()
+                .flat_map(|list| pod["status"][*list].as_array().into_iter().flatten());
+            for status in statuses {
+                line.push_str(&container_said(cluster, namespace, name, status));
+            }
+            out.push(line);
+        }
+    }
+    if out.is_empty() {
+        format!("every pod of {} is ready", namespaces.join(" and "))
+    } else {
+        out.join("\n")
+    }
+}
+
+/// One container of a pod that is not ready: its image, the id the node
+/// ran, its state and restarts, and its last lines.
+fn container_said(cluster: &Cluster, namespace: &str, pod: &str, status: &Value) -> String {
+    let container = status["name"].as_str().unwrap_or("?");
+    let state = |s: &Value| {
+        s.as_object()
+            .and_then(|o| o.iter().next())
+            .map(|(k, v)| match v["reason"].as_str() {
+                Some(reason) => format!("{k} ({reason})"),
+                None => k.clone(),
+            })
+            .unwrap_or_else(|| "unknown".to_owned())
+    };
+    let restarts = status["restartCount"].as_u64().unwrap_or(0);
+    let mut logs = vec!["-n", namespace, "logs", pod, "-c", container, "--tail=5"];
+    if restarts > 0 {
+        logs.push("--previous");
+    }
+    let said = cluster
+        .kubectl(&logs)
+        .map(|l| l.lines().map(str::trim).collect::<Vec<_>>().join(" | "))
+        .unwrap_or_else(|e| format!("(no log: {e:#})"));
+    format!(
+        "\n  container {container}: image {}, ran {}, ready {}, {}, {restarts} restarts, last state {}; its last lines: {}",
+        status["image"].as_str().unwrap_or("?"),
+        status["imageID"]
+            .as_str()
+            .filter(|i| !i.is_empty())
+            .unwrap_or("nothing yet"),
+        status["ready"].as_bool().unwrap_or(false),
+        state(&status["state"]),
+        if status["lastState"]
+            .as_object()
+            .is_some_and(|o| !o.is_empty())
+        {
+            state(&status["lastState"])
+        } else {
+            "none".to_owned()
+        },
+        if said.is_empty() { "none" } else { &said },
+    )
+}
+
+/// alice's `tenir declare --agent` of the sample, her settings pushed onto
+/// the declaration, the keeper's ticks until its card, the draft read and
+/// checked, and her `tenir accept`, which merges it once the gate passes.
+/// Gives the staged image the draft names.
+async fn declare_and_accept<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+    local: &str,
+    notes: &str,
+    declared: &[u8],
+) -> anyhow::Result<String>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    use tenir_githost::GitHost;
+
+    // An owner declares the tag they pushed; Tenir pins it. With no tag
+    // the registry is asked for `latest`, which the suite never pushes (suite
+    // run 49071871546: "the registry did not give the image: Missing").
+    let tag = format!(
+        "{}:{}",
+        notes.split('@').next().unwrap_or(notes),
+        super::task::SAMPLE_TAG
+    );
+    let tag = tag.as_str();
+    let digest = notes
+        .split_once('@')
+        .map(|(_, d)| d.to_owned())
+        .context("the sample's image is not pinned")?;
+    let mut args = vec!["declare", tag, "--team", TEAM, "--name", AGENT, "--agent"];
+    for caller in DECLARED_CALLERS {
+        args.extend(["--caller", caller]);
+    }
+    args.extend(["--local", local, "--as", "alice"]);
+    let said = command_tenir(&args)?;
+    trace.say(format!("alice: tenir {}: {}", args.join(" "), said.trim()));
+    let path = format!("workloads/{TEAM}/{AGENT}/workload.yaml");
+    let open = keeper.host.all_open_changes().await?;
+    let change = open
+        .iter()
+        .find(|c| c.paths.contains(&path))
+        .map(|c| c.change.clone())
+        .context("alice's declaration is not open")?;
+    let declaration = keeper.host.change(&change).await?;
+    let (head, _) =
+        tenir_record::Snapshot::from_git(keeper.host.repository(), &declaration.head.0)?;
+    let mut text = String::from_utf8(head.files.get(&path).cloned().context("the declaration")?)?;
+    trace.write("declare/declared-by-tenir-declare.yaml", &text);
+    text.push_str(std::str::from_utf8(declared)?);
+    keeper.host.push_to_change_as(
+        &change,
+        tenir_githost::Files::from([(path.clone(), Some(text.clone().into_bytes()))]),
+        "alice",
+    )?;
+    trace.write("declare/declared.yaml", &text);
+    trace.say(format!(
+        "alice adds to her declaration #{} what she knows of notes, and leaves out its ready path, its kept directory and its digest",
+        change.number
+    ));
+
+    // The keeper picks it up, stages the image and posts the card.
+    let started = Instant::now();
+    let card = loop {
+        let (status, _) = tick_once(keeper, cluster, "avery").await?;
+        let comments = keeper.host.comments(&change).await?;
+        if let Some(card) = comments
+            .iter()
+            .find(|c| c.body.contains(tenir_keeper::draft::DRAFTED))
+        {
+            break card.body.clone();
+        }
+        // Tenir said why it holds the draft: no card comes until the cause
+        // passes, so the scenario fails at once with Tenir's reason.
+        if let Some(held) = comments
+            .iter()
+            .find(|c| c.author == "tenir[bot]" && c.body.contains("<!-- tenir:declaration unread "))
+        {
+            anyhow::bail!(
+                "Tenir holds alice's draft and says why, after {} s: {}",
+                started.elapsed().as_secs(),
+                held.body
+            );
+        }
+        ensure!(
+            started.elapsed() < ONE_STATUS,
+            "no card on alice's declaration within {} s; the keeper: {status:?}; said: {:?}",
+            ONE_STATUS.as_secs(),
+            comments.iter().map(|c| c.body.as_str()).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+    trace.write("declare/card.md", &card);
+    trace.say(format!(
+        "Tenir's card on #{} after {} s:\n{card}",
+        change.number,
+        started.elapsed().as_secs()
+    ));
+    let draft = tenir_githost::drafted::Draft::read(&card).context("the card holds no draft")?;
+    let drafted = String::from_utf8(
+        draft
+            .files
+            .get(&path)
+            .cloned()
+            .context("the drafted file")?,
+    )?;
+    let file: tenir_record::workload::Workload = tenir_record::parse::from_yaml(&drafted)
+        .map_err(|e| anyhow::anyhow!("the drafted file does not read: {e:?}"))?;
+    let staged = file.image.to_string();
+    let charter = head.charters.values().next().context("no charter")?;
+    let registry = charter
+        .registry()
+        .context("the charter names no registry")?
+        .wraps()
+        .to_string();
+    ensure!(
+        staged.starts_with(&format!("{registry}/")),
+        "the draft names {staged}, not an image in the charter's registry {registry}"
+    );
+    let staged_digest = file
+        .image
+        .digest()
+        .context("the draft's image has no digest")?
+        .to_owned();
+    // The digest is the owner's image's for the nodes' platform: the tag's
+    // own, or one its index lists.
+    if staged_digest != digest {
+        let index = command("crane", &["manifest", notes])?;
+        ensure!(
+            index.contains(&staged_digest),
+            "the staged digest {staged_digest} is neither {digest} nor one its index lists"
+        );
+    }
+    // The charter's registry holds it, by that digest: read as the runner
+    // reaches the same registry.
+    let repository = staged.split('@').next().unwrap_or_default();
+    let repository = match repository.rsplit_once(':') {
+        Some((name, tag)) if !tag.contains('/') => name,
+        _ => repository,
+    };
+    let held = format!(
+        "{}@{staged_digest}",
+        repository.replacen(
+            registry.split('/').next().unwrap_or_default(),
+            &crate::images::registry(),
+            1
+        )
+    );
+    let found = command("crane", &["digest", &held])?;
+    ensure!(
+        found.trim() == staged_digest,
+        "the charter's registry gives {held} as {}, not {staged_digest}",
+        found.trim()
+    );
+    let serve = file.serve.as_ref().context("the draft serves nothing")?;
+    ensure!(
+        serve.ready.as_ref().map(ToString::to_string).as_deref() == Some("/healthz"),
+        "the draft's ready path is {:?}, not /healthz from the image's health check",
+        serve.ready
+    );
+    let kept: Vec<String> = file.kept_files().iter().map(ToString::to_string).collect();
+    ensure!(
+        kept == ["/data"],
+        "the draft keeps {kept:?}, not /data from the image's volume"
+    );
+    ensure!(
+        card.contains("Read from image: it exposes port 80"),
+        "the card does not say the image exposes port 80"
+    );
+    trace.say(format!(
+        "the draft names the staged image {staged}, held in the charter's registry under the sample's digest, and carries what the inspection read: port 80, serve.ready /healthz from the health check, keep.files [/data] from the volume"
+    ));
+
+    let accepted = command_tenir(&[
+        "accept",
+        &format!("{TEAM}/{AGENT}"),
+        "--local",
+        local,
+        "--as",
+        "alice",
+    ])?;
+    trace.say(format!(
+        "alice: tenir accept {TEAM}/{AGENT}: {}",
+        accepted.trim()
+    ));
+    let after = keeper.host.change(&change).await?;
+    ensure!(
+        after.state == tenir_githost::State::Merged,
+        "alice's acceptance did not merge #{}: {:?}",
+        change.number,
+        after.gate
+    );
+    crate::record::publish(keeper.host.repository(), cluster)?;
+    Ok(staged)
 }
 
 /// The kind registry's address on the cluster's Docker network: what a pod
@@ -1385,7 +2182,15 @@ async fn actors(
 /// The template the driver created, read back from Agent Substrate whole,
 /// and compared with the one the agent's file holds as the driver compares
 /// them. Gives the template's name.
-async fn template_read_back(cluster: &Cluster, api: &Api, trace: &Trace) -> anyhow::Result<String> {
+/// `staged` is the image Tenir staged and the draft names: the image of
+/// the template's container, as Substrate holds it, is that image by its
+/// digest.
+async fn template_read_back(
+    cluster: &Cluster,
+    api: &Api,
+    trace: &Trace,
+    staged: &str,
+) -> anyhow::Result<String> {
     let text = cluster.kubectl(&[
         "-n",
         RUNS,
@@ -1425,15 +2230,37 @@ async fn template_read_back(cluster: &Cluster, api: &Api, trace: &Trace) -> anyh
         ),
     );
     trace.say(format!(
-        "S22: Substrate holds the template {} whole (kept), and the driver's comparison with what it sent finds {}",
+        "Substrate holds the template {} whole (kept), and the driver's comparison with what it sent finds {}",
         sent.name,
         differs.as_deref().unwrap_or("no difference")
     ));
     ensure!(
         differs.is_none(),
-        "S22: Substrate holds another template than the driver sent: {differs:?}"
+        "Substrate holds another template than the driver sent: {differs:?}"
     );
-    ensure!(all.len() == 1, "S22: growth has {} templates", all.len());
+    ensure!(all.len() == 1, "Growth has {} templates", all.len());
+    // The actor's own image: not only the placement's, which a template
+    // that named another image would leave as it is.
+    let images: Vec<&str> = held.containers.iter().map(|c| c.image.as_str()).collect();
+    let by_digest = |image: &str| {
+        image.split_once('@').map(|(name, digest)| {
+            let repository = match name.rsplit_once(':') {
+                Some((repository, tag)) if !tag.contains('/') => repository,
+                _ => name,
+            };
+            (repository.to_owned(), digest.to_owned())
+        })
+    };
+    trace.say(format!(
+        "The template's container runs {}, the staged image is {staged}",
+        images.join(", ")
+    ));
+    ensure!(
+        images.len() == 1
+            && by_digest(images[0]).is_some()
+            && by_digest(images[0]) == by_digest(staged),
+        "The template Substrate holds runs {images:?}, not the staged image {staged} by its digest"
+    );
     Ok(sent.name.clone())
 }
 
@@ -1464,16 +2291,13 @@ async fn still_usable(
         .filter_map(|t| t.metadata.as_ref().map(|m| m.name.clone()))
         .collect();
     trace.say(format!(
-        "S22, two passes of the driver later: VersionUnusable Events {unusable:?}, templates of {TEAM} {all:?}"
+        "two passes of the driver later: VersionUnusable Events {unusable:?}, templates of {TEAM} {all:?}"
     ));
     ensure!(
         unusable.is_empty(),
-        "S22: the driver calls the version unusable: {unusable:?}"
+        "the driver calls the version unusable: {unusable:?}"
     );
-    ensure!(
-        all == [template],
-        "S22: the templates of {TEAM} are {all:?}"
-    );
+    ensure!(all == [template], "the templates of {TEAM} are {all:?}");
     Ok(())
 }
 
@@ -1744,7 +2568,7 @@ fn network_policies(
     // The driver's policy selects its pods and admits pods of tenir-door
     // alone, on 9001 (crates/tenir-packs/src/render/session_driver.rs), so
     // a pod of the driver's own namespace is admitted on neither port
-    // (design 19.6: a network policy keeps other pods off 8080).
+    // (a network policy keeps other pods off 8080).
     let inside = match probe_pod(cluster, RUNS, client) {
         Ok(pod) => {
             let line = format!(
@@ -1898,4 +2722,76 @@ fn pull_secret(cluster: &Cluster, trace: &Trace, checks: &[String]) -> anyhow::R
         trace.say(format!("B6: {line}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The check before the build finds this checkout's image by its
+    /// repository, whatever tag or digest a pod names it by, and not the
+    /// release's tag, which lies in another repository; a registry's port is
+    /// no tag.
+    #[test]
+    fn an_image_s_repository_drops_its_tag_and_digest_but_not_a_port() {
+        let built = "localhost:5001/tenir/tenir@sha256:7b97c618e73110e197c929fde276f715b3be027ccbd27f27dcb32c1bbfd89aed";
+        assert_eq!(image_repository(built), "localhost:5001/tenir/tenir");
+        assert_eq!(
+            image_repository("localhost:5001/tenir/tenir:suite"),
+            "localhost:5001/tenir/tenir"
+        );
+        assert_eq!(
+            image_repository("localhost:5001/tenir/tenir:suite@sha256:7b97"),
+            "localhost:5001/tenir/tenir"
+        );
+        assert_eq!(
+            image_repository("localhost:5001/tenir/tenir"),
+            "localhost:5001/tenir/tenir"
+        );
+        assert_eq!(
+            image_repository("ghcr.io/tenir-dev/tenir:0.8.2"),
+            "ghcr.io/tenir-dev/tenir"
+        );
+        assert_ne!(
+            image_repository("ghcr.io/tenir-dev/tenir:0.8.2"),
+            image_repository(built)
+        );
+    }
+
+    /// alice's declaration, as `tenir declare --agent` writes it with what she
+    /// adds, reads as a declared agent, and the fixture's charter names the
+    /// registry line the scenario points at the cluster's address.
+    #[test]
+    fn alice_s_declaration_reads_and_the_charter_names_its_registry() {
+        let files = common::agent_first_files().unwrap();
+        let declared = files.get(DECLARED).cloned().flatten().unwrap();
+        let callers: Vec<tenir_record::agent::Caller> = DECLARED_CALLERS
+            .iter()
+            .map(|c| tenir_record::agent::Caller::parse(c).unwrap())
+            .collect();
+        let change = tenir_api::actions::agent_declaration(
+            "localhost:5001/tenir/samples/notes:suite",
+            &tenir_record::Name::new(TEAM).unwrap(),
+            &tenir_record::Name::new(AGENT).unwrap(),
+            &callers,
+        )
+        .unwrap();
+        let path = format!("workloads/{TEAM}/{AGENT}/workload.yaml");
+        let mut text = String::from_utf8(change.files[&path].clone().unwrap()).unwrap();
+        text.push_str(std::str::from_utf8(&declared).unwrap());
+        let workload: tenir_record::workload::Workload =
+            tenir_record::parse::from_yaml(&text).unwrap();
+        assert!(workload.is_agent());
+        assert_eq!(
+            workload.completeness(0),
+            tenir_record::workload::Completeness::Declared
+        );
+        assert!(workload.kept_files().is_empty());
+        assert!(workload.serve.unwrap().ready.is_none());
+        let charter = String::from_utf8(files["charter/lab.yaml"].clone().unwrap()).unwrap();
+        assert!(
+            charter.contains(&format!("  wraps: {}/tenir\n", crate::images::registry())),
+            "{charter}"
+        );
+    }
 }

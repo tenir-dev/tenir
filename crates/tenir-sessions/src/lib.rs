@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The session driver's core (spec sections 5 to 7): what a team's driver
+//! The session driver's core: what a team's driver
 //! does in Agent Substrate for the agents that serve one actor per session
 //! or tenant.
 //!
@@ -31,13 +31,12 @@
 //!
 //! The rest of the driver joins this core without changing it:
 //!
-//! - **Lifecycle**: idle suspension, saves, draining workers, reverts after
-//!   crashes, expiry, the idle delete of candidate sessions and moving
-//!   sessions to a new version, timed on a clock the tests set. They call
-//!   [`Driver::suspend`], [`Driver::revert`], [`Driver::move_to`],
-//!   [`Driver::candidate_sessions`] and [`Driver::delete_candidate`], and
-//!   read the requests in flight that the door's server counts
-//!   ([`door::Door::in_flight`], [`door::Door::quiet_since`]).
+//! - **Lifecycle**: idle suspends, saves, expiry, the idle delete of
+//!   candidate sessions, the end of a session at its caller's request and
+//!   room under `atOnce` are the door's server's ([`door::Door::sweep`]),
+//!   timed from the requests in flight it counts. Not built yet:
+//!   draining workers, reverts after crashes ([`Driver::revert`]) and moving
+//!   sessions to a new version ([`Driver::move_to`]).
 
 pub mod ask;
 pub mod caller;
@@ -61,8 +60,9 @@ pub use caller::{
 };
 pub use config::{AgentSource, ConfigMaps, Found, Loaded, Refused};
 pub use driver::{
-    CandidateSession, Deleted, Driver, EgressOutcome, Made, Opened, Reach, ReachOutcome, RevertFor,
-    Reverted, SessionNews, SuspendFor, Suspended, TemplateOutcome, Unusable, Warning, Whole,
+    CANDIDATE_IDLE, CandidateSession, Deleted, Driver, EgressOutcome, EndFor, Ended, Made, Opened,
+    Reach, ReachOutcome, RevertFor, Reverted, Seen, SessionNews, SuspendFor, Suspended,
+    TemplateOutcome, Unusable, Warning, Whole,
 };
 pub use error::Error;
 pub use events::{Events, KubeEvents};

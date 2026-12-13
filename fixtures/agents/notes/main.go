@@ -18,6 +18,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -422,8 +423,16 @@ func (s *store) handler() http.Handler {
 }
 
 // healthcheck is the image's HEALTHCHECK: the image has no shell and no
-// curl. It asks the ready path, which the image's command names.
+// curl. It asks the ready path, which the image's command names as a path or
+// as an address on this machine, such as http://localhost/healthz, whose path
+// it takes: the agent listens on port.
 func healthcheck(port, path string) int {
+	if u, err := url.Parse(path); err == nil && u.Scheme != "" {
+		path = u.EscapedPath()
+		if path == "" {
+			path = "/"
+		}
+	}
 	c := http.Client{Timeout: 3 * time.Second}
 	resp, err := c.Get("http://127.0.0.1:" + port + path)
 	if err != nil {

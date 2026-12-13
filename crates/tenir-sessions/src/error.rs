@@ -43,7 +43,7 @@ pub enum Error {
     #[error("session {actor} is {state}: it moves to another version only while it is suspended")]
     NotSuspended { actor: String, state: String },
     /// Substrate repoints an actor only at a template with the same volumes
-    /// and the same volume mounts (C8).
+    /// and the same volume mounts.
     #[error(
         "session {actor} cannot move to {template}: its volumes or volume mounts differ from the ones it has, and a session moves only between versions that keep the same files"
     )]

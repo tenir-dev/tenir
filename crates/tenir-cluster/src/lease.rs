@@ -91,7 +91,7 @@ impl Writer {
     /// lease is fresh is `fresh`'s to say, from what was read: no clock is
     /// compared. A replica that judges by how long it has itself seen the
     /// lease unchanged, on its own monotonic clock, is safe from a holder
-    /// whose clock is off (design 19.9). `now` is written as the renewal's
+    /// whose clock is off. `now` is written as the renewal's
     /// time, which nobody compares.
     pub async fn take_lease_judged(
         &self,

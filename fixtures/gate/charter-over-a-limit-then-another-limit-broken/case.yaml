@@ -1,5 +1,5 @@
 # The same base, and ops change growth-openai to read its key from PORT as well: the host names are the base's old fault, the variable is a
-# new one. The gate refuses for the variable alone (digest-bot's entry holds one reason), and does not call the 257 host names new. (Row T21.)
+# new one. The gate refuses for the variable alone (digest-bot's entry holds one reason), and does not call the 257 host names new.
 base: agents-over-a-limit
 author: avery
 approvals: []

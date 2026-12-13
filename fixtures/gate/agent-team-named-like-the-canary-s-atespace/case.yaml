@@ -1,5 +1,5 @@
 # A team named default, Agent Substrate's own atespace, where the keeper's
-# canary task runs (register S46): its agent would make its session driver an
+# canary task runs: its agent would make its session driver an
 # editor of that atespace, and that driver would read the canary's actors as
 # its team's workload. The gate refuses the agent, with why.
 base: agents

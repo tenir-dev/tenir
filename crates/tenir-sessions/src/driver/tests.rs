@@ -47,7 +47,7 @@ pub(crate) fn control_config(uri: &str) -> Config {
 /// A driver of team `growth` that holds the lease.
 pub(crate) async fn rig() -> Rig {
     // The tests stand in for the router with `resume_actor`, which needs a
-    // worker with room (C10).
+    // worker with room.
     rig_on(|fake| fake.add_worker("w1", tenir_substrate::control::ate::WorkerState::Active)).await
 }
 
@@ -917,7 +917,7 @@ async fn a_template_substrate_refuses_costs_that_version_alone() {
     );
 }
 
-// ---- versions the driver cannot use (design 19.1) ----
+// ---- versions the driver cannot use ----
 
 /// `notes`'s text with `change` made to the JSON of its second template.
 fn with_second_template(f: &AgentFile, change: impl FnOnce(&mut serde_json::Value)) -> DriverFile {
@@ -1387,7 +1387,7 @@ async fn a_template_that_disagrees_with_its_version_s_settings_is_served_with_a_
     assert!(done.iter().all(|t| t.warnings.is_empty()), "{done:?}");
 }
 
-/// S21 b: the warning fires for every field that the template and its
+/// The warning fires for every field that the template and its
 /// version's entry both hold: the ready path and the CPU and memory limits
 /// too, not only the image and the kept directories.
 #[tokio::test]
@@ -1413,7 +1413,7 @@ async fn a_template_whose_limits_or_ready_path_disagree_with_its_settings_is_war
     assert_eq!(done[0].made, Ok(Made::Created));
 }
 
-/// S21 d: a template Substrate refused is not sent again on every pass:
+/// A template Substrate refused is not sent again on every pass:
 /// the same verdict, with no create, until its wait has passed; then it is
 /// asked again. Another content is asked at once. In real time, with a
 /// first wait of 300 ms.
@@ -1485,9 +1485,9 @@ fn candidate(name: &str) -> crate::testing::Asking {
 }
 
 #[tokio::test]
-async fn at_once_bounds_serving_and_candidate_sessions_together() {
+async fn sessions_max_bounds_serving_and_candidate_sessions_each_by_its_own_count() {
     let r = rig().await;
-    let agent = bounded(200, 2);
+    let agent = bounded(1, 200);
     let c = caller("support/nightly-triage");
     r.driver
         .open_session(&agent, &candidate("p").ask())
@@ -1505,14 +1505,13 @@ async fn at_once_bounds_serving_and_candidate_sessions_together() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&error, OpenError::AtOnce { agent, at_once: 2 } if agent == "notes"),
+            matches!(&error, OpenError::Full { agent, max: 1 } if agent == "notes"),
             "{error:?}"
         );
-        assert_eq!(error.answer(), crate::ask::Answer::AtOnce);
-        assert_eq!(error.answer().status(), 503);
+        assert_eq!(error.answer().status(), 429);
     }
     assert!(open_calls(&r.fake).is_empty(), "{:?}", r.fake.calls());
-    // A session that exists is found, though the agent runs all it may.
+    // A session that exists is found, though the agent has all it may.
     let found = r
         .driver
         .open_session(&agent, &session(&c, "a").ask())
@@ -1521,16 +1520,22 @@ async fn at_once_bounds_serving_and_candidate_sessions_together() {
     assert!(!found.created);
 }
 
+/// A new session starts suspended, so an open counts it towards
+/// `sessions.max` alone: `atOnce` bounds the sessions that run, which the
+/// door's server holds when a request would resume one.
 #[tokio::test]
-async fn where_sessions_max_and_at_once_both_refuse_sessions_max_is_the_answer() {
+async fn an_open_counts_nothing_towards_at_once() {
     let r = rig().await;
-    let agent = bounded(2, 2);
+    let agent = bounded(2, 1);
     let c = caller("support/nightly-triage");
     for name in ["a", "b"] {
-        r.driver
-            .open_session(&agent, &session(&c, name).ask())
-            .await
-            .unwrap();
+        assert!(
+            r.driver
+                .open_session(&agent, &session(&c, name).ask())
+                .await
+                .unwrap()
+                .created
+        );
     }
     let error = r
         .driver
@@ -1538,22 +1543,20 @@ async fn where_sessions_max_and_at_once_both_refuse_sessions_max_is_the_answer()
         .await
         .unwrap_err();
     assert!(matches!(error, OpenError::Full { max: 2, .. }), "{error:?}");
-    // A candidate session, which sessions.max does not bound, gets atOnce's.
-    let error = r
-        .driver
-        .open_session(&agent, &candidate("p").ask())
-        .await
-        .unwrap_err();
+    // Candidate sessions are counted apart.
     assert!(
-        matches!(error, OpenError::AtOnce { at_once: 2, .. }),
-        "{error:?}"
+        r.driver
+            .open_session(&agent, &candidate("p").ask())
+            .await
+            .unwrap()
+            .created
     );
 }
 
 #[tokio::test]
-async fn a_session_the_driver_deletes_makes_room_under_at_once() {
+async fn a_session_the_driver_deletes_frees_its_place_under_sessions_max() {
     let r = rig().await;
-    let agent = bounded(200, 2);
+    let agent = bounded(1, 200);
     let c = caller("support/nightly-triage");
     let a = r
         .driver
@@ -1613,7 +1616,7 @@ async fn a_session_the_driver_deletes_makes_room_under_at_once() {
 #[tokio::test]
 async fn a_pass_that_listed_before_an_open_does_not_free_its_place() {
     let r = rig().await;
-    let agent = bounded(200, 2);
+    let agent = bounded(2, 200);
     let c = caller("support/nightly-triage");
     r.driver
         .open_session(&agent, &session(&c, "a").ask())
@@ -1633,7 +1636,7 @@ async fn a_pass_that_listed_before_an_open_does_not_free_its_place() {
         .open_session(&agent, &session(&c, "c").ask())
         .await
         .unwrap_err();
-    assert!(matches!(error, OpenError::AtOnce { .. }), "{error:?}");
+    assert!(matches!(error, OpenError::Full { .. }), "{error:?}");
     // A pass that listed after it sets the same count.
     let stamp = r.driver.count_stamp();
     let now = r.driver.actors().await.unwrap();
@@ -1647,35 +1650,33 @@ async fn a_pass_that_listed_before_an_open_does_not_free_its_place() {
 }
 
 #[tokio::test]
-async fn a_new_leader_counts_at_once_from_what_substrate_holds() {
+async fn a_new_leader_counts_sessions_max_from_what_substrate_holds() {
     let r = rig().await;
-    let agent = bounded(200, 2);
+    let agent = bounded(2, 200);
     let c = caller("support/nightly-triage");
     let standby = driver_of(&r.control, &r.lease, "driver-b").await;
-    r.driver
-        .open_session(&agent, &session(&c, "a").ask())
-        .await
-        .unwrap();
-    r.driver
-        .open_session(&agent, &candidate("p").ask())
-        .await
-        .unwrap();
+    for name in ["a", "b"] {
+        r.driver
+            .open_session(&agent, &session(&c, name).ask())
+            .await
+            .unwrap();
+    }
     r.driver.leadership().give_back().await.unwrap();
     assert!(standby.leadership().renew().await.is_ok());
     r.fake.forget_calls();
     let error = standby
-        .open_session(&agent, &session(&c, "b").ask())
+        .open_session(&agent, &session(&c, "c").ask())
         .await
         .unwrap_err();
-    assert!(matches!(error, OpenError::AtOnce { .. }), "{error:?}");
+    assert!(matches!(error, OpenError::Full { .. }), "{error:?}");
     assert_eq!(r.fake.count("ListActors"), 1, "{:?}", r.fake.calls());
     assert!(open_calls(&r.fake).is_empty(), "{:?}", r.fake.calls());
 }
 
 #[tokio::test]
-async fn opens_that_race_for_the_last_places_under_at_once_make_only_those() {
+async fn opens_that_race_for_the_last_places_under_sessions_max_make_only_those() {
     let r = rig().await;
-    let agent = bounded(200, 3);
+    let agent = bounded(3, 200);
     let c = caller("support/nightly-triage");
     r.driver
         .open_session(&agent, &session(&c, "a").ask())
@@ -1690,9 +1691,9 @@ async fn opens_that_race_for_the_last_places_under_at_once_make_only_those() {
     r.fake.delay("CreateActor", Duration::from_millis(200));
     let asks = [
         session(&c, "x"),
-        candidate("p"),
         session(&c, "y"),
-        candidate("q"),
+        session(&c, "z"),
+        session(&c, "w"),
     ];
     let asked: Vec<_> = asks.iter().map(|a| a.ask()).collect();
     let opened =
@@ -1700,7 +1701,7 @@ async fn opens_that_race_for_the_last_places_under_at_once_make_only_those() {
     let made = opened.iter().filter(|o| o.is_ok()).count();
     let refused = opened
         .iter()
-        .filter(|o| matches!(o, Err(OpenError::AtOnce { at_once: 3, .. })))
+        .filter(|o| matches!(o, Err(OpenError::Full { max: 3, .. })))
         .count();
     assert_eq!((made, refused), (2, 2), "{opened:?}");
     assert_eq!(r.fake.count("CreateActor"), 2, "{:?}", r.fake.calls());
@@ -1708,7 +1709,7 @@ async fn opens_that_race_for_the_last_places_under_at_once_make_only_those() {
     assert_eq!(standby.sessions(&agent.agent).await.unwrap().len(), 3);
 }
 
-/// S46 a: with the count known and full, a new session is refused after the
+/// With the count known and full, a new session is refused after the
 /// one `GetActor` that finds no actor, by [`Driver::find_session`] and by
 /// [`Driver::open_session`] alike, and neither takes the agent's lock: the
 /// test holds it. A session whose actor is there but not whole is no new
@@ -1716,7 +1717,7 @@ async fn opens_that_race_for_the_last_places_under_at_once_make_only_those() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_agent_refuses_a_new_session_before_its_lock_and_still_mends_a_half_made_one() {
     let r = rig().await;
-    let agent = bounded(200, 1);
+    let agent = bounded(1, 200);
     let c = caller("support/nightly-triage");
     // "a", half made: its actor, without a policy.
     r.fake
@@ -1727,7 +1728,7 @@ async fn a_full_agent_refuses_a_new_session_before_its_lock_and_still_mends_a_ha
         .await
         .unwrap_err();
     assert_eq!(r.fake.actors(TEAM).len(), 1);
-    // A pass sets the count: one session, the agent's atOnce.
+    // A pass sets the count: one session, the agent's sessions.max.
     let stamp = r.driver.count_stamp();
     let actors = r.driver.actors().await.unwrap();
     r.driver.recount(stamp, &actors);
@@ -1735,10 +1736,7 @@ async fn a_full_agent_refuses_a_new_session_before_its_lock_and_still_mends_a_ha
     let held = r.driver.hold_lock(&agent.agent).await;
     let b = session(&c, "b");
     let found = r.driver.find_session(&agent, &b.ask()).await.unwrap_err();
-    assert!(
-        matches!(found, OpenError::AtOnce { at_once: 1, .. }),
-        "{found:?}"
-    );
+    assert!(matches!(found, OpenError::Full { max: 1, .. }), "{found:?}");
     let opened = tokio::time::timeout(
         Duration::from_secs(5),
         r.driver.open_session(&agent, &b.ask()),
@@ -1747,7 +1745,7 @@ async fn a_full_agent_refuses_a_new_session_before_its_lock_and_still_mends_a_ha
     .expect("the open waited on the agent's lock")
     .unwrap_err();
     assert!(
-        matches!(opened, OpenError::AtOnce { at_once: 1, .. }),
+        matches!(opened, OpenError::Full { max: 1, .. }),
         "{opened:?}"
     );
     assert_eq!(
@@ -1778,7 +1776,7 @@ async fn a_full_agent_refuses_a_new_session_before_its_lock_and_still_mends_a_ha
     assert_eq!(r.fake.count("CreateActor"), 0);
 }
 
-/// S46 a: a counted delete under way stops the early check. The agent is
+/// A counted delete under way stops the early check. The agent is
 /// full; a delete of one of its sessions holds the agent's lock, its
 /// `DeleteActor` in flight; an open of a new name made meanwhile is not
 /// refused from the full count in memory: it waits for the lock, and is made
@@ -1786,10 +1784,9 @@ async fn a_full_agent_refuses_a_new_session_before_its_lock_and_still_mends_a_ha
 #[tokio::test]
 async fn a_new_session_asked_for_during_a_delete_is_made_once_the_delete_ends() {
     let r = rig().await;
-    let agent = bounded(200, 2);
-    let c = caller("support/nightly-triage");
+    let agent = bounded(2, 200);
     r.driver
-        .open_session(&agent, &session(&c, "a").ask())
+        .open_session(&agent, &candidate("a").ask())
         .await
         .unwrap();
     let p = r
@@ -1799,7 +1796,7 @@ async fn a_new_session_asked_for_during_a_delete_is_made_once_the_delete_ends() 
         .unwrap();
     r.fake.forget_calls();
     r.fake.delay("DeleteActor", Duration::from_millis(300));
-    let b = session(&c, "b");
+    let b = candidate("b");
     let (deleted, opened) =
         tokio::join!(r.driver.delete_candidate(&agent, p.actor.name()), async {
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -1827,14 +1824,14 @@ async fn a_new_session_asked_for_during_a_delete_is_made_once_the_delete_ends() 
     );
 }
 
-/// S46 a: a count of an earlier term refuses nothing early. The agent is
+/// A count of an earlier term refuses nothing early. The agent is
 /// full in one term; the lease goes to the other replica, which deletes the
 /// session, and comes back: in its new term this replica reads the count
 /// again, under the lock, and makes the new session.
 #[tokio::test]
 async fn a_full_count_of_an_earlier_term_refuses_nothing_in_the_next() {
     let r = rig().await;
-    let agent = bounded(200, 1);
+    let agent = bounded(1, 200);
     let c = caller("support/nightly-triage");
     let a = r
         .driver
@@ -1846,10 +1843,7 @@ async fn a_full_count_of_an_earlier_term_refuses_nothing_in_the_next() {
         .open_session(&agent, &session(&c, "b").ask())
         .await
         .unwrap_err();
-    assert!(
-        matches!(error, OpenError::AtOnce { at_once: 1, .. }),
-        "{error:?}"
-    );
+    assert!(matches!(error, OpenError::Full { max: 1, .. }), "{error:?}");
     let term = r.driver.leadership().term();
     let standby = driver_of(&r.control, &r.lease, "driver-b").await;
     r.driver.leadership().give_back().await.unwrap();

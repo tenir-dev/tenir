@@ -97,6 +97,9 @@ pub struct LocalHost {
     /// What the host says of who brought a commit, in place of what it
     /// knows.
     said: Mutex<BTreeMap<String, Option<Brought>>>,
+    /// The pull requests whose comments the host refuses, as a host that
+    /// fails would.
+    refuses: Mutex<std::collections::BTreeSet<u64>>,
 }
 
 /// A pull request as the gate sees it now.
@@ -155,6 +158,7 @@ impl LocalHost {
             lock: Mutex::new(()),
             on_runs: false,
             said: Mutex::new(BTreeMap::new()),
+            refuses: Mutex::new(std::collections::BTreeSet::new()),
         })
     }
 
@@ -183,6 +187,16 @@ impl LocalHost {
             .lock()
             .expect("what is said")
             .insert(revision.to_owned(), brought);
+    }
+
+    /// Refuses every comment on `change` from now on, or takes them again.
+    pub fn refuse_comments(&self, change: &ChangeRef, refuse: bool) {
+        let mut refuses = self.refuses.lock().expect("the refusals");
+        if refuse {
+            refuses.insert(change.number);
+        } else {
+            refuses.remove(&change.number);
+        }
     }
 
     /// Says again what it knows of who brought `revision`.
@@ -628,6 +642,24 @@ impl GitHost for LocalHost {
     }
 
     async fn comment(&self, change: &ChangeRef, body: &str) -> Result<(), Error> {
+        if self
+            .refuses
+            .lock()
+            .expect("the refusals")
+            .contains(&change.number)
+        {
+            return Err(Error::Host(format!(
+                "pull request #{} takes no comment now",
+                change.number
+            )));
+        }
+        // As GitHub does.
+        if body.chars().count() > crate::COMMENT_CHARS_MAX {
+            return Err(Error::Host(format!(
+                "the comment is longer than {} characters",
+                crate::COMMENT_CHARS_MAX
+            )));
+        }
         let _held = self.lock.lock().expect("the lock");
         let mut pull = self.load(change.number)?;
         pull.comments.push(Comment {

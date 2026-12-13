@@ -2,11 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The driver opens, finds and changes sessions safely: the rules of who may
-//! ask (S9, N8), candidate sessions (S15), the cap as one step (S4), no actor
-//! left behind (S1), the reach of every session (S6, S16), a refused move
-//! (S8), and what the stand-in shows of Substrate's states (S25). Against the
-//! stand-in, which follows the cluster checks; no test may leave a refusal it
-//! counts behind.
+//! ask, candidate sessions, the cap as one step, no actor left behind, the
+//! reach of every session, a refused move, and what the stand-in shows of
+//! Substrate's states. Against the stand-in, which follows what was seen on
+//! real clusters; no test may leave a refusal it counts behind.
 
 use std::time::Duration;
 
@@ -44,7 +43,7 @@ fn state(r: &Rig, actor: &str) -> ate::ActorState {
     r.fake.actor(TEAM, actor).unwrap().state()
 }
 
-// ---- S9, N8: who is asking ----
+// ---- Who is asking ----
 
 #[tokio::test]
 async fn a_caller_the_agent_does_not_list_is_refused_without_a_call() {
@@ -245,7 +244,7 @@ async fn a_task_s_runs_share_a_session_and_its_proofs_never_reach_it() {
     assert!(!again.created);
     assert_eq!(again.actor.name(), real.actor.name());
     // A scenario run of the task is admitted as the task, and the same
-    // session name gives it an actor of its own (design 19.3): it cannot read
+    // session name gives it an actor of its own: it cannot read
     // or change what real runs keep.
     let scenario_run = open(
         &r,
@@ -363,7 +362,7 @@ async fn a_proof_names_a_tenant_of_its_own_kind_and_never_a_serving_one() {
     assert_ne!(own.actor.name(), proof_own.actor.name());
 }
 
-// ---- S15: candidate sessions ----
+// ---- Candidate sessions ----
 
 #[tokio::test]
 async fn a_candidate_session_opens_on_the_version_its_route_names() {
@@ -418,20 +417,24 @@ async fn a_candidate_version_that_cannot_be_used_opens_nothing() {
 }
 
 #[tokio::test]
-async fn candidate_sessions_do_not_count_towards_the_cap() {
+async fn candidate_sessions_do_not_count_towards_the_cap_and_have_one_of_their_own() {
     let r = rig().await;
-    let agent = file_with_max(1);
+    let agent = file_with_max(2);
     open(&r, &agent, &session(&nightly(), "a")).await.unwrap();
-    for name in ["s1", "s2", "s3"] {
+    for name in ["s1", "s2"] {
         open(&r, &agent, &session(&scenario(), name).on("v2"))
             .await
             .unwrap();
     }
-    let error = open(&r, &agent, &session(&nightly(), "b"))
-        .await
-        .unwrap_err();
-    assert!(matches!(error, OpenError::Full { max: 1, .. }), "{error:?}");
-    assert_eq!(error.answer().status(), 429);
+    open(&r, &agent, &session(&nightly(), "b")).await.unwrap();
+    for asking in [
+        session(&nightly(), "c"),
+        session(&scenario(), "s3").on("v2"),
+    ] {
+        let error = open(&r, &agent, &asking).await.unwrap_err();
+        assert!(matches!(error, OpenError::Full { max: 2, .. }), "{error:?}");
+        assert_eq!(error.answer().status(), 429);
+    }
     assert_eq!(r.fake.actors(TEAM).len(), 4);
 }
 
@@ -442,7 +445,7 @@ fn file_with_max(max: u32) -> DriverFile {
         "v1",
         max,
     );
-    // These tests are about `sessions.max` and a pass, not `atOnce` (S44):
+    // These tests are about `sessions.max` and a pass, not `atOnce`:
     // it is never the lower bound here.
     f.settings.at_once = f.settings.at_once.max(max);
     read(&f)
@@ -661,7 +664,7 @@ async fn a_suspend_of_a_suspended_session_asks_nothing() {
     assert_eq!(r.fake.count("SuspendActor"), 0);
 }
 
-// ---- S4: the cap is one step ----
+// ---- The cap is one step ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_opens_do_not_go_over_the_cap() {
@@ -743,8 +746,8 @@ async fn a_new_session_is_counted_in_memory_and_the_list_is_the_truth_after_a_le
     r.driver.recount(stamp, &actors);
     open(&r, &agent, &session(&nightly(), "c")).await.unwrap();
     assert_eq!(held(&r), Some(2));
-    // A pass whose list is older than a change does not correct the counts
-    // (review finding 2): the pass stamps and lists two sessions, then the
+    // A pass whose list is older than a change does not correct the counts:
+    // the pass stamps and lists two sessions, then the
     // driver deletes one, then the pass hands in its list. Without the
     // guard the count would go back to 2, and "d" be refused.
     let stamp = r.driver.count_stamp();
@@ -783,7 +786,7 @@ fn held(r: &Rig) -> Option<usize> {
     r.driver.counts().held.get("notes").map(|h| h.serving)
 }
 
-/// S32 (review finding 1): a delete that races a pass. The pass stamps, the
+/// A delete that races a pass. The pass stamps, the
 /// delete lands in Substrate, the pass lists (without the actor) and hands
 /// in its list, and only then does the delete finish its read-back. The
 /// count ends at the truth, not one below it, and the cap holds. The same
@@ -829,7 +832,7 @@ async fn a_delete_that_races_a_pass_leaves_the_count_true() {
     }
 }
 
-/// S35 a: an open whose future is dropped between the start of its counted
+/// An open whose future is dropped between the start of its counted
 /// create and its end (the door's check times out and drops its handler)
 /// does not leave the change under way for good: the next pass corrects the
 /// agent's count. Here a session is deleted behind the driver's back while
@@ -884,7 +887,7 @@ async fn an_open_dropped_in_the_middle_of_its_create_leaves_the_count_correctabl
     assert!(matches!(error, OpenError::Full { max: 3, .. }), "{error:?}");
 }
 
-/// S33 c: a delete that Substrate has taken and still works on. The stand-in
+/// A delete that Substrate has taken and still works on. The stand-in
 /// is set to keep the actor `DELETING` (ASSUMED in its table): the delete
 /// says [`Deleted::Deleting`], forgets the agent's count so that the next
 /// open lists, and an open of that session waits until the actor is gone.
@@ -919,7 +922,7 @@ async fn a_delete_substrate_is_still_working_on_is_deleting() {
     assert_eq!(held(&r), Some(1));
 }
 
-/// S33 c: a delete that takes the actor and leaves its egress policy behind
+/// A delete that takes the actor and leaves its egress policy behind
 /// (the stand-in's setting, ASSUMED: the proto says the policy goes with
 /// the actor). The driver reads back, finds the policy, and deletes it by
 /// its own uid.
@@ -943,7 +946,7 @@ async fn a_policy_a_delete_leaves_behind_is_deleted_by_its_uid() {
     assert_eq!(opened.egress, EgressOutcome::Created);
 }
 
-// ---- S1: no actor left behind ----
+// ---- No actor left behind ----
 
 #[tokio::test]
 async fn a_policy_substrate_refuses_leaves_no_actor() {
@@ -1052,7 +1055,7 @@ async fn the_next_pass_repairs_a_half_made_session_or_removes_it() {
     assert!(r.fake.actors(TEAM).is_empty());
 }
 
-// ---- S6, S16: the reach of every session ----
+// ---- The reach of every session ----
 
 #[test]
 fn egress_rules_are_compared_as_sets() {
@@ -1133,7 +1136,7 @@ async fn a_changed_reach_reaches_every_session_in_one_pass_narrowed_or_widened()
             "{actor}"
         );
     }
-    // Substrate holds the rules in another order: nothing to rewrite (S6).
+    // Substrate holds the rules in another order: nothing to rewrite.
     let mut reversed = convert::egress_rules(&widened.egress);
     reversed.reverse();
     r.control
@@ -1163,7 +1166,7 @@ async fn a_pass_reads_the_policies_with_a_bounded_number_in_flight() {
     let agent = file_with_max(100);
     sessions_of(&r, &agent, 48).await;
     // 48 reads that each wait a second in the server, which counts how many
-    // are in it at once (S33 c: by counting, not by timing). The second is
+    // are in it at once (by counting, not by timing). The second is
     // real time (the stand-in's server is real, so tokio's clock cannot be
     // paused): wide enough that 16 arrive while the first waits, on a slow
     // runner too.
@@ -1245,7 +1248,7 @@ async fn a_pass_brings_the_reach_of_the_agent_s_sessions_alone() {
     );
 }
 
-// ---- S8: a refused move leaves nothing behind ----
+// ---- A refused move leaves nothing behind ----
 
 #[tokio::test]
 async fn a_move_to_a_version_that_keeps_other_files_creates_no_template() {
@@ -1268,7 +1271,7 @@ async fn a_move_to_a_version_that_keeps_other_files_creates_no_template() {
     assert!(open_calls(&r.fake).is_empty(), "{:?}", r.fake.calls());
 }
 
-// ---- S25: what the stand-in shows of Substrate's states ----
+// ---- What the stand-in shows of Substrate's states ----
 
 #[tokio::test]
 async fn a_revert_reads_the_session_first_and_never_reverts_what_is_suspended() {
@@ -1469,12 +1472,11 @@ async fn every_failure_says_its_answer() {
     assert_eq!(retiring.answer().status(), 404);
 }
 
-// ---- S14: the suspend's reason chooses how ----
+// ---- The suspend's reason chooses how ----
 
-/// S14: the choice of a synchronous suspend, by design section 7's table
-/// and 19.11, for each reason and each kind of agent: only an idle session
-/// of an agent that keeps no files is suspended asynchronously. Through the
-/// stand-in, as Substrate is asked.
+/// The choice of a synchronous suspend, for each reason and each kind of agent:
+/// only an idle session of an agent that keeps no files is suspended
+/// asynchronously. Through the stand-in, as Substrate is asked.
 #[tokio::test]
 async fn the_suspend_s_reason_chooses_how_for_each_kind_of_agent() {
     let r = rig().await;
@@ -1514,7 +1516,7 @@ async fn the_suspend_s_reason_chooses_how_for_each_kind_of_agent() {
     }
 }
 
-/// S14: a session on a worker that is `DRAINING` is suspended
+/// A session on a worker that is `DRAINING` is suspended
 /// synchronously though its agent keeps no files, and its snapshot is in
 /// storage when the suspend returns.
 #[tokio::test]
@@ -1532,13 +1534,13 @@ async fn a_session_on_a_draining_worker_is_suspended_synchronously_without_kept_
     assert_eq!(r.fake.suspend_modes(), [ate::DurabilityMode::Synchronous]);
 }
 
-// ---- S28: `503 … connection termination` is no proof of a dead process ----
+// ---- `503 … connection termination` is no proof of a dead process ----
 
-/// S28: a revert for `503 … connection termination` reverts a running
-/// session whose process exited (C4), when the driver is not suspending
+/// A revert for `503 … connection termination` reverts a running
+/// session whose process exited, when the driver is not suspending
 /// it; while a suspend of it is under way, and for the quiet time after,
-/// it reverts nothing, since a request the suspend cut gets the same answer
-/// (C5). A crash Substrate reports is reverted whatever the driver does.
+/// it reverts nothing, since a request the suspend cut gets the same answer.
+/// A crash Substrate reports is reverted whatever the driver does.
 /// In real time, with a quiet time of 300 ms.
 #[tokio::test]
 async fn no_revert_for_a_connection_termination_while_the_driver_suspends_or_just_has() {
@@ -1610,7 +1612,7 @@ async fn no_revert_for_a_connection_termination_while_the_driver_suspends_or_jus
     assert!(matches!(done, Reverted::Done(_)), "{done:?}");
 }
 
-/// S28: a replica that has just started to act takes no
+/// A replica that has just started to act takes no
 /// `503 … connection termination` as a dead process for the quiet time:
 /// the other replica may have been suspending the session before the
 /// handover.
@@ -1631,7 +1633,7 @@ async fn a_replica_that_just_took_the_lease_reverts_nothing_on_a_connection_term
     assert_eq!(r.fake.count("RevertActor"), 0);
 }
 
-/// S28: Substrate reported a memory kill 2.9 s late (C4). A revert for a
+/// Substrate was seen to report a memory kill 2.9 s late on a cluster. A revert for a
 /// crash of a session Substrate still reads `RUNNING` reverts nothing and
 /// leaves it for a later pass; once the crash is reported, it reverts.
 #[tokio::test]
@@ -1663,7 +1665,7 @@ async fn a_crash_reported_late_is_reverted_once_substrate_reports_it() {
     assert_eq!(r.fake.count("RevertActor"), 1);
 }
 
-/// S28: a resume that fails took 31 s and ten 503s on a cluster (C1), the
+/// A resume that fails took 31 s and ten 503s on a cluster, the
 /// session `RESUMING` meanwhile. A revert asked then, for a crash or for a
 /// connection termination, reverts nothing and is no failure: a later pass
 /// looks again, and finds it `CRASHED` once the resume has failed.
@@ -1694,9 +1696,9 @@ async fn a_revert_during_a_slow_failed_resume_waits_for_a_later_pass() {
     assert!(matches!(done, Reverted::Done(_)), "{done:?}");
 }
 
-// ---- S18: the Events of what the driver does ----
+// ---- The Events of what the driver does ----
 
-/// S18: what the driver does is written as Events on the agent's
+/// What the driver does is written as Events on the agent's
 /// ConfigMap: a session refused for the cap, a synchronous suspend that
 /// saved (an asynchronous one is no save), a crash a suspend found, a
 /// revert with Substrate's crash message, and a session removed. A failed
