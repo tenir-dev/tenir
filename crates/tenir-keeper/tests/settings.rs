@@ -3147,6 +3147,8 @@ async fn a_pool_change_waits_for_a_team_whose_driver_does_not_lead_and_says_whic
                     "growth since ",
                     "90 s ago",
                     "does not start until every team's driver does",
+                    "Nothing of the change has begun and nothing is paused",
+                    "A release of Tenir and a workload's coming-off still move meanwhile.",
                 ] {
                     assert!(why.contains(words), "{words:?} in {why}");
                 }
@@ -3384,9 +3386,9 @@ async fn an_overdue_wait_for_the_drivers_tells_ops_once_and_rolls_nothing() {
                 assert!(late, "{why}");
                 for words in [
                     "This has lasted over 0m: ops were told at ",
-                    "Nothing restarts the workers until every team's driver leads, whatever time passes",
-                    "bring each team's driver back",
-                    "A release of Tenir that mends the driver still moves meanwhile.",
+                    "Nothing of the change has begun and nothing is paused: it waits until every team's driver leads, whatever time passes",
+                    "A release of Tenir and a workload's coming-off still move meanwhile.",
+                    "An agent cannot be taken off yet, so for a team whose driver cannot be brought back the way out is to mend the driver",
                 ] {
                     assert!(why.contains(words), "{words:?} in {why}");
                 }
@@ -3402,7 +3404,7 @@ async fn an_overdue_wait_for_the_drivers_tells_ops_once_and_rolls_nothing() {
         "The change of tenir-workers's settings has waited since ",
         "for the session driver of growth to lead (growth since ",
         "0 of 2 replicas ready",
-        "bring each team's driver back",
+        "the way out is to mend the driver",
         "https://github.com/acme/record/tree/main/platform/lab",
     ] {
         assert!(body.contains(words), "{words:?} in {body}");
@@ -3889,12 +3891,198 @@ async fn a_driver_lost_after_the_pause_holds_the_roll_and_says_the_schedules_are
             && why.contains("for this upgrade: they go on once the move is done."),
         "{why}"
     );
+    for words in [
+        "This change is under way, so nothing else of the platform moves while it waits, neither a release of Tenir nor a workload's coming-off.",
+        "If they do not lead within 60m, the step fails, and a decision asks ops, who can have the change undone.",
+    ] {
+        assert!(why.contains(words), "{words:?} in {why}");
+    }
     checks.driver_leads("growth");
     tick_until(
         &keeper,
         |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the worker-pools step")),
     )
     .await;
+}
+
+/// A driver lost after a pool change paused the schedules, and not back
+/// within its time: the pause step fails as one whose wait for the runs
+/// fails, with the drivers' check as its reason, and a decision asks ops.
+/// Its undo lifts the pause, so the schedules go on, and nothing of the
+/// pool was rolled.
+#[tokio::test]
+async fn a_driver_lost_after_the_pause_past_its_time_fails_the_step_and_the_undo_resumes_the_schedules()
+ {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let mut keeper = keeper_with(
+        &dir,
+        &with_a_placed_agent(record(all, false, built_for_all)),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    keeper.drivers_within = std::time::Duration::ZERO;
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    tick_until(&keeper, |s| matches!(s, Status::Merged { .. })).await;
+    assert!(head(&keeper).await.platforms[&lab()].paused());
+    checks.driver_down(
+        "growth",
+        "Deployment tenir-runs-growth/session-driver has 0 of 2 replicas ready",
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step failed its checks"
+    );
+    let undo = titled(
+        &keeper,
+        "Change tenir-workers's settings: the pause step failed its checks",
+    )
+    .await;
+    let said = body(&dir, &undo);
+    for words in [
+        "session-drivers: the session driver of growth has not led since ",
+        "0 of 2 replicas ready",
+        "An agent cannot be taken off yet: mend the driver, or have the change undone",
+        "This pull request lifts the pause",
+    ] {
+        assert!(said.contains(words), "{words:?} in {said}");
+    }
+    tick_until(&keeper, |s| matches!(s, Status::HeldBack { .. })).await;
+    let record = head(&keeper).await;
+    let platform = &record.platforms[&lab()];
+    assert!(!platform.paused(), "the schedules go on");
+    assert_eq!(
+        platform.component("tenir-workers").unwrap().parameters["preStopSeconds"],
+        Parameter::Text("10".into()),
+        "nothing of the pool rolled"
+    );
+    assert_eq!(pool_entry(&record).outcome, Some(Outcome::Undone));
+    let decision = record
+        .decisions
+        .values()
+        .find(|d| d.is_open() && d.cause.starts_with("check/tenir-workers/"))
+        .expect("ops' decision");
+    assert!(
+        decision.question.contains("session-drivers: the session driver of growth"),
+        "{}",
+        decision.question
+    );
+    assert!(
+        !open(&keeper)
+            .await
+            .iter()
+            .any(|c| c.title.ends_with("the pool step")),
+        "nothing of the pool opened"
+    );
+}
+
+/// A driver lost after Agent Substrate's pause, and not back within its
+/// time: the pause step fails with the drivers' check as its reason, and a
+/// decision asks ops. Nothing rolls by itself.
+#[tokio::test]
+async fn a_driver_lost_after_agent_substrate_s_pause_past_its_time_fails_the_step_and_asks_ops() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let mut keeper = keeper_with(
+        &dir,
+        &built_before(&["agent-substrate", "tenir-workers"]),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    keeper.drivers_within = std::time::Duration::ZERO;
+    tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the pause step")),
+    )
+    .await;
+    tick_until(&keeper, |s| matches!(s, Status::Merged { .. })).await;
+    checks.driver_down(
+        "growth",
+        "Deployment tenir-runs-growth/session-driver has 0 of 2 replicas ready",
+    );
+    let (opened, _) = tick_until(&keeper, |s| matches!(s, Status::Opened { .. })).await;
+    assert_eq!(opened.len(), 1, "{opened:#?}");
+    assert!(
+        opened[0].ends_with("the pause step failed its checks"),
+        "{opened:#?}"
+    );
+    tick_until(&keeper, |s| matches!(s, Status::HeldBack { .. })).await;
+    let record = head(&keeper).await;
+    let decision = record
+        .decisions
+        .values()
+        .find(|d| d.is_open() && d.cause.starts_with("check/agent-substrate/"))
+        .expect("ops' decision");
+    assert!(
+        decision.question.contains("session-drivers: the session driver of growth"),
+        "{}",
+        decision.question
+    );
+    assert!(
+        !open(&keeper)
+            .await
+            .iter()
+            .any(|c| c.title.ends_with("the worker-pools step")),
+        "nothing rolled"
+    );
+}
+
+/// The roll's pull request open when a driver is lost, and the driver not
+/// back within its time: Tenir closes it, as one the record no longer leads
+/// to, and the step before it fails with the drivers' check as its reason.
+#[tokio::test]
+async fn an_open_roll_whose_driver_is_lost_past_its_time_is_closed_and_its_step_fails() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let mut keeper = keeper_with(
+        &dir,
+        &built_before(&["agent-substrate", "tenir-workers"]),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    keeper.drivers_within = std::time::Duration::ZERO;
+    tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the worker-pools step")),
+    )
+    .await;
+    let roll = open(&keeper)
+        .await
+        .into_iter()
+        .find(|c| c.title.ends_with("the worker-pools step"))
+        .expect("the roll's pull request");
+    checks.driver_down(
+        "growth",
+        "Deployment tenir-runs-growth/session-driver has 0 of 2 replicas ready",
+    );
+    match keeper.tick().await {
+        Status::AwaitingDrivers { late, why, .. } => {
+            assert!(late, "{why}");
+            assert!(why.contains("so the step fails"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(open(&keeper).await.is_empty(), "closed, not merged");
+    let said = keeper.host.comments(&roll.change).await.unwrap();
+    assert!(
+        said.last()
+            .unwrap()
+            .body
+            .starts_with("Tenir closes this pull request without a merge: it restarts the worker pool's workers, and a team's session driver has not led for over 0m inside a change under way."),
+        "{said:#?}"
+    );
+    let (opened, _) = tick_until(&keeper, |s| matches!(s, Status::Opened { .. })).await;
+    assert_eq!(opened.len(), 1, "{opened:#?}");
+    assert!(
+        opened[0].ends_with("the pause step failed its checks"),
+        "{opened:#?}"
+    );
 }
 
 /// The worker pool's own upgrade restarts every worker: with a team's
