@@ -455,8 +455,8 @@ fn some_of(items: &[String]) -> String {
 /// The directories a draft keeps from an image's volumes, so that the file
 /// passes the record's check and the gate: of the directories that lie one
 /// inside the other, the outermost; of those that are the same directory
-/// written two ways, one; and at most [`KEPT_DIRS_MAX`], in the order the
-/// image lists them. With them, a sentence for each kind of volume left out
+/// written two ways, one; and at most [`KEPT_DIRS_MAX`], by name (the
+/// image's volumes come sorted by name). With them, a sentence for each kind of volume left out
 /// and why.
 pub fn kept_from_volumes(volumes: &[String]) -> (Vec<KeptDir>, Vec<String>) {
     let mut warnings = Vec::new();
@@ -519,7 +519,7 @@ pub fn kept_from_volumes(volumes: &[String]) -> (Vec<KeptDir>, Vec<String>) {
             .map(ToString::to_string)
             .collect();
         warnings.push(format!(
-            "The image declares {} directories a session could keep, and an agent keeps at most {KEPT_DIRS_MAX}: the draft keeps the first {KEPT_DIRS_MAX} and leaves out {}. Keep under keep.files those that hold what a session must find again.",
+            "The image declares {} directories a session could keep, and an agent keeps at most {KEPT_DIRS_MAX}: the draft keeps the first {KEPT_DIRS_MAX} by name and leaves out {}. Keep under keep.files those that hold what a session must find again.",
             KEPT_DIRS_MAX + over.len(),
             some_of(&over)
         ));

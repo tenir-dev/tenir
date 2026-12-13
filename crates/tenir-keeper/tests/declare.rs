@@ -928,8 +928,8 @@ async fn an_agent_s_image_with_thousands_of_volumes_gives_a_bounded_card() {
         .unwrap_or_else(|| panic!("no card: {said:#?}"));
     assert!(card.chars().count() < 16_000, "{} characters", card.len());
     for words in [
-        "The image lists 5000 volumes, and Tenir takes at most 64: it took the first 64.",
-        "The image lists 3000 exposed ports, and Tenir takes at most 64: it took the first 64.",
+        "The image lists 5000 volumes, and Tenir takes at most 64: it took the first 64 by name.",
+        "The image lists 3000 exposed ports, and Tenir takes at most 64: it took the first 64 by name.",
         "The image declares 64 directories a session could keep, and an agent keeps at most 31",
     ] {
         assert!(card.contains(words), "{words}\n{card}");

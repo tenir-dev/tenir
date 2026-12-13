@@ -56,7 +56,8 @@ pub struct Inspection {
     /// The ports the image exposes, as its config lists them: `80/tcp`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exposed_ports: Vec<String>,
-    /// The directories the image declares as volumes, in order.
+    /// The directories the image declares as volumes, by name: the image's
+    /// config holds them in a map.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<String>,
     /// Whether the image declares a health check, `NONE` aside.
@@ -103,7 +104,9 @@ fn long(value: &str) -> bool {
 
 /// `items` without those longer than [`VALUE_CHARS_MAX`], and at most `max`
 /// of the others, with a sentence in `cut` for each bound that cut.
-fn bound_list(items: &mut Vec<String>, max: usize, what: &str, cut: &mut Vec<String>) {
+/// `order` says in what order the first `max` are: "by name" for what the
+/// image's config holds in a map, empty for what it lists.
+fn bound_list(items: &mut Vec<String>, max: usize, what: &str, order: &str, cut: &mut Vec<String>) {
     let before = items.len();
     items.retain(|v| !long(v));
     if before > items.len() {
@@ -114,7 +117,7 @@ fn bound_list(items: &mut Vec<String>, max: usize, what: &str, cut: &mut Vec<Str
     }
     if items.len() > max {
         cut.push(format!(
-            "The image lists {} {what}, and Tenir takes at most {max}: it took the first {max}.",
+            "The image lists {} {what}, and Tenir takes at most {max}: it took the first {max}{order}.",
             items.len()
         ));
         items.truncate(max);
@@ -142,17 +145,25 @@ impl Inspection {
     #[must_use]
     pub fn bounded(mut self) -> Self {
         let mut cut = std::mem::take(&mut self.cut);
-        bound_list(&mut self.volumes, VOLUMES_TAKEN_MAX, "volumes", &mut cut);
+        bound_list(
+            &mut self.volumes,
+            VOLUMES_TAKEN_MAX,
+            "volumes",
+            " by name",
+            &mut cut,
+        );
         bound_list(
             &mut self.exposed_ports,
             PORTS_TAKEN_MAX,
             "exposed ports",
+            " by name",
             &mut cut,
         );
         bound_list(
             &mut self.env_names,
             ENV_NAMES_TAKEN_MAX,
             "environment variables",
+            "",
             &mut cut,
         );
         let before = self.labels.len();
