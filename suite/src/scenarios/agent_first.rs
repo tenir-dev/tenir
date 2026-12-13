@@ -2335,3 +2335,45 @@ fn pull_secret(cluster: &Cluster, trace: &Trace, checks: &[String]) -> anyhow::R
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// alice's declaration, as `tenir declare --agent` writes it with what she
+    /// adds, reads as a declared agent, and the fixture's charter names the
+    /// registry line the scenario points at the cluster's address.
+    #[test]
+    fn alice_s_declaration_reads_and_the_charter_names_its_registry() {
+        let files = common::agent_first_files().unwrap();
+        let declared = files.get(DECLARED).cloned().flatten().unwrap();
+        let callers: Vec<tenir_record::agent::Caller> = DECLARED_CALLERS
+            .iter()
+            .map(|c| tenir_record::agent::Caller::parse(c).unwrap())
+            .collect();
+        let change = tenir_api::actions::agent_declaration(
+            "localhost:5001/tenir/samples/notes:suite",
+            &tenir_record::Name::new(TEAM).unwrap(),
+            &tenir_record::Name::new(AGENT).unwrap(),
+            &callers,
+        )
+        .unwrap();
+        let path = format!("workloads/{TEAM}/{AGENT}/workload.yaml");
+        let mut text = String::from_utf8(change.files[&path].clone().unwrap()).unwrap();
+        text.push_str(std::str::from_utf8(&declared).unwrap());
+        let workload: tenir_record::workload::Workload =
+            tenir_record::parse::from_yaml(&text).unwrap();
+        assert!(workload.is_agent());
+        assert_eq!(
+            workload.completeness(0),
+            tenir_record::workload::Completeness::Declared
+        );
+        assert!(workload.kept_files().is_empty());
+        assert!(workload.serve.unwrap().ready.is_none());
+        let charter = String::from_utf8(files["charter/lab.yaml"].clone().unwrap()).unwrap();
+        assert!(
+            charter.contains(&format!("  wraps: {}/tenir\n", crate::images::registry())),
+            "{charter}"
+        );
+    }
+}

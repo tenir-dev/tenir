@@ -621,7 +621,12 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
         );
     }
     let asks: Vec<&str> = w.ask_first.iter().map(ask_words).collect();
-    let _ = writeln!(out, "Asks you first:  a new {}", asks.join(", "));
+    let asks = match asks.split_last() {
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+        None => "nothing".to_owned(),
+    };
+    let _ = writeln!(out, "Asks you first:  a new {asks}");
     let _ = writeln!(
         out,
         "Not covered:     the quality of answers · token spend · work that goes on after an answer · new versions and retiring, which are not built: a placed agent stays as first placed"
