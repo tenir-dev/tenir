@@ -87,7 +87,7 @@
 //! | `DELETE …/_tenir/session`: no such session of the caller's; a tenant named in `Tenir-Tenant`; another method | 404, 403, 405 | a fixed sentence ([`Sentence`]) | `content-type` |
 //! | Another call under `_tenir/` | 501 | not built yet | `content-type` |
 //! | A session Agent Substrate reads crashed with no durable save, or crashed again after three reverts in ten minutes | 503 | a fixed sentence ([`Sentence::Crashed`], [`Sentence::CrashedOften`]) | `content-type` |
-//! | A session that crashed again after one revert by a replica that has not led alone for ten minutes: reverted when it has | 503 | a fixed sentence ([`Sentence::RestoredLater`]) | `Retry-After` (the seconds until then), `content-type` |
+//! | A session that crashed again after one revert by a replica that has not led alone for ten minutes: reverted when it has, or sooner, once that revert is ten minutes old | 503 | a fixed sentence ([`Sentence::RestoredLater`]) | `Retry-After` (the seconds until then), `content-type` |
 //! | A session with an end under way; one with a suspend under way, or a place being made for it, past [`WAIT_MOST`] | 503 ([`Answer::TryLater`]) | a fixed sentence | `Retry-After`, `content-type` |
 //! | `sessions.max` | 429 ([`Answer::Full`]) | why | `content-type` |
 //! | `atOnce`: a session that does not run, of an agent with `atOnce` sessions running and none of them free to suspend | 503 ([`Answer::AtOnce`]) | why | `Retry-After` ([`AT_ONCE_RETRY_AFTER_SECONDS`]), `content-type` |
@@ -909,7 +909,9 @@ pub enum Sentence {
     CrashedOften,
     /// A session that crashed again after a revert by a replica that has
     /// not yet led alone for ten minutes ([`crate::driver::Reverted::NotYet`]): 503 with
-    /// `Retry-After`, the seconds until that replica reverts it.
+    /// `Retry-After`, the seconds until that replica may revert it: the
+    /// sooner of its having led alone for ten minutes and its own reverts of
+    /// the session leaving that window.
     RestoredLater,
     /// `DELETE …/_tenir/session` for a session of the caller's that does
     /// not exist: 404.
@@ -948,7 +950,7 @@ impl Sentence {
                 "this session has crashed again soon after it was restored, and {team}'s session driver restores it no more: end it with DELETE on its _tenir/session path, and the same name then opens a new, empty session{id}"
             ),
             Sentence::RestoredLater => format!(
-                "this session has crashed again soon after it was restored, and {team}'s session driver, which began to lead lately, restores it once it has led for ten minutes: try again after the seconds Retry-After gives, or end it with DELETE on its _tenir/session path to start a new, empty session at once{id}"
+                "this session has crashed again soon after it was restored, and {team}'s session driver, which began to lead lately and cannot know every restore of it, restores it once it may, in the seconds Retry-After gives: try again then, or end it with DELETE on its _tenir/session path to start a new, empty session at once{id}"
             ),
             Sentence::NoSession => {
                 format!("there is no session of yours under this name to end{id}")

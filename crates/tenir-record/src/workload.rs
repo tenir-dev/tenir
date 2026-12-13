@@ -244,8 +244,9 @@ impl Run {
 /// retry gets the same answer until its caller ends it. One that crashed
 /// again after a restore by a session driver that began to lead less than
 /// ten minutes before is restored when that driver has led for ten
-/// minutes: until then it is refused 503 with a `Retry-After` of the
-/// seconds left. A session whose
+/// minutes, or sooner, once its own restore of the session is ten minutes
+/// old: until then it is refused 503 with a `Retry-After` of the seconds
+/// left. A session whose
 /// process exited while its sandbox runs is not restored either: Agent
 /// Substrate still reads it running, so each of its requests gets 503 with
 /// Agent Substrate's router's words, `upstream connect error or

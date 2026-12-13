@@ -379,7 +379,8 @@ pub const CRASHES_MOST: usize = 3;
 /// for each session, and a write that fails is not tried again). A session
 /// that crashes again after these is not left crashed: it is reverted late
 /// ([`Reverted::NotYet`]), once the replica has known the driver alone for
-/// the window, when its own count then allows it. So a session that
+/// the window, when its own count then allows it, or sooner, once its own
+/// reverts of the session have left the window. So a session that
 /// crash-loops is reverted at most [`CRASHES_MOST`] times within the window
 /// by a replica that led alone through it, and at most once by each replica
 /// that has not: a replica that takes the lease back remembers its own
@@ -1015,14 +1016,21 @@ impl<L: Lease> Driver<L> {
             at.retain(|t| now.saturating_duration_since(*t) < window);
             !at.is_empty()
         });
-        let reverted = crashes.get(actor).map_or(0, Vec::len);
+        let own = crashes.get(actor).map_or(&[][..], Vec::as_slice);
+        let reverted = own.len();
         if reverted >= CRASHES_MOST {
             return Spent::All(reverted);
         }
         let alone_since = self.leadership.alone_since();
         let known = alone_since.is_some_and(|since| now.saturating_duration_since(since) >= window);
         if !known && reverted >= CRASHES_MOST_NEW_LEADER {
-            let until = alone_since.map_or(now + window, |since| since + window);
+            // The sooner of two moments: the replica has led alone for the
+            // window, or enough of its own reverts of the session have left
+            // the window for one more (its oldest, with one). A replica
+            // that reverted before it lost the lease and took it back may
+            // revert again well before it has led alone for the window.
+            let own_free = own[reverted - CRASHES_MOST_NEW_LEADER] + window;
+            let until = alone_since.map_or(own_free, |since| own_free.min(since + window));
             return Spent::NotYet {
                 crashes: reverted,
                 until,

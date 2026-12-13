@@ -2012,6 +2012,63 @@ async fn a_new_leader_reverts_a_second_crash_late_not_never() {
     assert_eq!(r.fake.count("RevertActor"), 2);
 }
 
+/// A replica
+/// that reverted a session, lost the lease to another and took it back has
+/// not led alone for the window, but may revert that session again as soon
+/// as its own revert leaves the window: `until` says that moment, and a
+/// revert then is made. Fails when `until` waits for the replica to have
+/// led alone for the window, which tells the caller to wait longer than it
+/// must.
+#[tokio::test]
+async fn a_replica_not_yet_alone_may_revert_again_once_its_own_revert_leaves_the_window() {
+    let window = Duration::from_secs(6);
+    let mut r = rig().await;
+    r.driver.set_crash_window(window);
+    let mut b = driver_of(&r.control, &r.lease, "driver-b").await;
+    b.set_crash_window(window);
+    let agent = notes();
+    let live = saved_running(&r, &agent, "live").await;
+    let before = tokio::time::Instant::now();
+    let done = crash_and_revert(&r, &agent, &live).await.unwrap();
+    assert!(matches!(done, Reverted::Done(_)), "{done:?}");
+    let after = tokio::time::Instant::now();
+    r.control.resume_actor(TEAM, &live).await.unwrap();
+    // The other replica takes the lease, and this one takes it back a
+    // second later, having seen another holder.
+    b.leadership().renew().await.unwrap();
+    r.driver.leadership().give_back().await.unwrap();
+    b.leadership().renew().await.unwrap();
+    assert!(b.leadership().acting());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    r.driver.leadership().renew().await.unwrap();
+    b.leadership().give_back().await.unwrap();
+    r.driver.leadership().renew().await.unwrap();
+    assert!(r.driver.leadership().acting());
+    let alone_since = r.driver.leadership().alone_since().unwrap();
+    assert!(
+        alone_since > after,
+        "the replica has led alone since it took the lease back"
+    );
+    let Reverted::NotYet { crashes, until } = crash_and_revert(&r, &agent, &live).await.unwrap()
+    else {
+        panic!("a second crash in the window is reverted late");
+    };
+    assert_eq!(crashes, CRASHES_MOST_NEW_LEADER);
+    assert!(
+        before + window <= until && until <= after + window,
+        "until is the replica's own revert leaving the window"
+    );
+    assert!(until < alone_since + window);
+    tokio::time::sleep_until(until).await;
+    let late = r
+        .driver
+        .revert(&agent, &live, RevertFor::Crash)
+        .await
+        .unwrap();
+    assert!(matches!(late, Reverted::Done(_)), "{late:?}");
+    assert_eq!(r.fake.count("RevertActor"), 2);
+}
+
 /// A lease
 /// that lapses and comes back to the same replica, with no other holder
 /// seen in between, starts a new term but no new memory: the replica knows

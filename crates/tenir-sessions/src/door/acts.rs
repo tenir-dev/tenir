@@ -578,7 +578,7 @@ impl<L: Lease> Door<L> {
                     let mut refused = Refused::fixed(
                         Sentence::RestoredLater,
                         format!(
-                            "session {actor} is crashed, as Agent Substrate reads it, again after a restore, and this replica restores it in {} ms, once it has led alone for {} minutes",
+                            "session {actor} is crashed, as Agent Substrate reads it, again after a restore, and this replica restores it in {} ms, once it has led alone for {} minutes or its own restores of it have left that window, whichever comes first",
                             until.saturating_duration_since(Instant::now()).as_millis(),
                             crate::driver::CRASH_WINDOW.as_secs() / 60
                         ),
