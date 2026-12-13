@@ -3530,3 +3530,200 @@ async fn a_repair_that_restarts_the_pool_s_workers_waits_for_the_drivers() {
         "{said:?}"
     );
 }
+
+/// The previous release's packs: Agent Substrate and the worker pool one
+/// patch behind this release's.
+fn previous_release() -> Index {
+    let pack = |name: &str| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        (
+            format!("{name}/pack.yaml"),
+            std::fs::read_to_string(root.join(format!("suite/packs/previous/{name}/pack.yaml")))
+                .unwrap(),
+        )
+    };
+    Index::builtin_with([pack("agent-substrate"), pack("worker-pool")]).unwrap()
+}
+
+/// The record `files` with an agent placed, and `components` at the
+/// previous release's versions, as that release renders them.
+fn built_before(components: &[&str]) -> Files {
+    let mut files = record(all, false, built_for_all);
+    let previous = previous_release();
+    let (record, errors) = Snapshot::from_files(
+        files
+            .iter()
+            .filter_map(|(path, bytes)| Some((path.clone(), bytes.clone()?)))
+            .collect(),
+    );
+    assert!(errors.is_empty(), "{errors:#?}");
+    let mut platform = record.platforms[&lab()].clone();
+    let agent = WorkloadRef::parse("growth/release-helper").unwrap();
+    platform.agents.push(
+        tenir_record::platform::PlacedAgent::of(&agent, &record.workloads[&agent].workload, None)
+            .unwrap(),
+    );
+    for component in platform
+        .components
+        .iter_mut()
+        .filter(|c| components.contains(&c.name.as_str()))
+    {
+        component.version = previous
+            .get(component.pack.as_str())
+            .unwrap()
+            .pin
+            .version()
+            .to_owned();
+    }
+    for (path, bytes) in
+        tenir_keeper::execute::platform_files(&record, &lab(), &previous, &platform).unwrap()
+    {
+        files.insert(path.to_string(), bytes);
+    }
+    files
+}
+
+/// Ticks, and gives the titles opened, until `until` says so of a status.
+async fn tick_until(keeper: &Keeps, until: impl Fn(&Status) -> bool) -> (Vec<String>, Status) {
+    let mut opened = Vec::new();
+    for _ in 0..40 {
+        let status = keeper.tick().await;
+        match &status {
+            Status::Opened { title, .. } => opened.push(title.clone()),
+            Status::Failed { error } => panic!("after {opened:#?}: {error}"),
+            _ => {}
+        }
+        if until(&status) {
+            return (opened, status);
+        }
+    }
+    panic!("not yet: {opened:#?}");
+}
+
+/// Agent Substrate's upgrade asks the drivers before its pause step opens:
+/// with a team's driver down, nothing is paused and the upgrade waits there,
+/// and it goes on, pause then roll, once the driver leads.
+#[tokio::test]
+async fn an_agent_substrate_upgrade_waits_for_the_drivers_before_its_pause() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let keeper = keeper_with(
+        &dir,
+        &built_before(&["agent-substrate", "tenir-workers"]),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    let (opened, _) = tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the node-agent step")),
+    )
+    .await;
+    assert!(
+        opened.iter().all(|t| t.contains("agent-substrate")),
+        "{opened:#?}"
+    );
+    checks.driver_down(
+        "growth",
+        "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
+    );
+    let (opened, held) = tick_until(&keeper, |s| matches!(s, Status::AwaitingDrivers { .. })).await;
+    assert!(opened.is_empty(), "nothing opened while held: {opened:#?}");
+    let Status::AwaitingDrivers { step, why, .. } = held else {
+        unreachable!()
+    };
+    assert_eq!(step, "The pause step of agent-substrate");
+    assert!(!why.contains("schedule is paused"), "nothing paused: {why}");
+    for _ in 0..3 {
+        assert!(matches!(
+            keeper.tick().await,
+            Status::AwaitingDrivers { .. }
+        ));
+    }
+    checks.driver_leads("growth");
+    let (opened, _) = tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the worker-pools step")),
+    )
+    .await;
+    assert_eq!(
+        opened
+            .iter()
+            .map(|t| t.rsplit(": ").next().unwrap())
+            .collect::<Vec<_>>(),
+        ["the pause step", "the worker-pools step"]
+    );
+}
+
+/// A driver lost after the pause merged holds the roll, with the schedules
+/// paused: the status says so, and since when.
+#[tokio::test]
+async fn a_driver_lost_after_the_pause_holds_the_roll_and_says_the_schedules_are_paused() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let keeper = keeper_with(
+        &dir,
+        &built_before(&["agent-substrate", "tenir-workers"]),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the pause step")),
+    )
+    .await;
+    tick_until(&keeper, |s| matches!(s, Status::Merged { .. })).await;
+    checks.driver_down(
+        "growth",
+        "Deployment tenir-runs-growth/session-driver has 0 of 2 replicas ready",
+    );
+    let (opened, held) = tick_until(&keeper, |s| matches!(s, Status::AwaitingDrivers { .. })).await;
+    assert!(opened.is_empty(), "{opened:#?}");
+    let Status::AwaitingDrivers { step, why, .. } = held else {
+        unreachable!()
+    };
+    assert_eq!(step, "The worker-pools step of agent-substrate");
+    assert!(
+        why.contains("Every task's schedule is paused since #")
+            && why.contains("for this upgrade: they go on once the move is done."),
+        "{why}"
+    );
+    checks.driver_leads("growth");
+    tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the worker-pools step")),
+    )
+    .await;
+}
+
+/// The worker pool's own upgrade restarts every worker: with a team's
+/// driver down it does not open, and it opens once the driver leads.
+#[tokio::test]
+async fn the_worker_pool_s_upgrade_waits_for_the_drivers() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    checks.driver_down(
+        "growth",
+        "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
+    );
+    let keeper = keeper_with(
+        &dir,
+        &built_before(&["tenir-workers"]),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    let (opened, held) = tick_until(&keeper, |s| matches!(s, Status::AwaitingDrivers { .. })).await;
+    assert!(opened.is_empty(), "{opened:#?}");
+    let Status::AwaitingDrivers { step, .. } = held else {
+        unreachable!()
+    };
+    assert_eq!(step, "The upgrade of tenir-workers");
+    checks.driver_leads("growth");
+    let (opened, _) = tick_until(&keeper, |s| matches!(s, Status::Opened { .. })).await;
+    assert!(
+        opened[0].contains("tenir-workers") && opened[0].ends_with("the pool step"),
+        "{opened:#?}"
+    );
+}
