@@ -56,6 +56,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "starts",
             "wrap",
             "check-wrap",
+            "stage",
         ],
     ),
     (
