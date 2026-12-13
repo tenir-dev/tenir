@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A worker goes while a session runs on it (design section 7, the row "A
+//! A worker goes while a session runs on it (the case "A
 //! worker is `DRAINING`"), on a real Agent Substrate. It runs on the
 //! platform agent-first leaves, after agent-sessions, in the same job: the
 //! notes sample, which keeps its notes in a kept directory, its team's
@@ -40,18 +40,18 @@
 //!    in Agent Substrate within 30 s of the deletion and before
 //!    `suspendAfter` has passed since the write, so no idle suspend could
 //!    have made it, while the old pod is still there, marked for deletion.
-//!    The design's bound: the driver sees the mark within its sweep of a
+//!    The bound: the driver sees the mark within its sweep of a
 //!    second, and suspends a session with no request in flight at once,
-//!    synchronously (C5: 0.5 to 1.3 s); expected, about 2 to 5 s. The
+//!    synchronously (0.5 to 1.3 s on a real Agent Substrate); expected, about 2 to 5 s. The
 //!    suspend was the driver's drain: its log says it suspended the session
 //!    for `Draining`, after the line that the session's worker pod is
 //!    draining, and says no other suspend of the session (`Save` at
 //!    `saveEvery`, `Idle` at `suspendAfter`, `Room` for `atOnce`) before it.
 //! 3. Caller-a reads its notes in `fault-1`, tried again on 503 with
-//!    `Retry-After` as design 6.5 says: 200, with the note it wrote, and
+//!    `Retry-After` as the door asks: 200, with the note it wrote, and
 //!    Agent Substrate lists the session on another worker pod than the one
 //!    deleted. Expected within the resume time of the agent's CPU limit
-//!    (C1: 8.4 s at 250m on a runner), with up to five tries.
+//!    (8.4 s at 250m on a runner), with up to five tries.
 //! 4. The same under a leader that has not settled. Caller-a ends
 //!    `fault-1`, the leading driver's pod is deleted, and once the lease
 //!    names the other replica caller-a writes a note in `fault-3` and its

@@ -2,19 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Which of Agent Substrate's workers are draining, as the session driver
-//! learns it (design sections 5 and 7): from the worker pods, which it may
+//! learns it: from the worker pods, which it may
 //! read in the pool's namespace. A team's driver is an editor of its own
 //! atespace and nothing else, and Agent Substrate refuses it the workers'
-//! list, a global call (C7: `list workers` among the eight global calls an
-//! editor was refused).
+//! list, a global call (a real Agent Substrate refused an editor `list workers`,
+//! as it did each of the global calls).
 //!
 //! A worker pod marked for deletion is a draining worker: Agent Substrate's
 //! controller marks the worker `DRAINING` at the moment the pod is marked,
-//! before `SIGTERM` reaches it (C6b: both seen 0.27 to 0.31 s after the
+//! before `SIGTERM` reaches it (seen on a real Agent Substrate, both 0.27 to 0.31 s after the
 //! deletion, in each of four runs). When it was marked is the pod's
 //! `deletionTimestamp` less its `deletionGracePeriodSeconds`, by the API
 //! server's clock. An actor names the pod it runs on in
-//! `status.worker_assignment.worker_pod` (C4 read it).
+//! `status.worker_assignment.worker_pod`.
 
 use std::future::Future;
 use std::pin::Pin;

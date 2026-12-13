@@ -3149,7 +3149,7 @@ async fn room_is_made_only_once_the_driver_has_led_for_the_answer_limit() {
     assert_eq!(state(&r, &one), ActorState::Suspended);
 }
 
-/// Design section 7: a session that crashed before its first save has no
+/// A session that crashed before its first save has no
 /// durable snapshot to go back to, and is not reverted: it is refused with
 /// a fixed sentence, gives back its place, and its caller ends it.
 #[tokio::test]

@@ -195,7 +195,7 @@
 //! replica let in may still be in flight, and their log lines may never
 //! come here.
 //!
-//! # What goes wrong (design section 7)
+//! # What goes wrong
 //!
 //! - **A worker that drains.** The sweep lists the worker pods marked for
 //!   deletion ([`crate::workers`]) while sessions run, and suspends each
@@ -217,7 +217,7 @@
 //! # Not here
 //!
 //! **A dead process.** A session whose process exited inside a sandbox
-//! that runs stays `RUNNING` in Agent Substrate (C4), and its requests get
+//! that runs stays `RUNNING` in Agent Substrate, and its requests get
 //! the router's `503 … connection termination`
 //! ([`envoy::CONNECTION_TERMINATION`]). This server does not act on a 503
 //! its access log shows, whatever its body: it reverts nothing, marks
@@ -280,7 +280,7 @@ pub const TENANT_HEADER: &str = "tenir-tenant";
 /// The header the door makes its own request id in.
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
 /// The header of an answer from a session reverted to its last save, until
-/// it is saved again (design 6.4 step 4).
+/// it is saved again.
 pub const RESTORED_HEADER: &str = "tenir-session-restored";
 
 /// What `Tenir-Session-Restored` says for a save at `save`: the time in
@@ -316,20 +316,19 @@ pub const HOLD_FOR: Duration = Duration::from_secs(WAIT_MOST.as_secs() + RETRY_A
 /// and expiry ([`Door::sweep`]).
 pub const SWEEP_EVERY: Duration = Duration::from_secs(1);
 /// How long after its worker was marked for deletion a session's suspend
-/// waits for its requests in flight at most (design section 7): then it is
+/// waits for its requests in flight at most: then it is
 /// suspended, and a request still in flight is cut. The worker pods hold
 /// `SIGTERM` back longer than this and the time to see the mark and make
 /// the suspends (`preStopSeconds`, 150 s).
 pub const DRAIN_WAIT: Duration = Duration::from_secs(120);
-/// How many sessions of one draining worker are suspended at once (design
-/// section 7): the others wait for a place, earliest deadline first, a
+/// How many sessions of one draining worker are suspended at once: the others wait for a place, earliest deadline first, a
 /// session with no request in flight before one whose request is cut.
 ///
-/// The cluster checks timed one synchronous suspend at a time: 0.5 s with
-/// a few files, 1.3 to 1.6 s with 100 MB kept (C5, C6b), 3.3 s when it cut
-/// a request in flight (C5); suspends in parallel on one worker were not
+/// Runs on a real Agent Substrate timed one synchronous suspend at a time: 0.5 s with
+/// a few files, 1.3 to 1.6 s with 100 MB kept, 3.3 s when it cut
+/// a request in flight; suspends in parallel on one worker were not
 /// tried, and five session starts at once on the workers took 11.4 s where
-/// one took 8.4 s (C11): they share the node's CPU and disk. Four at once
+/// one took 8.4 s: they share the node's CPU and disk. Four at once
 /// keeps that sharing small, and is the number to measure on a cluster.
 ///
 /// The worst case is every session on the worker busy until its deadline,
@@ -343,12 +342,12 @@ pub const DRAIN_WAIT: Duration = Duration::from_secs(120);
 /// mark, so 30 s are left after the deadline, less the offset between this
 /// replica's clock and the API server's. At 3.3 s for each suspend, nine
 /// waves of four fit: 36 such sessions (72 at 1.6 s), if four take no
-/// longer than one, which no check measured. Sessions that become free
+/// longer than one, which no run has measured. Sessions that become free
 /// before their deadline are suspended as they do, at the next sweep or as
 /// a slot frees, four at a time, so a worker of sessions that are not all
 /// busy for 2 minutes drains far more. Past the bound, a suspend still to
-/// run when the worker gets `SIGTERM` fails (the worker is unavailable,
-/// C6): Agent Substrate reads the session crashed, and the driver reverts
+/// run when the worker gets `SIGTERM` fails (the worker is unavailable):
+/// Agent Substrate reads the session crashed, and the driver reverts
 /// it to its last durable save, losing what it wrote since; one with no
 /// durable save is refused, and its caller ends it. After a change of the
 /// leading driver, a session with no request in flight is taken as free
@@ -1044,7 +1043,7 @@ pub enum Decision {
     /// Allowed, to this actor of the team's atespace. After a revert, until
     /// the session is saved again, `restored` is what
     /// `Tenir-Session-Restored` says: a time no later than the save the
-    /// session went back to (design 6.4 step 4).
+    /// session went back to.
     Allowed {
         actor: String,
         restored: Option<std::time::SystemTime>,
@@ -1325,7 +1324,7 @@ impl<L: Lease> Door<L> {
     }
 
     /// The server, learning from `workers` which workers drain: its sweep
-    /// then suspends the sessions on them (design section 7).
+    /// then suspends the sessions on them.
     pub fn with_workers(self, workers: Arc<dyn crate::workers::Workers>) -> Self {
         *lock(&self.inner.workers) = Some(workers);
         self
@@ -1803,13 +1802,13 @@ impl<L: Lease> Door<L> {
                 flight.end(id, now, age);
             }
             // No 503 is acted on here, whatever its body: a dead process
-            // is left to a later change, once a cluster check has shown
+            // is left to a later change, once a run on a real cluster has shown
             // what the door's log line carries when an agent's process dies
             // on a real Agent Substrate (the suite's `agent-fault-worker`
             // records it). What a revert asked from here will need:
             //
-            // - Which lines may ever be taken as a dead process (review of
-            //   tenir-dev/tenir#325, finding 1). The body's length is no
+            // - Which lines may ever be taken as a dead process.
+            //   The body's length is no
             //   proof: the door's own Envoy writes the same
             //   `503 … connection termination` when its connection to the
             //   router drops (a router restart would then revert every
@@ -1820,7 +1819,7 @@ impl<L: Lease> Door<L> {
             //   where a mark the agent cannot forge says the router made
             //   that answer (its `x-envoy-upstream-service-time` is on an
             //   actor's answers and not on its own replies), may count.
-            // - The three rules of register S40 (d), which
+            // - The three rules that
             //   `Driver::suspending_at` and `Driver::revert` hold for
             //   `RevertFor::ConnectionTermination`:
             //   1. The report carries the time the door sent the 503 (the
@@ -1836,7 +1835,7 @@ impl<L: Lease> Door<L> {
             //      `RUNNING` is never reverted for it, and one line is one
             //      ask, never repeated, whatever it came to.
             // - Rule 2 must also know the driver's own reverts and ends
-            //   (finding 2): a revert or an end cuts the requests in flight
+            //   (its own cuts count too): a revert or an end cuts the requests in flight
             //   with the same 503, so a second line of the same death, or
             //   the line of a request an end cut, must not revert the
             //   session again, nor a new session opened under the same name

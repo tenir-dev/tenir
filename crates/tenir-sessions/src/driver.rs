@@ -426,9 +426,9 @@ pub enum Reverted {
     Suspending,
     /// Not reverted: Agent Substrate holds no durable snapshot of the
     /// session (it crashed before its first save, or every save of it is
-    /// still on its node), so a revert has nothing to go back to. No check
-    /// reverted such a session (C4 reverted sessions saved synchronously
-    /// first), and the driver asks none: the session is left crashed.
+    /// still on its node), so a revert has nothing to go back to. No run on
+    /// a real Agent Substrate reverted such a session (it reverted sessions
+    /// saved synchronously first), and the driver asks none: the session is left crashed.
     NoSave,
     /// Not reverted: this replica reverted the session [`CRASHES_MOST`]
     /// times within [`CRASH_WINDOW`], and it is left crashed.
@@ -931,7 +931,7 @@ impl<L: Lease> Driver<L> {
 
     /// Whether `503 … connection termination` that the door saw from
     /// `actor` at `seen`, on this replica's clock, is no proof of a dead
-    /// process (design section 7, C5, register S40 d): a suspend of the
+    /// process: a suspend of the
     /// session by this replica is under way now, or ended at
     /// [`SUSPEND_QUIET`] before `seen` or later (a suspend that began and
     /// ended after `seen` included); or this replica had acted for less than
@@ -2032,7 +2032,7 @@ impl<L: Lease> Driver<L> {
         let _suspending = is_session_of(&agent.agent, actor)
             .then(|| Suspending::start(&self.suspends, actor, self.quiet));
         // After the mark, so that a revert that waits for this lock finds
-        // the suspend and reverts nothing (S40 d).
+        // the suspend and reverts nothing.
         let _acting = self.act_on(actor).await;
         self.leadership.require()?;
         let session = self.session(agent, actor).await?;
@@ -2104,7 +2104,7 @@ impl<L: Lease> Driver<L> {
     /// A suspend and a revert of one session never run at once: each holds
     /// the session's lock (`Driver::act_on`), and a suspend is marked
     /// before it waits for it, so a revert that waited for a suspend finds
-    /// it (register S40 d).
+    /// it.
     ///
     /// The proto reverts a crashed or running actor, and a suspended one
     /// only while it holds a node-local snapshot, which a revert throws away

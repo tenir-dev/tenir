@@ -84,7 +84,7 @@
 // A request with the header `x-test-dead-process` gets from the router
 // what Agent Substrate's router answers for an actor whose process exited:
 // 503, `text/plain`, and Envoy's words for a connection reset before the
-// answer's headers, `… reset reason: connection termination` (C4).
+// answer's headers, `… reset reason: connection termination`, as seen on a real Agent Substrate.
 //
 // A request with the header `x-test-restored` gets from the router an
 // answer on which the agent says `Tenir-Session-Restored:
@@ -252,7 +252,7 @@ func (l *lines) write(v any) {
 
 // connectionTermination is the body of Envoy's reply for an upstream that
 // reset its connection before the answer's headers: what Agent Substrate's
-// router answers for an actor whose process exited (C4).
+// router answers for an actor whose process exited.
 const connectionTermination = "upstream connect error or disconnect/reset before headers. reset reason: connection termination"
 
 func router(out string) http.Handler {
@@ -293,8 +293,8 @@ func router(out string) http.Handler {
 		}
 		// A session whose process is gone: Agent Substrate's router, an
 		// Envoy, answers with its own reply for a reset upstream, as the
-		// caller read it at the door in cluster check C4, and as a request
-		// that a suspend cut reads it (C5).
+		// caller read it at the door on a real Agent Substrate, and as a request
+		// that a suspend cut reads it.
 		if r.Header.Get("x-test-dead-process") != "" {
 			w.Header().Set("content-type", "text/plain")
 			w.WriteHeader(http.StatusServiceUnavailable)

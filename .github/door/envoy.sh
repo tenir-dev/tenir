@@ -2803,7 +2803,7 @@ else
 
   echo "-- real driver: a crash before the first save is refused with a fixed sentence, and can be ended"
   # A session that never was saved has no durable snapshot: the driver
-  # reverts nothing (no check reverted such a session) and leaves it crashed.
+  # reverts nothing (no run on a real Agent Substrate reverted such a session) and leaves it crashed.
   running_session never-saved "crashed, no save"
   crashed=${opened}
   switch kill-sandbox "${crashed}"
@@ -2864,7 +2864,7 @@ else
 
   echo "-- real driver: a 503 connection termination from a running session is acted on by nothing; its caller ends it"
   # The router's stand-in answers as Agent Substrate's router does for a
-  # process that exited (C4). The driver does not take that 503 as a dead
+  # process that exited (seen on a real Agent Substrate). The driver does not take that 503 as a dead
   # process (the door's own Envoy writes the same body when its connection to
   # the router drops, and an agent can answer it): nothing is reverted, and
   # the session's next request reads the router's 503 again, until its
@@ -2903,7 +2903,7 @@ else
 
   echo "-- real driver: a draining worker's sessions are suspended, and the next request resumes them on the other worker"
   # Every session so far runs on w1, the stand-in's first worker with room.
-  # Marked draining, as a worker pod's deletion marks it (C6b), w1's
+  # Marked draining, as a worker pod's deletion marks it, w1's
   # sessions are suspended synchronously at their first moment without a
   # request in flight; the next request resumes the session on w2. Fails
   # without the change: nothing suspends them.

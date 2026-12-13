@@ -815,7 +815,7 @@ impl<L: Lease> Door<L> {
     }
 
     /// Reverts `actor`, which Agent Substrate read crashed, marked by
-    /// `marked`, and keeps what came of it (design section 7): reverted, its answers carry
+    /// `marked`, and keeps what came of it: reverted, its answers carry
     /// `Tenir-Session-Restored` until it is saved again; with no durable
     /// save, or after [`crate::driver::CRASHES_MOST`] crashes in
     /// [`crate::driver::CRASH_WINDOW`], it is left crashed, refused with a
@@ -1085,7 +1085,7 @@ impl<L: Lease> Door<L> {
         swept
     }
 
-    /// One look at the draining workers (design section 7): while the team
+    /// One look at the draining workers: while the team
     /// has sessions running, the worker pods marked for deletion are read
     /// ([`crate::workers::Workers`]), and, when there are any, the team's
     /// actors, so that every session running on such a worker is known as
@@ -1096,7 +1096,7 @@ impl<L: Lease> Door<L> {
     /// other back. New requests for a draining session wait for its suspend
     /// ([`super::WAIT_MOST`]) and are then let in, and the router resumes
     /// the session on another worker; a request still in flight at the
-    /// moment is cut, as a suspend cuts one (C5).
+    /// moment is cut, as a suspend cuts one.
     ///
     /// At most [`super::DRAIN_AT_ONCE`] sessions of one worker are
     /// suspended at once, and a session past its moment is suspended

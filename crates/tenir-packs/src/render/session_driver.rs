@@ -98,7 +98,7 @@ pub struct On<'a> {
     /// The Secret that the charter names for Tenir's image, if it does.
     pub pull_secret: Option<&'a str>,
     /// The worker pool's namespace, whose pods the driver reads to see a
-    /// worker drain (design section 7).
+    /// worker drain.
     pub pool_namespace: &'a str,
 }
 
@@ -209,8 +209,8 @@ pub fn scenario(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
 /// What the driver may read in the worker pool's namespace, in a file of
 /// its own beside the driver's (as a task team's run driver's
 /// `workers.yaml`): the worker pods, listed. A pod marked for deletion is a
-/// draining worker, whose sessions the driver suspends (design section 7).
-/// Agent Substrate refuses a team's editor the workers' list (C7), so the
+/// draining worker, whose sessions the driver suspends.
+/// Agent Substrate refuses a team's editor the workers' list (a global call, as a real Agent Substrate showed), so the
 /// pods are where the driver learns it.
 pub fn workers(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
     let namespace = runs_namespace(team);

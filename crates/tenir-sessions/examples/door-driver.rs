@@ -37,16 +37,15 @@
 //!   `GetActor` of the stand-in takes 3.5 s and every
 //!   `GetActorEgressPolicy` 1 s: the find of a session the server does not
 //!   hold outlasts the door's 3 s alone. A line `<word> <actor>` acts on
-//!   one session, once for each new content of the file (design section
-//!   7): `save` suspends it synchronously through the driver, as a save at
+//!   one session, once for each new content of the file: `save` suspends it synchronously through the driver, as a save at
 //!   `saveEvery` does, and the router's stand-in loop resumes it
 //!   (`save-slow`: the same, its `SuspendActor` taking 2.6 s);
-//!   `kill-sandbox` makes it `CRASHED` (C4); `kill-process` leaves it
-//!   `RUNNING` with its process gone (C4), and the router's stand-in then
+//!   `kill-sandbox` makes it `CRASHED`, as on a real Agent Substrate; `kill-process` leaves it
+//!   `RUNNING` with its process gone, as on a real Agent Substrate, and the router's stand-in then
 //!   answers a request that carries `x-test-dead-process` as Agent
 //!   Substrate's router does; `suspending` and `running` set its state.
 //!   `drain <worker>` marks a worker `DRAINING`, as a worker pod's deletion
-//!   does (C6b).
+//!   does.
 //! - `--suspend-quiet`: the driver's quiet time after a suspend, in
 //!   milliseconds, instead of a minute.
 //!

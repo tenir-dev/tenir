@@ -57,7 +57,7 @@ pub(super) struct Run {
 pub(super) enum Busy {
     Suspending,
     Ending,
-    /// A revert to the last durable save (design section 7): a crash, or a
+    /// A revert to the last durable save: a crash, or a
     /// dead process.
     Reverting,
 }
@@ -85,7 +85,7 @@ pub(super) struct Restored {
     pub at: std::time::SystemTime,
 }
 
-/// A session on a worker Agent Substrate drains (design section 7).
+/// A session on a worker Agent Substrate drains.
 #[derive(Debug, Clone)]
 pub(super) struct Draining {
     /// When its suspend is due whatever is in flight: 2 minutes after the

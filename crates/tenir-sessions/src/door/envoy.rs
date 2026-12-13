@@ -359,8 +359,8 @@ pub struct HttpResponseProperties {
 }
 
 /// The body of the answer Agent Substrate's router, an Envoy, gives a
-/// request whose actor's process is gone, or that a suspend cut (C4, C5:
-/// the caller read it at the door). The door passes it on as it is.
+/// request whose actor's process is gone, or that a suspend cut (the
+/// caller read it at the door on a real Agent Substrate). The door passes it on as it is.
 pub const CONNECTION_TERMINATION: &str = "upstream connect error or disconnect/reset before headers. reset reason: connection termination";
 
 /// `envoy.service.accesslog.v3.StreamAccessLogsResponse`: empty.

@@ -1788,8 +1788,8 @@ async fn a_replica_that_just_took_the_lease_reverts_nothing_on_a_connection_term
     assert_eq!(r.fake.count("RevertActor"), 0);
 }
 
-/// Design section 7: a session with no durable snapshot (opened, run, and
-/// never saved) is not reverted: no check reverted one, so the driver asks
+/// A session with no durable snapshot (opened, run, and
+/// never saved) is not reverted: no run on a real Agent Substrate reverted one, so the driver asks
 /// none, and leaves it crashed.
 #[tokio::test]
 async fn a_session_with_no_durable_save_is_not_reverted() {
@@ -1822,7 +1822,7 @@ async fn crash_and_revert(r: &Rig, agent: &DriverFile, live: &str) -> Result<Rev
     r.driver.revert(agent, live, RevertFor::Crash).await
 }
 
-/// Design section 7: after three crashes of one session in ten minutes,
+/// After three crashes of one session in ten minutes,
 /// each reverted, the fourth is not reverted, and the session stays
 /// crashed. Another session has its own count. (A window of 2 s here.)
 #[tokio::test]
@@ -1848,7 +1848,7 @@ async fn a_session_that_crashed_three_times_in_ten_minutes_is_left_crashed() {
     assert!(matches!(done, Reverted::Done(_)), "{done:?}");
 }
 
-/// The review of tenir-dev/tenir#325, finding 3: a revert counts once it
+/// A revert counts once it
 /// has succeeded. Three reverts that Agent Substrate refused leave the
 /// count where it was, and the three that follow are made. Fails when the
 /// count goes up before the revert is sent.
@@ -1889,7 +1889,7 @@ async fn a_revert_that_did_not_happen_is_not_counted() {
     );
 }
 
-/// The second review of tenir-dev/tenir#325, finding 2: a revert that
+/// A revert that
 /// Agent Substrate made and whose answer was lost (a timeout, a dropped
 /// connection) is counted and said: the driver read the session crashed
 /// under its lock, and reads it suspended after, which only that revert
@@ -1920,7 +1920,7 @@ async fn a_revert_whose_answer_was_lost_is_counted_and_said() {
     assert_eq!(state(&r, &live), ate::ActorState::Crashed);
 }
 
-/// The second review of tenir-dev/tenir#325, finding 2: when the answer of
+/// When the answer of
 /// a revert is lost and so is the read after it, the next read tells: a
 /// session read reverting is looked at again later, and one read suspended
 /// then is that revert's end, counted and said (`Done`, so that its answers
@@ -1969,7 +1969,7 @@ async fn a_revert_whose_answer_and_next_read_were_lost_is_said_at_a_later_read()
     assert_eq!(r.fake.count("RevertActor"), 1);
 }
 
-/// The second review of tenir-dev/tenir#325, finding 1, scenario A: a
+/// A
 /// replica that has not led alone for ten minutes reverts a crashed session
 /// once, since it cannot know the reverts another replica made before it
 /// took the lease; the next crash is not left for good but reverted late,
@@ -2012,7 +2012,7 @@ async fn a_new_leader_reverts_a_second_crash_late_not_never() {
     assert_eq!(r.fake.count("RevertActor"), 2);
 }
 
-/// The second review of tenir-dev/tenir#325, finding 1, scenario B: a lease
+/// A lease
 /// that lapses and comes back to the same replica, with no other holder
 /// seen in between, starts a new term but no new memory: the replica knows
 /// its own reverts, so a session it reverted before the lapse is reverted
@@ -2048,7 +2048,7 @@ async fn a_lease_that_comes_back_to_the_same_replica_keeps_what_it_knows_of_cras
     assert_eq!(r.fake.count("RevertActor"), CRASHES_MOST);
 }
 
-/// The second review of tenir-dev/tenir#325, finding 1, scenario C: a
+/// A
 /// session that crash-loops while the lease goes from replica to replica,
 /// back and forth and to a new pod as a roll makes one, is reverted once by
 /// each replica, and no more, while none has led alone for the window: a
@@ -2103,7 +2103,7 @@ async fn a_crash_loop_across_changes_of_leader_is_reverted_once_by_each_replica(
     assert_eq!(r.fake.count("RevertActor"), 3 * CRASHES_MOST_NEW_LEADER);
 }
 
-/// The review of tenir-dev/tenir#325, finding 3: a session's crash count
+/// A session's crash count
 /// and its last save are forgotten when it is ended, also while Agent
 /// Substrate is still deleting it, so a session opened again under the
 /// same name (its actor has the same name) starts with neither. Fails when

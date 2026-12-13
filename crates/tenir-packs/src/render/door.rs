@@ -809,7 +809,7 @@ const MARK_FOREIGN_FILTER: &str = "mark_foreign_answers";
 /// [`DOOR_PREFIX`] header and [`RESTORED_HEADER`] from the agent's answer.
 const AGENT_STRIP_FILTER: &str = "strip_agent_door_headers";
 /// The header a session driver adds to the answers of a session it
-/// restored, until the session is saved again (design 6.4 step 4). The
+/// restored, until the session is saved again. The
 /// door drops it from the agent's own answer, so a caller reads it from the
 /// driver alone: an agent cannot say it was restored.
 pub const RESTORED_HEADER: &str = "tenir-session-restored";

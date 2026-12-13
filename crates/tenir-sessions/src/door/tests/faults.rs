@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! What goes wrong in a session's life (design section 7): a crash, which
+//! What goes wrong in a session's life: a crash, which
 //! is reverted to its last durable save; a 503 the door's access log shows,
 //! which nothing acts on; a draining worker, whose sessions are suspended.
 //! In real time, with the driver's quiet time after a suspend cut short.
@@ -87,7 +87,7 @@ async fn until(most: Duration, done: impl Fn() -> bool) -> bool {
     done()
 }
 
-/// Design section 7 and 6.4 step 4: a session Agent Substrate reads
+/// A session Agent Substrate reads
 /// crashed is reverted to its last durable save; the request that finds it
 /// waits for the revert and is let in; its answers carry
 /// `Tenir-Session-Restored` with the time of that save, until the session
@@ -126,7 +126,7 @@ async fn a_crashed_session_is_reverted_to_its_last_save_and_its_answers_say_so_u
     assert_eq!(restored_of(&answer), None);
 }
 
-/// The second review of tenir-dev/tenir#325, finding 2: a revert whose
+/// A revert whose
 /// answer was lost on its way back still tells the caller: the request that
 /// found the crash is let in, and its answer carries
 /// `Tenir-Session-Restored`. Fails when the driver takes the session it
@@ -147,7 +147,7 @@ async fn a_revert_whose_answer_was_lost_still_says_the_session_was_restored() {
     assert_eq!(restored_of(&answer), Some(restored_value(save)));
 }
 
-/// Design section 7 (C4), and the review of tenir-dev/tenir#325: a 503 the
+/// A 503 the
 /// door's log shows is acted on by nothing, whatever its body. A session
 /// whose process is dead while Agent Substrate reads it running is left as
 /// it is: no revert, no read of Agent Substrate, no refusal; its next
@@ -194,7 +194,7 @@ async fn a_503_the_door_reports_is_acted_on_by_nothing() {
     assert_eq!(refusal(&ended).0, 204);
 }
 
-/// The second review of tenir-dev/tenir#325, finding 1: a session that
+/// A session that
 /// crashes again after a revert by a replica that has not led alone for the
 /// crash window is not left crashed for the term. Its caller reads a fixed
 /// sentence with a `Retry-After` until the window has passed, and the sweep
@@ -261,7 +261,7 @@ async fn a_session_a_new_leader_will_not_revert_yet_is_reverted_once_it_may() {
 
 /// The draining workers as the stand-in Substrate reads them: what the
 /// driver learns from the worker pods in a cluster, where a pod marked for
-/// deletion is a `DRAINING` worker (C6b).
+/// deletion is a `DRAINING` worker.
 struct StandInWorkers(tenir_substrate::fake::Fake);
 
 impl crate::workers::Workers for StandInWorkers {
@@ -311,7 +311,7 @@ fn worker_of(r: &Rig, actor: &str) -> Option<String> {
         .map(|w| w.worker_pod)
 }
 
-/// Design section 7: a session on a worker Agent Substrate drains is
+/// A session on a worker Agent Substrate drains is
 /// suspended synchronously at its first moment without a request in
 /// flight; a request that comes meanwhile waits for that suspend; the next
 /// request resumes it on another worker, with the files it kept.
@@ -351,7 +351,7 @@ async fn a_session_on_a_draining_worker_is_suspended_once_its_request_ends_and_r
     );
 }
 
-/// Design section 7: a session whose request outlasts the wait after its
+/// A session whose request outlasts the wait after its
 /// worker was marked is suspended anyway, and the request is cut. Here the
 /// wait is 300 ms instead of 2 minutes.
 #[tokio::test]
@@ -373,7 +373,7 @@ async fn a_session_on_a_draining_worker_is_suspended_when_the_wait_is_over_with_
     );
 }
 
-/// The review of tenir-dev/tenir#325, finding 4: a draining session whose
+/// A draining session whose
 /// moment has passed is suspended whatever its backoff after a failed
 /// suspend says, since the worker does not wait. Order held: the worker is
 /// marked; the session's drain suspend fails, which backs it off 2 s; its
@@ -406,7 +406,7 @@ async fn a_draining_session_past_its_moment_is_suspended_whatever_its_backoff_sa
     );
 }
 
-/// The review of tenir-dev/tenir#325, finding 4: the drain suspends of one
+/// The drain suspends of one
 /// worker run [`DRAIN_AT_ONCE`] at a time, and the others follow as places
 /// free; every session is suspended. Fails when every session's suspend
 /// starts at once.
@@ -443,7 +443,7 @@ async fn a_draining_worker_s_sessions_are_suspended_at_most_four_at_once() {
     assert_eq!(r.fake.most_at_once("SuspendActor"), DRAIN_AT_ONCE);
 }
 
-/// The second review of tenir-dev/tenir#325, finding 3: a slot a drain
+/// A slot a drain
 /// suspend frees is taken by the worker's next ready session from the task
 /// that ended, with no sweep: one sweep starts the first four, and the two
 /// others follow as they end. Fails when a freed slot waits for the next
@@ -473,7 +473,7 @@ async fn a_drain_slot_that_frees_is_taken_at_once_with_no_sweep() {
     assert_eq!(r.fake.most_at_once("SuspendActor"), DRAIN_AT_ONCE);
 }
 
-/// The second review of tenir-dev/tenir#325, finding 3: a draining session
+/// A draining session
 /// busy until its deadline is suspended at the deadline, by a timer the
 /// sweep that saw the mark started, not at a later sweep. Fails when the
 /// suspend waits for a sweep.
@@ -494,7 +494,7 @@ async fn a_draining_session_s_suspend_starts_at_its_deadline_with_no_sweep() {
     );
 }
 
-/// The second review of tenir-dev/tenir#325, finding 5: past its deadline,
+/// Past its deadline,
 /// a drain suspend that keeps failing is asked again at most once every
 /// [`DRAIN_RETRY`], however often the sweep runs. Fails when it is asked at
 /// every sweep.
@@ -530,7 +530,7 @@ async fn a_drain_suspend_that_keeps_failing_past_its_deadline_waits_between_trie
     assert_eq!(state(&r, &one), ActorState::Running);
 }
 
-/// The second review of tenir-dev/tenir#325, finding 4: a session on a
+/// A session on a
 /// draining worker that waits for its turn among the worker's four is no
 /// session to make room with: a room suspend of it would run beside the
 /// four. With every place taken, a new session is refused instead. Fails
@@ -562,7 +562,7 @@ async fn a_room_suspend_does_not_pick_a_session_of_a_draining_worker() {
 }
 
 /// What the driver logs of a 503 the door answered for a request it let in,
-/// for the cluster check that records a dead process on a real Agent
+/// for a later change that tells a dead process apart on a real Agent
 /// Substrate: the line's flags, Envoy's details, the body's length and the
 /// router's `x-envoy-upstream-service-time` from the door's metadata, and
 /// nothing of another status.
@@ -602,7 +602,7 @@ fn the_driver_logs_what_the_door_s_line_says_of_a_503() {
     assert_eq!(facts_of_503(entry), None);
 }
 
-/// The second review of tenir-dev/tenir#325, finding 6: the driver's line
+/// The driver's line
 /// for a 503 is bounded for each agent, [`LINES_503_PER_MINUTE`] a minute,
 /// whatever rate a caller or an agent sets, and the first line of the next
 /// minute says how many were left out. Another agent has its own bound.
