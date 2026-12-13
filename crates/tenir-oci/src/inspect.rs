@@ -488,10 +488,14 @@ async fn inspect_within(
 
 /// The inspection of an image from its configuration, as JSON text, and its
 /// layers' sizes.
-/// A value the image's own words gave, in quotes with its escapes and cut
-/// at [`VALUE_CHARS_MAX`] characters, for an error that is said on a pull
-/// request.
+/// A value the image's own words gave, for an error that is said on a pull
+/// request: as it is when it is a plain word within [`VALUE_CHARS_MAX`]
+/// characters (`amd64`), otherwise in quotes with its escapes and cut there.
 fn quoted(value: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    if value.chars().count() <= VALUE_CHARS_MAX && value.chars().all(plain) {
+        return value.to_owned();
+    }
     let cut: String = value.chars().take(VALUE_CHARS_MAX).collect();
     let mut text = format!("{cut:?}");
     if value.chars().count() > VALUE_CHARS_MAX {
