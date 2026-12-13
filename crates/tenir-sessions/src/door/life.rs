@@ -67,7 +67,10 @@ pub(super) enum Busy {
 pub(super) enum Left {
     /// Agent Substrate holds no durable save of it.
     NoSave,
-    /// It crashed three times in ten minutes.
+    /// It crashed again after the restores the driver makes within ten
+    /// minutes ([`crate::driver::CRASHES_MOST`], or
+    /// [`crate::driver::CRASHES_MOST_NEW_LEADER`] while this replica has led
+    /// for less).
     TooOften,
 }
 

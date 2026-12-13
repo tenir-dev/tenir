@@ -232,8 +232,9 @@ impl Run {
 /// carry `Tenir-Session-Restored` with a time no later than that save, in
 /// RFC 3339 UTC, until it is saved again, and work written after that time
 /// is gone. A session with no durable save (one that crashed before its
-/// first save), and one that crashed for the fourth time within ten
-/// minutes, is not restored: it is refused 503 with no `Retry-After`, and a
+/// first save), and one that crashed again after three restores within ten
+/// minutes (after one, while the leading session driver has led for less
+/// than ten minutes), is not restored: it is refused 503 with no `Retry-After`, and a
 /// retry gets the same answer until its caller ends it. A session whose
 /// process exited while its sandbox runs is not restored either: Agent
 /// Substrate still reads it running, so each of its requests gets 503 with

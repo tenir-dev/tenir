@@ -1571,6 +1571,8 @@ async fn no_revert_for_a_connection_termination_while_the_driver_suspends_or_jus
     let mut r = rig().await;
     let quiet = Duration::from_millis(300);
     r.driver.set_suspend_quiet(quiet);
+    // Past a new leader's first crash window, which allows one revert.
+    r.driver.set_crash_window(quiet);
     let agent = notes();
     tokio::time::sleep(quiet).await;
 
@@ -1805,16 +1807,68 @@ async fn a_session_with_no_durable_save_is_not_reverted() {
     assert_eq!(state(&r, &live), ate::ActorState::Crashed);
 }
 
+/// A rig whose driver's crash window is `window` and has led for longer:
+/// it reverts [`CRASHES_MOST`] crashes of a session within the window.
+async fn led_past(window: Duration) -> Rig {
+    let mut r = rig().await;
+    r.driver.set_crash_window(window);
+    tokio::time::sleep(window + Duration::from_millis(50)).await;
+    r
+}
+
+/// Crashes `live` and asks its revert.
+async fn crash_and_revert(r: &Rig, agent: &DriverFile, live: &str) -> Result<Reverted, Error> {
+    r.fake.kill_sandbox(TEAM, live);
+    r.driver.revert(agent, live, RevertFor::Crash).await
+}
+
 /// Design section 7: after three crashes of one session in ten minutes,
 /// each reverted, the fourth is not reverted, and the session stays
-/// crashed. Another session has its own count.
+/// crashed. Another session has its own count. (A window of 2 s here.)
 #[tokio::test]
 async fn a_session_that_crashed_three_times_in_ten_minutes_is_left_crashed() {
-    let r = rig().await;
+    let r = led_past(Duration::from_secs(2)).await;
     let agent = notes();
     let live = saved_running(&r, &agent, "live").await;
     for _ in 0..CRASHES_MOST {
-        r.fake.kill_sandbox(TEAM, &live);
+        let done = crash_and_revert(&r, &agent, &live).await.unwrap();
+        assert!(matches!(done, Reverted::Done(_)), "{done:?}");
+        r.control.resume_actor(TEAM, &live).await.unwrap();
+    }
+    assert_eq!(
+        crash_and_revert(&r, &agent, &live).await.unwrap(),
+        Reverted::GivenUp {
+            crashes: CRASHES_MOST
+        }
+    );
+    assert_eq!(r.fake.count("RevertActor"), CRASHES_MOST);
+    assert_eq!(state(&r, &live), ate::ActorState::Crashed);
+    let other = saved_running(&r, &agent, "other").await;
+    let done = crash_and_revert(&r, &agent, &other).await.unwrap();
+    assert!(matches!(done, Reverted::Done(_)), "{done:?}");
+}
+
+/// The review of tenir-dev/tenir#325, finding 3: a revert counts once it
+/// has succeeded. Three reverts that Agent Substrate refused leave the
+/// count where it was, and the three that follow are made. Fails when the
+/// count goes up before the revert is sent.
+#[tokio::test]
+async fn a_revert_that_did_not_happen_is_not_counted() {
+    let r = led_past(Duration::from_secs(2)).await;
+    let agent = notes();
+    let live = saved_running(&r, &agent, "live").await;
+    r.fake.kill_sandbox(TEAM, &live);
+    for _ in 0..CRASHES_MOST {
+        r.fake.fail("RevertActor", Code::Unavailable, "no", 1);
+        assert!(
+            r.driver
+                .revert(&agent, &live, RevertFor::Crash)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(state(&r, &live), ate::ActorState::Crashed);
+    for _ in 0..CRASHES_MOST {
         let done = r
             .driver
             .revert(&agent, &live, RevertFor::Crash)
@@ -1822,8 +1876,8 @@ async fn a_session_that_crashed_three_times_in_ten_minutes_is_left_crashed() {
             .unwrap();
         assert!(matches!(done, Reverted::Done(_)), "{done:?}");
         r.control.resume_actor(TEAM, &live).await.unwrap();
+        r.fake.kill_sandbox(TEAM, &live);
     }
-    r.fake.kill_sandbox(TEAM, &live);
     assert_eq!(
         r.driver
             .revert(&agent, &live, RevertFor::Crash)
@@ -1833,15 +1887,60 @@ async fn a_session_that_crashed_three_times_in_ten_minutes_is_left_crashed() {
             crashes: CRASHES_MOST
         }
     );
-    assert_eq!(r.fake.count("RevertActor"), CRASHES_MOST);
-    assert_eq!(state(&r, &live), ate::ActorState::Crashed);
-    let other = saved_running(&r, &agent, "other").await;
-    r.fake.kill_sandbox(TEAM, &other);
-    let done = r
+}
+
+/// The review of tenir-dev/tenir#325, finding 3: a replica that has led for
+/// less than ten minutes does not know the reverts the other replica made
+/// before it took the lease, and reverts a crashed session once, not three
+/// more times. Fails when a new leader starts its count from nothing.
+#[tokio::test]
+async fn a_new_leader_reverts_a_crashed_session_once_in_its_first_ten_minutes() {
+    let r = rig().await;
+    let agent = notes();
+    let live = saved_running(&r, &agent, "live").await;
+    let done = crash_and_revert(&r, &agent, &live).await.unwrap();
+    assert!(matches!(done, Reverted::Done(_)), "{done:?}");
+    r.control.resume_actor(TEAM, &live).await.unwrap();
+    assert_eq!(
+        crash_and_revert(&r, &agent, &live).await.unwrap(),
+        Reverted::GivenUp {
+            crashes: CRASHES_MOST_NEW_LEADER
+        }
+    );
+    assert_eq!(r.fake.count("RevertActor"), 1);
+}
+
+/// The review of tenir-dev/tenir#325, finding 3: a session's crash count
+/// and its last save are forgotten when it is ended, also while Agent
+/// Substrate is still deleting it, so a session opened again under the
+/// same name (its actor has the same name) starts with neither. Fails when
+/// only a finished delete forgets them.
+#[tokio::test]
+async fn an_ended_session_s_crashes_and_save_are_forgotten_while_its_end_is_under_way() {
+    let r = rig().await;
+    let agent = notes();
+    let live = saved_running(&r, &agent, "live").await;
+    let saved = r
         .driver
-        .revert(&agent, &other, RevertFor::Crash)
+        .suspend(&agent, &live, SuspendFor::Save)
         .await
         .unwrap();
+    assert!(matches!(saved, Suspended::Done(_)), "{saved:?}");
+    assert!(r.driver.last_save(&live).is_some());
+    r.control.resume_actor(TEAM, &live).await.unwrap();
+    let done = crash_and_revert(&r, &agent, &live).await.unwrap();
+    assert!(matches!(done, Reverted::Done(_)), "{done:?}");
+    let whole = r.fake.actor(TEAM, &live).unwrap();
+    r.fake.delete_slowly(Duration::from_secs(10));
+    assert_eq!(
+        r.driver.delete_session(&whole).await.unwrap(),
+        Deleted::Deleting
+    );
+    assert_eq!(r.driver.last_save(&live), None);
+    r.fake.advance(Duration::from_secs(10));
+    let again = saved_running(&r, &agent, "live").await;
+    assert_eq!(again, live, "the same name, the same actor's name");
+    let done = crash_and_revert(&r, &agent, &again).await.unwrap();
     assert!(matches!(done, Reverted::Done(_)), "{done:?}");
 }
 

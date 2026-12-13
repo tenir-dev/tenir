@@ -14,7 +14,7 @@
 //! | A request needs a place to run and the agent runs `atOnce` sessions | Suspends the running session quiet longest with no request in flight, waits for the suspend, then lets the request in; one place for one session, however many of its requests come at once | The answer, later by the save; 503 with `Retry-After` when none can be suspended, or when the suspend outlasts [`super::WAIT_MOST`] (the place it frees is then held for the retry, [`super::HOLD_FOR`] at most) |
 //! | A request for a session with a suspend under way | Waits for the suspend to end, up to [`super::WAIT_MOST`] from the question's arrival, then lets the request in, and the router resumes the session; the session keeps its place through the suspend, for [`super::HOLD_FOR`] at most | Nothing at an idle suspend, one resume at a save; 503 with `Retry-After` past the wait |
 //! | A request for a session with an end under way | Lets nothing in | 503 with `Retry-After` |
-//! | A session Agent Substrate reads crashed | Reverts it to its last durable save, and the request waits for the revert; with no durable save, or a fourth crash within ten minutes, lets nothing in and gives back its place | The answer, with `Tenir-Session-Restored` until the next save; else 503 with a fixed sentence: end the session |
+//! | A session Agent Substrate reads crashed | Reverts it to its last durable save, and the request waits for the revert; with no durable save, or a crash after three restores within ten minutes (one while the replica has led for less), lets nothing in and gives back its place | The answer, with `Tenir-Session-Restored` until the next save; else 503 with a fixed sentence: end the session |
 //! | A session on a worker whose pod is marked for deletion | Suspends it synchronously at its first moment without a request in flight, 2 minutes after the mark at the latest (`Door::drain`) | A request meanwhile waits up to 2 s, then 503 with `Retry-After`; the next resumes it on another worker |
 //! | The door's log shows a 503 for a session, `503 … connection termination` among them | Nothing: a 503 is no proof of a dead process (the module `door`, "Not here") | The 503, each time, until the caller ends the session |
 //!
@@ -565,8 +565,7 @@ impl<L: Lease> Door<L> {
                 Some(Left::TooOften) => Place::No(Refused::fixed(
                     Sentence::CrashedOften,
                     format!(
-                        "session {actor} is crashed, as Agent Substrate reads it, for the {}th time in {} minutes",
-                        crate::driver::CRASHES_MOST + 1,
+                        "session {actor} is crashed, as Agent Substrate reads it, again after the restores the driver makes within {} minutes",
                         crate::driver::CRASH_WINDOW.as_secs() / 60
                     ),
                 )),

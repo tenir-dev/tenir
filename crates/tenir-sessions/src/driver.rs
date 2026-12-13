@@ -367,8 +367,19 @@ pub enum RevertFor {
 }
 
 /// How many crashes of one session the driver reverts within
-/// [`CRASH_WINDOW`] (design section 7): the next is left crashed.
+/// [`CRASH_WINDOW`] (design section 7): the next is left crashed. A revert
+/// counts once it has succeeded.
 pub const CRASHES_MOST: usize = 3;
+
+/// How many crashes of one session a replica reverts while it has led for
+/// less than [`CRASH_WINDOW`]: the reverts the other replica made before it
+/// took the lease are known to neither, so a session that crash-loops
+/// across a change of leader is reverted at most [`CRASHES_MOST`] + 1 times
+/// in ten minutes, not three more at every change. The driver's `Reverted`
+/// Events cannot rebuild the count: they are kept for each agent and
+/// reason, one series with a count and the last message, not for each
+/// session, and a write that fails is not tried again.
+pub const CRASHES_MOST_NEW_LEADER: usize = 1;
 
 /// The window [`CRASHES_MOST`] counts in.
 pub const CRASH_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -398,8 +409,10 @@ pub enum Reverted {
     /// reverted such a session (C4 reverted sessions saved synchronously
     /// first), and the driver asks none: the session is left crashed.
     NoSave,
-    /// Not reverted: the session crashed [`CRASHES_MOST`] times within
-    /// [`CRASH_WINDOW`], each reverted, and is left crashed.
+    /// Not reverted: this replica reverted the session `crashes` times
+    /// within [`CRASH_WINDOW`], [`CRASHES_MOST`], or
+    /// [`CRASHES_MOST_NEW_LEADER`] while it has led for less than that
+    /// window, and it is left crashed.
     GivenUp { crashes: usize },
 }
 
@@ -563,8 +576,10 @@ pub struct Driver<L> {
     /// wall clock: what `Tenir-Session-Restored` says after a revert.
     saves: std::sync::Mutex<BTreeMap<String, SystemTime>>,
     /// The crashes this replica reverted, by session, within
-    /// [`CRASH_WINDOW`].
+    /// [`CRASH_WINDOW`]: each once its revert succeeded.
     crashes: std::sync::Mutex<BTreeMap<String, Vec<tokio::time::Instant>>>,
+    /// [`CRASH_WINDOW`], or less in a test.
+    crash_window: Duration,
     /// Where the driver's Events go, when it writes them (S18).
     events: Option<Events>,
     /// The templates Substrate refused, by name, and when to ask again
@@ -803,6 +818,7 @@ impl<L: Lease> Driver<L> {
             acts: std::sync::Mutex::new(BTreeMap::new()),
             saves: std::sync::Mutex::new(BTreeMap::new()),
             crashes: std::sync::Mutex::new(BTreeMap::new()),
+            crash_window: CRASH_WINDOW,
             events: None,
             refused_templates: std::sync::Mutex::new(BTreeMap::new()),
             template_retry: TEMPLATE_RETRY_FIRST,
@@ -853,6 +869,13 @@ impl<L: Lease> Driver<L> {
     #[cfg(test)]
     pub(crate) fn set_suspend_quiet(&mut self, quiet: Duration) {
         self.quiet = quiet;
+    }
+
+    /// Another window than [`CRASH_WINDOW`], for the tests that run in
+    /// real time.
+    #[cfg(test)]
+    pub(crate) fn set_crash_window(&mut self, window: Duration) {
+        self.crash_window = window;
     }
 
     /// The same driver with another quiet time than [`SUSPEND_QUIET`]: for
@@ -930,23 +953,43 @@ impl<L: Lease> Driver<L> {
             .copied()
     }
 
-    /// Counts a crash of `actor` at `now`, unless it already crashed
-    /// [`CRASHES_MOST`] times within [`CRASH_WINDOW`]: then how many.
-    fn count_crash(&self, actor: &str, now: tokio::time::Instant) -> Result<(), usize> {
+    /// How many crashes of `actor` this replica reverted within
+    /// [`CRASH_WINDOW`] before `now`, when that is as many as it may revert
+    /// now: [`CRASHES_MOST`], or [`CRASHES_MOST_NEW_LEADER`] while it has led
+    /// for less than the window. `None` when it may revert one more.
+    fn crashes_spent(&self, actor: &str, now: tokio::time::Instant) -> Option<usize> {
+        let window = self.crash_window;
         let mut crashes = self.crashes.lock().unwrap_or_else(|e| e.into_inner());
         crashes.retain(|_, at| {
-            at.retain(|t| now.saturating_duration_since(*t) < CRASH_WINDOW);
+            at.retain(|t| now.saturating_duration_since(*t) < window);
             !at.is_empty()
         });
-        let at = crashes.entry(actor.to_owned()).or_default();
-        if at.len() >= CRASHES_MOST {
-            return Err(at.len());
-        }
-        at.push(now);
-        Ok(())
+        let new_leader = self
+            .leadership
+            .term_since()
+            .is_none_or(|term| now.saturating_duration_since(term) < window);
+        let most = if new_leader {
+            CRASHES_MOST_NEW_LEADER
+        } else {
+            CRASHES_MOST
+        };
+        let reverted = crashes.get(actor).map_or(0, Vec::len);
+        (reverted >= most).then_some(reverted)
     }
 
-    /// Forgets what this replica keeps of `actor`, which is gone.
+    /// Counts a revert of `actor`'s crash that succeeded at `now`.
+    fn count_revert(&self, actor: &str, now: tokio::time::Instant) {
+        self.crashes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(actor.to_owned())
+            .or_default()
+            .push(now);
+    }
+
+    /// Forgets what this replica keeps of `actor`, which is gone or going:
+    /// a session opened again under the same name is a new one, with no
+    /// crash and no save of the old one's.
     fn forget(&self, actor: &str) {
         self.saves
             .lock()
@@ -1830,7 +1873,7 @@ impl<L: Lease> Driver<L> {
         let counting = agent_of(actor.name())
             .map(|(agent, kind)| Counting::start(&self.counts, term, agent, kind));
         let done = self.delete_whole(actor).await;
-        if matches!(done, Ok(Deleted::Now)) {
+        if matches!(done, Ok(Deleted::Now | Deleted::Deleting)) {
             self.forget(actor.name());
         }
         if let (Ok(Deleted::Now | Deleted::Deleting), Some((agent, _))) =
@@ -2095,13 +2138,12 @@ impl<L: Lease> Driver<L> {
             );
             return Ok(Reverted::NoSave);
         }
-        if let Err(crashes) = self.count_crash(actor, tokio::time::Instant::now()) {
+        if let Some(crashes) = self.crashes_spent(actor, tokio::time::Instant::now()) {
             self.note(
                 agent.agent.as_str(),
                 Reason::Crashed,
                 format!(
-                    "session {actor} is left crashed: it crashed {} times within {} minutes, each reverted ({crash})",
-                    crashes + 1,
+                    "session {actor} is left crashed: it crashed again after {crashes} restores within {} minutes ({crash})",
                     CRASH_WINDOW.as_secs() / 60
                 ),
             );
@@ -2116,6 +2158,7 @@ impl<L: Lease> Driver<L> {
         }
         match self.control.revert_actor(&self.atespace, actor).await {
             Ok(done) => {
+                self.count_revert(actor, tokio::time::Instant::now());
                 let said = match (why, session.crash_message()) {
                     (_, Some(message)) if !message.is_empty() => {
                         format!("Agent Substrate's crash message: {message}")
