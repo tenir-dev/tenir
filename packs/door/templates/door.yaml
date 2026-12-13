@@ -89,7 +89,11 @@ spec:
           # not follow the node's cores (door.rs, WORKERS).
           # A drain tells every caller's connection at once to move to the
           # other pod (Connection: close, GOAWAY), not a share that grows
-          # over the drain time: the pod's stop below starts it.
+          # over the drain time: the pod's stop below starts it. A change of
+          # the listeners file drains the same way: when a team's first or
+          # last agent changes the agents' listener, every connection is told
+          # to close at its next answer and its caller reconnects; no request
+          # is cut.
           command: [/usr/local/bin/envoy, -c, /etc/door/bootstrap.yaml, --log-level, info, --concurrency, "2", --drain-strategy, immediate]
           securityContext:
             allowPrivilegeEscalation: false
