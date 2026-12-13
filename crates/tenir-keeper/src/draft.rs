@@ -739,6 +739,15 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
         ),
     };
     let _ = writeln!(out, "Staged:          {staged}");
+    // One architecture's image is staged, not the index: a node of another
+    // cannot run it.
+    if let Some(i) = &card.found.inspection {
+        let _ = writeln!(
+            out,
+            "                 for {}/{} alone: nodes of another architecture cannot run it",
+            i.os, i.architecture
+        );
+    }
     let _ = writeln!(
         out,
         "Read from image: {}",

@@ -554,6 +554,7 @@ async fn a_declared_agent_is_drafted_from_its_staged_image_and_inspection() {
         "Not covered:     the quality of answers · token spend · work that goes on after an answer · new versions and retiring, which are not built",
         "Runs on:         Agent Substrate actors · gVisor · Tenir's door",
         "Asks you first:  a new model, tool, host, agent or caller",
+        "Staged:          ghcr.io/acme/helper:1.0 copied into ghcr.io/acme/agents by its digest, nothing added\n                 for linux/arm64 alone: nodes of another architecture cannot run it",
         "Accept it with `tenir accept growth/helper`",
     ] {
         assert!(card.contains(line), "{line}\n{card}");
