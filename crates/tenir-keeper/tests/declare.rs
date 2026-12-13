@@ -990,6 +990,43 @@ async fn an_agent_s_refused_card_holds_that_declaration_alone() {
     assert_eq!(cards(&said(&keeper, &scribe).await), 1, "once");
 }
 
+/// Where no session fits in the team's allocation next to its other
+/// workloads, the card says so and that 1 is proposed; where the team has
+/// no allocation, it says that (review finding 8).
+#[tokio::test]
+async fn an_agent_s_card_says_when_no_session_fits() {
+    let charter = charter(&host(&TempDir::new().unwrap())).await;
+    let found = staged_found("ghcr.io/acme/helper:1.0");
+    let declared = |team: &str| -> tenir_record::workload::Workload {
+        tenir_record::parse::from_yaml(&format!(
+            "kind: Workload\nversion: v1alpha1\ntype: agent\nteam: {team}\nimage: ghcr.io/acme/helper:1.0\n"
+        ))
+        .unwrap()
+    };
+    let full: tenir_record::workload::Workload = tenir_record::parse::from_yaml(
+        "kind: Workload\nversion: v1alpha1\ntype: agent\nteam: growth\nimage: ghcr.io/acme/other@sha256:5555555555555555555555555555555555555555555555555555555555555555\nserve: { ready: /r, callers: [growth/notes] }\nallocation: { cpu: '4', memory: 8Gi, atOnce: 1 }\n",
+    )
+    .unwrap();
+    let agent =
+        tenir_keeper::draft::complete_agent(&declared("growth"), &found, &charter, &[&full]);
+    assert_eq!(agent.completed.allocation.as_ref().unwrap().at_once, 1);
+    assert!(
+        agent.proposed.iter().any(|p| p
+            == "1 running at once: none fits in growth's allocation next to its other workloads, so 1 is proposed and the gate asks ops for the room"),
+        "{:?}",
+        agent.proposed
+    );
+    let agent = tenir_keeper::draft::complete_agent(&declared("growth"), &found, &charter, &[]);
+    assert!(
+        agent
+            .proposed
+            .iter()
+            .any(|p| p.starts_with("4 running at once, what growth's allocation holds")),
+        "{:?}",
+        agent.proposed
+    );
+}
+
 /// What the stage Job reports is checked: a staged image outside the
 /// charter's registry, or with another digest than the inspected image's,
 /// holds the draft with the reason (review finding 10).

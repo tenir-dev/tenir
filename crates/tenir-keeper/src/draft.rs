@@ -491,19 +491,18 @@ pub struct AgentDraft {
 }
 
 /// How many sessions of `cpu` and `memory` fit in the team's allocation
-/// next to its other accepted workloads, at their own `atOnce`: at least 1,
-/// at most `max`. With no allocation for the team, 1: the gate then sends
-/// the allocation to ops.
+/// next to its other accepted workloads, at their own `atOnce`: at most
+/// `max`, and 0 when none fits. With no allocation for the team, `None`.
+/// Where none fits the draft proposes 1, and the gate sends the room for it
+/// to ops.
 pub fn sessions_that_fit(
     cpu: &Quantity,
     memory: &Quantity,
     share: Option<&Allocation>,
     others: &[&Workload],
     max: u32,
-) -> u32 {
-    let Some(share) = share else {
-        return 1;
-    };
+) -> Option<u32> {
+    let share = share?;
     let held = |f: fn(&WorkloadAllocation) -> u128| {
         others
             .iter()
@@ -517,7 +516,7 @@ pub fn sessions_that_fit(
         .millis()
         .saturating_sub(held(|o| o.memory.millis()));
     let fit = (free_cpu / cpu.millis().max(1)).min(free_memory / memory.millis().max(1));
-    u32::try_from(fit).unwrap_or(u32::MAX).clamp(1, max.max(1))
+    Some(u32::try_from(fit).unwrap_or(u32::MAX).min(max.max(1)))
 }
 
 fn listed_or(items: &[String], none: &str) -> String {
@@ -646,14 +645,23 @@ pub fn complete_agent(
         let cpu = draft.map_or_else(|| quantity("1".into()), |a| a.cpu.clone());
         let memory = draft.map_or_else(|| quantity("2Gi".into()), |a| a.memory.clone());
         let share = charter.team_allocation(&workload.team);
-        let at_once = sessions_that_fit(&cpu, &memory, share, others, max);
+        let fit = sessions_that_fit(&cpu, &memory, share, others, max);
+        let at_once = fit.unwrap_or(1).max(1);
         proposed.push(format!(
             "{cpu} CPU and {memory} for each running session, the charter's draft allocation"
         ));
-        proposed.push(format!(
-            "{at_once} running at once, what {}'s allocation holds next to its other workloads, at most its {max} sessions",
-            workload.team
-        ));
+        let team = &workload.team;
+        proposed.push(match fit {
+            None => format!(
+                "1 running at once: {team} has no allocation in the charter, so the gate asks ops for one"
+            ),
+            Some(0) => format!(
+                "1 running at once: none fits in {team}'s allocation next to its other workloads, so 1 is proposed and the gate asks ops for the room"
+            ),
+            Some(n) => format!(
+                "{n} running at once, what {team}'s allocation holds next to its other workloads, at most its {max} sessions"
+            ),
+        });
         workload.allocation = Some(WorkloadAllocation {
             cpu,
             memory,
