@@ -4732,3 +4732,93 @@ async fn a_held_first_step_that_a_release_planned_away_never_merges() {
         "never merged"
     );
 }
+
+/// Before Agent Substrate's upgrade starts, a pin of it in the charter at
+/// the version it runs is a way out of the wait for the drivers: the plan
+/// no longer leads to the upgrade, so nothing waits.
+#[tokio::test]
+async fn a_pin_takes_an_upgrade_that_waits_for_the_drivers_away() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    checks.driver_down(
+        "growth",
+        "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
+    );
+    let keeper = keeper_with(
+        &dir,
+        &built_before(&["agent-substrate"]),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    let (_, held) = tick_until(&keeper, |s| matches!(s, Status::AwaitingDrivers { .. })).await;
+    let Status::AwaitingDrivers { step, why, .. } = held else {
+        unreachable!()
+    };
+    assert_eq!(step, "The upgrade of agent-substrate");
+    assert!(
+        why.contains("Ops can also take the change away: if its first pull request is open, closing it declines the change, and for an upgrade, a pin of the component in the charter at the version it runs holds the upgrade back; a settings change of the pool has no pin."),
+        "{why}"
+    );
+    let record = head(&keeper).await;
+    let runs = record.platforms[&lab()]
+        .component("agent-substrate")
+        .unwrap()
+        .version
+        .clone();
+    let path = "charter/lab.yaml".to_owned();
+    let text = String::from_utf8(record.files[&path].clone()).unwrap();
+    assert!(!text.contains("\npins:"), "{text}");
+    let pinned = format!("{text}pins:\n  - {{ component: agent-substrate, version: {runs} }}\n");
+    person_commits(&keeper, BTreeMap::from([(path, Some(pinned.into_bytes()))])).await;
+    for status in waits(&keeper, 4).await {
+        assert!(
+            !matches!(
+                status,
+                Status::AwaitingDrivers { .. } | Status::Opened { .. }
+            ),
+            "{status:?}"
+        );
+    }
+    assert!(open(&keeper).await.is_empty());
+}
+
+/// Before Agent Substrate's upgrade starts, its first pull request open and
+/// held for a driver: closing it is a way out, which declines the change.
+#[tokio::test]
+async fn closing_a_held_first_pull_request_declines_the_change() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let keeper = keeper_with(
+        &dir,
+        &built_before(&["agent-substrate"]),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    let (opened, _) = tick_until(&keeper, |s| matches!(s, Status::Opened { .. })).await;
+    assert!(opened[0].ends_with("the certificates step"), "{opened:#?}");
+    let held = titled(&keeper, &opened[0]).await;
+    checks.driver_down(
+        "growth",
+        "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
+    );
+    assert!(matches!(
+        keeper.tick().await,
+        Status::AwaitingDrivers { .. }
+    ));
+    keeper.host.close_change(&held.change).await.unwrap();
+    let said = never_merges(&keeper, &held, 6).await;
+    assert!(
+        !matches!(said.last(), Some(Status::AwaitingDrivers { .. })),
+        "{said:#?}"
+    );
+    let record = head(&keeper).await;
+    assert!(
+        record
+            .changelog
+            .values()
+            .any(|e| e.summary.contains("agent-substrate") && e.outcome == Some(Outcome::Declined)),
+        "{said:#?}"
+    );
+}
