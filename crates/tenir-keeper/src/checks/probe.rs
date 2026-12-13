@@ -13,6 +13,7 @@ use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::core::v1::{
     ConfigMap, PersistentVolumeClaim, Pod, PodSpec, Service, ServiceAccount,
 };
+use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::networking::v1::NetworkPolicy;
 use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
@@ -29,7 +30,7 @@ use tenir_record::values::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::platform::{
-    ArgsRolled, Bindings, InitState, JobState, LiveObject, NodeRoom, PodAddress, PolicyRead,
+    ArgsRolled, Bindings, InitState, JobState, LeaseRead, LiveObject, NodeRoom, PodAddress, PolicyRead,
     PoolState, Probe, PullWait, RollState, Room, Unscheduled, Workload,
 };
 
@@ -862,6 +863,21 @@ impl KubeProbe {
 }
 
 impl Probe for KubeProbe {
+    async fn lease(&self, namespace: &str, name: &str) -> Result<Option<LeaseRead>, String> {
+        Ok(self
+            .reader
+            .get_in::<Lease>(namespace, name)
+            .await
+            .map_err(text)?
+            .map(|l| {
+                let spec = l.spec.unwrap_or_default();
+                LeaseRead {
+                    holder: spec.holder_identity.unwrap_or_default(),
+                    renewed: spec.renew_time.map(|t| t.0.as_second()),
+                    seconds: spec.lease_duration_seconds.map(i64::from),
+                }
+            }))
+    }
     async fn workload(
         &self,
         kind: WorkloadKind,

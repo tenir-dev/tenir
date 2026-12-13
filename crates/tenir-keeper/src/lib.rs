@@ -167,6 +167,12 @@ impl Checker for NoChecks {
 /// `progressDeadlineSeconds`): an hour holds both, with room for Argo CD.
 pub const ROUTER_WITHIN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+/// How long a step that restarts the pool's workers waits, by default, for
+/// every team's session driver to have a replica that leads before the
+/// status calls the wait overdue. A rollout of a driver leaves a gap of
+/// seconds, and a crashed leader up to 15 (design 19.9): an hour is a fault.
+pub const DRIVERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 /// How long a step's objects have, by default, from the merge of the step's
 /// pull request, to be applied synced and healthy.
 pub const APPLY_WITHIN: std::time::Duration = std::time::Duration::from_secs(30 * 60);
@@ -214,6 +220,15 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// by the change's phase and version: a cache that a restart empties,
     /// which only makes the wait start again.
     router_since: Mutex<BTreeMap<String, Timestamp>>,
+    /// How long a step that restarts the pool's workers waits for every
+    /// team's session driver to have a replica that leads before the status
+    /// says that it is overdue and that nothing rolls without ops. The wait
+    /// itself goes on until the drivers lead (`drivers_wait`).
+    pub drivers_within: std::time::Duration,
+    /// When this keeper first saw each team's session driver without a
+    /// leader, by team: a cache that a restart empties, which only makes the
+    /// wait start again.
+    drivers_since: Mutex<BTreeMap<String, Timestamp>>,
     /// When this keeper last saw a step's pod wait to pull Tenir's image for
     /// a cause a pull Secret answers, by the step's changelog entry and id:
     /// the step's time to apply runs from then at the earliest, so the time
@@ -375,6 +390,8 @@ impl<H, S> Keeper<H, S> {
             apply_within: APPLY_WITHIN,
             router_within: ROUTER_WITHIN,
             router_since: Mutex::new(BTreeMap::new()),
+            drivers_within: DRIVERS_WITHIN,
+            drivers_since: Mutex::new(BTreeMap::new()),
             pull_waited: Mutex::new(BTreeMap::new()),
             driver_pass: served::DRIVER_PASS,
             room_said: Mutex::new(None),
@@ -445,6 +462,8 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             apply_within: self.apply_within,
             router_within: self.router_within,
             router_since: self.router_since,
+            drivers_within: self.drivers_within,
+            drivers_since: self.drivers_since,
             pull_waited: self.pull_waited,
             driver_pass: self.driver_pass,
             room_said: self.room_said,
@@ -2835,6 +2854,20 @@ where
                 .await
                 .map(Some);
         }
+        // A change that restarts workers waits for every team's session
+        // driver to lead, before its schedules are paused and before it
+        // opens or merges (design 11).
+        if settings.restarts
+            && let Some(held) = self
+                .drivers_wait(
+                    platform,
+                    &format!("The change of {}'s settings", settings.component.name),
+                    "",
+                )
+                .await
+        {
+            return Ok(Some(held));
+        }
         if settings.pauses {
             return self
                 .pause_for(record, platform, settings, id, branch)
@@ -3524,6 +3557,31 @@ where
                 }
             }
         }
+        // An upgrade of the worker pool restarts its workers, and so does
+        // a first step that rolls pools.
+        let rolls = planned.steps.first().is_some_and(|first| {
+            self.packs
+                .get(planned.component.pack.as_str())
+                .is_some_and(|pack| {
+                    execute::phase_steps(pack, planned.phase, &planned.component.version)
+                        .into_iter()
+                        .find(|s| s.id.as_str() == first.id)
+                        .is_some_and(|s| s.action == Some(Action::RollPools))
+                })
+        });
+        if (rolls
+            || (planned.phase == Phase::Upgrade
+                && planned.component.pack.as_str() == tenir_packs::index::WORKER_POOL))
+            && let Some(held) = self
+                .drivers_wait(
+                    platform,
+                    &format!("The upgrade of {}", planned.component.name),
+                    "",
+                )
+                .await
+        {
+            return Ok(held);
+        }
         match self.router_wait(record, platform, planned).await? {
             RouterWait::Open => {}
             RouterWait::Waits(waiting) => return Ok(waiting),
@@ -3534,6 +3592,70 @@ where
             }
         }
         self.open_first(record, platform, planned, None).await
+    }
+
+    /// Design section 11, for a step that restarts the pool's workers: every
+    /// team that has a placed agent has a session driver with a replica that
+    /// leads, or the step does not start. `None` when every one does, and on
+    /// a platform with no placed agent, which asks the cluster nothing. Else
+    /// the status names the teams whose driver does not lead and since when
+    /// this keeper saw it, with what it read, and `extra` after it.
+    ///
+    /// The wait has no end of its own: nothing rolls the pool, or merges the
+    /// step, without a leader for every team, and a person's word cannot
+    /// change that, since the sessions on a worker that goes away are saved
+    /// by its team's driver alone. Past `drivers_within` the status says it
+    /// is overdue, and what to look at.
+    async fn drivers_wait(&self, platform: &Platform, step: &str, extra: &str) -> Option<Status> {
+        let teams: BTreeMap<String, Name> = platform
+            .agents
+            .iter()
+            .map(|a| (a.workload.team.to_string(), a.workload.team.clone()))
+            .collect();
+        if teams.is_empty() {
+            return None;
+        }
+        let teams: Vec<Name> = teams.into_values().collect();
+        let down = self.checker.drivers_down(&teams).await;
+        let at = now();
+        let mut seen = self.drivers_since.lock().ok()?;
+        seen.retain(|team, _| down.iter().any(|d| d.team.as_str() == team));
+        if down.is_empty() {
+            return None;
+        }
+        let mut earliest = at;
+        let mut said = Vec::new();
+        for d in &down {
+            let since = *seen.entry(d.team.to_string()).or_insert(at);
+            if since.as_jiff() < earliest.as_jiff() {
+                earliest = since;
+            }
+            said.push(format!("{} since {since}: {}", d.team, d.why));
+        }
+        let late = past(earliest, self.drivers_within, at);
+        let names: Vec<String> = down.iter().map(|d| d.team.to_string()).collect();
+        let mut why = format!(
+            "{step} waits: the session driver of {} has no replica that leads ({}). The step does not start until every team's driver does, so that no session loses what it wrote since its last save.",
+            names.join(", "),
+            said.join("; ")
+        );
+        if late {
+            why.push_str(&format!(
+                " This has lasted over {}m. Nothing is rolled without a leader for every team: look at the driver's pods and Lease in each team's runs namespace; the keeper goes on by itself once they lead. A restart of the keeper counts the time again.",
+                self.drivers_within.as_secs() / 60
+            ));
+        }
+        if !extra.is_empty() {
+            why.push(' ');
+            why.push_str(extra);
+        }
+        Some(Status::AwaitingDrivers {
+            step: step.to_owned(),
+            teams: names,
+            since: earliest.to_string(),
+            late,
+            why,
+        })
     }
 
     /// Whether the change of the door waits on Agent Substrate's router
@@ -4358,6 +4480,19 @@ where
                 other => other,
             });
         }
+        // The new settings restart the workers: every team's driver must
+        // lead before the pull request that brings them opens or merges.
+        let words = self.paused_words(record, change).await;
+        if let Some(held) = self
+            .drivers_wait(
+                platform,
+                &format!("The {} step of {}'s settings change", step.id, component.name),
+                &words,
+            )
+            .await
+        {
+            return Ok(held);
+        }
         let mut next = platform.clone();
         if let Some(wanted) = plan::settings_for(
             record,
@@ -5102,6 +5237,19 @@ where
                 .find(|c| c.name == component.name)
                 .expect("the component");
             if let Some(following) = steps.get(index + 1) {
+                // A step that rolls the worker pools waits for every team's
+                // session driver to lead (design 11).
+                if following.action == Some(Action::RollPools)
+                    && let Some(held) = self
+                        .drivers_wait(
+                            platform,
+                            &format!("The {} step of {}", following.id, component.name),
+                            "",
+                        )
+                        .await
+                {
+                    return Ok(held);
+                }
                 // The next step is the new release's to render: its keeper,
                 // which the passed step started, continues from here.
                 if !following.by_current

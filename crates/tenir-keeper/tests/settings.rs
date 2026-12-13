@@ -94,11 +94,28 @@ type Asked = (String, Vec<String>);
 struct Checks {
     roll: Arc<Mutex<Roll>>,
     asked: Arc<Mutex<Vec<Asked>>>,
+    /// The teams whose session driver has no replica that leads, and why.
+    down: Arc<Mutex<BTreeMap<String, String>>>,
+    /// How many times the drivers were asked about.
+    drivers_asked: Arc<Mutex<usize>>,
 }
 
 impl Checks {
     fn set(&self, roll: Roll) {
         *self.roll.lock().unwrap() = roll;
+    }
+
+    /// The team's driver holds no fresh lease, for `why`.
+    fn driver_down(&self, team: &str, why: &str) {
+        self.down
+            .lock()
+            .unwrap()
+            .insert(team.to_owned(), why.to_owned());
+    }
+
+    /// The team's driver has a replica that leads.
+    fn driver_leads(&self, team: &str) {
+        self.down.lock().unwrap().remove(team);
     }
 
     /// The checks the step `step` was last asked with.
@@ -115,6 +132,21 @@ impl Checks {
 }
 
 impl Checker for Checks {
+    async fn drivers_down(&self, teams: &[Name]) -> Vec<tenir_keeper::execute::DriverDown> {
+        *self.drivers_asked.lock().unwrap() += 1;
+        let down = self.down.lock().unwrap();
+        teams
+            .iter()
+            .filter_map(|team| {
+                down.get(team.as_str())
+                    .map(|why| tenir_keeper::execute::DriverDown {
+                        team: team.clone(),
+                        why: why.clone(),
+                    })
+            })
+            .collect()
+    }
+
     async fn check(&self, _: &Name, _: &Component, _: &Pack, step: &Step) -> Vec<CheckRecord> {
         let names: Vec<String> = step.checks.iter().map(ToString::to_string).collect();
         self.asked
@@ -3020,4 +3052,164 @@ async fn the_door_s_time_to_apply_runs_again_from_the_last_wait() {
         failed.starts_with("Install door ") && failed.ends_with("the door step failed its checks"),
         "{failed}"
     );
+}
+
+/// The record `files` with its agent `growth/release-helper` placed, and the
+/// worker pool's drain hook at 10 seconds where the plan asks 30: the pool's
+/// change restarts every worker, and the platform has a team with a driver.
+fn with_a_placed_agent(files: Files) -> Files {
+    let packs = Index::builtin().unwrap();
+    let (record, errors) = Snapshot::from_files(
+        files
+            .iter()
+            .filter_map(|(path, bytes)| Some((path.clone(), bytes.clone()?)))
+            .collect(),
+    );
+    assert!(errors.is_empty(), "{errors:#?}");
+    let mut platform = record.platforms[&lab()].clone();
+    let agent = WorkloadRef::parse("growth/release-helper").unwrap();
+    platform.agents.push(
+        tenir_record::platform::PlacedAgent::of(&agent, &record.workloads[&agent].workload, None)
+            .unwrap(),
+    );
+    platform
+        .components
+        .iter_mut()
+        .find(|c| c.name.as_str() == "tenir-workers")
+        .unwrap()
+        .parameters
+        .insert(
+            "preStopSeconds".into(),
+            Parameter::Text("10".into()),
+        );
+    let mut files = files;
+    for (path, bytes) in tenir_keeper::execute::platform_files(&record, &lab(), &packs, &platform)
+        .unwrap()
+    {
+        files.insert(path.to_string(), bytes);
+    }
+    files
+}
+
+/// A pool change that restarts workers goes on as it does today while every
+/// team's session driver has a replica that leads: no word of the drivers.
+#[tokio::test]
+async fn a_pool_change_with_every_driver_leading_goes_on_as_today() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let keeper = keeper_with(
+        &dir,
+        &with_a_placed_agent(record(all, false, built_for_all)),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    assert!(*checks.drivers_asked.lock().unwrap() > 0, "asked");
+}
+
+/// With a team whose driver holds no fresh lease the pool's change does not
+/// start: nothing opens, the status names the team and since when, and
+/// the step goes on by itself once the driver leads. The pool's step that
+/// brings the new settings waits the same way, with the schedules paused.
+#[tokio::test]
+async fn a_pool_change_waits_for_a_team_whose_driver_does_not_lead_and_says_which() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    checks.driver_down(
+        "growth",
+        "Lease tenir-runs-growth/tenir-session-driver, held by session-driver-0, was last renewed at 2026-12-13T08:00:00Z, 90 s ago, and lasts 15 s",
+    );
+    let keeper = keeper_with(
+        &dir,
+        &with_a_placed_agent(record(all, false, built_for_all)),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    for _ in 0..3 {
+        match keeper.tick().await {
+            Status::AwaitingDrivers {
+                step,
+                teams,
+                late,
+                why,
+                since,
+            } => {
+                assert_eq!(teams, ["growth"]);
+                assert!(!late, "{why}");
+                assert!(!since.is_empty());
+                assert!(step.contains("tenir-workers"), "{step}");
+                for words in [
+                    "the session driver of growth has no replica that leads",
+                    "growth since ",
+                    "90 s ago",
+                    "does not start until every team's driver does",
+                ] {
+                    assert!(why.contains(words), "{words:?} in {why}");
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(open(&keeper).await.is_empty(), "nothing opened while held");
+    }
+    checks.driver_leads("growth");
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    // The pause merged, the runs ended: the step that brings the settings
+    // waits when the driver fails again, and says the schedules are paused.
+    checks.driver_down("growth", "Deployment tenir-runs-growth/session-driver has 0 of 2 replicas ready");
+    let mut said = None;
+    for _ in 0..6 {
+        match keeper.tick().await {
+            Status::AwaitingDrivers { why, .. } => {
+                said = Some(why);
+                break;
+            }
+            Status::Failed { error } => panic!("{error}"),
+            _ => {}
+        }
+    }
+    let why = said.expect("the pool step is held");
+    assert!(why.contains("pool step"), "{why}");
+    assert!(why.contains("0 of 2 replicas ready"), "{why}");
+    assert!(
+        why.contains("Every task's schedule is paused since #"),
+        "{why}"
+    );
+    assert!(
+        !open(&keeper)
+            .await
+            .iter()
+            .any(|c| c.title.ends_with("the pool step")),
+        "nothing of the pool while held"
+    );
+    checks.driver_leads("growth");
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pool step"
+    );
+}
+
+/// A platform with tasks alone has no team with a driver: the keeper never
+/// asks about drivers, and the pool's change plans what it planned.
+#[tokio::test]
+async fn a_platform_with_tasks_alone_never_asks_about_drivers() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    checks.driver_down("growth", "must not be asked");
+    let keeper = keeper_with(
+        &dir,
+        &record(all, false, built_for_tasks),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    through_the_pool(&keeper).await;
+    assert_eq!(*checks.drivers_asked.lock().unwrap(), 0);
 }

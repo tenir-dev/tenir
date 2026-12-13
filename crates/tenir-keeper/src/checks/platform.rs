@@ -600,6 +600,29 @@ pub trait Probe {
         let _ = namespace;
         async { Ok(Vec::new()) }
     }
+    /// The Lease `name` in `namespace`, as it is now: nothing when there is
+    /// none. A probe that cannot read leases says so, which makes the
+    /// session drivers' leaders unknown.
+    fn lease(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<LeaseRead>, String>> + Send {
+        let _ = (namespace, name);
+        async { Err("this probe reads no lease".to_owned()) }
+    }
+}
+
+/// A Lease as the keeper reads it: who holds it, when the holder last
+/// renewed it, and how long it lasts without a renewal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseRead {
+    /// Empty when the holder handed it back.
+    pub holder: String,
+    /// Seconds since the Unix epoch.
+    pub renewed: Option<i64>,
+    /// As the holder wrote it, in seconds.
+    pub seconds: Option<i64>,
 }
 
 /// The room the scheduler has for new pods: the schedulable nodes'
@@ -870,6 +893,60 @@ impl<P: Probe + Sync> PlatformChecks<P> {
     /// Envoy's image comes from where the release pins it, or the charter's
     /// mirror, so a pod whose Envoy cannot pull is left to `ready` and the
     /// GitOps engine's words. Without a pull Secret, no pod is listed.
+    /// Why a team's session driver has no replica that leads, or nothing
+    /// when one does (design 11 and 19.9). A replica leads while it holds
+    /// the driver's Lease and renews it, so the Lease must name a holder
+    /// and have been renewed within its duration, and the Deployment must
+    /// have a replica ready. The driver's own health service is the door's
+    /// to ask: its port admits the door alone.
+    pub(crate) async fn driver_down(&self, team: &Name) -> Option<String> {
+        let namespace = render::runs_namespace(team);
+        let driver = render::session_driver::NAME;
+        let deployment = format!("Deployment {namespace}/{driver}");
+        match self
+            .probe
+            .workload(WorkloadKind::Deployment, &namespace, driver)
+            .await
+        {
+            Err(e) => return Some(format!("{deployment} could not be read: {e}")),
+            Ok(None) => return Some(format!("{deployment} does not exist")),
+            Ok(Some(w)) if w.ready < 1 => {
+                return Some(format!(
+                    "{deployment} has {} of {} replicas ready",
+                    w.ready, w.wanted
+                ));
+            }
+            Ok(Some(_)) => {}
+        }
+        let name = render::session_driver::LEASE_NAME;
+        let lease = format!("Lease {namespace}/{name}");
+        match self.probe.lease(&namespace, name).await {
+            Err(e) => Some(format!("{lease} could not be read: {e}")),
+            Ok(None) => Some(format!("{lease} does not exist")),
+            Ok(Some(read)) if read.holder.is_empty() => {
+                Some(format!("{lease} has no holder: no replica leads"))
+            }
+            Ok(Some(read)) => {
+                let lasts = read
+                    .seconds
+                    .filter(|s| *s > 0)
+                    .unwrap_or(render::session_driver::LEASE_SECONDS as i64);
+                let Some(renewed) = read.renewed else {
+                    return Some(format!("{lease} was never renewed by {}", read.holder));
+                };
+                let age = jiff::Timestamp::now().as_second() - renewed;
+                let renewed = jiff::Timestamp::from_second(renewed)
+                    .map_or_else(|_| renewed.to_string(), |t| t.to_string());
+                (age >= lasts).then(|| {
+                    format!(
+                        "{lease}, held by {}, was last renewed at {renewed}, {age} s ago, and lasts {lasts} s",
+                        read.holder
+                    )
+                })
+            }
+        }
+    }
+
     async fn pull_read(
         &self,
         namespace: &str,
@@ -2120,6 +2197,19 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
         step: &Step,
     ) -> Option<CheckRecord> {
         self.pull_waiting(cluster, component, pack, step).await
+    }
+
+    async fn drivers_down(&self, teams: &[Name]) -> Vec<crate::execute::DriverDown> {
+        let mut down = Vec::new();
+        for team in teams {
+            if let Some(why) = self.driver_down(team).await {
+                down.push(crate::execute::DriverDown {
+                    team: team.clone(),
+                    why,
+                });
+            }
+        }
+        down
     }
 
     /// The door pack's own `routes` check, asked for `version`, the version
