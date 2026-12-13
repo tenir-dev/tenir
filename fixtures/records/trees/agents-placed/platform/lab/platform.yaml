@@ -33,7 +33,7 @@ components:
   pack: worker-pool
   version: v1.0.1
   parameters:
-    preStopSeconds: "30"
+    preStopSeconds: "150"
     size: 21
     workerCpu: 1250m
     workerMemory: 2304Mi

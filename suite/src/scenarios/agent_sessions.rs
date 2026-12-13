@@ -126,7 +126,7 @@ impl Session {
 /// [`Calls::make_in`] with the caller's token, tried again while the driver
 /// answers 503 with `Retry-After`, after the wait it asks (5 s at most),
 /// five tries at most: the last answer, and the time of every try.
-fn patiently(
+pub(super) fn patiently(
     calls: &mut Calls<'_>,
     session: &str,
     what: &str,
@@ -153,7 +153,7 @@ fn patiently(
 }
 
 /// The seconds an answer's `Retry-After` asks for.
-fn retry_after(headers: &str) -> Option<u64> {
+pub(super) fn retry_after(headers: &str) -> Option<u64> {
     headers.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         name.trim()
@@ -165,7 +165,7 @@ fn retry_after(headers: &str) -> Option<u64> {
 
 /// A line for the job's page, where a reader sees it without opening the
 /// traces: a notice, when the suite runs in GitHub Actions.
-fn notice(title: &str, line: &str) {
+pub(super) fn notice(title: &str, line: &str) {
     if std::env::var_os("GITHUB_ACTIONS").is_some() {
         println!("::notice title={title}::{}", line.replace('\n', " "));
     }

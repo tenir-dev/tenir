@@ -129,6 +129,46 @@ func TestOtherPathsAndMethods(t *testing.T) {
 	}
 }
 
+// The exit path exists only in a build that names it, and a request to it
+// ends the process with no answer.
+func TestExitPathOnlyWhenBuiltWithIt(t *testing.T) {
+	srv, _ := start(t, t.TempDir())
+	if code, _ := do(t, "GET", srv.URL+"/test/exit-now", ""); code != 404 {
+		t.Errorf("without EXIT_PATH: %d, want 404", code)
+	}
+	exitPath = "/test/exit-now"
+	ended := make(chan int, 1)
+	exit = func(code int) {
+		ended <- code
+		// The process would be gone: the connection goes with no answer.
+		panic(http.ErrAbortHandler)
+	}
+	t.Cleanup(func() { exitPath, exit = "", os.Exit })
+	srv, _ = start(t, t.TempDir())
+	if resp, err := http.Get(srv.URL + "/test/exit-now"); err == nil {
+		resp.Body.Close()
+		t.Errorf("an answer, %d, from a process that ended", resp.StatusCode)
+	}
+	if code := <-ended; code != 3 {
+		t.Errorf("exit code %d, want 3", code)
+	}
+}
+
+// The path the agent answers 503 on exists only in a build that names it.
+func TestAnswer503PathOnlyWhenBuiltWithIt(t *testing.T) {
+	srv, _ := start(t, t.TempDir())
+	if code, _ := do(t, "GET", srv.URL+"/test/answer-503", ""); code != 404 {
+		t.Errorf("without ANSWER_503_PATH: %d, want 404", code)
+	}
+	answer503Path = "/test/answer-503"
+	t.Cleanup(func() { answer503Path = "" })
+	srv, _ = start(t, t.TempDir())
+	code, body := do(t, "GET", srv.URL+"/test/answer-503", "")
+	if code != 503 || body != answer503Body {
+		t.Errorf("with ANSWER_503_PATH: %d %q, want 503 %q", code, body, answer503Body)
+	}
+}
+
 func TestNotesSurviveARestart(t *testing.T) {
 	dir := t.TempDir()
 	first, s1 := start(t, dir)

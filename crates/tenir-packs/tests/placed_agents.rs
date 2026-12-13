@@ -201,6 +201,7 @@ fn a_placed_agent_renders_its_file_and_its_team_s_driver() {
         [
             "platform/lab/system/tenir-runs-growth/namespace.yaml",
             "platform/lab/system/tenir-runs-growth/scenario.yaml",
+            "platform/lab/system/tenir-runs-growth/session-driver-workers.yaml",
             "platform/lab/system/tenir-runs-growth/session-driver.yaml",
             "platform/lab/apps/growth/release-helper.yaml",
         ]
@@ -627,9 +628,11 @@ fn two_agents_of_one_team_share_a_driver_and_a_second_team_has_its_own() {
         [
             "platform/lab/system/tenir-runs-claims/namespace.yaml",
             "platform/lab/system/tenir-runs-claims/scenario.yaml",
+            "platform/lab/system/tenir-runs-claims/session-driver-workers.yaml",
             "platform/lab/system/tenir-runs-claims/session-driver.yaml",
             "platform/lab/system/tenir-runs-growth/namespace.yaml",
             "platform/lab/system/tenir-runs-growth/scenario.yaml",
+            "platform/lab/system/tenir-runs-growth/session-driver-workers.yaml",
             "platform/lab/system/tenir-runs-growth/session-driver.yaml",
             "platform/lab/apps/claims/intake.yaml",
             "platform/lab/apps/growth/notes.yaml",
@@ -684,6 +687,7 @@ fn the_last_agent_of_a_team_takes_its_driver_with_it() {
         [
             "platform/lab/system/tenir-runs-claims/namespace.yaml",
             "platform/lab/system/tenir-runs-claims/scenario.yaml",
+            "platform/lab/system/tenir-runs-claims/session-driver-workers.yaml",
             "platform/lab/system/tenir-runs-claims/session-driver.yaml",
             "platform/lab/apps/claims/intake.yaml",
         ]

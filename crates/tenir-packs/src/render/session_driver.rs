@@ -9,6 +9,8 @@
 //! - `session-driver.yaml`: the account, its Role and RoleBinding, the
 //!   headless Service, the Deployment of two replicas, a disruption budget
 //!   and a network policy.
+//! - `session-driver-workers.yaml`: a Role and RoleBinding in the worker
+//!   pool's namespace, with which the driver lists the worker pods.
 //! - `scenario.yaml`: the team's scenario account.
 //! - `namespace.yaml`: the team's runs namespace, for a team that has no task
 //!   and so no `runs.yaml`.
@@ -95,6 +97,9 @@ pub struct On<'a> {
     pub substrate_namespace: &'a str,
     /// The Secret that the charter names for Tenir's image, if it does.
     pub pull_secret: Option<&'a str>,
+    /// The worker pool's namespace, whose pods the driver reads to see a
+    /// worker drain.
+    pub pool_namespace: &'a str,
 }
 
 /// The one client a driver's port admits: the door's pod certificate, by
@@ -110,11 +115,13 @@ pub fn door_identity() -> String {
 
 /// The arguments of the driver's container: the command and the flags it
 /// takes, apart from the ones that its environment sets.
-pub fn args(substrate_namespace: &str) -> Vec<String> {
+pub fn args(substrate_namespace: &str, pool_namespace: &str) -> Vec<String> {
     [
         "session-driver",
         "--substrate-namespace",
         substrate_namespace,
+        "--worker-namespace",
+        pool_namespace,
         "--lease-seconds",
         &LEASE_SECONDS.to_string(),
         "--door-identity",
@@ -130,6 +137,12 @@ pub fn args(substrate_namespace: &str) -> Vec<String> {
 /// seconds, and a longer lease gets the time it needs.
 pub fn grace_seconds(lease_seconds: u64) -> u64 {
     (lease_seconds / 3 + 25).max(30)
+}
+
+/// The name of the Role and RoleBinding in the pool's namespace that let
+/// `team`'s driver list the worker pods.
+pub fn workers_reader(team: &Name) -> String {
+    format!("tenir-session-driver-{team}")
 }
 
 fn object(value: Value) -> Map<String, Value> {
@@ -193,6 +206,34 @@ pub fn scenario(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
     vec![object(account)]
 }
 
+/// What the driver may read in the worker pool's namespace, in a file of
+/// its own beside the driver's (as a task team's run driver's
+/// `workers.yaml`): the worker pods, listed. A pod marked for deletion is a
+/// draining worker, whose sessions the driver suspends.
+/// Agent Substrate refuses a team's editor the workers' list (a global call, as a real Agent Substrate showed), so the
+/// pods are where the driver learns it.
+pub fn workers(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
+    let namespace = runs_namespace(team);
+    let managed = managed(team);
+    vec![
+        object(json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": { "name": workers_reader(team), "namespace": on.pool_namespace, "labels": managed },
+            "rules": [
+                { "apiGroups": [""], "resources": ["pods"], "verbs": ["list"] },
+            ],
+        })),
+        object(json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": { "name": workers_reader(team), "namespace": on.pool_namespace, "labels": managed },
+            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": workers_reader(team) },
+            "subjects": [{ "kind": "ServiceAccount", "name": NAME, "namespace": namespace }],
+        })),
+    ]
+}
+
 /// The driver's objects.
 pub fn driver(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
     let namespace = runs_namespace(team);
@@ -214,9 +255,9 @@ pub fn driver(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
         // ConfigMaps by their label (`ConfigMaps::agents`); it creates its
         // Lease once, then reads and replaces it (`Writer::take_lease`,
         // `hand_back_lease`); and it creates and patches Events in its own
-        // namespace, which the driver's Events pull request writes. It reads
-        // no pod: Agent Substrate's API is its only other way out, with its
-        // own token.
+        // namespace, which the driver's Events pull request writes. Beside
+        // Agent Substrate's API, with its own token, it reads only the
+        // worker pods ([`workers`]).
         object(json!({
             "apiVersion": "rbac.authorization.k8s.io/v1",
             "kind": "Role",
@@ -287,7 +328,7 @@ pub fn driver(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
                         "containers": [{
                             "name": NAME,
                             "image": on.tenir_image,
-                            "args": args(on.substrate_namespace),
+                            "args": args(on.substrate_namespace, on.pool_namespace),
                             "env": [
                                 { "name": "POD_NAME", "valueFrom": { "fieldRef": { "fieldPath": "metadata.name" } } },
                                 { "name": "POD_NAMESPACE", "valueFrom": { "fieldRef": { "fieldPath": "metadata.namespace" } } },

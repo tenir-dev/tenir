@@ -92,7 +92,7 @@ data:
               lifecycle:
                 preStop:
                   sleep:
-                    seconds: 30
+                    seconds: 150
 kind: ConfigMap
 metadata:
   annotations:
@@ -113,7 +113,7 @@ spec:
   template:
     metadata:
       annotations:
-        tenir.dev/hook-sha256: 06f2b682205cbbdeb54d06704a18df0c9824082f6e15baa2e32bb160246a0836
+        tenir.dev/hook-sha256: 0bad8c20e164ebdec6f90a5cd12d11ccd79a7fee28ada0b244b5265c134a0215
         tenir.dev/rolled-for: agent-substrate v1.0.1
     spec:
       containers:

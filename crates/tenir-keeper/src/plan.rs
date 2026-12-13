@@ -30,9 +30,14 @@ const TRY_AGAIN: &str = "tryAgain";
 
 /// How long a worker holds SIGTERM back when its pod ends, once the record
 /// has an agent: long enough for the session drivers to see the worker drain
-/// and suspend its sessions (on a cluster, the drivers took 0.3 s to see it and
-/// 0.5 to 1.6 s for a synchronous suspend).
-const DRAIN_SECONDS: u32 = 30;
+/// and suspend its sessions. A driver waits up to 2 minutes for a session's
+/// request in flight to end before it suspends the session
+/// (`tenir_sessions::door::DRAIN_WAIT`), sees the drain within its sweep of
+/// a second, and a synchronous suspend took 0.5 to 1.6 s on a cluster:
+/// 150 s leaves 30 s for the suspends of every session on the worker after
+/// the longest wait, four at once (`tenir_sessions::door::DRAIN_AT_ONCE`,
+/// whose docs give the worst case).
+const DRAIN_SECONDS: u32 = 150;
 
 /// The door's identity for Agent Substrate's router: the account `door` in
 /// `tenir-door`. The router lists it once the record has an agent.

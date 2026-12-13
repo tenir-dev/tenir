@@ -56,7 +56,9 @@
 //! Envoy's external authorisation, over gRPC, checks only that the response
 //! headers a driver sets are valid HTTP, and has no rule on their names. A
 //! driver is meant to set `Tenir-Session-Restored` on an allowed request,
-//! which the door must let through, and, on a refusal, the
+//! which the door must let through, and which it drops from the agent's own
+//! answer ([`RESTORED_HEADER`]), so that only the driver can say it; and, on
+//! a refusal, the
 //! status and a body. It could set another response header on an answer to
 //! its own team's callers, and so spoil its own team's requests. Through the
 //! door it reaches no other team's agent or callers: no cookie passes.
@@ -789,11 +791,28 @@ const REGEX_PROGRAM_SIZE: u32 = 1000;
 
 /// The filters of the listener, by the names the routes use.
 const STRIP_FILTER: &str = "strip_caller_headers";
+/// The filter that notes, for the access log, whether an answer carried
+/// Agent Substrate's router's `x-envoy-upstream-service-time`, before the
+/// first filter drops it from the answer.
+const ANSWER_METADATA_FILTER: &str = "note_router_answer";
+/// The dynamic metadata's namespace the door notes an answer's facts in,
+/// which each team's driver gets in its access log: `upstream_service_time`,
+/// the router's `x-envoy-upstream-service-time` (a number of milliseconds),
+/// when the answer carried one. Agent Substrate's router, an Envoy, puts it
+/// on an actor's answer it passes on, and not on a reply of its own, such as
+/// its `503 … connection termination`; the door keeps it from callers
+/// ([`ENVOY_PREFIX`]). A number, and no part of a request or of a body.
+pub const ANSWER_METADATA: &str = "tenir.door.answer";
 const DROP_FOREIGN_FILTER: &str = "drop_foreign_door_headers";
 const MARK_FOREIGN_FILTER: &str = "mark_foreign_answers";
 /// The filter of each team's cluster towards the router that drops every
-/// [`DOOR_PREFIX`] header from the agent's answer.
+/// [`DOOR_PREFIX`] header and [`RESTORED_HEADER`] from the agent's answer.
 const AGENT_STRIP_FILTER: &str = "strip_agent_door_headers";
+/// The header a session driver adds to the answers of a session it
+/// restored, until the session is saved again. The
+/// door drops it from the agent's own answer, so a caller reads it from the
+/// driver alone: an agent cannot say it was restored.
+pub const RESTORED_HEADER: &str = "tenir-session-restored";
 /// The mark of every answer that is not the door's own refusal, for a full
 /// budget or without the driver ([`mark_foreign_filter`]);
 /// [`drop_foreign_filter`] removes it.
@@ -1329,6 +1348,24 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
                         { "remove_on_match": { "key_matcher": { "prefix": ENVOY_PREFIX } } },
                     ],
                 },
+            },
+        }),
+        // Second, so that it sees an answer just before the first drops its
+        // `x-envoy-*` headers: what the router's own Envoy said is kept for
+        // the driver's access log, as metadata, and reaches no caller.
+        json!({
+            "name": ANSWER_METADATA_FILTER,
+            "typed_config": {
+                "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_to_metadata.v3.Config"),
+                "response_rules": [{
+                    "header": "x-envoy-upstream-service-time",
+                    "on_header_present": {
+                        "metadata_namespace": ANSWER_METADATA,
+                        "key": "upstream_service_time",
+                        "type": "STRING",
+                    },
+                    "remove": false,
+                }],
             },
         }),
         drop_foreign_filter(),
@@ -2217,6 +2254,7 @@ fn team_router_cluster(team: &Name, budget: u32, router: &str) -> Value {
                 "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation"),
                 "mutations": { "response_mutations": [
                     { "remove_on_match": { "key_matcher": { "prefix": DOOR_PREFIX } } },
+                    { "remove": RESTORED_HEADER },
                 ] },
             },
         },
@@ -2881,6 +2919,7 @@ mod tests {
             order,
             [
                 STRIP_FILTER,
+                ANSWER_METADATA_FILTER,
                 DROP_FOREIGN_FILTER,
                 DROP_LOCATION_FILTER,
                 "envoy.filters.http.jwt_authn",
@@ -2890,7 +2929,7 @@ mod tests {
                 TEAM_FILTER,
                 "envoy.filters.http.router"
             ],
-            "the caller's headers go, a driver's redirect loses its location, the token is checked, the driver is asked, its answer is held to the team, then the router; an answer is marked before a driver adds to it, and loses the door's headers after"
+            "the caller's headers go, the router's service time is noted for the log, a driver's redirect loses its location, the token is checked, the driver is asked, its answer is held to the team, then the router; an answer is marked before a driver adds to it, and loses the door's headers after"
         );
         for team in ["claims", "growth"] {
             let filter = named(&filters, &format!("ext_authz_{team}"));
@@ -3782,6 +3821,35 @@ mod tests {
         assert_eq!(team_budget(&[]), TEAM_BUDGET_FLOOR);
     }
 
+    /// The door notes for its access log whether an answer carried Agent
+    /// Substrate's router's `x-envoy-upstream-service-time`, and nothing
+    /// else: the filter that does sits right after the first, so it sees
+    /// the answer before that one drops every `x-envoy-*` header, removes
+    /// nothing, and writes only into the door's own namespace.
+    #[test]
+    fn the_door_notes_the_router_s_service_time_for_its_log_and_keeps_it_from_callers() {
+        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
+        let filters = http_filters(&config);
+        assert_eq!(filters[0]["name"], STRIP_FILTER);
+        assert_eq!(filters[1]["name"], ANSWER_METADATA_FILTER);
+        assert_eq!(
+            filters[1]["typed_config"],
+            serde_json::json!({
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.header_to_metadata.v3.Config",
+                "response_rules": [{
+                    "header": "x-envoy-upstream-service-time",
+                    "on_header_present": {
+                        "metadata_namespace": "tenir.door.answer",
+                        "key": "upstream_service_time",
+                        "type": "STRING",
+                    },
+                    "remove": false,
+                }],
+            })
+        );
+        assert!("x-envoy-upstream-service-time".starts_with(ENVOY_PREFIX));
+    }
+
     #[test]
     fn each_team_s_requests_go_to_the_router_on_a_budget_of_its_own() {
         let mut agents = two();
@@ -3871,7 +3939,9 @@ mod tests {
         // No agent can forge it: each team's cluster towards the router
         // drops every header of the door's from the agent's answer, among
         // its upstream filters, which see the agent's answers and not the
-        // door's own refusal.
+        // door's own refusal. It drops `Tenir-Session-Restored` there too:
+        // the driver's, which the authorisation filter adds after, is the
+        // only one a caller reads.
         for team in ["claims", "growth"] {
             let cluster = named(&clusters, &format!("router_{team}"));
             assert_eq!(
@@ -3884,6 +3954,7 @@ mod tests {
                             "@type": "type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation",
                             "mutations": { "response_mutations": [
                                 { "remove_on_match": { "key_matcher": { "prefix": "tenir-door-" } } },
+                                { "remove": "tenir-session-restored" },
                             ] },
                         },
                     },
@@ -4364,6 +4435,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 STRIP_FILTER,
+                ANSWER_METADATA_FILTER,
                 DROP_FOREIGN_FILTER,
                 DROP_LOCATION_FILTER,
                 "envoy.filters.http.jwt_authn",
