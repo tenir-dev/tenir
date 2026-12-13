@@ -242,7 +242,10 @@ impl<L: Lease> Door<L> {
         now: Instant,
     ) -> Option<SuspendFor> {
         let life = &flight.life;
-        if life.busy.contains_key(actor) || life.crashed.contains_key(actor) {
+        if life.busy.contains_key(actor)
+            || life.crashed.contains_key(actor)
+            || life.backing_off(actor, now)
+        {
             return None;
         }
         let run = life.running.get(actor)?;
@@ -305,7 +308,9 @@ impl<L: Lease> Door<L> {
             .iter()
             .filter(|(actor, _)| agent_of(actor).is_some_and(|(a, _)| a == agent))
             .filter(|(actor, _)| {
-                !life.busy.contains_key(*actor) && !life.crashed.contains_key(*actor)
+                !life.busy.contains_key(*actor)
+                    && !life.crashed.contains_key(*actor)
+                    && !life.backing_off(actor, now)
             })
             .filter_map(|(actor, run)| {
                 self.idle_since(flight, actor, run.seen)
@@ -526,12 +531,18 @@ impl<L: Lease> Door<L> {
                 true
             }
             Ok(Suspended::Later { state }) => {
+                lock(&self.inner.flight)
+                    .life
+                    .suspend_failed(actor, Instant::now());
                 eprintln!(
                     "tenir session-driver: session {actor} is {state}: its suspend ({why:?}) waits for a later look"
                 );
                 false
             }
             Err(e) => {
+                lock(&self.inner.flight)
+                    .life
+                    .suspend_failed(actor, Instant::now());
                 eprintln!("tenir session-driver: suspending session {actor} ({why:?}): {e}");
                 false
             }
@@ -571,7 +582,10 @@ impl<L: Lease> Door<L> {
     /// deleted. At most [`SWEEP_IN_FLIGHT`] at once. A replica that does not
     /// act does nothing, and one that has acted for less than the agent's
     /// answer limit and [`LOG_SLACK`] neither suspends nor deletes
-    /// ([`Door::settled`]).
+    /// ([`Door::settled`]). A session whose suspend failed, or found it
+    /// between two states, keeps its place and is asked again only after a
+    /// wait that doubles at each failure ([`super::SUSPEND_BACKOFF_FIRST`]
+    /// up to [`super::SUSPEND_BACKOFF_MOST`]).
     ///
     /// A session's time without a request is the shortest of what this
     /// server counted, the time since Agent Substrate last changed it (its

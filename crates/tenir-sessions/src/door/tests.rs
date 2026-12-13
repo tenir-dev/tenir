@@ -2482,6 +2482,61 @@ async fn room_whose_suspend_outlasts_the_wait_is_503_and_the_retry_finds_the_pla
     assert_eq!(r.fake.count("SuspendActor"), suspends, "no other suspend");
 }
 
+/// Findings 9 and 11 of the review of #312: a suspend that fails keeps the
+/// session's place, makes no room, and is not asked again before its
+/// backoff ([`SUSPEND_BACKOFF_FIRST`]); then it is.
+#[tokio::test]
+async fn a_suspend_that_fails_keeps_the_place_and_is_asked_again_only_after_its_backoff() {
+    let r = settled_rig(quick(|f| f.settings.at_once = 1)).await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    r.fake
+        .fail("SuspendActor", Code::Unavailable, "the worker is busy", 1);
+    assert_eq!(r.door.sweep().await, Swept::default());
+    assert_eq!(r.fake.count("SuspendActor"), 1);
+    assert_eq!(state(&r, &one), ActorState::Running);
+    assert_eq!(r.door.running(), [one.clone()], "it keeps its place");
+    // No room is made with it, and the next sweeps ask nothing.
+    let (status, _, retry) = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("two")))
+            .await,
+    );
+    assert_eq!((status, retry.as_deref()), (503, Some("5")));
+    assert_eq!(r.door.sweep().await, Swept::default());
+    assert_eq!(r.fake.count("SuspendActor"), 1, "backing off");
+    tokio::time::sleep(SUSPEND_BACKOFF_FIRST).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(one.clone(), SuspendFor::Idle)]
+    );
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+}
+
+/// A suspend that finds its session between two states asks nothing, keeps
+/// the session's place, and looks again only after its backoff.
+#[tokio::test]
+async fn a_suspend_that_finds_its_session_between_two_states_keeps_the_place_and_backs_off() {
+    let r = settled_rig(quick(|_| {})).await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    r.fake.set_state("growth", &one, ActorState::Suspending);
+    r.fake.forget_calls();
+    assert_eq!(r.door.sweep().await, Swept::default());
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+    assert_eq!(r.door.running(), [one.clone()], "it keeps its place");
+    let looked = r.fake.calls().len();
+    assert_eq!(r.door.sweep().await, Swept::default());
+    assert_eq!(r.fake.calls().len(), looked, "backing off: no read either");
+    r.fake.set_state("growth", &one, ActorState::Running);
+    tokio::time::sleep(SUSPEND_BACKOFF_FIRST).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(one.clone(), SuspendFor::Idle)]
+    );
+}
+
 #[tokio::test]
 async fn room_is_made_only_once_the_driver_has_led_for_the_answer_limit() {
     let r = rig_with(quick(|f| {

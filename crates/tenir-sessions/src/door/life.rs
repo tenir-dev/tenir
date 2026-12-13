@@ -79,6 +79,11 @@ pub(super) struct Life {
     /// The sessions this server ended or saw deleted, and when: a list read
     /// before that does not bring them back.
     pub gone: HashMap<String, Instant>,
+    /// The sessions whose last suspend failed or found them between two
+    /// states: no suspend is asked of them before the time kept, and the
+    /// wait doubles at each failure ([`super::SUSPEND_BACKOFF_FIRST`],
+    /// [`super::SUSPEND_BACKOFF_MOST`]).
+    pub backoff: HashMap<String, (Instant, std::time::Duration)>,
 }
 
 impl Life {
@@ -92,6 +97,7 @@ impl Life {
             self.crashed.clear();
             self.listed.clear();
             self.gone.clear();
+            self.backoff.clear();
         }
         self
     }
@@ -123,8 +129,29 @@ impl Life {
         );
     }
 
+    /// A suspend of `actor` failed, or found it between two states, at
+    /// `now`: the next waits longer than the last.
+    pub fn suspend_failed(&mut self, actor: &str, now: Instant) {
+        let wait = self
+            .backoff
+            .get(actor)
+            .map_or(super::SUSPEND_BACKOFF_FIRST, |(_, last)| {
+                (*last * 2).min(super::SUSPEND_BACKOFF_MOST)
+            });
+        self.backoff.insert(actor.to_owned(), (now + wait, wait));
+    }
+
+    /// Whether a suspend of `actor` waits at `now` for an earlier one that
+    /// failed.
+    pub fn backing_off(&self, actor: &str, now: Instant) -> bool {
+        self.backoff
+            .get(actor)
+            .is_some_and(|(until, _)| *until > now)
+    }
+
     /// The server suspended `actor`, or found it suspended.
     pub fn suspended(&mut self, actor: &str) {
+        self.backoff.remove(actor);
         self.running.remove(actor);
         if let Some(seen) = self.listed.get_mut(actor) {
             seen.state = ate::ActorState::Suspended;
@@ -138,12 +165,14 @@ impl Life {
     /// Agent Substrate reads `actor` crashed: it runs no more, and holds no
     /// place of `atOnce` (design 6.4).
     pub fn crash(&mut self, actor: &str, now: Instant) {
+        self.backoff.remove(actor);
         self.running.remove(actor);
         self.crashed.insert(actor.to_owned(), now);
     }
 
     /// `actor` was ended or deleted.
     pub fn ended(&mut self, actor: &str, now: Instant) {
+        self.backoff.remove(actor);
         self.running.remove(actor);
         self.crashed.remove(actor);
         self.listed.remove(actor);

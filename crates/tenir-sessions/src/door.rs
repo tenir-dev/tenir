@@ -256,6 +256,13 @@ pub const WAIT_MOST: Duration = Duration::from_secs(2);
 /// How often the server looks at its sessions' life: idle suspends, saves
 /// and expiry ([`Door::sweep`]).
 pub const SWEEP_EVERY: Duration = Duration::from_secs(1);
+/// How long the server waits before it asks again a suspend that failed or
+/// found its session between two states; the wait doubles at each failure
+/// in a row, up to [`SUSPEND_BACKOFF_MOST`]. The session keeps its place
+/// meanwhile, and is no session to make room with.
+pub const SUSPEND_BACKOFF_FIRST: Duration = Duration::from_secs(2);
+/// The longest wait before a failed suspend is asked again.
+pub const SUSPEND_BACKOFF_MOST: Duration = Duration::from_secs(60);
 /// How many suspends and ends one sweep runs at once.
 pub const SWEEP_IN_FLIGHT: usize = 16;
 /// How often an access-log stream looks whether this replica still serves:
