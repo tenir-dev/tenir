@@ -1417,8 +1417,7 @@ impl<L: Lease> Door<L> {
     }
 
     /// The sessions this server takes to be running, with no suspend or end
-    /// under way, in the order of their names: for a harness that plays the
-    /// router, and a log line.
+    /// under way, in the order of their names: for a test, and a log line.
     pub fn running(&self) -> Vec<String> {
         let flight = lock(&self.inner.flight);
         let mut running: Vec<String> = flight

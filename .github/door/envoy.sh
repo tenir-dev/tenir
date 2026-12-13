@@ -2434,7 +2434,8 @@ else
   "${door_driver}" --listen 127.0.0.3:9001 --team growth \
     --agent "${work}/release-helper.yaml" \
     --bundle "${work}/driver-growth-bundle.pem" --client-ca "${pki}/ca.pem" \
-    --state "${real}/state.json" --switch "${work}/switch-growth" --suspend-quiet 2000 >"${real}/driver.log" 2>&1 &
+    --state "${real}/state.json" --switch "${work}/switch-growth" --routed "${out}/router/router.jsonl" \
+    --suspend-quiet 2000 >"${real}/driver.log" 2>&1 &
   pids+=($!)
   listed_pod=$(token "${work}/pod-key.pem" https://agents.tenir-door.svc "${issuer}" system:serviceaccount:support:helpdesk)
   listed_actor=$(token "${work}/actor-key.pem" https://agents.tenir-door.svc https://idp.ate-system.svc \
@@ -2656,10 +2657,10 @@ else
   # nightly-triage's sessions "one" hold two places: helpdesk's session
   # "two" takes the last, and "three" finds every place taken. Each running
   # session is idle, so the driver suspends the one quiet longest and gives
-  # its place. The door-driver example plays the
-  # router: each second it resumes, in the stand-in Substrate, the sessions
-  # the server let a request in for, so the suspend finds the actor running
-  # and asks for it; what shows the room is that "three" gets in.
+  # its place. The door-driver example resumes, in the stand-in Substrate,
+  # the actor each request that reaches the stand-in router names, as Agent
+  # Substrate's router does, so the suspend finds the actor running and
+  # asks for it; what shows the room is that "three" gets in.
   expect 200 "real driver: atOnce, helpdesk, session two, the last place" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: two" "${door}/growth/release-helper/whoami"
   wait_state '.create_actor == 3' 2 || fail "real driver: atOnce: $(real_state '.create_actor') actors, not 3"
@@ -2793,24 +2794,29 @@ else
   # The session the router got last, by its actor's name.
   last_actor() { jq -r '.headers["ate-target-actor"][0] // empty' "${work}/body" 2>/dev/null | sed 's|^growth/||'; }
   # Opens session $1 for helpdesk and returns once the stand-in reads its
-  # actor running (the example's router loop resumes it), its actor in
-  # `opened`.
+  # actor running (its request resumed it), its actor in `opened`.
   running_session() {
     expect 200 "real driver: $2, helpdesk, session $1, opened" \
       -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: $1" "${door}/growth/release-helper/whoami"
     opened=$(last_actor)
     wait_state ".placed[\"${opened}\"][0] == \"running\"" 5 || fail "real driver: $2: ${opened} does not run"
   }
-  # Saves session actor $1 through the driver, and waits for the save and
-  # the driver's quiet time after it (2 s here), and for the resume.
+  # Saves session actor $1, helpdesk's session $2, through the driver, and
+  # waits for the save and the driver's quiet time after it (2 s here); then
+  # sends the session a request, which the router resumes it for, and
+  # returns once the stand-in reads it running. Nothing resumes a session
+  # without a request.
   saved_session() {
     local saves
     saves=$(real_state '.suspend_actor')
     echo "save $1" >"${work}/switch-growth"
-    wait_state ".suspend_actor > ${saves}" 5 || fail "real driver: $2: no save of $1"
+    wait_state ".suspend_actor > ${saves}" 5 || fail "real driver: $3: no save of $1"
     # The harness acts on a new content of the switch alone.
     echo normal >"${work}/switch-growth"
     sleep 2.5
+    expect 200 "real driver: $3, helpdesk, session $2, after its save" \
+      -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: $2" "${door}/growth/release-helper/whoami"
+    wait_state ".placed[\"$1\"][0] == \"running\"" 5 || fail "real driver: $3: $1 does not run after its save"
   }
   # Asks the switch `$1 $2`, once, and returns once the server has read it.
   switch() { echo "$1 $2" >"${work}/switch-growth"; fresh_state "real driver: switch $1 $2"; }
@@ -2841,7 +2847,7 @@ else
   # sentence, as before this slice, and nothing is reverted.
   running_session crash-me "crash reverted"
   restored=${opened}
-  saved_session "${restored}" "crash reverted"
+  saved_session "${restored}" crash-me "crash reverted"
   switch kill-sandbox "${restored}"
   wait_state '.revert_actor == 1' 5 || fail "real driver: crash reverted: $(real_state '.revert_actor') reverts, not 1"
   expect 200 "real driver: crash reverted, helpdesk, session crash-me" -D "${work}/head" \
@@ -2886,7 +2892,7 @@ else
   # caller ends it and the name opens a new session.
   running_session dead "dead process"
   dead=${opened}
-  saved_session "${dead}" "dead process"
+  saved_session "${dead}" dead "dead process"
   switch kill-process "${dead}"
   reverts=$(real_state '.revert_actor')
   for try in 1 2; do

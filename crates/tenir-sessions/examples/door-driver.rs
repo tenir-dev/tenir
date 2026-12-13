@@ -10,7 +10,7 @@
 //! ```text
 //! door-driver --listen 127.0.0.3:9001 --team growth --agent <agent file> \
 //!   --bundle <credential bundle> --client-ca <trust bundle> \
-//!   --state <file> --switch <file> [--identity <spiffe id>]
+//!   --state <file> --switch <file> --routed <file> [--identity <spiffe id>]
 //! ```
 //!
 //! - `--agent`: an agent's file, as the agent's ConfigMap carries it.
@@ -42,7 +42,7 @@
 //!   `GetActorEgressPolicy` 1 s: the find of a session the server does not
 //!   hold outlasts the door's 3 s alone. A line `<word> <actor>` acts on
 //!   one session, once for each new content of the file: `save` suspends it synchronously through the driver, as a save at
-//!   `saveEvery` does, and the router's stand-in loop resumes it
+//!   `saveEvery` does, and its next request resumes it
 //!   (`save-slow`: the same, its `SuspendActor` taking 2.6 s);
 //!   `kill-sandbox` makes it `CRASHED`, as on a real Agent Substrate; `kill-process` leaves it
 //!   `RUNNING` with its process gone, as on a real Agent Substrate, and the router's stand-in then
@@ -52,6 +52,15 @@
 //!   does.
 //! - `--suspend-quiet`: the driver's quiet time after a suspend, in
 //!   milliseconds, instead of a minute.
+//! - `--routed`: the record of the stand-in router of CI's job, one JSON
+//!   line for each request that reached it, written as the request arrives,
+//!   with its headers. The stand-in router answers by itself and resumes
+//!   nothing; so this harness reads the record every 20 ms and resumes, in
+//!   the stand-in Substrate, the suspended actor that each new request of
+//!   the team names in `ate-target-actor`, as Agent Substrate's router
+//!   resumes an actor for a request and never without one. A session the
+//!   server let a request in for is resumed so; one it holds a place for,
+//!   or has just suspended, is not.
 //!
 //! The stand-in Substrate has two workers, `w1` and `w2`; it places a
 //! session on the first with room, `w1`, until `w1` drains. The server
@@ -61,10 +70,6 @@
 //! Beside the server run its sweep of the sessions' life, every second, as
 //! in `tenir session-driver`, and a list of the team's actors every second,
 //! as a pass makes one, so that the server learns what the stand-in holds.
-//! Since the router of CI's job is a stand-in that resumes nothing, the
-//! list's loop first resumes, in the stand-in Substrate, each session the
-//! server let a request in for (`Door::running`), as Agent Substrate's
-//! router would.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -229,25 +234,36 @@ async fn run() -> Result<(), String> {
         tokio::spawn(async move { door.run_life(SWEEP_EVERY, std::future::pending()).await });
     }
     {
-        // A pass's list, every second. Before it, what the router does: the
-        // router here is a stand-in that resumes nothing, so each session the
-        // server let a request in for is resumed in the stand-in Substrate,
-        // as Agent Substrate's router resumes it.
-        let driver = driver.clone();
-        let door = door.clone();
+        // What Agent Substrate's router does for each request that reaches
+        // it: resume its actor. The stand-in router resumes nothing.
+        let routed = PathBuf::from(get("routed")?);
+        let mut read = std::fs::metadata(&routed).map_or(0, |m| m.len());
         let fake = fake.clone();
         let team = team.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                for actor in door.running() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                for actor in routed_since(&routed, &mut read, team.as_str()) {
                     if fake
                         .actor(team.as_str(), &actor)
                         .is_some_and(|a| a.state() == ate::ActorState::Suspended)
                     {
-                        fake.request(team.as_str(), &actor);
+                        let answer = fake.request(team.as_str(), &actor);
+                        eprintln!(
+                            "door-driver: the router resumed {actor} for a request: {}",
+                            answer.status
+                        );
                     }
                 }
+            }
+        });
+    }
+    {
+        // A pass's list, every second.
+        let driver = driver.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 let stamp = driver.count_stamp();
                 if let Ok(actors) = driver.actors().await {
                     driver.recount(stamp, &actors);
@@ -426,6 +442,32 @@ async fn run() -> Result<(), String> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// The actors of `team` that the requests the router got since `read`, a
+/// length of its record `routed`, name in `ate-target-actor`; `read` moves
+/// past the whole lines read.
+fn routed_since(routed: &std::path::Path, read: &mut u64, team: &str) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(routed) else {
+        return Vec::new();
+    };
+    let mut text = String::new();
+    if file.seek(SeekFrom::Start(*read)).is_err() || file.read_to_string(&mut text).is_err() {
+        return Vec::new();
+    }
+    // A line still being written waits for the next read.
+    let whole = text.rfind('\n').map_or(0, |at| at + 1);
+    *read += u64::try_from(whole).unwrap_or(0);
+    text[..whole]
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|line| {
+            let target = line["headers"]["ate-target-actor"][0].as_str()?;
+            let (of, actor) = target.split_once('/')?;
+            (of == team).then(|| actor.to_owned())
+        })
+        .collect()
 }
 
 /// An actor's state, in a word.
