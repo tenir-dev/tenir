@@ -743,4 +743,138 @@ fn an_agent_is_placed_again_only_when_its_templates_stay_the_same() {
     }
     // Every field the rule names is shown here.
     assert_eq!(named, NEW_VERSION_FIELDS.into_iter().collect());
+
+    // Every other field of the workload file that the rule lets through is
+    // changed once, each from the case's own starting file: the entry is
+    // made from `prepare`d text, the accepted file from `edit`ed text of
+    // it, and the template names stay.
+    type Through = (&'static str, fn(&str) -> String, fn(&str) -> String);
+    let same = |t: &str| t.to_owned();
+    let through: &[Through] = &[
+        ("serve.callers", same, |t| {
+            t.replace(", \"pod:helpdesk/web\"", "")
+        }),
+        ("serve.resumeWithin", same, |t| {
+            t.replace("resumeWithin: 5s", "resumeWithin: 8s")
+        }),
+        ("serve.answerWithin", same, |t| {
+            t.replace("answerWithin: 2m", "answerWithin: 1m")
+        }),
+        ("serve.suspendAfter", same, |t| {
+            t.replace("suspendAfter: 10m", "suspendAfter: 5m")
+        }),
+        ("serve.sessions", same, |t| {
+            t.replace(
+                "{ max: 100, expireAfter: 7d }",
+                "{ max: 50, expireAfter: 1d }",
+            )
+        }),
+        ("serve.moveEveryone", same, |t| {
+            t.replace(
+                "  ready: /healthz\n",
+                "  ready: /healthz\n  moveEveryone: true\n",
+            )
+        }),
+        ("keep.saveEvery", same, |t| {
+            t.replace("saveEvery: 1h", "saveEvery: 30m")
+        }),
+        ("reach.hosts", same, |t| {
+            t.replace(
+                "hosts: [api.github.com]",
+                "hosts: [api.github.com, example.com]",
+            )
+        }),
+        ("reach.repositories", same, |t| {
+            t.replace(
+                "  hosts: [api.github.com]\n",
+                "  hosts: [api.github.com]\n  repositories: [https://github.com/acme/app.git]\n",
+            )
+        }),
+        ("reach.agents", same, |t| {
+            t.replace(
+                "  hosts: [api.github.com]\n",
+                "  hosts: [api.github.com]\n  agents: [claims/intake]\n",
+            )
+        }),
+        ("allocation.atOnce", same, |t| {
+            t.replace("atOnce: 10", "atOnce: 4")
+        }),
+        // The two fields the rule compares as sets: another order is no
+        // change at all.
+        (
+            "keep.files",
+            |t| t.replace("files: [/data]", "files: [/data, /cache]"),
+            |t| t.replace("files: [/data, /cache]", "files: [/cache, /data]"),
+        ),
+        (
+            "serve.tenantsFrom",
+            |t| {
+                t.replace(
+                    "\"pod:helpdesk/web\"]\n  resumeWithin",
+                    "\"pod:helpdesk/web\", \"pod:helpdesk/bot\"]\n  resumeWithin",
+                )
+                .replace("per: session", "per: tenant")
+                .replace(
+                    "  ready:",
+                    "  tenantsFrom: [\"pod:helpdesk/web\", \"pod:helpdesk/bot\"]\n  ready:",
+                )
+            },
+            |t| {
+                t.replace(
+                    "[\"pod:helpdesk/web\", \"pod:helpdesk/bot\"]\n  ready",
+                    "[\"pod:helpdesk/bot\", \"pod:helpdesk/web\"]\n  ready",
+                )
+            },
+        ),
+    ];
+    for (field, prepare, edit) in through {
+        let start = prepare(&base);
+        let placed = PlacedAgent::of(&w, &parse(&start), None).unwrap();
+        let text = edit(&start);
+        assert_ne!(text, start, "{field}: the edit changes the file");
+        let accepted = parse(&text);
+        assert!(placed.same_version(&accepted), "{field}");
+        assert_eq!(
+            templates(&PlacedAgent::of(&w, &accepted, None).unwrap()),
+            templates(&placed),
+            "{field}: placed again, so its templates stay"
+        );
+    }
+    // The fields come from the workload file's schema: one that the rule
+    // lets through and that no case above changes fails here, so that a
+    // field added to `Serve`, `Keep`, `WorkloadReach` or
+    // `WorkloadAllocation` cannot be missed.
+    let schema = tenir_record::schema::all()
+        .into_iter()
+        .find(|(name, _)| *name == "workload")
+        .map(|(_, schema)| serde_json::to_value(&schema).unwrap())
+        .unwrap();
+    let mut let_through = std::collections::BTreeSet::new();
+    for (def, prefix) in [
+        ("Serve", "serve"),
+        ("Keep", "keep"),
+        ("WorkloadReach", "reach"),
+        ("WorkloadAllocation", "allocation"),
+    ] {
+        let properties = schema["$defs"][def]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("the schema has no {def}"));
+        for property in properties.keys() {
+            let field = format!("{prefix}.{property}");
+            if !NEW_VERSION_FIELDS.contains(&field.as_str()) {
+                let_through.insert(field);
+            }
+        }
+    }
+    let changed: std::collections::BTreeSet<String> = through
+        .iter()
+        .map(|(field, ..)| (*field).to_owned())
+        .collect();
+    // Two of the fields the rule names are also changed, in another order,
+    // above.
+    let uncovered: Vec<_> = let_through.difference(&changed).collect();
+    assert!(
+        uncovered.is_empty(),
+        "no case changes {uncovered:?}, which the rule lets through"
+    );
 }
