@@ -2852,8 +2852,8 @@ else
   wait_state '.serving == false' 2 || fail "real driver: the server still says it serves"
   asked=$(real_state '.checks')
   before=$(routed)
-  expect 503 "real driver: helpdesk, session one, no replica serves" -H "Authorization: Bearer ${listed_pod}" \
-    -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  expect_no_driver "real driver: door's answer without the driver: helpdesk, session one, no replica serves" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
   nothing_routed "${before}" "real driver: stopped"
   sleep 0.5
   [[ "$(real_state '.checks')" == "${asked}" ]] || fail "real driver: a question reached the stopped server"
