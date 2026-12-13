@@ -1401,7 +1401,7 @@ where
     }
     crate::keeper::waited_for_ops(&|_| false)?;
     crate::record::publish(keeper.host.repository(), cluster)?;
-    let head = common::head_record(&keeper.host.repository().to_owned())?;
+    let head = common::head_record(keeper.host.repository())?;
     let platform = head.platforms.get(&lab()).context("no platform")?;
     ensure!(
         !platform
