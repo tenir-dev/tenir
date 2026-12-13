@@ -1126,7 +1126,18 @@ where
             ),
             draft::agent_file_from(&agent.completed, agent.trial.is_some()).into_bytes(),
         );
-        let mut files = head.files.clone();
+        // The declaration's own files over main as it is: main moves while
+        // an agent is drafted, by its trial and the platform's build, and
+        // `tenir accept` brings main in before the gate judges it.
+        let folder = format!("workloads/{}/{}/", workload.team, workload.name);
+        let mut files = main.files.clone();
+        files.retain(|path, _| !path.starts_with(&folder));
+        files.extend(
+            head.files
+                .iter()
+                .filter(|(path, _)| path.starts_with(&folder))
+                .map(|(path, bytes)| (path.clone(), bytes.clone())),
+        );
         files.extend(drafted.files.clone());
         let (with_draft, _) = Snapshot::from_files(files);
         let needs_ops = draft::dry_run(main, &with_draft, &status.author, &self.packs);

@@ -3736,6 +3736,9 @@ async fn a_declared_agent_runs_once_before_its_card_and_a_slow_one_is_refused() 
     );
     assert!(card.contains("resumeWithin 3s from that start"), "{card}");
     assert!(card.contains("nothing acts on resumeWithin yet"), "{card}");
+    // The gate's dry run reads the declaration over main as it is: the
+    // trial's entry, which merged after the declaration, is no change of it.
+    assert!(card.contains("Needs ops:       nothing"), "{card}");
     let draft = tenir_githost::drafted::Draft::read(&card).unwrap();
     let file =
         String::from_utf8(draft.files["workloads/growth/helper/workload.yaml"].clone()).unwrap();

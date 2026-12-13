@@ -336,6 +336,30 @@ impl LocalHost {
         self.save(&pull)
     }
 
+    /// Brings main into the branch of `change` with a merge, as `login`
+    /// would with GitHub's "Update branch": the gate then judges the pull
+    /// request's own changes over main as it is. Whether it moved the
+    /// branch: a branch that holds main already is left as it is.
+    pub fn bring_main_as(&self, change: &ChangeRef, login: &str) -> Result<bool, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let mut pull = self.load(change.number)?;
+        self.work.fetch()?;
+        self.work.checkout(&pull.branch)?;
+        let before = self.work.rev_parse("HEAD")?;
+        let after = self
+            .work
+            .merge(MAIN, &format!("Merge branch '{MAIN}' into {}", pull.branch))?;
+        if after == before {
+            return Ok(false);
+        }
+        self.work.push(&pull.branch)?;
+        pull.pushed_by(login);
+        self.pushed(&mut pull)?;
+        self.run(&mut pull)?;
+        self.save(&pull)?;
+        Ok(true)
+    }
+
     /// Comments on a pull request as `author`, as a person would on the
     /// host.
     pub fn comment_as(&self, change: &ChangeRef, author: &str, body: &str) -> Result<(), Error> {

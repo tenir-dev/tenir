@@ -1267,6 +1267,43 @@ async fn prepare(
         )));
     }
     let mut head = pull["head"]["sha"].as_str().unwrap_or_default().to_owned();
+    // Main may have moved since the declaration, as it does when an agent's
+    // trial is placed: main is brought into it first, as the person's
+    // "Update branch" does, so that the gate judges the declaration's own
+    // changes over main as it is, and not their undoing.
+    let pull = if pull["mergeable_state"].as_str() == Some("behind") {
+        let _: Value = client
+            .put(
+                format!("{base}/pulls/{number}/update-branch"),
+                Some(&serde_json::json!({ "expected_head_sha": head })),
+            )
+            .await
+            .map_err(host)?;
+        let mut updated = None;
+        for _ in 0..30 {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let now: Value = client
+                .get(format!("{base}/pulls/{number}"), None::<&()>)
+                .await
+                .map_err(host)?;
+            if now["head"]["sha"].as_str().is_some_and(|sha| sha != head) {
+                updated = Some(now);
+                break;
+            }
+        }
+        let updated = updated.ok_or_else(|| {
+            Error::Host(format!(
+                "pull request #{number} is behind its base, and GitHub did not bring its base into it within a minute: update the branch, then accept again"
+            ))
+        })?;
+        head = updated["head"]["sha"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        updated
+    } else {
+        pull
+    };
     let committed = commit_draft(client, base, &pull, &head, acceptance, signature).await?;
     if let Some(committed) = &committed {
         head.clone_from(committed);

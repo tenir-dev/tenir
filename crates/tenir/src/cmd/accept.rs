@@ -102,6 +102,16 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
                 if !found.paths.iter().any(|p| p == &path) {
                     bail!("pull request #{number} does not hold {path}");
                 }
+                // Main may have moved since the declaration, as it does
+                // when an agent's trial is placed: main is brought into it
+                // first, so that the gate judges the declaration's own
+                // changes over main as it is, and not their undoing.
+                let found = if host.bring_main_as(&found.change, login)? {
+                    println!("brought main into pull request #{number} in your name");
+                    host.change(&found.change).await?
+                } else {
+                    found
+                };
                 let comments = host.comments(&found.change).await?;
                 let lacking = tenir_api::host::draft_lacking(
                     host.repository(),

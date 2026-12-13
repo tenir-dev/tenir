@@ -468,3 +468,36 @@ async fn merged(host: &LocalHost, branch: &str) {
     host.approve(&opened, "avery").unwrap();
     host.merge(&opened).await.unwrap();
 }
+
+/// A person brings main into a pull request that main moved past, as
+/// GitHub's "Update branch" does: the gate then reads the change's own
+/// files over main as it is. A branch that holds main already is left.
+#[tokio::test]
+async fn a_person_brings_main_into_a_change_main_moved_past() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let declared = host
+        .open_change_as(change("declare/growth/notes", "workloads/notes"), "alice")
+        .unwrap();
+    assert!(!host.bring_main_as(&declared, "alice").unwrap());
+    let other = host
+        .open_change(change("tenir/trial/growth/notes", "platform/lab"))
+        .await
+        .unwrap();
+    host.approve(&other, "avery").unwrap();
+    host.merge(&other).await.unwrap();
+    let before = host.change(&declared).await.unwrap();
+    assert!(before.paths.contains(&"workloads/notes".to_owned()));
+    assert!(host.bring_main_as(&declared, "alice").unwrap());
+    let after = host.change(&declared).await.unwrap();
+    assert_ne!(after.head, before.head);
+    // The change's own files are what it brings; main's are on it.
+    assert_eq!(after.paths, ["workloads/notes"]);
+    let held = run(
+        host.repository(),
+        &["show", &format!("{}:platform/lab", after.head.0)],
+    )
+    .unwrap();
+    assert_eq!(held, "generated\n");
+    assert!(!host.bring_main_as(&declared, "alice").unwrap());
+}
