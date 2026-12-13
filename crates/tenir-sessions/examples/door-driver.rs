@@ -18,7 +18,11 @@
 //! - `--client-ca`: what the door's client certificate is verified against.
 //! - `--state`: written every 100 ms, one JSON object: whether the replica
 //!   serves and acts, the server's counts ([`tenir_sessions::door::Stats`]),
-//!   and the calls the stand-in Substrate got (`CreateActor` and all).
+//!   and the calls the stand-in Substrate got (`CreateActor` and all). Its
+//!   `looked` is when the look it holds began, in milliseconds since the
+//!   epoch, before the switch was read: a state whose `looked` is later than
+//!   a moment counts everything the server and the stand-in did before it,
+//!   and holds what the switch said then.
 //! - `--switch`: read every 100 ms; once it holds `stop`, the replica stops,
 //!   as on SIGTERM: it no longer serves or acts, for good. Once it holds
 //!   `busy`, the stand-in Substrate answers its next `GetActor` calls
@@ -273,6 +277,11 @@ async fn run() -> Result<(), String> {
     let mut slow_reads = false;
     let mut acted = String::new();
     loop {
+        // When this look begins: the switch is read and the counts are taken
+        // after it.
+        let looked = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let said = std::fs::read_to_string(&switch).unwrap_or_default();
         if said.trim() != acted {
             acted = said.trim().to_owned();
@@ -381,6 +390,7 @@ async fn run() -> Result<(), String> {
         let stats = door.stats();
         let calls = fake.calls();
         let line = serde_json::json!({
+            "looked": looked,
             "serving": leadership.serving(),
             "acting": leadership.acting(),
             "checks": stats.checks,

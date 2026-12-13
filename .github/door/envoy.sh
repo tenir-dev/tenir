@@ -2409,6 +2409,15 @@ wait_state() {
   done
   return 1
 }
+# Waits until the real server has written a state whose look began after
+# now (its `looked`): what that state says counts every act answered
+# before this call, and what the switch said by then. The server writes
+# one about every 100 ms; past 3 s the case $1 fails by name.
+fresh_state() {
+  local from
+  from=$(now_ms)
+  wait_state ".looked > ${from}" 3 || fail "$1: the real server wrote no state for 3 s"
+}
 if [[ ! -x "${door_driver}" ]]; then
   fail "real driver: no door-driver example at ${door_driver}"
 else
@@ -2553,7 +2562,7 @@ else
   asked=$(real_state '.checks')
   refused_sent=$((refused_sent + 1))
   expect 401 "real driver: no token" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
-  sleep 0.5
+  fresh_state "real driver: no token"
   [[ "$(real_state '.checks')" == "${asked}" ]] || fail "real driver: a request with no token reached the server"
   refused_sent=$((refused_sent + 1))
   expect 400 "real driver: helpdesk, no Tenir-Session" -H "Authorization: Bearer ${listed_pod}" \
@@ -2618,7 +2627,7 @@ else
   # Substrate answers UNAVAILABLE to every try of a find: the server's own
   # refusal of a passing condition, 503 with Retry-After (Answer::TryLater).
   echo busy >"${work}/switch-growth"
-  sleep 0.3
+  fresh_state "real driver: Substrate busy"
   before=$(routed)
   expect 503 "real driver: helpdesk, a new session while Substrate is busy" -D "${work}/head" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: busy" "${door}/growth/release-helper/whoami"
@@ -2688,9 +2697,9 @@ else
   [[ "$(got_header retry-after)" == 5 ]] ||
     fail "real driver: atOnce, busy: Retry-After is '$(got_header retry-after)', not 5"
   nothing_routed "${before}" "real driver: atOnce, busy"
-  # The server writes its state every 100 ms: read it once it is written
-  # after the answer, so that an actor opened for "four" is counted.
-  sleep 0.3
+  # Read once a state written after the answer has come, so that an actor
+  # opened for "four" is counted.
+  fresh_state "real driver: atOnce, busy"
   [[ "$(real_state '.create_actor')" == "${made_before}" ]] ||
     fail "real driver: atOnce, busy: an actor was created for a session refused before its open ($(real_state '.create_actor'))"
   for pid in "${busy_pids[@]}"; do wait "${pid}"; done
@@ -2708,7 +2717,7 @@ else
   # 3 s deadline would answer its bare 503. The suspend goes on, and holds
   # the place it frees for four: the retry gets in with no other suspend.
   echo slow-suspend >"${work}/switch-growth"
-  sleep 0.3
+  fresh_state "real driver: room past the wait"
   suspends_before=$(real_state '.suspend_actor')
   room_asked=$(date +%s.%N)
   expect 503 "real driver: room past the wait, helpdesk, session four" -D "${work}/head" \
@@ -2722,10 +2731,12 @@ else
   awk -v took="${took}" 'BEGIN { exit !(took < 2.9) }' || fail "real driver: room past the wait: answered after ${took} s"
   sleep 2
   echo normal >"${work}/switch-growth"
+  fresh_state "real driver: room past the wait"
   [[ "$(real_state '.suspend_actor')" == $((suspends_before + 1)) ]] ||
     fail "real driver: room past the wait: $(real_state '.suspend_actor') suspends, not $((suspends_before + 1))"
   expect 200 "real driver: room past the wait, helpdesk, session four again, the place held for it" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: four" "${door}/growth/release-helper/whoami"
+  fresh_state "real driver: room past the wait"
   [[ "$(real_state '.suspend_actor')" == $((suspends_before + 1)) ]] ||
     fail "real driver: room past the wait: the retry made room again ($(real_state '.suspend_actor') suspends)"
   echo "-- real driver: a pod's token that lives over an hour, or is bound to no pod, gets 403"
@@ -2754,6 +2765,9 @@ else
   expect 200 "real driver: end, helpdesk, session end-me, opened" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: end-me" "${door}/growth/release-helper/whoami"
   end_target=$(echoed '.headers["ate-target-actor"][0]')
+  # The counts once end-me's open is in them: a state written before its
+  # answer would count one actor fewer.
+  fresh_state "real driver: end"
   made_before=$(real_state '.create_actor')
   deleted_before=$(real_state '.delete_actor')
   before=$(routed)
@@ -2798,8 +2812,8 @@ else
     echo normal >"${work}/switch-growth"
     sleep 2.5
   }
-  # Asks the switch `$1 $2`, once.
-  switch() { echo "$1 $2" >"${work}/switch-growth"; sleep 0.3; }
+  # Asks the switch `$1 $2`, once, and returns once the server has read it.
+  switch() { echo "$1 $2" >"${work}/switch-growth"; fresh_state "real driver: switch $1 $2"; }
 
   echo "-- real driver: a crash before the first save is refused with a fixed sentence, and can be ended"
   # A session that never was saved has no durable snapshot: the driver
@@ -2815,6 +2829,7 @@ else
     fail "real driver: crashed, no save: the 503 is not the driver's fixed sentence"
   [[ -z "$(got_header retry-after)" ]] || fail "real driver: crashed, no save: the 503 carries Retry-After"
   nothing_routed "${before}" "real driver: crashed, no save"
+  fresh_state "real driver: crashed, no save"
   [[ "$(real_state '.revert_actor')" == 0 ]] || fail "real driver: crashed, no save: $(real_state '.revert_actor') reverts"
   expect 204 "real driver: crashed, no save, helpdesk, DELETE _tenir/session of never-saved" -X DELETE \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: never-saved" "${door}/growth/release-helper/_tenir/session"
@@ -2941,7 +2956,7 @@ else
   # after a restart with a file it cannot read or before the pass that reads
   # a new agent's file; `gone`, one that no ConfigMap names.
   echo unread >"${work}/switch-growth"
-  sleep 0.3
+  fresh_state "real driver: not read yet"
   before=$(routed)
   expect 503 "real driver: not read yet, helpdesk, session one" -D "${work}/head" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
@@ -2953,13 +2968,13 @@ else
   [[ "$(got_header retry-after)" == 2 ]] || fail "real driver: not read yet: retry-after '$(got_header retry-after)', not 2"
   nothing_routed "${before}" "real driver: not read yet"
   echo gone >"${work}/switch-growth"
-  sleep 0.3
+  fresh_state "real driver: gone"
   expect 404 "real driver: gone, helpdesk, session one" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
   grep -qF "growth's session driver serves no agent release-helper" "${work}/body" ||
     fail "real driver: gone: the 404 is not the driver's"
   : >"${work}/switch-growth"
-  sleep 0.3
+  fresh_state "real driver: read again"
   expect 200 "real driver: read again, helpdesk, a new session" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: read-again" "${door}/growth/release-helper/whoami"
 
@@ -2970,7 +2985,7 @@ else
   # itself; the find, and the open after it, go on, and the caller's
   # retries, each after the retry-after it was given, get in once they end.
   echo slow-reads >"${work}/switch-growth"
-  sleep 0.3
+  fresh_state "real driver: slow reads"
   made_before=$(real_state '.create_actor')
   t0=$(now_ms)
   expect_no_driver "real driver: door's answer without the driver: a new session while Substrate is slow" \
@@ -2990,10 +3005,11 @@ else
   done
   echo "real driver: slow reads: the session answered ${got} on try ${tries}, $(($(now_ms) - t0)) ms after the first; actors created $(real_state '.create_actor')"
   [[ "${got}" == 200 ]] || fail "real driver: slow reads: no retry got in within 40 s: each try started the find again"
+  fresh_state "real driver: slow reads"
   [[ "$(real_state '.create_actor')" -eq $((made_before + 1)) ]] ||
     fail "real driver: slow reads: $(real_state '.create_actor') actors created, not $((made_before + 1))"
   : >"${work}/switch-growth"
-  sleep 0.3
+  fresh_state "real driver: slow reads"
 
   echo "-- real driver: a client without the door's certificate cannot ask"
   grpc_probe() {
@@ -3050,7 +3066,7 @@ else
   expect_no_driver "real driver: door's answer without the driver: helpdesk, session one, no replica serves" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
   nothing_routed "${before}" "real driver: stopped"
-  sleep 0.5
+  fresh_state "real driver: stopped"
   [[ "$(real_state '.checks')" == "${asked}" ]] || fail "real driver: a question reached the stopped server"
   [[ "$(real_state '.streams_ended')" -ge 1 ]] || fail "real driver: the access log's stream was not ended at the stop"
 
