@@ -231,7 +231,10 @@ impl Run {
 /// restored to its last durable save: its answers
 /// carry `Tenir-Session-Restored` with a time no later than that save, in
 /// RFC 3339 UTC, until it is saved again, and work written after that time
-/// is gone. A session with no durable save (one that crashed before its
+/// is gone. The time can be earlier than the true last save, never later,
+/// and the header ends early when another replica of the session driver
+/// starts to lead. It is the session driver's alone: the door drops a
+/// `Tenir-Session-Restored` that the agent sets on its own answer. A session with no durable save (one that crashed before its
 /// first save), and one that crashed again after three restores within ten
 /// minutes (after one, while the leading session driver has led for less
 /// than ten minutes), is not restored: it is refused 503 with no `Retry-After`, and a

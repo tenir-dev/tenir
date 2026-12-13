@@ -86,6 +86,12 @@
 // 503, `text/plain`, and Envoy's words for a connection reset before the
 // answer's headers, `… reset reason: connection termination` (C4).
 //
+// A request with the header `x-test-restored` gets from the router an
+// answer on which the agent says `Tenir-Session-Restored:
+// 1999-01-01T00:00:00Z` itself, with the marker
+// `x-test-restored-sent-by-agent`: the door drops the agent's header, so a
+// caller reads the driver's alone.
+//
 // A request with the header `x-test-redirect` gets from the router the
 // answer 302, `location: https://elsewhere.example/from-the-agent`, with its
 // echo as the body.
@@ -301,6 +307,10 @@ func router(out string) http.Handler {
 		w.Header().Set("x-envoy-upstream-service-time", "7")
 		w.Header().Set("x-test-envoy-sent-by-agent", "1")
 		w.Header().Set("content-type", "application/json")
+		if r.Header.Get("x-test-restored") != "" {
+			w.Header().Set("tenir-session-restored", "1999-01-01T00:00:00Z")
+			w.Header().Set("x-test-restored-sent-by-agent", "1")
+		}
 		if r.Header.Get("x-test-forge-refusal") == "agent" {
 			if value := r.Header.Get("x-test-forge-value"); value != "" {
 				w.Header().Set("tenir-door-refusal", value)

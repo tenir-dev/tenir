@@ -2840,6 +2840,28 @@ else
   done
   grep -F "reverted session ${restored}" "${real}/driver.log" || fail "real driver: crash reverted: the driver's log says no revert"
 
+  echo "-- real driver: an agent cannot say Tenir-Session-Restored; the header a caller reads is the driver's alone"
+  # The router's stand-in sets `tenir-session-restored: 1999-01-01T00:00:00Z`
+  # on the agent's answer, with a marker. The door drops the agent's header:
+  # a session never reverted reads none, and the reverted one reads the
+  # driver's time alone. Fails without the door's removal: the agent's 1999
+  # reaches the caller.
+  driver_said=$(got_header tenir-session-restored)
+  expect 200 "real driver: agent's restored header, helpdesk, session crash-me, the agent says restored" -D "${work}/head" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: crash-me" -H "x-test-restored: 1" \
+    "${door}/growth/release-helper/whoami"
+  [[ "$(got_header x-test-restored-sent-by-agent)" == 1 ]] || fail "real driver: agent's restored header: the agent's answer did not come"
+  echo "real driver: agent's restored header: a reverted session reads '$(got_header tenir-session-restored)'"
+  [[ "$(got_header tenir-session-restored)" == "${driver_said}" ]] ||
+    fail "real driver: agent's restored header: a reverted session reads '$(got_header tenir-session-restored)', not the driver's '${driver_said}' alone"
+  running_session never-reverted "agent's restored header"
+  expect 200 "real driver: agent's restored header, helpdesk, session never-reverted, the agent says restored" -D "${work}/head" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: never-reverted" -H "x-test-restored: 1" \
+    "${door}/growth/release-helper/whoami"
+  [[ "$(got_header x-test-restored-sent-by-agent)" == 1 ]] || fail "real driver: agent's restored header: the agent's answer did not come"
+  [[ -z "$(got_header tenir-session-restored)" ]] ||
+    fail "real driver: agent's restored header: a session never reverted reads '$(got_header tenir-session-restored)'"
+
   echo "-- real driver: a 503 connection termination from a running session is acted on by nothing; its caller ends it"
   # The router's stand-in answers as Agent Substrate's router does for a
   # process that exited (C4). The driver does not take that 503 as a dead
@@ -2899,7 +2921,7 @@ else
     fail "real driver: drain: ${moving} resumed on '$(real_state ".placed[\"${moving}\"][1]")', not w2"
   # The cases above leave their sessions taking places of atOnce; their
   # callers end them, so that the cases below start with places free.
-  for name in never-saved crash-me dead moving; do
+  for name in never-saved crash-me never-reverted dead moving; do
     code=$(curl -sk -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer ${listed_pod}" \
       -H "Tenir-Session: ${name}" "${door}/growth/release-helper/_tenir/session")
     echo "real driver: faults: helpdesk ends session ${name}: ${code}"

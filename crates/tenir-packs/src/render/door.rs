@@ -57,7 +57,9 @@
 //! Envoy's external authorisation, over gRPC, checks only that the response
 //! headers a driver sets are valid HTTP, and has no rule on their names. A
 //! driver is meant to set `Tenir-Session-Restored` on an allowed request
-//! (design 6.4), which the door must let through, and, on a refusal, the
+//! (design 6.4), which the door must let through, and which it drops from
+//! the agent's own answer ([`RESTORED_HEADER`]), so that only the driver
+//! can say it; and, on a refusal, the
 //! status and a body. It could set another response header on an answer to
 //! its own team's callers, and so spoil its own team's requests. Through the
 //! door it reaches no other team's agent or callers: no cookie passes.
@@ -794,8 +796,13 @@ const STRIP_FILTER: &str = "strip_caller_headers";
 const DROP_FOREIGN_FILTER: &str = "drop_foreign_door_headers";
 const MARK_FOREIGN_FILTER: &str = "mark_foreign_answers";
 /// The filter of each team's cluster towards the router that drops every
-/// [`DOOR_PREFIX`] header from the agent's answer.
+/// [`DOOR_PREFIX`] header and [`RESTORED_HEADER`] from the agent's answer.
 const AGENT_STRIP_FILTER: &str = "strip_agent_door_headers";
+/// The header a session driver adds to the answers of a session it
+/// restored, until the session is saved again (design 6.4 step 4). The
+/// door drops it from the agent's own answer, so a caller reads it from the
+/// driver alone: an agent cannot say it was restored.
+pub const RESTORED_HEADER: &str = "tenir-session-restored";
 /// The mark of every answer that is not the door's own refusal, for a full
 /// budget or without the driver ([`mark_foreign_filter`]);
 /// [`drop_foreign_filter`] removes it.
@@ -2220,6 +2227,7 @@ fn team_router_cluster(team: &Name, budget: u32, router: &str) -> Value {
                 "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation"),
                 "mutations": { "response_mutations": [
                     { "remove_on_match": { "key_matcher": { "prefix": DOOR_PREFIX } } },
+                    { "remove": RESTORED_HEADER },
                 ] },
             },
         },
@@ -3874,7 +3882,9 @@ mod tests {
         // No agent can forge it: each team's cluster towards the router
         // drops every header of the door's from the agent's answer, among
         // its upstream filters, which see the agent's answers and not the
-        // door's own refusal.
+        // door's own refusal. It drops `Tenir-Session-Restored` there too:
+        // the driver's, which the authorisation filter adds after, is the
+        // only one a caller reads.
         for team in ["claims", "growth"] {
             let cluster = named(&clusters, &format!("router_{team}"));
             assert_eq!(
@@ -3887,6 +3897,7 @@ mod tests {
                             "@type": "type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation",
                             "mutations": { "response_mutations": [
                                 { "remove_on_match": { "key_matcher": { "prefix": "tenir-door-" } } },
+                                { "remove": "tenir-session-restored" },
                             ] },
                         },
                     },
