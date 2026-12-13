@@ -3631,6 +3631,83 @@ async fn a_repair_that_restarts_the_pool_s_workers_waits_for_the_drivers() {
     );
 }
 
+/// Gives the runs it was last given.
+struct Runs(Mutex<Vec<tenir_keeper::checks::run::RunCheck>>);
+
+impl tenir_keeper::checks::run::RunChecks for Runs {
+    fn latest<'a>(
+        &'a self,
+        _: &'a [tenir_record::platform::Placed],
+    ) -> Pin<Box<dyn Future<Output = Vec<tenir_keeper::checks::run::RunCheck>> + Send + 'a>> {
+        Box::pin(async move { self.0.lock().unwrap().clone() })
+    }
+}
+
+/// A task whose runs fail since the pool's change, which a revert undoes:
+/// the repair that would open that revert renders the pool's workers as
+/// they were, so with a team's driver down it opens nothing, and it opens
+/// once the driver leads.
+#[tokio::test]
+async fn a_repair_that_would_revert_the_pool_s_change_opens_nothing_while_a_driver_does_not_lead()
+{
+    use tenir_keeper::checks::run::{Cause, Finding, RunCheck};
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let runs = Arc::new(Runs(Mutex::new(Vec::new())));
+    let keeper = keeper_with(
+        &dir,
+        &with_a_placed_agent(record(all, false, built_for_all)),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    )
+    .with_run_checks(runs.clone());
+    through_the_pool(&keeper).await;
+    tick_until(&keeper, |s| matches!(s, Status::Merged { .. })).await;
+    let record = head(&keeper).await;
+    let (id, entry) = pool_entries(&record).pop().expect("the pool's change");
+    assert_eq!(entry.outcome, Some(Outcome::Done), "{id}");
+    let result: tenir_keeper::run::RunResult = serde_json::from_value(serde_json::json!({
+        "workload": "growth/release-notes", "run": "20261213t070003-7f3a", "outcome": "exited",
+        "exitCode": 3, "exitCodeFrom": "the log", "readyAfterSeconds": 1.0,
+        "ranForSeconds": 2.0, "cpuSeconds": 0.1, "peakMemoryBytes": 1,
+        "usageComplete": true, "refusedHosts": [], "scenario": null, "logTail": "",
+    }))
+    .unwrap();
+    *runs.0.lock().unwrap() = vec![RunCheck {
+        workload: WorkloadRef::parse("growth/release-notes").unwrap(),
+        job: "release-notes-1".into(),
+        result,
+        findings: vec![Finding {
+            cause: Cause::Failed,
+            evidence: "it exited with 3".into(),
+        }],
+        started: Some(now().to_string()),
+        task: None,
+        last_good: Some("2026-01-01T00:00:00Z".into()),
+        diagnosis: None,
+        before: Vec::new(),
+    }];
+    checks.driver_down(
+        "growth",
+        "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
+    );
+    for _ in 0..3 {
+        match keeper.tick().await {
+            Status::AwaitingDrivers { step, why, .. } => {
+                assert_eq!(step, format!("The repair that reverts {id}"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(open(&keeper).await.is_empty(), "nothing opened while held");
+    }
+    checks.driver_leads("growth");
+    assert_eq!(
+        next_opened(&keeper).await,
+        format!("Revert Tenir's change {id}")
+    );
+}
+
 /// The previous release's packs: Agent Substrate and the worker pool one
 /// patch behind this release's.
 fn previous_release() -> Index {
