@@ -4156,7 +4156,8 @@ async fn a_driver_lost_after_the_pause_past_its_time_fails_the_step_and_the_undo
     for words in [
         "session-drivers: the session driver of growth has not led since ",
         "0 of 2 replicas ready",
-        "An agent cannot be taken off yet: mend the driver, or answer this decision",
+        "The pause step's undo lifts the pause, so every task's schedule goes on and the workers keep their settings; answering retry pauses them again.",
+        "An agent cannot be taken off yet, so the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace, and then answer retry",
         "This pull request lifts the pause",
     ] {
         assert!(said.contains(words), "{words:?} in {said}");
@@ -4230,13 +4231,17 @@ async fn a_driver_lost_after_agent_substrate_s_pause_past_its_time_fails_the_ste
         .values()
         .find(|d| d.is_open() && d.cause.starts_with("check/agent-substrate/"))
         .expect("ops' decision");
-    assert!(
-        decision
-            .question
-            .contains("session-drivers: the session driver of growth"),
-        "{}",
-        decision.question
-    );
+    for words in [
+        "session-drivers: the session driver of growth",
+        "Every task's schedule stays paused while ops decide, and answering leave keeps them paused; they resume when the upgrade ends.",
+        "the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace, and then answer retry",
+    ] {
+        assert!(
+            decision.question.contains(words),
+            "{words:?} in {}",
+            decision.question
+        );
+    }
     assert!(
         !open(&keeper)
             .await

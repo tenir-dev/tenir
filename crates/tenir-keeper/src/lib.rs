@@ -4065,14 +4065,15 @@ where
 
     /// The failed check of a step inside a change under way whose wait for
     /// the drivers, `down`, is overdue: which teams' drivers do not lead,
-    /// since when, and what the keeper read of each.
-    fn drivers_check(&self, down: &DriversDown) -> CheckRecord {
+    /// since when, and what the keeper read of each, then `then`, what
+    /// becomes of the schedules and what ops' answers do.
+    fn drivers_check(&self, down: &DriversDown, then: &str) -> CheckRecord {
         CheckRecord {
             name: DRIVERS_CHECK.into(),
             result: CheckResult::Failed,
             at: now(),
             evidence: format!(
-                "the session driver of {} has not led since {}, over the {}m a step that restarts the workers waits for it ({}). An agent cannot be taken off yet: mend the driver, or answer this decision",
+                "the session driver of {} has not led since {}, over the {}m a step that restarts the workers waits for it ({}). {then} An agent cannot be taken off yet, so the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace, and then answer retry",
                 down.names.join(", "),
                 down.since,
                 self.drivers_within.as_secs() / 60,
@@ -5109,7 +5110,7 @@ where
                         at,
                         evidence: evidence.clone(),
                     },
-                    self.drivers_check(&down),
+                    self.drivers_check(&down, DRIVERS_PAUSE_LIFTS),
                 ];
                 return self
                     .pause_failed(record, head, platform, component, change, checks)
@@ -5880,7 +5881,14 @@ where
                     )
                     .await);
             }
-            checks.push(self.drivers_check(&down));
+            // `main` keeps an upgrade's schedules paused after any of its
+            // failed steps, whatever ops answer, but `retry`.
+            let then = if change.paused {
+                DRIVERS_PAUSE_STAYS
+            } else {
+                "Nothing is paused."
+            };
+            checks.push(self.drivers_check(&down, then));
             failed = true;
         }
         let passed = !failed;
@@ -6224,6 +6232,15 @@ const HELD_BY_HAND: &str = "A person can still merge it by hand: it keeps its ap
 
 /// What ops read of a wait for the drivers before a change starts.
 const DRIVERS_BEFORE: &str = "Nothing of the change has begun and nothing is paused: it waits until every team's driver leads, whatever time passes, and no word of a person's lifts that, since only a team's driver saves the sessions on a worker that goes away. A release of Tenir and a workload's coming-off still move meanwhile. An agent cannot be taken off yet, so for a team whose driver cannot be brought back the way out is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace: the keeper then goes on by itself.";
+
+/// What becomes of the schedules when a paused settings change's pause step
+/// fails for the drivers.
+const DRIVERS_PAUSE_LIFTS: &str = "The pause step's undo lifts the pause, so every task's schedule goes on and the workers keep their settings; answering retry pauses them again.";
+
+/// What becomes of the schedules when an upgrade's step fails for the
+/// drivers after its pause: they stay paused, as after any of its failed
+/// steps.
+const DRIVERS_PAUSE_STAYS: &str = "Every task's schedule stays paused while ops decide, and answering leave keeps them paused; they resume when the upgrade ends.";
 
 /// What ops read of a wait for the drivers inside a change under way.
 const DRIVERS_UNDER_WAY: &str = "This change is under way, so nothing else of the platform moves while it waits, neither a release of Tenir nor a workload's coming-off. An agent cannot be taken off yet: mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace, and the keeper goes on by itself.";
