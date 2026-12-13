@@ -3484,3 +3484,358 @@ async fn an_agent_placed_again_waits_for_the_door_again_and_then_says_placed() {
         );
     }
 }
+
+/// The digest the stand-in stage gives a declared agent's image.
+const TRIED_DIGEST: &str =
+    "sha256:6666666666666666666666666666666666666666666666666666666666666666";
+
+/// A stage and an agent's trial that a test plays: every agent's image is
+/// read as the notes sample's and staged into the charter's registry; the
+/// trial's Job is not started until the keeper starts it, then runs until
+/// the test says what it saw.
+#[derive(Default)]
+struct Tries {
+    /// The Jobs the keeper started, with the draft each tries.
+    started: std::sync::Mutex<Vec<(k8s_openapi::api::batch::v1::Job, String)>>,
+    /// What the Job saw, once the test lets it end.
+    seen: std::sync::Mutex<Option<tenir_keeper::agent_trial::Seen>>,
+}
+
+impl Trials for Tries {
+    fn wrap<'a>(
+        &'a self,
+        _key: &'a str,
+        _image: &'a str,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Wrap> + Send + 'a>> {
+        Box::pin(async { Wrap::Failed("no wraps here".into()) })
+    }
+
+    fn clean_wrap<'a>(&'a self, _key: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+
+    fn advance<'a>(
+        &'a self,
+        declaration: &'a Declaration,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Progress> + Send + 'a>> {
+        let name = declaration.workload.name.to_string();
+        Box::pin(async move {
+            let inspection = serde_json::from_value(serde_json::json!({
+                "reference": format!("ghcr.io/acme/{name}:1.0"),
+                "pinned": format!("ghcr.io/acme/{name}@{TRIED_DIGEST}"),
+                "digest": TRIED_DIGEST, "os": "linux", "architecture": "arm64",
+                "entrypoint": ["/notes"], "layers": 1, "size": 1,
+                "exposedPorts": ["80/tcp"], "volumes": ["/data"],
+                "healthCheck": true, "healthPath": "/healthz",
+            }))
+            .unwrap();
+            Progress::Done(Box::new(tenir_keeper::draft::Found {
+                inspection: Some(inspection),
+                staged: Some(format!(
+                    "ghcr.io/acme/agents/{name}:stage-6666@{TRIED_DIGEST}"
+                )),
+                ..Default::default()
+            }))
+        })
+    }
+
+    fn clean<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+
+    fn agent_trial<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+        trial: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<tenir_keeper::trial::AgentRun>> + Send + 'a>> {
+        use tenir_keeper::trial::AgentRun;
+        Box::pin(async move {
+            let started = self.started.lock().unwrap().iter().any(|(_, t)| t == trial);
+            Some(match (started, self.seen.lock().unwrap().clone()) {
+                (false, _) => AgentRun::NotStarted,
+                (true, None) => AgentRun::Running,
+                (true, Some(seen)) => AgentRun::Ended(Ok(seen)),
+            })
+        })
+    }
+
+    fn start_agent_trial<'a>(
+        &'a self,
+        job: &'a k8s_openapi::api::batch::v1::Job,
+        trial: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        self.started
+            .lock()
+            .unwrap()
+            .push((job.clone(), trial.to_owned()));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn clean_agent_trial<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        self.started.lock().unwrap().clear();
+        Box::pin(async {})
+    }
+}
+
+/// alice's declaration of `name` in growth, with its callers.
+fn declared_agent(name: &str) -> tenir_githost::NewChange {
+    tenir_githost::NewChange {
+        branch: format!("declare/growth/{name}"),
+        title: format!("Declare growth/{name}"),
+        body: String::new(),
+        files: [(
+            format!("workloads/growth/{name}/workload.yaml"),
+            Some(
+                format!(
+                    "kind: Workload\nversion: v1alpha1\ntype: agent\nteam: growth\nimage: ghcr.io/acme/{name}:1.0\nserve:\n  callers: [\"pod:helpdesk/desk\"]\n"
+                )
+                .into_bytes(),
+            ),
+        )]
+        .into(),
+    }
+}
+
+/// Ticks `keeper` until `done` holds, at most `n` times, with the door
+/// serving what main renders.
+async fn tick_until(
+    keeper: &DoorKeeper,
+    door: &Door,
+    n: usize,
+    done: impl Fn(&DoorKeeper) -> bool,
+) -> Vec<Status> {
+    let mut seen = Vec::new();
+    for _ in 0..n {
+        let head = keeper.host.head().await.unwrap();
+        let (main, _) = Snapshot::from_git(keeper.host.repository(), &head.0).unwrap();
+        door.holding(&routes(&main), &routes(&main));
+        door.files_of(&main);
+        seen.push(keeper.tick().await);
+        if done(keeper) {
+            return seen;
+        }
+    }
+    panic!("not done after {n} ticks: {seen:#?}");
+}
+
+fn bodies(keeper: &DoorKeeper, change: &tenir_githost::ChangeRef) -> Vec<String> {
+    futures_lite_block(keeper.host.comments(change))
+        .into_iter()
+        .map(|c| c.body)
+        .collect()
+}
+
+fn futures_lite_block<T>(f: impl Future<Output = Result<T, tenir_githost::Error>>) -> T {
+    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f)).unwrap()
+}
+
+/// A declared agent runs once before it is proposed (design 4, steps 3 and
+/// 4): Tenir places its draft version in a change of its own, alone for a
+/// team that has an agent; once the door serves it, the trial's Job runs as
+/// the team's scenario account against the draft version's candidate route;
+/// the card carries the measured start and proposes `resumeWithin` from it.
+/// An image whose cold start is too slow is not proposed: its owner reads
+/// the reason, the measurement and the CPU limit at which it would hold,
+/// and its draft version comes off in a change of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declared_agent_runs_once_before_its_card_and_a_slow_one_is_refused() {
+    let record = all_placed();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let mut checks = tenir_keeper::checks::platform::PlatformChecks::new(door.clone());
+    checks.attempts = 1;
+    checks.pause = std::time::Duration::ZERO;
+    let host = host(&dir, &record);
+    let helper = host
+        .open_change_as(declared_agent("helper"), "alice")
+        .unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let mut keeper = Keeper::new(lab(), host, source, packs())
+        .with_trials(tries.clone())
+        .with(tenir_keeper::NoEngine, checks, inputs());
+    keeper.driver_pass = std::time::Duration::ZERO;
+
+    // The draft version is placed for the trial, by Tenir alone, and run.
+    let statuses = tick_until(&keeper, &door, 12, |_| {
+        !tries.started.lock().unwrap().is_empty()
+    })
+    .await;
+    assert!(
+        statuses.iter().any(|s| matches!(s,
+            Status::Opened { title, .. } if title == "Try growth/helper on lab")),
+        "{statuses:#?}"
+    );
+    let head = keeper.host.head().await.unwrap();
+    let (main, _) = Snapshot::from_git(keeper.host.repository(), &head.0).unwrap();
+    let entry = main.platforms[&lab()]
+        .agents
+        .iter()
+        .find(|a| a.workload == workload("growth/helper"))
+        .expect("the trial's entry on main");
+    assert_eq!(entry.trial, Some(helper.number));
+    assert!(entry.serve.callers.is_empty());
+    assert_eq!(entry.allocation.at_once, 1);
+    let (job, _) = tries.started.lock().unwrap()[0].clone();
+    let job = serde_json::to_value(&job).unwrap();
+    assert_eq!(job["metadata"]["namespace"], "tenir-runs-growth");
+    let pod = &job["spec"]["template"]["spec"];
+    assert_eq!(pod["serviceAccountName"], "tenir-scenario");
+    let args: Vec<String> = serde_json::from_value(pod["containers"][0]["args"].clone()).unwrap();
+    assert!(
+        args.contains(
+            &"https://agents.tenir-door.svc/growth/helper/_candidate/v66666666".to_owned()
+        ),
+        "{args:?}"
+    );
+    assert!(args.contains(&"/healthz".to_owned()), "{args:?}");
+    let said = bodies(&keeper, &helper);
+    assert!(
+        !said
+            .iter()
+            .any(|b| b.contains(tenir_keeper::draft::DRAFTED)),
+        "no card before the trial: {said:#?}"
+    );
+
+    // It started in 1.4 s at its CPU limit: the card says so.
+    *tries.seen.lock().unwrap() = Some(tenir_keeper::agent_trial::Seen {
+        answers: vec![tenir_keeper::agent_trial::Answer {
+            status: 200,
+            after_ms: 1_400,
+            said: "ok".into(),
+            door: None,
+        }],
+        ended: Some(204),
+        error: None,
+    });
+    tick_until(&keeper, &door, 3, |k| {
+        bodies(k, &helper)
+            .iter()
+            .any(|b| b.contains(tenir_keeper::draft::DRAFTED))
+    })
+    .await;
+    let card = bodies(&keeper, &helper)
+        .into_iter()
+        .find(|b| b.contains(tenir_keeper::draft::DRAFTED))
+        .unwrap();
+    assert!(card.contains("Trial run:"), "{card}");
+    assert!(card.contains("cold start 1.4 s"), "{card}");
+    assert!(
+        card.contains("CPU time and peak memory: not measured"),
+        "{card}"
+    );
+    assert!(card.contains("resumeWithin 3s from that start"), "{card}");
+    assert!(card.contains("nothing acts on resumeWithin yet"), "{card}");
+    let draft = tenir_githost::drafted::Draft::read(&card).unwrap();
+    let file =
+        String::from_utf8(draft.files["workloads/growth/helper/workload.yaml"].clone()).unwrap();
+    assert!(file.contains("resumeWithin: 3s"), "{file}");
+    assert!(file.contains("one trial run"), "{file}");
+
+    // A slow image: refused, with the CPU limit that would hold, and its
+    // draft version taken off.
+    *tries.seen.lock().unwrap() = None;
+    let slow = keeper
+        .host
+        .open_change_as(declared_agent("slow"), "alice")
+        .unwrap();
+    tick_until(&keeper, &door, 12, |_| {
+        !tries.started.lock().unwrap().is_empty()
+    })
+    .await;
+    *tries.seen.lock().unwrap() = Some(tenir_keeper::agent_trial::Seen {
+        answers: vec![
+            tenir_keeper::agent_trial::Answer {
+                status: 503,
+                after_ms: 9_010,
+                said: "actor growth/slow--p1 is still resuming, retry".into(),
+                door: None,
+            },
+            tenir_keeper::agent_trial::Answer {
+                status: 200,
+                after_ms: 12_000,
+                said: "ok".into(),
+                door: None,
+            },
+        ],
+        ended: Some(204),
+        error: None,
+    });
+    let statuses = tick_until(&keeper, &door, 12, |k| {
+        let head = futures_lite_block(k.host.head());
+        let (main, _) = Snapshot::from_git(k.host.repository(), &head.0).unwrap();
+        !main.platforms[&lab()]
+            .agents
+            .iter()
+            .any(|a| a.workload == workload("growth/slow"))
+            && bodies(k, &slow)
+                .iter()
+                .any(|b| b.contains("does not propose"))
+    })
+    .await;
+    assert!(
+        statuses.iter().any(|s| matches!(s,
+            Status::Opened { title, .. } if title == "End the trial of growth/slow on lab")),
+        "{statuses:#?}"
+    );
+    let refusal = bodies(&keeper, &slow)
+        .into_iter()
+        .find(|b| b.contains("does not propose"))
+        .unwrap();
+    assert!(
+        refusal.contains("took 12.0 s at its CPU limit of 1"),
+        "{refusal}"
+    );
+    assert!(refusal.contains("At 1500m CPU"), "{refusal}");
+    assert!(refusal.contains("push the change"), "{refusal}");
+    assert!(
+        !bodies(&keeper, &slow)
+            .iter()
+            .any(|b| b.contains(tenir_keeper::draft::DRAFTED)),
+        "a refused image gets no card"
+    );
+    // The first agent's trial entry stays until its declaration ends.
+    let head = keeper.host.head().await.unwrap();
+    let (main, _) = Snapshot::from_git(keeper.host.repository(), &head.0).unwrap();
+    assert!(
+        main.platforms[&lab()]
+            .agents
+            .iter()
+            .any(|a| a.workload == workload("growth/helper") && a.trial == Some(helper.number))
+    );
+    // alice closes it: its draft version comes off, and nothing is left.
+    keeper.host.close(&helper).unwrap();
+    let statuses = tick_until(&keeper, &door, 6, |k| {
+        let head = futures_lite_block(k.host.head());
+        let (main, _) = Snapshot::from_git(k.host.repository(), &head.0).unwrap();
+        !main.platforms[&lab()]
+            .agents
+            .iter()
+            .any(|a| a.trial.is_some())
+    })
+    .await;
+    assert!(
+        statuses.iter().any(|s| matches!(s,
+            Status::Opened { title, .. } if title == "End the trial of growth/helper on lab")),
+        "{statuses:#?}"
+    );
+    let head = keeper.host.head().await.unwrap();
+    let (main, _) = Snapshot::from_git(keeper.host.repository(), &head.0).unwrap();
+    assert!(
+        !main
+            .files
+            .keys()
+            .any(|p| p.contains("apps/growth/helper") || p.contains("apps/growth/slow")),
+        "the draft versions' files are gone"
+    );
+}

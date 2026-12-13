@@ -752,7 +752,13 @@ where
         if let Ok(mut trying) = self.trying.lock() {
             trying.start_tick();
         }
-        for status in self.open_now().await? {
+        let open = self.open_now().await?;
+        if let Ok(mut trying) = self.trying.lock() {
+            for status in &open {
+                trying.seen_open(status.change.number);
+            }
+        }
+        for status in open {
             if charter.bot.matches(&status.author) {
                 continue;
             }
@@ -802,7 +808,7 @@ where
             if dir.workload.is_agent()
                 && let Ok(mut trying) = self.trying.lock()
             {
-                trying.open(&workload, status.change.number, &dir.workload);
+                trying.declared(&workload, status.change.number, &dir.workload);
             }
             // A head whose trial refused the image is not tried again.
             if self
@@ -1031,6 +1037,9 @@ where
             });
             self.host.comment(&status.change, &body).await?;
             trials.clean(&declaration).await;
+        }
+        if let Ok(mut trying) = self.trying.lock() {
+            trying.end_tick();
         }
         Ok(())
     }

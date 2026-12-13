@@ -71,12 +71,18 @@ pub(crate) struct Trying {
 
 impl Trying {
     pub fn start_tick(&mut self) {
-        self.declared.clear();
         self.open.clear();
         self.wants.clear();
     }
 
-    pub fn open(
+    /// A pull request open on this tick, whatever it is.
+    pub fn seen_open(&mut self, number: u64) {
+        self.open.insert(number);
+    }
+
+    /// A declared agent, as its declaration's head holds it. It is kept
+    /// while its pull request is open, its card posted or not.
+    pub fn declared(
         &mut self,
         workload: &WorkloadRef,
         number: u64,
@@ -89,7 +95,14 @@ impl Trying {
                 allocation: declared.allocation.clone(),
             },
         );
-        self.open.insert(number);
+    }
+
+    /// The end of the tick's drafting: a declaration no longer open is
+    /// counted no longer.
+    pub fn end_tick(&mut self) {
+        let open = self.open.clone();
+        self.declared.retain(|number, _| open.contains(number));
+        self.refused.retain(|number, _| open.contains(number));
     }
 
     pub fn refused(&self, number: u64, head: &Revision) -> bool {
