@@ -679,6 +679,14 @@ pub const STOP_MOST_SECONDS: u64 =
 /// 15 seconds for Envoy to exit on SIGTERM and the key relay, a sidecar that
 /// the kubelet stops after Envoy, to exit after it.
 pub const STOP_GRACE_SECONDS: u64 = STOP_MOST_SECONDS + 15;
+/// How long the pod's stop waits at most for one answer of the stop
+/// listener ([`stop_command`]): a listener that takes the connection and
+/// never answers costs this, and not the pod's grace period.
+pub const STOP_ASK_SECONDS: u64 = 5;
+const _: () = assert!(
+    STOP_LEAST_SECONDS + STOP_ASK_SECONDS + 1 < STOP_MOST_SECONDS
+        && STOP_MOST_SECONDS + 2 < STOP_GRACE_SECONDS
+);
 
 /// The `envoy` container's pre-stop (S47 c), a command the kubelet runs in
 /// that container when the pod is deleted, before Envoy gets SIGTERM: Envoy
@@ -700,26 +708,55 @@ pub const STOP_GRACE_SECONDS: u64 = STOP_MOST_SECONDS + 15;
 ///    in flight is cut: an HTTP/1.1 caller sees its connection closed
 ///    without the answer, an HTTP/2 caller its stream reset.
 ///
+/// When the drain cannot be started, because the stop listener refuses the
+/// connection, answers anything but 200, or takes the connection and never
+/// answers (an older listeners file, after a roll back, or one Envoy
+/// refused), it does what the pod did before S47 c: it waits
+/// [`STOP_LEAST_SECONDS`] and ends, with no drain. Each read of the stop
+/// listener waits [`STOP_ASK_SECONDS`] at most, and none goes past
+/// [`STOP_MOST_SECONDS`], so the command ends within
+/// [`STOP_LEAST_SECONDS`] and [`STOP_ASK_SECONDS`] when it cannot drain,
+/// and within [`STOP_MOST_SECONDS`] and 2 seconds in every case, under the
+/// pod's grace period ([`STOP_GRACE_SECONDS`]).
+///
 /// So a pod with no request in flight stops in about
 /// [`STOP_LEAST_SECONDS`], and one with a long answer under way waits for
-/// it. CI's job `door` runs this command in the real Envoy's container.
+/// it. CI's job `door` runs this command in the real Envoy's container, and
+/// against a stop listener that refuses, answers 404, and never answers.
 pub fn stop_command() -> Vec<String> {
     let script = format!(
         r#"# The door's stop: Envoy drains, and the pod waits for the requests in flight.
+# ask METHOD PATH: the stop listener's status and, when it gave one, Envoy's count;
+# each read waits {ask} s at most, and none goes past {most} s.
 ask() {{
-  local line
+  local line code="" value="" rc left until=$((SECONDS + {ask}))
+  [ "$until" -le {most} ] || until={most}
   exec 3<>/dev/tcp/127.0.0.1/{port} || return 1
   printf '%s %s HTTP/1.1\r\nhost: stop\r\nconnection: close\r\ncontent-length: 0\r\n\r\n' "$1" "$2" >&3
-  while IFS= read -r line || [ -n "$line" ]; do
+  while left=$((until - SECONDS)); [ "$left" -gt 0 ]; do
+    rc=0
+    IFS= read -r -t "$left" line <&3 || rc=$?
+    [ "$rc" -gt 128 ] && break
+    [ "$rc" -ne 0 ] && [ -z "$line" ] && break
     line=${{line%$'\r'}}
-    case "$line" in {readout}:*) echo "${{line##*: }}" ;; esac
-  done <&3
+    case "$line" in
+      "HTTP/1."[01]" "*) [ -n "$code" ] || {{ code=${{line#* }}; code=${{code%% *}}; }} ;;
+      {readout}:*) value=${{line##*: }} ;;
+    esac
+    [ "$rc" -ne 0 ] && break
+  done
   exec 3<&-
+  echo "${{code}}${{value:+ $value}}"
 }}
-ask POST {drain} >/dev/null
+# No drain, as when the stop listener refuses, answers anything but 200 or
+# never answers: wait as the pod did before the drain, and end.
+case "$(ask POST {drain})" in
+  200 | "200 "*) ;;
+  *) sleep {least}; exit 0 ;;
+esac
 sleep {least}
 while [ "$SECONDS" -lt {most} ]; do
-  [ "$(ask GET {active})" = 0 ] && exit 0
+  [ "$(ask GET {active})" = "200 0" ] && exit 0
   sleep 1
 done
 "#,
@@ -729,6 +766,7 @@ done
         active = STOP_ACTIVE_PATH,
         least = STOP_LEAST_SECONDS,
         most = STOP_MOST_SECONDS,
+        ask = STOP_ASK_SECONDS,
     );
     vec!["/bin/bash".to_owned(), "-c".to_owned(), script]
 }

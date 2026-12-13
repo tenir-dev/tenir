@@ -117,6 +117,10 @@ spec:
           # 10 s at least and 315 s at most. A request that reached the pod
           # in its first 10 s and is answered within its agent's answer time,
           # 5 minutes at most, finishes; one still in flight at 315 s is cut.
+          # When the drain cannot be started (the stop listener refuses,
+          # answers anything but 200, or never answers), the pod waits 10 s
+          # and stops, as before the drain; each read of the stop listener
+          # waits 5 s at most, so the stop ends within the grace period.
           lifecycle:
             preStop:
               exec:

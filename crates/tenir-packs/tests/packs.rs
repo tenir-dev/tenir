@@ -569,9 +569,17 @@ fn the_key_relay_holds_the_account_s_token_and_envoy_holds_the_door_s_identity()
         "-lt 315 ]",
         "ask GET /active",
         "http.door.downstream_rq_active:*",
+        // Each read of the stop listener is bounded, and none goes past
+        // the bound; no drain is the wait before S47 c, and an end.
+        "until=$((SECONDS + 5))",
+        "until=315",
+        "read -r -t \"$left\"",
+        "*) sleep 10; exit 0 ;;",
+        "= \"200 0\" ] && exit 0",
     ] {
         assert!(script.contains(part), "{part}: {script}");
     }
+    assert_eq!(door::STOP_ASK_SECONDS, 5);
     let grace = pod["terminationGracePeriodSeconds"].as_u64().unwrap();
     assert_eq!(grace, door::STOP_GRACE_SECONDS);
     assert_eq!(

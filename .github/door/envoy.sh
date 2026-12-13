@@ -2939,6 +2939,59 @@ echo "stop: the pre-stop ran $((stop_done - stop_began)) ms, exit $(cat "${work}
 [[ "${grace}" -gt 315 ]] || fail "stop: the grace period ${grace} s does not hold the pre-stop's bound"
 echo "stop: Envoy's drain: $(admin /stats | grep -E '^(http\.door\.downstream_cx_drain_close|listener_manager\.total_filter_chains_draining|server\.state):' | tr '\n' ' ')"
 
+echo "-- the door's stop when the stop listener cannot start the drain: it waits 10 s and ends, within its bound"
+# The same pre-stop, in Envoy's container, against a stop listener that
+# refuses the connection, one that answers 404, and one that takes the
+# connection and never answers, as after a roll back to an older listeners
+# file or when Envoy refused one. Each is a stand-in on a port of the host's
+# loopback address (the container shares the host's network): the script's
+# port is the one thing changed. Each must end, exit 0, after the 10 s that
+# the pod waited before the drain, and within 10 s and the 5 s a read of
+# the stop listener may wait, far under the grace period.
+if [[ "${stop_kind}" == exec ]]; then
+  python3 - "${work}" <<'PY' &
+import socket, sys, threading, time
+def stand_in(port, answer):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port))
+    s.listen(16)
+    def serve(c):
+        c.recv(4096)
+        if answer is None:
+            time.sleep(600)
+            return
+        c.sendall(answer)
+        c.close()
+    while True:
+        c, _ = s.accept()
+        threading.Thread(target=serve, args=(c,), daemon=True).start()
+threading.Thread(target=stand_in, args=(18083, b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"), daemon=True).start()
+threading.Thread(target=stand_in, args=(18084, None), daemon=True).start()
+open(sys.argv[1] + "/stop-stand-ins.up", "w").close()
+time.sleep(600)
+PY
+  stand_ins=$!
+  for _ in $(seq 1 50); do [[ -f "${work}/stop-stand-ins.up" ]] && break; sleep 0.1; done
+  [[ -f "${work}/stop-stand-ins.up" ]] || fail "stop: the stand-in stop listeners did not start"
+  grep -qF "/dev/tcp/127.0.0.1/8082 " "${work}/stop.sh" || fail "stop: the pre-stop does not speak to 127.0.0.1:8082"
+  for case in "refuses:18082" "answers 404:18083" "never answers:18084"; do
+    what=${case%:*}
+    port=${case##*:}
+    sed "s#/dev/tcp/127.0.0.1/8082 #/dev/tcp/127.0.0.1/${port} #" "${work}/stop.sh" >"${work}/stop-${port}.sh"
+    began=$(now_ms)
+    docker exec door-envoy /bin/bash -c "$(cat "${work}/stop-${port}.sh")" >"${out}/stop-${port}.log" 2>&1
+    code=$?
+    took=$(($(now_ms) - began))
+    echo "stop: a stop listener that ${what}: the pre-stop exited ${code} after ${took} ms"
+    [[ "${code}" == 0 ]] || fail "stop: with a stop listener that ${what}, the pre-stop exited ${code}"
+    [[ "${took}" -ge 10000 ]] || fail "stop: with a stop listener that ${what}, the pre-stop ended after ${took} ms, before the 10 s the pod waited before the drain"
+    [[ "${took}" -lt 17000 ]] || fail "stop: with a stop listener that ${what}, the pre-stop ran ${took} ms, past 10 s and its 5 s read"
+  done
+  kill "${stand_ins}" 2>/dev/null
+  wait "${stand_ins}" 2>/dev/null
+fi
+
 echo "-- what the relay said"
 cat "${out}/relay.log"
 fetches=$(jq -s 'map(select(.path == "/openid/v1/jwks")) | length' "${out}/apiserver/apiserver.jsonl")

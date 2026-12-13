@@ -51,20 +51,37 @@ spec:
               - -c
               - |
                 # The door's stop: Envoy drains, and the pod waits for the requests in flight.
+                # ask METHOD PATH: the stop listener's status and, when it gave one, Envoy's count;
+                # each read waits 5 s at most, and none goes past 315 s.
                 ask() {
-                  local line
+                  local line code="" value="" rc left until=$((SECONDS + 5))
+                  [ "$until" -le 315 ] || until=315
                   exec 3<>/dev/tcp/127.0.0.1/8082 || return 1
                   printf '%s %s HTTP/1.1\r\nhost: stop\r\nconnection: close\r\ncontent-length: 0\r\n\r\n' "$1" "$2" >&3
-                  while IFS= read -r line || [ -n "$line" ]; do
+                  while left=$((until - SECONDS)); [ "$left" -gt 0 ]; do
+                    rc=0
+                    IFS= read -r -t "$left" line <&3 || rc=$?
+                    [ "$rc" -gt 128 ] && break
+                    [ "$rc" -ne 0 ] && [ -z "$line" ] && break
                     line=${line%$'\r'}
-                    case "$line" in http.door.downstream_rq_active:*) echo "${line##*: }" ;; esac
-                  done <&3
+                    case "$line" in
+                      "HTTP/1."[01]" "*) [ -n "$code" ] || { code=${line#* }; code=${code%% *}; } ;;
+                      http.door.downstream_rq_active:*) value=${line##*: } ;;
+                    esac
+                    [ "$rc" -ne 0 ] && break
+                  done
                   exec 3<&-
+                  echo "${code}${value:+ $value}"
                 }
-                ask POST /drain >/dev/null
+                # No drain, as when the stop listener refuses, answers anything but 200 or
+                # never answers: wait as the pod did before the drain, and end.
+                case "$(ask POST /drain)" in
+                  200 | "200 "*) ;;
+                  *) sleep 10; exit 0 ;;
+                esac
                 sleep 10
                 while [ "$SECONDS" -lt 315 ]; do
-                  [ "$(ask GET /active)" = 0 ] && exit 0
+                  [ "$(ask GET /active)" = "200 0" ] && exit 0
                   sleep 1
                 done
         name: envoy
