@@ -619,6 +619,31 @@ async fn an_agent_whose_image_exposes_no_port_80_and_asks_no_path_is_drafted_wit
     assert_eq!(agent.completed.allocation.unwrap().at_once, 4);
 }
 
+/// A health check over TLS warns whatever its port, `https://localhost:80`
+/// too; a plain one on port 80 does not.
+#[tokio::test]
+async fn an_agent_s_health_check_over_tls_always_warns() {
+    let charter = charter(&host(&TempDir::new().unwrap())).await;
+    let declared: tenir_record::workload::Workload = tenir_record::parse::from_yaml(
+        "kind: Workload\nversion: v1alpha1\ntype: agent\nteam: growth\nimage: ghcr.io/acme/helper:1.0\n",
+    )
+    .unwrap();
+    for tls in [true, false] {
+        let mut inspection = notes_inspection("ghcr.io/acme/helper:1.0");
+        inspection.health_check = true;
+        inspection.health_path = Some("/healthz".into());
+        inspection.health_port = Some(80);
+        inspection.health_tls = tls;
+        let found = tenir_keeper::draft::Found {
+            inspection: Some(inspection),
+            ..Default::default()
+        };
+        let agent = tenir_keeper::draft::complete_agent(&declared, &found, &charter, &[]);
+        let all = agent.warnings.join("\n");
+        assert_eq!(all.contains("asks over TLS"), tls, "{all}");
+    }
+}
+
 /// A health check in a form whose meaning Tenir does not know gives no
 /// ready path, and the card says so: it never states a guess as a reading
 /// (review finding 6).

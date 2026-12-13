@@ -74,6 +74,9 @@ pub struct Inspection {
     /// one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_port: Option<u16>,
+    /// Whether the health check asks an `https` address, whatever its port.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub health_tls: bool,
     /// What the bounds of an agent's inspection cut, one sentence for each
     /// bound, for the owner: see [`Inspection::bounded`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -246,6 +249,11 @@ impl Inspection {
 /// number is not on this machine, and `https` with no port is port 443.
 /// `["NONE"]`, or a check that asks no such address, gives nothing.
 pub fn health_path(test: &[String]) -> Option<(String, Option<u16>)> {
+    health_address(test).map(|(path, port, _)| (path, port))
+}
+
+/// [`health_path`] with whether the address is `https`.
+pub fn health_address(test: &[String]) -> Option<(String, Option<u16>, bool)> {
     let (form, rest) = test.split_first()?;
     let words: Vec<&str> = match form.as_str() {
         "CMD" => rest.iter().map(String::as_str).collect(),
@@ -286,7 +294,7 @@ pub fn health_path(test: &[String]) -> Option<(String, Option<u16>)> {
             continue;
         }
         let path = path.split(['?', '#']).next().unwrap_or("/");
-        return Some((path.to_owned(), port));
+        return Some((path.to_owned(), port, secure));
     }
     None
 }
@@ -559,7 +567,7 @@ pub(crate) fn from_config(
         .healthcheck
         .as_ref()
         .and_then(|h| h.test.as_deref())
-        .and_then(health_path);
+        .and_then(health_address);
     let entrypoint = run.entrypoint.unwrap_or_default();
     let command = run.cmd.unwrap_or_default();
     if entrypoint.is_empty() && command.is_empty() {
@@ -599,8 +607,9 @@ pub(crate) fn from_config(
             .and_then(|h| h.test.as_deref())
             .and_then(|t| t.first())
             .is_some_and(|form| form != "NONE"),
-        health_path: health.as_ref().map(|(path, _)| path.clone()),
-        health_port: health.and_then(|(_, port)| port),
+        health_path: health.as_ref().map(|(path, _, _)| path.clone()),
+        health_port: health.as_ref().and_then(|(_, port, _)| *port),
+        health_tls: health.as_ref().is_some_and(|(_, _, tls)| *tls),
         cut: Vec::new(),
     })
 }
@@ -608,6 +617,16 @@ pub(crate) fn from_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_health_check_over_tls_is_known_on_any_port() {
+        let ask = |word: &str| {
+            health_address(&["CMD".into(), "curl".into(), word.into()]).map(|(_, _, tls)| tls)
+        };
+        assert_eq!(ask("https://localhost:80/healthz"), Some(true));
+        assert_eq!(ask("https://localhost/healthz"), Some(true));
+        assert_eq!(ask("http://localhost:80/healthz"), Some(false));
+    }
 
     #[test]
     fn an_index_of_many_platforms_is_named_by_sixteen_and_a_count() {
@@ -647,6 +666,7 @@ mod tests {
             health_check: false,
             health_path: None,
             health_port: None,
+            health_tls: false,
             cut: Vec::new(),
         };
         assert_eq!(inspection.argv(), ["/agent", "--goal", "x"]);
@@ -802,6 +822,7 @@ mod tests {
             health_check: true,
             health_path: Some(format!("/{long}")),
             health_port: None,
+            health_tls: false,
             cut: Vec::new(),
         };
         let bounded = inspection.bounded();

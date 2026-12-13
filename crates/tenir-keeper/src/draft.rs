@@ -659,6 +659,11 @@ pub fn complete_agent(
         } else {
             read.push(format!("it exposes port {AGENT_PORT}"));
         }
+        if i.health_tls {
+            warnings.push(format!(
+                "The image's health check asks over TLS (`https`), and Agent Substrate's readiness check is plain HTTP on port {AGENT_PORT}, so the check that the image passes may not be the one the platform makes."
+            ));
+        }
         if let Some(port) = i.health_port.filter(|p| *p != AGENT_PORT) {
             warnings.push(format!(
                 "The image's health check asks port {port}, and Agent Substrate sends requests and its readiness check to port {AGENT_PORT}."
@@ -1631,6 +1636,7 @@ mod tests {
                 health_check: false,
                 health_path: None,
                 health_port: None,
+                health_tls: false,
                 cut: Vec::new(),
             }),
             ..Found::default()
