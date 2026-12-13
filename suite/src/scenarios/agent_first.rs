@@ -26,7 +26,14 @@
 //! - a second listed caller with the same session name gets an actor of its
 //!   own, and neither reads the other's note;
 //! - an account the agent does not list gets 403, a request without a token
-//!   401, and no third actor exists.
+//!   401, and no third actor exists;
+//! - after growth's change of the agent's callers merges, dropping caller-b
+//!   and listing stranger (register T28), the keeper places notes again
+//!   alone and goes idle once the door serves it; then caller-b gets 403,
+//!   with the driver's words for a caller the agent does not list, and
+//!   stranger an answer, each within `CHANGE_HOLDS_WITHIN` of that,
+//!   their times from the merge kept, and caller-a still reads its note.
+//!   The reach is not changed here: the sample calls no host.
 //!
 //! It also keeps what the findings register waits to see on a cluster: the
 //! template as Substrate holds it beside the one the driver sent (S22), the
@@ -1087,6 +1094,206 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     network_policies(cluster, trace, &a, &leader, &client)?;
     driver_log(cluster, trace)?;
     pull_secret(cluster, trace, &lines)?;
+
+    // Register T28: the owner's merged change drops caller-b and lists
+    // stranger. Tenir places notes again, and the change holds.
+    callers_change(
+        cluster,
+        trace,
+        &keeper,
+        &mut calls,
+        &base,
+        (&a, &b, &stranger),
+        &two,
+    )
+    .await?;
+    Ok(())
+}
+
+/// What the session driver answers caller-b once notes no longer lists it:
+/// its refusal of a caller the agent does not list, "{caller} is not among
+/// the callers of {agent}" (`Refusal::NotACaller` in `tenir-sessions`),
+/// which the door passes on as the 403's body.
+const NOT_A_CALLER_OF_NOTES: &str = "pod:agent-callers/caller-b is not among the callers of notes";
+
+/// The longest the scenario gives a changed placement, once the keeper is
+/// idle, to hold at the door: the keeper waits until its team's driver has
+/// had two passes with the new file (60 s) before it goes idle, so the
+/// first call after that is expected to see it.
+const CHANGE_HOLDS_WITHIN: Duration = Duration::from_secs(120);
+
+/// A merged change of growth's to notes' callers takes effect (register
+/// T28): caller-b, dropped, gets 403 and stranger, listed now, an answer,
+/// each within a time measured from the merge, and caller-a, whose session
+/// is on the version the agent was placed at, still reads its note from
+/// its own actor. The change is no new version, so the keeper places notes
+/// again, in a change of the class `workload-same-version`, which the
+/// charter lets apply alone, and goes idle only once the door serves it.
+async fn callers_change<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+    calls: &mut Calls<'_>,
+    base: &str,
+    (a, b, stranger): (&Caller<'_>, &Caller<'_>, &Caller<'_>),
+    before: &[String],
+) -> anyhow::Result<()>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    use tenir_githost::GitHost;
+
+    let path = "workloads/growth/notes/workload.yaml";
+    let head = common::head_record(keeper.host.repository())?;
+    let text = String::from_utf8(head.files.get(path).cloned().context("notes' file")?)?;
+    let was = "callers: [\"pod:agent-callers/caller-a\", \"pod:agent-callers/caller-b\"]";
+    let now = "callers: [\"pod:agent-callers/caller-a\", \"pod:agent-callers/stranger\"]";
+    let changed = text.replace(was, now);
+    ensure!(
+        changed != text,
+        "notes' callers are not the fixture's: {text}"
+    );
+    let owners = keeper.host.open_change_as(
+        tenir_githost::NewChange {
+            branch: "growth/notes-callers".into(),
+            title: "notes: drop caller-b, list stranger".into(),
+            body: "Growth drops caller-b from notes' callers and lists stranger.".into(),
+            files: tenir_githost::Files::from([(path.to_owned(), Some(changed.into_bytes()))]),
+        },
+        "alice",
+    )?;
+    let gate = keeper.host.change(&owners).await?.gate;
+    ensure!(
+        gate == tenir_githost::Gate::Passed,
+        "the gate on growth's change of notes' callers: {gate:?}"
+    );
+    keeper.host.merge(&owners).await?;
+    crate::record::publish(keeper.host.repository(), cluster)?;
+    let merged = Instant::now();
+    trace.say(format!(
+        "T28: alice's change of notes' callers passed the gate and merged: {was} became {now}"
+    ));
+
+    let opened = drive_watched(
+        keeper,
+        cluster,
+        "avery",
+        Duration::from_secs(900),
+        Some(ONE_STATUS),
+    )
+    .await?;
+    let idle = merged.elapsed().as_secs_f64();
+    for title in &opened {
+        trace.say(format!("the keeper opened: {title}"));
+    }
+    ensure!(
+        opened == ["Place growth/notes again on lab"],
+        "the keeper did not place notes again, alone: {opened:?}"
+    );
+    // The class `workload-same-version`, which the charter lets apply alone.
+    crate::keeper::waited_for_ops(&|_| false)?;
+    let said = keeper
+        .agents_said()
+        .get(
+            &tenir_record::values::WorkloadRef::parse("growth/notes")
+                .map_err(|e| anyhow::anyhow!(e))?,
+        )
+        .cloned()
+        .unwrap_or_default();
+    trace.write(
+        "keeper/after-the-callers-change.txt",
+        &(said.clone() + "\n"),
+    );
+    trace.say(format!(
+        "T28: the keeper placed notes again and went idle {idle:.0} s after the merge (the runner's clock); it says of notes: {said}"
+    ));
+    let head = common::head_record(keeper.host.repository())?;
+    let entry = head
+        .platforms
+        .get(&lab())
+        .and_then(|p| {
+            p.agents
+                .iter()
+                .find(|e| e.workload.to_string() == "growth/notes")
+        })
+        .context("notes is not placed")?;
+    let listed: Vec<String> = entry
+        .serve
+        .callers
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    ensure!(
+        listed == ["pod:agent-callers/caller-a", "pod:agent-callers/stranger"],
+        "notes is placed with the callers {listed:?}"
+    );
+
+    // Each holds within CHANGE_HOLDS_WITHIN of the keeper going idle; each
+    // try is kept. A refusal counts only with the driver's own words for
+    // it, so that a 403 for another reason, such as a token the door
+    // refuses, fails the step.
+    let path_notes = format!("{base}/notes");
+    let mut held = |what: &str,
+                    caller: &Caller<'_>,
+                    want: u16,
+                    says: Option<&str>|
+     -> anyhow::Result<f64> {
+        let started = Instant::now();
+        loop {
+            let (answer, _) = calls.make(what, caller, "GET", &path_notes, None, true)?;
+            if answer.status == want {
+                if let Some(says) = says {
+                    ensure!(
+                        answer.body.contains(says),
+                        "{what}: {want}, but not for the reason the step means: {}; it was to say {says:?}",
+                        answer.body
+                    );
+                }
+                return Ok(merged.elapsed().as_secs_f64());
+            }
+            ensure!(
+                started.elapsed() < CHANGE_HOLDS_WITHIN,
+                "{what}: {} {} after {} s, still not {want}",
+                answer.status,
+                answer.body,
+                CHANGE_HOLDS_WITHIN.as_secs()
+            );
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    };
+    let refused = held(
+        "caller-b, dropped, calls",
+        b,
+        403,
+        Some(NOT_A_CALLER_OF_NOTES),
+    )?;
+    let answered = held("stranger, listed now, calls", stranger, 200, None)?;
+    let (read_a, _) = calls.make(
+        "caller-a reads its notes after the change",
+        a,
+        "GET",
+        &path_notes,
+        None,
+        true,
+    )?;
+    ensure!(
+        read_a.status == 200 && notes_of(&read_a.body)?.len() == 1,
+        "caller-a, after the change: {} {}",
+        read_a.status,
+        read_a.body
+    );
+    let api = Api::default();
+    let three = actors(cluster, &api, trace, "after the callers' change").await?;
+    ensure!(
+        three.len() == 3 && before.iter().all(|x| three.contains(x)),
+        "after the callers' change, Substrate holds {three:?}, before {before:?}"
+    );
+    let line = format!(
+        "T28: after the merge of the callers' change, the keeper went idle at {idle:.0} s, caller-b got 403 at {refused:.0} s and stranger 200 at {answered:.0} s (the runner's clock, each from the merge, kubectl exec included); caller-a still reads its note; Substrate holds three actors, caller-a's and caller-b's from before and stranger's new one, since nothing ends a dropped caller's session yet"
+    );
+    trace.write("keeper/callers-change-times.txt", &(line.clone() + "\n"));
+    trace.say(line);
     Ok(())
 }
 

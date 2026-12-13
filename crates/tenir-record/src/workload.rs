@@ -197,8 +197,15 @@ impl Run {
 /// one off, or suspend, save, expire or end a session. So `suspendAfter`,
 /// `resumeWithin`, `sessions.expireAfter` and `moveEveryone`, here, and
 /// `saveEvery`, under `keep`, are accepted and not acted on yet. A change of
-/// a placed agent's `callers`, its reach or its `atOnce` passes the gate and
-/// does not take effect: the placed ones stay in force.
+/// a placed agent's `callers`, `resumeWithin`, `answerWithin`,
+/// `suspendAfter`, `sessions` or `moveEveryone`, here, of `keep.saveEvery`,
+/// of the hosts, repositories and agents it reaches, or of its `atOnce` is
+/// no new version: once it is accepted, Tenir places the agent again, and
+/// the change holds once the door serves the new placement and the team's
+/// session driver has read it. A change of `per`, `tenantsFrom` or `ready`
+/// here, or of its image, its limits, its kept directories or its model is
+/// a new version, and a change that holds one waits whole, the placed
+/// callers and reach staying in force.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Serve {
