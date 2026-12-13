@@ -830,7 +830,7 @@ where
                 };
                 match card {
                     Err(why) => {
-                        self.hold_draft(&status, &workload, &comments, charter, why)
+                        self.hold_agent_draft(&status, &workload, &comments, charter, why)
                             .await?;
                     }
                     Ok(body) => {
@@ -1050,8 +1050,42 @@ where
         charter: &tenir_record::charter::Charter,
         why: String,
     ) -> Result<(), Error> {
+        let line = why.clone();
+        self.hold_draft_said(status, workload, comments, charter, why, line)
+            .await
+    }
+
+    /// [`Self::hold_draft`] for an agent, whose reason may hold what its
+    /// image or its stage's log says: its log line is one line, and nothing
+    /// in its comment reads as one of Tenir's marks.
+    async fn hold_agent_draft(
+        &self,
+        status: &ChangeStatus,
+        workload: &tenir_record::values::WorkloadRef,
+        comments: &[tenir_githost::Comment],
+        charter: &tenir_record::charter::Charter,
+        why: String,
+    ) -> Result<(), Error> {
+        let line: String = why
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let why = draft::unmarked(&why);
+        self.hold_draft_said(status, workload, comments, charter, why, line)
+            .await
+    }
+
+    async fn hold_draft_said(
+        &self,
+        status: &ChangeStatus,
+        workload: &tenir_record::values::WorkloadRef,
+        comments: &[tenir_githost::Comment],
+        charter: &tenir_record::charter::Charter,
+        why: String,
+        line: String,
+    ) -> Result<(), Error> {
         self.say_once(format!(
-            "#{}, {workload}: no draft yet: {why}",
+            "#{}, {workload}: no draft yet: {line}",
             status.change.number
         ));
         if let Ok(mut unread) = self.unread.lock() {

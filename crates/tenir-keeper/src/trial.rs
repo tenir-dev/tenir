@@ -399,6 +399,9 @@ impl ClusterTrials {
                         ..Found::default()
                     })),
                     Err(tail) => {
+                        // What the log says may hold what the image's
+                        // config says: it does not close the fence.
+                        let tail = tail.replace("```", "'''");
                         let why = format!(
                             "Tenir could not stage the image into {}:\n\n```text\n{tail}\n```",
                             registry.wraps()

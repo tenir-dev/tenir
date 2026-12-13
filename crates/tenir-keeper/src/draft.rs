@@ -344,6 +344,38 @@ pub fn agent_held(found: &Found, charter: &Charter) -> Option<String> {
     None
 }
 
+/// The most characters of one value from an image that Tenir shows.
+pub const SHOWN_CHARS_MAX: usize = 120;
+
+/// A value read from an image, as Tenir shows it on a card, in a comment
+/// or in a log line: in a code span, so that no link, mention, image or
+/// HTML in it renders; on one line, every control character shown as `?`;
+/// with no backtick, which would close the span; cut at
+/// [`SHOWN_CHARS_MAX`] characters; and with nothing that reads as one of
+/// Tenir's marks.
+pub fn shown(value: &str) -> String {
+    let mut text: String = value
+        .chars()
+        .take(SHOWN_CHARS_MAX)
+        .map(|c| match c {
+            '`' => '\'',
+            c if c.is_control() => '?',
+            c => c,
+        })
+        .collect();
+    if value.chars().count() > SHOWN_CHARS_MAX {
+        text.push('…');
+    }
+    format!("`{}`", unmarked(&text))
+}
+
+/// `text` with nothing in it that reads as one of Tenir's marks, which are
+/// HTML comments: what an image, a registry or a log says never starts or
+/// ends one.
+pub fn unmarked(text: &str) -> String {
+    text.replace("<!--", "<! --").replace("-->", "-- >")
+}
+
 /// How many of the directories a draft leaves out it names; the others
 /// it counts.
 const NAMED_AT_MOST: usize = 5;
@@ -370,26 +402,21 @@ pub fn kept_from_volumes(volumes: &[String]) -> (Vec<KeptDir>, Vec<String>) {
     let mut warnings = Vec::new();
     let mut parsed = Vec::new();
     let mut unkept = Vec::new();
-    let mut why = None;
     for volume in volumes {
         match KeptDir::parse(volume) {
             Ok(dir) => parsed.push(dir),
-            Err(e) => {
-                why.get_or_insert(e);
-                unkept.push(format!("{volume:?}"));
-            }
+            Err(_) => unkept.push(shown(volume)),
         }
     }
     if !unkept.is_empty() {
         warnings.push(format!(
-            "The image declares {} {}, which a session cannot keep: {}.",
+            "The image declares {} {}, which a session cannot keep: a kept directory is an absolute path of letters, digits, '.', '_', '-' and '/', with no '.' or '..' part, not the root and not under /run/ate.",
             if unkept.len() == 1 {
                 "the volume"
             } else {
                 "the volumes"
             },
             some_of(&unkept),
-            why.unwrap_or_default()
         ));
     }
     // The outermost first: a directory is kept unless one kept already is
@@ -528,7 +555,7 @@ pub fn complete_agent(
     }
     let mut serve = workload.serve.take().unwrap_or_default();
     if let Some(i) = inspection {
-        let ports: Vec<String> = i.exposed_ports.clone();
+        let ports: Vec<String> = i.exposed_ports.iter().map(|p| shown(p)).collect();
         if !i.exposes(AGENT_PORT) {
             warnings.push(format!(
                 "The image exposes {}, not port {AGENT_PORT}. Agent Substrate sends each request to port {AGENT_PORT} of the agent, with `PORT={AGENT_PORT}` set, so an agent that listens elsewhere fails every request. Make it listen on `$PORT`, or on port {AGENT_PORT}, and declare it with `EXPOSE {AGENT_PORT}`. Tenir does not run the image yet, so nothing has checked where it listens.",
@@ -556,8 +583,9 @@ pub fn complete_agent(
                 ));
                 serve.ready = Some(path);
             }
-            Err(e) => warnings.push(format!(
-                "The image's health check asks {path}, which Tenir cannot take as the ready path: {e}. Name serve.ready yourself before you accept."
+            Err(_) => warnings.push(format!(
+                "The image's health check asks {}, which Tenir cannot take as the ready path: a ready path starts with a single '/' and holds no space and no '#'. Write serve.ready yourself before you accept.",
+                shown(path)
             )),
         },
         (None, None) => warnings.push(format!(
@@ -809,11 +837,13 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
         "Runs on:         Agent Substrate actors · gVisor · Tenir's door"
     );
     let _ = writeln!(out, "```");
+    // Every value of the image in them is shown already; what else they
+    // say of it reads as no mark of Tenir's either.
     for warning in &agent.warnings {
-        let _ = writeln!(out, "\n{}", tenir_secrets::filter(warning).text);
+        let _ = writeln!(out, "\n{}", unmarked(&tenir_secrets::filter(warning).text));
     }
     for note in &card.found.notes {
-        let _ = writeln!(out, "\n{}", tenir_secrets::filter(note).text);
+        let _ = writeln!(out, "\n{}", unmarked(&tenir_secrets::filter(note).text));
     }
     tail(&mut out, card);
     out

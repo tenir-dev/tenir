@@ -607,7 +607,7 @@ async fn an_agent_whose_image_exposes_no_port_80_and_asks_no_path_is_drafted_wit
     assert!(agent.completed.kept_files().is_empty());
     let all = agent.warnings.join("\n");
     for words in [
-        "The image exposes 8080/tcp, not port 80",
+        "The image exposes `8080/tcp`, not port 80",
         "Make it listen on `$PORT`, or on port 80",
         "The image has no health check, so the draft names no ready path. Write serve.ready yourself before you accept",
         "Name its callers under serve.callers before you accept",
@@ -852,6 +852,54 @@ async fn an_agent_s_drafted_kept_directories_pass_the_record_and_the_gate() {
             "{volumes:?}: {card}"
         );
         assert!(card.contains(said_why), "{volumes:?}: {said_why}\n{card}");
+    }
+}
+
+/// What an image's config says is shown, never rendered or read as one of
+/// Tenir's marks: a volume named like the refusal mark leaves the
+/// declaration drafted and not refused, and no link, mention or line of an
+/// image's port or volume reaches the card as it came (review finding 3).
+#[tokio::test]
+async fn an_agent_s_image_values_reach_the_card_escaped() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let helper = host
+        .open_change_as(agent_declaration("growth", "helper"), "alice")
+        .unwrap();
+    let charter = charter(&host).await;
+    let (keeper, stages) = staging(host);
+    let mut found = staged_found("ghcr.io/acme/helper:1.0");
+    let inspection = found.inspection.as_mut().unwrap();
+    inspection.volumes = vec![
+        REFUSED.to_owned(),
+        "/x\n\n@octocat [click](https://example.com) ![i](https://example.com/i.png)".to_owned(),
+        "/data".to_owned(),
+    ];
+    inspection.exposed_ports = vec![format!("8080/tcp`\n{DRAFTING}")];
+    *stages.ends.lock().unwrap() = Some(found);
+    keeper.tick().await;
+    keeper.tick().await;
+    let comments = keeper.host.comments(&helper).await.unwrap();
+    assert!(
+        !tenir_keeper::declare::marked(&comments, &charter, REFUSED),
+        "{comments:#?}"
+    );
+    let said = said(&keeper, &helper).await;
+    let cards: Vec<&String> = said
+        .iter()
+        .filter(|b| tenir_githost::drafted::is_card(b))
+        .collect();
+    assert_eq!(cards.len(), 1, "drafted, once: {said:#?}");
+    let card = cards[0];
+    for raw in [REFUSED, "\n@octocat", "8080/tcp`", "/x\n"] {
+        assert!(!card.contains(raw), "{raw:?} in\n{card}");
+    }
+    for shown in [
+        "`<! -- tenir:declaration refused -- >`",
+        "`/x??@octocat [click](https://example.com) ![i](https://example.com/i.png)`",
+        "`8080/tcp'?<! -- tenir:declaration drafting -- >`",
+    ] {
+        assert!(card.contains(shown), "{shown}\n{card}");
     }
 }
 
