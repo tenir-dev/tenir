@@ -2568,6 +2568,35 @@ else
       fail "real driver: atOnce, busy: the held request of session ${name} got $(cat "${work}/busy-${name}.code")"
   done
   wait_state '.in_flight == 0' 5 || fail "real driver: atOnce, busy: $(real_state '.in_flight') still in flight"
+
+  echo "-- real driver: room whose suspend outlasts the driver's wait: 503 with Retry-After inside the door's 3 s, and the retry finds the place"
+  # Sessions one, two and three run, idle now, and take every place. The
+  # stand-in's SuspendActor now takes 2.6 s: the driver waits for the
+  # suspend that makes room for session four up to 2 s from the question's
+  # arrival, then answers 503 with Retry-After itself, before the door's
+  # 3 s deadline would answer its bare 503. The suspend goes on, and holds
+  # the place it frees for four: the retry gets in with no other suspend.
+  echo slow-suspend >"${work}/switch-growth"
+  sleep 0.3
+  suspends_before=$(real_state '.suspend_actor')
+  room_asked=$(date +%s.%N)
+  expect 503 "real driver: room past the wait, helpdesk, session four" -D "${work}/head" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: four" "${door}/growth/release-helper/whoami"
+  took=$(awk -v from="${room_asked}" -v to="$(date +%s.%N)" 'BEGIN { printf "%.3f", to - from }')
+  echo "real driver: room past the wait: answered in ${took} s, retry-after '$(got_header retry-after)'"
+  [[ "$(got_header retry-after)" == 2 ]] ||
+    fail "real driver: room past the wait: Retry-After is '$(got_header retry-after)', not the driver's 2"
+  grep -qF "growth's session driver cannot answer now: try again later" "${work}/body" ||
+    fail "real driver: room past the wait: the 503 is not the driver's fixed sentence"
+  awk -v took="${took}" 'BEGIN { exit !(took < 2.9) }' || fail "real driver: room past the wait: answered after ${took} s"
+  sleep 2
+  echo normal >"${work}/switch-growth"
+  [[ "$(real_state '.suspend_actor')" == $((suspends_before + 1)) ]] ||
+    fail "real driver: room past the wait: $(real_state '.suspend_actor') suspends, not $((suspends_before + 1))"
+  expect 200 "real driver: room past the wait, helpdesk, session four again, the place held for it" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: four" "${door}/growth/release-helper/whoami"
+  [[ "$(real_state '.suspend_actor')" == $((suspends_before + 1)) ]] ||
+    fail "real driver: room past the wait: the retry made room again ($(real_state '.suspend_actor') suspends)"
   echo "-- real driver: a pod's token that lives over an hour, or is bound to no pod, gets 403"
   # The token itself passes the door's filter (signature, issuer, audience,
   # expiry); the driver reads its life and its binding from the claims the

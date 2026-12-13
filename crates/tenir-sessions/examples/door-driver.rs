@@ -27,7 +27,9 @@
 //!   is then refused by the server itself, 503 with `Retry-After`. Once it
 //!   holds `crash`, every actor of the stand-in Substrate is made
 //!   `CRASHED`, as a memory kill leaves one (C4), and the next list tells
-//!   the server.
+//!   the server. While it holds `slow-suspend`, every `SuspendActor` of the
+//!   stand-in takes 2.6 s, longer than the server waits for a suspend
+//!   (`WAIT_MOST`, 2 s) and shorter than the door's 3 s.
 //!
 //! Beside the server run its sweep of the sessions' life, every second, as
 //! in `tenir session-driver`, and a list of the team's actors every second,
@@ -174,8 +176,22 @@ async fn run() -> Result<(), String> {
     let mut stopped = false;
     let mut busy = false;
     let mut crashed = false;
+    let mut slow = false;
     loop {
         let said = std::fs::read_to_string(&switch).unwrap_or_default();
+        if slow != (said.trim() == "slow-suspend") {
+            slow = !slow;
+            let by = if slow {
+                Duration::from_millis(2600)
+            } else {
+                Duration::ZERO
+            };
+            eprintln!(
+                "door-driver: SuspendActor takes {} ms, as the switch says",
+                by.as_millis()
+            );
+            fake.delay("SuspendActor", by);
+        }
         if !stopped && said.trim() == "stop" {
             eprintln!("door-driver: stopping, as the switch says");
             leadership.stop();
