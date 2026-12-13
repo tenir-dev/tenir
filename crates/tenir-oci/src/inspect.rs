@@ -516,8 +516,6 @@ async fn inspect_within(
     )
 }
 
-/// The inspection of an image from its configuration, as JSON text, and its
-/// layers' sizes.
 /// A value the image's own words gave, for an error that is said on a pull
 /// request: as it is when it is a plain word within [`VALUE_CHARS_MAX`]
 /// characters (`amd64`), otherwise in quotes with its escapes and cut there.
@@ -534,6 +532,8 @@ fn quoted(value: &str) -> String {
     text
 }
 
+/// The inspection of an image from its configuration, as JSON text, and its
+/// layers' sizes.
 pub(crate) fn from_config(
     reference: &str,
     pinned: String,
