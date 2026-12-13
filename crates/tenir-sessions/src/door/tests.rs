@@ -1068,6 +1068,7 @@ fn line(request_id: &str, status: u32) -> StreamAccessLogsMessage {
             log_entry: vec![HttpAccessLogEntry {
                 common_properties: Some(AccessLogCommon {
                     route_name: "growth/notes".to_owned(),
+                    ..Default::default()
                 }),
                 request: Some(HttpRequestProperties {
                     path: "/growth/notes/whoami".to_owned(),
@@ -1080,6 +1081,22 @@ fn line(request_id: &str, status: u32) -> StreamAccessLogsMessage {
             }],
         }),
     }
+}
+
+/// The line of `request_id` as the real door sends it: with the time the
+/// request came and the time its answer's last byte left, by the door's
+/// clock. Its answer ended `ended_ago` before now and took 10 ms.
+fn timed_line(request_id: &str, ended_ago: Duration) -> StreamAccessLogsMessage {
+    let took = Duration::from_millis(10);
+    let start = std::time::SystemTime::now() - ended_ago - took;
+    let mut message = line(request_id, 200);
+    let common = message.http_logs.as_mut().unwrap().log_entry[0]
+        .common_properties
+        .as_mut()
+        .unwrap();
+    common.start_time = Some(prost_types::Timestamp::from(start));
+    common.time_to_last_downstream_tx_byte = Some(prost_types::Duration::try_from(took).unwrap());
+    message
 }
 
 fn request_id(q: &CheckRequest) -> String {
@@ -1179,9 +1196,9 @@ fn a_request_whose_line_never_comes_is_given_up_after_the_answer_limit() {
     assert_eq!(flight.actors["notes--x"].0, 2, "a repeated id counts once");
     flight.expire(t0 + limit);
     assert_eq!((flight.actors["notes--x"].0, flight.given_up), (1, 1));
-    flight.end("b", t0 + Duration::from_secs(61));
+    flight.end("b", t0 + Duration::from_secs(61), Duration::ZERO);
     assert_eq!((flight.actors["notes--x"].0, flight.unmatched), (0, 0));
-    flight.end("a", t0 + Duration::from_secs(200));
+    flight.end("a", t0 + Duration::from_secs(200), Duration::ZERO);
     assert_eq!(flight.unmatched, 1, "a line after the request was given up");
     // A pass that no longer lists an actor with nothing in flight forgets it.
     flight.listed(&BTreeSet::new());
@@ -2487,6 +2504,46 @@ async fn a_request_past_at_once_suspends_the_quietest_idle_session_and_gets_in()
     assert_eq!(state(&r, &two), ActorState::Running);
     assert_eq!(state(&r, &three), ActorState::Running);
     assert_eq!(r.fake.suspend_modes(), [DurabilityMode::Synchronous]);
+}
+
+/// Run 49049056310 of the suite: the door's access log sends its lines in
+/// batches, a second apart by default and from each door pod on its own
+/// timer, so a line comes up to a second after its answer, and the lines of
+/// two sessions come in any order. The session quiet longest is the one
+/// whose last answer ended first, by the line's own times, not the one
+/// whose line came first. Here life-1, idle-suspended and resumed, ends its
+/// request a quarter of a second before max-1 ends its own, but max-1's
+/// line comes first.
+#[tokio::test]
+async fn room_goes_to_the_session_whose_last_answer_ended_first_whatever_order_the_lines_come_in() {
+    let r = settled_rig(quick(|f| f.settings.at_once = 2)).await;
+    let (life, id) = let_in(&r, Claims::Pod(LISTED_POD), "life-1").await;
+    r.door.logged(&line(&id, 200));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(life.clone(), SuspendFor::Idle)]
+    );
+    // Its caller reads it again: the router resumes it.
+    let (again, life_read) = let_in(&r, Claims::Pod(LISTED_POD), "life-1").await;
+    assert_eq!(again, life);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let (max_1, max_read) = let_in(&r, Claims::Pod(LISTED_POD), "max-1").await;
+    // max-1's line first, then life-1's: from two door pods' batches.
+    r.door
+        .logged(&timed_line(&max_read, Duration::from_millis(5)));
+    r.door
+        .logged(&timed_line(&life_read, Duration::from_millis(200)));
+    let (max_2, _) = let_in(&r, Claims::Pod(LISTED_POD), "max-2").await;
+    assert_eq!(
+        (state(&r, &life), state(&r, &max_1), state(&r, &max_2)),
+        (
+            ActorState::Suspended,
+            ActorState::Running,
+            ActorState::Running
+        ),
+        "life-1's answer ended first: it is the quietest"
+    );
 }
 
 /// Finding 2 of the review of #312: N requests at once for one suspended

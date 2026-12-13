@@ -23,6 +23,13 @@
 //! suspend cuts a request in flight, C5), and the request that arrives
 //! during a suspend waits until the suspend's call has returned and what
 //! came of it is kept, before it is let in and counted.
+//! A session's quiet time counts from when its last answer ended, by its
+//! log line's own times, not from when the line came: the door sends its
+//! lines in batches, a second apart and from each door pod on its own timer,
+//! so they come late and in any order. Until a request's line comes it is
+//! counted in flight, so for up to a second after an answer its session is
+//! no victim, and a question that needs a place then may be refused 503
+//! with `Retry-After`.
 //!
 //! **Why a request let in after a suspend keeps the save.** It reaches the
 //! router only once Agent Substrate has answered the suspend. A save is a
@@ -71,6 +78,9 @@ pub(super) struct Marked<L> {
     actor: String,
     /// The session whose place this suspend makes, if it makes one.
     room_for: Option<String>,
+    /// Why this session made the room, for the log: how long it had been
+    /// quiet, and what the agent's other running sessions were doing.
+    room_why: String,
     /// Whether the marks are gone already.
     released: bool,
 }
@@ -139,6 +149,16 @@ enum Place {
     Room,
 }
 
+/// What a question that needs a place does next, once the lock is dropped.
+enum Next<L> {
+    /// Waits for the suspend that makes this session's room, marked.
+    Room(String, Marked<L>),
+    /// Waits for what holds its place.
+    Wait(Waiting<L>),
+    /// Is refused: what the agent's running sessions are doing, for the log.
+    Refuse(String),
+}
+
 /// What one sweep did, for a test and a log line.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Swept {
@@ -172,6 +192,7 @@ impl<L: Lease> Door<L> {
             door: self.clone(),
             actor: actor.to_owned(),
             room_for: None,
+            room_why: String::new(),
             released: false,
         }
     }
@@ -193,14 +214,22 @@ impl<L: Lease> Door<L> {
 
     /// Marks `victim` being suspended to make room for `waiting`, with the
     /// lock held: until the mark goes, every other question for `waiting`
-    /// waits for this suspend instead of making room of its own.
-    fn mark_room(&self, flight: &mut Flight, victim: &str, waiting: &str) -> Marked<L> {
+    /// waits for this suspend instead of making room of its own. `why` is
+    /// said in the suspend's log line.
+    fn mark_room(
+        &self,
+        flight: &mut Flight,
+        victim: &str,
+        waiting: &str,
+        why: String,
+    ) -> Marked<L> {
         flight
             .life
             .making
             .insert(waiting.to_owned(), victim.to_owned());
         let mut marked = self.mark(flight, victim, Busy::Suspending);
         marked.room_for = Some(waiting.to_owned());
+        marked.room_why = why;
         marked
     }
 
@@ -249,9 +278,62 @@ impl<L: Lease> Door<L> {
         }
     }
 
-    /// The refusal of a question for a session of `file`'s agent that needs
-    /// a place, when every place is taken and none can be made now.
-    fn at_once_refusal(&self, file: &DriverFile) -> Refused {
+    /// What each running session of `file`'s agent is doing at `now`, as
+    /// the server reckons it, for the log: why it is or is not a victim.
+    fn running_said(&self, flight: &Flight, file: &DriverFile, now: Instant) -> String {
+        let agent = file.agent.as_str();
+        let life = &flight.life;
+        let hold = self.hold();
+        let mut said: Vec<String> = life
+            .running
+            .iter()
+            .filter(|(actor, _)| agent_of(actor).is_some_and(|(a, _)| a == agent))
+            .map(|(actor, run)| {
+                let what = match flight.actors.get(actor.as_str()) {
+                    _ if life.busy.get(actor.as_str()) == Some(&Busy::Suspending) => {
+                        "being suspended".to_owned()
+                    }
+                    _ if life.busy.get(actor.as_str()) == Some(&Busy::Ending) => {
+                        "being ended".to_owned()
+                    }
+                    _ if life.crashed.contains_key(actor.as_str()) => "crashed".to_owned(),
+                    _ if life.held_for(actor, now, hold) => {
+                        "its place held for its return".to_owned()
+                    }
+                    _ if life.backing_off(actor, now) => {
+                        "after a failed suspend, not asked again yet".to_owned()
+                    }
+                    Some((n, _)) if *n > 0 => format!("{n} request(s) in flight"),
+                    _ => self.idle_since(flight, actor, run.seen).map_or_else(
+                        || "a request in flight".to_owned(),
+                        |since| {
+                            format!(
+                                "quiet {:.3} s",
+                                now.saturating_duration_since(since).as_secs_f64()
+                            )
+                        },
+                    ),
+                };
+                format!("{actor} {what}")
+            })
+            .collect();
+        said.sort();
+        let mut said = said.join(", ");
+        if !self.settled(file, now) {
+            said.push_str("; this replica has acted for less than the agent's answer limit");
+        }
+        said
+    }
+
+    /// The refusal of a question for `actor`, a session of `file`'s agent
+    /// that needs a place, when every place is taken and none can be made
+    /// now; `running` says why, in the log.
+    fn at_once_refusal(&self, file: &DriverFile, actor: &str, running: &str) -> Refused {
+        eprintln!(
+            "tenir session-driver: refused session {actor} a place to run: {} sessions of {} run, its atOnce, and none can be suspended now: {running}",
+            file.settings.at_once,
+            file.agent.as_str()
+        );
         let e = OpenError::AtOnce {
             agent: file.agent.as_str().to_owned(),
             at_once: file.settings.at_once,
@@ -357,9 +439,14 @@ impl<L: Lease> Door<L> {
 
     /// The running session of `file`'s agent that has been quiet longest,
     /// with no request in flight, nothing under way and no place held for
-    /// it: the one that makes room (design 6.4 step 3). None while this
-    /// replica is not settled.
-    fn victim(&self, flight: &Flight, file: &DriverFile, now: Instant) -> Option<String> {
+    /// it: the one that makes room (design 6.4 step 3), and how long it has
+    /// been quiet. None while this replica is not settled.
+    fn victim(
+        &self,
+        flight: &Flight,
+        file: &DriverFile,
+        now: Instant,
+    ) -> Option<(String, Duration)> {
         if !self.settled(file, now) {
             return None;
         }
@@ -380,7 +467,7 @@ impl<L: Lease> Door<L> {
                     .map(|since| (since, actor))
             })
             .min()
-            .map(|(_, actor)| actor.clone())
+            .map(|(since, actor)| (actor.clone(), now.saturating_duration_since(since)))
     }
 
     /// Makes sure the server's memory of the sessions' life holds a list of
@@ -435,13 +522,13 @@ impl<L: Lease> Door<L> {
                     Place::No(refused) => return Err(refused),
                     Place::Free => return Ok(()),
                     Place::Room if self.victim(&flight, file, now).is_some() => return Ok(()),
-                    Place::Room => None,
-                    Place::Wait => Some(self.waiting(&mut flight, actor)),
+                    Place::Room => Err(self.running_said(&flight, file, now)),
+                    Place::Wait => Ok(self.waiting(&mut flight, actor)),
                 }
             };
             match waiting {
-                Some(waiting) => self.wait_turn(actor, deadline, waiting).await?,
-                None => return Err(self.at_once_refusal(file)),
+                Ok(waiting) => self.wait_turn(actor, deadline, waiting).await?,
+                Err(running) => return Err(self.at_once_refusal(file, actor, &running)),
             }
         }
     }
@@ -510,7 +597,7 @@ impl<L: Lease> Door<L> {
                         }
                         return Ok(());
                     }
-                    Place::Wait => Some(Err(self.waiting(&mut flight, actor))),
+                    Place::Wait => Next::Wait(self.waiting(&mut flight, actor)),
                     Place::Room if made_room => {
                         return Err(Refused::fixed(
                             Sentence::Later,
@@ -518,21 +605,28 @@ impl<L: Lease> Door<L> {
                         ));
                     }
                     Place::Room => match self.victim(&flight, file, now) {
-                        Some(victim) => {
-                            let marked = self.mark_room(&mut flight, &victim, actor);
-                            Some(Ok((victim, marked)))
+                        Some((victim, quiet)) => {
+                            let why = format!(
+                                "quiet {:.3} s as this server reckons it; the agent's running sessions then: {}",
+                                quiet.as_secs_f64(),
+                                self.running_said(&flight, file, now)
+                            );
+                            let marked = self.mark_room(&mut flight, &victim, actor, why);
+                            Next::Room(victim, marked)
                         }
-                        None => None,
+                        None => Next::Refuse(self.running_said(&flight, file, now)),
                     },
                 }
             };
             let (victim, marked) = match room {
-                Some(Ok(room)) => room,
-                Some(Err(waiting)) => {
+                Next::Room(victim, marked) => (victim, marked),
+                Next::Wait(waiting) => {
                     self.wait_turn(actor, deadline, waiting).await?;
                     continue;
                 }
-                None => return Err(self.at_once_refusal(file)),
+                Next::Refuse(running) => {
+                    return Err(self.at_once_refusal(file, actor, &running));
+                }
             };
             made_room = true;
             let door = self.clone();
@@ -594,10 +688,17 @@ impl<L: Lease> Door<L> {
                 self.hold_place(&mut flight, file, marked.room_for.as_deref(), now);
                 marked.release(&mut flight);
                 drop(flight);
-                eprintln!(
-                    "tenir session-driver: suspended session {actor} ({why:?}) in {} ms",
-                    took.as_millis()
-                );
+                match &marked.room_for {
+                    Some(room_for) => eprintln!(
+                        "tenir session-driver: suspended session {actor} ({why:?}) to make room for {room_for} in {} ms; chosen {}",
+                        took.as_millis(),
+                        marked.room_why
+                    ),
+                    None => eprintln!(
+                        "tenir session-driver: suspended session {actor} ({why:?}) in {} ms",
+                        took.as_millis()
+                    ),
+                }
                 true
             }
             Ok(Suspended::Crashed { .. }) => {

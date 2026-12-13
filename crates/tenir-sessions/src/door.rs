@@ -413,6 +413,8 @@ impl Known {
 /// One request in flight.
 struct Open {
     actor: String,
+    /// When this server let it in.
+    since: Instant,
     until: Instant,
 }
 
@@ -422,6 +424,12 @@ struct Open {
 /// up after the route's answer limit and [`LOG_SLACK`]. A line for a request
 /// this replica never allowed (another replica's, a refused request's) is
 /// counted as unmatched and changes nothing.
+///
+/// A request ends when its answer ended, by its line's own times
+/// ([`line_age`]), not when the line arrives: the door sends its lines in
+/// batches, a second apart by default and from each door pod on its own
+/// timer, so lines come up to a second late and in any order, and the
+/// session quiet longest is the one whose last answer ended first.
 #[derive(Default)]
 struct Flight {
     open: HashMap<String, Open>,
@@ -446,7 +454,7 @@ impl Flight {
         if self.open.len() >= IN_FLIGHT_MOST
             && let Some((_, oldest)) = self.expiry.first().cloned()
         {
-            self.end_of(&oldest, now);
+            self.end_of(&oldest, now, Duration::ZERO);
             self.given_up += 1;
         }
         let until = now + limit;
@@ -454,6 +462,7 @@ impl Flight {
             id.to_owned(),
             Open {
                 actor: actor.to_owned(),
+                since: now,
                 until,
             },
         );
@@ -464,21 +473,28 @@ impl Flight {
         entry.1 = now;
     }
 
-    /// The request `id` ended: false when it was not in flight here.
-    fn end_of(&mut self, id: &str, now: Instant) -> bool {
+    /// The request `id` ended `age` before `now`, and never before this
+    /// server let it in: false when it was not in flight here. Its actor's
+    /// last start or end is the later of the two.
+    fn end_of(&mut self, id: &str, now: Instant, age: Duration) -> bool {
         let Some(open) = self.open.remove(id) else {
             return false;
         };
         self.expiry.remove(&(open.until, id.to_owned()));
+        let at = now
+            .checked_sub(age)
+            .map_or(open.since, |at| at.max(open.since));
         if let Some(entry) = self.actors.get_mut(&open.actor) {
             entry.0 = entry.0.saturating_sub(1);
-            entry.1 = now;
+            entry.1 = entry.1.max(at);
         }
         true
     }
 
-    fn end(&mut self, id: &str, now: Instant) {
-        if !self.end_of(id, now) {
+    /// The line of request `id` came at `now`, and says its answer ended
+    /// `age` before.
+    fn end(&mut self, id: &str, now: Instant, age: Duration) {
+        if !self.end_of(id, now, age) {
             self.unmatched += 1;
         }
         self.expire(now);
@@ -490,7 +506,7 @@ impl Flight {
             if until > now {
                 break;
             }
-            self.end_of(&id, now);
+            self.end_of(&id, now, Duration::ZERO);
             self.given_up += 1;
         }
     }
@@ -510,6 +526,33 @@ impl Flight {
         self.actors
             .retain(|actor, (open, _)| *open > 0 || actors.contains(actor));
     }
+}
+
+/// How long before `wall` the answer of a log line ended, by the line's own
+/// times: when the door got the request, and how long until the answer's
+/// last byte left (or the stream ended). Zero when the line does not say,
+/// or says a time after `wall` (the door's clock ahead of this one's).
+fn line_age(common: Option<&envoy::AccessLogCommon>, wall: std::time::SystemTime) -> Duration {
+    let Some(common) = common else {
+        return Duration::ZERO;
+    };
+    let Some(start) = common
+        .start_time
+        .and_then(|t| std::time::SystemTime::try_from(t).ok())
+    else {
+        return Duration::ZERO;
+    };
+    let Some(took) = common
+        .time_to_last_downstream_tx_byte
+        .or(common.duration)
+        .and_then(|d| Duration::try_from(d).ok())
+    else {
+        return Duration::ZERO;
+    };
+    start
+        .checked_add(took)
+        .and_then(|end| wall.duration_since(end).ok())
+        .unwrap_or(Duration::ZERO)
 }
 
 /// A refusal, as the door gets it.
@@ -1303,20 +1346,22 @@ impl<L: Lease> Door<L> {
             return;
         };
         let now = Instant::now();
+        let wall = std::time::SystemTime::now();
         let mut flight = lock(&self.inner.flight);
         let mut quiet = Vec::new();
         for entry in &logs.log_entry {
             bump(&self.inner.counters.log_lines);
             let id = entry.request.as_ref().map_or("", |r| r.request_id.as_str());
+            let age = line_age(entry.common_properties.as_ref(), wall);
             if id.is_empty() {
                 flight.unmatched += 1;
             } else if let Some(actor) = flight.open.get(id).map(|o| o.actor.clone()) {
-                flight.end(id, now);
+                flight.end(id, now, age);
                 if flight.actors.get(&actor).is_some_and(|(n, _)| *n == 0) {
                     quiet.push(actor);
                 }
             } else {
-                flight.end(id, now);
+                flight.end(id, now, age);
             }
             // Here a later slice reverts a session whose line is
             // `503 … connection termination` from an actor Substrate still
