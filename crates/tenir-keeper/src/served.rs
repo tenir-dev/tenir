@@ -162,6 +162,19 @@ where
     G: GitOpsEngine + Sync,
     C: Checker + Sync,
 {
+    /// Whether the door was seen to serve `agent` at the file the record
+    /// renders for it now, as [`Self::served`] last saw it.
+    pub(crate) fn served_file(&self, record: &Snapshot, agent: &WorkloadRef) -> bool {
+        let Ok(file) = rendered_file(record, &self.cluster, agent) else {
+            return false;
+        };
+        self.serving
+            .lock()
+            .ok()
+            .and_then(|s| s.served.get(agent).cloned())
+            .is_some_and(|(held, _, _)| held == file)
+    }
+
     /// Whether the door was seen to serve every agent placed on `platform`.
     /// Says in `said`, for each, when the door was seen to serve it or what
     /// it waits for, and

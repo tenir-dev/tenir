@@ -320,6 +320,7 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
                 .map(ToString::to_string)
                 .collect(),
             registry_read: args.registry_read.is_some(),
+            agent_trials: Vec::new(),
         };
         let checks = PlatformChecks::new(KubeProbe {
             reader: reader.clone(),

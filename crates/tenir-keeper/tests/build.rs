@@ -341,6 +341,7 @@ fn inputs() -> Inputs {
         also: vec!["tenir".into()],
         registry_endpoints: Vec::new(),
         registry_read: false,
+        agent_trials: Vec::new(),
     }
 }
 

@@ -616,6 +616,7 @@ fn placed_agents(
         tenir_image: &tenir_image,
         substrate_namespace: &on.substrate_namespace,
         pull_secret,
+        keeper_namespace: &on.keeper_namespace,
     };
     let mut teams: BTreeSet<&Name> = BTreeSet::new();
     for (i, placed) in platform.agents.iter().enumerate() {

@@ -186,7 +186,50 @@ pub trait Trials: Send + Sync {
         &'a self,
         declaration: &'a Declaration,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+    /// Where the trial Job of a declared agent is, the Job that calls its
+    /// draft version through the door (`crate::agent_trial`), for the draft
+    /// `trial`, the hash of the entry it tries: a Job of another draft is
+    /// deleted and reads as not started. `None` for trials that run no
+    /// agent's trial, whose agents are drafted from their inspection alone,
+    /// as before the trial was built; the cluster's trials run it.
+    fn agent_trial<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+        _trial: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<AgentRun>> + Send + 'a>> {
+        Box::pin(async { None })
+    }
+    /// Starts the trial Job of a declared agent, labelled with the hash of
+    /// the draft it tries.
+    fn start_agent_trial<'a>(
+        &'a self,
+        _job: &'a Job,
+        _trial: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Err("these trials run no agent's trial".to_owned()) })
+    }
+    /// Deletes a declared agent's trial Jobs, with their pods.
+    fn clean_agent_trial<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
 }
+
+/// Where a declared agent's trial Job is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentRun {
+    /// No Job of this draft's.
+    NotStarted,
+    Running,
+    /// The Job ended: what it printed, when its line reads, or why nothing
+    /// can be read of it.
+    Ended(Result<crate::agent_trial::Seen, String>),
+}
+
+/// The annotation that names the draft an agent's trial Job tries.
+pub const AGENT_TRIAL_ANNOTATION: &str = "tenir.dev/trial-of";
 
 /// Trials on the cluster the keeper runs in.
 pub struct ClusterTrials {
@@ -863,6 +906,125 @@ impl Trials for ClusterTrials {
         declaration: &'a Declaration,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(ClusterTrials::clean(self, declaration))
+    }
+
+    fn agent_trial<'a>(
+        &'a self,
+        declaration: &'a Declaration,
+        trial: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<AgentRun>> + Send + 'a>> {
+        Box::pin(async move { Some(ClusterTrials::agent_trial(self, declaration, trial).await) })
+    }
+
+    fn start_agent_trial<'a>(
+        &'a self,
+        job: &'a Job,
+        trial: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut job = job.clone();
+            job.metadata
+                .annotations
+                .get_or_insert_with(Default::default)
+                .insert(AGENT_TRIAL_ANNOTATION.into(), trial.to_owned());
+            let namespace = job.metadata.namespace.clone().unwrap_or_default();
+            self.writer
+                .start_job(&namespace, &job)
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn clean_agent_trial<'a>(
+        &'a self,
+        declaration: &'a Declaration,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let namespace = tenir_record::agent::runs_namespace(&declaration.workload.team);
+            for job in self.agent_jobs(declaration).await.unwrap_or_default() {
+                let name = job.metadata.name.unwrap_or_default();
+                let _ = self.writer.delete_job(&namespace, &name).await;
+            }
+        })
+    }
+}
+
+impl ClusterTrials {
+    /// A declared agent's trial Jobs, in its team's runs namespace.
+    async fn agent_jobs(&self, declaration: &Declaration) -> Result<Vec<Job>, String> {
+        let namespace = tenir_record::agent::runs_namespace(&declaration.workload.team);
+        let params = ListParams::default().labels(&format!(
+            "{DECLARATION_LABEL}={},tenir.dev/job=agent-trial",
+            declaration.change.number
+        ));
+        self.reader
+            .list_in::<Job>(&namespace, &params)
+            .await
+            .map(|list| list.items)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn agent_trial(&self, declaration: &Declaration, trial: &str) -> AgentRun {
+        let namespace = tenir_record::agent::runs_namespace(&declaration.workload.team);
+        let jobs = match self.agent_jobs(declaration).await {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                return AgentRun::Ended(Err(format!(
+                    "Tenir could not read the trial's Jobs in {namespace}: {e}"
+                )));
+            }
+        };
+        let of = |job: &Job| {
+            job.metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(AGENT_TRIAL_ANNOTATION))
+                .is_some_and(|t| t == trial)
+        };
+        // A Job of another draft, or a head before this one, is stale.
+        for stale in jobs.iter().filter(|j| !of(j)) {
+            let name = stale.metadata.name.clone().unwrap_or_default();
+            let _ = self.writer.delete_job(&namespace, &name).await;
+        }
+        let Some(job) = jobs.iter().find(|j| of(j)) else {
+            return AgentRun::NotStarted;
+        };
+        let found = result_of(job);
+        if found.state == JobState::Running {
+            return AgentRun::Running;
+        }
+        let name = job.metadata.name.clone().unwrap_or_default();
+        let params = ListParams::default().labels(&format!("job-name={name}"));
+        let pods = match self.reader.list_in::<Pod>(&namespace, &params).await {
+            Ok(pods) => pods.items,
+            Err(e) => {
+                return AgentRun::Ended(Err(format!("Tenir could not read the trial's pod: {e}")));
+            }
+        };
+        let log_params = LogParams {
+            limit_bytes: Some(crate::agent_trial::LOG_BYTES_MAX),
+            ..LogParams::default()
+        };
+        let mut log = String::new();
+        for pod in pods {
+            let pod = pod.metadata.name.unwrap_or_default();
+            if let Ok(text) = self.reader.logs(&namespace, &pod, &log_params).await {
+                log.push_str(&text);
+            }
+        }
+        match crate::agent_trial::read(&log) {
+            Some(seen) => AgentRun::Ended(Ok(seen)),
+            None => AgentRun::Ended(Err(match found.state {
+                JobState::Failed { reason, message } => format!(
+                    "The trial's Job ended without a result: {} {}, within its {} s.",
+                    crate::draft::shown_within(&reason, 60),
+                    crate::draft::shown_within(&message, 200),
+                    crate::agent_trial::JOB_DEADLINE_SECONDS
+                ),
+                _ => "The trial's Job ended, and its log holds no result Tenir can read.".into(),
+            })),
+        }
     }
 }
 

@@ -70,6 +70,12 @@ pub struct Inputs {
     /// Whether the keeper reads the registry with its read Secret and never
     /// without it.
     pub registry_read: bool,
+    /// The teams with a declared agent whose trial waits for the platform
+    /// (design 4, step 3): an agent runs once before it is proposed, so the
+    /// platform that serves agents comes with the team's first declared
+    /// agent, each part with its own approval. The keeper gives them from
+    /// the declarations it drafts; the record does not hold a declaration.
+    pub agent_trials: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -258,7 +264,9 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             more_than_declared(dir) && !placed_agents.iter().any(|a| &a.workload == *workload)
         })
         .filter_map(|(_, dir)| dir.workload.allocation.clone())
-        .chain(placed_agents.iter().map(|a| {
+        // A trial's entry runs one session in the room the pool keeps for
+        // trials, the draft allocation, below.
+        .chain(placed_agents.iter().filter(|a| a.trial.is_none()).map(|a| {
             let file = record
                 .workloads
                 .get(&a.workload)
@@ -279,6 +287,9 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         BTreeSet::new()
     };
     agent_teams.extend(placed_agents.iter().map(|a| a.workload.team.to_string()));
+    if may_run(WorkloadType::Agent) {
+        agent_teams.extend(inputs.agent_trials.iter().cloned());
+    }
     let agents = !agent_teams.is_empty();
     if !tasks && !agents {
         // No workload is left, so the planner wants no Agent Substrate and

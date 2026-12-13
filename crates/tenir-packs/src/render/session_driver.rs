@@ -95,7 +95,14 @@ pub struct On<'a> {
     pub substrate_namespace: &'a str,
     /// The Secret that the charter names for Tenir's image, if it does.
     pub pull_secret: Option<&'a str>,
+    /// Tenir's own namespace, where the keeper's account is: the keeper
+    /// starts an agent's trial in the team's runs namespace.
+    pub keeper_namespace: &'a str,
 }
+
+/// The name of the Role that lets the keeper start an agent's trial in a
+/// team's runs namespace, and of its RoleBinding.
+pub const TRIAL_ROLE: &str = "tenir-keeper-trial";
 
 /// The one client a driver's port admits: the door's pod certificate, by
 /// its SPIFFE identity, in the door's fixed namespace (design 19.6), the
@@ -177,6 +184,12 @@ pub fn namespace(team: &Name) -> Vec<Map<String, Value>> {
 /// The team's scenario account: the trial, scenario and `tenir call` Jobs
 /// run as it, and the door tells the driver that it is the caller (design
 /// 19.10). It holds no right in Kubernetes.
+///
+/// Beside it, the keeper's right to start an agent's trial here (design 4,
+/// step 3): to create and delete Jobs and to read their pods' logs in this
+/// namespace alone, the rest it reads already. A Job it starts here runs as
+/// the scenario account, which holds no right, so the keeper gains no right
+/// in the cluster through it.
 pub fn scenario(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
     let mut account = json!({
         "apiVersion": "v1",
@@ -190,8 +203,34 @@ pub fn scenario(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
     if let Some(secret) = on.pull_secret {
         account["imagePullSecrets"] = json!([{ "name": secret }]);
     }
-    vec![object(account)]
+    let namespace = runs_namespace(team);
+    vec![
+        object(account),
+        object(json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": { "name": TRIAL_ROLE, "namespace": namespace, "labels": managed(team) },
+            "rules": [
+                { "apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["create", "delete"] },
+                { "apiGroups": [""], "resources": ["pods/log"], "verbs": ["get"] },
+            ],
+        })),
+        object(json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": { "name": TRIAL_ROLE, "namespace": namespace, "labels": managed(team) },
+            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": TRIAL_ROLE },
+            "subjects": [{ "kind": "ServiceAccount", "name": "tenir-keeper", "namespace": on.keeper_namespace }],
+        })),
+    ]
 }
+
+/// What an agent's trial pod asks for, and may use, at most: within one
+/// replica of the session driver's, so that the room the team's quota keeps
+/// for a rollout of its driver holds a trial while no rollout is under way.
+pub const TRIAL_CPU_M: u64 = 50;
+pub const TRIAL_MEMORY_MI: u64 = 64;
+const _: () = assert!(TRIAL_CPU_M <= CPU_M && TRIAL_MEMORY_MI <= MEMORY_MI);
 
 /// The driver's objects.
 pub fn driver(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {

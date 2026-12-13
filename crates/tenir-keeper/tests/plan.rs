@@ -32,6 +32,7 @@ fn inputs(gitops_present: bool) -> Inputs {
         also: Vec::new(),
         registry_endpoints: Vec::new(),
         registry_read: false,
+        agent_trials: Vec::new(),
     }
 }
 

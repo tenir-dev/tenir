@@ -101,6 +101,7 @@ fn inputs() -> Inputs {
         also: Vec::new(),
         registry_endpoints: Vec::new(),
         registry_read: false,
+        agent_trials: Vec::new(),
     }
 }
 

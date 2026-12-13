@@ -98,6 +98,14 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
                 });
             };
             let w = &entry.workload;
+            if entry.trial.is_some() {
+                let was = before.and_then(|b| b.agents.iter().find(|a| a.workload == *w));
+                let charter = head.charters.get(cluster);
+                for why in trial_faults(entry, was, head, charter) {
+                    wrong(why);
+                }
+                continue;
+            }
             let Some(dir) = head.workload(w.team.as_str(), w.name.as_str()) else {
                 wrong(format!("places {w}, which the record does not hold"));
                 continue;
@@ -115,7 +123,11 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
                 continue;
             }
             // Placed again: no new version over the one its sessions run on.
-            let was = before.and_then(|b| b.agents.iter().find(|a| a.workload == *w));
+            // An accepted agent placed over its trial's entry is a first
+            // placement: no session of the trial's is left to keep.
+            let was = before
+                .and_then(|b| b.agents.iter().find(|a| a.workload == *w))
+                .filter(|was| was.trial.is_none());
             if let Some(was) = was.filter(|was| !was.same_version(&entry.form())) {
                 wrong(format!(
                     "places {w} again with another {} than it was placed with, which is a new version: until versions are built, a placed agent is placed again only for a change that is no new version, such as its callers, the hosts it reaches or its atOnce",
@@ -134,6 +146,86 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
         }
     }
     errors
+}
+
+/// What a trial's entry may not be (design 4, step 3): Tenir places one
+/// for an agent that is only declared, to run its draft once before it is
+/// proposed. It serves nobody and holds nothing of the team's: no caller,
+/// no tenant source and no model; one session at most and one at once; its
+/// image pinned by digest and, where the charter names a registry, staged
+/// there; for a team the charter lets run agents; and never over an
+/// accepted or placed agent of the same name, whose versions are not built.
+fn trial_faults(
+    entry: &tenir_record::platform::PlacedAgent,
+    was: Option<&tenir_record::platform::PlacedAgent>,
+    head: &Snapshot,
+    charter: Option<&tenir_record::charter::Charter>,
+) -> Vec<String> {
+    use tenir_record::charter::WorkloadType;
+    let w = &entry.workload;
+    let mut faults = Vec::new();
+    if was.is_some_and(|was| was.trial.is_none()) {
+        faults.push(format!(
+            "places a trial of {w} over the placed agent: a trial of a new version waits for versions to be built"
+        ));
+    }
+    if let Some(dir) = head.workload(w.team.as_str(), w.name.as_str())
+        && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
+    {
+        faults.push(format!(
+            "places a trial of {w}, which is accepted: Tenir tries an agent before it is proposed, and places an accepted one as it was accepted"
+        ));
+    }
+    let serve = &entry.serve;
+    if !serve.callers.is_empty() || !serve.tenants_from.is_empty() {
+        faults.push(format!(
+            "places a trial of {w} with callers: a trial's entry names none, and only the team's scenario account reaches it, on the candidate route"
+        ));
+    }
+    if serve.sessions_max() != 1 || entry.allocation.at_once != 1 {
+        faults.push(format!(
+            "places a trial of {w} with {} sessions and {} at once: a trial runs one session",
+            serve.sessions_max(),
+            entry.allocation.at_once
+        ));
+    }
+    if entry.reach.model.is_some() {
+        faults.push(format!(
+            "places a trial of {w} that reaches a model: a trial runs without the team's credential, which comes with the accepted agent"
+        ));
+    }
+    if entry.image.digest().is_none() {
+        faults.push(format!(
+            "places a trial of {w} with an image that is not pinned by its digest"
+        ));
+    }
+    match charter {
+        None => faults.push(format!(
+            "places a trial of {w} on a cluster that has no charter"
+        )),
+        Some(charter) => {
+            if !charter
+                .may_run
+                .iter()
+                .any(|m| m.kind == WorkloadType::Agent)
+            {
+                faults.push(format!(
+                    "places a trial of {w}: the charter does not allow agents (mayRun has no type agent)"
+                ));
+            }
+            if let Some(registry) = charter.registry() {
+                let under = format!("{}/", registry.wraps().as_str().trim_end_matches('/'));
+                if !entry.image.as_str().starts_with(&under) {
+                    faults.push(format!(
+                        "places a trial of {w} with the image {}, which is not staged under {}",
+                        entry.image,
+                        registry.wraps()
+                    ));
+                }
+            }
+        }
+    }
+    faults
 }
 
 #[cfg(test)]

@@ -30,7 +30,7 @@ use tenir_record::agent::template::{
 };
 use tenir_record::agent::{
     ActorTemplate, AgentFile, EgressRule, SessionSettings, SessionVersion, TEAM_NAME_MAX,
-    VersionTemplate,
+    VersionTemplate, scenario_caller,
 };
 use tenir_record::charter::{Charter, Credential};
 use tenir_record::platform::PlacedAgent;
@@ -306,7 +306,23 @@ pub fn placed_agent_file(
     placed: &PlacedAgent,
     charter: &Charter,
 ) -> Result<AgentFile, Vec<String>> {
-    let form = placed.form();
+    let mut form = placed.form();
+    // A trial's entry serves nobody: its one caller is the team's scenario
+    // account, which the session driver refuses on the serving route
+    // (design 19.10), so its draft version is reached on the candidate route
+    // alone, by the trial's Job.
+    if placed.trial.is_some()
+        && let Some(serve) = form.serve.as_mut()
+    {
+        let scenario = scenario_caller(&placed.workload.team).ok_or_else(|| {
+            vec![format!(
+                "the team {} has no runs namespace that is a name",
+                placed.workload.team
+            )]
+        })?;
+        serve.callers = vec![scenario];
+        serve.tenants_from = Vec::new();
+    }
     let version = version_name(&placed.image)
         .and_then(|v| SessionVersion::of(&form, v, placed.image.clone()))
         .map_err(|e| vec![e])?;

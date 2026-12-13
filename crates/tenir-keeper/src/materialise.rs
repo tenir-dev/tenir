@@ -386,7 +386,9 @@ pub async fn materialise<H: GitHost + Sync>(
     // failed, so that a task's failure still shows.
     let mut waits = None;
     // A placed agent that the record no longer accepts as an agent stays.
-    for placed in &platform.agents {
+    // A trial's entry is no accepted agent: it comes off once its trial is
+    // read, or the accepted agent is placed over it (`crate::agent_trial`).
+    for placed in platform.agents.iter().filter(|p| p.trial.is_none()) {
         if !accepted
             .iter()
             .any(|(w, f)| **w == placed.workload && f.is_agent())
@@ -407,7 +409,12 @@ pub async fn materialise<H: GitHost + Sync>(
     let mut unrendered: Option<(WorkloadRef, String)> = None;
     for (workload, file) in &accepted {
         if file.is_agent() {
-            let again = platform.agents.iter().find(|p| &p.workload == *workload);
+            // An accepted agent is placed over its trial's entry as a first
+            // placement, which replaces the entry.
+            let again = platform
+                .agents
+                .iter()
+                .find(|p| &p.workload == *workload && p.trial.is_none());
             let mut again_entry = None;
             if let Some(placed) = again {
                 match place_again(placed, workload, file) {
