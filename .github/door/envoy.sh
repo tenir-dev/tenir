@@ -2647,9 +2647,10 @@ else
   # nightly-triage's sessions "one" hold two places: helpdesk's session
   # "two" takes the last, and "three" finds every place taken. Each running
   # session is idle, so the driver suspends the one quiet longest and gives
-  # its place (design 6.4 step 3). The stand-in Substrate never resumed
-  # them (the router here is a stand-in), so the suspend finds the actor
-  # suspended and asks nothing; what shows the room is that "three" gets in.
+  # its place (design 6.4 step 3). The door-driver example plays the
+  # router: each second it resumes, in the stand-in Substrate, the sessions
+  # the server let a request in for, so the suspend finds the actor running
+  # and asks for it; what shows the room is that "three" gets in.
   expect 200 "real driver: atOnce, helpdesk, session two, the last place" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: two" "${door}/growth/release-helper/whoami"
   wait_state '.create_actor == 3' 2 || fail "real driver: atOnce: $(real_state '.create_actor') actors, not 3"
@@ -2662,7 +2663,10 @@ else
   echo "-- real driver: atOnce, with every running session busy, a session past it gets 503 with Retry-After"
   # Three requests whose agent answers after 6 s hold sessions one, two
   # and three in flight; none of the three places can be freed, so a
-  # fourth session is refused, and no actor is created for it.
+  # fourth session is refused, and no actor is created for it. The
+  # driver's lines from here to the refusal are printed: which session it
+  # suspended for which, and what it read of each running one.
+  busy_from=$(($(wc -l <"${real}/driver.log") + 1))
   rm -f "${work}/busy-"*
   busy_pids=()
   for name in one two three; do
@@ -2678,6 +2682,7 @@ else
   expect 503 "real driver: atOnce, every session busy, helpdesk, session four" -D "${work}/head" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: four" "${door}/growth/release-helper/whoami"
   echo "real driver: atOnce, busy: retry-after '$(got_header retry-after)'"
+  tail -n "+${busy_from}" "${real}/driver.log" | grep -F 'tenir session-driver:' | sed 's/^/real driver: atOnce, busy: /'
   grep -qF 'release-helper runs as many sessions as it may at once (3, its atOnce)' "${work}/body" ||
     fail "real driver: atOnce, busy: the 503 does not say the agent runs as many sessions as it may"
   [[ "$(got_header retry-after)" == 5 ]] ||
