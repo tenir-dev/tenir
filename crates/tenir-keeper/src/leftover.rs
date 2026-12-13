@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use tenir_cluster::gitops::GitOpsEngine;
-use tenir_githost::{ChangeStatus, GitHost, Revision};
+use tenir_githost::{ChangeStatus, GitHost, Revision, State};
 use tenir_record::changelog::Outcome;
 use tenir_record::values::WorkloadRef;
 use tenir_record::{RecordPath, Snapshot};
@@ -355,6 +355,17 @@ where
             .iter()
             .any(|c| c.author == change.author && c.body == body);
         if !said {
+            // The change may have merged, or been closed, since the keeper
+            // read it: say nothing on it then, as it is not closed by Tenir.
+            if self.host.change(&change.change).await?.state != State::Open {
+                // The tick's list of open changes must not show it as open.
+                self.forget_open();
+                eprintln!(
+                    "tenir keeper: #{}, {}, was merged or closed by someone else: nothing to close",
+                    change.change.number, change.title
+                );
+                return Ok(());
+            }
             self.host.comment(&change.change, &body).await?;
         }
         self.host.close_change(&change.change).await?;

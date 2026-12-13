@@ -228,15 +228,25 @@ pub fn branch(branch_prefix: &str, workload: &WorkloadRef, accepted: &Workload) 
 /// agent: `place-again/<team>/<agent>-<hash>`, one for each entry, so that
 /// a change a person closed does not hold back a later one, and none is the
 /// branch of the agent's first placement, which merged. The hash is of the
-/// entry, its image included. The name reads as every branch about one
+/// entry, its image included, with the lists `keep.files` and
+/// `serve.tenantsFrom` sorted and without repeats. The name reads as every branch about one
 /// workload does, `<kind>/<team>/<workload>-<suffix>`, so the keeper's
 /// clean-up of its leftover changes finds the agent it places.
 fn again_branch(branch_prefix: &str, entry: &PlacedAgent) -> String {
     use sha2::{Digest, Sha256};
-    let form = PlacedAgent {
+    // The lists the record compares as sets are hashed as sets: a file that
+    // only lists them in another order keeps the branch of a change that is
+    // open, which would else be closed as overtaken and opened again.
+    let mut form = PlacedAgent {
         placed_at: None,
         ..entry.clone()
     };
+    form.serve.tenants_from.sort();
+    form.serve.tenants_from.dedup();
+    if let Some(keep) = form.keep.as_mut() {
+        keep.files.sort();
+        keep.files.dedup();
+    }
     let bytes = serde_json::to_vec(&form).unwrap_or_default();
     let hex: String = Sha256::digest(&bytes)
         .iter()
@@ -247,6 +257,34 @@ fn again_branch(branch_prefix: &str, entry: &PlacedAgent) -> String {
         "{branch_prefix}place-again/{}/{}-{hex}",
         entry.workload.team, entry.workload.name
     )
+}
+
+/// What the record leads to for a placed agent whose accepted file is `file`.
+pub enum PlaceAgain {
+    /// The entry is the accepted file: nothing to place.
+    AsAccepted,
+    /// The change makes a new version: it waits whole.
+    NewVersion,
+    /// The entry to place again, or why none can be made.
+    Place(Result<Box<PlacedAgent>, String>),
+}
+
+/// The one place that says which change places a placed agent again, and
+/// with which entry. The keeper opens a placement again from this, and
+/// [`overtaken_again`] judges an open one by it. If they read the record by
+/// two rules, the keeper opens a change and closes it as overtaken on every
+/// tick, as it did on a real cluster before #311 was fixed (a change it
+/// closed itself reads as free, so it opens again at once).
+pub fn place_again(placed: &PlacedAgent, workload: &WorkloadRef, file: &Workload) -> PlaceAgain {
+    if agent_placed_as_accepted(placed, file) {
+        PlaceAgain::AsAccepted
+    } else if !placed.same_version(file) {
+        PlaceAgain::NewVersion
+    } else {
+        // An agent placed again keeps the time it was first placed: its
+        // sessions run on as they were.
+        PlaceAgain::Place(PlacedAgent::of(workload, file, placed.placed_at).map(Box::new))
+    }
 }
 
 /// The agent that `branch`, a change of Tenir's that places one again,
@@ -279,12 +317,10 @@ pub fn overtaken_again(
                 .get(&workload)
                 .filter(|dir| accepts_agent(dir))?
                 .workload;
-            if agent_placed_as_accepted(placed, file) || !placed.same_version(file) {
-                return None;
+            match place_again(placed, &workload, file) {
+                PlaceAgain::Place(Ok(entry)) => Some(again_branch(branch_prefix, &entry)),
+                _ => None,
             }
-            PlacedAgent::of(&workload, file, placed.placed_at)
-                .ok()
-                .map(|entry| again_branch(branch_prefix, &entry))
         });
     (leads_to.as_deref() != Some(branch)).then_some(workload)
 }
@@ -372,20 +408,22 @@ pub async fn materialise<H: GitHost + Sync>(
     for (workload, file) in &accepted {
         if file.is_agent() {
             let again = platform.agents.iter().find(|p| &p.workload == *workload);
+            let mut again_entry = None;
             if let Some(placed) = again {
-                if agent_placed_as_accepted(placed, file) {
-                    continue;
-                }
-                if !placed.same_version(file) {
-                    let why = agent_change(placed, file);
-                    // What another agent's trial found of this one stays.
-                    said.entry((*workload).clone())
-                        .or_insert_with(|| why.clone());
-                    waits.get_or_insert(Status::Materialising {
-                        workload: workload.to_string(),
-                        why,
-                    });
-                    continue;
+                match place_again(placed, workload, file) {
+                    PlaceAgain::AsAccepted => continue,
+                    PlaceAgain::Place(entry) => again_entry = Some(entry),
+                    PlaceAgain::NewVersion => {
+                        let why = agent_change(placed, file);
+                        // What another agent's trial found of this one stays.
+                        said.entry((*workload).clone())
+                            .or_insert_with(|| why.clone());
+                        waits.get_or_insert(Status::Materialising {
+                            workload: workload.to_string(),
+                            why,
+                        });
+                        continue;
+                    }
                 }
                 // No new version: placed again below, as a first placement
                 // is, by the same rules.
@@ -435,11 +473,9 @@ pub async fn materialise<H: GitHost + Sync>(
             }
             // An agent placed again keeps the time it was first placed: its
             // sessions run on as they were.
-            let at = match again {
-                Some(placed) => placed.placed_at,
-                None => Some(crate::now()),
-            };
-            let entry = match PlacedAgent::of(workload, file, at) {
+            let entry = match again_entry.unwrap_or_else(|| {
+                PlacedAgent::of(workload, file, Some(crate::now())).map(Box::new)
+            }) {
                 Ok(entry) => entry,
                 Err(why) => {
                     said.insert((*workload).clone(), format!("it cannot be placed: {why}"));
@@ -478,9 +514,9 @@ pub async fn materialise<H: GitHost + Sync>(
             let mut next = platform.clone();
             let fields = again.map(|placed| placed.differs(file).join(", "));
             match next.agents.iter_mut().find(|p| &p.workload == *workload) {
-                Some(placed) => *placed = entry,
+                Some(placed) => *placed = *entry,
                 None => {
-                    next.agents.push(entry);
+                    next.agents.push(*entry);
                     next.agents.sort_by(|a, b| a.workload.cmp(&b.workload));
                 }
             }

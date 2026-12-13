@@ -159,10 +159,26 @@ impl PlacedAgent {
         if self.image != accepted.image {
             differs.push("image");
         }
-        if Some(&self.serve) != accepted.serve.as_ref() {
+        // The kept directories and the tenants' callers are compared as sets,
+        // as [`Self::new_version`] does: a file that only lists them in
+        // another order is this entry.
+        let ordered = |serve: &Serve| {
+            let mut serve = serve.clone();
+            serve.tenants_from.sort();
+            serve.tenants_from.dedup();
+            serve
+        };
+        if accepted.serve.as_ref().map(ordered) != Some(ordered(&self.serve)) {
             differs.push("serve");
         }
-        if self.keep != accepted.keep {
+        let kept = |keep: &Option<Keep>| {
+            keep.clone().map(|mut k| {
+                k.files.sort();
+                k.files.dedup();
+                k
+            })
+        };
+        if kept(&self.keep) != kept(&accepted.keep) {
             differs.push("keep");
         }
         if self.reach != accepted.reach {

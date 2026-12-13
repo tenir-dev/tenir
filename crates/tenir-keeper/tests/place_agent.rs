@@ -2617,6 +2617,41 @@ fn at(host: &LocalHost, revision: &str) -> Snapshot {
     record
 }
 
+/// A file that only lists its kept directories in another order is the file
+/// as placed: no change is opened and the status says nothing of it.
+#[tokio::test]
+async fn an_order_of_kept_directories_is_no_change_of_a_placed_agent() {
+    let two = edited(&fixture(), |t| {
+        t.replace("files: [/data]", "files: [/data, /cache]")
+    });
+    let all = build(
+        &two,
+        &["claims/intake", "growth/notes", "growth/release-helper"],
+    );
+    let base = with(&two, &all);
+    let record = edited(&base, |t| t.replace("[/data, /cache]", "[/cache, /data]"));
+    let helper = workload("growth/release-helper");
+    let placed = &record.platforms[&lab()].agents[2];
+    assert!(agent_placed_as_accepted(
+        placed,
+        &record.workloads[&helper].workload
+    ));
+    assert!(!helper_says(&record).contains("no new version"));
+    let dir = TempDir::new().unwrap();
+    let door = Door::default();
+    door.holding(&routes(&record), &routes(&record));
+    door.files_of(&record);
+    let keeper = door_keeper(&dir, &record, &door);
+    let status = keeper.tick().await;
+    assert!(matches!(status, Status::Idle { .. }), "{status:?}");
+    let said = keeper
+        .agents_said()
+        .get(&helper)
+        .cloned()
+        .unwrap_or_default();
+    assert!(!said.contains("no new version"), "{said}");
+}
+
 /// What the views say of release-helper.
 fn helper_says(record: &Snapshot) -> String {
     tenir_keeper::state::workload_views(record, &lab(), &[], &[])
@@ -2956,6 +2991,41 @@ async fn the_clean_up_of_leftover_changes_leaves_an_open_placement_again_open() 
             keeper.agents_said()[&workload("growth/release-helper")],
             format!("Tenir places it again in #{change}")
         );
+    }
+}
+
+/// A placement again that is open for another change stays open, and is the
+/// only one, when the owner then only lists `keep.files` or `tenantsFrom`
+/// in another order: the branch's hash does not depend on that order.
+#[tokio::test]
+async fn an_open_placement_again_stays_open_after_a_reorder_only_edit() {
+    let two = edited(&fixture(), |t| {
+        t.replace("files: [/data]", "files: [/data, /cache]")
+    });
+    let all = build(
+        &two,
+        &["claims/intake", "growth/notes", "growth/release-helper"],
+    );
+    let record = with(&two, &all);
+    let dir = TempDir::new().unwrap();
+    let (host, _) = host_held(&dir, &record);
+    let keeper = keeper(host);
+    owner_merges(&keeper.host, |t| t.replace("atOnce: 10", "atOnce: 4")).await;
+    let Status::Opened { change, .. } = keeper.tick().await else {
+        panic!("the change was to open");
+    };
+    owner_merges(&keeper.host, |t| {
+        t.replace("[/data, /cache]", "[/cache, /data]")
+    })
+    .await;
+    for _ in 0..2 {
+        let status = keeper.tick().await;
+        assert!(
+            !matches!(status, Status::Opened { .. } | Status::Failed { .. }),
+            "{status:?}"
+        );
+        assert_eq!(open_numbers(&keeper.host).await, [change]);
+        assert_eq!(closed_saying(&keeper.host, change).await, None);
     }
 }
 
