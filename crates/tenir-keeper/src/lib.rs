@@ -341,8 +341,14 @@ struct Unread {
     head: Revision,
     why: String,
     tries: u32,
+    /// How many hold comments Tenir made on this head.
+    said: u32,
     at: std::time::Instant,
 }
+
+/// The most hold comments Tenir makes on one head: past it, a reason whose
+/// letters change on every try is only logged.
+const HOLD_COMMENTS_MAX: u32 = 3;
 
 /// How long the keeper waits, by default, before it tries again to read a
 /// declared image: twice as long each time, and at most ten minutes.
@@ -1121,11 +1127,29 @@ where
             "#{}, {workload}: no draft yet: {line}",
             status.change.number
         ));
-        if let Ok(mut unread) = self.unread.lock() {
-            let tries = unread
+        let mut tries = 0;
+        let mut said = 0;
+        if let Ok(unread) = self.unread.lock() {
+            if let Some(u) = unread
                 .get(&status.change.number)
                 .filter(|u| u.head == status.head)
-                .map_or(0, |u| u.tries);
+            {
+                tries = u.tries;
+                said = u.said;
+            }
+        }
+        let mark = draft::unread_mark(&status.head, &why);
+        // Nothing that a registry or a log says reads as one of Tenir's marks.
+        let shown = why.replace("<!--", "<! --");
+        let comment = !declare::marked(comments, charter, &mark);
+        let last = comment && said + 1 == HOLD_COMMENTS_MAX;
+        if comment && said >= HOLD_COMMENTS_MAX {
+            eprintln!(
+                "tenir keeper: #{} still holds {workload}, and says nothing more on this head",
+                status.change.number
+            );
+        }
+        if let Ok(mut unread) = self.unread.lock() {
             let wait = self
                 .draft_again_after
                 .saturating_mul(1 << tries.min(10))
@@ -1136,19 +1160,22 @@ where
                     head: status.head.clone(),
                     why: why.clone(),
                     tries: tries + 1,
+                    said: said + u32::from(comment && said < HOLD_COMMENTS_MAX),
                     at: std::time::Instant::now() + wait,
                 },
             );
         }
-        let mark = draft::unread_mark(&status.head, &why);
-        // Nothing that a registry or a log says reads as one of Tenir's marks.
-        let why = why.replace("<!--", "<! --");
-        if !declare::marked(comments, charter, &mark) {
+        if comment && said < HOLD_COMMENTS_MAX {
+            let more = if last {
+                "\n\nThis is the last comment on this head: Tenir goes on trying and says nothing more until the head changes or the draft comes."
+            } else {
+                ""
+            };
             self.host
                 .comment(
                     &status.change,
                     &format!(
-                        "Tenir has not drafted `{workload}` yet. {why}\n\nThe declaration stays open, and Tenir tries again by itself. Nothing is drafted while this holds.\n\n{mark}"
+                        "Tenir has not drafted `{workload}` yet. {shown}\n\nThe declaration stays open, and Tenir tries again by itself. Nothing is drafted while this holds.{more}\n\n{mark}"
                     ),
                 )
                 .await?;
