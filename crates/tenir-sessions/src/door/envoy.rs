@@ -216,6 +216,16 @@ pub struct HttpAccessLogEntry {
 /// `envoy.data.accesslog.v3.AccessLogCommon`.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct AccessLogCommon {
+    /// When the door got the request's first byte, by the door's clock.
+    #[prost(message, optional, tag = "5")]
+    pub start_time: Option<prost_types::Timestamp>,
+    /// From `start_time` to the answer's last byte sent to the caller.
+    #[prost(message, optional, tag = "12")]
+    pub time_to_last_downstream_tx_byte: Option<prost_types::Duration>,
+    /// From `start_time` to the end of the stream: the request's whole
+    /// time, when the line has no last byte sent (a reset stream).
+    #[prost(message, optional, tag = "23")]
+    pub duration: Option<prost_types::Duration>,
     /// The route's name: `<team>/<agent>`, or the candidate route's.
     #[prost(string, tag = "19")]
     pub route_name: String,

@@ -2242,7 +2242,9 @@ echo "== the real session driver, for growth"
 # (tenir-substrate's fake) and a lease kept in memory, serving the fixture
 # fixtures/agents/files/release-helper.yaml, whose callers are
 # support/nightly-triage and pod:support/helpdesk, with its atOnce set to 3
-# here, so that a case can fill it (S44). Claims keeps its
+# here, so that a case can fill it (S44), and its answerWithin to 5 s, so
+# that the driver, which suspends nothing for its answer limit after it
+# starts to lead, may make room within the job. Claims keeps its
 # stand-ins. The server writes its counts to state.json every 100 ms, and
 # stops, as on SIGTERM, once its switch file says `stop`.
 real="${out}/real-driver-growth"
@@ -2296,7 +2298,7 @@ else
   sleep 1
   echo "real driver: growth's connections after its stand-in stopped: $(growth_cx)"
   cat "${pki}/driver-growth.key" "${pki}/driver-growth.pem" >"${work}/driver-growth-bundle.pem"
-  yq '.settings.atOnce = 3' "${root}/fixtures/agents/files/release-helper.yaml" >"${work}/release-helper.yaml"
+  yq '.settings.atOnce = 3 | .settings.answerWithin = "5s"' "${root}/fixtures/agents/files/release-helper.yaml" >"${work}/release-helper.yaml"
   "${door_driver}" --listen 127.0.0.3:9001 --team growth \
     --agent "${work}/release-helper.yaml" \
     --bundle "${work}/driver-growth-bundle.pem" --client-ca "${pki}/ca.pem" \
@@ -2434,8 +2436,8 @@ else
   expect 400 "real driver: helpdesk, no Tenir-Session" -H "Authorization: Bearer ${listed_pod}" \
     "${door}/growth/release-helper/whoami"
   refused_sent=$((refused_sent + 1))
-  expect 501 "real driver: helpdesk, _tenir/session" -X DELETE -H "Authorization: Bearer ${listed_pod}" \
-    -H "Tenir-Session: one" "${door}/growth/release-helper/_tenir/session"
+  expect 501 "real driver: helpdesk, _tenir/suspend, not built" -X POST -H "Authorization: Bearer ${listed_pod}" \
+    -H "Tenir-Session: one" "${door}/growth/release-helper/_tenir/suspend"
   nothing_routed "${before}" "real driver: refused requests"
 
   echo "-- real driver: the log lines arrive and the requests in flight return to zero"
@@ -2517,26 +2519,84 @@ else
   grep -F "refused request ${busy_id} 503" "${real}/driver.log" ||
     fail "real driver: fixed sentence: the driver's log has no cause under the request id ${busy_id}"
 
-  echo "-- real driver: atOnce, a new session past it gets 503 with Retry-After and no actor"
+  echo "-- real driver: room under atOnce, the quietest idle session is suspended for a new one"
   # release-helper runs with atOnce 3 here, and helpdesk's and
   # nightly-triage's sessions "one" hold two places: helpdesk's session
-  # "two" takes the last, and "three" finds none. Until the driver suspends
-  # idle sessions, no running session can make room (design 6.4 step 3).
+  # "two" takes the last, and "three" finds every place taken. Each running
+  # session is idle, so the driver suspends the one quiet longest and gives
+  # its place (design 6.4 step 3). The stand-in Substrate never resumed
+  # them (the router here is a stand-in), so the suspend finds the actor
+  # suspended and asks nothing; what shows the room is that "three" gets in.
   expect 200 "real driver: atOnce, helpdesk, session two, the last place" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: two" "${door}/growth/release-helper/whoami"
   wait_state '.create_actor == 3' 2 || fail "real driver: atOnce: $(real_state '.create_actor') actors, not 3"
-  before=$(routed)
-  expect 503 "real driver: atOnce, helpdesk, session three, past atOnce" -D "${work}/head" \
+  expect 200 "real driver: room under atOnce, helpdesk, session three, a place made by a suspend" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: three" "${door}/growth/release-helper/whoami"
-  echo "real driver: atOnce: retry-after '$(got_header retry-after)'"
+  wait_state '.create_actor == 4' 2 || fail "real driver: room under atOnce: $(real_state '.create_actor') actors, not 4"
+  grep -F 'suspended session release-helper--' "${real}/driver.log" | grep -F '(Room)' ||
+    fail "real driver: room under atOnce: the driver's log says no suspend to make room"
+
+  echo "-- real driver: atOnce, with every running session busy, a session past it gets 503 with Retry-After"
+  # Three requests whose agent answers after 6 s hold sessions one, two
+  # and three in flight; none of the three places can be freed, so a
+  # fourth session is refused, and no actor is created for it.
+  rm -f "${work}/busy-"*
+  busy_pids=()
+  for name in one two three; do
+    curl -sk -o "${work}/busy-${name}.body" -w '%{http_code}' -H "Authorization: Bearer ${listed_pod}" \
+      -H "Tenir-Session: ${name}" -H "x-test-slow: 6000" "${door}/growth/release-helper/whoami" \
+      >"${work}/busy-${name}.code" &
+    busy_pids+=($!)
+    sleep 0.3
+  done
+  wait_state '.in_flight >= 3' 3 || fail "real driver: atOnce, busy: $(real_state '.in_flight') requests in flight, not 3"
+  made_before=$(real_state '.create_actor')
+  before=$(routed)
+  expect 503 "real driver: atOnce, every session busy, helpdesk, session four" -D "${work}/head" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: four" "${door}/growth/release-helper/whoami"
+  echo "real driver: atOnce, busy: retry-after '$(got_header retry-after)'"
   grep -qF 'release-helper runs as many sessions as it may at once (3, its atOnce)' "${work}/body" ||
-    fail "real driver: atOnce: the 503 does not say the agent runs as many sessions as it may"
-  [[ "$(got_header retry-after)" == 30 ]] ||
-    fail "real driver: atOnce: Retry-After is '$(got_header retry-after)', not 30"
-  nothing_routed "${before}" "real driver: atOnce, past it"
+    fail "real driver: atOnce, busy: the 503 does not say the agent runs as many sessions as it may"
+  [[ "$(got_header retry-after)" == 5 ]] ||
+    fail "real driver: atOnce, busy: Retry-After is '$(got_header retry-after)', not 5"
+  nothing_routed "${before}" "real driver: atOnce, busy"
+  [[ "$(real_state '.create_actor')" == "${made_before}" ]] ||
+    fail "real driver: atOnce, busy: an actor was created for a session refused before its open ($(real_state '.create_actor'))"
+  for pid in "${busy_pids[@]}"; do wait "${pid}"; done
+  for name in one two three; do
+    [[ "$(cat "${work}/busy-${name}.code")" == 200 ]] ||
+      fail "real driver: atOnce, busy: the held request of session ${name} got $(cat "${work}/busy-${name}.code")"
+  done
+  wait_state '.in_flight == 0' 5 || fail "real driver: atOnce, busy: $(real_state '.in_flight') still in flight"
+
+  echo "-- real driver: room whose suspend outlasts the driver's wait: 503 with Retry-After inside the door's 3 s, and the retry finds the place"
+  # Sessions one, two and three run, idle now, and take every place. The
+  # stand-in's SuspendActor now takes 2.6 s: the driver waits for the
+  # suspend that makes room for session four up to 2 s from the question's
+  # arrival, then answers 503 with Retry-After itself, before the door's
+  # 3 s deadline would answer its bare 503. The suspend goes on, and holds
+  # the place it frees for four: the retry gets in with no other suspend.
+  echo slow-suspend >"${work}/switch-growth"
   sleep 0.3
-  [[ "$(real_state '.create_actor')" == 3 ]] ||
-    fail "real driver: atOnce: an actor was created past atOnce ($(real_state '.create_actor'))"
+  suspends_before=$(real_state '.suspend_actor')
+  room_asked=$(date +%s.%N)
+  expect 503 "real driver: room past the wait, helpdesk, session four" -D "${work}/head" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: four" "${door}/growth/release-helper/whoami"
+  took=$(awk -v from="${room_asked}" -v to="$(date +%s.%N)" 'BEGIN { printf "%.3f", to - from }')
+  echo "real driver: room past the wait: answered in ${took} s, retry-after '$(got_header retry-after)'"
+  [[ "$(got_header retry-after)" == 2 ]] ||
+    fail "real driver: room past the wait: Retry-After is '$(got_header retry-after)', not the driver's 2"
+  grep -qF "growth's session driver cannot answer now: try again later" "${work}/body" ||
+    fail "real driver: room past the wait: the 503 is not the driver's fixed sentence"
+  awk -v took="${took}" 'BEGIN { exit !(took < 2.9) }' || fail "real driver: room past the wait: answered after ${took} s"
+  sleep 2
+  echo normal >"${work}/switch-growth"
+  [[ "$(real_state '.suspend_actor')" == $((suspends_before + 1)) ]] ||
+    fail "real driver: room past the wait: $(real_state '.suspend_actor') suspends, not $((suspends_before + 1))"
+  expect 200 "real driver: room past the wait, helpdesk, session four again, the place held for it" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: four" "${door}/growth/release-helper/whoami"
+  [[ "$(real_state '.suspend_actor')" == $((suspends_before + 1)) ]] ||
+    fail "real driver: room past the wait: the retry made room again ($(real_state '.suspend_actor') suspends)"
   echo "-- real driver: a pod's token that lives over an hour, or is bound to no pod, gets 403"
   # The token itself passes the door's filter (signature, issuer, audience,
   # expiry); the driver reads its life and its binding from the claims the
@@ -2558,6 +2618,47 @@ else
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
   [[ "$(echoed '.headers["ate-target-actor"][0]')" == "${first_target}" ]] ||
     fail "real driver: atOnce: session one reached $(echoed '.headers["ate-target-actor"][0]'), not ${first_target}"
+
+  echo "-- real driver: a caller ends its session, and the name opens a new one"
+  expect 200 "real driver: end, helpdesk, session end-me, opened" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: end-me" "${door}/growth/release-helper/whoami"
+  end_target=$(echoed '.headers["ate-target-actor"][0]')
+  made_before=$(real_state '.create_actor')
+  deleted_before=$(real_state '.delete_actor')
+  before=$(routed)
+  expect 204 "real driver: end, helpdesk, DELETE _tenir/session of end-me" -X DELETE \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: end-me" "${door}/growth/release-helper/_tenir/session"
+  nothing_routed "${before}" "real driver: end"
+  [[ ! -s "${work}/body" ]] || fail "real driver: end: the 204 has a body: $(head -c 200 "${work}/body")"
+  wait_state ".delete_actor == $((deleted_before + 1))" 2 ||
+    fail "real driver: end: $(real_state '.delete_actor') actors deleted, not $((deleted_before + 1))"
+  expect 404 "real driver: end, helpdesk, DELETE again, no such session" -X DELETE \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: end-me" "${door}/growth/release-helper/_tenir/session"
+  grep -qF 'there is no session of yours under this name to end' "${work}/body" ||
+    fail "real driver: end: the 404 is not the driver's fixed sentence"
+  expect 405 "real driver: end, helpdesk, GET on _tenir/session" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: end-me" "${door}/growth/release-helper/_tenir/session"
+  expect 200 "real driver: end, helpdesk, session end-me again, a new session" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: end-me" "${door}/growth/release-helper/whoami"
+  [[ "$(echoed '.headers["ate-target-actor"][0]')" == "${end_target}" ]] ||
+    fail "real driver: end: the name reached $(echoed '.headers["ate-target-actor"][0]'), not its actor's name ${end_target}"
+  wait_state ".create_actor == $((made_before + 1))" 2 ||
+    fail "real driver: end: $(real_state '.create_actor') actors created, not $((made_before + 1)): the name did not open a new session"
+
+  echo "-- real driver: a session Agent Substrate reads crashed is refused with a fixed sentence, and can be ended"
+  echo crash >"${work}/switch-growth"
+  sleep 2.5
+  before=$(routed)
+  expect 503 "real driver: crashed, helpdesk, session two" -D "${work}/head" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: two" "${door}/growth/release-helper/whoami"
+  grep -qF 'this session has crashed' "${work}/body" ||
+    fail "real driver: crashed: the 503 is not the driver's fixed sentence"
+  [[ -z "$(got_header retry-after)" ]] || fail "real driver: crashed: the 503 carries Retry-After"
+  nothing_routed "${before}" "real driver: crashed"
+  expect 204 "real driver: crashed, helpdesk, DELETE _tenir/session of two" -X DELETE \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: two" "${door}/growth/release-helper/_tenir/session"
+  expect 200 "real driver: crashed, helpdesk, session two again, a new session" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: two" "${door}/growth/release-helper/whoami"
 
   echo "-- real driver: a client without the door's certificate cannot ask"
   grpc_probe() {

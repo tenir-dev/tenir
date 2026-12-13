@@ -192,20 +192,41 @@ impl Run {
 ///
 /// What this release does with an agent: Tenir places an accepted agent and
 /// its team's session driver, and a caller that the agent lists reaches it
-/// through the door, one actor for each session. It does not yet draft an
-/// agent, run a trial of one, place a new version over a placed agent, take
-/// one off, or suspend, save, expire or end a session. So `suspendAfter`,
-/// `resumeWithin`, `sessions.expireAfter` and `moveEveryone`, here, and
-/// `saveEvery`, under `keep`, are accepted and not acted on yet. A change of
-/// a placed agent's `callers`, `resumeWithin`, `answerWithin`,
-/// `suspendAfter`, `sessions` or `moveEveryone`, here, of `keep.saveEvery`,
-/// of the hosts, repositories and agents it reaches, or of its `atOnce` is
-/// no new version: once it is accepted, Tenir places the agent again, and
-/// the change holds once the door serves the new placement and the team's
+/// through the door, one actor for each session. Its session driver
+/// suspends a session idle for `suspendAfter`, saves one that runs past
+/// `saveEvery`, deletes one idle for `sessions.expireAfter`, ends one at its
+/// caller's `DELETE …/_tenir/session`, and keeps at most `atOnce` running by
+/// suspending the quietest. It does not yet draft an agent, run a trial of
+/// one, place a new version over a placed agent, take one off, measure a
+/// resume, or restore a crashed session. So `resumeWithin` and
+/// `moveEveryone` are accepted and not acted on yet. A change of a placed
+/// agent's `callers`, `resumeWithin`, `answerWithin`, `suspendAfter`,
+/// `sessions` or `moveEveryone`, here, of `keep.saveEvery`, of the hosts,
+/// repositories and agents it reaches, or of its `atOnce` is no new
+/// version: once it is accepted, Tenir places the agent again, and the
+/// change holds once the door serves the new placement and the team's
 /// session driver has read it. A change of `per`, `tenantsFrom` or `ready`
 /// here, or of its image, its limits, its kept directories or its model is
 /// a new version, and a change that holds one waits whole, the placed
 /// callers and reach staying in force.
+///
+/// What a caller sees. A request that comes while its session is being
+/// suspended waits for the suspend, up to 2 seconds, and is then let in, and
+/// the router resumes the session; past that, and while its session is being
+/// ended, it gets 503 with `Retry-After: 2`. An end cuts the session's
+/// requests in flight. A request still uploading its body after
+/// `answerWithin` (5 minutes without it) and 5 seconds is no longer counted
+/// in flight, so the session's next suspend can cut it. A crashed session
+/// is refused 503 with no `Retry-After`: a retry gets the same answer until
+/// its caller ends it. Candidate sessions do not count towards
+/// `sessions.max` and have a cap of their own, as many, and each is deleted
+/// after 10 minutes without a request, whatever `expireAfter` says. After a
+/// change of the leading session driver, an agent that runs `atOnce`
+/// sessions refuses to resume a suspended one, 503 with `Retry-After: 5`,
+/// for up to `answerWithin` and 5 seconds, since the new leader cannot yet
+/// know which running session is quiet; and no session is deleted before
+/// the new leader has itself seen it go without a request for
+/// `expireAfter`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Serve {
@@ -225,15 +246,16 @@ pub struct Serve {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tenants_from: Vec<Caller>,
     /// How soon a suspended session answers again, at most 8 seconds.
-    /// Accepted and not acted on yet: no session is suspended.
+    /// Accepted and not acted on yet: sessions are suspended and resumed,
+    /// and Tenir does not yet measure a resume against it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_within: Option<Duration>,
     /// How long one answer may take, at most 5 minutes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_within: Option<Duration>,
     /// How long a session goes without a request in flight before it is
-    /// suspended. Accepted and not acted on yet: Tenir suspends no idle
-    /// session.
+    /// suspended, synchronously when the agent keeps files. Without it, 10
+    /// minutes. The next request resumes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspend_after: Option<Duration>,
     /// How many sessions may exist, and how long an idle one is kept.
@@ -259,9 +281,9 @@ pub struct Sessions {
     /// 100.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<u32>,
-    /// How long a session that gets no request is kept before it is to be
-    /// deleted with its files. Without it, 7 days. Accepted and not acted
-    /// on yet: Tenir expires no session.
+    /// How long a session that gets no request is kept before it is deleted
+    /// with its files. Without it, 7 days. A caller that comes back with the
+    /// same session name gets a new, empty session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expire_after: Option<Duration>,
 }
@@ -292,14 +314,17 @@ impl Serve {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Keep {
     /// The directories that are to survive a suspend, a new version, a
-    /// replaced worker and a Substrate upgrade. Nothing else is to. Not
-    /// built yet: nothing suspends a session or saves its files, so kept
-    /// files do not survive a worker's end.
+    /// replaced worker and a Substrate upgrade. Nothing else is to. They
+    /// survive a suspend and the resume after it. Not built yet: a session
+    /// whose worker ends is refused as crashed, since crashed sessions are
+    /// not restored yet, and its caller can only end it, which loses its
+    /// files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<KeptDir>,
-    /// How often a session that never goes idle is to be saved: a suspend
-    /// that waits until its files are in storage. Accepted and not acted on
-    /// yet.
+    /// How often a session that never goes idle is saved: a suspend that
+    /// waits until its files are in storage, at the session's first moment
+    /// with no request in flight once it has run this long. Without it, 1
+    /// hour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_every: Option<Duration>,
 }

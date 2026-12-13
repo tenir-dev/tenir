@@ -57,6 +57,7 @@ pub const ALL: &[&str] = &[
     "rebuild-from-record",
     "engine-eval",
     "agent-first",
+    "agent-sessions",
 ];
 
 /// The scenarios whose platform needs more nodes than one, and how many.
@@ -66,7 +67,10 @@ pub const ALL: &[&str] = &[
 /// other scenarios stay on one node: on two, the scheduler sees twice the
 /// host's CPU and every DaemonSet runs twice, so their verdicts would no
 /// longer compare with those of runs before.
-const NODES: &[(&str, usize)] = &[("agent-first", 2)];
+///
+/// `agent-sessions` runs on the platform `agent-first` leaves, after it, in
+/// the same job.
+const NODES: &[(&str, usize)] = &[("agent-first", 2), ("agent-sessions", 2)];
 
 /// How many nodes the scenario's cluster needs: one for all but those of
 /// [`NODES`].
@@ -116,6 +120,7 @@ pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
         "rebuild-from-record" => rebuild_from_record::run_scenario(cluster).await,
         "engine-eval" => engine_eval::run(cluster).await,
         "agent-first" => agent_first::run(cluster).await,
+        "agent-sessions" => agent_first::sessions::run(cluster).await,
         // Not among ALL: it needs a person in a Slack channel.
         "slack-live" => slack_live::run(cluster).await,
         // Not among ALL, so that a full run needs no Chrome: a release's
@@ -133,22 +138,23 @@ mod tests {
     use super::{ALL, full_run, nodes_needed, too_few_nodes};
 
     #[test]
-    fn agent_first_alone_needs_two_nodes() {
+    fn the_agent_scenarios_alone_need_two_nodes() {
         assert_eq!(nodes_needed("agent-first"), 2);
-        for name in ALL.iter().filter(|n| **n != "agent-first") {
+        assert_eq!(nodes_needed("agent-sessions"), 2);
+        for name in ALL.iter().filter(|n| !n.starts_with("agent-")) {
             assert_eq!(nodes_needed(name), 1, "{name}");
         }
         assert_eq!(nodes_needed("console"), 1);
     }
 
     #[test]
-    fn a_full_run_on_one_node_leaves_out_agent_first_alone() {
+    fn a_full_run_on_one_node_leaves_out_the_agent_scenarios_alone() {
         let (run, left) = full_run(1);
-        assert_eq!(left, ["agent-first"]);
+        assert_eq!(left, ["agent-first", "agent-sessions"]);
         let before: Vec<&str> = ALL
             .iter()
             .copied()
-            .filter(|n| *n != "agent-first")
+            .filter(|n| !n.starts_with("agent-"))
             .collect();
         assert_eq!(run, before, "the others run, in their order");
         let (run, left) = full_run(2);

@@ -418,20 +418,24 @@ async fn a_candidate_version_that_cannot_be_used_opens_nothing() {
 }
 
 #[tokio::test]
-async fn candidate_sessions_do_not_count_towards_the_cap() {
+async fn candidate_sessions_do_not_count_towards_the_cap_and_have_one_of_their_own() {
     let r = rig().await;
-    let agent = file_with_max(1);
+    let agent = file_with_max(2);
     open(&r, &agent, &session(&nightly(), "a")).await.unwrap();
-    for name in ["s1", "s2", "s3"] {
+    for name in ["s1", "s2"] {
         open(&r, &agent, &session(&scenario(), name).on("v2"))
             .await
             .unwrap();
     }
-    let error = open(&r, &agent, &session(&nightly(), "b"))
-        .await
-        .unwrap_err();
-    assert!(matches!(error, OpenError::Full { max: 1, .. }), "{error:?}");
-    assert_eq!(error.answer().status(), 429);
+    open(&r, &agent, &session(&nightly(), "b")).await.unwrap();
+    for asking in [
+        session(&nightly(), "c"),
+        session(&scenario(), "s3").on("v2"),
+    ] {
+        let error = open(&r, &agent, &asking).await.unwrap_err();
+        assert!(matches!(error, OpenError::Full { max: 2, .. }), "{error:?}");
+        assert_eq!(error.answer().status(), 429);
+    }
     assert_eq!(r.fake.actors(TEAM).len(), 4);
 }
 
