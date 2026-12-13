@@ -779,7 +779,7 @@ async fn the_last_agent_s_changes_go_router_then_door_then_pool() {
     for words in [
         "with the Role goes the right to patch the workers' Deployment",
         "The hook that the Job applied stays on atecontroller's Deployment, on purpose",
-        "It holds SIGTERM back 30 seconds.",
+        "It holds SIGTERM back 150 seconds.",
         "each worker takes that long longer to end",
     ] {
         assert!(
