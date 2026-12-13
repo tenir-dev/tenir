@@ -114,8 +114,8 @@
 //! and a retry that comes while they run waits on the same task. So a
 //! caller of a session that is slow to find or to make, a new one or any
 //! one after a change of the leading replica, sees one 503 and gets the
-//! session on its retry; the design tells callers of a new session to retry
-//! on 503 (section 6.5).
+//! session on its retry; a caller of a new session is told to retry on
+//! 503.
 //!
 //! # What the server keeps in memory, and what bounds it
 //!
