@@ -2617,6 +2617,41 @@ fn at(host: &LocalHost, revision: &str) -> Snapshot {
     record
 }
 
+/// A file that only lists its kept directories in another order is the file
+/// as placed: no change is opened and the status says nothing of it.
+#[tokio::test]
+async fn an_order_of_kept_directories_is_no_change_of_a_placed_agent() {
+    let two = edited(&fixture(), |t| {
+        t.replace("files: [/data]", "files: [/data, /cache]")
+    });
+    let all = build(
+        &two,
+        &["claims/intake", "growth/notes", "growth/release-helper"],
+    );
+    let base = with(&two, &all);
+    let record = edited(&base, |t| t.replace("[/data, /cache]", "[/cache, /data]"));
+    let helper = workload("growth/release-helper");
+    let placed = &record.platforms[&lab()].agents[2];
+    assert!(agent_placed_as_accepted(
+        placed,
+        &record.workloads[&helper].workload
+    ));
+    assert!(!helper_says(&record).contains("no new version"));
+    let dir = TempDir::new().unwrap();
+    let door = Door::default();
+    door.holding(&routes(&record), &routes(&record));
+    door.files_of(&record);
+    let keeper = door_keeper(&dir, &record, &door);
+    let status = keeper.tick().await;
+    assert!(matches!(status, Status::Idle { .. }), "{status:?}");
+    let said = keeper
+        .agents_said()
+        .get(&helper)
+        .cloned()
+        .unwrap_or_default();
+    assert!(!said.contains("no new version"), "{said}");
+}
+
 /// What the views say of release-helper.
 fn helper_says(record: &Snapshot) -> String {
     tenir_keeper::state::workload_views(record, &lab(), &[], &[])
