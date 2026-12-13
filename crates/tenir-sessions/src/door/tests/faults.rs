@@ -126,6 +126,27 @@ async fn a_crashed_session_is_reverted_to_its_last_save_and_its_answers_say_so_u
     assert_eq!(restored_of(&answer), None);
 }
 
+/// The second review of tenir-dev/tenir#325, finding 2: a revert whose
+/// answer was lost on its way back still tells the caller: the request that
+/// found the crash is let in, and its answer carries
+/// `Tenir-Session-Restored`. Fails when the driver takes the session it
+/// reads suspended after the lost answer as one it did not revert.
+#[tokio::test]
+async fn a_revert_whose_answer_was_lost_still_says_the_session_was_restored() {
+    let file = quick(|_| {});
+    let r = settled(file.clone()).await;
+    let (one, id, save) = saved(&r, &file, "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.kill_sandbox("growth", &one);
+    r.fake.lose_answers("RevertActor", 1);
+    pass(&r).await;
+    let answer = r
+        .ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+        .await;
+    assert_eq!(target(&answer).as_deref(), Some(&*format!("growth/{one}")));
+    assert_eq!(restored_of(&answer), Some(restored_value(save)));
+}
+
 /// Design section 7 (C4), and the review of tenir-dev/tenir#325: a 503 the
 /// door's log shows is acted on by nothing, whatever its body. A session
 /// whose process is dead while Agent Substrate reads it running is left as

@@ -1891,6 +1891,86 @@ async fn a_revert_that_did_not_happen_is_not_counted() {
     );
 }
 
+/// The second review of tenir-dev/tenir#325, finding 2: a revert that
+/// Agent Substrate made and whose answer was lost (a timeout, a dropped
+/// connection) is counted and said: the driver read the session crashed
+/// under its lock, and reads it suspended after, which only that revert
+/// does. So a session that crash-loops on a slow control plane is still
+/// left crashed after [`CRASHES_MOST`] reverts. Fails when such a revert
+/// comes back as `Nothing`, uncounted.
+#[tokio::test]
+async fn a_revert_whose_answer_was_lost_is_counted_and_said() {
+    let r = led_past(Duration::from_secs(2)).await;
+    let agent = notes();
+    let live = saved_running(&r, &agent, "live").await;
+    for _ in 0..CRASHES_MOST {
+        r.fake.lose_answers("RevertActor", 1);
+        let done = crash_and_revert(&r, &agent, &live).await.unwrap();
+        assert!(
+            matches!(&done, Reverted::Done(a) if a.state() == ate::ActorState::Suspended),
+            "{done:?}"
+        );
+        r.control.resume_actor(TEAM, &live).await.unwrap();
+    }
+    r.fake.lose_answers("RevertActor", 1);
+    assert_eq!(
+        crash_and_revert(&r, &agent, &live).await.unwrap(),
+        Reverted::GivenUp {
+            crashes: CRASHES_MOST
+        }
+    );
+    assert_eq!(state(&r, &live), ate::ActorState::Crashed);
+}
+
+/// The second review of tenir-dev/tenir#325, finding 2: when the answer of
+/// a revert is lost and so is the read after it, the next read tells: a
+/// session read reverting is looked at again later, and one read suspended
+/// then is that revert's end, counted and said (`Done`, so that its answers
+/// carry `Tenir-Session-Restored`). Fails when the next read takes it as a
+/// session suspended by something else.
+#[tokio::test]
+async fn a_revert_whose_answer_and_next_read_were_lost_is_said_at_a_later_read() {
+    let r = led_past(Duration::from_secs(2)).await;
+    let agent = notes();
+    let live = saved_running(&r, &agent, "live").await;
+    r.fake.kill_sandbox(TEAM, &live);
+    r.fake.lose_answers("RevertActor", 1);
+    // The read before the revert passes; the one after fails its three
+    // tries.
+    r.fake
+        .fail_after("GetActor", 1, Code::Unavailable, "no answer", 3);
+    assert!(
+        r.driver
+            .revert(&agent, &live, RevertFor::Crash)
+            .await
+            .is_err()
+    );
+    assert_eq!(state(&r, &live), ate::ActorState::Suspended);
+    // Reverting at the next read: later.
+    r.fake.set_state(TEAM, &live, ate::ActorState::Reverting);
+    let later = r.driver.revert(&agent, &live, RevertFor::Crash).await;
+    assert!(
+        matches!(&later, Ok(Reverted::Later { state }) if state == "reverting"),
+        "{later:?}"
+    );
+    // Suspended at the one after: the revert's end.
+    r.fake.set_state(TEAM, &live, ate::ActorState::Suspended);
+    let done = r
+        .driver
+        .revert(&agent, &live, RevertFor::Crash)
+        .await
+        .unwrap();
+    assert!(matches!(done, Reverted::Done(_)), "{done:?}");
+    // Said once: a read after that is no revert.
+    let again = r
+        .driver
+        .revert(&agent, &live, RevertFor::Crash)
+        .await
+        .unwrap();
+    assert!(matches!(again, Reverted::Nothing(_)), "{again:?}");
+    assert_eq!(r.fake.count("RevertActor"), 1);
+}
+
 /// The second review of tenir-dev/tenir#325, finding 1, scenario A: a
 /// replica that has not led alone for ten minutes reverts a crashed session
 /// once, since it cannot know the reverts another replica made before it

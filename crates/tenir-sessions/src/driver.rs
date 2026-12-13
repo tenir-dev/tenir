@@ -607,6 +607,12 @@ pub struct Driver<L> {
     /// The crashes this replica reverted, by session, within
     /// [`CRASH_WINDOW`]: each once its revert succeeded.
     crashes: std::sync::Mutex<BTreeMap<String, Vec<tokio::time::Instant>>>,
+    /// The sessions whose revert this replica sent, after it read them
+    /// crashed (or running, for [`RevertFor::ConnectionTermination`]) with
+    /// their lock held, and whose answer was lost (a timeout, a dropped
+    /// connection), with Agent Substrate's message of the crash: the next
+    /// read that finds one suspended finds that revert's end.
+    unanswered: std::sync::Mutex<BTreeMap<String, String>>,
     /// [`CRASH_WINDOW`], or less in a test.
     crash_window: Duration,
     /// Where the driver's Events go, when it writes them (S18).
@@ -847,6 +853,7 @@ impl<L: Lease> Driver<L> {
             acts: std::sync::Mutex::new(BTreeMap::new()),
             saves: std::sync::Mutex::new(BTreeMap::new()),
             crashes: std::sync::Mutex::new(BTreeMap::new()),
+            unanswered: std::sync::Mutex::new(BTreeMap::new()),
             crash_window: CRASH_WINDOW,
             events: None,
             refused_templates: std::sync::Mutex::new(BTreeMap::new()),
@@ -1032,6 +1039,22 @@ impl<L: Lease> Driver<L> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(actor);
+        self.unanswered().remove(actor);
+    }
+
+    fn unanswered(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, String>> {
+        self.unanswered.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Counts a revert of `actor` that Agent Substrate made, and says it in
+    /// an Event: `said` is why it was reverted.
+    fn reverted(&self, agent: &DriverFile, actor: &str, said: &str) {
+        self.count_revert(actor, tokio::time::Instant::now());
+        self.note(
+            agent.agent.as_str(),
+            Reason::Reverted,
+            format!("reverted session {actor} to its last durable save: {said}"),
+        );
     }
 
     fn counts(&self) -> std::sync::MutexGuard<'_, Counts> {
@@ -2127,7 +2150,17 @@ impl<L: Lease> Driver<L> {
         let _acting = self.act_on(actor).await;
         self.leadership.require()?;
         let session = self.session(agent, actor).await?;
+        // A revert sent before whose answer was lost: what this read finds
+        // is its end, or it was not made.
+        let unanswered = match session.state() {
+            ate::ActorState::Reverting => None,
+            _ => self.unanswered().remove(actor),
+        };
         match (session.state(), why) {
+            (ate::ActorState::Suspended, _) if let Some(said) = unanswered => {
+                self.reverted(agent, actor, &said);
+                return Ok(Reverted::Done(session));
+            }
             (ate::ActorState::Crashed, _) => {}
             (ate::ActorState::Running, RevertFor::ConnectionTermination { seen }) => {
                 if explained(seen) {
@@ -2208,32 +2241,43 @@ impl<L: Lease> Driver<L> {
         {
             return Ok(Reverted::Suspending);
         }
+        let said = match (why, session.crash_message()) {
+            (_, Some(message)) if !message.is_empty() => {
+                format!("Agent Substrate's crash message: {message}")
+            }
+            (RevertFor::ConnectionTermination { .. }, _) => {
+                "its process was gone: the door saw 503 connection termination from it while Agent Substrate read it running, and no suspend of it explains that".to_owned()
+            }
+            (RevertFor::Crash, _) => "Agent Substrate gave no crash message".to_owned(),
+        };
         match self.control.revert_actor(&self.atespace, actor).await {
             Ok(done) => {
-                self.count_revert(actor, tokio::time::Instant::now());
-                let said = match (why, session.crash_message()) {
-                    (_, Some(message)) if !message.is_empty() => {
-                        format!("Agent Substrate's crash message: {message}")
-                    }
-                    (RevertFor::ConnectionTermination { .. }, _) => {
-                        "its process was gone: the door saw 503 connection termination from it while Agent Substrate read it running, and no suspend of it explains that".to_owned()
-                    }
-                    (RevertFor::Crash, _) => "Agent Substrate gave no crash message".to_owned(),
-                };
-                self.note(
-                    agent.agent.as_str(),
-                    Reason::Reverted,
-                    format!("reverted session {actor} to its last durable save: {said}"),
-                );
+                self.reverted(agent, actor, &said);
                 Ok(Reverted::Done(done))
             }
-            // The state moved between the read and the revert.
+            // The revert failed, or it was made and its answer lost (a
+            // timeout, a dropped connection). Under the session's lock,
+            // after a read of it crashed or running, nothing but this revert
+            // makes it suspended: a read of it suspended is this revert's
+            // end, counted and said as one; a read of it reverting, or none,
+            // leaves the next read to tell.
             Err(e) => match self.control.get_actor(&self.atespace, actor).await {
-                Ok(now) if now.state() == ate::ActorState::Suspended => Ok(Reverted::Nothing(now)),
-                Ok(now) if between(now.state()) => Ok(Reverted::Later {
-                    state: state_text(now.state()),
-                }),
-                _ => Err(e.into()),
+                Ok(now) if now.state() == ate::ActorState::Suspended => {
+                    self.reverted(agent, actor, &said);
+                    Ok(Reverted::Done(now))
+                }
+                Ok(now) if now.state() == ate::ActorState::Crashed => Err(e.into()),
+                Ok(now) if between(now.state()) => {
+                    self.unanswered().insert(actor.to_owned(), said);
+                    Ok(Reverted::Later {
+                        state: state_text(now.state()),
+                    })
+                }
+                Ok(_) => Err(e.into()),
+                Err(_) => {
+                    self.unanswered().insert(actor.to_owned(), said);
+                    Err(e.into())
+                }
             },
         }
     }

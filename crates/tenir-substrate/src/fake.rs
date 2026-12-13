@@ -149,6 +149,8 @@ struct Fault {
     method: String,
     code: Code,
     message: String,
+    /// The calls of `method` that pass before it fails.
+    skip: u32,
     left: u32,
 }
 
@@ -229,6 +231,9 @@ struct State {
     calls: Vec<(String, Option<String>)>,
     suspends: Vec<i32>,
     faults: Vec<Fault>,
+    /// The calls, by method, that are made and then answer `UNAVAILABLE`,
+    /// as an answer lost on its way back: how many more.
+    lost: BTreeMap<String, u32>,
     delays: BTreeMap<String, Duration>,
     /// The calls of each method in the server now, and the most at once.
     in_flight: BTreeMap<String, (usize, usize)>,
@@ -796,12 +801,25 @@ impl Fake {
     /// The next `times` calls of `method` (such as `"GetActor"`) answer with
     /// `code`.
     pub fn fail(&self, method: &str, code: Code, message: &str, times: u32) {
+        self.fail_after(method, 0, code, message, times);
+    }
+
+    /// As [`Fake::fail`], once `skip` calls of `method` have passed.
+    pub fn fail_after(&self, method: &str, skip: u32, code: Code, message: &str, times: u32) {
         self.lock().faults.push(Fault {
             method: method.to_owned(),
             code,
             message: message.to_owned(),
+            skip,
             left: times,
         });
+    }
+
+    /// The next `times` calls of `method` are made, and then answer
+    /// `UNAVAILABLE`, as when the answer is lost on its way back (a timeout,
+    /// a dropped connection). Only `RevertActor` takes it so far.
+    pub fn lose_answers(&self, method: &str, times: u32) {
+        self.lock().lost.insert(method.to_owned(), times);
     }
 
     /// Every call of `method` waits `by` before it answers.
@@ -1397,9 +1415,13 @@ impl Fake {
                 .faults
                 .iter_mut()
                 .find(|f| f.method == method && f.left > 0)
-                .map(|f| {
+                .and_then(|f| {
+                    if f.skip > 0 {
+                        f.skip -= 1;
+                        return None;
+                    }
                     f.left -= 1;
-                    Status::new(f.code, f.message.clone())
+                    Some(Status::new(f.code, f.message.clone()))
                 });
             (fault, s.delays.get(method).copied())
         };
@@ -1839,6 +1861,12 @@ impl Service for Fake {
         set_state(actor, ate::ActorState::Suspended);
         bump(&mut actor.metadata, at);
         sync_status(&mut s, &k);
+        if let Some(left) = s.lost.get_mut("RevertActor").filter(|n| **n > 0) {
+            *left -= 1;
+            return Err(Status::unavailable(
+                "the stand-in made the revert and lost its answer",
+            ));
+        }
         Ok(Response::new(ate::RevertActorResponse {
             actor: s.actors.get(&k).cloned(),
         }))
