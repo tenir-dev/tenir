@@ -62,10 +62,10 @@ use tokio::time::{Duration, Instant};
 
 #[cfg(doc)]
 use super::LOG_SLACK;
-use super::life::Busy;
+use super::life::{Busy, Left, Restored};
 use super::{Door, Flight, Refused, SWEEP_IN_FLIGHT, Sentence, lock};
 use crate::ask::{Ask, OpenError, Route};
-use crate::driver::{Deleted, EndFor, Ended, Seen, SuspendFor, Suspended};
+use crate::driver::{Deleted, EndFor, Ended, RevertFor, Reverted, Seen, SuspendFor, Suspended};
 use crate::leader::Lease;
 use crate::names::{Kind, agent_of};
 
@@ -147,6 +147,9 @@ enum Place {
     Wait,
     /// It runs only if a running session is suspended to make it room.
     Room,
+    /// Agent Substrate reads it crashed, and no revert of it is under way:
+    /// one is started, and the question waits for it.
+    Revert,
 }
 
 /// What a question that needs a place does next, once the lock is dropped.
@@ -172,6 +175,7 @@ pub struct Swept {
 enum Work<L> {
     Suspend(Arc<DriverFile>, String, SuspendFor, Marked<L>),
     Expire(Arc<DriverFile>, String, Marked<L>),
+    Revert(Arc<DriverFile>, String, Marked<L>),
 }
 
 impl<L: Lease> Door<L> {
@@ -269,12 +273,14 @@ impl<L: Lease> Door<L> {
     /// What `actor`'s place waits for, if anything: its own suspend, or the
     /// suspend that makes it room. An end is waited for by nobody.
     fn waits(flight: &Flight, actor: &str) -> Option<&'static str> {
-        if flight.life.busy.get(actor) == Some(&Busy::Suspending) {
-            Some("its suspend")
-        } else if flight.life.making.contains_key(actor) {
-            Some("the suspend that makes it room")
-        } else {
-            None
+        match flight.life.busy.get(actor) {
+            Some(Busy::Suspending) => Some("its suspend"),
+            Some(Busy::Reverting) => Some("its revert"),
+            _ if flight.life.making.contains_key(actor) => Some("the suspend that makes it room"),
+            _ if flight.life.draining.contains_key(actor) => {
+                Some("its suspend, since its worker is draining")
+            }
+            _ => None,
         }
     }
 
@@ -295,6 +301,9 @@ impl<L: Lease> Door<L> {
                     }
                     _ if life.busy.get(actor.as_str()) == Some(&Busy::Ending) => {
                         "being ended".to_owned()
+                    }
+                    _ if life.busy.get(actor.as_str()) == Some(&Busy::Reverting) => {
+                        "being reverted".to_owned()
                     }
                     _ if life.crashed.contains_key(actor.as_str()) => "crashed".to_owned(),
                     _ if life.held_for(actor, now, hold) => {
@@ -385,6 +394,7 @@ impl<L: Lease> Door<L> {
         let life = &flight.life;
         if life.busy.contains_key(actor)
             || life.crashed.contains_key(actor)
+            || life.draining.contains_key(actor)
             || life.backing_off(actor, now)
             || life.held_for(actor, now, self.hold())
         {
@@ -526,6 +536,10 @@ impl<L: Lease> Door<L> {
                     Place::Room if self.victim(&flight, file, now).is_some() => return Ok(()),
                     Place::Room => Err(self.running_said(&flight, file, now)),
                     Place::Wait => Ok(self.waiting(&mut flight, actor)),
+                    Place::Revert => {
+                        self.start_revert(&mut flight, file, actor);
+                        Ok(self.waiting(&mut flight, actor))
+                    }
                 }
             };
             match waiting {
@@ -538,11 +552,28 @@ impl<L: Lease> Door<L> {
     /// What a question for `actor` may do now ([`Place`]).
     fn place_of(&self, flight: &Flight, file: &DriverFile, actor: &str) -> Place {
         let life = &flight.life;
-        if life.crashed.contains_key(actor) {
-            return Place::No(Refused::fixed(
-                Sentence::Crashed,
-                format!("session {actor} is crashed, as Agent Substrate reads it"),
-            ));
+        if life.crashed.contains_key(actor) && !life.busy.contains_key(actor) {
+            return match life.left.get(actor) {
+                Some(Left::NoSave) => Place::No(Refused::fixed(
+                    Sentence::Crashed,
+                    format!(
+                        "session {actor} is crashed, as Agent Substrate reads it, and Agent Substrate holds no durable save of it to go back to"
+                    ),
+                )),
+                Some(Left::TooOften) => Place::No(Refused::fixed(
+                    Sentence::CrashedOften,
+                    format!(
+                        "session {actor} is crashed, as Agent Substrate reads it, for the {}th time in {} minutes",
+                        crate::driver::CRASHES_MOST + 1,
+                        crate::driver::CRASH_WINDOW.as_secs() / 60
+                    ),
+                )),
+                None if !self.acting() => Place::No(Refused::fixed(
+                    Sentence::Later,
+                    format!("session {actor} is crashed, and this replica does not act"),
+                )),
+                None => Place::Revert,
+            };
         }
         if life.busy.get(actor) == Some(&Busy::Ending) {
             return Place::No(Refused::fixed(
@@ -600,6 +631,10 @@ impl<L: Lease> Door<L> {
                         return Ok(());
                     }
                     Place::Wait => Next::Wait(self.waiting(&mut flight, actor)),
+                    Place::Revert => {
+                        self.start_revert(&mut flight, file, actor);
+                        Next::Wait(self.waiting(&mut flight, actor))
+                    }
                     Place::Room if made_room => {
                         return Err(Refused::fixed(
                             Sentence::Later,
@@ -679,9 +714,16 @@ impl<L: Lease> Door<L> {
         // dropped, in one step: no question finds the place free between.
         let freed = match &done {
             Ok(Suspended::Done(_)) => {
+                let saved = self.driver().last_save(actor);
                 let mut flight = lock(&self.inner.flight);
                 let now = Instant::now();
                 flight.life.suspended(actor, now);
+                // Saved again since its revert: its answers say no more.
+                if let Some(restored) = flight.life.restored.get(actor)
+                    && saved.is_some_and(|saved| saved >= restored.at)
+                {
+                    flight.life.restored.remove(actor);
+                }
                 if marked.room_for.is_none() && flight.life.waiting.contains_key(actor) {
                     // Requests wait for this idle suspend or save: their
                     // session keeps its place, and they see nothing.
@@ -735,6 +777,188 @@ impl<L: Lease> Door<L> {
         };
         drop(marked);
         freed
+    }
+
+    /// Marks `actor`, which Agent Substrate reads crashed, being reverted,
+    /// and starts the revert in a task of its own, with the lock held: the
+    /// questions for it wait for the revert ([`super::WAIT_MOST`]), and the
+    /// revert goes on past them.
+    fn start_revert(&self, flight: &mut Flight, file: &DriverFile, actor: &str) {
+        let Some(file) = self.file_of(actor).filter(|f| f.agent == file.agent) else {
+            return;
+        };
+        let marked = self.mark(flight, actor, Busy::Reverting);
+        let door = self.clone();
+        let actor = actor.to_owned();
+        tokio::spawn(async move {
+            door.revert_marked(&file, &actor, RevertFor::Crash, marked)
+                .await
+        });
+    }
+
+    /// Reverts `actor`, marked by `marked`, for `why`, and keeps what came
+    /// of it (design section 7): reverted, its answers carry
+    /// `Tenir-Session-Restored` until it is saved again; with no durable
+    /// save, or after [`crate::driver::CRASHES_MOST`] crashes in
+    /// [`crate::driver::CRASH_WINDOW`], it is left crashed, refused with a
+    /// sentence, holds no place, and its caller may end it.
+    pub(super) async fn revert_marked(
+        &self,
+        file: &DriverFile,
+        actor: &str,
+        why: RevertFor,
+        mut marked: Marked<L>,
+    ) -> Option<Reverted> {
+        let done = self.driver().revert(file, actor, why).await;
+        let now = Instant::now();
+        let mut flight = lock(&self.inner.flight);
+        match &done {
+            Ok(Reverted::Done(reverted)) => {
+                let at = SystemTime::now();
+                // No later than the save it went back to: the last save this
+                // replica made, else the session's start.
+                let save = self.driver().last_save(actor).unwrap_or_else(|| {
+                    reverted
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.create_time.as_ref())
+                        .and_then(|t| {
+                            let seconds = u64::try_from(t.seconds).ok()?;
+                            SystemTime::UNIX_EPOCH
+                                .checked_add(std::time::Duration::from_secs(seconds))
+                        })
+                        .unwrap_or(SystemTime::UNIX_EPOCH)
+                });
+                flight.life.suspended(actor, now);
+                flight
+                    .life
+                    .restored
+                    .insert(actor.to_owned(), Restored { save, at });
+                marked.release(&mut flight);
+                drop(flight);
+                lock(&self.inner.known).sessions.remove(actor);
+                eprintln!(
+                    "tenir session-driver: reverted session {actor} ({why:?}) to its last durable save"
+                );
+            }
+            Ok(Reverted::Nothing(_)) => {
+                flight.life.suspended(actor, now);
+                marked.release(&mut flight);
+                drop(flight);
+                eprintln!(
+                    "tenir session-driver: session {actor} is suspended: no revert ({why:?})"
+                );
+            }
+            Ok(Reverted::Suspending) => {
+                marked.release(&mut flight);
+                drop(flight);
+                eprintln!(
+                    "tenir session-driver: no revert of session {actor} ({why:?}): a suspend of it explains the 503"
+                );
+            }
+            Ok(Reverted::Later { state }) => {
+                if why == RevertFor::Crash {
+                    flight.life.suspend_failed(actor, now);
+                }
+                marked.release(&mut flight);
+                drop(flight);
+                eprintln!(
+                    "tenir session-driver: no revert of session {actor} ({why:?}): it is {state}"
+                );
+            }
+            Ok(left @ (Reverted::NoSave | Reverted::GivenUp { .. })) => {
+                flight.life.crash(actor, now);
+                flight.life.left.insert(
+                    actor.to_owned(),
+                    if *left == Reverted::NoSave {
+                        Left::NoSave
+                    } else {
+                        Left::TooOften
+                    },
+                );
+                marked.release(&mut flight);
+                drop(flight);
+                lock(&self.inner.known).sessions.remove(actor);
+                eprintln!(
+                    "tenir session-driver: session {actor} is left crashed ({why:?}): {left:?}"
+                );
+            }
+            Err(e) => {
+                flight.life.suspend_failed(actor, now);
+                marked.release(&mut flight);
+                drop(flight);
+                eprintln!("tenir session-driver: reverting session {actor} ({why:?}): {e}");
+            }
+        }
+        drop(marked);
+        done.ok()
+    }
+
+    /// The door saw `503 … connection termination` from `actor` at `seen`
+    /// (design section 7, C4): unless the guard explains it by a suspend
+    /// ([`crate::Driver::suspending_at`]) or something is under way for the
+    /// session, it is marked being reverted and reverted for a dead process.
+    /// One ask for one 503, never repeated, whatever it comes to (register
+    /// S40 d).
+    pub(super) async fn terminated(&self, actor: &str, seen: Instant) {
+        let Some(file) = self.file_of(actor) else {
+            return;
+        };
+        if self.driver().suspending_at(actor, seen) {
+            eprintln!(
+                "tenir session-driver: 503 connection termination from session {actor}, which a suspend explains: no revert"
+            );
+            return;
+        }
+        let marked = {
+            let mut flight = lock(&self.inner.flight);
+            if !self.acting() || flight.life.busy.contains_key(actor) {
+                return;
+            }
+            self.mark(&mut flight, actor, Busy::Reverting)
+        };
+        self.revert_marked(
+            &file,
+            actor,
+            RevertFor::ConnectionTermination { seen },
+            marked,
+        )
+        .await;
+    }
+
+    /// Another 503 came from `actor`: Agent Substrate's router answers so for
+    /// a crashed session (C4). The session is read once, and one that
+    /// Agent Substrate reads crashed is reverted as a crash, without waiting
+    /// for the next pass's list.
+    pub(super) async fn look_after_503(&self, actor: &str) {
+        let Some(file) = self.file_of(actor) else {
+            return;
+        };
+        {
+            let flight = lock(&self.inner.flight);
+            if !self.acting()
+                || flight.life.busy.contains_key(actor)
+                || flight.life.crashed.contains_key(actor)
+            {
+                return;
+            }
+        }
+        let Ok(session) = self.driver().read_session(&file, actor).await else {
+            return;
+        };
+        if session.state() != ate::ActorState::Crashed {
+            return;
+        }
+        let marked = {
+            let mut flight = lock(&self.inner.flight);
+            if flight.life.busy.contains_key(actor) {
+                return;
+            }
+            flight.life.crash(actor, Instant::now());
+            self.mark(&mut flight, actor, Busy::Reverting)
+        };
+        self.revert_marked(&file, actor, RevertFor::Crash, marked)
+            .await;
     }
 
     /// Gives the place a suspend freed to `waiting`, the session it was made
@@ -812,6 +1036,21 @@ impl<L: Lease> Door<L> {
                     work.push(Work::Suspend(file, actor, why, marked));
                 }
             }
+            let crashed: Vec<String> = flight.life.crashed.keys().cloned().collect();
+            for actor in crashed {
+                let life = &flight.life;
+                if life.busy.contains_key(&actor)
+                    || life.left.contains_key(&actor)
+                    || life.backing_off(&actor, now)
+                {
+                    continue;
+                }
+                let Some(file) = self.file_of(&actor) else {
+                    continue;
+                };
+                let marked = self.mark(&mut flight, &actor, Busy::Reverting);
+                work.push(Work::Revert(file, actor, marked));
+            }
             let listed: Vec<(String, Seen)> = flight
                 .life
                 .listed
@@ -864,6 +1103,11 @@ impl<L: Lease> Door<L> {
                         .suspend_marked(&file, &actor, why, marked)
                         .await
                         .then_some((actor, Some(why))),
+                    Work::Revert(file, actor, marked) => {
+                        self.revert_marked(&file, &actor, RevertFor::Crash, marked)
+                            .await;
+                        None
+                    }
                     Work::Expire(file, actor, marked) => {
                         let ended = self
                             .end_marked(&file, &actor, EndFor::Expired, marked)

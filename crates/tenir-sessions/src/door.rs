@@ -253,6 +253,20 @@ pub const SESSION_HEADER: &str = "tenir-session";
 pub const TENANT_HEADER: &str = "tenir-tenant";
 /// The header the door makes its own request id in.
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
+/// The header of an answer from a session reverted to its last save, until
+/// it is saved again (design 6.4 step 4).
+pub const RESTORED_HEADER: &str = "tenir-session-restored";
+
+/// What `Tenir-Session-Restored` says for a save at `save`: the time in
+/// RFC 3339, UTC, to the second, rounded down, so never later than the save.
+pub fn restored_value(save: std::time::SystemTime) -> String {
+    let second = save
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    k8s_openapi::jiff::Timestamp::from_second(second)
+        .unwrap_or(k8s_openapi::jiff::Timestamp::UNIX_EPOCH)
+        .to_string()
+}
 
 /// What a refusal of a passing condition asks the caller to wait, in
 /// seconds: about the time a new leader takes to be found by the door.
@@ -688,6 +702,32 @@ fn line_age(common: Option<&envoy::AccessLogCommon>, wall: std::time::SystemTime
         .unwrap_or(Duration::ZERO)
 }
 
+/// What a 503 of a request let in says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// Agent Substrate's router's `503 … connection termination`, by its
+    /// body's length ([`envoy::CONNECTION_TERMINATION`]): a process that
+    /// exited (C4), or a request a suspend cut (C5).
+    Terminated,
+    /// Another 503: the router's answer for a crashed session among them.
+    Other,
+}
+
+/// What a log line's answer says of its session, if it is a 503.
+fn failure_of(entry: &envoy::HttpAccessLogEntry) -> Option<Failure> {
+    let response = entry.response.as_ref()?;
+    if response.response_code != Some(503) {
+        return None;
+    }
+    let terminated = usize::try_from(response.response_body_bytes)
+        .is_ok_and(|n| n == envoy::CONNECTION_TERMINATION.len());
+    Some(if terminated {
+        Failure::Terminated
+    } else {
+        Failure::Other
+    })
+}
+
 /// A refusal, as the door gets it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
@@ -719,9 +759,12 @@ pub enum Sentence {
     /// A version that cannot be used: 503 without `Retry-After`; its owner
     /// reads why in the agent's `VersionUnusable` Event.
     VersionUnusable,
-    /// A session Agent Substrate reads crashed: 503 without `Retry-After`.
-    /// Until crash reverts are built, the caller ends it and starts again.
+    /// A session Agent Substrate reads crashed and holds no durable save
+    /// of: 503 without `Retry-After`. The caller ends it and starts again.
     Crashed,
+    /// A session that crashed again after three reverts in ten minutes:
+    /// 503 without `Retry-After`. The caller ends it and starts again.
+    CrashedOften,
     /// `DELETE …/_tenir/session` for a session of the caller's that does
     /// not exist: 404.
     NoSession,
@@ -753,7 +796,10 @@ impl Sentence {
                 "the version this agent gives new sessions cannot be used now, and its owner sees why in the agent's events{id}"
             ),
             Sentence::Crashed => format!(
-                "this session has crashed, and {team}'s session driver does not restore a crashed session yet: end it with DELETE on its _tenir/session path, and the same name then opens a new, empty session{id}"
+                "this session has crashed before its first save, so {team}'s session driver has nothing to restore it to: end it with DELETE on its _tenir/session path, and the same name then opens a new, empty session{id}"
+            ),
+            Sentence::CrashedOften => format!(
+                "this session has crashed again after three restores in ten minutes, and {team}'s session driver restores it no more: end it with DELETE on its _tenir/session path, and the same name then opens a new, empty session{id}"
             ),
             Sentence::NoSession => {
                 format!("there is no session of yours under this name to end{id}")
@@ -799,7 +845,7 @@ impl Refused {
         let (status, retry_after) = match kind {
             Sentence::Fault => (500, None),
             Sentence::Later | Sentence::NotRead => (503, Some(RETRY_AFTER_SECONDS)),
-            Sentence::VersionUnusable | Sentence::Crashed => (503, None),
+            Sentence::VersionUnusable | Sentence::Crashed | Sentence::CrashedOften => (503, None),
             Sentence::NoSession => (404, None),
             Sentence::SharedTenant => (403, None),
             Sentence::OnlyDelete => (405, None),
@@ -849,9 +895,13 @@ impl From<OpenError> for Refused {
 /// The answer the server decided on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
-    /// Allowed, to this actor of the team's atespace.
+    /// Allowed, to this actor of the team's atespace. After a revert, until
+    /// the session is saved again, `restored` is what
+    /// `Tenir-Session-Restored` says: a time no later than the save the
+    /// session went back to (design 6.4 step 4).
     Allowed {
         actor: String,
+        restored: Option<std::time::SystemTime>,
     },
     Refused(Refused),
 }
@@ -1269,7 +1319,14 @@ impl<L: Lease> Door<L> {
     /// driver's log, both with the request's id.
     pub async fn decide(&self, request: &envoy::CheckRequest) -> Decision {
         match self.decision(request).await {
-            Ok(actor) => Decision::Allowed { actor },
+            Ok(actor) => {
+                let restored = lock(&self.inner.flight)
+                    .life
+                    .restored
+                    .get(&actor)
+                    .map(|r| r.save);
+                Decision::Allowed { actor, restored }
+            }
             Err(mut refused) => {
                 if let Some((kind, cause)) = &refused.cause {
                     let id = request_id_of(request);
@@ -1452,12 +1509,11 @@ impl<L: Lease> Door<L> {
         term: u64,
     ) -> Result<(), Refused> {
         match self.driver().find_session(file, ask).await? {
+            // Crashed: the place to run starts its revert (`Door::place`).
             Some(whole) if whole.actor.state() == ate::ActorState::Crashed => {
                 lock(&self.inner.flight).life.crash(actor, Instant::now());
-                Err(Refused::fixed(
-                    Sentence::Crashed,
-                    format!("session {actor} is crashed"),
-                ))
+                lock(&self.inner.known).keep(term, actor, Instant::now());
+                Ok(())
             }
             Some(_whole) => {
                 lock(&self.inner.known).keep(term, actor, Instant::now());
@@ -1487,7 +1543,7 @@ impl<L: Lease> Door<L> {
             append_action: OVERWRITE_IF_EXISTS_OR_ADD,
         };
         match decision {
-            Decision::Allowed { actor } => CheckResponse {
+            Decision::Allowed { actor, restored } => CheckResponse {
                 status: Some(RpcStatus {
                     code: RPC_OK,
                     message: String::new(),
@@ -1497,6 +1553,10 @@ impl<L: Lease> Door<L> {
                         TARGET_HEADER,
                         format!("{}/{actor}", self.driver().atespace()),
                     )],
+                    response_headers_to_add: restored
+                        .map(|save| header(RESTORED_HEADER, restored_value(save)))
+                        .into_iter()
+                        .collect(),
                 })),
             },
             Decision::Refused(refused) => {
@@ -1540,6 +1600,7 @@ impl<L: Lease> Door<L> {
         let wall = std::time::SystemTime::now();
         let mut flight = lock(&self.inner.flight);
         let mut quiet = Vec::new();
+        let mut failed = Vec::new();
         for entry in &logs.log_entry {
             bump(&self.inner.counters.log_lines);
             let id = entry.request.as_ref().map_or("", |r| r.request_id.as_str());
@@ -1548,28 +1609,17 @@ impl<L: Lease> Door<L> {
                 flight.unmatched += 1;
             } else if let Some(actor) = flight.open.get(id).map(|o| o.actor.clone()) {
                 flight.end(id, now, age);
+                if let Some(how) = failure_of(entry) {
+                    // When the door sent the 503: the line's own times, on
+                    // this replica's clock (register S40 d).
+                    failed.push((actor.clone(), how, now.checked_sub(age).unwrap_or(now)));
+                }
                 if flight.actors.get(&actor).is_some_and(|(n, _)| *n == 0) {
                     quiet.push(actor);
                 }
             } else {
                 flight.end(id, now, age);
             }
-            // Here a later slice reverts a session whose line is
-            // `503 … connection termination` from an actor Substrate still
-            // calls running (design section 7, C4). This server never calls
-            // `Driver::revert`. When it does, it holds the three rules of
-            // register S40 (d):
-            //
-            // 1. It never asks a revert again for a connection termination
-            //    whose first ask came back `Reverted::Suspending` or
-            //    `Reverted::Later`.
-            // 2. The door's report carries the time of the 503, and the
-            //    guard (`Driver::suspending`) compares that time, not when
-            //    the revert is asked: after a change of leader, a
-            //    minutes-long synchronous suspend by the old leader and a
-            //    late repeat of the revert, the new leader must not revert a
-            //    healthy session and lose the work since its resume.
-            // 3. A suspend and a revert of one session are serialised.
         }
         // A session that runs past `saveEvery` is saved at its first moment
         // with no request in flight (design section 7): this one.
@@ -1580,6 +1630,17 @@ impl<L: Lease> Door<L> {
             tokio::spawn(async move {
                 door.suspend_marked(&file, &actor, SuspendFor::Save, busy)
                     .await
+            });
+        }
+        // A 503 of a request this server let in: a dead process, or a
+        // crash (design section 7). One look for each, never repeated.
+        for (actor, how, seen) in failed {
+            let door = self.clone();
+            tokio::spawn(async move {
+                match how {
+                    Failure::Terminated => door.terminated(&actor, seen).await,
+                    Failure::Other => door.look_after_503(&actor).await,
+                }
             });
         }
     }

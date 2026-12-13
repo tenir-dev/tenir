@@ -1872,6 +1872,12 @@ impl<L: Lease> Driver<L> {
 
     /// One of `agent`'s sessions, as Substrate holds it. Another agent's
     /// actor, or one that is not a session, is refused without a call.
+    /// The session `actor` of `agent`, as Agent Substrate holds it now. A
+    /// read.
+    pub async fn read_session(&self, agent: &DriverFile, actor: &str) -> Result<ate::Actor, Error> {
+        self.session(agent, actor).await
+    }
+
     async fn session(&self, agent: &DriverFile, actor: &str) -> Result<ate::Actor, Error> {
         if !is_session_of(&agent.agent, actor) {
             return Err(Error::NotASession {
@@ -2057,10 +2063,33 @@ impl<L: Lease> Driver<L> {
                 });
             }
         }
+        let crash = session
+            .crash_message()
+            .filter(|m| !m.is_empty())
+            .map_or_else(
+                || "Agent Substrate gave no crash message".to_owned(),
+                |m| format!("Agent Substrate's crash message: {m}"),
+            );
         if !has_durable_save(&session) {
+            self.note(
+                agent.agent.as_str(),
+                Reason::Crashed,
+                format!(
+                    "session {actor} is left crashed: Agent Substrate holds no durable save of it to go back to ({crash})"
+                ),
+            );
             return Ok(Reverted::NoSave);
         }
         if let Err(crashes) = self.count_crash(actor, tokio::time::Instant::now()) {
+            self.note(
+                agent.agent.as_str(),
+                Reason::Crashed,
+                format!(
+                    "session {actor} is left crashed: it crashed {} times within {} minutes, each reverted ({crash})",
+                    crashes + 1,
+                    CRASH_WINDOW.as_secs() / 60
+                ),
+            );
             return Ok(Reverted::GivenUp { crashes });
         }
         self.leadership.require()?;

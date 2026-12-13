@@ -57,6 +57,36 @@ pub(super) struct Run {
 pub(super) enum Busy {
     Suspending,
     Ending,
+    /// A revert to the last durable save (design section 7): a crash, or a
+    /// dead process.
+    Reverting,
+}
+
+/// Why a crashed session is left crashed, and refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Left {
+    /// Agent Substrate holds no durable save of it.
+    NoSave,
+    /// It crashed three times in ten minutes.
+    TooOften,
+}
+
+/// A session reverted, whose answers carry `Tenir-Session-Restored` until it
+/// is saved again.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Restored {
+    /// What the header says: no later than the save it went back to.
+    pub save: std::time::SystemTime,
+    /// When it was reverted: a save made after this ends the header.
+    pub at: std::time::SystemTime,
+}
+
+/// A session on a worker Agent Substrate drains (design section 7).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Draining {
+    /// When its suspend is due whatever is in flight: 2 minutes after the
+    /// worker was marked, on this replica's clock.
+    pub by: Instant,
 }
 
 /// The sessions' life, as the server knows it, in one term of the lease.
@@ -90,6 +120,16 @@ pub(super) struct Life {
     pub waiting: HashMap<String, usize>,
     /// What the last list said of each actor, for expiry.
     pub listed: HashMap<String, Seen>,
+    /// The crashed sessions the server leaves crashed, and why. Of this
+    /// term, as `crashed` is.
+    pub left: HashMap<String, Left>,
+    /// The sessions reverted, until each is saved again. Kept across terms:
+    /// what this replica did, which a change of leader does not undo; the
+    /// other replica does not know it.
+    pub restored: HashMap<String, Restored>,
+    /// The sessions on a draining worker, until each is suspended. Of this
+    /// term: the next leader finds them again from the workers.
+    pub draining: HashMap<String, Draining>,
     /// The sessions this server ended or saw deleted, and when: a list read
     /// before that does not bring them back.
     pub gone: HashMap<String, Instant>,
@@ -117,6 +157,8 @@ impl Life {
             self.held.clear();
             self.crashed.clear();
             self.listed.clear();
+            self.left.clear();
+            self.draining.clear();
             self.gone.clear();
             self.stopped.clear();
             self.backoff.clear();
@@ -222,8 +264,11 @@ impl Life {
         seen.state = ate::ActorState::Suspended;
         seen.changed = Some(std::time::SystemTime::now());
         self.gone.remove(actor);
-        // A suspended session is no longer crashed, whatever a list said.
+        // A suspended session is no longer crashed, whatever a list said,
+        // and no longer on a draining worker.
         self.crashed.remove(actor);
+        self.left.remove(actor);
+        self.draining.remove(actor);
     }
 
     /// Agent Substrate reads `actor` crashed: it runs no more, and holds no
@@ -231,6 +276,7 @@ impl Life {
     pub fn crash(&mut self, actor: &str, now: Instant) {
         self.backoff.remove(actor);
         self.running.remove(actor);
+        self.draining.remove(actor);
         self.crashed.insert(actor.to_owned(), now);
     }
 
@@ -239,6 +285,9 @@ impl Life {
         self.backoff.remove(actor);
         self.running.remove(actor);
         self.crashed.remove(actor);
+        self.left.remove(actor);
+        self.restored.remove(actor);
+        self.draining.remove(actor);
         self.listed.remove(actor);
         self.gone.insert(actor.to_owned(), now);
     }
@@ -312,6 +361,11 @@ impl Life {
                     }
                 }
                 ate::ActorState::Crashed => {
+                    // Reverted or suspended after the list was read: the
+                    // crash it reads is over.
+                    if life.stopped.get(&s.actor).is_some_and(|at| !older(*at)) {
+                        continue;
+                    }
                     if life.running.get(&s.actor).is_none_or(|r| older(r.changed)) {
                         life.running.remove(&s.actor);
                         life.crashed.entry(s.actor.clone()).or_insert(since);
@@ -336,6 +390,8 @@ impl Life {
         });
         life.crashed
             .retain(|actor, at| listed.contains_key(actor) || !older(*at));
+        let crashed = &life.crashed;
+        life.left.retain(|actor, _| crashed.contains_key(actor));
         life.gone.retain(|_, at| !older(*at));
         life.stopped.retain(|_, at| !older(*at));
         life.listed = listed;

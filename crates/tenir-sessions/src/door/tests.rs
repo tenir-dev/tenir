@@ -115,6 +115,12 @@ async fn serve(door: Door<MemoryLease>, tls: Arc<Tls>) -> SocketAddr {
 }
 
 async fn rig_with(file: DriverFile) -> Rig {
+    rig_quiet(file, None).await
+}
+
+/// A rig whose driver's quiet time after a suspend is `quiet`, or
+/// [`crate::driver::SUSPEND_QUIET`].
+async fn rig_quiet(file: DriverFile, quiet: Option<Duration>) -> Rig {
     let fake = Fake::new();
     fake.add_worker("w1", tenir_substrate::control::ate::WorkerState::Active);
     let serving = fake.serve().await;
@@ -122,7 +128,11 @@ async fn rig_with(file: DriverFile) -> Rig {
         .await
         .unwrap();
     let lease = Memory::new();
-    let driver = Arc::new(driver_of(&control, &lease, "driver-a").await);
+    let mut driver = driver_of(&control, &lease, "driver-a").await;
+    if let Some(quiet) = quiet {
+        driver.set_suspend_quiet(quiet);
+    }
+    let driver = Arc::new(driver);
     let door = Door::new(driver.clone(), Arc::new(Fixed::of([file])));
     let pki = pki();
     let dir = tempfile::tempdir().unwrap();
@@ -1275,6 +1285,7 @@ fn line(request_id: &str, status: u32) -> StreamAccessLogsMessage {
                 }),
                 response: Some(HttpResponseProperties {
                     response_code: Some(status),
+                    ..Default::default()
                 }),
             }],
         }),
@@ -1691,7 +1702,13 @@ async fn a_session_that_exists_answers_while_its_agent_runs_all_it_may() {
     let found = fresh
         .decide(&serving("x", Claims::Pod(LISTED_POD), Some("one")))
         .await;
-    assert_eq!(found, Decision::Allowed { actor });
+    assert_eq!(
+        found,
+        Decision::Allowed {
+            actor,
+            restored: None
+        }
+    );
     assert_eq!(r.fake.count("CreateActor"), 1);
 }
 
@@ -2792,7 +2809,10 @@ async fn requests_at_once_for_one_suspended_session_make_room_once() {
     for answer in &answers {
         assert_eq!(
             answer,
-            &Decision::Allowed { actor: s.clone() },
+            &Decision::Allowed {
+                actor: s.clone(),
+                restored: None
+            },
             "{answers:?}"
         );
     }
@@ -2921,7 +2941,13 @@ async fn the_victim_s_own_request_waiting_through_a_room_suspend_does_not_take_t
     let q_two = serving("x", Claims::Pod(LISTED_POD), Some("two"));
     let for_two = tokio::spawn(async move { door.decide(&q_two).await });
     let (for_one, for_two) = (for_one.await.unwrap(), for_two.await.unwrap());
-    assert_eq!(for_one, Decision::Allowed { actor: one.clone() });
+    assert_eq!(
+        for_one,
+        Decision::Allowed {
+            actor: one.clone(),
+            restored: None
+        }
+    );
     assert!(is_at_once(&for_two), "{for_two:?}");
     assert_eq!(
         r.fake.count("SuspendActor"),
@@ -2970,7 +2996,10 @@ async fn a_request_waiting_through_its_session_s_idle_suspend_keeps_the_place_fr
     assert!(is_at_once(&for_other), "{for_other:?}");
     assert_eq!(
         for_s1.await.unwrap(),
-        Decision::Allowed { actor: s1.clone() }
+        Decision::Allowed {
+            actor: s1.clone(),
+            restored: None
+        }
     );
     assert_eq!(r.door.running(), std::slice::from_ref(&s1));
     assert_eq!(state(&r, &other), ActorState::Suspended);
@@ -3113,9 +3142,12 @@ async fn room_is_made_only_once_the_driver_has_led_for_the_answer_limit() {
     assert_eq!(state(&r, &one), ActorState::Suspended);
 }
 
+/// Design section 7: a session that crashed before its first save has no
+/// durable snapshot to go back to, and is not reverted: it is refused with
+/// a fixed sentence, gives back its place, and its caller ends it.
 #[tokio::test]
-async fn a_crashed_session_is_refused_with_a_fixed_sentence_gives_back_its_place_and_can_be_ended()
-{
+async fn a_crashed_session_with_no_save_is_refused_with_a_fixed_sentence_gives_back_its_place_and_can_be_ended()
+ {
     let r = settled_rig(quick(|f| {
         f.settings.suspend_after = every("1h");
         f.settings.at_once = 1;
@@ -3147,7 +3179,7 @@ async fn a_crashed_session_is_refused_with_a_fixed_sentence_gives_back_its_place
 }
 
 #[tokio::test]
-async fn a_crashed_session_found_by_its_first_request_is_refused() {
+async fn a_crashed_session_with_no_save_found_by_its_first_request_is_refused() {
     let r = settled_rig(notes()).await;
     let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
     r.door.logged(&line(&id, 200));
@@ -3271,3 +3303,5 @@ async fn a_list_read_before_a_session_opened_keeps_when_its_last_answer_ended() 
         "early's answer ended first: it is the quietest"
     );
 }
+
+mod faults;

@@ -25,7 +25,7 @@
 //! | `config.core.v3.Metadata` | `filter_metadata` 1 |
 //! | `CheckResponse` | `status` 1, `denied_response` 2, `ok_response` 3 |
 //! | `DeniedHttpResponse` | `status` 1, `headers` 2, `body` 3 |
-//! | `OkHttpResponse` | `headers` 2 |
+//! | `OkHttpResponse` | `headers` 2, `response_headers_to_add` 6 |
 //! | `config.core.v3.HeaderValueOption` | `header` 1, `append_action` 3 |
 //! | `config.core.v3.HeaderValue` | `key` 1, `value` 2 |
 //! | `type.v3.HttpStatus` | `code` 1 |
@@ -36,7 +36,7 @@
 //! | `data.accesslog.v3.HTTPAccessLogEntry` | `common_properties` 1, `request` 3, `response` 4 |
 //! | `data.accesslog.v3.AccessLogCommon` | `route_name` 19 |
 //! | `data.accesslog.v3.HTTPRequestProperties` | `path` 5, `request_id` 9, `request_headers` 13 |
-//! | `data.accesslog.v3.HTTPResponseProperties` | `response_code` 1 (`UInt32Value`) |
+//! | `data.accesslog.v3.HTTPResponseProperties` | `response_code` 1 (`UInt32Value`), `response_body_bytes` 3 |
 //! | `grpc.health.v1.HealthCheckRequest` | `service` 1 |
 //! | `grpc.health.v1.HealthCheckResponse` | `status` 1 |
 
@@ -131,6 +131,10 @@ pub struct OkHttpResponse {
     /// through and refuses an answer that sets another.
     #[prost(message, repeated, tag = "2")]
     pub headers: Vec<HeaderValueOption>,
+    /// The response headers to add to the agent's answer:
+    /// `Tenir-Session-Restored` after a revert, and nothing else.
+    #[prost(message, repeated, tag = "6")]
+    pub response_headers_to_add: Vec<HeaderValueOption>,
 }
 
 /// `envoy.config.core.v3.HeaderValueOption`.
@@ -251,7 +255,18 @@ pub struct HttpResponseProperties {
     /// A `google.protobuf.UInt32Value`.
     #[prost(message, optional, tag = "1")]
     pub response_code: Option<u32>,
+    /// The bytes of the answer's body sent to the caller: how the driver
+    /// tells Agent Substrate's router's `503 … connection termination`
+    /// ([`CONNECTION_TERMINATION`]) from another 503, since the access log
+    /// carries no body.
+    #[prost(uint64, tag = "3")]
+    pub response_body_bytes: u64,
 }
+
+/// The body of the answer Agent Substrate's router, an Envoy, gives a
+/// request whose actor's process is gone, or that a suspend cut (C4, C5:
+/// the caller read it at the door). The door passes it on as it is.
+pub const CONNECTION_TERMINATION: &str = "upstream connect error or disconnect/reset before headers. reset reason: connection termination";
 
 /// `envoy.service.accesslog.v3.StreamAccessLogsResponse`: empty.
 #[derive(Clone, PartialEq, prost::Message)]
