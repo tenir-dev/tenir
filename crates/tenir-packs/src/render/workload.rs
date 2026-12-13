@@ -583,7 +583,7 @@ pub fn version_name(image: &tenir_record::values::ImageRef) -> Result<Name, Stri
 /// it gets one here, with its quota.
 ///
 /// Each agent's file is rendered from its placement entry and the charter
-/// alone, never from the workload's file in the record (design 19.13): an
+/// alone, never from the workload's file in the record: an
 /// owner's change waits in the record until Tenir places the agent again.
 fn placed_agents(
     cluster: &Name,
@@ -606,7 +606,7 @@ fn placed_agents(
         ));
         return found;
     };
-    // The door's namespace is fixed (`door::NAMESPACE`, design 19.6): the
+    // The door's namespace is fixed (`door::NAMESPACE`): the
     // driver's network policy and the identity it admits both name it.
     let pull_secret = charter.registry().and_then(|r| r.pull_secret());
     // The keeper's own image, from the one place the door's key relay takes

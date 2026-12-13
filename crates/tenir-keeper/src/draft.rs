@@ -302,13 +302,13 @@ pub fn file(workload: &Workload) -> String {
 }
 
 /// The port Agent Substrate sends an actor's requests to, with `PORT` set
-/// to it (design 4, "How it is declared").
+/// to it.
 pub const AGENT_PORT: u16 = 80;
 
 /// The resume time the draft of an agent proposes when its owner names
 /// none: the longest the gate accepts, and the longest a cold start may
-/// take at the CPU limit before the trial refuses the image (design 4,
-/// step 4). Not measured: the trial is not built yet.
+/// take at the CPU limit before the trial refuses the image.
+/// Not measured: the trial is not built yet.
 pub const PROPOSED_RESUME: &str = "8s";
 
 /// Why an agent's draft is held, when it is: the image was not read, or,

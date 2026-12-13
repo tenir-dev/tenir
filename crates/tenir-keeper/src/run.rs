@@ -155,7 +155,7 @@ fn run_of<'a>(template: &str, name: &'a str) -> Option<&'a str> {
 /// Whether a name's end is a run's id, so that another template whose name
 /// starts with this one's, such as a scenario's, is not taken for an
 /// earlier run. The record holds the shape, which the session driver reads
-/// too (design 19.3).
+/// too.
 fn is_run_id(id: &str) -> bool {
     actor::is_run_id(id)
 }

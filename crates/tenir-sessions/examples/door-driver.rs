@@ -26,7 +26,7 @@
 //!   call (`Retry`'s default): a question for a session the server does not hold
 //!   is then refused by the server itself, 503 with `Retry-After`. Once it
 //!   holds `crash`, every actor of the stand-in Substrate is made
-//!   `CRASHED`, as a memory kill leaves one (C4), and the next list tells
+//!   `CRASHED`, as a memory kill leaves one, and the next list tells
 //!   the server. While it holds `slow-suspend`, every `SuspendActor` of the
 //!   stand-in takes 2.6 s, longer than the server waits for a suspend
 //!   (`WAIT_MOST`, 2 s) and shorter than the door's 3 s. While it holds

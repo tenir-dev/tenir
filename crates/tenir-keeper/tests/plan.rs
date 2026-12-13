@@ -1948,7 +1948,7 @@ fn settings_of<'p>(
         .unwrap_or_else(|| panic!("{component}'s settings in {:#?}", plan.settings))
 }
 
-/// Grants come last (design 19.7): on the first agent the pool's change
+/// Grants come last: on the first agent the pool's change
 /// comes before Agent Substrate's, so a decline of the pool's has granted
 /// nothing; when the last agent retires, Agent Substrate's comes first, and
 /// the pool loses its hook only after the door's removal.

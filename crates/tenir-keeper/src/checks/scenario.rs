@@ -147,8 +147,7 @@ fn hash(workload: &WorkloadRef, scenario: &Name) -> u32 {
 /// What follows the workload's name and `--` in the actor of a scenario's
 /// run, before the run's id: `s` and six hexadecimal digits. The actor is
 /// `<workload>--s<hash>-<run id>`, the workload's name whole, so that the door
-/// tells the calling workload and keeps it apart from the workload's own runs
-/// (design 19.3).
+/// tells the calling workload and keeps it apart from the workload's own runs.
 pub fn suffix(workload: &WorkloadRef, scenario: &Name) -> String {
     format!("s{:06x}", hash(workload, scenario))
 }

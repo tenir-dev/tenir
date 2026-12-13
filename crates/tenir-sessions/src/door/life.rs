@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! What the door's server knows of each session's life (design section 7):
+//! What the door's server knows of each session's life:
 //! which sessions run, which Agent Substrate reads crashed, which have a
 //! suspend or an end under way, and what the last pass listed. It lives
 //! beside the requests in flight, under the same lock ([`super::Flight`]), so
@@ -45,8 +45,8 @@ pub(super) struct Run {
     /// makes a save come sooner.
     pub since: Instant,
     /// When the server first took it to be running: its idle time counts
-    /// from no earlier (design section 7, the driver's restart: every
-    /// running session counts as having had a request just now).
+    /// from no earlier (on the driver's restart, every running session
+    /// counts as having had a request just now).
     pub seen: Instant,
     /// When the server's memory of it last changed.
     pub changed: Instant,
@@ -287,7 +287,7 @@ impl Life {
     }
 
     /// Agent Substrate reads `actor` crashed: it runs no more, and holds no
-    /// place of `atOnce` (design 6.4).
+    /// place of `atOnce`.
     pub fn crash(&mut self, actor: &str, now: Instant) {
         self.backoff.remove(actor);
         self.running.remove(actor);

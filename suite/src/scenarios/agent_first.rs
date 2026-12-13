@@ -22,13 +22,13 @@
 //! that registry under the sample's digest, and carries what the inspection
 //! read of the image: port 80, `/healthz` from its health check, `/data`
 //! from its volume. alice accepts with `tenir accept`, with no trial run (an
-//! agent's trial and its proof are later slices). Ops approve what waits for
+//! agent has no trial or proof run yet). Ops approve what waits for
 //! them. Then the keeper builds Agent Substrate, the worker pool and the
 //! door, and no AX, places the agent with its team's session driver, the
 //! placement entry and the actor template naming the staged image, and its
 //! platform checks pass. Then, from pods that call the door's address over
 //! TLS with the cluster's trust bundle and a projected token for the door's
-//! audience, as an owner's caller does (design 6.1, 6.2):
+//! audience, as an owner's caller does:
 //!
 //! - a listed caller writes a note and reads it back in one session: one
 //!   actor on Agent Substrate, read from Substrate;
@@ -37,7 +37,7 @@
 //! - an account the agent does not list gets 403, a request without a token
 //!   401, and no third actor exists;
 //! - after growth's change of the agent's callers merges, dropping caller-b
-//!   and listing stranger (register T28), the keeper places notes again
+//!   and listing stranger, the keeper places notes again
 //!   alone and goes idle once the door serves it; then caller-b gets 403,
 //!   with the driver's words for a caller the agent does not list, and
 //!   stranger an answer, each within `CHANGE_HOLDS_WITHIN` of that,
@@ -49,8 +49,8 @@
 //!   expire, however long its steps take.
 //!
 //! It also keeps what the findings register waits to see on a cluster: the
-//! template as Substrate holds it beside the one the driver sent (S22), the
-//! non-root sample's port and kept directory (A1), the driver's pods, their
+//! template as Substrate holds it beside the one the driver sent, the
+//! non-root sample's port and kept directory, the driver's pods, their
 //! certificates, its lease and its log, the door's readouts of the driver,
 //! what the cluster's network plugin does with the driver's network policy,
 //! the pull Secret (B6), and the keeper's checks of a platform with agents
@@ -121,9 +121,9 @@ const RUNS: &str = "tenir-runs-growth";
 const DOOR: &str = "tenir-door";
 const CALLERS: &str = "agent-callers";
 const SESSION: &str = "s1";
-/// The door's address, as an owner's caller names it (design 6.1).
+/// The door's address, as an owner's caller names it.
 const DOOR_URL: &str = "https://agents.tenir-door.svc";
-/// The audience of a caller's token (design 19.6).
+/// The audience of a caller's token.
 const DOOR_AUDIENCE: &str = "https://agents.tenir-door.svc";
 /// The lease the team's session drivers hold.
 const LEASE: &str = "tenir-session-driver";
@@ -532,7 +532,7 @@ struct Calls<'t> {
 
 impl Calls<'_> {
     /// A call, retried while the router answers that the session is still
-    /// resuming, as design 6.5 tells a caller of a new session to do. Each
+    /// resuming, as a caller of a new session is to do. Each
     /// try is kept. Gives the last answer and the time of all tries.
     fn make(
         &mut self,
@@ -856,7 +856,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // ONE_STATUS, each failing round kept; every check must pass.
     // How long after the keeper went idle every door pod held the routes:
     // the first round whose door/routes check passed, and the last before
-    // it that failed (review finding 2: the keeper does not wait for them).
+    // it that failed (the keeper does not wait for them).
     let asked = Instant::now();
     let mut rounds = String::new();
     let mut routes_failed_at: Option<f64> = None;
@@ -911,7 +911,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     }
     let routes_line = match (routes_held_at, routes_failed_at) {
         (Some(held), Some(failed)) => format!(
-            "the door's routes after the keeper went idle: door/routes failed at {failed:.0} s and passed at {held:.0} s (asked every 10 s, the runner's clock), so every door pod held the new routes between {failed:.0} and {held:.0} s after the keeper went idle; the keeper does not wait for them (review finding 2)"
+            "the door's routes after the keeper went idle: door/routes failed at {failed:.0} s and passed at {held:.0} s (asked every 10 s, the runner's clock), so every door pod held the new routes between {failed:.0} and {held:.0} s after the keeper went idle; the keeper does not wait for them"
         ),
         (Some(held), None) => format!(
             "the door's routes after the keeper went idle: door/routes passed at its first asking, {held:.0} s after the keeper went idle (the runner's clock)"
@@ -1094,7 +1094,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         first.seconds, second.seconds
     ));
 
-    // S22: the template as Substrate holds it, beside the one the driver sent.
+    // The template as Substrate holds it, beside the one the driver sent.
     let template = template_read_back(cluster, &api, trace, &staged).await?;
 
     // caller-b, the same session name: an actor of its own.
@@ -1203,7 +1203,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     );
     trace.say("stranger got 403 and a request without a token 401, and no third actor exists");
 
-    // S22, on the driver's next passes: the version is still usable.
+    // On the driver's next passes: the version is still usable.
     still_usable(cluster, &api, trace, &template).await?;
 
     // The door finds the leader, and what the network plugin does.
@@ -1212,7 +1212,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     driver_log(cluster, trace)?;
     pull_secret(cluster, trace, &lines)?;
 
-    // Register T28: the owner's merged change drops caller-b and lists
+    // The owner's merged change drops caller-b and lists
     // stranger. Tenir places notes again, and the change holds.
     callers_change(
         cluster,
@@ -1242,13 +1242,13 @@ const NOT_A_CALLER_OF_NOTES: &str = "pod:agent-callers/caller-b is not among the
 /// first call after that is expected to see it.
 const CHANGE_HOLDS_WITHIN: Duration = Duration::from_secs(120);
 
-/// A merged change of growth's to notes' callers takes effect (register
-/// T28): caller-b, dropped, gets 403 and stranger, listed now, an answer,
-/// each within a time measured from the merge, and caller-a, whose session
-/// is on the version the agent was placed at, still reads its note from
-/// its own actor. The change is no new version, so the keeper places notes
-/// again, in a change of the class `workload-same-version`, which the
-/// charter lets apply alone, and goes idle only once the door serves it.
+/// A merged change of growth's to notes' callers takes effect: caller-b,
+/// dropped, gets 403 and stranger, listed now, an answer, each within a time
+/// measured from the merge, and caller-a, whose session is on the version the
+/// agent was placed at, still reads its note from its own actor. The change is
+/// no new version, so the keeper places notes again, in a change of the class
+/// `workload-same-version`, which the charter lets apply alone, and goes idle
+/// only once the door serves it.
 async fn callers_change<G, C>(
     cluster: &Cluster,
     trace: &Trace,
@@ -1274,7 +1274,7 @@ where
         "growth/notes-callers",
         "notes: drop caller-b, list stranger",
         "Growth drops caller-b from notes' callers and lists stranger.",
-        "T28: alice's change of notes' callers",
+        "alice's change of notes' callers",
     )
     .await?;
     let said = keeper
@@ -1290,7 +1290,7 @@ where
         &(said.clone() + "\n"),
     );
     trace.say(format!(
-        "T28: the keeper placed notes again and went idle {idle:.0} s after the merge (the runner's clock); it says of notes: {said}"
+        "the keeper placed notes again and went idle {idle:.0} s after the merge (the runner's clock); it says of notes: {said}"
     ));
     let head = common::head_record(keeper.host.repository())?;
     let entry = head
@@ -1374,7 +1374,7 @@ where
         "after the callers' change, Substrate holds {three:?}, before {before:?}"
     );
     let line = format!(
-        "T28: after the merge of the callers' change, the keeper went idle at {idle:.0} s, caller-b got 403 at {refused:.0} s and stranger 200 at {answered:.0} s (the runner's clock, each from the merge, kubectl exec included); caller-a still reads its note; Substrate holds three actors, caller-a's and caller-b's from before and stranger's new one, since nothing ends a dropped caller's session yet"
+        "after the merge of the callers' change, the keeper went idle at {idle:.0} s, caller-b got 403 at {refused:.0} s and stranger 200 at {answered:.0} s (the runner's clock, each from the merge, kubectl exec included); caller-a still reads its note; Substrate holds three actors, caller-a's and caller-b's from before and stranger's new one, since nothing ends a dropped caller's session yet"
     );
     trace.write("keeper/callers-change-times.txt", &(line.clone() + "\n"));
     trace.say(line);
@@ -2238,15 +2238,15 @@ async fn template_read_back(
         ),
     );
     trace.say(format!(
-        "S22: Substrate holds the template {} whole (kept), and the driver's comparison with what it sent finds {}",
+        "Substrate holds the template {} whole (kept), and the driver's comparison with what it sent finds {}",
         sent.name,
         differs.as_deref().unwrap_or("no difference")
     ));
     ensure!(
         differs.is_none(),
-        "S22: Substrate holds another template than the driver sent: {differs:?}"
+        "Substrate holds another template than the driver sent: {differs:?}"
     );
-    ensure!(all.len() == 1, "S22: growth has {} templates", all.len());
+    ensure!(all.len() == 1, "Growth has {} templates", all.len());
     // The actor's own image: not only the placement's, which a template
     // that named another image would leave as it is.
     let images: Vec<&str> = held.containers.iter().map(|c| c.image.as_str()).collect();
@@ -2260,14 +2260,14 @@ async fn template_read_back(
         })
     };
     trace.say(format!(
-        "S22: the template's container runs {}, the staged image is {staged}",
+        "The template's container runs {}, the staged image is {staged}",
         images.join(", ")
     ));
     ensure!(
         images.len() == 1
             && by_digest(images[0]).is_some()
             && by_digest(images[0]) == by_digest(staged),
-        "S22: the template Substrate holds runs {images:?}, not the staged image {staged} by its digest"
+        "The template Substrate holds runs {images:?}, not the staged image {staged} by its digest"
     );
     Ok(sent.name.clone())
 }
@@ -2299,16 +2299,13 @@ async fn still_usable(
         .filter_map(|t| t.metadata.as_ref().map(|m| m.name.clone()))
         .collect();
     trace.say(format!(
-        "S22, two passes of the driver later: VersionUnusable Events {unusable:?}, templates of {TEAM} {all:?}"
+        "two passes of the driver later: VersionUnusable Events {unusable:?}, templates of {TEAM} {all:?}"
     ));
     ensure!(
         unusable.is_empty(),
-        "S22: the driver calls the version unusable: {unusable:?}"
+        "the driver calls the version unusable: {unusable:?}"
     );
-    ensure!(
-        all == [template],
-        "S22: the templates of {TEAM} are {all:?}"
-    );
+    ensure!(all == [template], "the templates of {TEAM} are {all:?}");
     Ok(())
 }
 
@@ -2579,7 +2576,7 @@ fn network_policies(
     // The driver's policy selects its pods and admits pods of tenir-door
     // alone, on 9001 (crates/tenir-packs/src/render/session_driver.rs), so
     // a pod of the driver's own namespace is admitted on neither port
-    // (design 19.6: a network policy keeps other pods off 8080).
+    // (a network policy keeps other pods off 8080).
     let inside = match probe_pod(cluster, RUNS, client) {
         Ok(pod) => {
             let line = format!(

@@ -59,7 +59,7 @@ fn platform_files_load_and_fail_as_expected() {
 }
 
 /// The record's own rule says which change of a placed agent is a new
-/// version (design 19.13, register T28): callers, the hosts it reaches and
+/// version: callers, the hosts it reaches and
 /// `atOnce` are none; each field that reaches the actor template, the
 /// image, the ready path, the limits, the kept directories and the model,
 /// is one, by its name. A mixed change names only the part that makes a

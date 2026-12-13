@@ -1,8 +1,8 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A session's life on a real Agent Substrate, when nothing goes wrong
-//! (design section 7): idle suspends, a resume with the kept files, the cap
+//! A session's life on a real Agent Substrate, when nothing goes wrong:
+//! idle suspends, a resume with the kept files, the cap
 //! on sessions, an end at the caller's request, and expiry. It runs on the
 //! platform agent-first leaves, in the same job, after it: the notes sample,
 //! placed with short settings (`suspendAfter` 45 s, `sessions.max` 3,
@@ -34,7 +34,7 @@
 //! 2. New sessions are opened until the driver refuses one: 429, with its
 //!    reason, while Agent Substrate holds exactly `sessions.max` serving
 //!    sessions of notes, and no more than `atOnce` of them run.
-//! 3. Room under `atOnce` (design 6.4 step 3): with `atOnce` 2 and three
+//! 3. Room under `atOnce`: with `atOnce` 2 and three
 //!    sessions, the second caller's second session made room by suspending life-1,
 //!    the quietest; life-1's next read makes room again, by suspending the
 //!    quietest of the second caller's, and reads its note back. Each suspend counts
@@ -47,26 +47,24 @@
 //!    once it has had no request for `expireAfter`: it is gone from Agent
 //!    Substrate between 5 s before and 30 s after `expireAfter` from the
 //!    answer to its last request, by the scenario's clock.
-//! 6. A change of the leading session driver (design 19.9, register S47 a
-//!    and b): the second caller ends its sessions, caller-a writes a note
-//!    in a new session, and the pod that holds the driver's lease is
-//!    deleted. Caller-a reads that session until the lease names another
-//!    pod, and the session's answer is the first 200 after that: a 200
-//!    before it may still come from the stopping leader, which serves
-//!    until it is signalled. Every other answer is a "try later" in full,
-//!    the door's own when no replica serves (503, `Retry-After: 2`,
-//!    `tenir-door-refusal: no-driver` and its sentence with the request's
-//!    id) or the driver's when a question reaches a replica that does not
-//!    lead (503, its `Retry-After`, none of the door's header, one of its
+//! 6. A change of the leading session driver: the second caller ends its
+//!    sessions, caller-a writes a note in a new session, and the pod that holds
+//!    the driver's lease is deleted. Caller-a reads that session until the
+//!    lease names another pod, and the session's answer is the first 200 after
+//!    that: a 200 before it may still come from the stopping leader, which
+//!    serves until it is signalled. Every other answer is a "try later" in
+//!    full, the door's own when no replica serves (503, `Retry-After: 2`,
+//!    `tenir-door-refusal: no-driver` and its sentence with the request's id)
+//!    or the driver's when a question reaches a replica that does not lead
+//!    (503, its `Retry-After`, none of the door's header, one of its
 //!    sentences), never a bare 503 and never a 404; each read waits the
-//!    `Retry-After` it was given. The session answers with its note
-//!    within 30 s of the delete, whatever came before: a replica that
-//!    stops hands the lease back and the other takes it at its next look,
-//!    a second or two, and the door uses it within 2 s of its first
-//!    `SERVING`; a leader that crashed would leave up to 15 s. The step
-//!    prints how many answers of each kind came, how long it took, and the
-//!    lease's holder before and after. It is the first change of the
-//!    leading driver on a real Agent Substrate.
+//!    `Retry-After` it was given. The session answers with its note within 30 s
+//!    of the delete, whatever came before: a replica that stops hands the lease
+//!    back and the other takes it at its next look, a second or two, and the
+//!    door uses it within 2 s of its first `SERVING`; a leader that crashed
+//!    would leave up to 15 s. The step prints how many answers of each kind
+//!    came, how long it took, and the lease's holder before and after. It is
+//!    the first change of the leading driver on a real Agent Substrate.
 //!
 //! What it adds to the job: about 4 minutes, mostly waiting: up to
 //! `suspendAfter` and a margin for the idle suspend, and `expireAfter` for
@@ -76,7 +74,7 @@
 //!
 //! A call that the driver answers 503 with `Retry-After` (a place being
 //! made, a suspend under way) is tried again after the wait it asks, five
-//! times at most, as design 6.5 tells a caller to.
+//! times at most, as a caller is to.
 
 use std::time::{Duration, Instant};
 
@@ -704,7 +702,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         again.name, again.uid
     ));
 
-    // 5. Expiry: idle is no request (design section 7), so the new life-1
+    // 5. Expiry: idle is no request, so the new life-1
     // goes about expireAfter after its last request, suspended first.
     let early = Duration::from_secs(5);
     let late = Duration::from_secs(30);
@@ -758,7 +756,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
 /// driver's pod is deleted: a stop hands the lease back and the other
 /// replica takes it within a second or two, a crash leaves up to the
 /// lease's 15 s, and the door uses a new leader within 2 s of its first
-/// `SERVING` (design 19.9); the rest is the caller's own waits and
+/// `SERVING`; the rest is the caller's own waits and
 /// `kubectl exec`.
 const LEADER_CHANGE_WITHIN: Duration = Duration::from_secs(30);
 
@@ -1018,7 +1016,7 @@ mod tests {
 
     const ID: &str = "0f8e9c1a-2b3d-4e5f-8a9b-0c1d2e3f4a5b";
 
-    /// Review of #317, finding 2: the step takes the door's and the
+    /// The step takes the door's and the
     /// driver's "try later" in full and nothing else.
     #[test]
     fn only_a_try_later_in_full_passes_while_the_leader_changes() {

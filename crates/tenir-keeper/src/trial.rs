@@ -207,8 +207,8 @@ pub fn trial_name(declaration: &Declaration) -> String {
 
 /// What follows the workload's name and `--` in the actor of a trial's run,
 /// before the run's id: `t` and the declaration's pull request's number. The
-/// actor is `<workload>--t<number>-<run id>`, the workload's name whole
-/// (design 19.3); the trial's own name, which is cut, names its gateway and
+/// actor is `<workload>--t<number>-<run id>`, the workload's name whole;
+/// the trial's own name, which is cut, names its gateway and
 /// workspace and no actor.
 pub fn actor_suffix(declaration: &Declaration) -> String {
     format!("t{}", declaration.change.number)

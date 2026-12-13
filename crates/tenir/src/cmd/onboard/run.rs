@@ -22,7 +22,7 @@ pub enum Outcome {
     Waits(String),
 }
 
-/// What runs each step. Each slice of onboarding adds its steps here.
+/// What runs each step. Each part of onboarding adds its steps here.
 pub trait Steps {
     async fn run(&mut self, step: &Step, state: &mut State) -> anyhow::Result<Outcome>;
 }

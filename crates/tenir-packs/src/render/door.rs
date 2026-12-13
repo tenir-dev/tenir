@@ -8,12 +8,11 @@
 //! laid out as a ConfigMap that the pod mounts at `/etc/door`. Listeners,
 //! clusters and routes are file-based resources with a watched directory, so
 //! that a new agent reloads them without a restart, and a stream open across
-//! the reload keeps flowing (cluster check C2). The files are what check C2
-//! ran on a cluster, with the stub that played the session driver replaced by
-//! each team's driver, and the fixes of the reviews of 2026-12-08 and of
-//! pull request 245.
+//! the reload keeps flowing, as a check on a real cluster showed. The files are
+//! what that check ran, with the stub that played the session driver replaced
+//! by each team's driver, and the fixes made since.
 //!
-//! What a request meets, in order (design 6 and 19.5):
+//! What a request meets, in order:
 //!
 //! 1. The door is the edge. Before a route is chosen, every header a caller
 //!    sent that begins with `ate-`, `x-envoy-` or `tenir-door-` is dropped
@@ -43,7 +42,7 @@
 //!    nor the agent gets a caller's `authorization` or `proxy-authorization`
 //!    ([`KEPT_FROM_UPSTREAM`]).
 //!
-//! No cookie passes the door, in either direction (design 19.5). Every
+//! No cookie passes the door, in either direction. Every
 //! team's agents are served from one host, [`HOST`], so a cookie that one
 //! team's agent or driver set would go, from a caller's cookie jar, to every
 //! other team's agent there. A caller's `cookie` goes before a route is
@@ -56,10 +55,10 @@
 //! What else a driver may set on the response is not held by the door: this
 //! Envoy's external authorisation, over gRPC, checks only that the response
 //! headers a driver sets are valid HTTP, and has no rule on their names. A
-//! driver is meant to set `Tenir-Session-Restored` on an allowed request
-//! (design 6.4), which the door must let through, and which it drops from
-//! the agent's own answer ([`RESTORED_HEADER`]), so that only the driver
-//! can say it; and, on a refusal, the
+//! driver is meant to set `Tenir-Session-Restored` on an allowed request,
+//! which the door must let through, and which it drops from the agent's own
+//! answer ([`RESTORED_HEADER`]), so that only the driver can say it; and, on
+//! a refusal, the
 //! status and a body. It could set another response header on an answer to
 //! its own team's callers, and so spoil its own team's requests. Through the
 //! door it reaches no other team's agent or callers: no cookie passes.
@@ -71,9 +70,9 @@
 //! (<https://www.envoyproxy.io/docs/envoy/v1.39.5/api-v3/extensions/filters/http/ext_authz/v3/ext_authz.proto>).
 //! So on a request it allows, a driver can replace the `location` of a
 //! redirect that the agent itself answers, and the door cannot tell the
-//! filter to stop it (design 19.5).
+//! filter to stop it.
 //!
-//! The door does not police an agent's redirects (design 19.5). A
+//! The door does not police an agent's redirects. A
 //! `location` that an agent sets on its answer reaches the caller as it was
 //! set, and may name any host. A caller that follows it to another host and
 //! sends its token there again hands that host a token the door accepts for
@@ -89,7 +88,7 @@
 //! 1.39.5: a driver's 307 reaches the caller as a 403 without `location`,
 //! and an agent's 302 with it.
 //!
-//! The door finds the replica of a team's driver that leads (design 19.9).
+//! The door finds the replica of a team's driver that leads.
 //! The team's Service is headless, and the door's cluster for the driver
 //! holds every ready replica and asks each, every second, by gRPC's health
 //! protocol, whether it leads ([`tenir_record::agent::DRIVER_HEALTH_SERVICE`]).
@@ -106,13 +105,13 @@
 //! [`DRIVER_PORT`], gRPC over TLS with a certificate of the `servicedns`
 //! signer. The API server's signing keys, which Envoy cannot fetch itself
 //! because it sends no token of its own, come from the key relay beside Envoy
-//! in the door's own pod ([`KEY_RELAY`]), never from a team's driver
-//! (design 19.4). The keeper asks the door's status listener
+//! in the door's own pod ([`KEY_RELAY`]), never from a team's driver.
+//! The keeper asks the door's status listener
 //! ([`STATUS_PORT`]) which routes Envoy holds and whether each issuer's keys
-//! can be fetched (design 19.6).
+//! can be fetched.
 //!
-//! The door bounds what one caller and one team can take from the others
-//! (design 19.5), and CI's job `door` shows each bound on Envoy 1.39.5:
+//! The door bounds what one caller and one team can take from the others,
+//! and CI's job `door` shows each bound on Envoy 1.39.5:
 //!
 //! - Each team's requests reach the router on a budget of the team's own
 //!   ([`team_budget`], `team_router_cluster`): a team whose agent answers
@@ -199,7 +198,7 @@ pub const ACCOUNT: &str = "door";
 pub const DEPLOYMENT: &str = "door";
 /// A team's session driver: the Service in the team's runs namespace.
 pub const DRIVER_SERVICE: &str = "session-driver";
-/// The one port of a driver (design 19.6): gRPC over TLS, for Envoy's
+/// The one port of a driver: gRPC over TLS, for Envoy's
 /// external authorisation and its access log service, and nothing else.
 pub const DRIVER_PORT: u16 = 9001;
 /// How long the door waits for a driver's answer before it refuses the
@@ -209,7 +208,7 @@ pub const DRIVER_PORT: u16 = 9001;
 /// retry finds the actor made.
 pub const DRIVER_ANSWER_TIMEOUT: &str = "3s";
 /// How often the door asks each replica of a team's driver whether it leads,
-/// and how long it waits for the answer (design 19.9).
+/// and how long it waits for the answer.
 ///
 /// Envoy sends the next check one interval after the answer to the last one
 /// arrived, or after its timeout ran out (CI's job `door`, case "a leader
@@ -225,8 +224,8 @@ pub const DRIVER_ANSWER_TIMEOUT: &str = "3s";
 /// thread then tells its workers, and a question already on its way still
 /// arrives. The job measures that tail, and allows it 100 ms past the 2 s.
 /// A question that arrives after the replica stopped acting is refused by
-/// the driver itself, with 503 and `Retry-After` (design 19.9: it "refuses
-/// every question once it is not acting"). So the cost of the tail is a
+/// the driver itself, with 503 and `Retry-After`: it refuses
+/// every question once it is not acting. So the cost of the tail is a
 /// refused request at the edge of a lost lease, never two replicas acting.
 ///
 /// A new leader is used as soon as the door has its first `SERVING`, at
@@ -235,7 +234,7 @@ pub const DRIVER_HEALTH_INTERVAL: &str = "1s";
 pub const DRIVER_HEALTH_TIMEOUT: &str = "0.5s";
 /// How often the door pings each connection to a driver's replica, by
 /// HTTP/2's PING, and how long it waits for the answer before it closes the
-/// connection (design 19.9). A replica whose node is gone answers nothing,
+/// connection. A replica whose node is gone answers nothing,
 /// and nothing else ends the streams the door holds on it, the access log's
 /// above all, until TCP gives up, which takes about 15 minutes. Envoy pings
 /// an interval after the last answer, plus up to 15 % of jitter (its
@@ -294,7 +293,7 @@ pub const REFUSAL_HEADER: &str = "tenir-door-refusal";
 /// full.
 pub const REFUSAL_TEAM_FULL: &str = "team-full";
 /// [`REFUSAL_HEADER`]'s value when the door could not get the answer of the
-/// route's team's session driver (S47 a): no replica serves, the driver did
+/// route's team's session driver: no replica serves, the driver did
 /// not answer within [`DRIVER_ANSWER_TIMEOUT`], or it could not be reached.
 /// A driver's own answers never carry it, nor the router's, nor an agent's.
 pub const REFUSAL_NO_DRIVER: &str = "no-driver";
@@ -302,7 +301,7 @@ pub const REFUSAL_NO_DRIVER: &str = "no-driver";
 /// seconds: the driver's own for a passing condition
 /// (`tenir_sessions::door::RETRY_AFTER_SECONDS`, which a test of that
 /// crate holds equal), the time a handover of the lease leaves no replica
-/// serving (design 19.9). A leader that crashed leaves up to 15 s; a slow
+/// serving. A leader that crashed leaves up to 15 s; a slow
 /// open goes on, and the retry finds it made.
 pub const DRIVER_RETRY_AFTER_SECONDS: u32 = 2;
 /// The sentence of the door's 503 when the driver did not answer, before
@@ -440,17 +439,17 @@ pub const ROUTE_CONTEXT: &str = "route";
 /// router or the agent.
 pub const TOKEN_QUERY: &str = "access_token";
 /// The request headers the driver never gets: a caller's credentials. The
-/// door hands the driver the claims it verified instead (design 19.5).
+/// door hands the driver the claims it verified instead.
 pub const KEPT_FROM_DRIVER: &[&str] = &["authorization", "proxy-authorization", "cookie"];
 /// The request headers that neither the router nor the agent gets: a
 /// caller's credentials for the door, and its cookies, which the door drops
 /// before a route is chosen as well ([`COOKIE`]).
 pub const KEPT_FROM_UPSTREAM: &[&str] = &["authorization", "proxy-authorization", "cookie"];
 /// A caller's cookies, which the door drops before a route is chosen, so
-/// that neither a driver nor an agent sees them (design 19.5).
+/// that neither a driver nor an agent sees them.
 pub const COOKIE: &str = "cookie";
 /// The answer's cookies, which the door drops from every answer, an agent's,
-/// a driver's and its own (design 19.5).
+/// a driver's and its own.
 pub const SET_COOKIE: &str = "set-cookie";
 /// What a caller may write of its own address, and of the door's host and
 /// port as it reached them, which the door drops before a route is chosen.
@@ -480,20 +479,19 @@ pub const DOOR_PREFIX: &str = "tenir-door-";
 /// is an Envoy too, and its `x-envoy-upstream-service-time` would tell a
 /// caller how long the actor took, and so whether it was resumed. `server:
 /// envoy` stays: it names the door's software and no version, which every
-/// caller of the door knows from design 19.6 already.
+/// caller of the door knows already.
 pub const ENVOY_PREFIX: &str = "x-envoy-";
 /// The namespace of a route's own metadata, `{team, route}`: the team whose
 /// driver gets the route's access log, and `serving` or `candidate`. It is
 /// configuration, which no request and no driver can change.
 pub const ROUTE_METADATA: &str = "tenir.door";
-/// The path segment of the candidate route, `/<team>/<agent>/_candidate/<version>/`
-/// (design 6.7, 19.10).
+/// The path segment of the candidate route, `/<team>/<agent>/_candidate/<version>/`.
 pub const CANDIDATE: &str = "_candidate";
 /// Paths `/<team>/<agent>/_tenir` and under it (and a candidate's) are the
-/// driver's own calls, never passed on to the agent (design 19.5).
+/// driver's own calls, never passed on to the agent.
 pub const RESERVED: &str = "_tenir";
 
-/// The key relay (design 19.4): the command `tenir key-relay`, Tenir's
+/// The key relay: the command `tenir key-relay`, Tenir's
 /// image beside Envoy in the door's own pod, which does this and nothing
 /// else:
 ///
@@ -520,8 +518,8 @@ pub const RESERVED: &str = "_tenir";
 /// The door's Deployment runs `tenir` with these arguments, then `--issuer`
 /// and the API server's issuer ([`key_relay_args`]).
 ///
-/// **These arguments are a contract with every later release** (design
-/// 19.4). On a Tenir release the relay's container gets the new image before
+/// **These arguments are a contract with every later release**.
+/// On a Tenir release the relay's container gets the new image before
 /// the door's files are rendered again, so the new command meets the
 /// arguments this release wrote. A flag of the command, once released, is
 /// never removed, never made stricter, and never changes its default. A
@@ -567,7 +565,7 @@ pub const KEY_RELAY_MAX_BYTES: u32 = 64 * 1024;
 pub const READY_PORT: u16 = 8081;
 pub const READY_PATH: &str = "/ready";
 
-/// The door's status listener, for the keeper alone (design 19.6): the
+/// The door's status listener, for the keeper alone: the
 /// Service [`STATUS_SERVICE`], which the network policy admits from the
 /// keeper's namespace and nobody else. It serves its own routes, in the
 /// routes file, and nothing else:
@@ -646,7 +644,7 @@ pub const ROUTES_VERSION_KEY: &str = "routes-version";
 /// loopback address, for the pod's stop alone ([`STOP_PORT`]).
 pub const ADMIN_SOCKET: &str = "/run/door/admin/admin.sock";
 
-/// The door's stop listener (S47 c), on the pod's loopback address alone:
+/// The door's stop listener, on the pod's loopback address alone:
 /// what the `envoy` container's pre-stop ([`stop_command`]) asks Envoy, and
 /// nothing else. `POST` [`STOP_DRAIN_PATH`] starts Envoy's graceful drain of
 /// the agents' listener (the admin interface's
@@ -665,11 +663,11 @@ const ACTIVE_ADMIN_PATH: &str = "/stats?filter=http.door.downstream_rq_active";
 /// writes it, `<readout>: <count>`.
 pub const ACTIVE_READOUT: &str = "http.door.downstream_rq_active";
 /// How long a stopping door pod waits at least, after its drain began,
-/// before Envoy gets SIGTERM (S47 c): the time the Service's endpoints and
+/// before Envoy gets SIGTERM: the time the Service's endpoints and
 /// every node's proxy take to stop sending it new connections, as the
 /// 10-second sleep before it did.
 pub const STOP_LEAST_SECONDS: u64 = 10;
-/// How long a stopping door pod waits at most (S47 c): the least wait, the
+/// How long a stopping door pod waits at most: the least wait, the
 /// longest answer time an agent may have
 /// ([`tenir_record::agent::ANSWER_LIMIT_SECONDS`], 5 minutes) and 5 seconds
 /// for the answer to be sent. A request that reached the pod within the
@@ -690,7 +688,7 @@ const _: () = assert!(
         && STOP_MOST_SECONDS + 2 < STOP_GRACE_SECONDS
 );
 
-/// The `envoy` container's pre-stop (S47 c), a command the kubelet runs in
+/// The `envoy` container's pre-stop, a command the kubelet runs in
 /// that container when the pod is deleted, before Envoy gets SIGTERM: Envoy
 /// has no drain of its own on SIGTERM, and exits at once with every request
 /// in flight. The image is Ubuntu's, with `bash` and no HTTP client, so the
@@ -713,7 +711,7 @@ const _: () = assert!(
 /// When the drain cannot be started, because the stop listener refuses the
 /// connection, answers anything but 200, or takes the connection and never
 /// answers (an older listeners file, after a roll back, or one Envoy
-/// refused), it does what the pod did before S47 c: it waits
+/// refused), it does what the pod did before the drain: it waits
 /// [`STOP_LEAST_SECONDS`] and ends, with no drain. Each read of the stop
 /// listener waits [`STOP_ASK_SECONDS`] at most, and none goes past
 /// [`STOP_MOST_SECONDS`], so the command ends within
@@ -781,8 +779,8 @@ pub const ACTOR_TOKEN_SECONDS: u32 = tenir_record::actor::ACTOR_TOKEN_SECONDS;
 
 /// The shape of a name ([`Name`]) and of an actor's name, as a regular
 /// expression, without its length: a bounded repetition such as `{0,61}`
-/// makes RE2's program larger than Envoy allows (cluster check of the job
-/// `door`), and the driver, which knows the versions, and the router, which
+/// makes RE2's program larger than Envoy allows (as CI's job `door`
+/// showed), and the driver, which knows the versions, and the router, which
 /// knows the actors, refuse a name that is too long.
 const NAME_PATTERN: &str = "[a-z0-9]([a-z0-9-]*[a-z0-9])?";
 /// The largest RE2 program Envoy accepts in the door's regular expressions.
@@ -888,7 +886,7 @@ pub struct Agent {
 }
 
 /// The placed agents of the platform, by team and name, as their placement
-/// entries hold them (design 19.13). A route is rendered from the entry and
+/// entries hold them. A route is rendered from the entry and
 /// never from the workload's file as it stands, so an owner's change to an
 /// agent's callers or answer time reaches the door when Tenir places the
 /// agent again, as the rest of the agent does.
@@ -1068,7 +1066,7 @@ pub fn config(agents: &[Agent], substrate: &str, issuer: &str) -> Config {
 /// Substrate's own form: the egress gateway puts a token for the calling
 /// actor in place of the placeholder in `Authorization`. It names the door's
 /// short name and its full name, because the actor's name resolution asks
-/// for both and the actor calls the short one (cluster check C3).
+/// for both and the actor calls the short one, as seen on a cluster.
 pub fn egress_rule() -> Value {
     json!({
         "https": {
@@ -1184,7 +1182,7 @@ fn bootstrap() -> Value {
 }
 
 /// The door's bound on connections, and how it sheds before the kubelet
-/// kills it (design 19.5), in Envoy's overload manager
+/// kills it, in Envoy's overload manager
 /// (<https://www.envoyproxy.io/docs/envoy/v1.39.5/configuration/operations/overload_manager/overload_manager>):
 ///
 /// - **Connections.** The monitor `global_downstream_max_connections` refuses
@@ -1589,7 +1587,7 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
 /// a team's driver (the authorisation filter's reply, response flag `UAEX`)
 /// with a status from 300 to 399 becomes a 403, marked with
 /// [`DRIVER_REDIRECT_MARK`] so that [`drop_location_filter`] removes its
-/// `location`. A driver has no use for a redirect (design 19.5). An agent's
+/// `location`. A driver has no use for a redirect. An agent's
 /// answer comes from upstream and is no local reply: its redirect reaches
 /// the caller as the agent sent it. A driver that cannot be asked gets its
 /// caller a 503 with the same flag, which no 3xx filter matches.
@@ -1618,7 +1616,7 @@ fn driver_redirect_to_refusal() -> Value {
 }
 
 /// The door's own answer when it could not get the route's team's driver's
-/// answer (S47 a): no replica serves, the driver took longer than
+/// answer: no replica serves, the driver took longer than
 /// [`DRIVER_ANSWER_TIMEOUT`], or it could not be reached. The authorisation
 /// filter answers each of them alike, with its `status_on_error` (503), the
 /// flag `UAEX` and the details `ext_authz_error`, and no body or header of
@@ -1778,7 +1776,7 @@ fn answer_mutation_unless(name: &str, mutations: Value, skip: Value) -> Value {
 }
 
 /// The filter that marks, with [`FOREIGN_MARK`], every answer but the door's
-/// own refusals, for a full budget and without the driver (S47 a). It comes
+/// own refusals, for a full budget and without the driver. It comes
 /// after the drivers' filters, so it sees an answer before they add the
 /// driver's headers to it, and what it sees with [`REFUSAL_HEADER`] at
 /// [`REFUSAL_TEAM_FULL`] or [`REFUSAL_NO_DRIVER`] is the door's own refusal
@@ -2011,8 +2009,7 @@ fn tls_cluster(name: &str, host: &str, port: u16, client: bool, http2: bool) -> 
 }
 
 /// The cluster of a team's session driver, which holds every replica and
-/// sends the door's questions and access log to the one that leads
-/// (design 19.9).
+/// sends the door's questions and access log to the one that leads.
 ///
 /// - The team's Service is headless, so Envoy's DNS cluster extension,
 ///   with each address an endpoint of its own (`STRICT_DNS`'s way), makes
@@ -2111,7 +2108,7 @@ fn version_cluster(version: &str) -> String {
 
 /// A team's budget towards Agent Substrate's router: how many of the team's
 /// requests may be in flight there at once, and, as many again, how many may
-/// wait for their connection to the router to be made (design 19.5).
+/// wait for their connection to the router to be made.
 ///
 /// One running session of an agent can usefully have
 /// [`REQUESTS_PER_SESSION`] (8) requests in flight; at most `atOnce` of its
@@ -2152,7 +2149,7 @@ fn router_cluster(team: &Name) -> String {
 /// A team's own cluster towards Agent Substrate's router: the router's one
 /// address, over mTLS with the door's pod certificate, as every team's
 /// cluster, so that the router admits the door as it did before, by the
-/// door's SPIFFE identity (design 19.6). What differs is the budget: each
+/// door's SPIFFE identity. What differs is the budget: each
 /// team's requests count against its own thresholds, and a team whose agent
 /// answers slowly fills its own and no other's.
 ///
@@ -2330,7 +2327,7 @@ fn clusters(budgets: &BTreeMap<&Name, u32>, substrate: &str, version: &str) -> V
     ];
     // A team's session driver answers the door's questions and receives its
     // access log, on its one port, with the door's certificate: at the
-    // replica that leads, which the door finds itself (design 19.9). Each
+    // replica that leads, which the door finds itself. Each
     // team's requests go to Agent Substrate's router on a budget of the
     // team's own.
     for (team, budget) in budgets {
@@ -3247,7 +3244,7 @@ mod tests {
                 DEFAULT_ISSUER
             ]
         );
-        // The arguments say what the constants and design 19.4 say.
+        // The arguments say what the constants say.
         let arg = |flag: &str| {
             let at = KEY_RELAY.iter().position(|a| *a == flag).unwrap();
             KEY_RELAY[at + 1]

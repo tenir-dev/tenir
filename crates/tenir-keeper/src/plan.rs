@@ -32,11 +32,11 @@ const TRY_AGAIN: &str = "tryAgain";
 /// has an agent: long enough for the session drivers to see the worker drain
 /// and suspend its sessions. A driver waits up to 2 minutes for a session's
 /// request in flight to end before it suspends the session
-/// (`tenir_sessions::door::DRAIN_WAIT`, design section 7), sees the drain
-/// within its sweep of a second, and a synchronous suspend took 0.5 to
-/// 1.6 s (cluster check C6b): 150 s leaves 28 s for the suspends of every
-/// session on the worker after the longest wait, four at once
-/// (`tenir_sessions::door::DRAIN_AT_ONCE`, whose docs give the worst case).
+/// (`tenir_sessions::door::DRAIN_WAIT`), sees the drain within its sweep of
+/// a second, and a synchronous suspend took 0.5 to 1.6 s on a cluster:
+/// 150 s leaves 30 s for the suspends of every session on the worker after
+/// the longest wait, four at once (`tenir_sessions::door::DRAIN_AT_ONCE`,
+/// whose docs give the worst case).
 const DRAIN_SECONDS: u32 = 150;
 
 /// The door's identity for Agent Substrate's router: the account `door` in
@@ -135,7 +135,7 @@ pub struct Settings {
     pub pauses: bool,
     /// Whether the change waits for the plan's removals: the pool loses its
     /// drain hook only once the router has dropped the door and the door
-    /// has gone (design 19.7).
+    /// has gone.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub after_removals: bool,
 }
@@ -243,8 +243,8 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     let Some(charter) = record.charters.get(cluster) else {
         return Plan::default();
     };
-    // The platform is planned for what is placed, not for what waits
-    // (design 19.13). While an agent is placed, its team's atespace, the
+    // The platform is planned for what is placed, not for what waits.
+    // While an agent is placed, its team's atespace, the
     // door and its share of the worker pool stay, whether the agent is
     // still accepted, whether the charter still allows agents, and whatever
     // its workload file now asks: the pool counts the larger of the entry's
@@ -290,7 +290,7 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         // would change none of its settings: its router would still list
         // the door when the door's removal comes. A settings change takes
         // the door off the router's list first, as when the last agent
-        // retires beside tasks (design 19.7): the router drops the door,
+        // retires beside tasks: the router drops the door,
         // then the door goes, then the worker pool and Agent Substrate.
         // When that change cannot be planned, the door's removal waits, and
         // the plan says why.
@@ -652,8 +652,8 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             mirror::copies(packs, &target, registry)
         })
         .unwrap_or_default();
-    // Settings come before what is installed on them, and grants come last
-    // (design 19.7): the worker pool's change first, then Agent
+    // Settings come before what is installed on them, and grants come last:
+    // the worker pool's change first, then Agent
     // Substrate's, then the install that needs them, so that ops who decline
     // the pool's change have granted nothing yet. The pool's change that
     // takes its drain hook off waits for the plan's removals instead: the
@@ -1228,7 +1228,7 @@ fn agent_teams(record: &Snapshot) -> BTreeSet<String> {
 
 /// The larger of a placed agent's allocation and its file's, field by
 /// field: the pool is planned for the sessions the placed file allows and
-/// for those a new version would bring (design 19.13). Taken field by
+/// for those a new version would bring. Taken field by
 /// field, it can plan more room than either version needs, such as the
 /// one's sessions at the other's CPU, and never less.
 fn larger(placed: &WorkloadAllocation, file: Option<&WorkloadAllocation>) -> WorkloadAllocation {
