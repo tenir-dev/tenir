@@ -226,7 +226,10 @@ impl Run {
 /// after the worker began to go at the latest, which cuts a request still
 /// in flight; a request that comes meanwhile waits for that suspend, as for
 /// any, and the next one resumes the session on another worker with its
-/// kept files. A session that crashed (its sandbox or its worker gone
+/// kept files. After a change of the leading session driver, a draining
+/// worker's sessions are suspended only once the new leader has led for the
+/// agent's `answerWithin` and 5 seconds, or at their 2 minutes if that
+/// comes first, still before the worker stops. A session that crashed (its sandbox or its worker gone
 /// without warning, or a failed resume) gets one error and is then
 /// restored to its last durable save: its answers
 /// carry `Tenir-Session-Restored` with a time no later than that save, in

@@ -19,9 +19,23 @@
 //!    second worker pod must be ready besides the one the session will run
 //!    on: without one, the session has nowhere to go, and the scenario says
 //!    so and fails (it would take a pool of two workers or more).
-//! 1. Caller-a writes a note in session `fault-1`; Agent Substrate lists
+//! 1. The leading driver has settled. A driver that starts to lead takes a
+//!    session with no request in flight as free only once it has led for
+//!    the agent's answer limit (`answerWithin`, 1 minute for notes) and
+//!    5 s, since a request the other replica let in may still be in flight;
+//!    before that, a draining worker's session waits for that moment or for
+//!    its deadline. agent-sessions ends by deleting the leading driver's
+//!    pod, so the scenario reads the lease (its holder and `acquireTime`),
+//!    prints when that replica settles, and waits for it, with 3 s for the
+//!    clocks. Run 49133364087 did not wait: the new leader took the lease
+//!    at 17:02:18.9, the worker pod was deleted at 17:02:27.3, the driver
+//!    saw it draining at 17:02:28.2 (`suspended within 118757 ms`), and the
+//!    session still read `RUNNING` 30 s later, as the driver's rules say:
+//!    it would have been suspended at its settle, 17:03:23.9, before its
+//!    deadline and the worker's `SIGTERM` (step 4 shows that case).
+//! 2. Caller-a writes a note in session `fault-1`; Agent Substrate lists
 //!    the session `RUNNING` on a worker pod, which the scenario prints.
-//! 2. That worker pod is deleted, with its grace period (the pool's
+//!    That worker pod is deleted, with its grace period (the pool's
 //!    `preStop` hook holds `SIGTERM` back). The session reads `SUSPENDED`
 //!    in Agent Substrate within 30 s of the deletion and before
 //!    `suspendAfter` has passed since the write, so no idle suspend could
@@ -38,8 +52,18 @@
 //!    Agent Substrate lists the session on another worker pod than the one
 //!    deleted. Expected within the resume time of the agent's CPU limit
 //!    (C1: 8.4 s at 250m on a runner), with up to five tries.
+//! 4. The same under a leader that has not settled. Caller-a ends
+//!    `fault-1`, the leading driver's pod is deleted, and once the lease
+//!    names the other replica caller-a writes a note in `fault-3` and its
+//!    worker pod is deleted. The session reads `SUSPENDED` when that replica
+//!    settles or at its deadline, 2 minutes after the deletion, whichever
+//!    comes first (3 s either side for the clocks, and 12 s for the sweep
+//!    and the suspend), not before, and while the worker pod is still
+//!    there; the driver's log says `Draining` and no other suspend; caller-a
+//!    reads its note from another worker, then ends `fault-3`. It adds
+//!    about a minute and a half.
 //!
-//! 4. A dead process, recorded and judged by nothing. Caller-a ends
+//! 5. A dead process, recorded and judged by nothing. Caller-a ends
 //!    `fault-1`, writes a note in session `fault-2`, then asks its process to end: the notes
 //!    image agent-first builds has the path [`EXIT_PATH`], which ends the
 //!    process at once inside its sandbox, with no answer (the image's
@@ -58,9 +82,9 @@
 //!    the door's own reply and from an agent's answer.
 //!
 //! It prints the times: from the deletion to `SUSPENDED`, to the answer,
-//! and how long the old pod had left. It adds about a minute and a half to
-//! the job, up to `expireAfter` more when agent-sessions left every place
-//! taken.
+//! and how long the old pod had left. It adds about four minutes to the
+//! job (the wait for the leader to settle and step 4's included), up to
+//! `expireAfter` more when agent-sessions left every place taken.
 
 use std::time::{Duration, Instant};
 
@@ -68,8 +92,11 @@ use anyhow::{Context, ensure};
 use tenir_record::agent::AgentFile;
 use tenir_substrate::control::{ActorExt, ate};
 
+use tenir_record::agent::ANSWER_LIMIT_SECONDS;
+use tenir_sessions::door::{DRAIN_WAIT, LOG_SLACK};
+
 use super::sessions::patiently;
-use super::{AGENT, CALLERS, Caller, Calls, RUNS, TEAM, Trace, notes_of};
+use super::{AGENT, CALLERS, Caller, Calls, LEASE, RUNS, TEAM, Trace, notes_of};
 use crate::cluster::Cluster;
 use crate::substrate::Api;
 
@@ -84,6 +111,10 @@ pub(super) const EXIT_PATH: &str = "/test/exit-now";
 /// worker. A body goes to the caller's pod inside a shell's single quotes,
 /// so it holds no quote (`Caller::call_in` refuses one).
 const NOTE: &str = "a note kept across the end of its worker";
+
+/// The note caller-a writes in `fault-3`, and reads back from another
+/// worker after a drain under a new leader.
+const NEW_LEADER_NOTE: &str = "a note kept across a drain under a new leader";
 
 /// The note caller-a writes in `fault-2` before its process ends.
 const DEAD_NOTE: &str = "a note before its process ends";
@@ -300,20 +331,149 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
 
-    // 1. A note in fault-1, on a worker.
-    let note = NOTE;
-    let (wrote, _) = patiently(
+    // 1. The leading driver has led for its settle time.
+    let (holder, acquired, settle) = leader_settles(cluster, settings)?;
+    let wait = until_wall(settle) + SETTLE_MARGIN;
+    trace.say(format!(
+        "SETTLED: the lease {LEASE} names {holder}, taken at {acquired}; with answerWithin {} s and the driver's {} s for its log, that replica takes a session with no request in flight as free from {settle}: waiting {:.1} s for it",
+        settle_of(settings).saturating_sub(LOG_SLACK).as_secs(),
+        LOG_SLACK.as_secs(),
+        wait.as_secs_f64()
+    ));
+    tokio::time::sleep(wait).await;
+
+    // 2 and 3. fault-1's worker goes, under a settled leader.
+    drain_case(
+        cluster,
+        trace,
+        &api,
         &mut calls,
-        "fault-1",
-        "caller-a writes a note in session fault-1",
         &a,
+        &base,
+        ("fault-1", NOTE),
+        None,
+        suspend_after,
+    )
+    .await?;
+
+    // 4. fault-3's worker goes, under a leader that has not settled.
+    new_leader_case(
+        cluster,
+        trace,
+        &api,
+        &mut calls,
+        &a,
+        &base,
+        settings,
+        suspend_after,
+    )
+    .await?;
+
+    // 5. A dead process, recorded.
+    dead_process(cluster, trace, &api, &mut calls, &a, &base).await?;
+    trace.say(format!(
+        "agent-fault-worker took {:.0} s",
+        began.elapsed().as_secs_f64()
+    ));
+    Ok(())
+}
+
+/// How long a driver that starts to lead waits before it takes a session
+/// with no request in flight as free, as the door's server reckons it:
+/// the agent's answer limit (its `answerWithin`, 5 minutes at most) and
+/// [`LOG_SLACK`], since a request the other replica let in may still be in
+/// flight until then.
+fn settle_of(settings: &tenir_record::agent::SessionSettings) -> Duration {
+    Duration::from_secs(match settings.answer_within.seconds() {
+        0 => ANSWER_LIMIT_SECONDS,
+        s => s.min(ANSWER_LIMIT_SECONDS),
+    }) + LOG_SLACK
+}
+
+/// The leading driver, as the lease names it: its pod, when it took the
+/// lease (the lease's `acquireTime`, which the driver writes by its clock
+/// when it takes the lease from another holder or a free one), and when it
+/// settles ([`settle_of`] after that). A lease that lapses and comes back to
+/// the same replica keeps its `acquireTime` though the replica waits again:
+/// the run's driver logs say so if it happened.
+fn leader_settles(
+    cluster: &Cluster,
+    settings: &tenir_record::agent::SessionSettings,
+) -> anyhow::Result<(String, jiff::Timestamp, jiff::Timestamp)> {
+    let read = cluster.kubectl(&[
+        "-n",
+        RUNS,
+        "get",
+        "lease",
+        LEASE,
+        "-o",
+        "jsonpath={.spec.holderIdentity} {.spec.acquireTime}",
+    ])?;
+    let mut parts = read.split_whitespace();
+    let holder = parts
+        .next()
+        .with_context(|| format!("the driver's lease {LEASE} has no holder: {read:?}"))?
+        .to_owned();
+    let acquired: jiff::Timestamp = parts
+        .next()
+        .with_context(|| format!("the driver's lease {LEASE} has no acquireTime: {read:?}"))?
+        .parse()
+        .with_context(|| format!("the driver's lease {LEASE}'s acquireTime: {read:?}"))?;
+    let settle = acquired.checked_add(jiff::SignedDuration::try_from(settle_of(settings))?)?;
+    Ok((holder, acquired, settle))
+}
+
+/// How long from now until `at`, by this machine's clock: nothing for a
+/// time past.
+fn until_wall(at: jiff::Timestamp) -> Duration {
+    let left = at.duration_since(jiff::Timestamp::now());
+    if left.is_negative() {
+        Duration::ZERO
+    } else {
+        left.unsigned_abs()
+    }
+}
+
+/// What the scenario adds to a time it reads from the cluster, for the
+/// clocks of the driver, the API server and this machine.
+const SETTLE_MARGIN: Duration = Duration::from_secs(3);
+
+/// The steps of one drain: caller-a writes `note` in session `name`, the
+/// worker pod it runs on is deleted, the session reads `SUSPENDED` while
+/// the pod is still there, by the driver's drain and no other suspend, and
+/// caller-a reads its note back from another worker.
+///
+/// `settle` is `None` under a leader that has settled: the session is
+/// suspended at the driver's next sweep, within [`SUSPENDED_WITHIN`], and
+/// before `suspendAfter` since the write. It is the time a new leader
+/// settles otherwise: the session is suspended at that time or at its
+/// deadline, [`DRAIN_WAIT`] after the deletion, whichever comes first, and
+/// not before ([`SETTLE_MARGIN`] either side, and the sweep and the suspend
+/// after it).
+#[allow(clippy::too_many_arguments)]
+async fn drain_case(
+    cluster: &Cluster,
+    trace: &Trace,
+    api: &Api,
+    calls: &mut Calls<'_>,
+    a: &Caller<'_>,
+    base: &str,
+    (name, note): (&str, &str),
+    settle: Option<jiff::Timestamp>,
+    suspend_after: Duration,
+) -> anyhow::Result<()> {
+    let (wrote, _) = patiently(
+        calls,
+        name,
+        &format!("caller-a writes a note in session {name}"),
+        a,
         "POST",
         &format!("{base}/notes"),
         Some(note),
     )?;
     ensure!(
         wrote.status == 201,
-        "caller-a's note: {} {}",
+        "caller-a's note in {name}: {} {}",
         wrote.status,
         wrote.body
     );
@@ -331,49 +491,68 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
                 .and_then(|m| m.create_time.as_ref())
                 .map_or(0, |t| t.seconds)
         })
-        .context("no running session of notes after caller-a's write in fault-1")?;
+        .with_context(|| format!("no running session of notes after caller-a's write in {name}"))?;
     let fault = fault.name().to_owned();
-    let (state, pod) = session(cluster, &api, &fault)
+    let (state, pod) = session(cluster, api, &fault)
         .await?
-        .context("fault-1's actor")?;
+        .with_context(|| format!("{name}'s actor"))?;
     ensure!(
         state == ate::ActorState::Running && !pod.is_empty(),
-        "session fault-1 ({fault}) is {state:?} on '{pod}' after the write"
+        "session {name} ({fault}) is {state:?} on '{pod}' after the write"
     );
     let others: Vec<String> = ready_workers(cluster)?
         .into_iter()
         .filter(|w| *w != pod)
         .collect();
     trace.say(format!(
-        "session fault-1 is the actor {fault}, running on worker pod {pod}; the other ready worker pods: {others:?}"
+        "session {name} is the actor {fault}, running on worker pod {pod}; the other ready worker pods: {others:?}"
     ));
     ensure!(
         !others.is_empty(),
         "agent-fault-worker needs a second ready worker pod besides {pod}, and {WORKERS} has none: the session would have nowhere to resume. It would take a worker pool of two workers or more on this platform"
     );
 
-    // 2. The worker pod is deleted; the session is suspended before it goes.
+    // The worker pod is deleted; the session is suspended before it goes.
     let deleted = Instant::now();
+    let deleted_wall = jiff::Timestamp::now();
     cluster.kubectl(&["-n", WORKERS, "delete", "pod", &pod, "--wait=false"])?;
+    let (earliest, latest) = match settle {
+        None => (Duration::ZERO, SUSPENDED_WITHIN),
+        Some(settle) => {
+            let to_settle = settle.duration_since(deleted_wall);
+            let to_settle = if to_settle.is_negative() {
+                Duration::ZERO
+            } else {
+                to_settle.unsigned_abs()
+            };
+            let due = to_settle.min(DRAIN_WAIT);
+            (
+                due.saturating_sub(SETTLE_MARGIN),
+                due + SETTLE_MARGIN + Duration::from_secs(12),
+            )
+        }
+    };
     trace.say(format!(
-        "deleted worker pod {pod}, {:.1} s after the write",
-        deleted.duration_since(written).as_secs_f64()
+        "deleted worker pod {pod}, {:.1} s after the write; the session is to read SUSPENDED {:.1} to {:.1} s after the deletion",
+        deleted.duration_since(written).as_secs_f64(),
+        earliest.as_secs_f64(),
+        latest.as_secs_f64()
     ));
     let suspended = loop {
-        let now = session(cluster, &api, &fault).await?;
+        let now = session(cluster, api, &fault).await?;
         if let Some((ate::ActorState::Suspended, _)) = now {
             break deleted.elapsed();
         }
         ensure!(
-            deleted.elapsed() < SUSPENDED_WITHIN,
-            "session fault-1 is {now:?} {} s after its worker pod {pod} was deleted",
-            SUSPENDED_WITHIN.as_secs()
+            deleted.elapsed() < latest,
+            "session {name} is {now:?} {:.0} s after its worker pod {pod} was deleted",
+            latest.as_secs_f64()
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
     let marked = pod_marked(cluster, &pod);
     trace.say(format!(
-        "session fault-1 read SUSPENDED {:.2} s after its worker pod was deleted; the pod is {}",
+        "session {name} read SUSPENDED {:.2} s after its worker pod was deleted; the pod is {}",
         suspended.as_secs_f64(),
         marked.as_ref().map_or_else(
             || "gone already".to_owned(),
@@ -381,15 +560,23 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         )
     ));
     ensure!(
+        suspended >= earliest,
+        "session {name} read SUSPENDED {:.1} s after its worker pod was deleted, before the new leader settled ({:.1} s): a suspend then may cut a request the other replica let in",
+        suspended.as_secs_f64(),
+        earliest.as_secs_f64()
+    );
+    ensure!(
         marked.is_some(),
         "the worker pod {pod} was gone before the session read SUSPENDED: the suspend did not come before the worker's end"
     );
-    ensure!(
-        written.elapsed() < suspend_after,
-        "session fault-1 read SUSPENDED {:.0} s after its write, not before suspendAfter ({} s): an idle suspend could have made it",
-        written.elapsed().as_secs_f64(),
-        suspend_after.as_secs()
-    );
+    if settle.is_none() {
+        ensure!(
+            written.elapsed() < suspend_after,
+            "session {name} read SUSPENDED {:.0} s after its write, not before suspendAfter ({} s): an idle suspend could have made it",
+            written.elapsed().as_secs_f64(),
+            suspend_after.as_secs()
+        );
+    }
     // The suspend was the driver's drain, and no other suspend of it: its
     // log line comes once the call has returned, so it may follow the read.
     let mut log = String::new();
@@ -404,7 +591,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    trace.write("driver-after-the-drain.log", &log);
+    trace.write(&format!("driver-after-the-drain-of-{name}.log"), &log);
     let suspends = suspends_of(&log, &fault);
     let draining = log.lines().find(|l| {
         l.contains(&format!(
@@ -412,17 +599,17 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         ))
     });
     trace.say(format!(
-        "the driver's log of session fault-1: {}; its suspends: {:?}",
+        "the driver's log of session {name}: {}; its suspends: {:?}",
         draining.map_or("no line that its worker is draining", str::trim),
         suspends.iter().map(|(_, l)| l.trim()).collect::<Vec<_>>()
     ));
     ensure!(
         draining.is_some(),
-        "the driver's log has no line that session fault-1 ({fault}) runs on worker pod {pod}, which is draining"
+        "the driver's log has no line that session {name} ({fault}) runs on worker pod {pod}, which is draining"
     );
     ensure!(
         suspends.iter().any(|(why, _)| *why == "Draining"),
-        "the driver's log says no suspend of session fault-1 ({fault}) for Draining: the suspend was not the driver's drain"
+        "the driver's log says no suspend of session {name} ({fault}) for Draining: the suspend was not the driver's drain"
     );
     let others: Vec<&str> = suspends
         .iter()
@@ -431,35 +618,35 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         .collect();
     ensure!(
         others.is_empty(),
-        "the driver's log says another suspend of session fault-1 ({fault}), which could explain the one seen: {others:?}"
+        "the driver's log says another suspend of session {name} ({fault}), which could explain the one seen: {others:?}"
     );
 
-    // 3. The next request reads the note, from another worker.
+    // The next request reads the note, from another worker.
     let (read, took) = patiently(
-        &mut calls,
-        "fault-1",
-        "caller-a reads its notes in fault-1 after its worker went",
-        &a,
+        calls,
+        name,
+        &format!("caller-a reads its notes in {name} after its worker went"),
+        a,
         "GET",
         &format!("{base}/notes"),
         None,
     )?;
     ensure!(
         read.status == 200 && notes_of(&read.body)? == [note],
-        "caller-a's read after the worker went: {} {}",
+        "caller-a's read of {name} after the worker went: {} {}",
         read.status,
         read.body
     );
-    let (state, now_on) = session(cluster, &api, &fault)
+    let (state, now_on) = session(cluster, api, &fault)
         .await?
-        .context("fault-1's actor after the read")?;
+        .with_context(|| format!("{name}'s actor after the read"))?;
     trace.say(format!(
         "caller-a read its note in {took:.2} s, {:.1} s after the deletion; the session is {state:?} on worker pod {now_on}",
         deleted.elapsed().as_secs_f64()
     ));
     ensure!(
         now_on != pod,
-        "session fault-1 answered from {now_on}, the worker pod that was deleted"
+        "session {name} answered from {now_on}, the worker pod that was deleted"
     );
     let left = pod_marked(cluster, &pod);
     trace.say(format!(
@@ -471,17 +658,105 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         },
         deleted.elapsed().as_secs_f64()
     ));
-
-    // 4. A dead process, recorded.
-    dead_process(cluster, trace, &api, &mut calls, &a, &base).await?;
-    trace.say(format!(
-        "agent-fault-worker took {:.0} s",
-        began.elapsed().as_secs_f64()
-    ));
     Ok(())
 }
 
-/// Step 4: what a dead process gives on this Agent Substrate, recorded.
+/// How long the lease may take to name another pod after the leading
+/// driver's pod is deleted: a stop hands it back and the other replica
+/// takes it within a second or two; run 49133364087 saw 16 s.
+const LEADER_CHANGE_WITHIN: Duration = Duration::from_secs(45);
+
+/// Step 4: the leading driver's pod is deleted, and, while the replica
+/// that took the lease has led for less than its settle time, the worker
+/// of session `fault-3` goes. caller-a ends `fault-1` first, so that the
+/// place is there.
+#[allow(clippy::too_many_arguments)]
+async fn new_leader_case(
+    cluster: &Cluster,
+    trace: &Trace,
+    api: &Api,
+    calls: &mut Calls<'_>,
+    a: &Caller<'_>,
+    base: &str,
+    settings: &tenir_record::agent::SessionSettings,
+    suspend_after: Duration,
+) -> anyhow::Result<()> {
+    let (ended, _) = patiently(
+        calls,
+        "fault-1",
+        "caller-a ends session fault-1",
+        a,
+        "DELETE",
+        &format!("{base}/_tenir/session"),
+        None,
+    )?;
+    ensure!(
+        matches!(ended.status, 204 | 404),
+        "caller-a's end of fault-1: {} {}",
+        ended.status,
+        ended.body
+    );
+    let (holder, _, _) = leader_settles(cluster, settings)?;
+    cluster.kubectl(&["-n", RUNS, "delete", "pod", &holder, "--wait=false"])?;
+    let deleted = Instant::now();
+    trace.say(format!(
+        "NEW LEADER: deleted the pod {holder}, which held the lease {LEASE}"
+    ));
+    let (now, acquired, settle) = loop {
+        let read = leader_settles(cluster, settings);
+        if let Ok((now, acquired, settle)) = &read
+            && *now != holder
+        {
+            break (now.clone(), *acquired, *settle);
+        }
+        ensure!(
+            deleted.elapsed() < LEADER_CHANGE_WITHIN,
+            "the lease {LEASE} names no other pod than {holder} {} s after its delete: {read:?}",
+            LEADER_CHANGE_WITHIN.as_secs()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    trace.say(format!(
+        "NEW LEADER: the lease {LEASE} names {now} {:.1} s after the delete, taken at {acquired}; it settles at {settle}, {:.1} s from now",
+        deleted.elapsed().as_secs_f64(),
+        until_wall(settle).as_secs_f64()
+    ));
+    ensure!(
+        until_wall(settle) > Duration::from_secs(20),
+        "the new leader settles in {:.1} s, too soon to show a drain before it settles",
+        until_wall(settle).as_secs_f64()
+    );
+    drain_case(
+        cluster,
+        trace,
+        api,
+        calls,
+        a,
+        base,
+        ("fault-3", NEW_LEADER_NOTE),
+        Some(settle),
+        suspend_after,
+    )
+    .await?;
+    let (ended, _) = patiently(
+        calls,
+        "fault-3",
+        "caller-a ends session fault-3",
+        a,
+        "DELETE",
+        &format!("{base}/_tenir/session"),
+        None,
+    )?;
+    ensure!(
+        ended.status == 204,
+        "caller-a's end of fault-3: {} {}",
+        ended.status,
+        ended.body
+    );
+    Ok(())
+}
+
+/// Step 5: what a dead process gives on this Agent Substrate, recorded.
 /// Fails only when it cannot observe.
 async fn dead_process(
     cluster: &Cluster,
@@ -673,10 +948,10 @@ mod tests {
     /// "a body with a quote" before its first note).
     #[test]
     fn what_the_scenario_sends_passes_the_caller_s_helper() {
-        for body in [NOTE, DEAD_NOTE] {
+        for body in [NOTE, NEW_LEADER_NOTE, DEAD_NOTE] {
             assert!(!body.contains('\''), "{body}");
         }
-        for session in ["fault-1", "fault-2"] {
+        for session in ["fault-1", "fault-2", "fault-3"] {
             assert!(
                 session
                     .bytes()
