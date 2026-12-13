@@ -370,7 +370,7 @@ async fn on_a_cluster() {
     writer.release_lease(&b).await.unwrap();
 }
 
-/// S35 e: a hand-back that meets a renewal of the same holder (its PUT
+/// A hand-back that meets a renewal of the same holder (its PUT
 /// commits between the hand-back's GET and its PUT, so the hand-back gets a
 /// 409) reads again and tries once more. A second conflict is an error, never
 /// "done". The keeper's own `release_lease` takes a conflict as done, as it

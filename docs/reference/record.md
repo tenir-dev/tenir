@@ -898,7 +898,7 @@ A workload as it was materialised. Its objects under `system/`, `apps/` and `ax/
 
 ### `PlacedAgent`
 
-An agent as it was placed: everything of its accepted file that renders (design 19.13). Its file, in a ConfigMap under `apps/`, the door's route to it, and its team's session driver under `system/` are rendered from this entry and the charter, never from the workload's file as it stands. So an owner's later change to the file waits in the record until Tenir places the agent again: a change that is no new version, such as its callers, the hosts it reaches or its `atOnce`, as soon as it is accepted; a new version ([`PlacedAgent::new_version`]), its retirement or its removal once versions and retiring are built.
+An agent as it was placed: everything of its accepted file that renders. Its file, in a ConfigMap under `apps/`, the door's route to it, and its team's session driver under `system/` are rendered from this entry and the charter, never from the workload's file as it stands. So an owner's later change to the file waits in the record until Tenir places the agent again: a change that is no new version, such as its callers, the hosts it reaches or its `atOnce`, as soon as it is accepted; a new version ([`PlacedAgent::new_version`]), its retirement or its removal once versions and retiring are built.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |

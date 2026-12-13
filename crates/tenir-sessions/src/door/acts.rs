@@ -1,9 +1,8 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! What the door's server does to a session's life (design 6.3, 6.4 and
-//! section 7), from what it counts of the requests in flight and what it
-//! knows of each session ([`super::life`]):
+//! What the door's server does to a session's life, from what it counts of the
+//! requests in flight and what it knows of each session ([`super::life`]):
 //!
 //! | When | What it does | What a caller sees |
 //! | --- | --- | --- |
@@ -20,7 +19,7 @@
 //! lets it in, under the lock that also marks a suspend, until its access-log
 //! line comes, or the agent's answer limit and [`super::LOG_SLACK`] pass.
 //! So a suspend never starts while a request it would cut is counted (a
-//! suspend cuts a request in flight, C5), and the request that arrives
+//! suspend cuts a request in flight, as seen on a cluster), and the request that arrives
 //! during a suspend waits until the suspend's call has returned and what
 //! came of it is kept, before it is let in and counted.
 //! A session's quiet time counts from when its last answer ended, by its
@@ -34,7 +33,7 @@
 //! **Why a request let in after a suspend keeps the save.** It reaches the
 //! router only once Agent Substrate has answered the suspend. A save is a
 //! synchronous suspend, which Agent Substrate answers once the snapshot is
-//! made (C5: 0.5 to 1.3 s with 100 MB, read back with the same hash after
+//! made (on a cluster, 0.5 to 1.3 s with 100 MB, read back with the same hash after
 //! the resume). So the router resumes the session from that snapshot, and
 //! the request cannot cut the save it waited for. The wait is bounded by
 //! [`super::WAIT_MOST`], a second under the door's deadline for the
@@ -371,7 +370,7 @@ impl<L: Lease> Door<L> {
         }
     }
 
-    /// Why `actor` is to be suspended now, if it is (design section 7): it
+    /// Why `actor` is to be suspended now, if it is: it
     /// runs, nothing is under way for it, it has no request in flight, this
     /// replica is settled, and it has been idle for `suspendAfter` or run
     /// for `saveEvery`.
@@ -439,7 +438,7 @@ impl<L: Lease> Door<L> {
 
     /// The running session of `file`'s agent that has been quiet longest,
     /// with no request in flight, nothing under way and no place held for
-    /// it: the one that makes room (design 6.4 step 3), and how long it has
+    /// it: the one that makes room, and how long it has
     /// been quiet. None while this replica is not settled.
     fn victim(
         &self,
@@ -564,7 +563,7 @@ impl<L: Lease> Door<L> {
     }
 
     /// Gives `actor` a place to run and counts the request `request_id` in
-    /// flight, in one step under the server's lock (design 6.4 step 3). When
+    /// flight, in one step under the server's lock. When
     /// every place of the agent is taken, the quietest running session with
     /// no request in flight is suspended first, in a task of its own, and
     /// its place given; this is tried once. While a place is being made for
@@ -766,7 +765,7 @@ impl<L: Lease> Door<L> {
         flight.life.hold(waiting, now);
     }
 
-    /// One look at the sessions' life (design section 7): every running
+    /// One look at the sessions' life: every running
     /// session idle for `suspendAfter` is suspended, every one that has run
     /// for `saveEvery` and has no request in flight is saved, and every
     /// session that has had no request for `sessions.expireAfter` (a
@@ -845,7 +844,7 @@ impl<L: Lease> Door<L> {
                 let expire = Duration::from_secs(file.settings.sessions.expire_after.seconds());
                 let limit = match kind {
                     Kind::Serving => expire,
-                    // Whatever expireAfter says (design 19.10).
+                    // Whatever expireAfter says.
                     Kind::Candidate => *lock(&self.inner.candidate_idle),
                 };
                 let Some(quiet) = quiet_for(&flight, &actor, &seen, term_age, now, wall) else {
@@ -930,7 +929,7 @@ impl<L: Lease> Door<L> {
         ended
     }
 
-    /// The driver's answer to a path under `_tenir/` (design 6.3, 19.5):
+    /// The driver's answer to a path under `_tenir/`:
     /// `DELETE …/_tenir/session` ends the caller's own session, the one the
     /// same request would reach; nothing else is built yet.
     pub(super) async fn reserved(
@@ -969,7 +968,7 @@ impl<L: Lease> Door<L> {
         let actor = admitted.actor;
         // A session that does not exist costs one read here: no lock of the
         // agent's and no task, so a caller sending fresh names queues
-        // nothing (S46 a). A read Envoy gives up on goes with the question.
+        // nothing. A read Envoy gives up on goes with the question.
         match self.driver().holds(&actor).await {
             Ok(true) => {}
             Ok(false) => {
@@ -1010,7 +1009,7 @@ impl<L: Lease> Door<L> {
 }
 
 /// How long `actor`, listed as `seen`, has had no request, for its expiry
-/// (design section 7: idle for `expireAfter` is no request for it). Where
+/// (idle for `expireAfter` is no request for it). Where
 /// this server saw its last request, the time since that request started
 /// or ended here, whichever came last: so a session with `suspendAfter`
 /// 45 s and `expireAfter` 2 m goes about 2 minutes after its last request,
@@ -1027,7 +1026,7 @@ impl<L: Lease> Door<L> {
 /// since its creation, and be deleted with its files at the new leader's
 /// first sweep; a Substrate clock behind this one would make every expiry
 /// early by the gap. So every session counts as having had a request when
-/// this replica started to act, as design section 7's restart row says of
+/// this replica started to act, as on a restart of the driver for
 /// running sessions: a replica deletes nothing it has not itself watched
 /// for `expireAfter`. What must be seen before the floor goes: a run of
 /// the suite's `agent-sessions` on a real Agent Substrate that prints an

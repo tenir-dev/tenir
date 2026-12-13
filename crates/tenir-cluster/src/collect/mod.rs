@@ -672,7 +672,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Review of #317, finding 6: an init container that restarts always,
+    /// An init container that restarts always,
     /// as the door's key relay, runs beside the containers, so its requests
     /// add to theirs; a plain init container runs before them, with the
     /// sidecars started before it, and counts only when it asks more.

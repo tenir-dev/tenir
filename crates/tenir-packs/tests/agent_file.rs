@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The renderer's agent file (design 19.1 to 19.3): the template built once,
+//! The renderer's agent file: the template built once,
 //! the egress rules from the reach, and the whole file from the record.
 
 use std::path::{Path, PathBuf};
@@ -308,7 +308,7 @@ fn a_memory_limit_is_whole_bytes_above_zero_and_never_rounded() {
         "{forgot}"
     );
     // The hint only for a number small enough that mebibytes were plainly
-    // meant (row T17): a byte short of 1 MiB, a float and a large value in
+    // meant: a byte short of 1 MiB, a float and a large value in
     // thousandths get the byte count and the rule.
     let under = memory_bytes(&quantity("1048575")).unwrap_err();
     assert!(
@@ -497,7 +497,7 @@ fn a_team_whose_namespace_would_be_too_long_has_no_file() {
 }
 
 /// The record's rule that places an agent again, guarded where the template
-/// is built (register T28): for every change the rule lets through, the
+/// is built: for every change the rule lets through, the
 /// file that a placement of the accepted file renders holds the same
 /// versions under the same template names as the file its entry renders;
 /// for each change it refuses, the case says whether the template differs.

@@ -1,8 +1,8 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! An actor template, in the names of Agent Substrate's API as JSON (the
-//! spec's section 5, and `ActorTemplate` in `ateapi.proto`). It holds what
+//! An actor template, in the names of Agent Substrate's API as JSON
+//! (`ActorTemplate` in `ateapi.proto`). It holds what
 //! Tenir's template holds and no more: one container, the durable
 //! directories and the trust bundle, `VOLUMES` fidelity with no golden
 //! snapshot, and limits. A field this release does not know is an error,

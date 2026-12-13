@@ -2510,7 +2510,7 @@ async fn the_door_s_change_fails_and_asks_ops_once_the_router_wait_passes_its_ti
 
 /// Every workload retires, and nothing is placed: the planner wants no
 /// Agent Substrate at all, yet the door's removal does not come while the
-/// router lists the door (design 19.7). Agent Substrate's settings change
+/// router lists the door. Agent Substrate's settings change
 /// takes the door off the router's list first; the door's removal then
 /// waits, through the keeper's real checks and the pack's real condition,
 /// until no router pod lists the door, and the hour it waits runs from when

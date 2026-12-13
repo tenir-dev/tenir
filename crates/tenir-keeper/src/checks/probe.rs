@@ -2439,7 +2439,7 @@ VQQDDAtpc3N1ZXIudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABEM98xrs
     /// Free room is the schedulable nodes' allocatable less the requests of
     /// the pods bound to them: a tainted control plane's static pods, a
     /// cordoned node's pods and a pod that waits for a node count against
-    /// nothing (review finding 1).
+    /// nothing.
     #[test]
     fn the_room_counts_only_the_pods_bound_to_the_schedulable_nodes() {
         let nodes = vec![

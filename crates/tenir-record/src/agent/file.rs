@@ -1,8 +1,8 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The agent's file: `agent.yaml` in the agent's ConfigMap (design section
-//! 19.1). `tenir-packs` renders it and the team's session driver reads it, so
+//! The agent's file: `agent.yaml` in the agent's ConfigMap.
+//! `tenir-packs` renders it and the team's session driver reads it, so
 //! both compile against this one type.
 //!
 //! ```yaml
@@ -52,8 +52,8 @@ use super::{AGENT_NAME_MAX, SessionSettings, SessionVersion};
 use crate::name::Name;
 use crate::parse::{Errors, FieldError, Validate, yaml_value};
 
-/// The label that marks a ConfigMap as an agent's, with the agent's name
-/// (design 19.1). The renderer writes it and the driver lists by it.
+/// The label that marks a ConfigMap as an agent's, with the agent's name.
+/// The renderer writes it and the driver lists by it.
 pub const AGENT_LABEL: &str = "tenir.dev/agent";
 
 /// The key of the ConfigMap that holds the agent's file.
@@ -314,10 +314,10 @@ fn check_outside(
 }
 
 /// The rules of a template that need neither the charter nor its version,
-/// which the driver's read runs too (design 19.1): a template that breaks one
+/// which the driver's read runs too: a template that breaks one
 /// costs its version alone there. Every container's environment follows
 /// [`check_env`], the CPU limit is above zero, and the memory limit is at
-/// least [`MEMORY_BYTES_MIN`] (design 19.8). The strict read checks the
+/// least [`MEMORY_BYTES_MIN`]. The strict read checks the
 /// limits against the version, which holds them so.
 fn check_own_rules(t: &ActorTemplate, at: &str, errors: &mut Errors) {
     for (n, c) in t.containers.iter().enumerate() {

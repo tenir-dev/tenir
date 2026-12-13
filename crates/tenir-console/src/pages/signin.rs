@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The sign-in's pages: "Sign in with GitHub", the way back from GitHub,
-//! and signing out. What each moment says is in the pages spec's section
-//! 11.
+//! and signing out.
 
 use std::sync::Arc;
 

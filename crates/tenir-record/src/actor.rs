@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The names of actors, as the door reads them (design 19.3).
+//! The names of actors, as the door reads them.
 //!
 //! Every actor Tenir names is `<workload>--<suffix>`: the workload's name,
 //! whole, two hyphens and a suffix that holds no `--` and does not begin with
@@ -28,7 +28,7 @@ pub const TRIAL_ATESPACE: &str = "tenir-trial";
 /// How long a lifetime, in seconds, the token Agent Substrate's egress mints
 /// for an actor that calls the door asks for: the door's render writes it in
 /// the egress rule, and the session driver refuses an actor's token that
-/// lives longer. One constant for both (register S46 d).
+/// lives longer. One constant for both.
 pub const ACTOR_TOKEN_SECONDS: u32 = 900;
 
 /// The atespace where the keeper's canary task runs: Agent Substrate's own
@@ -39,7 +39,7 @@ pub const CANARY_ATESPACE: &str = "default";
 /// lives there. A team that has an agent gets an atespace named after it, and
 /// its session driver edits that atespace and reads each actor there as its
 /// team's workload; so the gate refuses an agent of a team named like one of
-/// these (register G11, S46). The packs that write such an atespace's access
+/// these. The packs that write such an atespace's access
 /// policy name it in their templates too.
 pub const TENIR_ATESPACES: &[(&str, &str)] = &[
     (TRIAL_ATESPACE, "where every team's trial runs live"),
@@ -77,7 +77,7 @@ pub const LONGEST_RUN_SUFFIX: usize = 1 + 6 + 1 + RUN_ID_LEN;
 /// name before its own `--` ([`Made`]). What keeps such a task from calling
 /// an agent is the gate, which refuses a task with such a name when it
 /// reaches agents, and the egress rule that carries a token to the door,
-/// which only a task that reaches agents gets (design 19.3).
+/// which only a task that reaches agents gets.
 pub const WORKLOAD_NAME_MAX_FOR_RUNS: usize = Name::MAX - SEPARATOR.len() - LONGEST_RUN_SUFFIX;
 
 /// Hex digits of the hash that names an agent's session: 80 bits. A session
@@ -85,7 +85,7 @@ pub const WORKLOAD_NAME_MAX_FOR_RUNS: usize = Name::MAX - SEPARATOR.len() - LONG
 /// `<agent>--p<hash>`.
 ///
 /// **The hash is what makes a session its caller's, so it is long, and it
-/// must never shrink** (design 19.3). A session's actor is found by its name
+/// must never shrink**. A session's actor is found by its name
 /// alone, since Substrate's actors carry no labels, and the name is a hash of
 /// things a caller knows or chooses: the agent, the caller's own identity,
 /// which the agent's file lists, and the session's name. With a short hash,
@@ -104,7 +104,7 @@ pub const SESSION_SUFFIX_MAX: usize = 1 + SESSION_HASH_LEN;
 const _: () =
     assert!(crate::agent::AGENT_NAME_MAX + SEPARATOR.len() + SESSION_SUFFIX_MAX <= Name::MAX);
 
-/// What begins the suffix of a candidate session (design 19.10), before its
+/// What begins the suffix of a candidate session, before its
 /// hash: `<agent>--p<hash>`. It is no hex digit, so a candidate session and a
 /// serving one never share a name, and the driver tells them apart by the
 /// name alone: Substrate's actors carry no labels.
@@ -114,7 +114,7 @@ pub const CANDIDATE_MARK: char = 'p';
 /// carries at most: `t` and six digits ([`LONGEST_RUN_SUFFIX`]).
 pub const TRIAL_NUMBER_DIGITS_MAX: usize = 6;
 
-/// The shapes of suffix that Tenir names actors with (design 19.3). The
+/// The shapes of suffix that Tenir names actors with. The
 /// session driver admits an actor as a workload only when its suffix has one
 /// of them: a task whose own name holds `--` and runs under the one-hyphen
 /// name of `main` is then mostly read as nobody.
@@ -126,7 +126,7 @@ pub const TRIAL_NUMBER_DIGITS_MAX: usize = 6;
 /// What stops that task is not this reading but the gate and the token: only
 /// a workload that names `reach.agents` gets the egress rule that puts an
 /// actor's token into calls to the door, and the gate caps the name of such a
-/// workload, so that it always runs under `--` (design 19.3, 19.8).
+/// workload, so that it always runs under `--`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Made {
     /// A run of a task: `<run id>`.
@@ -194,7 +194,7 @@ pub fn made(suffix: &str) -> Option<Made> {
 
 /// The workload of an actor that Tenir named: the text before the last `--`
 /// ([`workload_of`]), when the suffix has one of the shapes Tenir makes
-/// ([`made`]), with that shape. Any other actor is nobody (design 19.3).
+/// ([`made`]), with that shape. Any other actor is nobody.
 pub fn made_by_tenir(actor: &str) -> Option<(&str, Made)> {
     let (workload, suffix) = split(actor)?;
     Some((workload, made(suffix)?))
@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn a_task_whose_name_holds_a_double_hyphen_and_runs_under_one_hyphen_is_nobody() {
-        // N8: a task of 42 characters whose own name holds `--` runs under
+        // A task of 42 characters whose own name holds `--` runs under
         // main's one-hyphen name. Its last `--` is its own, and what follows
         // it is no suffix Tenir makes.
         let task = format!("nightly--{}", "y".repeat(33));
@@ -359,7 +359,7 @@ mod tests {
         // whose own name ends in a scenario run's shape. It runs under main's
         // one-hyphen name, and the shape alone reads that as a scenario run of
         // the task named by its first 30 characters: the shape cannot tell
-        // them apart. Design 19.3: what stops it is not this reading but the
+        // them apart. What stops it is not this reading but the
         // gate, which caps the name of a task that reaches agents so that it
         // runs under `--`, and the egress rule that carries a token to the
         // door, which only such a task gets. This task cannot be one.
@@ -377,7 +377,7 @@ mod tests {
 
     #[test]
     fn a_session_s_hash_is_80_bits_and_the_longest_candidate_name_fits() {
-        // The hash is what makes a session its caller's (design 19.3): it
+        // The hash is what makes a session its caller's: it
         // must never shrink, whatever a shorter name would look like.
         assert_eq!(SESSION_HASH_LEN, 20);
         let agent = "a".repeat(crate::agent::AGENT_NAME_MAX);

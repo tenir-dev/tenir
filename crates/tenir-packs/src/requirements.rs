@@ -1744,8 +1744,8 @@ mod tests {
              and 128Mi"
         );
         assert_eq!(judged(free(5_230, 8 << 10)).status, Status::Met);
-        // No team with an agent: the door alone, when it is in the build
-        // (review finding 8), and nothing without it.
+        // No team with an agent: the door alone, when it is in the build,
+        // and nothing without it.
         let door = crate::sizing::agents_parts(true, []);
         assert_eq!(
             door.iter().map(|p| p.cpu_millis).collect::<Vec<_>>(),

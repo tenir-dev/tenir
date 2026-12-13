@@ -1,5 +1,5 @@
 # digest-bot already makes 257 host names in the base, a limit it breaks under the base's charter. Ops change something else in the charter:
-# the old fault holds nothing up, and the change goes to ops as it does for tasks. (Row T21.)
+# the old fault holds nothing up, and the change goes to ops as it does for tasks.
 base: agents-over-a-limit
 author: avery
 approvals: []

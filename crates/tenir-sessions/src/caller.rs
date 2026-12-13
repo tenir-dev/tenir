@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Who is asking (design 19.3): the caller that the door's verified claims
+//! Who is asking: the caller that the door's verified claims
 //! name, as the one type the driver decides on.
 //!
 //! **The door alone checks a token.** Envoy's JWT filter at the door checks
@@ -28,7 +28,7 @@
 //!   long to run under `--` whose own name ends in one of these shapes reads
 //!   as a run of a shorter name ([`tenir_record::actor::Made`]), and what
 //!   stops it is that only a workload that names `reach.agents` gets a token
-//!   for the door, and the gate caps such a workload's name (design 19.3). The shape also says which kind of actor calls
+//!   for the door, and the gate caps such a workload's name. The shape also says which kind of actor calls
 //!   ([`CallerKind`]): admission goes by the workload, and the kind goes into
 //!   the hash of the session it reaches, so a proof never shares a session
 //!   with real runs.
@@ -36,7 +36,7 @@
 //!   `system:serviceaccount:<namespace>:<account>`, and the caller is
 //!   `pod:<namespace>/<account>`.
 //!
-//! **A token's life is bounded here** (design 6.2, register S45 b). The door
+//! **A token's life is bounded here**. The door
 //! checks a token's expiry and asks nobody whether its pod or account still
 //! exists, so what bounds a stolen token is its own life, which for a pod's
 //! token the requester chose. The driver reads it from the same verified
@@ -121,7 +121,7 @@ impl fmt::Display for Issuer {
 /// Which kind of caller the verified claims name: a pod, or which of the
 /// actors Tenir makes. A scenario run, a trial run and a candidate session
 /// are proofs: each is admitted as its workload, and reaches sessions apart
-/// from those of its workload's real runs and serving sessions (design 19.3).
+/// from those of its workload's real runs and serving sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CallerKind {
     /// A pod, through its service account.
@@ -426,7 +426,7 @@ mod tests {
             // No `--`: a run named as on main, or anything else.
             "nightly-20261120t070003-7f3a",
             "nightly",
-            // N8: a task whose own name holds `--`, under main's one-hyphen name.
+            // A task whose own name holds `--`, under main's one-hyphen name.
             "nightly--yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy-20261120t070003-7f3a",
             "nightly--x",
             "nightly--edbd655f25c",
@@ -447,7 +447,7 @@ mod tests {
     fn a_long_task_whose_name_ends_in_a_scenario_s_shape_reads_as_another_task_s_scenario_run() {
         // `<30 characters>--s1a2b3c` is too long to run under `--`, so it runs
         // under one hyphen, and its actor reads as a scenario run of the task
-        // named by its first 30 characters. Design 19.3: the gate's cap on a
+        // named by its first 30 characters. The gate's cap on a
         // task that reaches agents, and the token that only such a task
         // carries to the door, stop it; this reading does not.
         let shorter = "a".repeat(30);

@@ -233,7 +233,7 @@ pub fn files(
 /// workload placed on the platform, against the record at the head.
 ///
 /// When it does not render because of an agent already placed, whose entry
-/// no longer renders, the error names that agent (design 19.13).
+/// no longer renders, the error names that agent.
 pub fn platform_files(
     record: &Snapshot,
     cluster: &Name,

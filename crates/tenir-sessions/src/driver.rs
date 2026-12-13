@@ -1,19 +1,19 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! What a team's session driver does in Substrate, one operation at a time
-//! (design sections 5, 7 and 19): create the templates the agent's file
+//! What a team's session driver does in Substrate, one operation at a time:
+//! create the templates the agent's file
 //! holds and Substrate lacks, open a session's actor with its egress policy,
 //! suspend, revert, and move an actor to another version.
 //!
-//! The driver builds no template (design 19.2). The renderer wrote each
+//! The driver builds no template. The renderer wrote each
 //! version's template, whole and named, into the agent's file, and the driver
 //! creates exactly that. What a version keeps, runs and may use, it takes
 //! from that template, never from `settings.versions`: a template's name
 //! carries no version, so only the template says what it is. A session's
 //! version is the one whose template the session's actor names.
 //!
-//! A version the driver cannot use costs that version alone (design 19.1):
+//! A version the driver cannot use costs that version alone:
 //! its template could not be read whole, it is for another atespace than the
 //! team's, or Substrate holds another template under its name, which the
 //! driver does not replace, because a template never changes. The driver
@@ -24,7 +24,7 @@
 //! every operation can be run again, by this replica or by the other one
 //! after a handover, and finds the work done.
 //!
-//! **The lease is checked immediately before each write** (design 19.9): the
+//! **The lease is checked immediately before each write**: the
 //! creates of an open (the template, the actor, the policy), each write of a
 //! repair and of bringing a policy to the file's rules, each delete, a
 //! suspend, a revert and a move. An open checks it after it takes the lock,
@@ -63,14 +63,14 @@
 //! by its passes; a suspend that went on is `SUSPENDED`, or `SUSPENDING`,
 //! which it leaves for a later pass; a delete that landed is gone.
 //!
-//! What the door asks (design 6.4, 19.3, 19.10) comes through
+//! What the door asks comes through
 //! [`Driver::admit`], [`Driver::find_session`] and [`Driver::open_session`],
 //! with the caller made from the door's verified claims
 //! ([`crate::caller::VerifiedCaller`]). The door's server ([`crate::door`])
 //! times a session's life from the requests in flight it counts: it
 //! suspends an idle session and saves one that runs long with
 //! [`Driver::suspend`], and ends a session on its caller's request or once
-//! it has expired with [`Driver::end_session`]. Left to other slices:
+//! it has expired with [`Driver::end_session`]. Not built yet:
 //! reverts after a crash ([`Driver::revert`]), moves ([`Driver::move_to`])
 //! and a draining worker.
 
@@ -226,9 +226,9 @@ pub struct Opened {
 }
 
 /// A candidate session, with what a later pass needs to decide whether it has
-/// been idle for 10 minutes (design 19.10). Substrate's times are the last
+/// been idle for 10 minutes. Substrate's times are the last
 /// changes it made; the requests in flight are the door's, which the driver
-/// keeps in memory in a later slice.
+/// does not keep in memory yet.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CandidateSession {
     pub actor: ate::Actor,
@@ -239,7 +239,7 @@ pub struct CandidateSession {
     pub changed: Option<SystemTime>,
 }
 
-/// What became of one session's egress policy in a pass (design 19.12).
+/// What became of one session's egress policy in a pass.
 #[derive(Debug)]
 pub struct Reach {
     pub actor: String,
@@ -253,7 +253,7 @@ pub enum ReachOutcome {
     /// As the file says, or brought to it.
     Policy(EgressOutcome),
     /// A half-made session that never ran, whose policy Substrate refused:
-    /// removed, so that an open leaves a whole session or nothing (S1).
+    /// removed, so that an open leaves a whole session or nothing.
     Removed,
     /// The session went during the pass: an open undid it, or it was
     /// deleted.
@@ -280,10 +280,10 @@ pub enum Deleted {
 /// Why a session ends ([`Driver::end_session`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndFor {
-    /// Its caller asked, with `DELETE …/_tenir/session` (design 6.3).
+    /// Its caller asked, with `DELETE …/_tenir/session`.
     Caller,
     /// It had no request for `sessions.expireAfter`, or a candidate session
-    /// for [`CANDIDATE_IDLE`] (design 19.10).
+    /// for [`CANDIDATE_IDLE`].
     Expired,
 }
 
@@ -297,7 +297,7 @@ pub enum Ended {
 }
 
 /// How long a candidate session may go without a request before it is
-/// deleted, whatever `expireAfter` says, shorter or longer (design 19.10):
+/// deleted, whatever `expireAfter` says, shorter or longer:
 /// a scenario Job that died leaves nothing behind.
 pub const CANDIDATE_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
@@ -307,7 +307,7 @@ pub enum Suspended {
     /// Suspended, or it was already.
     Done(ate::Actor),
     /// The session crashed, before the suspend or during it: Substrate's
-    /// answer is a crash, not a suspend. A later slice reverts it.
+    /// answer is a crash, not a suspend. Reverting it is [`Driver::revert`]'s work.
     Crashed { actor: ate::Actor, message: String },
     /// The session is between two states, such as `SUSPENDING` after a
     /// suspend that failed on a worker that got `SIGTERM`: nothing was asked,
@@ -316,8 +316,7 @@ pub enum Suspended {
 }
 
 /// Why the driver suspends a session. The reason decides how
-/// ([`durability_for`]), in one place, by design section 7's table and
-/// 19.11.
+/// ([`durability_for`]), in one place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuspendFor {
     /// No request in flight for `suspendAfter`: synchronously when the
@@ -325,7 +324,7 @@ pub enum SuspendFor {
     Idle,
     /// The agent runs `atOnce` sessions and a request opens or resumes
     /// another: the quietest running session with no request in flight
-    /// makes room (design 6.4 step 3), suspended as an idle one is.
+    /// makes room, suspended as an idle one is.
     Room,
     /// The session has run longer than `saveEvery`: synchronously, at its
     /// next moment with no request in flight.
@@ -334,23 +333,23 @@ pub enum SuspendFor {
     /// not, because the worker is about to go and a snapshot still on its
     /// node would go with it.
     Draining,
-    /// A scenario's `suspend` step, or the resume check (design 19.11,
-    /// section 8): synchronously, answered once the save is in storage.
+    /// A scenario's `suspend` step, or the resume check: synchronously,
+    /// answered once the save is in storage.
     Scenario,
 }
 
-/// Why the driver reverts a session (design section 7's table).
+/// Why the driver reverts a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevertFor {
     /// Substrate reports a crash: a dead sandbox, a failed resume, a lost
     /// node. Only a session Substrate reads `CRASHED` is reverted for it;
-    /// one it still reads `RUNNING` (a memory kill is reported 2.9 s late,
-    /// C4) is looked at again by a later pass.
+    /// one it still reads `RUNNING` (a memory kill was reported 2.9 s late on
+    /// a cluster) is looked at again by a later pass.
     Crash,
     /// The door saw `503 … connection termination` from a session that
     /// Substrate still reads `RUNNING`, which is what a process that exited
-    /// gives (C4). The same answer is what a request in flight gets when a
-    /// suspend cuts it (C5), so the driver never takes it as a dead process
+    /// gives. The same answer is what a request in flight gets when a
+    /// suspend cuts it, so the driver never takes it as a dead process
     /// while it is suspending that session or just has
     /// ([`Driver::suspending`]).
     ConnectionTermination,
@@ -373,13 +372,13 @@ pub enum Reverted {
     /// Not reverted: this replica is suspending the session, or did within
     /// [`SUSPEND_QUIET`], or took the lease within it (the other replica may
     /// have been suspending it), so `503 … connection termination` is no
-    /// proof of a dead process (C5). A revert would drop the save under way.
+    /// proof of a dead process. A revert would drop the save under way.
     Suspending,
 }
 
 /// How long after a suspend of a session ends, and after this replica
 /// starts to act, the driver does not take `503 … connection termination`
-/// from that session as a dead process (design section 7). The door reports
+/// from that session as a dead process. The door reports
 /// a cut request within seconds; a minute leaves room for a slow report,
 /// and costs a session whose process did die in that minute one more
 /// failed request before it is reverted.
@@ -493,24 +492,23 @@ pub struct Driver<L> {
     control: Control,
     atespace: String,
     leadership: Arc<Leadership<L>>,
-    /// The team's scenario account (design 19.10).
+    /// The team's scenario account.
     scenario: Option<Caller>,
     /// One lock for each agent, held while a session of it is made, repaired
-    /// or undone. Only the replica that holds the lease opens sessions
-    /// (design 19.9), so a lock in this process makes the check of
+    /// or undone. Only the replica that holds the lease opens sessions,
+    /// so a lock in this process makes the check of
     /// `sessions.max` and `atOnce` and the create one step.
     opening: std::sync::Mutex<BTreeMap<Name, Arc<tokio::sync::Mutex<()>>>>,
     /// Each agent's sessions, serving and candidate, counted in memory, so
-    /// that opening a session does not list the atespace (S30e, S44).
+    /// that opening a session does not list the atespace.
     counts: std::sync::Mutex<Counts>,
-    /// The suspends under way and just ended (S28).
+    /// The suspends under way and just ended.
     suspends: std::sync::Mutex<Suspends>,
     /// [`SUSPEND_QUIET`], or less in a test.
     quiet: Duration,
-    /// Where the driver's Events go, when it writes them (S18).
+    /// Where the driver's Events go, when it writes them.
     events: Option<Events>,
-    /// The templates Substrate refused, by name, and when to ask again
-    /// (S21 d).
+    /// The templates Substrate refused, by name, and when to ask again.
     refused_templates: std::sync::Mutex<BTreeMap<String, RefusedTemplate>>,
     /// [`TEMPLATE_RETRY_FIRST`], or less in a test.
     template_retry: Duration,
@@ -541,7 +539,7 @@ struct RefusedTemplate {
 
 /// The number of each agent's sessions, serving and candidate apart, kept in
 /// memory so that an open checks `sessions.max` (serving sessions) and
-/// `atOnce` (both kinds, S44) without listing the atespace's actors.
+/// `atOnce` (both kinds) without listing the atespace's actors.
 ///
 /// **The list is the source of truth.** A count is taken from a list the
 /// first time an agent opens a session in a term of the lease
@@ -556,7 +554,7 @@ struct RefusedTemplate {
 /// whose sessions this replica changed since the pass read its
 /// [`CountStamp`], or is changing now: that list may hold the change or not,
 /// and the count follows the change itself. A counted create or delete is
-/// marked when it **starts** and again when it ends (S32): a delete that
+/// marked when it **starts** and again when it ends: a delete that
 /// lands while a pass lists, and ends after, would otherwise be counted
 /// twice, once by the list and once by its own end, and leave the count one
 /// low and the cap one over.
@@ -610,7 +608,7 @@ impl Held {
 /// half-way (the door's check times out and drops its handler) forgets the
 /// agent's count, and the next pass or open lists it again; it never leaves
 /// the change under way for the life of the process, which would keep every
-/// pass from correcting the count (S35 a).
+/// pass from correcting the count.
 struct Counting<'a> {
     counts: &'a std::sync::Mutex<Counts>,
     term: u64,
@@ -731,7 +729,7 @@ impl Counts {
 impl<L: Lease> Driver<L> {
     /// The driver of `team`, whose atespace is named for it. Its client's
     /// writes ask `leadership` first, before each repeat too, and are given
-    /// up in flight when this replica stops acting (design 19.9).
+    /// up in flight when this replica stops acting.
     pub fn new(control: Control, team: &Name, leadership: Arc<Leadership<L>>) -> Self {
         Self {
             control: control.guarded(leadership.clone()),
@@ -768,7 +766,7 @@ impl<L: Lease> Driver<L> {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The same driver, writing its Events to `events` (S18).
+    /// The same driver, writing its Events to `events`.
     #[must_use]
     pub fn with_events(mut self, events: Events) -> Self {
         self.events = Some(events);
@@ -795,7 +793,7 @@ impl<L: Lease> Driver<L> {
     }
 
     /// Whether `503 … connection termination` from `actor` is no proof of
-    /// a dead process (design section 7, C5): this replica has a suspend of
+    /// a dead process: this replica has a suspend of
     /// it under way, or ended one within [`SUSPEND_QUIET`], or has acted in
     /// its present term for less than that, so that a suspend the other
     /// replica made before a handover is covered too.
@@ -1134,8 +1132,8 @@ impl<L: Lease> Driver<L> {
     ///
     /// A session whose actor is not there at all, of an agent this replica
     /// knows to be full, is refused here, with the answer of the bound that
-    /// refuses it and its Event, before any lock (`full_from_memory`, S46
-    /// a): so a caller that sends new names to a full agent costs one
+    /// refuses it and its Event, before any lock (`full_from_memory`):
+    /// so a caller that sends new names to a full agent costs one
     /// `GetActor` each, and queues nothing on the agent's lock.
     pub async fn find_session(
         &self,
@@ -1178,7 +1176,7 @@ impl<L: Lease> Driver<L> {
 
     /// Opens the session a request is for, and returns it whole: its actor,
     /// which starts suspended, and its egress policy equal to the file's
-    /// rules, or nothing (S1). It is the only call that may come before the
+    /// rules, or nothing. It is the only call that may come before the
     /// first request the door forwards to a session. A session that exists is found;
     /// its egress policy is brought to the file's rules, or made if it is not
     /// there, as after a driver that died between the two calls. The door
@@ -1188,14 +1186,14 @@ impl<L: Lease> Driver<L> {
     /// A new session is refused when the agent is retiring, when the version
     /// it would get cannot be used, and when the agent has `sessions.max`
     /// sessions of its kind (serving sessions on the serving
-    /// route, candidate ones on the candidate route, design 19.10). A new
+    /// route, candidate ones on the candidate route). A new
     /// session starts suspended, so it takes no place of `atOnce` here: the
     /// door's server gives it one when a request would resume it. The counts
     /// are of what Substrate holds, and they and the create are one step:
     /// the agent's lock is held from the count until the session is whole or
     /// undone, so two opens that race for the last place make one session. A
     /// full agent whose count this replica knows refuses before that lock,
-    /// once the actor is found not to be there (S46 a); a count it does not
+    /// once the actor is found not to be there; a count it does not
     /// know is read under the lock as before.
     ///
     /// A session refused for `sessions.max` is written as a
@@ -1241,7 +1239,7 @@ impl<L: Lease> Driver<L> {
     /// no lock, when this replica acts and knows the agent's count in the
     /// present term, no change of its sessions is under way, and the count
     /// is already at `sessions.max`: with the answer
-    /// [`Driver::create`] gives under the lock (S46 a). Anything it does not
+    /// [`Driver::create`] gives under the lock. Anything it does not
     /// know goes on to the lock as before: a new term, a count forgotten
     /// after an outcome nobody knows, a create or delete under way, a
     /// retiring agent, whose answer is that it retires. It only refuses
@@ -1426,11 +1424,11 @@ impl<L: Lease> Driver<L> {
     }
 
     /// Brings every session's egress policy of `agent` to the file's rules,
-    /// compared as a set (design 19.12), so that a changed reach, a narrowed
+    /// compared as a set, so that a changed reach, a narrowed
     /// one included, holds for every session, running or suspended, within
     /// one pass. `actors` is the team's, as one pass lists them. A session
     /// whose policy is missing is repaired, or removed when it never ran and
-    /// Substrate refuses the policy (S1). One session's failure does not stop
+    /// Substrate refuses the policy. One session's failure does not stop
     /// the others. The sessions are reported in the order of `actors`.
     ///
     /// At most [`REACH_IN_FLIGHT`] sessions are worked on at once, so that a
@@ -1510,8 +1508,8 @@ impl<L: Lease> Driver<L> {
     }
 
     /// The candidate sessions of `agent`, with their versions and times. A
-    /// read. A later slice deletes any that has been idle for 10 minutes
-    /// (design 19.10), with [`Driver::delete_candidate`].
+    /// read. Nothing deletes one that has been idle for 10 minutes yet;
+    /// [`Driver::delete_candidate`] is the call that will.
     pub async fn candidate_sessions(
         &self,
         agent: &DriverFile,
@@ -1534,7 +1532,7 @@ impl<L: Lease> Driver<L> {
     }
 
     /// Ends one of `agent`'s sessions, of either kind, with its files and
-    /// egress policy (design 6.3, section 7): for `why`, which the
+    /// egress policy: for `why`, which the
     /// `SessionRemoved` Event says. It holds the agent's lock, like every
     /// other change of that agent's sessions, reads the session, and deletes
     /// the actor it read, by its uid, as the driver's every delete does.
@@ -1748,7 +1746,7 @@ impl<L: Lease> Driver<L> {
     /// Suspends a session, for `why`, synchronously or not as
     /// [`durability_for`] decides: synchronously for every reason but an
     /// idle session's, and for an idle one when its template keeps files, so
-    /// that they are in storage when it returns (design section 7). A
+    /// that they are in storage when it returns. A
     /// session whose template the file no longer names is suspended
     /// synchronously too, and so is one whose template Substrate holds with
     /// other content than the file's: what it keeps is what Substrate holds.
@@ -1766,7 +1764,7 @@ impl<L: Lease> Driver<L> {
     /// pass. When the suspend fails or its answer is a crashed actor, the
     /// session is read again: a crash is reported as a crash, not as a
     /// suspend, and a session left between two states (`SUSPENDING` after a
-    /// suspend on a worker that got `SIGTERM`, C6) as "look again later".
+    /// suspend on a worker that got `SIGTERM`) as "look again later".
     pub async fn suspend(
         &self,
         agent: &DriverFile,
@@ -1831,7 +1829,7 @@ impl<L: Lease> Driver<L> {
     }
 
     /// Returns a crashed session to its last durable snapshot, suspended,
-    /// for `why` (design section 7). It needs no version, so a session whose
+    /// for `why`. It needs no version, so a session whose
     /// template the file no longer names is reverted too. This is the one
     /// path in the driver that reverts.
     ///
@@ -1927,12 +1925,12 @@ impl<L: Lease> Driver<L> {
 
     /// Points a suspended session at `version`'s template. Substrate keeps its
     /// durable directories and starts its processes again at the next
-    /// resume (C8). It refuses unless the session is suspended and the
+    /// resume. It refuses unless the session is suspended and the
     /// template has the same volumes and the same volume mounts, and so does
     /// the driver, before it asks and before it creates anything: it compares
     /// the template the session has in Substrate with the one the file holds
     /// for `version`, and only then makes sure Substrate holds the target
-    /// (S8: a refused move leaves nothing behind).
+    /// (a refused move leaves nothing behind).
     pub async fn move_to(
         &self,
         agent: &DriverFile,
@@ -1977,9 +1975,9 @@ impl<L: Lease> Driver<L> {
 }
 
 /// Whether `agent`, holding `held`, may have one session more of `kind`:
-/// `sessions.max` bounds the sessions that exist (design 6.4 step 2), which
+/// `sessions.max` bounds the sessions that exist, which
 /// only an end or an expiry frees. Serving sessions count alone, since
-/// candidate sessions do not count towards it (design 19.10); candidate
+/// candidate sessions do not count towards it; candidate
 /// sessions are bounded apart, by the same number of their own, so that no
 /// caller makes them without bound (the design is silent on it), and they
 /// go after 10 idle minutes.
@@ -1987,7 +1985,7 @@ impl<L: Lease> Driver<L> {
 /// `atOnce` bounds the sessions that **run**, serving and candidate
 /// together, and a new session starts suspended: the door's server holds
 /// that bound when a request would resume a session, and makes room by
-/// suspending the quietest running one (design 6.4 step 3, [`crate::door`]).
+/// suspending the quietest running one ([`crate::door`]).
 fn bounds(agent: &DriverFile, kind: Kind, held: Held) -> Result<(), OpenError> {
     let bound = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
     let max = agent.settings.sessions.max;
@@ -2049,7 +2047,7 @@ fn refused(e: &Error) -> bool {
     )
 }
 
-/// Whether two lists of egress rules are the same set (design 19.12): the
+/// Whether two lists of egress rules are the same set: the
 /// proto calls rules, and each rule's hostnames, ports and audiences, sets,
 /// and Substrate does not keep their order.
 pub fn same_rules(a: &[ate::EgressRule], b: &[ate::EgressRule]) -> bool {
@@ -2150,7 +2148,7 @@ impl<L: Lease> Driver<L> {
 
 /// Where `t` disagrees with its version's entry in `settings.versions`: the
 /// image, the kept directories in the order of their paths, the ready path,
-/// and the CPU and memory limits (S21 b). The environment is not in the
+/// and the CPU and memory limits. The environment is not in the
 /// entry, so it is not compared.
 fn not_as_settings(settings: &SessionVersion, t: &VersionTemplate) -> Vec<Warning> {
     use tenir_record::agent::template::{cpu_millicores, memory_bytes};
@@ -2209,7 +2207,7 @@ pub fn version_of<'a>(agent: &'a DriverFile, session: &ate::Actor) -> Option<&'a
 }
 
 /// How `session` is suspended for `why`, from the file alone: the one
-/// place that decides, by design section 7's table and 19.11.
+/// place that decides.
 ///
 /// | Why | Keeps files | Keeps none |
 /// | --- | --- | --- |
@@ -2233,7 +2231,7 @@ pub fn durability_for(agent: &DriverFile, session: &ate::Actor, why: SuspendFor)
 }
 
 /// Whether a template keeps files: a durable directory other than the empty
-/// one that a template of an agent without kept files has (design section 5).
+/// one that a template of an agent without kept files has.
 pub fn keeps_files(t: &ActorTemplate) -> bool {
     t.durable_paths() != [SESSION_DIR]
 }

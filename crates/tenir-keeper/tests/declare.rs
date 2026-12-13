@@ -122,6 +122,14 @@ async fn a_member_s_declaration_is_picked_up_once_and_an_outsider_s_is_refused()
     let on_alice = comments(&alice).await;
     assert_eq!(on_alice.len(), 1);
     assert!(on_alice[0].body.contains(DRAFTING), "{on_alice:?}");
+    // The draft comes as a card: Tenir pushes nothing onto the pull request.
+    assert!(
+        on_alice[0].body.contains(
+            "then posts its card here with the drafted files, which `tenir accept` commits in your name"
+        ) && !on_alice[0].body.contains("push"),
+        "{}",
+        on_alice[0].body
+    );
     let on_mallory = comments(&mallory).await;
     assert_eq!(on_mallory.len(), 1);
     assert!(on_mallory[0].body.contains(REFUSED), "{on_mallory:?}");
@@ -645,8 +653,7 @@ async fn an_agent_s_health_check_over_tls_always_warns() {
 }
 
 /// A health check in a form whose meaning Tenir does not know gives no
-/// ready path, and the card says so: it never states a guess as a reading
-/// (review finding 6).
+/// ready path, and the card says so: it never states a guess as a reading.
 #[tokio::test]
 async fn an_agent_s_health_check_that_names_no_http_address_gives_no_ready_path() {
     let charter = charter(&host(&TempDir::new().unwrap())).await;
@@ -814,7 +821,7 @@ async fn an_agent_whose_image_was_not_read_or_staged_gets_no_draft_until_it_is()
 /// Every draft the keeper writes from an image's volumes reads back and
 /// passes the gate's rule for kept directories: of nested volumes the
 /// outermost, of the same directory written two ways one, and at most the
-/// gate's limit, each left out said on the card (review finding 2).
+/// gate's limit, each left out said on the card.
 #[tokio::test]
 async fn an_agent_s_drafted_kept_directories_pass_the_record_and_the_gate() {
     let many: Vec<String> = (0..40).map(|n| format!("/v{n:02}")).collect();
@@ -884,7 +891,7 @@ async fn an_agent_s_drafted_kept_directories_pass_the_record_and_the_gate() {
 /// What an image's config says is shown, never rendered or read as one of
 /// Tenir's marks: a volume named like the refusal mark leaves the
 /// declaration drafted and not refused, and no link, mention or line of an
-/// image's port or volume reaches the card as it came (review finding 3).
+/// image's port or volume reaches the card as it came.
 #[tokio::test]
 async fn an_agent_s_image_values_reach_the_card_escaped() {
     let dir = TempDir::new().unwrap();
@@ -931,7 +938,7 @@ async fn an_agent_s_image_values_reach_the_card_escaped() {
 
 /// An image with thousands of volumes and ports gives a bounded card: the
 /// keeper takes at most 64 of each, the draft keeps at most 31, and the
-/// card says what each bound cut (review finding 4).
+/// card says what each bound cut.
 #[tokio::test]
 async fn an_agent_s_image_with_thousands_of_volumes_gives_a_bounded_card() {
     let dir = TempDir::new().unwrap();
@@ -968,7 +975,7 @@ async fn an_agent_s_image_with_thousands_of_volumes_gives_a_bounded_card() {
 
 /// A card that the host refuses holds that one declaration, and the next
 /// declaration in the same tick is drafted; once the host takes comments
-/// again, the held one is drafted too (review finding 4).
+/// again, the held one is drafted too.
 #[tokio::test]
 async fn an_agent_s_refused_card_holds_that_declaration_alone() {
     let dir = TempDir::new().unwrap();
@@ -1018,7 +1025,7 @@ async fn an_agent_s_refused_card_holds_that_declaration_alone() {
 
 /// Where no session fits in the team's allocation next to its other
 /// workloads, the card says so and that 1 is proposed; where the team has
-/// no allocation, it says that (review finding 8).
+/// no allocation, it says that.
 #[tokio::test]
 async fn an_agent_s_card_says_when_no_session_fits() {
     let charter = charter(&host(&TempDir::new().unwrap())).await;
@@ -1055,7 +1062,7 @@ async fn an_agent_s_card_says_when_no_session_fits() {
 
 /// What the stage Job reports is checked: a staged image outside the
 /// charter's registry, or with another digest than the inspected image's,
-/// holds the draft with the reason (review finding 10).
+/// holds the draft with the reason.
 #[tokio::test]
 async fn an_agent_staged_elsewhere_or_under_another_digest_gets_no_draft() {
     let other = format!("sha256:{}", "6".repeat(64));
@@ -1344,8 +1351,7 @@ async fn the_keeper_waits_for_a_secret_that_comes_after_its_pod() {
 }
 
 /// What an image's config says reaches a hold's comment fenced and cut, and
-/// its log line cut, at the one place every hold of an agent's draft passes
-/// (second review, finding 1).
+/// its log line cut, at the one place every hold of an agent's draft passes.
 #[tokio::test]
 async fn a_hold_says_what_an_image_said_fenced_and_bounded() {
     let dir = TempDir::new().unwrap();
@@ -1380,8 +1386,7 @@ async fn a_hold_says_what_an_image_said_fenced_and_bounded() {
 
 /// An image within the bounds whose 31 kept directories are 1,024
 /// characters each still gets its card: the lines that only show them cut
-/// each at 120 characters, and the drafted file keeps them whole (second
-/// review, finding 2).
+/// each at 120 characters, and the drafted file keeps them whole.
 #[tokio::test]
 async fn an_agent_s_card_with_31_long_kept_directories_is_posted() {
     let dir = TempDir::new().unwrap();
@@ -1423,7 +1428,7 @@ async fn an_agent_s_card_with_31_long_kept_directories_is_posted() {
 
 /// A hold is said once for each head and reason: the same reason on the
 /// same head is not said again, a new one is, and the closing sentence is
-/// true of each (second review, finding 3).
+/// true of each.
 #[tokio::test]
 async fn a_hold_is_said_once_for_each_head_and_reason() {
     use tenir_keeper::draft::Found;
@@ -1465,8 +1470,7 @@ async fn a_hold_is_said_once_for_each_head_and_reason() {
 
 /// The card's line about one architecture is printed when it is true: the
 /// image was staged, or the draft names the inspected manifest; an image
-/// declared by an index digest and not staged keeps the whole index (second
-/// review, finding 5).
+/// declared by an index digest and not staged keeps the whole index.
 #[tokio::test]
 async fn the_card_says_one_architecture_only_when_that_is_what_the_draft_names() {
     let charter = charter(&host(&TempDir::new().unwrap())).await;
