@@ -2994,6 +2994,41 @@ async fn the_clean_up_of_leftover_changes_leaves_an_open_placement_again_open() 
     }
 }
 
+/// A placement again that is open for another change stays open, and is the
+/// only one, when the owner then only lists `keep.files` or `tenantsFrom`
+/// in another order: the branch's hash does not depend on that order.
+#[tokio::test]
+async fn an_open_placement_again_stays_open_after_a_reorder_only_edit() {
+    let two = edited(&fixture(), |t| {
+        t.replace("files: [/data]", "files: [/data, /cache]")
+    });
+    let all = build(
+        &two,
+        &["claims/intake", "growth/notes", "growth/release-helper"],
+    );
+    let record = with(&two, &all);
+    let dir = TempDir::new().unwrap();
+    let (host, _) = host_held(&dir, &record);
+    let keeper = keeper(host);
+    owner_merges(&keeper.host, |t| t.replace("atOnce: 10", "atOnce: 4")).await;
+    let Status::Opened { change, .. } = keeper.tick().await else {
+        panic!("the change was to open");
+    };
+    owner_merges(&keeper.host, |t| {
+        t.replace("[/data, /cache]", "[/cache, /data]")
+    })
+    .await;
+    for _ in 0..2 {
+        let status = keeper.tick().await;
+        assert!(
+            !matches!(status, Status::Opened { .. } | Status::Failed { .. }),
+            "{status:?}"
+        );
+        assert_eq!(open_numbers(&keeper.host).await, [change]);
+        assert_eq!(closed_saying(&keeper.host, change).await, None);
+    }
+}
+
 /// The clean-up still withdraws a placement again whose agent the record
 /// no longer holds, as it withdraws a first placement's, and says why.
 #[tokio::test]

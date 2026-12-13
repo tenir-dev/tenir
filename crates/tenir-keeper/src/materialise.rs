@@ -228,15 +228,25 @@ pub fn branch(branch_prefix: &str, workload: &WorkloadRef, accepted: &Workload) 
 /// agent: `place-again/<team>/<agent>-<hash>`, one for each entry, so that
 /// a change a person closed does not hold back a later one, and none is the
 /// branch of the agent's first placement, which merged. The hash is of the
-/// entry, its image included. The name reads as every branch about one
+/// entry, its image included, with the lists `keep.files` and
+/// `serve.tenantsFrom` sorted and without repeats. The name reads as every branch about one
 /// workload does, `<kind>/<team>/<workload>-<suffix>`, so the keeper's
 /// clean-up of its leftover changes finds the agent it places.
 fn again_branch(branch_prefix: &str, entry: &PlacedAgent) -> String {
     use sha2::{Digest, Sha256};
-    let form = PlacedAgent {
+    // The lists the record compares as sets are hashed as sets: a file that
+    // only lists them in another order keeps the branch of a change that is
+    // open, which would else be closed as overtaken and opened again.
+    let mut form = PlacedAgent {
         placed_at: None,
         ..entry.clone()
     };
+    form.serve.tenants_from.sort();
+    form.serve.tenants_from.dedup();
+    if let Some(keep) = form.keep.as_mut() {
+        keep.files.sort();
+        keep.files.dedup();
+    }
     let bytes = serde_json::to_vec(&form).unwrap_or_default();
     let hex: String = Sha256::digest(&bytes)
         .iter()
