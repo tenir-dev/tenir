@@ -404,15 +404,15 @@ pub async fn materialise<H: GitHost + Sync>(
                     PlaceAgain::AsAccepted => continue,
                     PlaceAgain::Place(entry) => again_entry = Some(entry),
                     PlaceAgain::NewVersion => {
-                    let why = agent_change(placed, file);
-                    // What another agent's trial found of this one stays.
-                    said.entry((*workload).clone())
-                        .or_insert_with(|| why.clone());
-                    waits.get_or_insert(Status::Materialising {
-                        workload: workload.to_string(),
-                        why,
-                    });
-                    continue;
+                        let why = agent_change(placed, file);
+                        // What another agent's trial found of this one stays.
+                        said.entry((*workload).clone())
+                            .or_insert_with(|| why.clone());
+                        waits.get_or_insert(Status::Materialising {
+                            workload: workload.to_string(),
+                            why,
+                        });
+                        continue;
                     }
                 }
                 // No new version: placed again below, as a first placement

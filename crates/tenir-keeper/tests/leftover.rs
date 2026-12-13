@@ -81,6 +81,9 @@ enum Says {
 struct Host {
     local: LocalHost,
     says: Says,
+    /// Merges the change whose comments are read, as a person does in the
+    /// moment between the keeper's read and its close.
+    merges_on_comments: AtomicBool,
 }
 
 impl GitHost for Host {
@@ -130,7 +133,11 @@ impl GitHost for Host {
         self.local.all_open_changes().await
     }
     async fn comments(&self, change: &ChangeRef) -> Result<Vec<Comment>, Error> {
-        self.local.comments(change).await
+        let read = self.local.comments(change).await;
+        if self.merges_on_comments.swap(false, Ordering::SeqCst) {
+            self.local.merge(change).await?;
+        }
+        read
     }
     async fn merge(&self, change: &ChangeRef) -> Result<Revision, Error> {
         self.local.merge(change).await
@@ -256,6 +263,7 @@ fn setup_on(files: &Files) -> Setup {
         Host {
             local,
             says: Says::Truth,
+            merges_on_comments: AtomicBool::new(false),
         },
         Source {
             git: GitDir(bare.clone()),
@@ -502,6 +510,29 @@ async fn the_placement_of_a_workload_the_record_no_longer_holds_is_withdrawn() {
     assert!(
         matches!(&again, Status::Opened { change, title } if title == "Place growth/nosy on lab" && *change != placement.number),
         "{again:?}"
+    );
+}
+
+/// A change that merges between the keeper's read and its close gets no
+/// comment that Tenir closes it, and the keeper does not try to close it.
+#[tokio::test]
+async fn a_change_that_merges_before_the_keeper_closes_it_gets_no_comment() {
+    let setup = setup();
+    let placement = setup.placed().await;
+    setup.passes.store(true, Ordering::SeqCst);
+    setup.commit(&BTreeMap::from([(NOSY.to_owned(), None)]), "Retire it");
+    setup
+        .keeper
+        .host
+        .merges_on_comments
+        .store(true, Ordering::SeqCst);
+    setup.keeper.tick().await;
+    assert_eq!(setup.state(&placement).await, State::Merged);
+    assert_eq!(setup.withdrawn(&placement).await, None);
+    let comments = setup.keeper.host.comments(&placement).await.unwrap();
+    assert!(
+        comments.iter().all(|c| !c.body.contains("closes this")),
+        "{comments:#?}"
     );
 }
 
