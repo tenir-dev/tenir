@@ -444,10 +444,14 @@ pub fn complete_agent(
                 "The image's health check asks {path}, which Tenir cannot take as the ready path: {e}. Name serve.ready yourself before you accept."
             )),
         },
-        (None, None) => warnings.push(
-            "The image's health check asks no path, so the draft names no ready path. Name serve.ready yourself before you accept: the path that answers 200 once the agent can take requests. Without it the gate refuses the file, since Agent Substrate would send requests before the agent listens."
-                .to_owned(),
-        ),
+        (None, None) => warnings.push(format!(
+            "{} so the draft names no ready path. Write serve.ready yourself before you accept: the path that answers 200 once the agent can take requests. Without it the gate refuses the file, since Agent Substrate would send requests before the agent listens.",
+            if inspection.is_some_and(|i| i.health_check) {
+                "The image's health check gives no path: Tenir reads one only from an HTTP address on this machine in it, such as `http://localhost/healthz`,"
+            } else {
+                "The image has no health check,"
+            }
+        )),
     }
     if serve.resume_within.is_none() {
         serve.resume_within =
@@ -1327,6 +1331,7 @@ mod tests {
                 size: 1,
                 exposed_ports: Vec::new(),
                 volumes: Vec::new(),
+                health_check: false,
                 health_path: None,
                 health_port: None,
             }),

@@ -59,10 +59,13 @@ pub struct Inspection {
     /// The directories the image declares as volumes, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<String>,
-    /// The path the image's health check asks, when it asks one: from an
-    /// HTTP address on this machine in its command, such as
-    /// `http://localhost/healthz`, else from an argument that is a path,
-    /// such as `/healthz` in `["/notes", "healthcheck", "/healthz"]`. The
+    /// Whether the image declares a health check, `NONE` aside.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub health_check: bool,
+    /// The path the image's health check asks, when it asks one in the one
+    /// form whose meaning is known: an HTTP address on this machine in its
+    /// command, such as `http://localhost/healthz`. Any other check gives
+    /// none: an argument that looks like a path may be anything. The
     /// command itself is not kept: it may hold a secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_path: Option<String>,
@@ -93,9 +96,9 @@ impl Inspection {
 
 /// The path, and the port when it names one, that a health check's test
 /// asks: `["CMD", …]` or `["CMD-SHELL", "…"]`, as an image's config holds
-/// it. An address on this machine counts first, then, in the `CMD` form
-/// only, an argument after the program that is a path with no dot in it.
-/// `["NONE"]`, or a check that asks no path, gives nothing.
+/// it. Only an HTTP address on this machine counts, the one form whose
+/// meaning is known; a bare argument that looks like a path is not read as
+/// one. `["NONE"]`, or a check that asks no such address, gives nothing.
 pub fn health_path(test: &[String]) -> Option<(String, Option<u16>)> {
     let (form, rest) = test.split_first()?;
     let words: Vec<&str> = match form.as_str() {
@@ -130,18 +133,6 @@ pub fn health_path(test: &[String]) -> Option<(String, Option<u16>)> {
         }
         let path = path.split(['?', '#']).next().unwrap_or("/");
         return Some((path.to_owned(), port));
-    }
-    if form == "CMD" {
-        return words
-            .iter()
-            .skip(1)
-            .find(|w| {
-                w.starts_with('/')
-                    && !w.starts_with("//")
-                    && !w.contains('.')
-                    && !w.contains(char::is_whitespace)
-            })
-            .map(|w| ((*w).to_owned(), None));
     }
     None
 }
@@ -360,6 +351,12 @@ pub(crate) fn from_config(
         size: sizes.iter().sum(),
         exposed_ports: run.exposed_ports.unwrap_or_default().into_keys().collect(),
         volumes: run.volumes.unwrap_or_default().into_keys().collect(),
+        health_check: run
+            .healthcheck
+            .as_ref()
+            .and_then(|h| h.test.as_deref())
+            .and_then(|t| t.first())
+            .is_some_and(|form| form != "NONE"),
         health_path: health.as_ref().map(|(path, _)| path.clone()),
         health_port: health.and_then(|(_, port)| port),
     })
@@ -388,6 +385,7 @@ mod tests {
             size: 10,
             exposed_ports: Vec::new(),
             volumes: Vec::new(),
+            health_check: false,
             health_path: None,
             health_port: None,
         };
@@ -413,7 +411,7 @@ mod tests {
         let config = r#"{"architecture":"arm64","os":"linux","config":{
             "User":"10001:10001","Entrypoint":["/notes"],
             "ExposedPorts":{"80/tcp":{}},"Volumes":{"/data":{}},
-            "Healthcheck":{"Test":["CMD","/notes","healthcheck","/healthz"],"Interval":10000000000}}}"#;
+            "Healthcheck":{"Test":["CMD","/notes","healthcheck","http://localhost/healthz"],"Interval":10000000000}}}"#;
         let inspection = from_config(
             "r:1",
             "r@sha256:0".into(),
@@ -427,6 +425,7 @@ mod tests {
         assert_eq!(inspection.exposed_ports, ["80/tcp"]);
         assert!(inspection.exposes(80) && !inspection.exposes(8080));
         assert_eq!(inspection.volumes, ["/data"]);
+        assert!(inspection.health_check);
         assert_eq!(inspection.health_path.as_deref(), Some("/healthz"));
         assert_eq!(inspection.health_port, None);
     }
@@ -452,9 +451,13 @@ mod tests {
             Some(("/".into(), Some(80)))
         );
         assert_eq!(
-            test(&["CMD", "/notes", "healthcheck", "/healthz"]),
+            test(&["CMD", "/notes", "healthcheck", "http://localhost/healthz"]),
             Some(("/healthz".into(), None))
         );
+        // A bare argument that looks like a path is not read as one: it
+        // may be a socket, a file or anything else (review finding 6).
+        assert_eq!(test(&["CMD", "/notes", "healthcheck", "/healthz"]), None);
+        assert_eq!(test(&["CMD", "/bin/probe", "/run/app/sock"]), None);
         // Another host, a file, the shell form's bare path, NONE: no path.
         assert_eq!(test(&["CMD", "curl", "http://example.com/healthz"]), None);
         assert_eq!(
@@ -479,7 +482,13 @@ mod tests {
         )
         .expect("inspection");
         let json = serde_json::to_value(&inspection).expect("json");
-        for field in ["exposedPorts", "volumes", "healthPath", "healthPort"] {
+        for field in [
+            "exposedPorts",
+            "volumes",
+            "healthCheck",
+            "healthPath",
+            "healthPort",
+        ] {
             assert!(json.get(field).is_none(), "{field} in {json}");
         }
     }

@@ -359,7 +359,7 @@ fn notes_inspection(reference: &str) -> tenir_oci::Inspection {
         "pinned": format!("ghcr.io/acme/helper@{STAGED_DIGEST}"),
         "digest": STAGED_DIGEST, "os": "linux", "architecture": "arm64",
         "entrypoint": ["/notes"], "layers": 1, "size": 1,
-        "exposedPorts": ["80/tcp"], "volumes": ["/data"], "healthPath": "/healthz",
+        "exposedPorts": ["80/tcp"], "volumes": ["/data"], "healthCheck": true, "healthPath": "/healthz",
     }))
     .unwrap()
 }
@@ -609,13 +609,45 @@ async fn an_agent_whose_image_exposes_no_port_80_and_asks_no_path_is_drafted_wit
     for words in [
         "The image exposes 8080/tcp, not port 80",
         "Make it listen on `$PORT`, or on port 80",
-        "Name serve.ready yourself before you accept",
+        "The image has no health check, so the draft names no ready path. Write serve.ready yourself before you accept",
         "Name its callers under serve.callers before you accept",
     ] {
         assert!(all.contains(words), "{words}\n{all}");
     }
     // 4 sessions of 1 CPU and 2Gi fill growth's 4 CPU and 8Gi.
     assert_eq!(agent.completed.allocation.unwrap().at_once, 4);
+}
+
+/// A health check in a form whose meaning Tenir does not know gives no
+/// ready path, and the card says so: it never states a guess as a reading
+/// (review finding 6).
+#[tokio::test]
+async fn an_agent_s_health_check_that_names_no_http_address_gives_no_ready_path() {
+    let charter = charter(&host(&TempDir::new().unwrap())).await;
+    let declared: tenir_record::workload::Workload = tenir_record::parse::from_yaml(
+        "kind: Workload\nversion: v1alpha1\ntype: agent\nteam: growth\nimage: ghcr.io/acme/helper:1.0\n",
+    )
+    .unwrap();
+    let mut inspection = notes_inspection("ghcr.io/acme/helper:1.0");
+    inspection.health_check = true;
+    inspection.health_path = None;
+    let found = tenir_keeper::draft::Found {
+        inspection: Some(inspection),
+        ..Default::default()
+    };
+    let agent = tenir_keeper::draft::complete_agent(&declared, &found, &charter, &[]);
+    assert!(agent.completed.serve.as_ref().unwrap().ready.is_none());
+    assert!(
+        !agent.read.iter().any(|r| r.contains("health check")),
+        "{:?}",
+        agent.read
+    );
+    let all = agent.warnings.join("\n");
+    assert!(
+        all.contains("The image's health check gives no path")
+            && all.contains("Write serve.ready yourself before you accept"),
+        "{all}"
+    );
 }
 
 /// What the owner wrote is never overridden, the image's digest aside: the
