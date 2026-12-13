@@ -252,6 +252,24 @@ struct State {
     policy_deletes: Vec<String>,
     page_size: usize,
     require_token: Option<String>,
+    /// What follows the next revert whose answer is lost, when a test set
+    /// it ([`Fake::after_lost_revert`]).
+    after_lost_revert: Option<AfterLostRevert>,
+    /// The actors whose next reads say `REVERTING`, and how many more.
+    reads_reverting: BTreeMap<Key, u32>,
+}
+
+/// What follows a revert whose answer the stand-in lost
+/// ([`Fake::lose_answers`]), before the driver reads the actor again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterLostRevert {
+    /// The next `reads` reads of the actor say `REVERTING`, as on a control
+    /// plane slow enough for the revert's answer to time out; the actor is
+    /// suspended all the same.
+    ReadsReverting { reads: u32 },
+    /// The actor is resumed at once, as the router does for a request let
+    /// in before its crash was known: the next read says `RUNNING`.
+    Resumed,
 }
 
 /// The fake's objects and the record of what was asked of it. Clones share
@@ -814,6 +832,12 @@ impl Fake {
     /// a dropped connection). Only `RevertActor` takes it so far.
     pub fn lose_answers(&self, method: &str, times: u32) {
         self.lock().lost.insert(method.to_owned(), times);
+    }
+
+    /// What follows the next revert whose answer is lost
+    /// ([`Fake::lose_answers`]).
+    pub fn after_lost_revert(&self, then: AfterLostRevert) {
+        self.lock().after_lost_revert = Some(then);
     }
 
     /// Every call of `method` waits `by` before it answers.
@@ -1489,12 +1513,20 @@ impl Service for Fake {
     ) -> Result<Response<ate::Actor>, Status> {
         self.enter("GetActor", &request).await?;
         let k = reference(&request.get_ref().actor)?;
-        let s = self.lock();
-        s.actors
+        let mut s = self.lock();
+        let mut actor = s
+            .actors
             .get(&k)
             .cloned()
-            .map(Response::new)
-            .ok_or_else(|| not_found("actor", &k))
+            .ok_or_else(|| not_found("actor", &k))?;
+        if let Some(left) = s.reads_reverting.get_mut(&k) {
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                s.reads_reverting.remove(&k);
+            }
+            set_state(&mut actor, ate::ActorState::Reverting);
+        }
+        Ok(Response::new(actor))
     }
 
     async fn create_actor(
@@ -1851,6 +1883,15 @@ impl Service for Fake {
         sync_status(&mut s, &k);
         if let Some(left) = s.lost.get_mut("RevertActor").filter(|n| **n > 0) {
             *left -= 1;
+            match s.after_lost_revert.take() {
+                Some(AfterLostRevert::ReadsReverting { reads }) => {
+                    s.reads_reverting.insert(k.clone(), reads);
+                }
+                Some(AfterLostRevert::Resumed) => {
+                    let _ = resume(&mut s, &k);
+                }
+                None => {}
+            }
             return Err(Status::unavailable(
                 "the stand-in made the revert and lost its answer",
             ));

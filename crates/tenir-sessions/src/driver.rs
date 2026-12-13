@@ -610,8 +610,10 @@ pub struct Driver<L> {
     /// crashed (or running, for [`RevertFor::ConnectionTermination`]) with
     /// their lock held, and whose answer was lost (a timeout, a dropped
     /// connection), with Agent Substrate's message of the crash: the next
-    /// read that finds one suspended finds that revert's end.
-    unanswered: std::sync::Mutex<BTreeMap<String, String>>,
+    /// read that finds one suspended finds that revert's end
+    /// ([`Unanswered`]). The door keeps such a session crashed in its memory
+    /// until a revert of it is answered ([`Driver::revert_unanswered`]).
+    unanswered: std::sync::Mutex<BTreeMap<String, Unanswered>>,
     /// [`CRASH_WINDOW`], or less in a test.
     crash_window: Duration,
     /// Where the driver's Events go, when it writes them.
@@ -622,6 +624,20 @@ pub struct Driver<L> {
     template_retry: Duration,
     /// What the door's server hears about the sessions ([`SessionNews`]).
     news: tokio::sync::broadcast::Sender<SessionNews>,
+}
+
+/// A revert this replica sent whose answer it did not get.
+#[derive(Debug, Clone)]
+struct Unanswered {
+    /// Why it was reverted, for the Event that says it.
+    said: String,
+    /// Whether the read before it found the session crashed. Agent Substrate
+    /// leaves a crashed actor crashed until a revert, so any later read
+    /// that is not `CRASHED` is that revert's end: a session read running
+    /// was reverted and then resumed for a request let in before the crash
+    /// was known. A session read running before its revert (a dead
+    /// process) proves nothing when it is read running again.
+    from_crash: bool,
 }
 
 /// How long the driver waits before it asks Substrate again for a template
@@ -1040,8 +1056,28 @@ impl<L: Lease> Driver<L> {
         self.unanswered().remove(actor);
     }
 
-    fn unanswered(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, String>> {
+    fn unanswered(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Unanswered>> {
         self.unanswered.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether this replica holds a revert of `actor` whose answer it did
+    /// not get: the session was reverted, or may have been, and that is
+    /// neither counted nor said yet. The door keeps it crashed in its memory
+    /// meanwhile, whatever a list reads, so that a later revert asks again
+    /// and finds that revert's end.
+    pub fn revert_unanswered(&self, actor: &str) -> bool {
+        self.unanswered().contains_key(actor)
+    }
+
+    /// How many reverts of `actor` this replica counts within
+    /// [`CRASH_WINDOW`].
+    #[cfg(test)]
+    pub(crate) fn reverts_counted(&self, actor: &str) -> usize {
+        self.crashes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(actor)
+            .map_or(0, Vec::len)
     }
 
     /// Counts a revert of `actor` that Agent Substrate made, and says it in
@@ -2149,14 +2185,24 @@ impl<L: Lease> Driver<L> {
         self.leadership.require()?;
         let session = self.session(agent, actor).await?;
         // A revert sent before whose answer was lost: what this read finds
-        // is its end, or it was not made.
-        let unanswered = match session.state() {
-            ate::ActorState::Reverting => None,
-            _ => self.unanswered().remove(actor),
+        // is its end, or it was not made. A session between two states is
+        // read again later, and the revert kept until then.
+        let unanswered = if between(session.state()) {
+            None
+        } else {
+            self.unanswered().remove(actor)
         };
         match (session.state(), why) {
-            (ate::ActorState::Suspended, _) if let Some(said) = unanswered => {
-                self.reverted(agent, actor, &said);
+            (ate::ActorState::Suspended, _) if let Some(lost) = &unanswered => {
+                self.reverted(agent, actor, &lost.said);
+                return Ok(Reverted::Done(session));
+            }
+            // Reverted, then resumed for a request let in before the crash
+            // was known.
+            (ate::ActorState::Running, _)
+                if let Some(lost) = unanswered.as_ref().filter(|u| u.from_crash) =>
+            {
+                self.reverted(agent, actor, &lost.said);
                 return Ok(Reverted::Done(session));
             }
             (ate::ActorState::Crashed, _) => {}
@@ -2257,26 +2303,39 @@ impl<L: Lease> Driver<L> {
             // timeout, a dropped connection). Under the session's lock,
             // after a read of it crashed or running, nothing but this revert
             // makes it suspended: a read of it suspended is this revert's
-            // end, counted and said as one; a read of it reverting, or none,
-            // leaves the next read to tell.
-            Err(e) => match self.control.get_actor(&self.atespace, actor).await {
-                Ok(now) if now.state() == ate::ActorState::Suspended => {
-                    self.reverted(agent, actor, &said);
-                    Ok(Reverted::Done(now))
+            // end, counted and said as one. A read of it reverting, or none,
+            // and after a read of it crashed one of it running (reverted,
+            // then resumed for a request let in before the crash was known),
+            // keep the revert unanswered: the door keeps the session crashed
+            // meanwhile, and the next revert it asks reads the end.
+            Err(e) => {
+                let from_crash = session.state() == ate::ActorState::Crashed;
+                let lost = || Unanswered {
+                    said: said.clone(),
+                    from_crash,
+                };
+                match self.control.get_actor(&self.atespace, actor).await {
+                    Ok(now) if now.state() == ate::ActorState::Suspended => {
+                        self.reverted(agent, actor, &said);
+                        Ok(Reverted::Done(now))
+                    }
+                    Ok(now) if now.state() == ate::ActorState::Crashed => Err(e.into()),
+                    Ok(now)
+                        if between(now.state())
+                            || (from_crash && now.state() == ate::ActorState::Running) =>
+                    {
+                        self.unanswered().insert(actor.to_owned(), lost());
+                        Ok(Reverted::Later {
+                            state: state_text(now.state()),
+                        })
+                    }
+                    Ok(_) => Err(e.into()),
+                    Err(_) => {
+                        self.unanswered().insert(actor.to_owned(), lost());
+                        Err(e.into())
+                    }
                 }
-                Ok(now) if now.state() == ate::ActorState::Crashed => Err(e.into()),
-                Ok(now) if between(now.state()) => {
-                    self.unanswered().insert(actor.to_owned(), said);
-                    Ok(Reverted::Later {
-                        state: state_text(now.state()),
-                    })
-                }
-                Ok(_) => Err(e.into()),
-                Err(_) => {
-                    self.unanswered().insert(actor.to_owned(), said);
-                    Err(e.into())
-                }
-            },
+            }
         }
     }
 

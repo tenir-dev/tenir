@@ -705,7 +705,8 @@ impl Flight {
     }
 
     /// A pass of `term` listed `seen` after `since`: the sessions' life
-    /// takes it, a session with a request in flight staying running.
+    /// takes it, a session with a request in flight staying running, and a
+    /// crashed one whose revert is `unanswered` staying crashed.
     /// The sessions the list read running that this server suspended
     /// after the list was read, which stay suspended, are returned, for
     /// [`say_kept`].
@@ -714,11 +715,16 @@ impl Flight {
         term: u64,
         since: Instant,
         seen: &[crate::driver::Seen],
+        unanswered: impl Fn(&str) -> bool,
     ) -> Vec<String> {
         let actors = &self.actors;
-        self.life.listed(term, since, seen, |actor| {
-            actors.get(actor).is_some_and(|(n, _)| *n > 0)
-        })
+        self.life.listed(
+            term,
+            since,
+            seen,
+            |actor| actors.get(actor).is_some_and(|(n, _)| *n > 0),
+            unanswered,
+        )
     }
 
     /// A pass listed `actors` after `since`: an actor with nothing in
@@ -1277,7 +1283,9 @@ impl<L: Lease> Door<L> {
                         lock(&inner.known).listed(term, since, &actors);
                         let mut flight = lock(&inner.flight);
                         flight.listed(since, &actors);
-                        let kept = flight.life_listed(term, since, &seen);
+                        let kept = flight.life_listed(term, since, &seen, |actor| {
+                            inner.driver.revert_unanswered(actor)
+                        });
                         drop(flight);
                         say_kept(since, &kept);
                         #[cfg(test)]

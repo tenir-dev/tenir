@@ -313,13 +313,18 @@ impl Life {
     /// the list may have been read between the moment the server let the
     /// request in and the router's resume. A session the server suspended
     /// after `since` stays suspended whatever the list says; those the list
-    /// reads running are returned, for the log.
+    /// reads running are returned, for the log. A crashed session whose
+    /// revert the driver sent without getting its answer (`unanswered`)
+    /// stays crashed whatever the list says, while the list has it: what
+    /// the list reads may be that revert's end, which only the next revert
+    /// the server asks counts and says (`Tenir-Session-Restored`).
     pub fn listed(
         &mut self,
         term: u64,
         since: Instant,
         seen: &[Seen],
         in_flight: impl Fn(&str) -> bool,
+        unanswered: impl Fn(&str) -> bool,
     ) -> Vec<String> {
         let mut kept = Vec::new();
         if term < self.term {
@@ -352,6 +357,9 @@ impl Life {
                 continue;
             }
             listed.insert(s.actor.clone(), s.clone());
+            if life.crashed.contains_key(&s.actor) && unanswered(&s.actor) {
+                continue;
+            }
             match s.state {
                 ate::ActorState::Running | ate::ActorState::Resuming => {
                     if !life.running.contains_key(&s.actor)

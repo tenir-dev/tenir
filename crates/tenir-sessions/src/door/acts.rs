@@ -512,7 +512,9 @@ impl<L: Lease> Door<L> {
             .collect();
         let term = self.driver().leadership().term();
         let since = stamp_at(&stamp);
-        let kept = lock(&self.inner.flight).life_listed(term, since, &seen);
+        let kept = lock(&self.inner.flight).life_listed(term, since, &seen, |actor| {
+            self.driver().revert_unanswered(actor)
+        });
         super::say_kept(since, &kept);
         Ok(())
     }
@@ -847,7 +849,13 @@ impl<L: Lease> Door<L> {
                         })
                         .unwrap_or(SystemTime::UNIX_EPOCH)
                 });
-                flight.life.suspended(actor, now);
+                if reverted.state() == ate::ActorState::Suspended {
+                    flight.life.suspended(actor, now);
+                } else {
+                    // Reverted, its answer lost, and resumed since for a
+                    // request let in before the crash was known: it runs.
+                    flight.life.resumed(actor, now);
+                }
                 flight
                     .life
                     .restored

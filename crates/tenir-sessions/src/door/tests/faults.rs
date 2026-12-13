@@ -147,6 +147,100 @@ async fn a_revert_whose_answer_was_lost_still_says_the_session_was_restored() {
     assert_eq!(restored_of(&answer), Some(restored_value(save)));
 }
 
+/// The driver's usual order of work after a revert whose answer was lost,
+/// with no request waiting: the sweep finds the session crashed and
+/// reverts it, the answer is lost and what `then` arms follows it, a list
+/// then reads the session `listed`, and a later sweep asks again. The
+/// revert is counted once and said: the next answer carries
+/// `Tenir-Session-Restored`. With `in_flight`, a request let in before the
+/// crash was known is still in flight through it all.
+async fn a_lost_revert_answer_is_found_by_the_sweep(
+    then: impl FnOnce(&Rig),
+    in_flight: bool,
+    listed: ActorState,
+) {
+    let file = quick(|_| {});
+    let r = settled(file.clone()).await;
+    let (one, id, save) = saved(&r, &file, "one").await;
+    if !in_flight {
+        r.door.logged(&line(&id, 200));
+    }
+    r.fake.kill_sandbox("growth", &one);
+    r.fake.lose_answers("RevertActor", 1);
+    then(&r);
+    pass(&r).await;
+    r.door.sweep().await;
+    assert_eq!(r.fake.count("RevertActor"), 1);
+    assert!(r.driver.revert_unanswered(&one));
+    assert_eq!(r.driver.reverts_counted(&one), 0);
+    // The next pass's list reads the revert's end.
+    pass(&r).await;
+    assert_eq!(state(&r, &one), listed);
+    assert!(lock(&r.door.inner.flight).life.crashed.contains_key(&one));
+    // Once the failed revert's wait is over, the sweep asks again, reads
+    // that end, and counts and says it, with no second revert.
+    tokio::time::sleep(SUSPEND_BACKOFF_FIRST + Duration::from_millis(100)).await;
+    r.door.sweep().await;
+    assert_eq!(r.fake.count("RevertActor"), 1);
+    assert!(!r.driver.revert_unanswered(&one));
+    assert_eq!(r.driver.reverts_counted(&one), 1);
+    let answer = r
+        .ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+        .await;
+    assert_eq!(target(&answer).as_deref(), Some(&*format!("growth/{one}")));
+    assert_eq!(restored_of(&answer), Some(restored_value(save)));
+}
+
+/// The revert's answer is lost and the read after it says `REVERTING`, as
+/// on a control plane slow enough to time out; the next list reads the
+/// session suspended. Fails when that list drops the session from the
+/// crashed ones, so that nothing asks the revert again.
+#[tokio::test]
+async fn a_lost_revert_answer_then_a_reverting_read_is_counted_and_said_after_a_list() {
+    a_lost_revert_answer_is_found_by_the_sweep(
+        |r| {
+            r.fake
+                .after_lost_revert(tenir_substrate::fake::AfterLostRevert::ReadsReverting {
+                    reads: 1,
+                });
+        },
+        false,
+        ActorState::Suspended,
+    )
+    .await;
+}
+
+/// The revert's answer is lost and the read after it times out too; the
+/// next list reads the session suspended.
+#[tokio::test]
+async fn a_lost_revert_answer_then_a_failed_read_is_counted_and_said_after_a_list() {
+    a_lost_revert_answer_is_found_by_the_sweep(
+        |r| {
+            r.fake
+                .fail_after("GetActor", 1, tonic::Code::DeadlineExceeded, "timed out", 1);
+        },
+        false,
+        ActorState::Suspended,
+    )
+    .await;
+}
+
+/// The revert's answer is lost, and the router resumes the session for a
+/// request let in before the crash was known: the read after it, and the
+/// next list, say `RUNNING`.
+#[tokio::test]
+async fn a_lost_revert_answer_then_a_resume_is_counted_and_said_after_a_list() {
+    a_lost_revert_answer_is_found_by_the_sweep(
+        |r| {
+            r.fake
+                .after_lost_revert(tenir_substrate::fake::AfterLostRevert::Resumed);
+        },
+        true,
+        ActorState::Running,
+    )
+    .await;
+}
+
 /// A 503 the
 /// door's log shows is acted on by nothing, whatever its body. A session
 /// whose process is dead while Agent Substrate reads it running is left as
