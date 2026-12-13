@@ -1079,7 +1079,7 @@ pub(crate) fn settings_words(settings: &Settings, agents: bool) -> Vec<String> {
         });
         // A platform with tasks alone says what it said before agents.
         if agents {
-            lines.push("While a team has a placed agent, the change waits until every such team's session driver leads, since a driver saves the sessions on a worker that ends: nothing of it opens, pauses or merges before then, and a pull request of it that is open meanwhile stays open, with its merge held. Once it is under way, a driver that does not lead again within an hour fails its step, and a decision asks ops, who can have the change undone.".to_owned());
+            lines.push("While a team has a placed agent, the change waits until every such team's session driver leads, since a driver saves the sessions on a worker that ends: nothing of it opens, pauses or merges before then, and a pull request of it that is open meanwhile stays open, with its merge held. Once its schedules are paused, a driver that does not lead again within an hour fails its pause step, whose undo lifts the pause, and a decision asks ops whether to try again.".to_owned());
         }
         let hooked = settings
             .changes

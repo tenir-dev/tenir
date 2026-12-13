@@ -3981,11 +3981,11 @@ where
         if under_way {
             if down.late {
                 why.push_str(&format!(
-                    " This has lasted over {minutes}m inside a change under way, so the step fails as a step that cannot go on, and a decision asks ops, who can have the change undone. Nothing rolls by itself."
+                    " This has lasted over {minutes}m inside a change under way, so the step fails as a step that cannot go on, and the decision for a failed step asks ops what to do. Nothing rolls by itself."
                 ));
             } else {
                 why.push_str(&format!(
-                    " {DRIVERS_UNDER_WAY} If they do not lead within {minutes}m, the step fails, and a decision asks ops, who can have the change undone. Nothing rolls by itself."
+                    " {DRIVERS_UNDER_WAY} If they do not lead within {minutes}m, the step fails, and the decision for a failed step asks ops what to do. Nothing rolls by itself."
                 ));
             }
         } else if down.late {
@@ -4020,7 +4020,7 @@ where
             result: CheckResult::Failed,
             at: now(),
             evidence: format!(
-                "the session driver of {} has not led since {}, over the {}m a step that restarts the workers waits for it ({}). An agent cannot be taken off yet: mend the driver, or have the change undone",
+                "the session driver of {} has not led since {}, over the {}m a step that restarts the workers waits for it ({}). An agent cannot be taken off yet: mend the driver, or answer this decision",
                 down.names.join(", "),
                 down.since,
                 self.drivers_within.as_secs() / 60,

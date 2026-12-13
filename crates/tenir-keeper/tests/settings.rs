@@ -4086,7 +4086,7 @@ async fn a_driver_lost_after_the_pause_holds_the_roll_and_says_the_schedules_are
     );
     for words in [
         "This change is under way, so nothing else of the platform moves while it waits, neither a release of Tenir nor a workload's coming-off.",
-        "If they do not lead within 60m, the step fails, and a decision asks ops, who can have the change undone.",
+        "If they do not lead within 60m, the step fails, and the decision for a failed step asks ops what to do.",
     ] {
         assert!(why.contains(words), "{words:?} in {why}");
     }
@@ -4139,7 +4139,7 @@ async fn a_driver_lost_after_the_pause_past_its_time_fails_the_step_and_the_undo
     for words in [
         "session-drivers: the session driver of growth has not led since ",
         "0 of 2 replicas ready",
-        "An agent cannot be taken off yet: mend the driver, or have the change undone",
+        "An agent cannot be taken off yet: mend the driver, or answer this decision",
         "This pull request lifts the pause",
     ] {
         assert!(said.contains(words), "{words:?} in {said}");
