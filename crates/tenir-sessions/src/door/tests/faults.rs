@@ -596,3 +596,23 @@ fn the_driver_logs_what_the_door_s_line_says_of_a_503() {
     entry.response.as_mut().unwrap().response_code = Some(200);
     assert_eq!(facts_of_503(entry), None);
 }
+
+/// The second review of tenir-dev/tenir#325, finding 6: the driver's line
+/// for a 503 is bounded for each agent, [`LINES_503_PER_MINUTE`] a minute,
+/// whatever rate a caller or an agent sets, and the first line of the next
+/// minute says how many were left out. Another agent has its own bound.
+#[test]
+fn the_line_for_a_503_is_bounded_for_each_agent_each_minute() {
+    let mut said = Said503::default();
+    let start = tokio::time::Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    for n in 0..LINES_503_PER_MINUTE {
+        assert_eq!(said.admit("notes", at(n as u64)), Some(0));
+    }
+    for n in 0..25 {
+        assert_eq!(said.admit("notes", at(100 + n)), None);
+    }
+    assert_eq!(said.admit("other", at(200)), Some(0));
+    assert_eq!(said.admit("notes", at(60_000)), Some(25));
+    assert_eq!(said.admit("notes", at(60_001)), Some(0));
+}

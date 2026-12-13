@@ -775,6 +775,52 @@ fn line_age(common: Option<&envoy::AccessLogCommon>, wall: std::time::SystemTime
         .unwrap_or(Duration::ZERO)
 }
 
+/// How many lines for a 503 the driver writes for each agent in a minute
+/// ([`Said503`]).
+pub const LINES_503_PER_MINUTE: usize = 10;
+
+/// The bound on the driver's lines for the 503s the door answered: at most
+/// [`LINES_503_PER_MINUTE`] for each agent in a minute, a minute that
+/// starts with the agent's first line after the last one ended. The lines
+/// left out are counted, and the first line of the next minute says how
+/// many. The lines are there for the suite's `agent-fault-worker`, which
+/// records what the door's line carries when an agent's process dies, and
+/// for the later change that will tell a dead process apart from them;
+/// nothing acts on them. Without the bound, a caller or an agent that
+/// answers 503 sets the rate of the driver's log.
+#[derive(Debug, Default)]
+struct Said503 {
+    /// By agent: when its minute began, the lines written in it, and the
+    /// lines left out.
+    agents: HashMap<String, (Instant, usize, usize)>,
+}
+
+impl Said503 {
+    /// Whether a line for a 503 of `agent` at `now` is written: `Some`
+    /// with the lines left out in the minute before, which it says, or
+    /// `None` when it is left out.
+    fn admit(&mut self, agent: &str, now: Instant) -> Option<usize> {
+        const MINUTE: Duration = Duration::from_secs(60);
+        self.agents.retain(|_, (began, _, left)| {
+            now.saturating_duration_since(*began) < MINUTE || *left > 0
+        });
+        let entry = self.agents.entry(agent.to_owned()).or_insert((now, 0, 0));
+        let (began, written, left) = entry;
+        if now.saturating_duration_since(*began) >= MINUTE {
+            let before = *left;
+            *entry = (now, 1, 0);
+            return Some(before);
+        }
+        if *written < LINES_503_PER_MINUTE {
+            *written += 1;
+            Some(0)
+        } else {
+            *left += 1;
+            None
+        }
+    }
+}
+
 /// What the door's log line says of a 503 it answered for a request this
 /// server let in, for the driver's log: what a later change needs to tell a
 /// dead process from the door's own reply and from an agent's answer (the
@@ -1043,6 +1089,9 @@ struct Inner<L> {
     workers: Mutex<Option<Arc<dyn crate::workers::Workers>>>,
     /// [`DRAIN_WAIT`], or less in a test.
     drain_wait: Mutex<Duration>,
+    /// How many lines for a 503 the driver wrote and left out, by agent, in
+    /// the present minute ([`Said503`]).
+    said_503: Mutex<Said503>,
     /// Woken each time a suspend or an end under way ends, for the
     /// questions that wait for one ([`WAIT_MOST`]).
     changed: tokio::sync::Notify,
@@ -1204,6 +1253,7 @@ impl<L: Lease> Door<L> {
             hold: Mutex::new(HOLD_FOR),
             workers: Mutex::new(None),
             drain_wait: Mutex::new(DRAIN_WAIT),
+            said_503: Mutex::new(Said503::default()),
             changed: tokio::sync::Notify::new(),
             counters: Counters::default(),
             news: Mutex::new(None),
@@ -1730,10 +1780,23 @@ impl<L: Lease> Door<L> {
                 flight.unmatched += 1;
             } else if let Some(actor) = flight.open.get(id).map(|o| o.actor.clone()) {
                 flight.end(id, now, age);
+                // One line for each 503, within a bound for each agent
+                // (`Said503`): for the suite's check and a later change,
+                // never acted on.
                 if let Some(facts) = facts_of_503(entry) {
-                    said.push(format!(
-                        "tenir session-driver: the door answered 503 for session {actor}, request {id}, and the driver does nothing for it: {facts}"
-                    ));
+                    let agent = crate::names::agent_of(&actor).map_or("", |(a, _)| a);
+                    if let Some(before) = lock(&self.inner.said_503).admit(agent, now) {
+                        let before = if before == 0 {
+                            String::new()
+                        } else {
+                            format!(
+                                " ({before} such lines of agent {agent} left out in the minute before)"
+                            )
+                        };
+                        said.push(format!(
+                            "tenir session-driver: the door answered 503 for session {actor}, request {id}, and the driver does nothing for it: {facts}{before}"
+                        ));
+                    }
                 }
                 if flight.actors.get(&actor).is_some_and(|(n, _)| *n == 0) {
                     quiet.push(actor);
