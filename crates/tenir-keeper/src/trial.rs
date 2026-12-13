@@ -50,6 +50,30 @@ use crate::wrap::{
 /// a task's says it could not wrap the image there.
 pub const NO_REGISTRY_FOR_AGENTS: &str = "The charter names no registry, so Tenir did not stage the image: the draft names it where its owner keeps it, pinned by its digest, and the cluster's nodes pull it from there.";
 
+/// What a log or an error says, ready for a fenced block on a pull request:
+/// it does not close the fence, a line a Job that tried twice printed twice
+/// is said once, and it is cut at [`STAGE_TAIL_CHARS_MAX`] characters. A
+/// text with nothing in it gives an empty string.
+pub fn fenced_tail(text: &str) -> String {
+    // What the log says may hold what the image's config says.
+    let text = text.replace("```", "'''");
+    let mut lines: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    let mut tail = lines.join("\n");
+    if let Some((at, _)) = tail.char_indices().nth(STAGE_TAIL_CHARS_MAX) {
+        tail.truncate(at);
+        tail.push('…');
+    }
+    if tail.trim().is_empty() {
+        tail.clear();
+    }
+    tail
+}
+
 /// The most characters of the end of a failed stage's log said on the
 /// pull request.
 pub const STAGE_TAIL_CHARS_MAX: usize = 4000;
@@ -338,7 +362,16 @@ impl ClusterTrials {
                 match inspected {
                     Ok(inspection) => Some(inspection),
                     Err(e) => {
-                        let why = format!("Tenir could not read the image: {e}.");
+                        let why = if declaration.declared.is_agent() {
+                            // What the image's config says reaches the
+                            // comment fenced and cut, as the stage's log does.
+                            format!(
+                                "Tenir could not read the image:\n\n```text\n{}\n```",
+                                fenced_tail(&format!("{e}."))
+                            )
+                        } else {
+                            format!("Tenir could not read the image: {e}.")
+                        };
                         notes.push(why.clone());
                         unread = Some(why);
                         None
@@ -421,22 +454,7 @@ impl ClusterTrials {
                         ..Found::default()
                     })),
                     Err(tail) => {
-                        // What the log says may hold what the image's
-                        // config says: it does not close the fence.
-                        let tail = tail.replace("```", "'''");
-                        // A Job that tried twice prints the same words
-                        // twice: they are said once.
-                        let mut lines: Vec<&str> = Vec::new();
-                        for line in tail.lines() {
-                            if !lines.contains(&line) {
-                                lines.push(line);
-                            }
-                        }
-                        let mut tail = lines.join("\n");
-                        if let Some((at, _)) = tail.char_indices().nth(STAGE_TAIL_CHARS_MAX) {
-                            tail.truncate(at);
-                            tail.push('…');
-                        }
+                        let tail = fenced_tail(&tail);
                         let why = format!(
                             "Tenir could not stage the image into {}:\n\n```text\n{tail}\n```",
                             registry.wraps()

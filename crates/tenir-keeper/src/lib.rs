@@ -1100,8 +1100,9 @@ where
         let line: String = why
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
+            .take(draft::HOLD_CHARS_MAX)
             .collect();
-        let why = draft::unmarked(&why);
+        let why = draft::held_reason(&why);
         self.hold_draft_said(status, workload, comments, charter, why, line)
             .await
     }

@@ -1307,3 +1307,38 @@ async fn the_keeper_waits_for_a_secret_that_comes_after_its_pod() {
     assert!(drafted(&said(&keeper, &alice).await).is_some());
     assert!(keeper.sign_in.as_ref().unwrap().missing().is_none());
 }
+
+/// What an image's config says reaches a hold's comment fenced and cut, and
+/// its log line cut, at the one place every hold of an agent's draft passes
+/// (second review, finding 1).
+#[tokio::test]
+async fn a_hold_says_what_an_image_said_fenced_and_bounded() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let helper = host
+        .open_change_as(agent_declaration("growth", "helper"), "alice")
+        .unwrap();
+    let (keeper, stages) = staging(host);
+    let said_words = format!("li\nnux @octocat <!-- tenir:x --> {}", "o".repeat(100_000));
+    let why = format!("Tenir could not read the image:\n\n```text\n{said_words}\n```");
+    *stages.ends.lock().unwrap() = Some(tenir_keeper::draft::Found {
+        unread: Some(why),
+        ..Default::default()
+    });
+    keeper.tick().await;
+    let said = said(&keeper, &helper).await;
+    let held: Vec<&String> = said
+        .iter()
+        .filter(|b| b.contains("Tenir has not drafted `growth/helper` yet"))
+        .collect();
+    assert_eq!(held.len(), 1, "{said:#?}");
+    let held = held[0];
+    assert!(
+        held.chars().count() < tenir_githost::COMMENT_CHARS_MAX,
+        "{}",
+        held.len()
+    );
+    assert!(held.chars().count() < 6000, "{}", held.chars().count());
+    assert_eq!(held.matches("```").count() % 2, 0, "fence closed");
+    assert!(!held.contains("<!-- tenir:x"), "{held}");
+}

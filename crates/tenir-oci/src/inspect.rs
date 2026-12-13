@@ -391,7 +391,7 @@ async fn inspect_within(
                 if os == "unknown" || arch == "unknown" {
                     continue;
                 }
-                found.push(format!("{os}/{arch}"));
+                found.push(format!("{}/{}", quoted(&os), quoted(&arch)));
                 if chosen.is_none() && os == "linux" && arch == architecture {
                     chosen = Some(entry.digest.clone());
                 }
@@ -467,6 +467,18 @@ async fn inspect_within(
 
 /// The inspection of an image from its configuration, as JSON text, and its
 /// layers' sizes.
+/// A value the image's own words gave, in quotes with its escapes and cut
+/// at [`VALUE_CHARS_MAX`] characters, for an error that is said on a pull
+/// request.
+fn quoted(value: &str) -> String {
+    let cut: String = value.chars().take(VALUE_CHARS_MAX).collect();
+    let mut text = format!("{cut:?}");
+    if value.chars().count() > VALUE_CHARS_MAX {
+        text.push('…');
+    }
+    text
+}
+
 pub(crate) fn from_config(
     reference: &str,
     pinned: String,
@@ -479,13 +491,20 @@ pub(crate) fn from_config(
     let config: ImageConfig =
         serde_json::from_str(config).map_err(|e| InspectError::Malformed {
             reference: reference.to_owned(),
-            reason: format!("its configuration is not an image configuration: {e}"),
+            reason: format!(
+                "its configuration is not an image configuration: {}",
+                quoted(&e.to_string())
+            ),
         })?;
     if config.os != "linux" || config.architecture != architecture {
         return Err(InspectError::NoPlatform {
             reference: reference.to_owned(),
             wanted: architecture.to_owned(),
-            found: vec![format!("{}/{}", config.os, config.architecture)],
+            found: vec![format!(
+                "{}/{}",
+                quoted(&config.os),
+                quoted(&config.architecture)
+            )],
         });
     }
     let run = config.config;
@@ -712,6 +731,26 @@ mod tests {
         assert!(bounded.cut.iter().all(|c| !c.contains(&long)));
         // Bounding twice cuts nothing more.
         assert_eq!(bounded.clone().bounded(), bounded);
+    }
+
+    #[test]
+    fn a_config_of_another_platform_is_quoted_and_cut_in_the_error() {
+        let os = format!("li\nnux @team {}", "o".repeat(100_000));
+        let config = serde_json::json!({"os": os, "architecture": "arm64"}).to_string();
+        let e = from_config(
+            "r:1",
+            "r@sha256:0".into(),
+            "sha256:0".into(),
+            None,
+            &config,
+            &[1],
+            "arm64",
+        )
+        .expect_err("another platform");
+        let said = e.to_string();
+        assert!(said.chars().count() < 3 * VALUE_CHARS_MAX, "{}", said.len());
+        assert!(!said.contains('\n'), "{said}");
+        assert!(said.contains("li\\nnux @team"), "{said}");
     }
 
     #[tokio::test]

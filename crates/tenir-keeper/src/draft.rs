@@ -384,6 +384,26 @@ pub fn unmarked(text: &str) -> String {
     text.replace("<!--", "<! --").replace("-->", "-- >")
 }
 
+/// The most characters of a reason an agent's draft is held for that Tenir
+/// says, in a comment or in its log: the stage's tail of
+/// [`crate::trial::STAGE_TAIL_CHARS_MAX`] characters and the words around it.
+pub const HOLD_CHARS_MAX: usize = 4600;
+
+/// `reason` as a hold says it on a pull request: nothing in it reads as one
+/// of Tenir's marks, it is cut at [`HOLD_CHARS_MAX`] characters, and a fence
+/// the cut left open is closed.
+pub fn held_reason(reason: &str) -> String {
+    let mut text = unmarked(reason);
+    if let Some((at, _)) = text.char_indices().nth(HOLD_CHARS_MAX) {
+        text.truncate(at);
+        text.push('…');
+        if text.matches("```").count() % 2 == 1 {
+            text.push_str("\n```");
+        }
+    }
+    text
+}
+
 /// How many of the directories a draft leaves out it names; the others
 /// it counts.
 const NAMED_AT_MOST: usize = 5;
