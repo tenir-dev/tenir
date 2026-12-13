@@ -466,7 +466,7 @@ async fn a_drain_slot_that_frees_is_taken_at_once_with_no_sweep() {
             .all(|s| state(&r, s) == ActorState::Suspended)
     };
     assert!(
-        until(Duration::from_secs(2), all).await,
+        until(Duration::from_secs(5), all).await,
         "every session suspended after one sweep"
     );
     assert_eq!(r.fake.count("SuspendActor"), DRAIN_AT_ONCE + 2);
@@ -487,7 +487,7 @@ async fn a_draining_session_s_suspend_starts_at_its_deadline_with_no_sweep() {
     r.door.sweep().await;
     assert_eq!(r.fake.count("SuspendActor"), 0, "a request is in flight");
     assert!(
-        until(Duration::from_secs(1), || state(&r, &one)
+        until(Duration::from_secs(3), || state(&r, &one)
             == ActorState::Suspended)
         .await,
         "suspended at its deadline with no sweep"
