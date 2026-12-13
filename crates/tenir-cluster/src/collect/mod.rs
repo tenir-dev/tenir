@@ -506,43 +506,54 @@ pub fn node_info(node: &Node) -> NodeInfo {
     }
 }
 
-/// The scheduler's view of a pod: its containers' requests summed, or its
-/// largest init container's when that is more, plus its overhead.
+/// The scheduler's view of a pod, as Kubernetes counts it: its containers'
+/// requests summed with those of its init containers that restart always
+/// (sidecars, which run beside the containers), or, when more, the most
+/// that any one init container asks with the sidecars started before it;
+/// plus its overhead. Kubernetes' own sum
+/// (<https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/#resource-sharing-within-containers>):
+/// the door's key relay is such a sidecar.
 pub fn requests(pods: &[Pod]) -> Requests {
     let mut total = Requests::default();
     for pod in pods {
         let Some(spec) = &pod.spec else { continue };
-        let of = |containers: &mut dyn Iterator<Item = &k8s_openapi::api::core::v1::Container>| {
-            containers
-                .map(|c| {
-                    let requests = c
-                        .resources
-                        .as_ref()
-                        .and_then(|r| r.requests.clone())
-                        .unwrap_or_default();
-                    (
-                        quantity::cpu_millis(&requests),
-                        quantity::memory_bytes(&requests),
-                    )
-                })
-                .collect::<Vec<_>>()
+        let asked = |c: &k8s_openapi::api::core::v1::Container| {
+            let requests = c
+                .resources
+                .as_ref()
+                .and_then(|r| r.requests.clone())
+                .unwrap_or_default();
+            (
+                quantity::cpu_millis(&requests),
+                quantity::memory_bytes(&requests),
+            )
         };
-        let main = of(&mut spec.containers.iter());
-        let init = of(&mut spec.init_containers.iter().flatten());
+        let (mut cpu, mut memory) = spec
+            .containers
+            .iter()
+            .map(asked)
+            .fold((0, 0), |(c, m), (cc, mm)| (c + cc, m + mm));
+        // The sidecars started so far, and the most any init step holds.
+        let (mut sidecars_cpu, mut sidecars_memory) = (0, 0);
+        let (mut init_cpu, mut init_memory) = (0, 0);
+        for init in spec.init_containers.iter().flatten() {
+            let (c, m) = asked(init);
+            let held = if init.restart_policy.as_deref() == Some("Always") {
+                cpu += c;
+                memory += m;
+                sidecars_cpu += c;
+                sidecars_memory += m;
+                (sidecars_cpu, sidecars_memory)
+            } else {
+                (c + sidecars_cpu, m + sidecars_memory)
+            };
+            init_cpu = init_cpu.max(held.0);
+            init_memory = init_memory.max(held.1);
+        }
         let overhead = spec.overhead.clone().unwrap_or_default();
-        let cpu = main
-            .iter()
-            .map(|r| r.0)
-            .sum::<u64>()
-            .max(init.iter().map(|r| r.0).max().unwrap_or(0));
-        let memory = main
-            .iter()
-            .map(|r| r.1)
-            .sum::<u64>()
-            .max(init.iter().map(|r| r.1).max().unwrap_or(0));
         total.pods += 1;
-        total.cpu_millis += cpu + quantity::cpu_millis(&overhead);
-        total.memory_bytes += memory + quantity::memory_bytes(&overhead);
+        total.cpu_millis += cpu.max(init_cpu) + quantity::cpu_millis(&overhead);
+        total.memory_bytes += memory.max(init_memory) + quantity::memory_bytes(&overhead);
     }
     total
 }
@@ -582,10 +593,10 @@ fn workload(
 
 #[cfg(test)]
 mod tests {
-    use k8s_openapi::api::core::v1::{Node, NodeSpec, Taint};
+    use k8s_openapi::api::core::v1::{Node, NodeSpec, Pod, Taint};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
-    use super::node_info;
+    use super::{node_info, requests};
 
     fn taint(key: &str, value: Option<&str>, effect: &str) -> Taint {
         Taint {
@@ -639,6 +650,67 @@ mod tests {
         assert!(
             open.schedulable && !open.cordoned && open.taints.is_empty(),
             "{open:?}"
+        );
+    }
+
+    fn container(name: &str, cpu: &str, memory: &str, restart: Option<&str>) -> serde_json::Value {
+        let mut c = serde_json::json!({
+            "name": name,
+            "resources": { "requests": { "cpu": cpu, "memory": memory } },
+        });
+        if let Some(restart) = restart {
+            c["restartPolicy"] = restart.into();
+        }
+        c
+    }
+
+    fn pod(containers: Vec<serde_json::Value>, init: Vec<serde_json::Value>) -> Pod {
+        serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "p" },
+            "spec": { "containers": containers, "initContainers": init },
+        }))
+        .unwrap()
+    }
+
+    /// Review of #317, finding 6: an init container that restarts always,
+    /// as the door's key relay, runs beside the containers, so its requests
+    /// add to theirs; a plain init container runs before them, with the
+    /// sidecars started before it, and counts only when it asks more.
+    #[test]
+    fn a_sidecar_s_requests_add_to_the_containers_and_an_init_container_s_do_not() {
+        let mib = 1 << 20;
+        // The door's pod: Envoy's 100m and 128Mi and the key relay's 10m
+        // and 32Mi.
+        let door = pod(
+            vec![container("envoy", "100m", "128Mi", None)],
+            vec![container("key-relay", "10m", "32Mi", Some("Always"))],
+        );
+        let counted = requests(&[door]);
+        assert_eq!(
+            (counted.pods, counted.cpu_millis, counted.memory_bytes),
+            (1, 110, 160 * mib)
+        );
+        // A plain init container that asks less counts for nothing.
+        let plain = pod(
+            vec![container("app", "100m", "128Mi", None)],
+            vec![container("wait", "10m", "32Mi", None)],
+        );
+        let counted = requests(&[plain]);
+        assert_eq!((counted.cpu_millis, counted.memory_bytes), (100, 128 * mib));
+        // One that asks more counts with the sidecars started before it,
+        // not with one started after it.
+        let big = pod(
+            vec![container("app", "100m", "128Mi", None)],
+            vec![
+                container("relay", "10m", "32Mi", Some("Always")),
+                container("migrate", "500m", "64Mi", None),
+                container("late", "20m", "16Mi", Some("Always")),
+            ],
+        );
+        let counted = requests(&[big]);
+        assert_eq!(
+            (counted.cpu_millis, counted.memory_bytes),
+            (510, (128 + 32 + 16) * mib)
         );
     }
 }
