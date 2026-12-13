@@ -199,11 +199,11 @@ async fn a_503_the_door_reports_is_acted_on_by_nothing() {
 /// crash window is not left crashed for the term. Its caller reads a fixed
 /// sentence with a `Retry-After` until the window has passed, and the sweep
 /// then reverts it, so its answers carry `Tenir-Session-Restored`. (A
-/// window of 2 s here.) Fails when such a session is given up.
+/// window of 6 s here, wide enough for a slow runner's first steps.) Fails when such a session is given up.
 #[tokio::test]
 async fn a_session_a_new_leader_will_not_revert_yet_is_reverted_once_it_may() {
     let file = quick(|_| {});
-    let window = Duration::from_secs(2);
+    let window = Duration::from_secs(6);
     let r = rig_tuned(file.clone(), |d| {
         d.set_suspend_quiet(QUIET);
         d.set_crash_window(window);
@@ -223,6 +223,12 @@ async fn a_session_a_new_leader_will_not_revert_yet_is_reverted_once_it_may() {
     r.door.logged(&line(&id, 200));
     assert_eq!(r.fake.count("RevertActor"), 1);
     // It crashes again within the window, in the replica's first.
+    let since = r.driver.leadership().alone_since().unwrap();
+    assert!(
+        since.elapsed() + Duration::from_secs(2) < window,
+        "the test's steps took {:?} of the window",
+        since.elapsed()
+    );
     r.fake.kill_sandbox("growth", &one);
     pass(&r).await;
     let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
@@ -243,7 +249,6 @@ async fn a_session_a_new_leader_will_not_revert_yet_is_reverted_once_it_may() {
     r.door.sweep().await;
     assert_eq!(r.fake.count("RevertActor"), 1);
     // Once the replica has led alone for the window, the sweep reverts it.
-    let since = r.driver.leadership().alone_since().unwrap();
     tokio::time::sleep_until(since + window + Duration::from_millis(20)).await;
     r.door.sweep().await;
     assert_eq!(r.fake.count("RevertActor"), 2);

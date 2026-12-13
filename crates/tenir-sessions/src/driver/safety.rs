@@ -1979,7 +1979,8 @@ async fn a_revert_whose_answer_and_next_read_were_lost_is_said_at_a_later_read()
 #[tokio::test]
 async fn a_new_leader_reverts_a_second_crash_late_not_never() {
     let mut r = rig().await;
-    let window = Duration::from_secs(2);
+    // Wide enough for a slow runner's first steps.
+    let window = Duration::from_secs(6);
     r.driver.set_crash_window(window);
     let agent = notes();
     let live = saved_running(&r, &agent, "live").await;
@@ -1987,6 +1988,11 @@ async fn a_new_leader_reverts_a_second_crash_late_not_never() {
     assert!(matches!(done, Reverted::Done(_)), "{done:?}");
     r.control.resume_actor(TEAM, &live).await.unwrap();
     let alone_since = r.driver.leadership().alone_since().unwrap();
+    assert!(
+        alone_since.elapsed() + Duration::from_secs(2) < window,
+        "the test's steps took {:?} of the window",
+        alone_since.elapsed()
+    );
     assert_eq!(
         crash_and_revert(&r, &agent, &live).await.unwrap(),
         Reverted::NotYet {
