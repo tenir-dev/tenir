@@ -785,6 +785,76 @@ async fn an_agent_whose_image_was_not_read_or_staged_gets_no_draft_until_it_is()
     }
 }
 
+/// Every draft the keeper writes from an image's volumes reads back and
+/// passes the gate's rule for kept directories: of nested volumes the
+/// outermost, of the same directory written two ways one, and at most the
+/// gate's limit, each left out said on the card (review finding 2).
+#[tokio::test]
+async fn an_agent_s_drafted_kept_directories_pass_the_record_and_the_gate() {
+    let many: Vec<String> = (0..40).map(|n| format!("/v{n:02}")).collect();
+    let cases: Vec<(Vec<String>, Vec<&str>, &str)> = vec![
+        (
+            vec!["/data".into(), "/data/cache".into()],
+            vec!["/data"],
+            "The draft leaves out /data/cache (inside /data)",
+        ),
+        (
+            vec!["/data/cache".into(), "/data/".into(), "/data".into()],
+            vec!["/data"],
+            "The image declares /data more than once",
+        ),
+        (
+            many.clone(),
+            many[..31].iter().map(String::as_str).collect(),
+            "The image declares 40 directories a session could keep, and an agent keeps at most 31",
+        ),
+        (
+            vec!["relative".into(), "/run/ate/x".into(), "/state".into()],
+            vec!["/state"],
+            "which a session cannot keep",
+        ),
+    ];
+    for (volumes, kept, said_why) in cases {
+        let dir = TempDir::new().unwrap();
+        let host = host(&dir);
+        let helper = host
+            .open_change_as(agent_declaration("growth", "helper"), "alice")
+            .unwrap();
+        let (keeper, stages) = staging(host);
+        let mut found = staged_found("ghcr.io/acme/helper:1.0");
+        found.inspection.as_mut().unwrap().volumes = volumes.clone();
+        *stages.ends.lock().unwrap() = Some(found);
+        keeper.tick().await;
+        let said = said(&keeper, &helper).await;
+        let card = said
+            .iter()
+            .find(|b| tenir_githost::drafted::is_card(b))
+            .unwrap_or_else(|| panic!("{volumes:?}: no card: {said:#?}"));
+        let draft = tenir_githost::drafted::Draft::read(card).unwrap();
+        let text = String::from_utf8(draft.files["workloads/growth/helper/workload.yaml"].clone())
+            .unwrap();
+        let workload: tenir_record::workload::Workload = tenir_record::parse::from_yaml(&text)
+            .unwrap_or_else(|e| panic!("{volumes:?}: the draft does not read: {e:?}\n{text}"));
+        let files: Vec<String> = workload
+            .kept_files()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(files, kept, "{volumes:?}");
+        assert!(
+            files.len() <= tenir_record::agent::template::KEPT_DIRS_MAX,
+            "{volumes:?}"
+        );
+        // The gate's dry run on the card names no refusal of the kept
+        // directories (the lab charter refuses agents for another reason).
+        assert!(
+            !card.contains("keep.files has") && !card.contains("lie one inside the other"),
+            "{volumes:?}: {card}"
+        );
+        assert!(card.contains(said_why), "{volumes:?}: {said_why}\n{card}");
+    }
+}
+
 /// What the stage Job reports is checked: a staged image outside the
 /// charter's registry, or with another digest than the inspected image's,
 /// holds the draft with the reason (review finding 10).

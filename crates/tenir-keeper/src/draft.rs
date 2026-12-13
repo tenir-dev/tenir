@@ -14,7 +14,8 @@ use tenir_charter::{Outcome, Request, Revision, verdict};
 use tenir_oci::Inspection;
 use tenir_packs::Index;
 use tenir_packs::sizing::{HEADROOM, MEMORY_STEP};
-use tenir_record::agent::UrlPath;
+use tenir_record::agent::template::{KEPT_DIRS_MAX, READY_PATH_CHARS_MAX};
+use tenir_record::agent::{KeptDir, UrlPath};
 use tenir_record::charter::{Allocation, Charter, DRAFT};
 use tenir_record::parse::from_yaml;
 use tenir_record::scenario::Scenario;
@@ -343,6 +344,102 @@ pub fn agent_held(found: &Found, charter: &Charter) -> Option<String> {
     None
 }
 
+/// How many of the directories a draft leaves out it names; the others
+/// it counts.
+const NAMED_AT_MOST: usize = 5;
+
+/// `items` named, at most [`NAMED_AT_MOST`] of them, and the others counted.
+fn some_of(items: &[String]) -> String {
+    if items.len() <= NAMED_AT_MOST {
+        return crate::build::and_list(items);
+    }
+    format!(
+        "{} and {} more",
+        items[..NAMED_AT_MOST].join(", "),
+        items.len() - NAMED_AT_MOST
+    )
+}
+
+/// The directories a draft keeps from an image's volumes, so that the file
+/// passes the record's check and the gate: of the directories that lie one
+/// inside the other, the outermost; of those that are the same directory
+/// written two ways, one; and at most [`KEPT_DIRS_MAX`], in the order the
+/// image lists them. With them, a sentence for each kind of volume left out
+/// and why.
+pub fn kept_from_volumes(volumes: &[String]) -> (Vec<KeptDir>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut parsed = Vec::new();
+    let mut unkept = Vec::new();
+    let mut why = None;
+    for volume in volumes {
+        match KeptDir::parse(volume) {
+            Ok(dir) => parsed.push(dir),
+            Err(e) => {
+                why.get_or_insert(e);
+                unkept.push(format!("{volume:?}"));
+            }
+        }
+    }
+    if !unkept.is_empty() {
+        warnings.push(format!(
+            "The image declares {} {}, which a session cannot keep: {}.",
+            if unkept.len() == 1 {
+                "the volume"
+            } else {
+                "the volumes"
+            },
+            some_of(&unkept),
+            why.unwrap_or_default()
+        ));
+    }
+    // The outermost first: a directory is kept unless one kept already is
+    // it or holds it.
+    let mut by_depth: Vec<&KeptDir> = parsed.iter().collect();
+    by_depth.sort_by_key(|d| (d.as_str().matches('/').count(), d.as_str().to_owned()));
+    let mut outermost: Vec<&KeptDir> = Vec::new();
+    let mut inside = Vec::new();
+    let mut twice = Vec::new();
+    for dir in by_depth {
+        match outermost.iter().find(|k| k.overlaps(dir)) {
+            Some(k) if *k == dir => twice.push(dir.to_string()),
+            Some(k) => inside.push(format!("{dir} (inside {k})")),
+            None => outermost.push(dir),
+        }
+    }
+    let mut kept: Vec<KeptDir> = Vec::new();
+    for dir in &parsed {
+        if outermost.contains(&dir) && !kept.contains(dir) {
+            kept.push(dir.clone());
+        }
+    }
+    if !twice.is_empty() {
+        twice.dedup();
+        warnings.push(format!(
+            "The image declares {} more than once, written two ways: the draft keeps each once.",
+            some_of(&twice)
+        ));
+    }
+    if !inside.is_empty() {
+        warnings.push(format!(
+            "The draft leaves out {}: a session keeps a directory with all it holds, so the record takes no directory inside another.",
+            some_of(&inside)
+        ));
+    }
+    if kept.len() > KEPT_DIRS_MAX {
+        let over: Vec<String> = kept
+            .split_off(KEPT_DIRS_MAX)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        warnings.push(format!(
+            "The image declares {} directories a session could keep, and an agent keeps at most {KEPT_DIRS_MAX}: the draft keeps the first {KEPT_DIRS_MAX} and leaves out {}. Keep under keep.files those that hold what a session must find again.",
+            KEPT_DIRS_MAX + over.len(),
+            some_of(&over)
+        ));
+    }
+    (kept, warnings)
+}
+
 /// The draft of an agent, from its inspection and its stage, with no trial.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentDraft {
@@ -449,6 +546,10 @@ pub fn complete_agent(
     match (&serve.ready, inspection.and_then(|i| i.health_path.as_deref())) {
         (Some(_), _) => {}
         (None, Some(path)) => match UrlPath::parse(path) {
+            Ok(path) if path.as_str().len() > READY_PATH_CHARS_MAX => warnings.push(format!(
+                "The image's health check asks a path of {} characters, and Agent Substrate's wakeup probe takes at most {READY_PATH_CHARS_MAX}, so the draft names no ready path. Write serve.ready yourself before you accept.",
+                path.as_str().len()
+            )),
             Ok(path) => {
                 read.push(format!(
                     "its health check asks {path}, which becomes serve.ready"
@@ -487,15 +588,8 @@ pub fn complete_agent(
         && let Some(i) = inspection
         && !i.volumes.is_empty()
     {
-        let mut files = Vec::new();
-        for volume in &i.volumes {
-            match tenir_record::agent::KeptDir::parse(volume) {
-                Ok(dir) => files.push(dir),
-                Err(e) => warnings.push(format!(
-                    "The image declares the volume {volume}, which a session cannot keep: {e}."
-                )),
-            }
-        }
+        let (files, left_out) = kept_from_volumes(&i.volumes);
+        warnings.extend(left_out);
         if !files.is_empty() {
             let names: Vec<String> = files.iter().map(ToString::to_string).collect();
             read.push(format!(
