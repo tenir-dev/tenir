@@ -2987,6 +2987,108 @@ async fn the_clean_up_of_leftover_changes_closes_a_placement_again_whose_agent_i
     );
 }
 
+/// Changed again while open (register T28): the owner changes the agent's
+/// file again while Tenir's change that places it again waits for its
+/// gate. The keeper's clean-up of its leftover changes closes that change,
+/// which would place a file that is no longer the accepted one, and says
+/// why on it, as it closes any change of its own that the record no longer
+/// leads to; the same tick opens one for the file as it is now. One change
+/// is open at the end, the status names it, the closed one is nobody's
+/// decline, and merged, the open one places the file as it is now: the
+/// first change's dropped caller stays dropped, and the second's added
+/// caller is listed.
+#[tokio::test]
+async fn changed_again_while_open() {
+    let record = placed_with_two_callers();
+    let dir = TempDir::new().unwrap();
+    let (host, pass) = host_held(&dir, &record);
+    let keeper = keeper(host);
+    let helper = workload("growth/release-helper");
+
+    // The owner drops a caller; Tenir places it again.
+    owner_merges(&keeper.host, NO_NEW_VERSION[0].1).await;
+    let Status::Opened { change: first, .. } = keeper.tick().await else {
+        panic!("the first change was to open");
+    };
+    // While it waits for its gate, the owner adds a caller.
+    owner_merges(&keeper.host, |t| {
+        t.replace(
+            "\"pod:helpdesk/web\"",
+            "\"pod:helpdesk/web\", \"pod:helpdesk/ops\"",
+        )
+    })
+    .await;
+    let status = keeper.tick().await;
+    let Status::Opened {
+        change: second,
+        title,
+    } = &status
+    else {
+        panic!("{status:?}");
+    };
+    assert_ne!(*second, first);
+    assert_eq!(title, "Place growth/release-helper again on lab");
+    assert_eq!(
+        open_numbers(&keeper.host).await,
+        [*second],
+        "one open change"
+    );
+    let said = closed_saying(&keeper.host, first).await.unwrap_or_default();
+    assert!(
+        said.contains("It places growth/release-helper again as its file was when it opened, and the file changed since."),
+        "{said}"
+    );
+    assert_eq!(
+        keeper.agents_said()[&helper],
+        format!("Tenir places it again in #{second}")
+    );
+    assert!(
+        keeper.closed.lines().is_empty(),
+        "{:?}",
+        keeper.closed.lines()
+    );
+    // A tick more opens nothing and says the same.
+    let status = keeper.tick().await;
+    assert!(!matches!(status, Status::Opened { .. }), "{status:?}");
+    assert_eq!(open_numbers(&keeper.host).await, [*second]);
+    assert_eq!(
+        keeper.agents_said()[&helper],
+        format!("Tenir places it again in #{second}")
+    );
+
+    // Its gate passes and the keeper merges it: the agent is placed as its
+    // file is now, and nothing more opens.
+    pass.store(true, std::sync::atomic::Ordering::SeqCst);
+    let status = keeper.tick().await;
+    assert!(
+        matches!(status, Status::Merged { change, .. } if change == *second),
+        "{status:?}"
+    );
+    let main = at(&keeper.host, "main");
+    let entry = &main.platforms[&lab()].agents[2];
+    assert!(
+        agent_placed_as_accepted(entry, &main.workloads[&helper].workload),
+        "{entry:?}"
+    );
+    let callers: Vec<String> = entry
+        .serve
+        .callers
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        callers.contains(&"pod:helpdesk/ops".to_owned()),
+        "{callers:?}"
+    );
+    assert!(
+        !callers.contains(&"pod:helpdesk/bot".to_owned()),
+        "{callers:?}"
+    );
+    let status = keeper.tick().await;
+    assert!(!matches!(status, Status::Opened { .. }), "{status:?}");
+    assert!(open_numbers(&keeper.host).await.is_empty());
+}
+
 /// A change placed again that a person closed is said, with the pull
 /// request to reopen, and nothing else opens for it; a later change of the
 /// file is a change of its own.

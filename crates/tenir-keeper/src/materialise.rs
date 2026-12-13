@@ -235,6 +235,46 @@ fn again_branch(branch_prefix: &str, entry: &PlacedAgent) -> String {
     )
 }
 
+/// The agent that `branch`, a change of Tenir's that places one again,
+/// places, when the record no longer leads to that change: the agent's
+/// accepted file changed again since it opened, so that it would place a
+/// file that is no longer the accepted one, or the agent is placed as its
+/// file is now, or its change is a new version now. The keeper's clean-up
+/// of its leftover changes closes such a change, as it closes any other
+/// that the record no longer leads to, and the same tick opens the one the
+/// record leads to now, if any: one change at a time places the agent
+/// again, as its file now is.
+pub fn overtaken_again(
+    record: &Snapshot,
+    cluster: &Name,
+    branch_prefix: &str,
+    branch: &str,
+) -> Option<WorkloadRef> {
+    let rest = branch.strip_prefix(branch_prefix)?;
+    if !rest.starts_with("place-again/") {
+        return None;
+    }
+    let workload = crate::leftover::named_workload(rest)?;
+    let leads_to = record
+        .platforms
+        .get(cluster)
+        .and_then(|p| p.agents.iter().find(|a| a.workload == workload))
+        .and_then(|placed| {
+            let file = &record
+                .workloads
+                .get(&workload)
+                .filter(|dir| accepts_agent(dir))?
+                .workload;
+            if agent_placed_as_accepted(placed, file) || !placed.same_version(file) {
+                return None;
+            }
+            PlacedAgent::of(&workload, file, placed.placed_at)
+                .ok()
+                .map(|entry| again_branch(branch_prefix, &entry))
+        });
+    (leads_to.as_deref() != Some(branch)).then_some(workload)
+}
+
 fn short(image: &ImageRef) -> String {
     let digest = image.digest().unwrap_or_default();
     let hex = digest.split_once(':').map_or(digest, |(_, h)| h);

@@ -5,7 +5,9 @@
 //! can be moved back, and a workload can leave the record, while a pull
 //! request about either is open. A workload can also come back, or leave
 //! the platform by a person's hand, while Tenir's pull request to take it
-//! off is open. Such a pull request would wait for a person, and everything
+//! off is open, and an agent's file can change again while Tenir's pull
+//! request to place it again is open. Such a pull request would wait for a
+//! person, or place what is no longer accepted, and everything
 //! else would wait behind it, so the keeper withdraws it: it says why on
 //! the pull request, then closes it. Whatever it cannot tell for certain
 //! stays open, and so does every decision that a person answered.
@@ -151,6 +153,17 @@ where
             ))
         } else if let Some(why) = self.nothing_to_take_off(record, reads, rest) {
             Some(why)
+        } else if let Some(agent) = materialise::overtaken_again(
+            record,
+            &self.cluster,
+            &self.branch_prefix,
+            &change.change.branch,
+        )
+        .filter(|_| reads)
+        {
+            Some(format!(
+                "It places {agent} again as its file was when it opened, and the file changed since. Tenir places {agent} again as its file is now, in a change of its own, if anything of it is still to place."
+            ))
         } else if self.on_main(change, head).await? == Some(false) {
             Some(
                 "It was made on a commit that main no longer holds: merging it would bring that history back. Tenir opens it again, on main as it is, if the record still leads to it."
