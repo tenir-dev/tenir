@@ -525,6 +525,37 @@ async fn a_drain_suspend_that_keeps_failing_past_its_deadline_waits_between_trie
     assert_eq!(state(&r, &one), ActorState::Running);
 }
 
+/// The second review of tenir-dev/tenir#325, finding 4: a session on a
+/// draining worker that waits for its turn among the worker's four is no
+/// session to make room with: a room suspend of it would run beside the
+/// four. With every place taken, a new session is refused instead. Fails
+/// when the room suspend picks it.
+#[tokio::test]
+async fn a_room_suspend_does_not_pick_a_session_of_a_draining_worker() {
+    let at_once = DRAIN_AT_ONCE + 1;
+    let r = two_workers(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = u32::try_from(at_once).unwrap();
+    }))
+    .await;
+    for n in 0..at_once {
+        let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), &format!("s{n}")).await;
+        r.door.logged(&line(&id, 200));
+        assert_eq!(worker_of(&r, &actor).as_deref(), Some("w1"));
+    }
+    r.fake.delay("SuspendActor", Duration::from_millis(600));
+    r.fake.drain_worker("w1");
+    r.door.sweep().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(r.fake.in_server("SuspendActor"), DRAIN_AT_ONCE);
+    let refused = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("new")))
+            .await,
+    );
+    assert_eq!(refused.0, 503, "{refused:?}");
+    assert_eq!(r.fake.most_at_once("SuspendActor"), DRAIN_AT_ONCE);
+}
+
 /// What the driver logs of a 503 the door answered for a request it let in,
 /// for the cluster check that records a dead process on a real Agent
 /// Substrate: the line's flags, Envoy's details, the body's length and the

@@ -452,7 +452,10 @@ impl<L: Lease> Door<L> {
     /// The running session of `file`'s agent that has been quiet longest,
     /// with no request in flight, nothing under way and no place held for
     /// it: the one that makes room (design 6.4 step 3), and how long it has
-    /// been quiet. None while this replica is not settled.
+    /// been quiet. None while this replica is not settled. A session on a
+    /// draining worker is none: its own suspend is coming, and one more
+    /// beside the worker's [`super::DRAIN_AT_ONCE`] would load the node the
+    /// cap spares.
     fn victim(
         &self,
         flight: &Flight,
@@ -471,6 +474,7 @@ impl<L: Lease> Door<L> {
             .filter(|(actor, _)| {
                 !life.busy.contains_key(*actor)
                     && !life.crashed.contains_key(*actor)
+                    && !life.draining.contains_key(*actor)
                     && !life.backing_off(actor, now)
                     && !life.held_for(actor, now, hold)
             })
