@@ -318,12 +318,27 @@ pub fn agent_held(found: &Found, charter: &Charter) -> Option<String> {
     if found.inspection.is_none() {
         return Some(notes().unwrap_or_else(|| "Tenir has not read the image.".to_owned()));
     }
-    if let Some(registry) = charter.registry()
-        && found.staged.is_none()
-    {
-        return Some(notes().unwrap_or_else(|| {
-            format!("Tenir has not staged the image into {}.", registry.wraps())
-        }));
+    if let Some(registry) = charter.registry() {
+        let Some(staged) = &found.staged else {
+            return Some(notes().unwrap_or_else(|| {
+                format!("Tenir has not staged the image into {}.", registry.wraps())
+            }));
+        };
+        // The stage Job runs Tenir's own image, but what it reports is
+        // checked all the same: the staged image lies under the charter's
+        // registry and is the inspected image, by its digest.
+        let under = format!("{}/", registry.wraps().as_str().trim_end_matches('/'));
+        let inspected = found.inspection.as_ref().map(|i| i.digest.as_str());
+        let digest = ImageRef::parse(staged)
+            .ok()
+            .and_then(|i| i.digest().map(str::to_owned));
+        if !staged.starts_with(&under) || digest.is_none() || digest.as_deref() != inspected {
+            return Some(format!(
+                "The stage reported the image {staged:?}, which is not the inspected image ({}) under {}: Tenir drafts nothing from it.",
+                inspected.unwrap_or("no digest"),
+                registry.wraps()
+            ));
+        }
     }
     None
 }

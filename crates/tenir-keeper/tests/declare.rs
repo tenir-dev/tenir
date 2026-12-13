@@ -785,6 +785,45 @@ async fn an_agent_whose_image_was_not_read_or_staged_gets_no_draft_until_it_is()
     }
 }
 
+/// What the stage Job reports is checked: a staged image outside the
+/// charter's registry, or with another digest than the inspected image's,
+/// holds the draft with the reason (review finding 10).
+#[tokio::test]
+async fn an_agent_staged_elsewhere_or_under_another_digest_gets_no_draft() {
+    let other = format!("sha256:{}", "6".repeat(64));
+    for staged in [
+        format!("ghcr.io/elsewhere/helper:stage-5555555555555555@{STAGED_DIGEST}"),
+        format!("ghcr.io/acme/agents-not/helper@{STAGED_DIGEST}"),
+        format!("ghcr.io/acme/agents/helper:stage-6666666666666666@{other}"),
+        "ghcr.io/acme/agents/helper:stage-5555555555555555".to_owned(),
+        "not an image".to_owned(),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let host = host(&dir);
+        let helper = host
+            .open_change_as(agent_declaration("growth", "helper"), "alice")
+            .unwrap();
+        let (keeper, stages) = staging(host);
+        *stages.ends.lock().unwrap() = Some(tenir_keeper::draft::Found {
+            staged: Some(staged.clone()),
+            ..staged_found("ghcr.io/acme/helper:1.0")
+        });
+        keeper.tick().await;
+        let said = said(&keeper, &helper).await;
+        assert!(
+            !said.iter().any(|b| tenir_githost::drafted::is_card(b)),
+            "{staged}: {said:#?}"
+        );
+        assert!(
+            said.iter()
+                .any(|b| b.contains("Tenir has not drafted `growth/helper` yet")
+                    && b.contains("The stage reported the image")
+                    && b.contains(STAGED_DIGEST)),
+            "{staged}: {said:#?}"
+        );
+    }
+}
+
 /// A trial that reads the image when `file` is there, and says otherwise
 /// why it could not.
 struct Reads {
