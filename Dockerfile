@@ -3,7 +3,7 @@
 # The Tenir image: the static tenir binary for one Linux architecture, and
 # git, which tenir uses for every repository operation. The release workflow
 # builds the binaries first and puts them under dist/linux-<arch>/.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 RUN apk add --no-cache git ca-certificates \
     && adduser -D -u 10001 -h /home/tenir tenir
