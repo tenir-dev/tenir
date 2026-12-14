@@ -3820,6 +3820,16 @@ async fn a_declared_agent_runs_once_before_its_card_and_a_slow_one_is_refused() 
     );
     let card = card_of(&keeper, &helper).unwrap();
     assert!(card.contains("Trial run:       tried once"), "{card}");
+    // The keeper keeps the Job's own line, which the card's start is from.
+    assert!(
+        keeper
+            .trials_read()
+            .iter()
+            .any(|(n, seen)| *n == helper.number
+                && tenir_keeper::agent_trial::measured_start(seen) == Some(1_400)),
+        "{:?}",
+        keeper.trials_read()
+    );
     assert!(
         card.contains("at the draft allocation of 1 CPU and 2Gi"),
         "{card}"

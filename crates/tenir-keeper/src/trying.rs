@@ -84,7 +84,13 @@ pub(crate) struct Trying {
     /// Whether main moved in what a card reads, by declaration, the main
     /// the card was made on and main now: read once for each.
     moved: BTreeMap<(u64, String, String), bool>,
+    /// What the trials' Jobs printed, as the keeper read it, by declaration:
+    /// the last [`READ_KEPT`] of them.
+    pub read: Vec<(u64, agent_trial::Seen)>,
 }
+
+/// How many of the trials' lines the keeper keeps for its readers.
+const READ_KEPT: usize = 20;
 
 impl Trying {
     pub fn start_tick(&mut self) {
@@ -358,6 +364,11 @@ where
                     Ok(seen) => seen,
                     Err(why) => return card(Outcome::Failed(why)),
                 };
+                if let Ok(mut trying) = self.trying.lock() {
+                    trying.read.push((number, seen.clone()));
+                    let over = trying.read.len().saturating_sub(READ_KEPT);
+                    trying.read.drain(..over);
+                }
                 let exposed = found
                     .inspection
                     .as_ref()

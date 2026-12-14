@@ -168,6 +168,15 @@ pub fn read(log: &str) -> Option<Seen> {
         })
 }
 
+/// The start a Job's line measured: the first answer that is not the
+/// router's "still resuming" or "no worker has room", as [`judge`] reads it.
+pub fn measured_start(seen: &Seen) -> Option<u64> {
+    seen.answers
+        .iter()
+        .find(|a| !goes_on(a.status, &a.said, a.door.as_deref()))
+        .map(|a| a.after_ms)
+}
+
 /// What the Job does with an answer: waits on, or stops.
 pub fn goes_on(status: u16, said: &str, door: Option<&str>) -> bool {
     door.is_none() && status == 503 && (resuming(said) || no_room(said))

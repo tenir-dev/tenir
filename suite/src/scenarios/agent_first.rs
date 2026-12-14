@@ -17,22 +17,18 @@
 //! --agent` with the sample's tag and two callers, and adds what she knows
 //! (`fixtures/records/agent-first/declared/notes.yaml`), leaving out the
 //! digest, the ready path and the kept directory. The keeper stages the
-//! image into the charter's registry by its digest with a Job. The trial
-//! comes before the card: the declaration asks for the
-//! platform the trial runs on, and the keeper builds Agent Substrate, the
-//! worker pool and the door, and no AX, which ops approve; then it places
-//! the draft version for the trial in a change of the class `team`, which
-//! brings growth's session driver and which ops approve too; then a Job
-//! under growth's scenario account calls the draft version once through the
-//! door's candidate route, times its cold start and reads its ready path,
-//! and the keeper posts the card. The scenario checks that the card carries
-//! what was measured and says what was not, that the trial left no Job and
-//! no session, that the draft names the staged image, held in that registry
+//! image into the charter's registry by its digest with a Job. A
+//! declaration alone asks ops for nothing, and growth has no agent placed
+//! yet, so Tenir does not try the image before the card: the card says it
+//! was not tried and why, and nothing waits for ops before it. The scenario
+//! checks that the draft names the staged image, held in that registry
 //! under the sample's digest, and carries what the inspection read of the
 //! image: port 80, `/healthz` from its health check, `/data` from its
-//! volume. alice accepts with `tenir accept`. Then the keeper places the
-//! agent over its trial's entry, alone, the placement entry and the actor
-//! template naming the staged image, and its platform checks pass. Then,
+//! volume. alice accepts with `tenir accept`. Then the keeper builds Agent
+//! Substrate, the worker pool and the door, and no AX, and places the agent
+//! with its team's session driver, which ops approve, the placement entry
+//! and the actor template naming the staged image, and its platform checks
+//! pass. Then,
 //! from pods that call the door's address over
 //! TLS with the cluster's trust bundle and a projected token for the door's
 //! audience, as an owner's caller does:
@@ -52,10 +48,15 @@
 //!   The reach is not changed here: the sample calls no host;
 //! - alice declares a second agent, the sample built to listen on 8080
 //!   whatever `PORT` says: Tenir places its draft version for the trial,
-//!   alone now that growth has an agent, runs it once, and does not propose
-//!   it: the declaration says why, with what was measured. Then the draft
+//!   alone now that growth has an agent, at the charter's draft allocation,
+//!   runs it once, and does not propose it: the declaration says why, the
+//!   wakeup probe on port 80 that got no answer. Then the draft
 //!   version comes off, and nothing of it is left: no entry, no file, no
 //!   Job, no session and no template;
+//! - alice declares the notes sample again, as notes-twin: Tenir tries it
+//!   the same way, and its card says the start the trial's Job measured, as
+//!   the Job's own line has it; once the card is posted nothing of the
+//!   trial is left, and nothing waited for ops; alice then closes it;
 //! - last, growth's change of notes' `expireAfter` from the fixture's hour to
 //!   2 minutes is placed again the same way, for agent-sessions, which runs
 //!   next on this platform. Until then no session of agent-first's can
@@ -759,12 +760,11 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     )
     .await?;
     trace.say(format!(
-        "from alice's tenir declare, through the platform's build and the trial, to her accepted draft: {} s (the runner's time)",
+        "from alice's tenir declare to her accepted draft, with no platform built and nothing asked of ops: {} s (the runner's time)",
         declared_at.elapsed().as_secs()
     ));
 
-    // The platform was built for the trial: what is left is to place notes
-    // as accepted, over its trial's entry.
+    // The platform is built for the accepted agent, and notes placed.
     let build = Instant::now();
     let opened = drive_watched(
         &keeper,
@@ -795,13 +795,15 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     rolled_out(cluster, RUNS, "session-driver").map_err(|e| with_pods_not_ready(cluster, e))?;
     let built = build.elapsed();
     trace.say(format!(
-        "notes was placed over its trial's entry, the door and the driver ready, in {} s after alice's acceptance (the runner's time), {} pull requests",
+        "notes was placed, the door and the driver ready, in {} s after alice's acceptance (the runner's time), {} pull requests",
         built.as_secs(),
         opened.len()
     ));
-    // The team came with the trial, so the placement is no new team's, and
-    // Tenir places what was accepted alone.
-    crate::keeper::waited_for_ops(&common::a_build_step_for_ops)?;
+    // growth's first agent brings its team's objects: ops approve its
+    // placement, as they approve the build.
+    crate::keeper::waited_for_ops(&|title| {
+        common::a_build_step_for_ops(title) || title == "Place growth/notes on lab"
+    })?;
     ensure!(
         opened.iter().any(|t| t == "Place growth/notes on lab"),
         "the keeper opened no change that places notes: {opened:?}"
@@ -847,7 +849,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     ensure!(placed == ["growth/notes"], "placed agents: {placed:?}");
     ensure!(
         platform.agents[0].trial.is_none(),
-        "notes is placed as its trial's entry, not as accepted"
+        "notes is placed as a trial's entry, not as accepted"
     );
     let placed_image = platform.agents[0].image.to_string();
     ensure!(
@@ -1249,9 +1251,12 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         &two,
     )
     .await?;
-    // Design 4, step 4: an image that cannot hold the promise is not
-    // proposed, and nothing of its trial is left.
+    // An image that cannot hold the promise is not proposed, and nothing of
+    // its trial is left.
     refused_early(cluster, trace, &keeper, &local, &notes).await?;
+    // An image that holds it: the card says what its trial's Job measured,
+    // and nothing of the trial is left once the card is posted.
+    tried_once(cluster, trace, &keeper, &local, &notes).await?;
     // agent-sessions, which runs next on this platform, needs a short
     // expiry; agent-first's own sessions kept the fixture's long one.
     short_expiry(cluster, trace, &keeper).await?;
@@ -1262,10 +1267,13 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
 /// 8080 whatever `PORT` says.
 const ELSEWHERE: &str = "notes-8080";
 
-/// How long the scenario waits for the card of notes: the platform's build,
-/// which ops approve, the trial's entry, and the trial. In suite run
-/// 48688791646 the build alone took about 15 minutes on the runner.
-const CARD_WITHIN: Duration = Duration::from_secs(3600);
+/// The agent the third declaration names: the notes sample again, whose
+/// trial holds.
+const TWIN: &str = "notes-twin";
+
+/// How long the scenario waits for the card of notes: the stage of its
+/// image, with no trial, since growth has no agent placed yet.
+const CARD_WITHIN: Duration = Duration::from_secs(1200);
 
 /// How long a trial's leftovers may take to go once its result is read or
 /// its entry taken off: the keeper's deletion of the Job, the engine's
@@ -1392,7 +1400,7 @@ where
     trace.write("declare/refused-notes-8080.md", &refusal);
     for said in [
         "Tenir does not propose `growth/notes-8080` as it stands",
-        "port 80",
+        "wakeup probe, `GET` `/healthz` on port 80 with `PORT=80` set",
         "push the change",
     ] {
         ensure!(
@@ -1400,6 +1408,13 @@ where
             "the refusal does not say {said:?}: {refusal}"
         );
     }
+    // Refused for not answering on port 80: its session crashed when the
+    // probe gave up, or no answer came in the trial's time.
+    ensure!(
+        refusal.contains("The agent's session crashed before it answered")
+            || refusal.contains("The agent did not answer within"),
+        "the refusal is not for an agent that does not answer on port 80: {refusal}"
+    );
     trace.say(format!(
         "Tenir refused notes-8080 {} s after alice's declaration:\n{refusal}",
         refused_at.as_secs()
@@ -1459,6 +1474,183 @@ where
     );
     trace.say(format!(
         "nothing of notes-8080 is placed or left: no entry in the platform file, no file in {RUNS}, no Job, no session and no template in Agent Substrate, {} s after its entry came off; its declaration stays open for alice's fix. The second declaration took {} s in all",
+        gone.elapsed().as_secs(),
+        started.elapsed().as_secs()
+    ));
+    Ok(())
+}
+
+/// alice declares the notes sample again, as notes-twin, with nothing of
+/// her own: Tenir stages it, places its draft version for the trial alone,
+/// at the charter's draft allocation, runs it once, and posts the card,
+/// whose cold start is the one the trial's Job printed. Once the card is
+/// posted, the draft version comes off, and nothing of the trial is left:
+/// no entry in the platform file, no file in growth's runs namespace, no
+/// Job, no session and no template; nothing waited for ops. alice then
+/// closes the declaration.
+async fn tried_once<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+    local: &str,
+    notes: &str,
+) -> anyhow::Result<()>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    use tenir_githost::GitHost;
+    let started = Instant::now();
+    let tag = format!(
+        "{}:{}",
+        notes.split('@').next().unwrap_or(notes),
+        super::task::SAMPLE_TAG
+    );
+    let args = [
+        "declare",
+        tag.as_str(),
+        "--team",
+        TEAM,
+        "--name",
+        TWIN,
+        "--agent",
+        "--caller",
+        DECLARED_CALLERS[0],
+        "--local",
+        local,
+        "--as",
+        "alice",
+    ];
+    let said = command_tenir(&args)?;
+    trace.say(format!("alice: tenir {}: {}", args.join(" "), said.trim()));
+    let path = format!("workloads/{TEAM}/{TWIN}/workload.yaml");
+    let change = keeper
+        .host
+        .all_open_changes()
+        .await?
+        .iter()
+        .find(|c| c.paths.contains(&path))
+        .map(|c| c.change.clone())
+        .context("alice's declaration of notes-twin is not open")?;
+    let card =
+        loop {
+            let (status, _) = tick_once(keeper, cluster, "avery").await?;
+            let comments = keeper.host.comments(&change).await?;
+            if let Some(card) = comments
+                .iter()
+                .find(|c| c.body.contains(tenir_keeper::draft::DRAFTED))
+            {
+                break card.body.clone();
+            }
+            ensure!(
+                !comments.iter().any(|c| c.author == "tenir[bot]"
+                    && c.body.contains("<!-- tenir:declaration refused ")),
+                "Tenir refused notes-twin, the notes sample: {:?}",
+                comments.iter().map(|c| c.body.as_str()).collect::<Vec<_>>()
+            );
+            ensure!(
+                started.elapsed() < ONE_STATUS * 2,
+                "no card on #{} within {} s; the keeper: {status:?}; said: {:?}",
+                change.number,
+                (ONE_STATUS * 2).as_secs(),
+                comments.iter().map(|c| c.body.as_str()).collect::<Vec<_>>()
+            );
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        };
+    trace.write("declare/card-notes-twin.md", &card);
+    let trial = card
+        .lines()
+        .find(|l| l.starts_with("Trial run:"))
+        .context("the card of notes-twin has no line of the trial run")?;
+    // The start on the card is the one the trial's Job printed.
+    let (_, seen) = keeper
+        .trials_read()
+        .into_iter()
+        .rev()
+        .find(|(n, _)| *n == change.number)
+        .context("the keeper read no line of notes-twin's trial")?;
+    let start = tenir_keeper::agent_trial::measured_start(&seen)
+        .context("the trial's Job measured no start")?;
+    trace.write(
+        "declare/trial-notes-twin.json",
+        &serde_json::to_string_pretty(&seen)?,
+    );
+    for said in [
+        "tried once".to_owned(),
+        "through the door's candidate route".to_owned(),
+        "at the draft allocation of 250m CPU and 256Mi".to_owned(),
+        format!(
+            "cold start {}, one sample",
+            tenir_keeper::agent_trial::seconds(start)
+        ),
+        "/healthz answered 200 on port 80 with PORT=80 set (measured)".to_owned(),
+        "CPU time and peak memory: not measured".to_owned(),
+        "hosts refused: not measured".to_owned(),
+    ] {
+        ensure!(
+            trial.contains(&said),
+            "the card's trial line does not say {said:?}: {trial}"
+        );
+    }
+    trace.say(format!(
+        "the card of notes-twin carries what its trial's Job measured, {start} ms to its first answer, {} s after alice's declaration: {trial}",
+        started.elapsed().as_secs()
+    ));
+    // Once the card is posted, nothing of the trial is left.
+    trial_left_nothing(cluster, trace, TWIN).await?;
+    let opened = drive_watched(keeper, cluster, "avery", ONE_STATUS * 2, Some(ONE_STATUS)).await?;
+    for title in &opened {
+        trace.say(format!("the keeper opened: {title}"));
+    }
+    crate::keeper::waited_for_ops(&|_| false)?;
+    crate::record::publish(keeper.host.repository(), cluster)?;
+    let head = common::head_record(keeper.host.repository())?;
+    let platform = head.platforms.get(&lab()).context("no platform")?;
+    ensure!(
+        !platform.agents.iter().any(|a| a.trial.is_some()),
+        "the platform file still holds a trial's entry once the card is posted"
+    );
+    let api = Api::default();
+    let gone = Instant::now();
+    loop {
+        let file = cluster.kubectl(&[
+            "-n",
+            RUNS,
+            "get",
+            "configmap",
+            TWIN,
+            "--ignore-not-found",
+            "-o",
+            "name",
+        ])?;
+        let control = api.control(cluster).await?;
+        let templates: Vec<String> = control
+            .list_templates(TEAM)
+            .await?
+            .iter()
+            .filter_map(|t| t.metadata.as_ref().map(|m| m.name.clone()))
+            .filter(|n| n.starts_with(&format!("{TWIN}-")))
+            .collect();
+        let actors: Vec<String> = control
+            .list_actors(TEAM)
+            .await?
+            .iter()
+            .filter_map(|a| a.metadata.as_ref().map(|m| m.name.clone()))
+            .filter(|n| n.starts_with(&format!("{TWIN}--")))
+            .collect();
+        if file.trim().is_empty() && templates.is_empty() && actors.is_empty() {
+            break;
+        }
+        ensure!(
+            gone.elapsed() < LEFT_WITHIN,
+            "notes-twin's trial left, {} s after its card: its file {file:?}, its templates {templates:?}, its actors {actors:?}",
+            gone.elapsed().as_secs()
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    keeper.host.close(&change)?;
+    trace.say(format!(
+        "nothing of notes-twin's trial is left once its card is posted: no entry in the platform file, no file in {RUNS}, no Job, no session, no actor and no template in Agent Substrate, {} s after the card; nothing waited for ops; alice closed it. It took {} s in all",
         gone.elapsed().as_secs(),
         started.elapsed().as_secs()
     ));
@@ -2049,10 +2241,9 @@ where
     // kubelet pulls the published release for them.
     tenir_image_held(cluster, trace, tenir, tenir_id)?;
 
-    // The keeper picks it up, stages the image, asks for the platform its
-    // trial runs on, which ops approve, places the draft version for the
-    // trial in a change of the class `team`, which ops approve too, runs it
-    // once through the door, and posts the card.
+    // The keeper picks it up, stages the image, and posts the card: with no
+    // platform for agents and no agent of growth's placed, a trial would
+    // need ops' approval, and a declaration alone asks ops for nothing.
     let started = Instant::now();
     let mut told = BTreeMap::new();
     let card = loop {
@@ -2106,9 +2297,7 @@ where
         tokio::time::sleep(Duration::from_secs(5)).await;
     };
     trace.write("declare/card.md", &card);
-    crate::keeper::waited_for_ops(&|title| {
-        common::a_build_step_for_ops(title) || title == "Try growth/notes on lab"
-    })?;
+    crate::keeper::waited_for_ops(&|_| false)?;
     trial_left_nothing(cluster, trace, AGENT).await?;
     trace.say(format!(
         "Tenir's card on #{} after {} s:\n{card}",
@@ -2186,17 +2375,15 @@ where
         card.contains("Read from image: it exposes port 80"),
         "the card does not say the image exposes port 80"
     );
-    // The trial's line on the card: what was measured, and what was not.
+    // The trial's line on the card: not tried, and why.
     let trial = card
         .lines()
         .find(|l| l.starts_with("Trial run:"))
         .context("the card has no line of the trial run")?;
     for said in [
-        "through the door's candidate route",
-        "cold start ",
-        "/healthz answered 200 on port 80 with PORT=80 set (measured)",
-        "CPU time and peak memory: not measured",
-        "hosts refused: not measured",
+        "not tried: ",
+        "growth has no agent placed yet",
+        "needs nothing a person must approve",
     ] {
         ensure!(
             trial.contains(said),
@@ -2204,11 +2391,11 @@ where
         );
     }
     ensure!(
-        drafted.contains("one trial run"),
-        "the drafted file does not say it rests on a trial run"
+        drafted.contains("with no trial run"),
+        "the drafted file does not say it rests on no trial run"
     );
     trace.say(format!(
-        "the card carries what the trial measured, {} s after alice's declaration: {trial}; the drafted resumeWithin is {:?}, alice's own",
+        "the card says the image was not tried, and why, {} s after alice's declaration: {trial}; the drafted resumeWithin is {:?}, alice's own",
         started.elapsed().as_secs(),
         serve.resume_within
     ));

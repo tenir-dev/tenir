@@ -788,6 +788,16 @@ where
     G: GitOpsEngine + Sync,
     C: Checker + Sync,
 {
+    /// What the declared agents' trials' Jobs printed, as this keeper read
+    /// it, by declaration: the line each Job measured, for a reader to hold
+    /// the card against.
+    pub fn trials_read(&self) -> Vec<(u64, agent_trial::Seen)> {
+        self.trying
+            .lock()
+            .map(|t| t.read.clone())
+            .unwrap_or_default()
+    }
+
     /// One look at the record and one step at most.
     /// Stops the proof under way, when this keeper no longer leads.
     pub async fn stop_proof(&self) {
