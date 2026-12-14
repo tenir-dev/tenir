@@ -1859,13 +1859,16 @@ impl<L: Lease> Driver<L> {
         // The request's file may be older than the one the driver was
         // served last, or than the present term.
         self.may_make(&agent.agent)?;
+        self.file_still_holds(agent, &admitted.version)?;
         let term = self.leadership.term();
         let held = self.held(&agent.agent).await?;
         bounds(agent, admitted.kind, held)?;
         let template = self.ready(agent, &admitted.version, term).await?;
         self.leadership.require()?;
-        // Once more, after the calls above: the term may have changed.
+        // Once more, after the calls above: the term or the file served may
+        // have changed.
         self.may_make(&agent.agent)?;
+        self.file_still_holds(agent, &admitted.version)?;
         let counting = Counting::start(&self.counts, term, agent.agent.as_str(), admitted.kind);
         // A request let in before this create reached another session of
         // the same name: its 503 is no proof against this one.
@@ -2865,6 +2868,22 @@ impl<L: Lease> Driver<L> {
                 agent: agent.as_str().to_owned(),
             }),
             Some(_) | None => Ok(()),
+        }
+    }
+
+    /// That the file the driver was served last for `agent` still holds the
+    /// template of `version` in the request's file `agent`: an open makes
+    /// neither a template nor a session of a version the present file no
+    /// longer names, as a move does not. The caller is told to try again,
+    /// and its next request takes the present file.
+    fn file_still_holds(&self, agent: &DriverFile, version: &Name) -> Result<(), Error> {
+        let target = self.usable(agent, version)?;
+        if self.file_holds(&agent.agent, &target.name) {
+            Ok(())
+        } else {
+            Err(Error::FileChanged {
+                agent: agent.agent.as_str().to_owned(),
+            })
         }
     }
 

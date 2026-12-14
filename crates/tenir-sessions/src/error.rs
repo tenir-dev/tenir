@@ -27,6 +27,12 @@ pub enum Error {
     /// driver makes no session of it and moves none.
     #[error("{agent} is not served: no ConfigMap names it now")]
     NotServed { agent: String },
+    /// The request took a file of the agent that the driver has been
+    /// served anew since, and the new one no longer holds the version the
+    /// request would use: it makes nothing, and the next request takes the
+    /// present file.
+    #[error("{agent}'s file changed since this request read it")]
+    FileChanged { agent: String },
     /// An agent's name leaves no room for what an actor's name adds to it.
     #[error(
         "{agent:?} is too long for a session driver's names: at most {max} characters, because every session's name adds -- and a hash to it"

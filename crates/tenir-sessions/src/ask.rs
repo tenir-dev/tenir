@@ -275,6 +275,7 @@ impl From<Error> for OpenError {
             Error::NotLeader { .. }
             | Error::FilesNotRead { .. }
             | Error::NotServed { .. }
+            | Error::FileChanged { .. }
             | Error::Deleting { .. } => OpenError::Later(e),
             Error::Substrate(
                 ControlError::Unavailable(_)

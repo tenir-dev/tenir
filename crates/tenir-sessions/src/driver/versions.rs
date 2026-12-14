@@ -1120,6 +1120,39 @@ async fn a_left_template_s_delete_stops_at_a_change_of_term() {
     assert!(r.fake.templates(TEAM).contains(&name));
 }
 
+/// An open with a file older than the one served now, whose version the
+/// present file no longer names, makes neither a template nor a session:
+/// the caller is told to try again, and the next request, with the present
+/// file, opens on the present version. Fails when an open goes by the
+/// request's file alone.
+#[tokio::test]
+async fn an_open_with_a_file_whose_version_is_gone_makes_nothing() {
+    let r = rig().await;
+    let before = notes();
+    let now = notes_with(|f| {
+        f.settings.new_sessions = v("v2");
+        f.settings.versions.retain(|s| s.name != v("v1"));
+        f.templates.retain(|t| t.version != v("v1"));
+    });
+    assert!(now.usable(&v("v1")).is_none());
+    r.driver.served([&now], Some(r.driver.leadership().term()));
+    r.fake.forget_calls();
+    let c = caller("support/nightly-triage");
+    let late = r
+        .driver
+        .open_session(&before, &session(&c, "late").ask())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(late, OpenError::Later(Error::FileChanged { .. })),
+        "{late:?}"
+    );
+    assert_eq!(r.fake.count("CreateActorTemplate"), 0);
+    assert_eq!(r.fake.count("CreateActor"), 0);
+    let a = open(&r, &now, "late").await;
+    assert_eq!(template(&r, &a), template_of(&now, "v2"));
+}
+
 /// `n` sessions of `notes`, opened.
 async fn sessions(r: &Rig, n: usize) {
     for i in 0..n {
