@@ -145,6 +145,18 @@
 //!   other replica meanwhile. That is the safe side: a session counted busy
 //!   for a while longer is suspended later, never while a request is still
 //!   being answered.
+//! - **The marks of the sessions this server suspended**, by actor, with
+//!   when, so that a list read before a suspend does not bring the session
+//!   back as running: dropped when the session is let in for a request,
+//!   ended, or a list read after the suspend no longer names it, and all of
+//!   them at a new term. So they are bounded by the team's sessions that
+//!   exist, as the sessions found whole are.
+//! - **The reservations to make room**, one for each new session that
+//!   needs a place, with the session to suspend for it: dropped when that
+//!   session's place is looked at, when its find or open fails, after
+//!   [`HOLD_FOR`], or at a new term. So they are bounded by the new
+//!   sessions asked for within [`HOLD_FOR`], and each holds one session
+//!   that no other takes.
 //!
 //! # What a listed caller can cost
 //!

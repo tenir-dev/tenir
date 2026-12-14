@@ -692,7 +692,7 @@ impl<L: Lease> Door<L> {
                             flight.life.resumed(actor, now);
                         }
                         // It came back for a place held for it.
-                        flight.life.held.remove(actor);
+                        flight.life.came_back(actor);
                         // Busy now: it makes room for no one.
                         flight.life.unreserve(actor);
                         if !request_id.is_empty() {
