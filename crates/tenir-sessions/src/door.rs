@@ -114,8 +114,8 @@
 //! and a retry that comes while they run waits on the same task. So a
 //! caller of a session that is slow to find or to make, a new one or any
 //! one after a change of the leading replica, sees one 503 and gets the
-//! session on its retry; the design tells callers of a new session to retry
-//! on 503 (section 6.5).
+//! session on its retry; a caller of a new session is told to retry on
+//! 503.
 //!
 //! # What the server keeps in memory, and what bounds it
 //!
@@ -145,6 +145,18 @@
 //!   other replica meanwhile. That is the safe side: a session counted busy
 //!   for a while longer is suspended later, never while a request is still
 //!   being answered.
+//! - **The marks of the sessions this server suspended**, by actor, with
+//!   when, so that a list read before a suspend does not bring the session
+//!   back as running: dropped when the session is let in for a request,
+//!   ended, or a list read after the suspend no longer names it, and all of
+//!   them at a new term. So they are bounded by the team's sessions that
+//!   exist, as the sessions found whole are.
+//! - **The reservations to make room**, one for each new session that
+//!   needs a place, with the session to suspend for it: dropped when that
+//!   session's place is looked at, when its find or open fails, after
+//!   [`HOLD_FOR`], or at a new term. So they are bounded by the new
+//!   sessions asked for within [`HOLD_FOR`], and each holds one session
+//!   that no other takes.
 //!
 //! # What a listed caller can cost
 //!
@@ -176,7 +188,11 @@
 //! When none can be suspended, the request is refused with 503 and
 //! `Retry-After`, from memory and before any call or lock of the driver's:
 //! a caller that sends new names to an agent that runs all it may
-//! queues nothing. A full `sessions.max` is refused as before.
+//! queues nothing. The session to suspend is reserved for the request
+//! before its session is found or opened, so of two new sessions that need
+//! the one place a suspend can free, the second is refused before an actor
+//! is opened for it, and leaves nothing that counts towards
+//! `sessions.max`. A full `sessions.max` is refused as before.
 //!
 //! # A session's life
 //!
@@ -282,6 +298,12 @@ pub const REQUEST_ID_HEADER: &str = "x-request-id";
 /// The header of an answer from a session reverted to its last save, until
 /// it is saved again.
 pub const RESTORED_HEADER: &str = "tenir-session-restored";
+/// The namespace of the door's metadata in which it notes, for its access
+/// log, what the router's own Envoy said of an answer.
+pub const ANSWER_METADATA: &str = "tenir.door.answer";
+/// The key, in [`ANSWER_METADATA`], of the router's
+/// `x-envoy-upstream-service-time`.
+pub const ANSWER_SERVICE_TIME: &str = "upstream_service_time";
 
 /// What `Tenir-Session-Restored` says for a save at `save`: the time in
 /// RFC 3339, UTC, to the second, rounded down, so never later than the save.
@@ -868,8 +890,8 @@ fn facts_of_503(entry: &envoy::HttpAccessLogEntry) -> Option<String> {
         .map_or_else(|| "-".to_owned(), envoy::ResponseFlags::codes);
     let service_time = common
         .and_then(|c| c.metadata.as_ref())
-        .and_then(|m| m.filter_metadata.get("tenir.door.answer"))
-        .and_then(|s| s.fields.get("upstream_service_time"))
+        .and_then(|m| m.filter_metadata.get(ANSWER_METADATA))
+        .and_then(|s| s.fields.get(ANSWER_SERVICE_TIME))
         .and_then(|v| match &v.kind {
             Some(prost_types::value::Kind::StringValue(text)) => Some(format!("{text:?}")),
             Some(prost_types::value::Kind::NumberValue(n)) => Some(n.to_string()),
@@ -1161,6 +1183,19 @@ struct Question<'a> {
     request_id: &'a str,
 }
 
+/// The route's mark, as the door's route names it under [`ROUTE_CONTEXT`]:
+/// its team, its agent, and whether it is the candidate route
+/// (`<team>/<agent>` or `<team>/<agent>/_candidate`). `None` for any other
+/// shape.
+pub fn route_mark(mark: &str) -> Option<(&str, &str, bool)> {
+    let mut parts = mark.split('/');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(t), Some(a), None, None) => Some((t, a, false)),
+        (Some(t), Some(a), Some(CANDIDATE), None) => Some((t, a, true)),
+        _ => None,
+    }
+}
+
 /// The request's id: the one the door makes in `x-request-id`, else Envoy's
 /// own, else empty.
 fn request_id_in(http: &envoy::HttpRequest) -> &str {
@@ -1417,8 +1452,7 @@ impl<L: Lease> Door<L> {
     }
 
     /// The sessions this server takes to be running, with no suspend or end
-    /// under way, in the order of their names: for a harness that plays the
-    /// router, and a log line.
+    /// under way, in the order of their names: for a test, and a log line.
     pub fn running(&self) -> Vec<String> {
         let flight = lock(&self.inner.flight);
         let mut running: Vec<String> = flight
@@ -1458,18 +1492,12 @@ impl<L: Lease> Door<L> {
     ) -> Result<Question<'a>, Refused> {
         let team = self.driver().atespace();
         let mark = context.get(ROUTE_CONTEXT).map(String::as_str).unwrap_or("");
-        let mut parts = mark.split('/');
-        let (route_team, agent, candidate) =
-            match (parts.next(), parts.next(), parts.next(), parts.next()) {
-                (Some(t), Some(a), None, None) => (t, a, false),
-                (Some(t), Some(a), Some(CANDIDATE), None) => (t, a, true),
-                _ => {
-                    return Err(Refused::new(
-                        403,
-                        format!("the door named no route of {team}'s agents ({mark:?})"),
-                    ));
-                }
-            };
+        let Some((route_team, agent, candidate)) = route_mark(mark) else {
+            return Err(Refused::new(
+                403,
+                format!("the door named no route of {team}'s agents ({mark:?})"),
+            ));
+        };
         if route_team != team {
             return Err(Refused::new(
                 403,
@@ -1619,13 +1647,18 @@ impl<L: Lease> Door<L> {
         let term = self.driver().leadership().term();
         if lock(&self.inner.known).holds(term, &actor) {
             bump(&self.inner.counters.from_memory);
-        } else {
-            self.find_or_open(&file, &caller, &question.route, &ask, &actor, term)
-                .await?;
+        } else if let Err(refused) = self
+            .find_or_open(&file, &caller, &question.route, &ask, &actor, term)
+            .await
+        {
+            // The session reserved to make its room is given back.
+            lock(&self.inner.flight).life.reserved.remove(&actor);
+            return Err(refused);
         }
         // Anything above may have waited: a replica that stopped acting
         // meanwhile refuses.
         if !self.acting() {
+            lock(&self.inner.flight).life.reserved.remove(&actor);
             return Err(not_acting());
         }
         // A place to run, and the request counted in flight, in one step.

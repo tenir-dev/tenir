@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-// Clients for the door's bounds (design 19.5), for CI's job `door` alone.
+// Clients for the door's bounds, for CI's job `door` alone.
 // Each writes one JSON object of what it saw to --out, and the job reads it:
 //
 //	standin load --url <url> --token <jwt> --ca <pem> --count N [--header k:v]… --out <file>

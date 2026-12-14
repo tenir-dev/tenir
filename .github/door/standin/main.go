@@ -16,7 +16,7 @@
 //
 // The driver serves Envoy's external authorisation and its access log
 // service on one port, over TLS, and asks for the door's client
-// certificate, as a driver does (design 19.6). It learns which agent and
+// certificate, as a driver does. It learns which agent and
 // which route from the check's context extension `route`, which the door's
 // route sets, and answers each check as the request's header
 // `x-test-answer` tells it:
@@ -47,7 +47,7 @@
 //	                 without it
 //
 // The driver also serves gRPC's health protocol on the same port, as a
-// driver does (design 19.9). It answers `grpc.health.v1.Health/Check` for
+// driver does. It answers `grpc.health.v1.Health/Check` for
 // the service --health-service, and NOT_FOUND for any other. Its answer is
 // SERVING when there is no --health-file, and otherwise what the file holds
 // when asked, so that the job can change a replica's answer while it runs:
