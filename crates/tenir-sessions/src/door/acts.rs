@@ -966,6 +966,11 @@ impl<L: Lease> Door<L> {
                 });
                 if reverted.state() == ate::ActorState::Suspended {
                     flight.life.suspended(actor, now);
+                    // The template it is on now, a move in the same act
+                    // included.
+                    if let Some(seen) = flight.life.listed.get_mut(actor) {
+                        seen.template = Some(reverted.template().to_owned());
+                    }
                 } else {
                     // Reverted, its answer lost, and resumed since for a
                     // request let in before the crash was known: it runs.

@@ -2805,9 +2805,12 @@ impl<L: Lease> Driver<L> {
     ///   one): the driver could not tell that the file does not hold it.
     /// - **A retiring agent.** Every session ends, running ones too, its
     ///   requests cut, at most [`RETIRE_ENDS_A_PASS`] a pass, each as an end
-    ///   ([`Driver::end_session`] for [`EndFor::Retiring`]). Once none is
-    ///   left, its templates are deleted, the ones the file names too. When
-    ///   nothing is left, a `Retired` Event says so, once.
+    ///   ([`Driver::end_session`] for [`EndFor::Retiring`]); one Agent
+    ///   Substrate is deleting already is left to go. Once none is left, its
+    ///   templates are deleted, the ones the file names too. When lists
+    ///   taken under the agent's lock find nothing left, a `Retired` Event
+    ///   says so: once for each replica that leads then, so once more after
+    ///   a change of leader.
     ///
     /// It keeps nothing but what it says: a new leader, or a pass after a
     /// restart, goes on from what Agent Substrate holds.
@@ -2831,7 +2834,13 @@ impl<L: Lease> Driver<L> {
             .filter(|a| is_session_of(&agent.agent, a.name()))
             .collect();
         let mut retiring = Retiring::default();
-        for session in sessions.iter().take(RETIRE_ENDS_A_PASS) {
+        // A session Agent Substrate is deleting already was ended by an
+        // earlier pass, and counted then: it is left, not ended again.
+        for session in sessions
+            .iter()
+            .filter(|s| s.state() != ate::ActorState::Deleting)
+            .take(RETIRE_ENDS_A_PASS)
+        {
             match self
                 .end_session(agent, session.name(), EndFor::Retiring)
                 .await
