@@ -120,6 +120,11 @@ async fn rig_with(file: DriverFile) -> Rig {
 
 /// A rig whose driver `tune` sets before the door takes it.
 async fn rig_tuned(file: DriverFile, tune: impl FnOnce(&mut Driver<MemoryLease>)) -> Rig {
+    rig_of(Arc::new(Fixed::of([file])), tune).await
+}
+
+/// A rig whose server serves the files `agents` gives.
+async fn rig_of(agents: Arc<dyn Agents>, tune: impl FnOnce(&mut Driver<MemoryLease>)) -> Rig {
     let fake = Fake::new();
     fake.add_worker("w1", tenir_substrate::control::ate::WorkerState::Active);
     let serving = fake.serve().await;
@@ -130,7 +135,7 @@ async fn rig_tuned(file: DriverFile, tune: impl FnOnce(&mut Driver<MemoryLease>)
     let mut driver = driver_of(&control, &lease, "driver-a").await;
     tune(&mut driver);
     let driver = Arc::new(driver);
-    let door = Door::new(driver.clone(), Arc::new(Fixed::of([file])));
+    let door = Door::new(driver.clone(), agents);
     let pki = pki();
     let dir = tempfile::tempdir().unwrap();
     let files = TlsFiles {
@@ -3598,3 +3603,4 @@ async fn a_list_read_before_a_session_opened_keeps_when_its_last_answer_ended() 
 
 mod faults;
 mod names;
+mod versions;

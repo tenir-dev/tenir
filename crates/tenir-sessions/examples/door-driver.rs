@@ -49,7 +49,10 @@
 //!   answers a request that carries `x-test-dead-process` as Agent
 //!   Substrate's router does; `suspending` and `running` set its state.
 //!   `drain <worker>` marks a worker `DRAINING`, as a worker pod's deletion
-//!   does.
+//!   does. `note <actor>` writes `kept before the move` to `/data/note` in
+//!   a session that runs, as its agent would. `file <path>` serves the
+//!   agent's file at `path` from then on, as a pass that reads a changed
+//!   ConfigMap does: a version marked "move everyone", or the retire mark.
 //! - `--routed`: the record of the stand-in router of CI's job, one JSON
 //!   line for each request that reached it, written as the request arrives,
 //!   with its headers. The stand-in router answers by itself and resumes
@@ -66,8 +69,13 @@
 //! from the worker pods.
 //!
 //! Beside the server run its sweep of the sessions' life, every second, as
-//! in `tenir session-driver`, and a list of the team's actors every second,
-//! as a pass makes one, so that the server learns what the stand-in holds.
+//! in `tenir session-driver`, and a pass every second: a list of the team's
+//! actors, so that the server learns what the stand-in holds, and of its
+//! templates, and what the agent's file says about its versions
+//! (`Driver::versions_pass`): a template no session is on goes, and a
+//! retiring agent's sessions end, then its templates. The state names each
+//! actor's template (`templates_of`), the note each keeps (`notes`), and
+//! the stand-in's templates (`templates`).
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -110,7 +118,7 @@ impl Workers for StandInWorkers {
 /// The one agent the harness serves, as the switch says: served, not read
 /// yet, or gone.
 struct Switched {
-    file: Arc<DriverFile>,
+    file: Mutex<Arc<DriverFile>>,
     said: Mutex<String>,
 }
 
@@ -118,13 +126,21 @@ impl Switched {
     fn said(&self) -> String {
         self.said.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+
+    /// The file served now.
+    fn file(&self) -> Arc<DriverFile> {
+        self.file.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 impl Agents for Switched {
     fn agent(&self, agent: &Name) -> Option<Arc<DriverFile>> {
         match self.said().as_str() {
             "unread" | "gone" => None,
-            _ => (*agent == self.file.agent).then(|| self.file.clone()),
+            _ => {
+                let file = self.file();
+                (*agent == file.agent).then_some(file)
+            }
         }
     }
 
@@ -216,9 +232,9 @@ async fn run() -> Result<(), String> {
     }
     let driver = Driver::new(control, &team, leadership.clone());
     let driver = Arc::new(driver);
-    let file = Arc::new(file);
+    let agent = file.agent.clone();
     let agents = Arc::new(Switched {
-        file: file.clone(),
+        file: Mutex::new(Arc::new(file)),
         said: Mutex::new(String::new()),
     });
     let door = Door::new(driver.clone(), agents.clone())
@@ -253,14 +269,23 @@ async fn run() -> Result<(), String> {
         });
     }
     {
-        // A pass's list, every second.
+        // A pass, every second: the list, and the agent's versions.
         let driver = driver.clone();
+        let agents = agents.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let stamp = driver.count_stamp();
-                if let Ok(actors) = driver.actors().await {
-                    driver.recount(stamp, &actors);
+                let Ok(actors) = driver.actors().await else {
+                    continue;
+                };
+                driver.recount(stamp, &actors);
+                let (Some(file), Ok(templates)) = (agents.agent(&agent), driver.templates().await)
+                else {
+                    continue;
+                };
+                if let Err(e) = driver.versions_pass(&file, &actors, &templates).await {
+                    eprintln!("door-driver: the pass's versions: {e}");
                 }
             }
         });
@@ -305,7 +330,7 @@ async fn run() -> Result<(), String> {
                 match word {
                     "save" => {
                         let driver = driver.clone();
-                        let file = file.clone();
+                        let file = agents.file();
                         let name = name.to_owned();
                         tokio::spawn(async move {
                             let done = driver
@@ -316,7 +341,7 @@ async fn run() -> Result<(), String> {
                     }
                     "save-slow" => {
                         let driver = driver.clone();
-                        let file = file.clone();
+                        let file = agents.file();
                         let fake = fake.clone();
                         let name = name.to_owned();
                         fake.delay("SuspendActor", Duration::from_millis(2600));
@@ -335,6 +360,18 @@ async fn run() -> Result<(), String> {
                     }
                     "running" => fake.set_state(team.as_str(), name, ate::ActorState::Running),
                     "drain" => fake.drain_worker(name),
+                    "note" if running() => {
+                        fake.write_file(team.as_str(), name, "/data/note", b"kept before the move");
+                    }
+                    "file" => match std::fs::read_to_string(name)
+                        .map_err(|e| e.to_string())
+                        .and_then(|t| AgentFile::read_for_driver(&t).map_err(|e| format!("{e:?}")))
+                    {
+                        Ok(next) => {
+                            *agents.file.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+                        }
+                        Err(e) => eprintln!("door-driver: the file {name}: {e}"),
+                    },
                     _ => eprintln!("door-driver: cannot {word} {name} now"),
                 }
             }
@@ -428,6 +465,16 @@ async fn run() -> Result<(), String> {
                 (a.name().to_owned(), (state_word(a.state()), worker))
             }).collect::<BTreeMap<_, _>>(),
             "actors": fake.actors(team.as_str()).iter().map(|a| a.name().to_owned()).collect::<Vec<_>>(),
+            "templates_of": fake.actors(team.as_str()).iter().map(|a| {
+                (a.name().to_owned(), a.template().to_owned())
+            }).collect::<BTreeMap<_, _>>(),
+            "notes": fake.actors(team.as_str()).iter().filter_map(|a| {
+                let note = fake.files(team.as_str(), a.name()).get("/data/note")?.clone();
+                Some((a.name().to_owned(), String::from_utf8_lossy(&note).into_owned()))
+            }).collect::<BTreeMap<_, _>>(),
+            "templates": fake.templates(team.as_str()),
+            "update_actor": fake.count("UpdateActor"),
+            "delete_template": fake.count("DeleteActorTemplate"),
             "calls": calls,
         });
         let next = state.with_extension("next");
