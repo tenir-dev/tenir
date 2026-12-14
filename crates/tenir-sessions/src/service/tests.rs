@@ -1135,6 +1135,146 @@ async fn an_agent_whose_config_map_cannot_be_read_keeps_its_templates() {
     assert!(version_writes(&fake).is_empty(), "{:?}", fake.calls());
 }
 
+/// A template with the shape of AX's task templates (`<task>-tmpl-<8 hex>`)
+/// in the team's atespace, with no actor on it, stays across any number of
+/// passes, and so does an agent's template that no file this replica read
+/// ever named: the driver deletes only what it saw in an agent's file. Both
+/// are said in the log as left. Fails when a template is taken for an
+/// agent's by its name alone.
+#[tokio::test]
+async fn a_template_the_driver_never_saw_in_a_file_stays() {
+    let r = rig().await;
+    let fake = r.fake.clone();
+    let service = service(r.driver, Fixed::of(&["notes"]));
+    assert!(service.tick().await.unwrap().leading);
+    let notes = fake.templates("growth")[0].clone();
+    let mut task = fake.template("growth", &notes).unwrap();
+    let ax = "echo-s91f434-20261123t160946-d0d8-tmpl-5b8411c2";
+    task.metadata.as_mut().unwrap().name = ax.to_owned();
+    r.control.create_template(&task).await.unwrap();
+    let drafts = file("drafts", &[("v1", &["/data"])], "v1", 10);
+    service.driver().ensure_templates(&drafts).await.unwrap();
+    assert_eq!(fake.templates("growth").len(), 3);
+    fake.forget_calls();
+    for _ in 0..4 {
+        assert!(service.tick().await.unwrap().leading);
+    }
+    assert_eq!(fake.count("DeleteActorTemplate"), 0);
+    assert_eq!(fake.templates("growth").len(), 3);
+    assert_eq!(service.left_said.lock().unwrap().len(), 2);
+    assert!(service.left_said.lock().unwrap().contains(ax));
+}
+
+/// What a replica keeps of the agents that dropped out of the files is
+/// bounded: at most [`GONE_AGENTS`] agents, the one that dropped out first
+/// forgotten first, and [`GONE_NAMES`] names of each, the first in the
+/// order of their names. An agent named again is forgotten, and so is one
+/// whose templates are all gone, with its lock. Fails when the memory grows
+/// past a bound, or keeps an agent named again.
+#[tokio::test]
+async fn what_a_replica_keeps_of_agents_gone_is_bounded() {
+    let r = rig().await;
+    let fake = r.fake.clone();
+    let service = service(r.driver, Fixed::of(&[]));
+    let last = |agent: &str, versions: usize| {
+        let names: Vec<String> = (0..versions).map(|i| format!("v{i}")).collect();
+        // Each version keeps a directory of its own, so that each has a
+        // template of its own.
+        let dirs: Vec<String> = names.iter().map(|n| format!("/{n}")).collect();
+        let dirs: Vec<[&str; 1]> = dirs.iter().map(|d| [d.as_str()]).collect();
+        let versions: Vec<(&str, &[&str])> = names
+            .iter()
+            .zip(&dirs)
+            .map(|(n, d)| (n.as_str(), &d[..]))
+            .collect();
+        (
+            Name::new(agent).unwrap(),
+            Last {
+                config_map: agent.to_owned(),
+                file: Arc::new(file(agent, &versions, "v0", 10)),
+            },
+        )
+    };
+    let none: BTreeMap<Name, Last> = BTreeMap::new();
+    let nobody: BTreeMap<Name, BTreeSet<String>> = BTreeMap::new();
+    // The first to drop out has more versions than are kept.
+    let first: BTreeMap<Name, Last> = [last("first", GONE_NAMES + 4)].into_iter().collect();
+    service.note_gone(&first, &none, &nobody);
+    let kept = service.gone().agents[&Name::new("first").unwrap()]
+        .1
+        .clone();
+    let mut all: Vec<String> = first[&Name::new("first").unwrap()]
+        .file
+        .versions
+        .iter()
+        .filter_map(|v| v.name.clone())
+        .collect();
+    all.sort();
+    all.dedup();
+    assert!(all.len() > GONE_NAMES, "{all:?}");
+    assert_eq!(kept.len(), GONE_NAMES);
+    assert_eq!(kept.into_iter().collect::<Vec<_>>(), all[..GONE_NAMES]);
+    let others: BTreeMap<Name, Last> = (0..GONE_AGENTS)
+        .map(|i| last(&format!("agent{i}"), 1))
+        .collect();
+    service.note_gone(&others, &none, &nobody);
+    assert_eq!(service.gone().agents.len(), GONE_AGENTS);
+    assert!(
+        !service
+            .gone()
+            .agents
+            .contains_key(&Name::new("first").unwrap()),
+        "the first to drop out goes first"
+    );
+    // Named again: forgotten.
+    let named: BTreeMap<Name, BTreeSet<String>> = [(Name::new("agent0").unwrap(), BTreeSet::new())]
+        .into_iter()
+        .collect();
+    service.note_gone(&none, &none, &named);
+    assert_eq!(service.gone().agents.len(), GONE_AGENTS - 1);
+    // A pass that finds none of an agent's templates forgets it.
+    assert!(service.tick().await.unwrap().leading);
+    assert!(fake.templates("growth").is_empty());
+    assert!(service.gone().agents.is_empty());
+}
+
+/// Once an agent's templates are gone, the replica forgets the agent, and
+/// its lock. Fails when an agent's lock outlives the agent.
+#[tokio::test]
+async fn an_agent_whose_templates_went_is_forgotten_with_its_lock() {
+    let r = rig().await;
+    let fake = r.fake.clone();
+    let service = service(r.driver, Fixed::of(&["notes", "todos"]));
+    assert!(service.tick().await.unwrap().leading);
+    let file = service.agent(&Name::new("todos").unwrap()).unwrap();
+    let c = tenir_record::agent::Caller::parse("support/nightly-triage").unwrap();
+    let s = service
+        .driver()
+        .open_session(&file, &session(&c, "s").ask())
+        .await
+        .unwrap();
+    service
+        .driver()
+        .end_session(&file, s.actor.name(), crate::driver::EndFor::Caller)
+        .await
+        .unwrap();
+    let todos = Name::new("todos").unwrap();
+    assert!(service.driver().has_lock(&todos));
+    service
+        .source
+        .0
+        .lock()
+        .unwrap()
+        .agents
+        .retain(|a| a.config_map != "todos");
+    for _ in 0..3 {
+        assert!(service.tick().await.unwrap().leading);
+    }
+    assert_eq!(fake.templates("growth").len(), 1);
+    assert!(service.gone().agents.is_empty());
+    assert!(!service.driver().has_lock(&todos));
+}
+
 /// Serves `file` as the only agent of `source`'s next reads.
 fn serve(source: &Fixed, file: DriverFile) {
     let mut loaded = source.0.lock().unwrap();

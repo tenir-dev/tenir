@@ -1394,6 +1394,27 @@ impl<L: Lease> Driver<L> {
         self.lock(agent).await
     }
 
+    /// Forgets `agent`'s lock when nobody holds it or waits for it: for an
+    /// agent that went, so that the locks are those of agents that exist.
+    pub fn forget_lock(&self, agent: &Name) {
+        let mut opening = self.opening.lock().unwrap_or_else(|e| e.into_inner());
+        if opening
+            .get(agent)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            opening.remove(agent);
+        }
+    }
+
+    /// Whether the driver keeps a lock for `agent`, for a test.
+    #[cfg(test)]
+    pub(crate) fn has_lock(&self, agent: &Name) -> bool {
+        self.opening
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(agent)
+    }
+
     /// How many hold or wait for `agent`'s lock now, for a test.
     #[cfg(test)]
     pub(crate) fn lock_users(&self, agent: &Name) -> usize {

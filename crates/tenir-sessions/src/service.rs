@@ -22,10 +22,16 @@
 //! template its file no longer names and no session is on is deleted, and a
 //! retiring agent's sessions are ended, then its templates deleted, each a
 //! bounded number a pass. A template that looks like an agent's and whose
-//! agent no ConfigMap names (a trial's draft version, or an agent whose file
-//! was taken away) is deleted once two passes in a row of the term find no
-//! actor on it ([`Driver::delete_left_template`]); one a session is on
-//! stays.
+//! agent no ConfigMap names any more (a trial's draft version, or an agent
+//! whose file was taken away) is deleted once two passes in a row of the
+//! term find no actor on it ([`Driver::delete_left_template`]), but only
+//! when this replica saw that template in the agent's file before the agent
+//! dropped out of the files: the team's atespace also holds what is not an
+//! agent's, such as AX's task templates. One a session is on stays. What
+//! the driver did not see (an agent's template left while both replicas
+//! restarted, or a task's template) stays until someone deletes it by hand:
+//! each pass's log names them, in a line that begins "template(s) whose
+//! names look like an agent's", when the list changes.
 //! Sessions that were suspended when a version was marked "move everyone"
 //! are the door's server's to move ([`crate::door`]), a few a second, as it
 //! suspends. The sessions' reads run with at
@@ -81,8 +87,8 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use tenir_record::Name;
-use tenir_record::agent::DriverFile;
 use tenir_record::agent::template::TEMPLATE_HASH_DIGITS;
+use tenir_record::agent::{AGENT_NAME_MAX, DriverFile};
 use tenir_substrate::control::{ActorExt, ate};
 use tokio::time::Instant;
 
@@ -172,6 +178,32 @@ pub struct Service<S, L> {
     /// The templates of agents no ConfigMap names, with no actor on them,
     /// as the last pass of a term found them ([`Service::left_templates`]).
     left_seen: Mutex<LeftSeen>,
+    /// The template names of agents that dropped out of the files.
+    gone: Mutex<Gone>,
+}
+
+/// How many agents that dropped out of the files a replica keeps the
+/// template names of: past it, the one that dropped out first is
+/// forgotten first, and its templates are left as after a restart.
+pub const GONE_AGENTS: usize = 64;
+
+/// How many template names a replica keeps of an agent that dropped out of
+/// the files: the first in the order of their names; the rest are left as
+/// after a restart.
+pub const GONE_NAMES: usize = 16;
+
+/// The template names of each agent that dropped out of the files the
+/// passes read (its ConfigMap went, or names it no more), as its last file
+/// held them, on this replica, a standby too: what the driver may delete
+/// of an agent no ConfigMap names ([`Service::left_templates`]). An agent
+/// is forgotten when a ConfigMap names it again, and when Agent Substrate
+/// holds none of its templates any more. At most [`GONE_AGENTS`] agents
+/// and [`GONE_NAMES`] names each. A restart forgets it all.
+#[derive(Default)]
+struct Gone {
+    /// One more for each agent that drops out, which orders them.
+    seq: u64,
+    agents: BTreeMap<Name, (u64, BTreeSet<String>)>,
 }
 
 /// The templates of agents no ConfigMap names, with no actor on them, that
@@ -200,6 +232,7 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
             reading: tokio::sync::Mutex::new(()),
             left_said: Mutex::new(BTreeSet::new()),
             left_seen: Mutex::new(LeftSeen::default()),
+            gone: Mutex::new(Gone::default()),
         }
     }
 
@@ -387,6 +420,7 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
             // this pass or any later one acts.
             self.driver
                 .served(next.values().map(|l| l.file.as_ref()), read_in);
+            self.note_gone(&files, &next, &naming);
             *files = next;
             named_now = naming.keys().cloned().collect();
             self.note_named(began, naming.into_keys().collect());
@@ -519,19 +553,26 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
         Ok(tick)
     }
 
-    /// The templates of agents that no ConfigMap names, as this pass found
-    /// them: what a trial's draft version, or an agent whose file was taken
-    /// away, left in the team's atespace, which holds what the record
-    /// renders and nothing else. Such a template is deleted
-    /// ([`Driver::delete_left_template`]) when its name has a template's
-    /// shape (`<agent>-<8 hex digits>`), no ConfigMap this pass read names
-    /// its agent (by its file, its label or the last file it gave, so a
+    /// The templates of agents that no ConfigMap names any more, as this
+    /// pass found them. The team's atespace also holds what is not an
+    /// agent's (AX makes a task's template there, named
+    /// `<task>-tmpl-<8 hex digits>`, which has an agent template's shape),
+    /// so the driver deletes only a template it saw named in an agent's file
+    /// itself ([`Gone`]): a trial's draft version, or the versions of an
+    /// agent whose file was taken away. Such a template is deleted
+    /// ([`Driver::delete_left_template`]) when its agent's name passes the
+    /// record's rule for an agent's name, no ConfigMap this pass read names
+    /// the agent (by its file, its label or the last file it gave, so a
     /// ConfigMap that cannot be read, or is served from its last file, keeps
     /// its agent's templates), no actor of any state is on it, and the pass
     /// before in the same term, whose read also succeeded, found it so too:
     /// a ConfigMap being replaced, or a pass that could not read, deletes
-    /// nothing. At most [`TEMPLATE_DELETES_A_PASS`] a pass. The ones left
-    /// are said when they change.
+    /// nothing. At most [`TEMPLATE_DELETES_A_PASS`] a pass.
+    ///
+    /// Every other template whose name looks like an agent's, of no agent a
+    /// ConfigMap names, is left as it is and said in the log when the list
+    /// changes, so at most once a pass: a task's template, and an agent's
+    /// that neither replica saw in a file, as after both restarted.
     async fn left_templates(
         &self,
         term: u64,
@@ -540,21 +581,37 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
         templates: &[ate::ActorTemplate],
     ) {
         let atespace = self.driver.atespace();
-        let left: BTreeMap<String, Name> = templates
+        let held: BTreeSet<&str> = templates
             .iter()
             .filter_map(|t| t.metadata.as_ref())
             .filter(|m| m.atespace == atespace)
-            .filter_map(|m| {
-                let agent = m
-                    .name
-                    .len()
-                    .checked_sub(TEMPLATE_HASH_DIGITS + 1)
-                    .and_then(|end| Name::new(&m.name[..end]).ok())?;
-                (is_template_of(&agent, &m.name) && !named.contains(&agent))
-                    .then(|| (m.name.clone(), agent))
-            })
+            .map(|m| m.name.as_str())
             .collect();
-        let free: BTreeSet<String> = left
+        // What this replica knows to be an agent's, as Agent Substrate
+        // still holds it; an agent none of whose templates is left is
+        // forgotten, with its lock.
+        let known: BTreeMap<String, Name> = {
+            let mut gone = self.gone();
+            gone.agents.retain(|agent, (_, names)| {
+                names.retain(|n| held.contains(n.as_str()));
+                let kept = !names.is_empty();
+                if !kept {
+                    self.driver.forget_lock(agent);
+                }
+                kept
+            });
+            gone.agents
+                .iter()
+                .filter(|(agent, _)| is_agent_name(agent) && !named.contains(*agent))
+                .flat_map(|(agent, (_, names))| {
+                    names
+                        .iter()
+                        .filter(|n| is_template_of(agent, n))
+                        .map(|n| (n.clone(), agent.clone()))
+                })
+                .collect()
+        };
+        let free: BTreeSet<String> = known
             .keys()
             .filter(|name| !actors.iter().any(|a| a.template() == name.as_str()))
             .cloned()
@@ -579,7 +636,7 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
         for name in due {
             match self
                 .driver
-                .delete_left_template(&left[&name], &name, term)
+                .delete_left_template(&known[&name], &name, term)
                 .await
             {
                 Ok(true) => {
@@ -588,7 +645,7 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                 Ok(false) => {}
                 Err(e) => {
                     eprintln!(
-                        "tenir session-driver: deleting template {name}, of an agent that no ConfigMap names: {e}"
+                        "tenir session-driver: deleting template {name}, of an agent that no ConfigMap names any more: {e}"
                     );
                     if matches!(e, Error::NotLeader { .. }) {
                         break;
@@ -596,13 +653,24 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                 }
             }
         }
-        let left: BTreeSet<String> = left.into_keys().filter(|n| !gone.contains(n)).collect();
+        // The rest that look like an agent's, of no agent a ConfigMap names.
+        let left: BTreeSet<String> = held
+            .iter()
+            .filter(|name| !gone.contains(**name) && !known.contains_key(**name))
+            .filter(|name| {
+                name.len()
+                    .checked_sub(TEMPLATE_HASH_DIGITS + 1)
+                    .and_then(|end| Name::new(&name[..end]).ok())
+                    .is_some_and(|a| is_template_of(&a, name) && !named.contains(&a))
+            })
+            .map(|name| (*name).to_owned())
+            .collect();
         let mut said = self.left_said.lock().unwrap_or_else(|e| e.into_inner());
         if *said != left {
             if !left.is_empty() {
                 let shown: Vec<&str> = left.iter().take(10).map(String::as_str).collect();
                 eprintln!(
-                    "tenir session-driver: {} template(s) of agents that no ConfigMap names are left for now: one that no session is on goes once two passes in a row find it so, and one that a session is on stays with that session: {}{}",
+                    "tenir session-driver: {} template(s) whose names look like an agent's, of no agent that a ConfigMap names, are left as they are: the driver deletes only the templates it saw in a file of an agent since gone, so these (a task's template made by AX, or an agent's left from before both replicas restarted) stay until someone deletes them by hand: {}{}",
                     left.len(),
                     shown.join(", "),
                     if left.len() > shown.len() {
@@ -613,6 +681,54 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                 );
             }
             *said = left;
+        }
+    }
+
+    fn gone(&self) -> std::sync::MutexGuard<'_, Gone> {
+        self.gone.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keeps, for each agent of `before` that is not in `next` (it dropped
+    /// out of the files a pass reads), the template names its last file
+    /// held; and forgets every agent `named` names again.
+    fn note_gone(
+        &self,
+        before: &BTreeMap<Name, Last>,
+        next: &BTreeMap<Name, Last>,
+        named: &BTreeMap<Name, BTreeSet<String>>,
+    ) {
+        let mut gone = self.gone();
+        gone.agents.retain(|agent, _| !named.contains_key(agent));
+        for (agent, last) in before {
+            if next.contains_key(agent) || named.contains_key(agent) {
+                continue;
+            }
+            let names: BTreeSet<String> = last
+                .file
+                .versions
+                .iter()
+                .filter_map(|v| v.name.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .take(GONE_NAMES)
+                .collect();
+            if names.is_empty() {
+                continue;
+            }
+            gone.seq += 1;
+            let seq = gone.seq;
+            gone.agents.insert(agent.clone(), (seq, names));
+        }
+        while gone.agents.len() > GONE_AGENTS {
+            let Some(first) = gone
+                .agents
+                .iter()
+                .min_by_key(|(_, (seq, _))| *seq)
+                .map(|(agent, _)| agent.clone())
+            else {
+                break;
+            };
+            gone.agents.remove(&first);
         }
     }
 
@@ -758,3 +874,9 @@ impl<S: AgentSource + Send + Sync + 'static, L: Lease> crate::door::Agents for S
 
 #[cfg(test)]
 mod tests;
+
+/// Whether `agent` passes the record's rule for an agent's name: no `--`,
+/// and at most [`AGENT_NAME_MAX`] characters.
+fn is_agent_name(agent: &Name) -> bool {
+    !agent.as_str().contains("--") && agent.as_str().len() <= AGENT_NAME_MAX
+}
