@@ -4196,3 +4196,70 @@ fn the_status_views_say_a_draft_version_on_trial_and_never_a_retired_workload() 
     assert!(helper.because.contains("on trial for #7"), "{helper:#?}");
     assert_eq!(helper.change, Some(7));
 }
+
+/// A card names the main it was made on. When main moves in what the card
+/// reads, here the charter, the keeper posts a new card on main as it is,
+/// which `tenir accept` waits for; a move of the platform file alone, as
+/// every trial's draft version brings, leaves the card as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_is_made_again_when_main_moves_in_what_it_reads() {
+    let record = all_placed();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let helper = keeper
+        .host
+        .open_change_as(declared_agent("helper"), "alice")
+        .unwrap();
+    *tries.seen.lock().unwrap() = Some(started_in(1_400));
+    tick_until(&keeper, &door, 16, |k| {
+        card_of(k, &helper).is_some() && trial_entries(k).is_empty()
+    })
+    .await;
+    let cards = |k: &DoorKeeper| {
+        bodies(k, &helper)
+            .into_iter()
+            .filter(|b| b.contains(tenir_keeper::draft::DRAFTED))
+            .count()
+    };
+    let first = card_of(&keeper, &helper).unwrap();
+    // Main moved since the card by the trial's end alone, in the platform
+    // file: the card stays.
+    let main = futures_lite_block(keeper.host.head());
+    let card_main = tenir_githost::drafted::card_main(&first).expect("the card names its main");
+    assert_ne!(card_main, main);
+    ticks_for(&keeper, &door, 2).await;
+    assert_eq!(cards(&keeper), 1, "nothing it reads moved: one card");
+    // ops change the charter on main.
+    let charter = String::from_utf8(record.files["charter/lab.yaml"].clone()).unwrap();
+    let edited = keeper
+        .host
+        .open_change(tenir_githost::NewChange {
+            branch: "charter-notify".into(),
+            title: "Name a channel".into(),
+            body: String::new(),
+            files: [(
+                "charter/lab.yaml".to_owned(),
+                Some(
+                    charter
+                        .replace("allocation: ask", "allocation: ask\n# a note")
+                        .into_bytes(),
+                ),
+            )]
+            .into(),
+        })
+        .await
+        .unwrap();
+    keeper.host.approve(&edited, "avery").unwrap();
+    keeper.host.merge(&edited).await.unwrap();
+    tick_until(&keeper, &door, 16, |k| cards(k) == 2).await;
+    let second = bodies(&keeper, &helper)
+        .into_iter()
+        .rfind(|b| b.contains(tenir_keeper::draft::DRAFTED))
+        .unwrap();
+    assert_ne!(
+        tenir_githost::drafted::card_main(&second),
+        tenir_githost::drafted::card_main(&first)
+    );
+}

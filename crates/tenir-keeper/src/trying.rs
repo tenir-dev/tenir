@@ -81,6 +81,9 @@ pub(crate) struct Trying {
     /// When this keeper first saw each trial's entry placed, by declaration
     /// and entry.
     placed_seen: BTreeMap<(u64, String), Instant>,
+    /// Whether main moved in what a card reads, by declaration, the main
+    /// the card was made on and main now: read once for each.
+    moved: BTreeMap<(u64, String, String), bool>,
 }
 
 impl Trying {
@@ -88,6 +91,15 @@ impl Trying {
         self.open.clear();
         self.wants.clear();
         self.tried.clear();
+    }
+
+    /// Whether main moved in what a card reads, when it was read already.
+    pub fn moved(&self, key: &(u64, String, String)) -> Option<bool> {
+        self.moved.get(key).copied()
+    }
+
+    pub fn saw_moved(&mut self, key: (u64, String, String), moved: bool) {
+        self.moved.insert(key, moved);
     }
 
     /// A pull request open on this tick, whatever it is.
@@ -109,6 +121,7 @@ impl Trying {
         let open = self.open.clone();
         self.placed_seen
             .retain(|(number, _), _| open.contains(number));
+        self.moved.retain(|(number, _, _), _| open.contains(number));
     }
 }
 

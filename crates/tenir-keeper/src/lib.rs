@@ -743,6 +743,7 @@ where
     async fn draft(
         &self,
         main: &Snapshot,
+        main_at: &tenir_githost::Revision,
         charter: &tenir_record::charter::Charter,
         trials: &dyn trial::Trials,
     ) -> Result<(), Error> {
@@ -776,10 +777,19 @@ where
                 .iter()
                 .rev()
                 .find(|c| charter.bot.matches(&c.author) && c.body.contains(draft::DRAFTED));
-            let again = match card.map(|c| draft::without_digest(&c.body)) {
+            // So is a card made on a main that moved since in what the card
+            // reads: what it says may no longer hold, and `tenir accept`
+            // waits for the new one.
+            let again = match card.map(|c| (c, draft::without_digest(&c.body))) {
                 None => None,
-                Some(Some(unpinned)) => Some(unpinned),
-                Some(None) => continue,
+                Some((_, Some(unpinned))) => Some(unpinned),
+                Some((card, None)) => match self
+                    .card_moved(status.change.number, &card.body, main, main_at)
+                    .await
+                {
+                    Some(moved) => Some(moved),
+                    None => continue,
+                },
             };
             let Some(workload) = status
                 .paths
@@ -910,6 +920,7 @@ where
                 };
                 // A card the host refuses holds this declaration alone:
                 // the others in the tick are drafted all the same.
+                let card = card.map(|body| with_main(&body, main_at));
                 let card = match card {
                     Ok(body) if body.chars().count() > tenir_githost::COMMENT_CHARS_MAX => {
                         Err(format!(
@@ -1024,7 +1035,9 @@ where
                 words: words.as_deref(),
                 drafted: &drafted,
             });
-            self.host.comment(&status.change, &body).await?;
+            self.host
+                .comment(&status.change, &with_main(&body, main_at))
+                .await?;
             trials.clean(&declaration).await;
         }
         if let Ok(mut trying) = self.trying.lock() {
@@ -1165,6 +1178,42 @@ where
     /// Whether the workload's files at the head are those that Tenir drafted
     /// from, or the draft's own, committed as they were: nobody changed them
     /// since the card.
+    /// The draft of a card made on a main that moved since in what the card
+    /// reads (the charter, the team's other workloads), when it was: the
+    /// card is made again on main as it is. `None` for a card that names no
+    /// main, or whose main holds the same in what it reads.
+    async fn card_moved(
+        &self,
+        number: u64,
+        body: &str,
+        main: &Snapshot,
+        main_at: &tenir_githost::Revision,
+    ) -> Option<tenir_githost::drafted::Draft> {
+        use tenir_githost::drafted;
+        let card_main = drafted::card_main(body).filter(|m| m != main_at)?;
+        let draft = drafted::Draft::read(body)?;
+        let key = (number, card_main.0.clone(), main_at.0.clone());
+        if let Some(moved) = self.trying.lock().ok().and_then(|t| t.moved(&key)) {
+            return moved.then_some(draft);
+        }
+        let file = draft
+            .files
+            .keys()
+            .find(|p| p.ends_with("/workload.yaml"))?
+            .clone();
+        let (then, _) = self.source.record(&card_main).await.ok()?;
+        let moved = then
+            .files
+            .keys()
+            .chain(main.files.keys())
+            .filter(|p| drafted::card_reads(p, &file))
+            .any(|p| then.files.get(p) != main.files.get(p));
+        if let Ok(mut trying) = self.trying.lock() {
+            trying.saw_moved(key, moved);
+        }
+        moved.then_some(draft)
+    }
+
     async fn unchanged_since(
         &self,
         draft: &tenir_githost::drafted::Draft,
@@ -2666,7 +2715,7 @@ where
             last.extend(picked);
         }
         if let Some(trials) = &self.trials {
-            self.draft(&record, charter, trials.as_ref()).await?;
+            self.draft(&record, &head, charter, trials.as_ref()).await?;
         }
         // Every step of a change rewrites platform.yaml, so Tenir's open
         // changes for the cluster are the ones that touch it.
@@ -5635,5 +5684,19 @@ fn plan_body(planned: &Planned) -> String {
         steps.len(),
         steps.join(", "),
         planned.component.reason
+    )
+}
+
+/// A card's body with the line that names the main it was made on, before
+/// Tenir's mark.
+fn with_main(body: &str, main_at: &tenir_githost::Revision) -> String {
+    body.replacen(
+        draft::DRAFTED,
+        &format!(
+            "{}\n{}",
+            tenir_githost::drafted::main_mark(main_at),
+            draft::DRAFTED
+        ),
+        1,
     )
 }

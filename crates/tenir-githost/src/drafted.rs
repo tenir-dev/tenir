@@ -164,6 +164,57 @@ pub fn within(draft: &Draft, dir: &str) -> bool {
     })
 }
 
+/// Before the revision of main that a card was made on.
+const MAIN: &str = "<!-- tenir:card-main ";
+
+/// The line a card carries, before its mark, that names the revision of
+/// main it was made on.
+pub fn main_mark(main: &Revision) -> String {
+    format!("{MAIN}{}{CLOSE}", main.0)
+}
+
+/// The revision of main a card was made on, when it names one.
+pub fn card_main(body: &str) -> Option<Revision> {
+    body.lines()
+        .find_map(|line| marked(line.trim(), MAIN))
+        .filter(|r| is_revision(r))
+        .map(|r| Revision(r.to_owned()))
+}
+
+/// Whether a change of `path` on main changes what the card of the
+/// workload whose file is `workload_file` says: the charter, which sizes
+/// and allows it and says what needs ops, and the team's other workloads,
+/// whose share it sits beside. The platform file is not among them: every
+/// trial's draft version and every placement changes it, and the gate
+/// judges the declaration over it again once main is in.
+pub fn card_reads(path: &str, workload_file: &str) -> bool {
+    let mut parts = workload_file.splitn(4, '/');
+    let (Some("workloads"), Some(team), Some(name)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return path.starts_with("charter/");
+    };
+    path.starts_with("charter/")
+        || (path.starts_with(&format!("workloads/{team}/"))
+            && !path.starts_with(&format!("workloads/{team}/{name}/")))
+}
+
+/// What `tenir accept` says when main moved since Tenir's card in what the
+/// card reads: it stops, and Tenir posts a new card.
+pub fn card_moved_words(number: u64, paths: &[String]) -> String {
+    format!(
+        "main moved since Tenir's card on pull request #{number}, in what the card reads ({}): what it says may no longer hold. Tenir posts a new card on main as it is now; read it, then accept again",
+        paths.join(", ")
+    )
+}
+
+/// What Tenir's card says on a pull request that `tenir accept` brought
+/// main into, in the person's name.
+pub fn brought_main_words(login: &str) -> String {
+    format!(
+        "main had moved since this pull request was opened: `tenir accept` brought it in with a merge, in {login}'s name, so that the gate judges this pull request's own changes over main as it is."
+    )
+}
+
 /// Whether `revision` is a full commit id, as Tenir's card names the head
 /// it drafted from.
 pub fn is_revision(revision: &str) -> bool {
@@ -173,6 +224,20 @@ pub fn is_revision(revision: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_names_the_main_it_was_made_on_and_what_it_reads() {
+        let main = Revision("a".repeat(40));
+        let body = format!("card\n{}\n{MARK}\n", main_mark(&main));
+        assert_eq!(card_main(&body), Some(main));
+        assert_eq!(card_main("no mark"), None);
+        let file = "workloads/growth/notes/workload.yaml";
+        assert!(card_reads("charter/lab.yaml", file));
+        assert!(card_reads("workloads/growth/helper/workload.yaml", file));
+        assert!(!card_reads("workloads/growth/notes/workload.yaml", file));
+        assert!(!card_reads("workloads/claims/intake/workload.yaml", file));
+        assert!(!card_reads("platform/lab/platform.yaml", file));
+    }
 
     fn draft() -> Draft {
         Draft {

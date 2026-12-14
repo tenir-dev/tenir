@@ -600,3 +600,123 @@ async fn accept_ends_with_the_gate_s_report_when_the_gate_fails() {
         .unwrap();
     assert_eq!(open.state, tenir_githost::State::Open);
 }
+
+/// Main moved since Tenir's card, in the charter the card reads: `tenir
+/// accept` brings main into the declaration in alice's name and says so,
+/// in its output and on the pull request, then stops, since the card may no
+/// longer hold: Tenir posts a new card, and she accepts that one.
+#[tokio::test]
+async fn accept_brings_main_in_and_stops_when_main_moved_in_what_the_card_reads() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let identity = Identity {
+        name: "tenir[bot]".into(),
+        email: "tenir@example.test".into(),
+    };
+    let host = LocalHost::create(
+        dir.path(),
+        &lab_record(),
+        "tenir[bot]",
+        identity,
+        // ops' change of the charter passes; alice's waits.
+        Box::new(|input| {
+            if input.paths.iter().any(|p| p.starts_with("charter/")) {
+                Gate::Passed
+            } else {
+                Gate::Pending
+            }
+        }),
+    )
+    .unwrap();
+    let root = dir.path().to_str().unwrap();
+    let out = tenir(&[
+        "declare",
+        "ghcr.io/acme/agents/summarizer:1",
+        "--team",
+        "growth",
+        "--local",
+        root,
+        "--as",
+        "alice",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let status = host
+        .find_change("declare/growth/summarizer")
+        .await
+        .unwrap()
+        .unwrap();
+    let main = host.head().await.unwrap();
+    let draft = tenir_githost::drafted::Draft {
+        on: status.head.clone(),
+        files: [(
+            "workloads/growth/summarizer/workload.yaml".to_owned(),
+            drafted_summarizer().into_bytes(),
+        )]
+        .into(),
+    };
+    host.comment(
+        &status.change,
+        &format!(
+            "The card.\n\n{}\n{}",
+            tenir_githost::drafted::main_mark(&main),
+            draft.section().unwrap()
+        ),
+    )
+    .await
+    .unwrap();
+    // ops change the charter on main after the card.
+    let head = host.head().await.unwrap();
+    let (record, _) = tenir_record::Snapshot::from_git(host.repository(), &head.0).unwrap();
+    let charter = String::from_utf8(record.files["charter/lab.yaml"].clone()).unwrap();
+    let edited = host
+        .open_change(tenir_githost::NewChange {
+            branch: "charter-note".into(),
+            title: "A note".into(),
+            body: String::new(),
+            files: [(
+                "charter/lab.yaml".to_owned(),
+                Some(format!("{charter}# a note\n").into_bytes()),
+            )]
+            .into(),
+        })
+        .await
+        .unwrap();
+    host.approve(&edited, "avery").unwrap();
+    host.merge(&edited).await.unwrap();
+    let out = tenir(&[
+        "accept",
+        "growth/summarizer",
+        "--local",
+        root,
+        "--as",
+        "alice",
+    ]);
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains(&format!(
+            "brought main into pull request #{} in your name",
+            status.change.number
+        )),
+        "{said}"
+    );
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("main moved since Tenir's card"), "{error}");
+    assert!(error.contains("charter/lab.yaml"), "{error}");
+    assert!(error.contains("Tenir posts a new card"), "{error}");
+    let comments = host.comments(&status.change).await.unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.author == "alice" && c.body.contains("in alice's name")),
+        "{comments:#?}"
+    );
+    // Nothing was committed of the draft, and nothing merged.
+    assert_eq!(
+        host.change(&status.change).await.unwrap().state,
+        tenir_githost::State::Open
+    );
+}

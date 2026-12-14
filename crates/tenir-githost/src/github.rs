@@ -1267,18 +1267,49 @@ async fn prepare(
         )));
     }
     let mut head = pull["head"]["sha"].as_str().unwrap_or_default().to_owned();
-    // Main may have moved since the declaration, as it does when an agent's
-    // trial is placed: main is brought into it first, as the person's
-    // "Update branch" does, so that the gate judges the declaration's own
-    // changes over main as it is, and not their undoing.
-    let pull = if pull["mergeable_state"].as_str() == Some("behind") {
-        let _: Value = client
+    // Main may have moved since the declaration: main is brought into it
+    // first, as the person's "Update branch" does, so that the gate judges
+    // the declaration's own changes over main as it is, and not their
+    // undoing. Whether it moved is read from the comparison with its base,
+    // how far behind it is, since GitHub's own word for it is given only
+    // where branch protection asks for it.
+    let base_ref = pull["base"]["ref"].as_str().unwrap_or("main").to_owned();
+    let compared: Value = client
+        .get(
+            format!("{base}/compare/{}...{head}", url_encoded(&base_ref)),
+            None::<&()>,
+        )
+        .await
+        .map_err(host)?;
+    let behind = compared["behind_by"].as_u64().unwrap_or(0);
+    let main = compared["base_commit"]["sha"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let pull = if behind > 0 {
+        let updated: Result<Value, _> = client
             .put(
                 format!("{base}/pulls/{number}/update-branch"),
                 Some(&serde_json::json!({ "expected_head_sha": head })),
             )
-            .await
-            .map_err(host)?;
+            .await;
+        if let Err(e) = updated {
+            let why = said(&e);
+            let from_fork = pull["head"]["repo"]["full_name"] != pull["base"]["repo"]["full_name"];
+            return Err(Error::Host(
+                if why.to_ascii_lowercase().contains("conflict") {
+                    crate::local::conflict_words(number)
+                } else if from_fork && pull["maintainer_can_modify"].as_bool() != Some(true) {
+                    format!(
+                        "main moved {behind} commits past pull request #{number}, which comes from a fork that does not allow edits by maintainers: its author brings main into it, then accept again"
+                    )
+                } else {
+                    format!(
+                        "main moved {behind} commits past pull request #{number}, and GitHub did not bring it in: {why}"
+                    )
+                },
+            ));
+        }
         let mut updated = None;
         for _ in 0..30 {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -1300,10 +1331,68 @@ async fn prepare(
             .as_str()
             .unwrap_or_default()
             .to_owned();
+        let login = signature
+            .and_then(|s| s["name"].as_str())
+            .unwrap_or("the person who accepts")
+            .to_owned();
+        let _: Value = client
+            .post(
+                format!("{base}/issues/{number}/comments"),
+                Some(&serde_json::json!({ "body": crate::drafted::brought_main_words(&login) })),
+            )
+            .await
+            .map_err(host)?;
         updated
     } else {
         pull
     };
+    // What the card says was made on main as it was then: where main moved
+    // since in what the card reads, Tenir posts a new card, and the person
+    // accepts that one.
+    let comments: Value = client
+        .get(
+            format!("{base}/issues/{number}/comments?per_page=100"),
+            None::<&()>,
+        )
+        .await
+        .map_err(host)?;
+    let card_main = comments
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .find(|c| {
+            c["user"]["login"]
+                .as_str()
+                .is_some_and(|l| l.eq_ignore_ascii_case(acceptance.bot))
+                && c["body"].as_str().is_some_and(crate::drafted::is_card)
+        })
+        .and_then(|c| crate::drafted::card_main(c["body"].as_str().unwrap_or_default()));
+    if let Some(card_main) = card_main
+        && !main.is_empty()
+        && card_main.0 != main
+    {
+        let moved: Value = client
+            .get(
+                format!("{base}/compare/{}...{main}", card_main.0),
+                None::<&()>,
+            )
+            .await
+            .map_err(host)?;
+        let paths: Vec<String> = moved["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f["filename"].as_str())
+            .filter(|p| crate::drafted::card_reads(p, acceptance.path))
+            .map(str::to_owned)
+            .collect();
+        if !paths.is_empty() {
+            return Err(Error::Host(crate::drafted::card_moved_words(
+                number, &paths,
+            )));
+        }
+    }
     let committed = commit_draft(client, base, &pull, &head, acceptance, signature).await?;
     if let Some(committed) = &committed {
         head.clone_from(committed);
