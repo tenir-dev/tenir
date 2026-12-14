@@ -1616,7 +1616,7 @@ elif case == "bound":
     # after s; the door can use it a little longer, while Envoy tells its
     # workers and a question already on its way arrives: `allowance` ms.
     tag, replica = args[0], args[1]
-    bound, timeout, interval, allowance = (int(a) for a in args[2:6])
+    bound, timeout, interval, allowance, planned = (int(a) for a in args[2:7])
     rows, _ = run(tag)
     got = reached(rows)
     summary(tag, rows, got)
@@ -1629,6 +1629,8 @@ elif case == "bound":
         took = sent(last) - stopped
         print(f"{tag}: {replica} worked out its last SERVING and stopped serving at s; it sent that answer {took} ms later, "
               f"{timeout - took} ms before the door's {timeout} ms timeout ran out, and answers nothing after it")
+        print(f"{tag}: the stand-in was told to send it {planned} ms after it was asked, {timeout - planned} ms inside the "
+              f"timeout, and sent it {took - planned:+d} ms from then: {timeout - took} ms of the margin were left")
         if took >= timeout or last.get("given_up"):
             fail(f"{tag}: the door gave the last SERVING up before it was sent ({took} ms): "
                  "the case does not show the slowest answer the door takes")
@@ -2003,7 +2005,8 @@ slow=$!
 sleep 0.5
 answer driver-claims "LAST $((hc_timeout - slow_margin))"
 wait "${slow}"
-leader bound slow driver-claims "${bound}" "${hc_timeout}" "${hc_interval}" "${slow_allowance}"
+leader bound slow driver-claims "${bound}" "${hc_timeout}" "${hc_interval}" "${slow_allowance}" \
+  "$((hc_timeout - slow_margin))"
 answer driver-claims SERVING
 wait_flags 127.0.0.2 healthy 5 || fail "slow: 127.0.0.2 is not healthy 5 s after it serves again"
 
