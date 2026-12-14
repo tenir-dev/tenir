@@ -2361,3 +2361,37 @@ async fn what_the_driver_does_is_written_as_events() {
     // Not before the window of the failed one has passed: counted.
     assert!(!written.reasons().contains(&"SessionRemoved".to_owned()));
 }
+
+/// The team's trial account reaches a draft version on trial, whose file
+/// names it, on its candidate route, and nothing else: not a serving
+/// agent's version on its candidate route, and no serving route at all.
+#[tokio::test]
+async fn the_trial_account_reaches_a_draft_version_on_trial_and_nothing_else() {
+    let r = rig().await;
+    let trial = tenir_record::agent::trial_caller(&tenir_record::Name::new(TEAM).unwrap()).unwrap();
+    // A serving agent: its file does not name the trial account.
+    let serving = notes();
+    for asking in [session(&trial, "t").on("v2"), session(&trial, "t")] {
+        let error = open(&r, &serving, &asking).await.unwrap_err();
+        assert!(
+            matches!(error, OpenError::Refused(Refusal::TrialAccount { .. })),
+            "{error:?}"
+        );
+    }
+    // A draft version on trial: its file names the trial account alone.
+    let mut f = notes_file();
+    f.settings.callers = vec![trial.clone()];
+    let on_trial = read(&f);
+    let error = open(&r, &on_trial, &session(&trial, "t"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, OpenError::Refused(Refusal::TrialAccount { .. })),
+        "{error:?}"
+    );
+    assert!(r.fake.actors(TEAM).is_empty());
+    let opened = open(&r, &on_trial, &session(&trial, "t").on("v2"))
+        .await
+        .unwrap();
+    assert_eq!(opened.kind, Kind::Candidate);
+}

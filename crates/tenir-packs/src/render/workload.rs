@@ -658,10 +658,11 @@ fn placed_agents(
                 format!("{}/{file}", runs_namespace(team)),
             )
         };
-        let mut push = |file: &str, objects| match at_team(file) {
-            Ok(file_path) => found.files.push((file_path, objects, WAVE)),
+        let mut push_at = |file: &str, objects, wave| match at_team(file) {
+            Ok(file_path) => found.files.push((file_path, objects, wave)),
             Err(e) => errors.push(e),
         };
+        let mut push = |file: &str, objects| push_at(file, objects, WAVE);
         if !task_teams.contains(team) {
             push("namespace.yaml", session_driver::namespace(team));
         }
@@ -671,6 +672,12 @@ fn placed_agents(
             session_driver::workers(team, &driver),
         );
         push("scenario.yaml", session_driver::scenario(team, &driver));
+        // The keeper's right to start a trial comes after its guard.
+        push_at(
+            "keeper-trial.yaml",
+            session_driver::trial_right(team, &driver),
+            WAVE + 1,
+        );
         found.teams.push(team.clone());
     }
     found

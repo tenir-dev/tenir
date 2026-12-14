@@ -835,6 +835,20 @@ impl Workload {
                 longer_than_zero(errors, "serve.sessions.expireAfter", &sessions.expire_after);
             }
             duplicates(errors, "serve.callers", &serve.callers);
+            // A team's trial account is Tenir's, for a draft version on
+            // trial alone: an agent that named it would let a trial's Job
+            // reach it.
+            for (i, caller) in serve.callers.iter().enumerate() {
+                if let crate::agent::Caller::Pod { namespace, account } = caller
+                    && account == crate::agent::TRIAL_ACCOUNT
+                    && namespace.as_str().starts_with("tenir-runs-")
+                {
+                    errors.push(
+                        format!("serve.callers[{i}]"),
+                        "names a team's trial account, which Tenir keeps for a draft version on trial alone",
+                    );
+                }
+            }
             duplicates(errors, "serve.tenantsFrom", &serve.tenants_from);
             if serve.per == Per::Session && !serve.tenants_from.is_empty() {
                 errors.push(
@@ -1104,6 +1118,8 @@ mod tests {
         assert!(has(&e, "serve.sessions.max", "at least 1"), "{e:?}");
         let e = agent_errors("serve: { callers: [support/triage, support/triage] }\n");
         assert!(has(&e, "serve.callers[1]", "more than once"), "{e:?}");
+        let e = agent_errors("serve: { callers: [\"pod:tenir-runs-growth/tenir-trial\"] }\n");
+        assert!(has(&e, "serve.callers[0]", "trial account"), "{e:?}");
         let e = agent_errors("keep: { files: [/data, /data/notes] }\n");
         assert!(has(&e, "keep.files[1]", "one inside the other"), "{e:?}");
         let e = agent_errors("keep: { saveEvery: 1h }\n");

@@ -12,7 +12,7 @@
 //! - the platform for agents is built: Agent Substrate, the worker pool and
 //!   the door are installed, and none of them waits for a change;
 //! - the team has its objects on the cluster: an agent of the team is
-//!   placed, with its session driver and scenario account;
+//!   placed, with its session driver and its scenario and trial accounts;
 //! - the charter lets Tenir place the trial's draft version alone;
 //! - the worker pool, as it is, has room for the one session: the pool
 //!   keeps the charter's draft allocation for drafts, and the trial runs at
@@ -517,7 +517,7 @@ where
             && materialise::agent_waits(platform, &pending, team).is_none();
         if !has_objects {
             missing.push(format!(
-                "{team} has no agent placed yet, so its session driver and scenario account are not on the cluster, and a trial would bring them"
+                "{team} has no agent placed yet, so its session driver and its trial account are not on the cluster, and a trial would bring them"
             ));
         }
         if missing.is_empty() {
@@ -737,7 +737,7 @@ where
                     branch,
                     title: title.clone(),
                     body: format!(
-                        "Tenir places a draft version of `{w}`, declared in #{number}, to run its image `{}` once before it proposes it. No person approved it, so it runs small and closed: one session at most, at the charter's draft allocation of {} CPU and {} whatever the declaration asks, no model credential, only the declared hosts the charter already lets {} reach, and no repository or other agent. It serves nobody: its one caller is {}'s scenario account, which reaches it on the door's candidate route alone, and the trial's Job runs as that account. Its file under `apps/` and the door's routes come with it. Tenir takes it off again as soon as it has read the trial's result, or after {} minutes without one, or when the declaration closes.",
+                        "Tenir places a draft version of `{w}`, declared in #{number}, to run its image `{}` once before it proposes it. No person approved it, so it runs small and closed: one session at most, at the charter's draft allocation of {} CPU and {} whatever the declaration asks, no model credential, only the declared hosts the charter already lets {} reach, and no repository or other agent. It serves nobody: its one caller is {}'s trial account, which the session driver admits on this draft version's candidate route alone and on no other agent's, and the trial's Job runs as that account. Its file under `apps/` and the door's routes come with it. Tenir takes it off again as soon as it has read the trial's result, or after {} minutes without one, or when the declaration closes.",
                         entry.image,
                         entry.allocation.cpu,
                         entry.allocation.memory,

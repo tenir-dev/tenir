@@ -23,7 +23,7 @@
 
 use serde_json::{Map, Value, json};
 use tenir_record::Name;
-use tenir_record::agent::SCENARIO_ACCOUNT;
+use tenir_record::agent::{SCENARIO_ACCOUNT, TRIAL_ACCOUNT};
 
 use super::door;
 use super::workload::runs_namespace;
@@ -204,24 +204,70 @@ pub fn trial_guard(team: &Name) -> String {
 /// delete.
 pub const TRIAL_JOB_LABEL: (&str, &str) = ("tenir.dev/job", "agent-trial");
 
+/// The label that names a trial Job's declaration: the keeper's own.
+pub const TRIAL_DECLARATION_LABEL: &str = "tenir.dev/declaration";
+
+/// The labels a trial's Job and its pod may carry: the four the keeper sets,
+/// and those Kubernetes adds to a Job's pod template. Any other, such as
+/// the session driver's selector labels or one of Agent Substrate's, is
+/// refused.
+const TRIAL_LABELS: [&str; 8] = [
+    "app.kubernetes.io/managed-by",
+    TRIAL_DECLARATION_LABEL,
+    TRIAL_JOB_LABEL.0,
+    "tenir.dev/team",
+    "batch.kubernetes.io/controller-uid",
+    "batch.kubernetes.io/job-name",
+    "controller-uid",
+    "job-name",
+];
+
 /// What the guard admits of the keeper's Jobs in the team's runs
-/// namespace, one rule and its words each: only the trial's own Job, under
-/// the team's scenario account with no token of its own mounted, running
-/// Tenir's image and nothing else, with no Secret, host access or label of
-/// Agent Substrate's. A pod of Agent Substrate's access label gets the
-/// session driver's identity, editor of the team's atespace, so a Job of
-/// any other shape would make the keeper's right a way into it.
-fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
+/// namespace, one rule and its words each: only the trial's own Job. It
+/// runs as the team's trial account, which the session driver admits on the
+/// candidate route of a draft version on trial alone, with no token of its
+/// own mounted; Tenir's image, told to run `tenir agent-trial` against a
+/// candidate route of the team's under the door's address and nothing else;
+/// no environment, privilege, Secret or host access; and only the labels
+/// the keeper sets. A pod of Agent Substrate's access label gets the
+/// session driver's identity, editor of the team's atespace, and one of the
+/// driver's selector labels joins its Service, so a Job of any other shape
+/// would make the keeper's right a way into the team's agents.
+///
+/// Each rule is written for Kubernetes' CEL: a field that may be absent is
+/// asked with `has()` before it is read, a list's length with `size()`, and
+/// the URL with `matches()` (RE2), anchored at both ends. A rule that fails
+/// to evaluate refuses, since the policy fails closed. Every rule of a
+/// create reads `request.operation == 'DELETE' ||`, so that a delete is
+/// judged by its own rule alone.
+pub fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
     let spec = "object.spec.template.spec";
-    let ate = "!k.contains('ate.dev')";
+    let meta = "object.spec.template.metadata";
     let image = on.tenir_image.replace('\'', "");
     let create = |rule: String| format!("request.operation == 'DELETE' || ({rule})");
+    let allowed = TRIAL_LABELS
+        .iter()
+        .map(|k| format!("'{k}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let labels_only = |at: &str| {
+        format!(
+            "has({at}.labels) && {at}.labels.all(k, k in [{allowed}]) && {at}.labels['app.kubernetes.io/managed-by'] == 'tenir' && {at}.labels['{}'] == '{}' && {at}.labels['tenir.dev/team'] == '{team}' && {at}.labels['{TRIAL_DECLARATION_LABEL}'].matches('^[0-9]+$')",
+            TRIAL_JOB_LABEL.0, TRIAL_JOB_LABEL.1
+        )
+    };
+    let url = format!(
+        "^https://{}/{team}/[a-z0-9]([-a-z0-9]*[a-z0-9])?/{}/[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+        door::HOST.replace('.', "\\\\."),
+        door::CANDIDATE
+    );
+    let namespace = runs_namespace(team);
     vec![
         (
             create(format!(
-                "{spec}.serviceAccountName == '{SCENARIO_ACCOUNT}' && (!has({spec}.serviceAccount) || {spec}.serviceAccount == '{SCENARIO_ACCOUNT}')"
+                "{spec}.serviceAccountName == '{TRIAL_ACCOUNT}' && (!has({spec}.serviceAccount) || {spec}.serviceAccount == '{TRIAL_ACCOUNT}')"
             )),
-            format!("the keeper's Job in {} runs as {SCENARIO_ACCOUNT} alone", runs_namespace(team)),
+            format!("the keeper's Job in {namespace} runs as {TRIAL_ACCOUNT} alone"),
         ),
         (
             create(format!(
@@ -231,9 +277,15 @@ fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
         ),
         (
             create(format!(
-                "size({spec}.containers) == 1 && {spec}.containers.all(c, c.image == '{image}' && !has(c.env) && !has(c.envFrom) && (!has(c.securityContext) || ((!has(c.securityContext.privileged) || c.securityContext.privileged == false) && (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add)))))"
+                "size({spec}.containers) == 1 && {spec}.containers.all(c, c.image == '{image}' && !has(c.command) && !has(c.workingDir) && !has(c.env) && !has(c.envFrom) && (!has(c.securityContext) || ((!has(c.securityContext.privileged) || c.securityContext.privileged == false) && (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add)))))"
             )),
-            "the keeper's Job runs Tenir's own image, one container, with no environment and no privilege".into(),
+            "the keeper's Job runs Tenir's own image, one container, with no command of its own, no working directory, no environment and no privilege".into(),
+        ),
+        (
+            create(format!(
+                "has({spec}.containers[0].args) && size({spec}.containers[0].args) == 7 && {spec}.containers[0].args[0] == 'agent-trial' && {spec}.containers[0].args[1] == '--url' && {spec}.containers[0].args[2].matches('{url}') && {spec}.containers[0].args[3] == '--ready' && {spec}.containers[0].args[4].startsWith('/') && {spec}.containers[0].args[5] == '--within-seconds' && {spec}.containers[0].args[6].matches('^[0-9]{{1,3}}$')"
+            )),
+            format!("the keeper's Job runs tenir agent-trial against a candidate route of {team}'s on the door, and nothing else"),
         ),
         (
             create(format!(
@@ -250,9 +302,11 @@ fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
         ),
         (
             create(format!(
-                "(!has(object.metadata.labels) || object.metadata.labels.all(k, {ate})) && (!has(object.spec.template.metadata) || ((!has(object.spec.template.metadata.labels) || object.spec.template.metadata.labels.all(k, {ate})) && (!has(object.spec.template.metadata.annotations) || object.spec.template.metadata.annotations.all(k, {ate}))))"
+                "({}) && has({meta}) && ({}) && (!has({meta}.annotations) || size({meta}.annotations) == 0)",
+                labels_only("object.metadata"),
+                labels_only(meta)
             )),
-            "the keeper's Job carries no label of Agent Substrate's".into(),
+            "the keeper's Job and its pod carry the labels the keeper sets and no other, and its pod no annotation".into(),
         ),
         (
             format!(
@@ -264,33 +318,33 @@ fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
     ]
 }
 
-/// The team's scenario account: the trial, scenario and `tenir call` Jobs
-/// run as it, and the door tells the driver that it is the caller.
-/// It holds no right in Kubernetes.
+/// The team's scenario account: the scenario and `tenir call` Jobs run as
+/// it, and the door tells the driver that it is the caller. It holds no
+/// right in Kubernetes.
 ///
-/// Beside it, the keeper's right to start an agent's trial here, and the
-/// guard on it, rendered together so that neither comes without the other.
-/// The right: to create and delete Jobs and to read their pods' logs in
-/// this namespace alone, the rest it reads already. Kubernetes checks no
-/// account, image or label on a Job's create, so the right alone would let
-/// the keeper run any image here with Agent Substrate's access label, as
-/// the session driver. The guard, an admission policy on this namespace,
-/// admits from the keeper only the trial's own Job (`trial_rules`), and
-/// lets it delete only that Job. The keeper reads the guard on the cluster
-/// before it uses the right, and starts no trial without it.
+/// Beside it, the team's trial account, which holds none either, and the
+/// guard on the keeper's right to start a trial's Job here: an admission
+/// policy on this namespace's Jobs that admits from the keeper only the
+/// trial's own Job ([`trial_rules`]), and lets it delete only that Job, with
+/// its binding. The right itself, [`trial_right`], is in a file of its own
+/// applied after this one, so that it never comes before its guard; and the
+/// keeper reads the guard on the cluster before it uses the right.
 pub fn scenario(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
-    let mut account = json!({
-        "apiVersion": "v1",
-        "kind": "ServiceAccount",
-        "metadata": {
-            "name": SCENARIO_ACCOUNT,
-            "namespace": runs_namespace(team),
-            "labels": managed(team),
-        },
-    });
-    if let Some(secret) = on.pull_secret {
-        account["imagePullSecrets"] = json!([{ "name": secret }]);
-    }
+    let account = |name: &str| {
+        let mut account = json!({
+            "apiVersion": "v1",
+            "kind": "ServiceAccount",
+            "metadata": {
+                "name": name,
+                "namespace": runs_namespace(team),
+                "labels": managed(team),
+            },
+        });
+        if let Some(secret) = on.pull_secret {
+            account["imagePullSecrets"] = json!([{ "name": secret }]);
+        }
+        object(account)
+    };
     let namespace = runs_namespace(team);
     let keeper = format!("system:serviceaccount:{}:tenir-keeper", on.keeper_namespace);
     let guard = trial_guard(team);
@@ -299,7 +353,8 @@ pub fn scenario(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
         .map(|(expression, message)| json!({ "expression": expression, "message": message }))
         .collect();
     vec![
-        object(account),
+        account(SCENARIO_ACCOUNT),
+        account(TRIAL_ACCOUNT),
         object(json!({
             "apiVersion": "admissionregistration.k8s.io/v1",
             "kind": "ValidatingAdmissionPolicy",
@@ -331,6 +386,18 @@ pub fn scenario(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
                 "validationActions": ["Deny"],
             },
         })),
+    ]
+}
+
+/// The keeper's right to start an agent's trial in the team's runs
+/// namespace: to create and delete Jobs and to read their pods' logs there
+/// alone, the rest it reads already. Kubernetes checks no account, image or
+/// label on a Job's create, so this right is rendered in a file of its own,
+/// applied after the guard on it ([`scenario`]): on a cluster that does not
+/// take the guard, the right is never applied.
+pub fn trial_right(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
+    let namespace = runs_namespace(team);
+    vec![
         object(json!({
             "apiVersion": "rbac.authorization.k8s.io/v1",
             "kind": "Role",

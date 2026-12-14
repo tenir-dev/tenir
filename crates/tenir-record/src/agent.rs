@@ -232,6 +232,23 @@ impl Caller {
 /// and the Jobs that call the door run as it. Its one name is here.
 pub const SCENARIO_ACCOUNT: &str = "tenir-scenario";
 
+/// The service account that a declared agent's trial Job runs under, in the
+/// team's runs namespace: the team's trial account. It holds no right in
+/// Kubernetes. The session driver admits it on the candidate route of an
+/// agent whose file names it among its callers, which only the file of a
+/// draft version on trial does, and nowhere else: so the trial's Job reaches
+/// the draft version on trial and no serving agent's version.
+pub const TRIAL_ACCOUNT: &str = "tenir-trial";
+
+/// The team's trial account as a caller: `pod:tenir-runs-<team>/tenir-trial`.
+/// `None` for a team whose runs namespace would not be a name.
+pub fn trial_caller(team: &Name) -> Option<Caller> {
+    Some(Caller::Pod {
+        namespace: Name::new(runs_namespace(team)).ok()?,
+        account: TRIAL_ACCOUNT.to_owned(),
+    })
+}
+
 /// The namespace of a team's runs, which holds its session driver and its
 /// scenario account.
 pub fn runs_namespace(team: &Name) -> String {

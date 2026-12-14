@@ -108,10 +108,11 @@ pub struct PlacedAgent {
     /// Set on a trial's entry: the number of the declaration's pull request
     /// whose draft this entry runs once, before it is proposed. Such an entry
     /// is no accepted agent. It renders as one with a single difference: its
-    /// file lists the team's scenario account alone as its caller, which the
-    /// session driver refuses on the serving route, so that nothing reaches
-    /// the draft version but the candidate route
-    /// ([`crate::agent::SCENARIO_ACCOUNT`]). No person approves it, so its
+    /// file lists the team's trial account alone as its caller
+    /// ([`crate::agent::TRIAL_ACCOUNT`]), which the session driver admits on
+    /// a candidate route of a file that names it and on no serving route, so
+    /// that nothing reaches the draft version but its candidate route, and
+    /// the trial reaches no other agent. No person approves it, so its
     /// entry names no caller and no model, runs one session at the charter's
     /// draft allocation, reaches only hosts the charter already lets the team
     /// reach, and is placed only for a team with an agent placed. Tenir takes

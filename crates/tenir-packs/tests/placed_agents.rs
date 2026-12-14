@@ -199,6 +199,7 @@ fn a_placed_agent_renders_its_file_and_its_team_s_driver() {
     assert_eq!(
         agent_paths(&tree),
         [
+            "platform/lab/system/tenir-runs-growth/keeper-trial.yaml",
             "platform/lab/system/tenir-runs-growth/namespace.yaml",
             "platform/lab/system/tenir-runs-growth/scenario.yaml",
             "platform/lab/system/tenir-runs-growth/session-driver-workers.yaml",
@@ -273,24 +274,27 @@ fn a_placed_agent_s_objects_are_kubernetes_objects() {
         ["Namespace", "ResourceQuota"]
     );
     let _: Namespace = typed(object(&namespace, "Namespace", "tenir-runs-growth"));
-    // The scenario account, and the keeper's right to start an agent's
-    // trial in the team's namespace, Jobs and their logs, nothing else, with
-    // the guard on it in the same file.
+    // The scenario and trial accounts, and the guard on the keeper's right
+    // to start an agent's trial in the team's namespace; the right, Jobs and
+    // their logs, nothing else, in a file of its own.
     let scenario_file = "platform/lab/system/tenir-runs-growth/scenario.yaml";
     assert_eq!(
         kinds(&tree, scenario_file),
         [
             "ServiceAccount",
+            "ServiceAccount",
             "ValidatingAdmissionPolicy",
             "ValidatingAdmissionPolicyBinding",
-            "Role",
-            "RoleBinding"
         ]
     );
     let in_scenario = objects(&tree, scenario_file);
+    let _: ServiceAccount = typed(object(&in_scenario, "ServiceAccount", "tenir-trial"));
+    let right_file = "platform/lab/system/tenir-runs-growth/keeper-trial.yaml";
+    assert_eq!(kinds(&tree, right_file), ["Role", "RoleBinding"]);
+    let in_right = objects(&tree, right_file);
     let scenario: ServiceAccount = typed(object(&in_scenario, "ServiceAccount", "tenir-scenario"));
     assert_eq!(scenario.metadata.name.as_deref(), Some("tenir-scenario"));
-    let trial: Role = typed(object(&in_scenario, "Role", "tenir-keeper-trial"));
+    let trial: Role = typed(object(&in_right, "Role", "tenir-keeper-trial"));
     let rules = trial.rules.unwrap_or_default();
     let granted: Vec<(Vec<String>, Vec<String>)> = rules
         .iter()
@@ -306,7 +310,7 @@ fn a_placed_agent_s_objects_are_kubernetes_objects() {
             (vec!["pods/log".to_owned()], vec!["get".to_owned()]),
         ]
     );
-    let binding: RoleBinding = typed(object(&in_scenario, "RoleBinding", "tenir-keeper-trial"));
+    let binding: RoleBinding = typed(object(&in_right, "RoleBinding", "tenir-keeper-trial"));
     let subjects = binding.subjects.unwrap_or_default();
     assert_eq!(subjects.len(), 1);
     assert_eq!(subjects[0].name, "tenir-keeper");
@@ -659,10 +663,12 @@ fn two_agents_of_one_team_share_a_driver_and_a_second_team_has_its_own() {
     assert_eq!(
         agent_paths(&tree),
         [
+            "platform/lab/system/tenir-runs-claims/keeper-trial.yaml",
             "platform/lab/system/tenir-runs-claims/namespace.yaml",
             "platform/lab/system/tenir-runs-claims/scenario.yaml",
             "platform/lab/system/tenir-runs-claims/session-driver-workers.yaml",
             "platform/lab/system/tenir-runs-claims/session-driver.yaml",
+            "platform/lab/system/tenir-runs-growth/keeper-trial.yaml",
             "platform/lab/system/tenir-runs-growth/namespace.yaml",
             "platform/lab/system/tenir-runs-growth/scenario.yaml",
             "platform/lab/system/tenir-runs-growth/session-driver-workers.yaml",
@@ -718,6 +724,7 @@ fn the_last_agent_of_a_team_takes_its_driver_with_it() {
     assert_eq!(
         gone,
         [
+            "platform/lab/system/tenir-runs-claims/keeper-trial.yaml",
             "platform/lab/system/tenir-runs-claims/namespace.yaml",
             "platform/lab/system/tenir-runs-claims/scenario.yaml",
             "platform/lab/system/tenir-runs-claims/session-driver-workers.yaml",
@@ -1021,7 +1028,7 @@ fn a_trial_s_entry_admits_the_team_s_scenario_account_alone() {
     let file = AgentFile::read(&text).expect("the file the gate reads");
     assert_eq!(
         file.settings.callers,
-        [tenir_record::agent::scenario_caller(&Name::new("growth").unwrap()).unwrap()]
+        [tenir_record::agent::trial_caller(&Name::new("growth").unwrap()).unwrap()]
     );
     assert!(file.settings.tenants_from.is_empty());
     assert_eq!(file.settings.at_once, 1);
@@ -1093,14 +1100,17 @@ fn the_keeper_s_right_in_a_team_s_namespace_comes_with_its_guard() {
         .collect();
     let all = expressions.join("\n");
     for needed in [
-        "serviceAccountName == 'tenir-scenario'",
+        "serviceAccountName == 'tenir-trial'",
+        "!has(c.command) && !has(c.workingDir)",
+        "size(object.spec.template.spec.containers[0].args) == 7",
+        "args[2].matches('^https://agents\\\\.tenir-door\\\\.svc/growth/",
+        "labels.all(k, k in [",
         "automountServiceAccountToken == false",
         "size(object.spec.template.spec.containers) == 1",
         "c.image == 'ghcr.io/tenir-dev/tenir:",
         "!has(c.env) && !has(c.envFrom)",
         "!has(s.secret)",
         "s.serviceAccountToken.audience == 'https://agents.tenir-door.svc'",
-        "!k.contains('ate.dev')",
         "oldObject.metadata.labels['tenir.dev/job'] == 'agent-trial'",
     ] {
         assert!(all.contains(needed), "{needed} in {all}");
@@ -1122,4 +1132,27 @@ fn the_keeper_s_right_in_a_team_s_namespace_comes_with_its_guard() {
     let spec = binding.spec;
     assert_eq!(spec.policy_name, "tenir-keeper-trial-growth");
     assert_eq!(spec.validation_actions, ["Deny"]);
+}
+
+/// The keeper's right never comes before its guard: the Role and its
+/// binding are in a sync wave after the policy and its binding, so a
+/// cluster that does not take the policy never applies the right.
+#[test]
+fn the_keeper_s_right_is_applied_after_its_guard() {
+    let tree = rendered(&placed(&[RELEASE_HELPER]));
+    let wave = |file: &str, kind: &str| -> u64 {
+        objects(&tree, file)
+            .iter()
+            .find(|o| o["kind"] == kind)
+            .and_then(|o| o["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"].as_str())
+            .unwrap_or_else(|| panic!("{kind} in {file} has no wave"))
+            .parse()
+            .unwrap()
+    };
+    let guard = "platform/lab/system/tenir-runs-growth/scenario.yaml";
+    let right = "platform/lab/system/tenir-runs-growth/keeper-trial.yaml";
+    let policy = wave(guard, "ValidatingAdmissionPolicy");
+    assert_eq!(wave(guard, "ValidatingAdmissionPolicyBinding"), policy);
+    assert!(wave(right, "Role") > policy);
+    assert!(wave(right, "RoleBinding") > policy);
 }

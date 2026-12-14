@@ -7,8 +7,9 @@
 //! The draft version is a trial's entry in the platform file
 //! ([`tenir_record::platform::PlacedAgent::trial`]): it renders as a placed
 //! agent does, its file in the team's runs namespace, its routes in the door
-//! and its team's session driver, and its one caller is the team's scenario
-//! account, which the driver refuses on the serving route. So nothing reaches
+//! and its team's session driver, and its one caller is the team's trial
+//! account, which the driver admits on that file's candidate route alone.
+//! So the trial reaches no other agent, and nothing reaches
 //! it but the door's candidate route, which a Job of the keeper's calls
 //! under that account.
 //! No person approves the entry, so it runs small and closed ([`entry`]):
@@ -81,7 +82,7 @@ use crate::draft::{shown, shown_within};
 /// The start of the one line the trial's Job prints with what it saw.
 pub const RESULT_PREFIX: &str = "tenir-agent-trial: ";
 
-/// The session the trial opens, under the team's scenario account. A
+/// The session the trial opens, under the team's trial account. A
 /// candidate session's actor hashes the version in its name,
 /// so one name serves every trial of every agent.
 pub const SESSION: &str = "tenir-trial";
@@ -415,6 +416,7 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
 fn driver_refused(said: &str) -> bool {
     [
         "scenario account",
+        "trial account",
         "candidate route",
         "session driver",
         "is not a caller",
@@ -638,7 +640,7 @@ pub struct TrialJob<'a> {
     pub ready: &'a str,
 }
 
-/// The trial's Job: in the team's runs namespace, under the team's scenario
+/// The trial's Job: in the team's runs namespace, under the team's trial
 /// account, which holds no right in Kubernetes and calls the door as a
 /// caller. Its pod mounts nothing but a token
 /// for the door's audience, with the default life the door takes, and the
@@ -673,7 +675,7 @@ pub fn job(spec: &TrialJob<'_>) -> k8s_openapi::api::batch::v1::Job {
             "template": {
                 "metadata": { "labels": labels },
                 "spec": {
-                    "serviceAccountName": tenir_record::agent::SCENARIO_ACCOUNT,
+                    "serviceAccountName": tenir_record::agent::TRIAL_ACCOUNT,
                     "automountServiceAccountToken": false,
                     "restartPolicy": "Never",
                     "enableServiceLinks": false,

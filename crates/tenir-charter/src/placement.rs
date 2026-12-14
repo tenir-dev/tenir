@@ -195,7 +195,7 @@ fn trial_faults(
     let serve = &entry.serve;
     if !serve.callers.is_empty() || !serve.tenants_from.is_empty() {
         faults.push(format!(
-            "places a trial of {w} with callers: a trial's entry names none, and only the team's scenario account reaches it, on the candidate route"
+            "places a trial of {w} with callers: a trial's entry names none, and only the team's trial account reaches it, on the candidate route"
         ));
     }
     if serve.sessions_max() != 1 || entry.allocation.at_once != 1 {

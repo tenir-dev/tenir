@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `tenir agent-trial`: the trial of a declared agent, run by the keeper's
-//! Job in the team's runs namespace under the team's scenario account,
+//! Job in the team's runs namespace under the team's trial account,
 //! which holds no right in Kubernetes. It calls the door as any
 //! caller does, on the draft version's candidate route, with the pod's
 //! projected token for the door's audience, and the door's certificate is

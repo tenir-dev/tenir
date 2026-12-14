@@ -354,6 +354,7 @@ async fn each_accepted_agent_is_placed_by_a_change_of_its_own_and_nothing_is_wra
             "platform/lab/system/door/network-policy.yaml",
             "platform/lab/system/tenir-credentials/policy.yaml",
             "platform/lab/system/tenir-credentials/restart.yaml",
+            "platform/lab/system/tenir-runs-growth/keeper-trial.yaml",
             "platform/lab/system/tenir-runs-growth/namespace.yaml",
             "platform/lab/system/tenir-runs-growth/scenario.yaml",
             "platform/lab/system/tenir-runs-growth/session-driver-workers.yaml",
@@ -3792,7 +3793,7 @@ async fn a_declared_agent_runs_once_before_its_card_and_a_slow_one_is_refused() 
     let job = serde_json::to_value(&job).unwrap();
     assert_eq!(job["metadata"]["namespace"], "tenir-runs-growth");
     let pod = &job["spec"]["template"]["spec"];
-    assert_eq!(pod["serviceAccountName"], "tenir-scenario");
+    assert_eq!(pod["serviceAccountName"], "tenir-trial");
     let args: Vec<String> = serde_json::from_value(pod["containers"][0]["args"].clone()).unwrap();
     assert!(
         args.contains(
