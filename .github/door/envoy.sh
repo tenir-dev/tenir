@@ -2447,7 +2447,7 @@ else
     --agent "${work}/release-helper.yaml" \
     --bundle "${work}/driver-growth-bundle.pem" --client-ca "${pki}/ca.pem" \
     --state "${real}/state.json" --switch "${work}/switch-growth" --routed "${out}/router/router.jsonl" \
-    --suspend-quiet 2000 >"${real}/driver.log" 2>&1 &
+    >"${real}/driver.log" 2>&1 &
   pids+=($!)
   listed_pod=$(token "${work}/pod-key.pem" https://agents.tenir-door.svc "${issuer}" system:serviceaccount:support:helpdesk)
   listed_actor=$(token "${work}/actor-key.pem" https://agents.tenir-door.svc https://idp.ate-system.svc \
@@ -2814,10 +2814,9 @@ else
     wait_state ".placed[\"${opened}\"][0] == \"running\"" 5 || fail "real driver: $2: ${opened} does not run"
   }
   # Saves session actor $1, helpdesk's session $2, through the driver, and
-  # waits for the save and the driver's quiet time after it (2 s here); then
-  # sends the session a request, which the router resumes it for, and
-  # returns once the stand-in reads it running. Nothing resumes a session
-  # without a request.
+  # waits for the save; then sends the session a request, which the router
+  # resumes it for, and returns once the stand-in reads it running. Nothing
+  # resumes a session without a request.
   saved_session() {
     local saves
     saves=$(real_state '.suspend_actor')
@@ -2895,44 +2894,68 @@ else
   [[ -z "$(got_header tenir-session-restored)" ]] ||
     fail "real driver: agent's restored header: a session never reverted reads '$(got_header tenir-session-restored)'"
 
-  echo "-- real driver: a 503 connection termination from a running session is acted on by nothing; its caller ends it"
+  echo "-- real driver: a process that answers nothing to two requests in a row is put back to its last save; the agent's own 503 twice is not"
   # The router's stand-in answers as Agent Substrate's router does for a
-  # process that exited (seen on a real Agent Substrate). The driver does not take that 503 as a dead
-  # process (the door's own Envoy writes the same body when its connection to
-  # the router drops, and an agent can answer it): nothing is reverted, and
-  # the session's next request reads the router's 503 again, until its
-  # caller ends it and the name opens a new session.
+  # process that exited (seen on a real Agent Substrate): 503 with Envoy's
+  # words for a connection terminated before any answer, written by the
+  # router itself, so with no x-envoy-upstream-service-time. With
+  # `x-test-dead-process: agent` the agent's own process sends the very
+  # same answer, and the router marks it as an actor's, with that header.
+  # Twice the agent's own reverts nothing; twice the router's own, the
+  # second request let in more than a second after the first's 503, reverts
+  # the session to its last save, and the next request reads
+  # Tenir-Session-Restored. Fails when the door's log does not tell the two
+  # apart, or when the driver does not act on the router's.
   running_session dead "dead process"
   dead=${opened}
   saved_session "${dead}" dead "dead process"
-  switch kill-process "${dead}"
   reverts=$(real_state '.revert_actor')
   for try in 1 2; do
-    expect 503 "real driver: dead process, helpdesk, session dead, the router's answer, try ${try}" -D "${work}/head" \
+    expect 503 "real driver: dead process, helpdesk, session dead, the agent's own 503, try ${try}" -D "${work}/head" \
+      -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: dead" -H "x-test-dead-process: agent" \
+      "${door}/growth/release-helper/whoami"
+    grep -qF 'reset reason: connection termination' "${work}/body" || fail "real driver: dead process: the agent's 503 does not carry the router's words"
+    sleep 1.5
+  done
+  # Past the door's batch of log lines and the driver's wait for late ones.
+  sleep 4
+  [[ "$(real_state '.revert_actor')" == "${reverts}" ]] ||
+    fail "real driver: dead process: $(real_state '.revert_actor') reverts, not ${reverts}: the agent's own 503 was taken as a dead process"
+  own_lines=$(grep -F "the door answered 503 for session ${dead}," "${real}/driver.log" | grep -cF "an answer of the agent's own process" || true)
+  echo "real driver: dead process: the driver's lines for the agent's own 503: ${own_lines}"
+  [[ "${own_lines}" -ge 2 ]] || fail "real driver: dead process: the driver's log does not say the agent's own 503s were its own"
+  switch kill-process "${dead}"
+  first_at=0
+  for try in 1 2; do
+    [[ "${try}" == 1 ]] && first_at=$(now_ms)
+    expect 503 "real driver: dead process, helpdesk, session dead, the router's own 503, try ${try}" -D "${work}/head" \
       -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: dead" -H "x-test-dead-process: 1" \
       "${door}/growth/release-helper/whoami"
     grep -qF 'reset reason: connection termination' "${work}/body" || fail "real driver: dead process: the 503 is not the router's"
     [[ -z "$(got_header tenir-session-restored)" ]] || fail "real driver: dead process: the 503 says Tenir-Session-Restored"
-    sleep 2.5
+    [[ "${try}" == 1 ]] && sleep 1.5
   done
-  [[ "$(real_state '.revert_actor')" == "${reverts}" ]] ||
-    fail "real driver: dead process: $(real_state '.revert_actor') reverts, not ${reverts}: a 503 was acted on"
-  [[ "$(real_state ".placed[\"${dead}\"][0]")" == running ]] ||
-    fail "real driver: dead process: ${dead} is $(real_state ".placed[\"${dead}\"][0]"), not running"
-  if grep -F "session ${dead}" "${real}/driver.log" | grep -E 'revert|left crashed'; then
-    fail "real driver: dead process: the driver's log names a revert of ${dead}"
-  fi
-  # What the door's log line carried, as the driver writes it: the router's
-  # own reply has no x-envoy-upstream-service-time, which the door notes for
-  # its log before it drops the header from every answer.
-  grep -F "the door answered 503 for session ${dead}," "${real}/driver.log" ||
-    fail "real driver: dead process: the driver's log has no line of the door's 503"
+  wait_state ".revert_actor == $((reverts + 1))" 10 ||
+    fail "real driver: dead process: $(real_state '.revert_actor') reverts, not $((reverts + 1)), 10 s after the second request"
+  echo "real driver: dead process: reverted $(( $(now_ms) - first_at )) ms after the first request"
+  wait_state ".placed[\"${dead}\"][0] == \"suspended\"" 5 ||
+    fail "real driver: dead process: ${dead} is $(real_state ".placed[\"${dead}\"][0]") after its revert, not suspended"
+  for _ in $(seq 30); do
+    grep -qF "reverted session ${dead} for a dead process" "${real}/driver.log" && break
+    sleep 0.1
+  done
+  grep -F "session ${dead}" "${real}/driver.log" | grep -E 'the door answered 503|revert' || true
+  grep -qF "reverted session ${dead} for a dead process" "${real}/driver.log" ||
+    fail "real driver: dead process: the driver's log says no revert for a dead process"
   grep -F "the door answered 503 for session ${dead}," "${real}/driver.log" | grep -qF 'x-envoy-upstream-service-time none' ||
     fail "real driver: dead process: the driver's line does not say the router's reply had no x-envoy-upstream-service-time"
+  expect 200 "real driver: dead process, helpdesk, session dead, after its revert" -D "${work}/head" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: dead" "${door}/growth/release-helper/whoami"
+  echo "real driver: dead process: tenir-session-restored '$(got_header tenir-session-restored)'"
+  [[ "$(got_header tenir-session-restored)" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
+    fail "real driver: dead process: no Tenir-Session-Restored with the save's time after the revert"
   expect 204 "real driver: dead process, helpdesk, DELETE _tenir/session of dead" -X DELETE \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: dead" "${door}/growth/release-helper/_tenir/session"
-  expect 200 "real driver: dead process, helpdesk, session dead again, a new session" \
-    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: dead" "${door}/growth/release-helper/whoami"
 
   echo "-- real driver: a draining worker's sessions are suspended, and the next request resumes them on the other worker"
   # Every session so far runs on w1, the stand-in's first worker with room.
