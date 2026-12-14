@@ -1331,8 +1331,9 @@ async fn prepare(
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let login = signature
-            .and_then(|s| s["name"].as_str())
+        let me: Value = client.get("/user", None::<&()>).await.map_err(host)?;
+        let login = me["login"]
+            .as_str()
             .unwrap_or("the person who accepts")
             .to_owned();
         let _: Value = client
@@ -1349,17 +1350,24 @@ async fn prepare(
     // What the card says was made on main as it was then: where main moved
     // since in what the card reads, Tenir posts a new card, and the person
     // accepts that one.
-    let comments: Value = client
-        .get(
-            format!("{base}/issues/{number}/comments?per_page=100"),
-            None::<&()>,
-        )
-        .await
-        .map_err(host)?;
+    let mut comments: Vec<Value> = Vec::new();
+    for page in 1.. {
+        let found: Value = client
+            .get(
+                format!("{base}/issues/{number}/comments?per_page=100&page={page}"),
+                None::<&()>,
+            )
+            .await
+            .map_err(host)?;
+        let found = found.as_array().cloned().unwrap_or_default();
+        let full = found.len() == 100;
+        comments.extend(found);
+        if !full {
+            break;
+        }
+    }
     let card_main = comments
-        .as_array()
-        .into_iter()
-        .flatten()
+        .iter()
         .rev()
         .find(|c| {
             c["user"]["login"]
@@ -1379,10 +1387,18 @@ async fn prepare(
             )
             .await
             .map_err(host)?;
-        let paths: Vec<String> = moved["files"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        // GitHub lists at most this many files of a comparison: past it,
+        // what moved cannot be read whole, and accepting stops.
+        const COMPARED_FILES_MAX: usize = 300;
+        let files = moved["files"].as_array().cloned().unwrap_or_default();
+        if files.len() >= COMPARED_FILES_MAX {
+            return Err(Error::Host(format!(
+                "main moved since Tenir's card on pull request #{number} by {} files or more, more than GitHub lists of a comparison, so tenir accept cannot tell whether the charter or the team's other workloads changed, and the card may no longer hold: wait for Tenir's next card, or check them and merge it yourself",
+                COMPARED_FILES_MAX
+            )));
+        }
+        let paths: Vec<String> = files
+            .iter()
             .filter_map(|f| f["filename"].as_str())
             .filter(|p| crate::drafted::card_reads(p, acceptance.path))
             .map(str::to_owned)

@@ -1873,7 +1873,7 @@ async fn accept_brings_main_in_when_the_comparison_says_it_is_behind() {
     Mock::given(method("POST"))
         .and(path(format!("{REPO}/issues/7/comments")))
         .and(body_partial_json(json!({ "body":
-            tenir_githost::drafted::brought_main_words("Alice Example") })))
+            tenir_githost::drafted::brought_main_words("alice") })))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
         .expect(1)
         .mount(&server)
@@ -1952,6 +1952,9 @@ async fn accept_stops_when_main_moved_in_what_the_card_reads() {
         ("charter/lab.yaml", true),
         ("workloads/growth/helper/workload.yaml", true),
         ("platform/lab/platform.yaml", false),
+        // More files than GitHub lists of a comparison: what moved cannot
+        // be read whole, so it stops, and says so.
+        ("many", true),
     ] {
         let server = MockServer::start().await;
         declarations(
@@ -1977,8 +1980,15 @@ async fn accept_stops_when_main_moved_in_what_the_card_reads() {
                 "b".repeat(40),
                 "a".repeat(40)
             )))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "files": [{ "filename": moved }] })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(if moved == "many" {
+                    json!({ "files": (0..300)
+                    .map(|i| json!({ "filename": format!("platform/lab/f{i}.yaml") }))
+                    .collect::<Vec<_>>() })
+                } else {
+                    json!({ "files": [{ "filename": moved }] })
+                }),
+            )
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -1990,8 +2000,12 @@ async fn accept_stops_when_main_moved_in_what_the_card_reads() {
         if stops {
             let error = accepted.unwrap_err().to_string();
             assert!(error.contains("main moved since Tenir's card"), "{error}");
-            assert!(error.contains(moved), "{error}");
-            assert!(error.contains("Tenir posts a new card"), "{error}");
+            if moved == "many" {
+                assert!(error.contains("300 files or more"), "{error}");
+            } else {
+                assert!(error.contains(moved), "{error}");
+                assert!(error.contains("Tenir posts a new card"), "{error}");
+            }
         } else {
             assert_eq!(accepted.unwrap(), 7, "{moved}");
         }
