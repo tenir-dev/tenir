@@ -289,6 +289,15 @@ pub const TEAM_FULL_BODY: &str =
 /// the header on any other answer. CI's job `door` shows the driver's
 /// forgery on the door's refusal as it reaches the caller.
 pub const REFUSAL_HEADER: &str = "tenir-door-refusal";
+/// The door's own answer, 404, for a path under no agent's route it holds:
+/// an agent it does not serve, or not yet.
+pub const NO_SUCH_AGENT_BODY: &str = "no such agent\n";
+/// The door's own answer, 404, for a path under an agent's `_candidate`
+/// that names no version.
+pub const NO_SUCH_VERSION_BODY: &str = "no such version\n";
+/// The door's own answer, 502, for a call under an agent's `_tenir/` that
+/// reached a route the session driver should have answered itself.
+pub const DRIVER_CALL_BODY: &str = "the session driver answers this call itself\n";
 /// [`REFUSAL_HEADER`]'s value when a team's budget towards the router is
 /// full.
 pub const REFUSAL_TEAM_FULL: &str = "team-full";
@@ -2410,7 +2419,7 @@ fn agent_routes(agent: &Agent) -> Vec<Value> {
     let version = format!("{base}{CANDIDATE}/{NAME_PATTERN}/");
     let timeout = format!("{}s", agent.answer_seconds);
     // What a wrong driver would let through on a reserved path.
-    let refused = json!({ "status": 502, "body": { "inline_string": "the session driver answers this call itself\n" } });
+    let refused = json!({ "status": 502, "body": { "inline_string": DRIVER_CALL_BODY } });
     let to_router = |rewrite: Value| -> Value {
         let mut route = json!({ "cluster": router_cluster(team), "timeout": timeout, "host_rewrite_literal": HOST });
         for (key, value) in rewrite.as_object().into_iter().flatten() {
@@ -2441,7 +2450,7 @@ fn agent_routes(agent: &Agent) -> Vec<Value> {
         // Any other path under `_candidate` names no version.
         json!({
             "match": regex_match(format!("{base}{underscore}{candidate_word}.*")),
-            "direct_response": { "status": 404, "body": { "inline_string": "no such version\n" } },
+            "direct_response": { "status": 404, "body": { "inline_string": NO_SUCH_VERSION_BODY } },
             "typed_per_filter_config": closed_route_filters(),
         }),
         // The driver's own calls on a session: never passed on.
@@ -2524,7 +2533,7 @@ fn routes(agents: &[Agent], substrate: &str, version: &str) -> Value {
     all.extend(agents.iter().flat_map(agent_routes));
     all.push(json!({
         "match": { "prefix": "/" },
-        "direct_response": { "status": 404, "body": { "inline_string": "no such agent\n" } },
+        "direct_response": { "status": 404, "body": { "inline_string": NO_SUCH_AGENT_BODY } },
         "typed_per_filter_config": closed_route_filters(),
     }));
     json!({

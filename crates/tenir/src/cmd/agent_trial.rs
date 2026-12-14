@@ -11,7 +11,12 @@
 //! 1. `GET <candidate route><ready path>` with `Tenir-Session:`
 //!    [`tenir_keeper::agent_trial::SESSION`], again at once while Agent
 //!    Substrate's router answers that the session is still resuming or that
-//!    no worker has room, until another answer comes or `--within` passes;
+//!    no worker has room, and again after a pause while the door or the
+//!    session driver answers in the agent's stead
+//!    ([`tenir_keeper::agent_trial::whose`]: a route not served yet, a file
+//!    not read yet, "try later"), until another answer comes. It asks for
+//!    `--within` from the first request that went past the door and the
+//!    driver, and for as long again before one does;
 //! 2. `DELETE <candidate route>/_tenir/session` with the same session, so
 //!    that the trial leaves no session behind;
 //! 3. one line on its output, [`tenir_keeper::agent_trial::line`], with
@@ -32,7 +37,9 @@ use reqwest::Url;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
-use tenir_keeper::agent_trial::{ANSWERS_MAX, Answer, SAID_CHARS_MAX, SESSION, Seen, goes_on};
+use tenir_keeper::agent_trial::{
+    ANSWERS_MAX, Answer, SAID_CHARS_MAX, SESSION, Seen, ask_again_after, goes_on, whose,
+};
 
 /// The header that names the caller's session.
 const SESSION_HEADER: &str = "tenir-session";
@@ -97,11 +104,23 @@ async fn trial(args: &AgentTrial) -> Seen {
     };
     let within = Duration::from_secs(args.within_seconds);
     let started = Instant::now();
+    // When the first request was sent that went past the door and the
+    // driver since they last answered: the start's time runs from it.
+    let mut reached: Option<Instant> = None;
     while seen.answers.len() < ANSWERS_MAX {
-        let left = within.saturating_sub(started.elapsed());
+        // Before a request reaches the agent, the door and the driver get
+        // `within` to let it; once one has, the start gets `within` of its
+        // own.
+        let left = match reached {
+            Some(at) => within.saturating_sub(at.elapsed()),
+            None => within.saturating_sub(started.elapsed()),
+        }
+        .min((within * 2).saturating_sub(started.elapsed()));
         if left.is_zero() {
             break;
         }
+        let sent = Instant::now();
+        let sent_ms = u64::try_from(sent.duration_since(started).as_millis()).unwrap_or(u64::MAX);
         // The router itself waits 9 seconds for a resume and 5 for room:
         // each request may last that long and a little more.
         let answer = client
@@ -122,19 +141,30 @@ async fn trial(args: &AgentTrial) -> Seen {
                     .map(|v| v.chars().take(40).collect::<String>());
                 let said = body(answer).await;
                 let more = goes_on(status, &said, door.as_deref());
+                let pause = ask_again_after(status, &said, door.as_deref());
+                if whose(status, &said, door.as_deref()).is_some() {
+                    reached = None;
+                } else {
+                    reached.get_or_insert(sent);
+                }
                 seen.answers.push(Answer {
                     status,
                     after_ms,
+                    sent_ms,
                     said,
                     door,
                 });
                 if !more {
                     break;
                 }
+                tokio::time::sleep(pause.min(left)).await;
             }
             // A request that timed out is the start going on past the
             // router's wait; one that could not connect is not.
-            Err(e) if e.is_timeout() => continue,
+            Err(e) if e.is_timeout() => {
+                reached.get_or_insert(sent);
+                continue;
+            }
             Err(e) => {
                 seen.error = Some(format!("asking the door: {}", chain(&e.without_url())));
                 break;
@@ -331,5 +361,148 @@ mod tests {
             args.within_seconds,
             tenir_keeper::agent_trial::START_WITHIN_SECONDS
         );
+    }
+
+    /// Every answer the session driver makes itself, its refusals, its
+    /// "try later" and its fixed sentences, reads as the driver's and not
+    /// the agent's: the trial waits on it and never refuses the image for
+    /// it. A session the driver says crashed is the image's, and the trial
+    /// does not wait on it.
+    #[test]
+    fn every_answer_of_the_session_driver_s_own_is_waited_on() {
+        use tenir_keeper::agent_trial::{NotTheAgent, goes_on, whose};
+        use tenir_record::agent::Per;
+        use tenir_sessions::door::Sentence;
+        use tenir_sessions::{BadRequest, Issuer, OpenError, Refusal};
+        let agent = || "notes".to_owned();
+        let caller = || "pod:helpdesk/desk".to_owned();
+        let mut answers: Vec<(u16, String)> = Vec::new();
+        for issuer in [Issuer::ApiServer, Issuer::Substrate] {
+            for refusal in [
+                Refusal::NotASubject {
+                    issuer,
+                    subject: "x".into(),
+                },
+                Refusal::NoSubject { issuer },
+                Refusal::TokenLifeUnknown { issuer },
+                Refusal::TokenLivesTooLong {
+                    issuer,
+                    lives: 7200,
+                    most: 3600,
+                },
+            ] {
+                answers.push((403, refusal.to_string()));
+            }
+        }
+        for refusal in [
+            Refusal::NotAWorkload { actor: agent() },
+            Refusal::BothIssuers,
+            Refusal::NotBoundToAPod,
+            Refusal::NoIssuer,
+            Refusal::NotACaller {
+                agent: agent(),
+                caller: caller(),
+            },
+            Refusal::NotATenantSource {
+                agent: agent(),
+                caller: caller(),
+            },
+            Refusal::ScenarioAccountServes { agent: agent() },
+            Refusal::CandidateRoute {
+                agent: agent(),
+                caller: caller(),
+            },
+            Refusal::TrialAccount { agent: agent() },
+        ] {
+            answers.push((403, refusal.to_string()));
+        }
+        for bad in [
+            BadRequest::NoSession { agent: agent() },
+            BadRequest::NotTaken {
+                agent: agent(),
+                per: Per::Tenant,
+                header: "Tenir-Session",
+            },
+            BadRequest::BadName("a b".into()),
+        ] {
+            answers.push((400, bad.to_string()));
+        }
+        for e in [
+            OpenError::Full {
+                agent: agent(),
+                max: 1,
+            },
+            OpenError::AtOnce {
+                agent: agent(),
+                at_once: 1,
+            },
+            OpenError::NoSuchVersion {
+                agent: agent(),
+                version: "v1".into(),
+            },
+            OpenError::Retiring { agent: agent() },
+        ] {
+            answers.push((e.answer().status(), e.to_string()));
+        }
+        for (status, sentence) in [
+            (500, Sentence::Fault),
+            (503, Sentence::Later),
+            (503, Sentence::NotRead),
+            (503, Sentence::VersionUnusable),
+            (404, Sentence::NoSession),
+            (403, Sentence::SharedTenant),
+            (405, Sentence::OnlyDelete),
+        ] {
+            for id in ["", "7a384ead"] {
+                answers.push((status, sentence.sentence("growth", id)));
+            }
+        }
+        // The door server's own words, written where it answers.
+        for (status, said) in [
+            (403, "the door named no route of growth's agents (\"x\")"),
+            (
+                403,
+                "this is growth's session driver, and the route is claims's",
+            ),
+            (403, "the door named no agent of growth (\"x\")"),
+            (403, "the path is not under the route growth/notes"),
+            (
+                403,
+                "the path is not under the candidate route of growth/notes",
+            ),
+            (404, "notes has no version \"x\""),
+            (404, "growth's session driver serves no agent notes"),
+            (
+                503,
+                "this replica of growth's session driver does not lead now: try again",
+            ),
+            (503, "this session driver does not hold the lease"),
+            (500, "the door's question carries no HTTP request"),
+            (
+                501,
+                "growth's session driver does not answer this _tenir/ call yet",
+            ),
+        ] {
+            answers.push((status, said.to_owned()));
+        }
+        for (status, said) in &answers {
+            assert_eq!(
+                whose(*status, said, None),
+                Some(NotTheAgent::Driver),
+                "{status} {said}"
+            );
+            assert!(goes_on(*status, said, None), "{status} {said}");
+        }
+        // A session that crashed, the first time or again after a restore,
+        // is the image's.
+        for crashed in [
+            Sentence::Crashed,
+            Sentence::CrashedOften,
+            Sentence::RestoredLater,
+        ] {
+            let said = crashed.sentence("growth", "");
+            assert_eq!(whose(503, &said, None), None, "{said}");
+            assert!(!goes_on(503, &said, None), "{said}");
+        }
     }
 }

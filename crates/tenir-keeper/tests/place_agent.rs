@@ -3716,6 +3716,7 @@ fn started_in(ms: u64) -> tenir_keeper::agent_trial::Seen {
         answers: vec![tenir_keeper::agent_trial::Answer {
             status: 200,
             after_ms: ms,
+            sent_ms: 0,
             said: "ok".into(),
             door: None,
         }],
@@ -3899,12 +3900,14 @@ async fn a_declared_agent_runs_once_before_its_card_and_a_slow_one_is_refused() 
             tenir_keeper::agent_trial::Answer {
                 status: 503,
                 after_ms: 9_010,
+                sent_ms: 0,
                 said: "actor growth/slow--p1 is still resuming, retry".into(),
                 door: None,
             },
             tenir_keeper::agent_trial::Answer {
                 status: 200,
                 after_ms: 12_000,
+                sent_ms: 0,
                 said: "ok".into(),
                 door: None,
             },
@@ -4065,6 +4068,7 @@ async fn with_no_room_for_the_one_session_the_card_says_not_tried_and_nothing_ru
         answers: vec![tenir_keeper::agent_trial::Answer {
             status: 503,
             after_ms: 5_000,
+            sent_ms: 0,
             said: "no worker has room for the actor".into(),
             door: None,
         }],
@@ -4300,7 +4304,10 @@ fn the_status_views_say_a_draft_version_on_trial_and_never_a_retired_workload() 
 /// A card names the main it was made on. When main moves in what the card
 /// reads, here the charter, the keeper posts a new card on main as it is,
 /// which `tenir accept` waits for; a move of the platform file alone, as
-/// every trial's draft version brings, leaves the card as it is.
+/// every trial's draft version brings, leaves the card as it is. The card
+/// made again carries the trial that ran for the first, and says when it
+/// ran: the image, its ready path and what the trial runs with are the
+/// same, so no new trial runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_card_is_made_again_when_main_moves_in_what_it_reads() {
     let record = all_placed();
@@ -4353,7 +4360,7 @@ async fn a_card_is_made_again_when_main_moves_in_what_it_reads() {
         .unwrap();
     keeper.host.approve(&edited, "avery").unwrap();
     keeper.host.merge(&edited).await.unwrap();
-    tick_until(&keeper, &door, 16, |k| cards(k) == 2).await;
+    let statuses = tick_until(&keeper, &door, 16, |k| cards(k) == 2).await;
     let second = bodies(&keeper, &helper)
         .into_iter()
         .rfind(|b| b.contains(tenir_keeper::draft::DRAFTED))
@@ -4362,6 +4369,137 @@ async fn a_card_is_made_again_when_main_moves_in_what_it_reads() {
         tenir_githost::drafted::card_main(&second),
         tenir_githost::drafted::card_main(&first)
     );
+    assert!(
+        !statuses
+            .iter()
+            .any(|s| matches!(s, Status::Opened { title, .. } if title.starts_with("Try "))),
+        "{statuses:#?}"
+    );
+    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(second.contains("cold start 1.4 s"), "{second}");
+    assert!(
+        second.contains("for an earlier card, and is not run again"),
+        "{second}"
+    );
+    // Main moves again: the third card carries the same trial still.
+    let edited = keeper
+        .host
+        .open_change(tenir_githost::NewChange {
+            branch: "charter-notify-again".into(),
+            title: "Name a channel again".into(),
+            body: String::new(),
+            files: [(
+                "charter/lab.yaml".to_owned(),
+                Some(
+                    charter
+                        .replace("allocation: ask", "allocation: ask\n# another note")
+                        .into_bytes(),
+                ),
+            )]
+            .into(),
+        })
+        .await
+        .unwrap();
+    keeper.host.approve(&edited, "avery").unwrap();
+    keeper.host.merge(&edited).await.unwrap();
+    tick_until(&keeper, &door, 16, |k| cards(k) == 3).await;
+    let third = bodies(&keeper, &helper)
+        .into_iter()
+        .rfind(|b| b.contains(tenir_keeper::draft::DRAFTED))
+        .unwrap();
+    assert!(third.contains("cold start 1.4 s"), "{third}");
+    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A trial that runs again for the same entry, here after a card that
+/// found no room and a move of main in what it reads, waits for the door
+/// to serve its draft version again: the keeper forgets what it saw of an
+/// agent once it is taken off, so the Job does not start while the door
+/// holds the routes of a main without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trial_run_again_waits_for_the_door_to_serve_its_draft_version_again() {
+    let record = all_placed();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let full = keeper
+        .host
+        .open_change_as(declared_agent("full"), "alice")
+        .unwrap();
+    tick_until(&keeper, &door, 12, |_| {
+        !tries.started.lock().unwrap().is_empty()
+    })
+    .await;
+    *tries.seen.lock().unwrap() = Some(tenir_keeper::agent_trial::Seen {
+        answers: vec![tenir_keeper::agent_trial::Answer {
+            status: 503,
+            after_ms: 5_000,
+            sent_ms: 0,
+            said: "no worker has room for the actor".into(),
+            door: None,
+        }],
+        ended: Some(204),
+        error: None,
+        cut: false,
+    });
+    tick_until(&keeper, &door, 8, |k| {
+        card_of(k, &full).is_some() && trial_entries(k).is_empty()
+    })
+    .await;
+    *tries.seen.lock().unwrap() = None;
+    // ops change the charter on main: the card is made again, and the
+    // image is tried again, the same entry as before.
+    let charter = String::from_utf8(record.files["charter/lab.yaml"].clone()).unwrap();
+    let edited = keeper
+        .host
+        .open_change(tenir_githost::NewChange {
+            branch: "charter-notify".into(),
+            title: "Name a channel".into(),
+            body: String::new(),
+            files: [(
+                "charter/lab.yaml".to_owned(),
+                Some(
+                    charter
+                        .replace("allocation: ask", "allocation: ask\n# a note")
+                        .into_bytes(),
+                ),
+            )]
+            .into(),
+        })
+        .await
+        .unwrap();
+    keeper.host.approve(&edited, "avery").unwrap();
+    keeper.host.merge(&edited).await.unwrap();
+    // The door and the driver lag: they hold what main held before the
+    // draft version came back.
+    let lagging = main_now(&keeper);
+    let mut placed_again = false;
+    for _ in 0..16 {
+        door.holding(&routes(&lagging), &routes(&lagging));
+        door.files_of(&lagging);
+        keeper.tick().await;
+        if !trial_entries(&keeper).is_empty() {
+            placed_again = true;
+            break;
+        }
+    }
+    assert!(placed_again, "the draft version was not placed again");
+    for _ in 0..4 {
+        door.holding(&routes(&lagging), &routes(&lagging));
+        door.files_of(&lagging);
+        keeper.tick().await;
+    }
+    assert_eq!(
+        tries.starts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the Job started while the door did not serve the draft version"
+    );
+    // Once the door serves it, the Job starts.
+    tick_until(&keeper, &door, 8, |_| {
+        tries.starts.load(std::sync::atomic::Ordering::SeqCst) == 2
+    })
+    .await;
 }
 
 /// What is accepted is what was tried: an image that the owner declares

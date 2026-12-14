@@ -42,8 +42,10 @@
 //!
 //! What the keeper knows of a trial is read again from the record and the
 //! pull requests on every tick: a keeper that restarts runs no head twice.
-//! A head with a card or a refusal is not tried again; a trial's entry that
-//! no open declaration is trying comes off.
+//! A head with a card or a refusal is not tried again; a card made again,
+//! when main moved in what it reads, carries the trial that ran for an
+//! earlier card of the same entry and runs none; a trial's entry that no
+//! open declaration is trying comes off.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -211,6 +213,23 @@ pub(crate) fn entry_hash(entry: &PlacedAgent) -> String {
         .collect()
 }
 
+/// The key of a trial's run, which a card's mark of it carries: its
+/// entry, which holds the staged image, its ready path and what the trial
+/// runs with, and the image the declaration names, so that an image
+/// declared after the card gets a trial of its own even where it stages to
+/// the same digest.
+pub(crate) fn run_key(entry: &PlacedAgent, declared_image: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut bytes = serde_json::to_vec(entry).unwrap_or_default();
+    bytes.push(0);
+    bytes.extend_from_slice(declared_image.as_bytes());
+    Sha256::digest(&bytes)
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// What the card of an agent drafted with no trial says of it, when the
 /// agent is placed already: a new version's trial waits for versions.
 pub(crate) fn no_trial_note(
@@ -319,6 +338,7 @@ where
                         ran,
                         outcome: Outcome::NotTried(why),
                         outside: Vec::new(),
+                        run: None,
                     }))));
                 }
             };
@@ -329,6 +349,29 @@ where
         };
         let declared = size_of(&ran);
         let hash = entry_hash(entry);
+        let carry = run_key(entry, &dir.workload.image.to_string());
+        // A card made again for another reason, main having moved in what
+        // it reads, carries the trial that ran for an earlier card of the
+        // same entry and image: the image, its ready path and what the
+        // trial runs with are the same, so the trial is not run again.
+        if let Some((outcome, at)) = comments
+            .iter()
+            .rev()
+            .filter(|c| charter.bot.matches(&c.author) && c.body.contains(draft::DRAFTED))
+            .find_map(|c| agent_trial::earlier_run(&c.body, &carry))
+        {
+            return Ok(Step::Card(Some(Box::new(Trialled {
+                outcome,
+                ran,
+                declared,
+                outside: tried.outside.clone(),
+                run: Some(draft::TrialRun {
+                    hash: carry,
+                    at,
+                    carried: true,
+                }),
+            }))));
+        }
         let Some(run) = trials.agent_trial(declaration, &hash).await else {
             return Ok(Step::Card(None));
         };
@@ -338,11 +381,22 @@ where
             ));
         };
         let card = |outcome: Outcome| {
+            // A trial that ran says when, on the card's mark.
+            let run = matches!(outcome, Outcome::Passed { .. } | Outcome::Failed(_)).then(|| {
+                draft::TrialRun {
+                    hash: carry.clone(),
+                    at: jiff::Timestamp::now()
+                        .strftime("%Y-%m-%dT%H:%M:%SZ")
+                        .to_string(),
+                    carried: false,
+                }
+            });
             Ok(Step::Card(Some(Box::new(Trialled {
                 outcome,
                 ran: ran.clone(),
                 declared: declared.clone(),
                 outside: tried.outside.clone(),
+                run,
             }))))
         };
         let placed = platform.and_then(|p| {
@@ -437,7 +491,7 @@ where
                 match verdict {
                     Verdict::Holds { start_ms } => card(Outcome::Passed { start_ms }),
                     Verdict::Failed(why) => card(Outcome::Failed(why)),
-                    Verdict::NoRoom(why) => card(Outcome::NotTried(why)),
+                    Verdict::NoRoom(why) | Verdict::NotReached(why) => card(Outcome::NotTried(why)),
                     Verdict::Refused(why) => {
                         self.refuse_trial(status, workload, comments, charter, &why)
                             .await?;
@@ -732,6 +786,9 @@ where
         record: &Snapshot,
         platform: &Platform,
     ) -> Result<Option<Status>, Error> {
+        // A draft version taken off is forgotten as served: placed again,
+        // it waits for the door and the driver again.
+        self.forget_unplaced(platform);
         let (wants, kept, open) = match self.trying.lock() {
             Ok(mut t) => {
                 t.end_closed.clear();

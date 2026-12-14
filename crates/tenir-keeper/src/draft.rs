@@ -593,6 +593,23 @@ pub struct Trialled {
     /// The declared hosts the trial could not reach, since the charter does
     /// not let the team reach them.
     pub outside: Vec<tenir_record::values::Host>,
+    /// When the trial ran, for a trial that ran: a card made again carries
+    /// it and runs none ([`crate::agent_trial::run_mark`]).
+    pub run: Option<TrialRun>,
+}
+
+/// When a trial ran, and of which entry: what a card made again for
+/// another reason carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrialRun {
+    /// The key of the trial's run: a hash of its entry, which holds all the
+    /// trial depends on, the staged image, its ready path and what the trial
+    /// runs with, and of the image the declaration names.
+    pub hash: String,
+    /// When the keeper read its result, to the second, in UTC.
+    pub at: String,
+    /// Whether it ran for an earlier card.
+    pub carried: bool,
 }
 
 impl Trialled {
@@ -1076,6 +1093,10 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
     }
     for note in &card.found.notes {
         let _ = writeln!(out, "\n{}", unmarked(&tenir_secrets::filter(note).text));
+    }
+    // What the trial found, for a card made again with no new trial.
+    if let Some(mark) = agent.trial.as_ref().and_then(crate::agent_trial::run_mark) {
+        let _ = writeln!(out, "\n{mark}");
     }
     tail(&mut out, card);
     out

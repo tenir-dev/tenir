@@ -19,8 +19,10 @@
 //!
 //! The Job sends `GET` of the ready path on the candidate route with a new
 //! session's name, and again while Agent Substrate's router answers that the
-//! session is still resuming, until another answer comes or
-//! [`START_WITHIN_SECONDS`] pass; then it ends the session with `DELETE` on
+//! session is still resuming, or the door or the session driver answers
+//! in the agent's stead ([`whose`]), until the agent's answer comes or
+//! [`START_WITHIN_SECONDS`] pass from the first request that reached it;
+//! then it ends the session with `DELETE` on
 //! its `_tenir/session` path, and prints what it saw as one line
 //! ([`RESULT_PREFIX`]), to its output and to its container's termination
 //! message, cut to fit ([`line_within`]). The keeper reads that line, and
@@ -30,9 +32,9 @@
 //!
 //! What it measures, and from where:
 //!
-//! - **The cold start** at the workload's CPU limit: from the first
-//!   request's sending to the first answer that is not the router's "still
-//!   resuming", through the door, the driver's creation of the actor and the
+//! - **The cold start** at the workload's CPU limit: from the sending of
+//!   the first request that went past the door and the driver to the first
+//!   answer that is not the router's "still resuming", through the door, the driver's creation of the actor and the
 //!   router's resume (a new session's first request is a resume, as a real
 //!   Agent Substrate showed). A resume of a suspended session restarts the
 //!   image the same way at `VOLUMES` fidelity, so this is the time `resumeWithin`
@@ -64,10 +66,14 @@
 //!   [`tenir_record::agent::RESUME_LIMIT_SECONDS`] is not proposed, and the
 //!   owner reads the CPU limit at which the trial expects it to hold
 //!   ([`cpu_for_limit`]);
-//! - a trial the door or the driver refused, one whose Job failed or ran
-//!   out of time, and one whose line cannot be read, tell nothing of the
-//!   image; one that found no worker with room did not try it. The card says
-//!   so, and the trial is not run again for that head.
+//! - an answer of the door's or the session driver's own, a route not
+//!   served yet, a file not read yet, "try later", no driver, or a refusal
+//!   of the caller, says nothing of the image ([`whose`]): the Job waits and
+//!   asks again within its time, and a trial that never got past them did
+//!   not try the image. One whose Job failed or ran out of time, and one
+//!   whose line cannot be read, tell nothing of the image; one that found no
+//!   worker with room did not try it. The card says so, and the trial is not
+//!   run again for that head.
 
 use std::fmt::Write as _;
 
@@ -125,6 +131,9 @@ pub struct Answer {
     pub status: u16,
     /// Milliseconds from the first request's sending to this answer.
     pub after_ms: u64,
+    /// Milliseconds from the first request's sending to this request's.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sent_ms: u64,
     /// The start of its body, at most [`SAID_CHARS_MAX`] characters.
     #[serde(default)]
     pub said: String,
@@ -132,6 +141,10 @@ pub struct Answer {
     /// header (`tenir-door-refusal`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub door: Option<String>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// What the trial's Job saw, as it prints it.
@@ -208,19 +221,136 @@ pub fn read(log: &str) -> Option<Seen> {
         })
 }
 
-/// The start a Job's line measured: the first answer that is not the
-/// router's "still resuming" or "no worker has room", as [`judge`] reads it.
+/// The start a Job's line measured, as [`judge`] reads it: from the
+/// sending of the first request that went past the door and the session
+/// driver to the first answer that is neither theirs nor the router's
+/// "still resuming" or "no worker has room".
 pub fn measured_start(seen: &Seen) -> Option<u64> {
-    seen.answers
+    let at = seen
+        .answers
         .iter()
-        .find(|a| !goes_on(a.status, &a.said, a.door.as_deref()))
-        .map(|a| a.after_ms)
+        .position(|a| !goes_on(a.status, &a.said, a.door.as_deref()))?;
+    Some(
+        seen.answers[at]
+            .after_ms
+            .saturating_sub(reached_at(seen, at)),
+    )
 }
 
-/// What the Job does with an answer: waits on, or stops.
-pub fn goes_on(status: u16, said: &str, door: Option<&str>) -> bool {
-    door.is_none() && status == 503 && (resuming(said) || no_room(said))
+/// When the request was sent that began the start the answer at `at`
+/// ends: the first after the last answer of the door's or the driver's own
+/// before it. A request they answered never reached the agent.
+fn reached_at(seen: &Seen, at: usize) -> u64 {
+    seen.answers[..at]
+        .iter()
+        .rposition(|a| whose(a.status, &a.said, a.door.as_deref()).is_some())
+        .and_then(|last| seen.answers.get(last + 1))
+        .map_or(0, |a| a.sent_ms)
 }
+
+/// What the Job does with an answer: waits on, or stops. It waits while
+/// the router says the session still resumes or no worker has room, and
+/// on every answer of the door's or the session driver's own: none of them
+/// says anything of the image.
+pub fn goes_on(status: u16, said: &str, door: Option<&str>) -> bool {
+    (door.is_none() && status == 503 && (resuming(said) || no_room(said)))
+        || whose(status, said, door).is_some()
+}
+
+/// How long the Job waits before it asks again after this answer: at once
+/// after the router's, which waited itself, and [`ASK_AGAIN_AFTER_SECONDS`]
+/// after the door's or the driver's own.
+pub fn ask_again_after(status: u16, said: &str, door: Option<&str>) -> std::time::Duration {
+    if whose(status, said, door).is_some() {
+        std::time::Duration::from_secs(ASK_AGAIN_AFTER_SECONDS)
+    } else {
+        std::time::Duration::ZERO
+    }
+}
+
+/// How long the Job waits before it asks again after an answer of the
+/// door's or the session driver's own: long enough not to press on them,
+/// short against a pass of the driver's.
+pub const ASK_AGAIN_AFTER_SECONDS: u64 = 3;
+
+/// Who answered in the agent's stead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotTheAgent {
+    /// The door itself.
+    Door,
+    /// The team's session driver, through the door.
+    Driver,
+}
+
+/// Whether an answer is the door's or the session driver's own, which says
+/// nothing of the image: the door's refusal header, the door's own answers
+/// for a route it does not hold, Envoy's own when the door reaches no
+/// router, and every refusal and "try later" of the driver, by its words.
+/// A session the driver says crashed is the image's, and is not among them.
+pub fn whose(status: u16, said: &str, door: Option<&str>) -> Option<NotTheAgent> {
+    use tenir_packs::render::door as d;
+    if door.is_some() {
+        return Some(NotTheAgent::Door);
+    }
+    let text = said.trim();
+    let own = [
+        d::NO_SUCH_AGENT_BODY,
+        d::NO_SUCH_VERSION_BODY,
+        d::DRIVER_CALL_BODY,
+    ];
+    if own.iter().any(|b| text == b.trim())
+        || (status == 503 && ENVOY_NO_ROUTER.iter().any(|w| text.starts_with(w)))
+    {
+        return Some(NotTheAgent::Door);
+    }
+    let driver_status = matches!(status, 400 | 403 | 404 | 405 | 429 | 500 | 501 | 503);
+    (driver_status && !crashed(text) && DRIVER_WORDS.iter().any(|w| text.contains(w)))
+        .then_some(NotTheAgent::Driver)
+}
+
+/// Envoy's own answers when the door reaches no router: no endpoint of the
+/// router's Service, or none that took the connection. Envoy writes them
+/// itself, before any upstream answered.
+const ENVOY_NO_ROUTER: [&str; 2] = [
+    "no healthy upstream",
+    "upstream connect error or disconnect/reset before headers",
+];
+
+/// The session driver's own words in its answers through the door: each
+/// refusal and each "try later" of `tenir_sessions`, its `Refusal`,
+/// `BadRequest` and `OpenError` and its door server's fixed sentences, which
+/// a test of the `tenir` crate reads every one of. An agent's ready path
+/// says none of them.
+const DRIVER_WORDS: [&str; 26] = [
+    // Every fixed sentence, a lease, a route of another team's, and an
+    // agent the driver serves no file of.
+    "session driver",
+    "the door named no",
+    "the door handed over",
+    "the door's question carries no HTTP request",
+    "the path is not under the",
+    "is not a subject that",
+    "is no workload's",
+    "token does not say when it was issued",
+    "token lives ",
+    "the API server's token is bound to no pod",
+    "is not among the callers of",
+    "names a tenant of",
+    "the team's scenario account calls",
+    "the candidate route of",
+    "the team's trial account calls",
+    "Tenir-Session: name the session",
+    " and takes no ",
+    "is not a name for a session or tenant",
+    "which is as many as its settings allow",
+    ", its atOnce)",
+    " has no version ",
+    "is retiring: it opens no new session",
+    "the version this agent gives new sessions cannot be used now",
+    "there is no session of yours under this name to end",
+    "is shared by every caller trusted to name it",
+    "_tenir/session path takes DELETE alone",
+];
 
 /// Agent Substrate's router answers this while the session's start goes on
 /// past its wait of 9 seconds.
@@ -254,6 +384,9 @@ pub enum Verdict {
     /// No worker of the pool had room for the trial's one session: why. The
     /// image was not tried.
     NoRoom(String),
+    /// Every answer was the door's or the session driver's own, never the
+    /// agent's: why, with what they said last. The image was not tried.
+    NotReached(String),
 }
 
 /// The CPU limit, in millicores, at which a start measured at `start_ms`
@@ -342,10 +475,39 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
     let started = seen
         .answers
         .iter()
-        .find(|a| !goes_on(a.status, &a.said, a.door.as_deref()));
-    let Some(answer) = started else {
+        .position(|a| !goes_on(a.status, &a.said, a.door.as_deref()));
+    let Some(at) = started else {
         let last = seen.answers.last().unwrap_or(first);
-        if seen.answers.iter().all(|a| no_room(&a.said)) {
+        // The door or the driver answered last: the trial did not reach
+        // the agent, whatever came before.
+        if let Some(who) = whose(last.status, &last.said, last.door.as_deref()) {
+            let who = match who {
+                NotTheAgent::Door => "the door's own",
+                NotTheAgent::Driver => "the team's session driver's own",
+            };
+            let door = last
+                .door
+                .as_deref()
+                .map_or_else(String::new, |d| format!(" ({})", shown_within(d, 40)));
+            return Verdict::NotReached(format!(
+                "the trial's Job did not reach the agent: after {}, the last of its {} answers was {who}, {}{door}, not the agent's, and the door and the driver say nothing of the image",
+                seconds(last.after_ms),
+                seen.answers.len(),
+                said(last)
+            ));
+        }
+        let waited = seconds(
+            last.after_ms
+                .saturating_sub(reached_at(seen, seen.answers.len())),
+        );
+        // What the router said since the last answer of the door's or the
+        // driver's own.
+        let since = seen
+            .answers
+            .iter()
+            .rposition(|a| whose(a.status, &a.said, a.door.as_deref()).is_some())
+            .map_or(0, |i| i + 1);
+        if seen.answers[since..].iter().all(|a| no_room(&a.said)) {
             return Verdict::NoRoom(format!(
                 "no worker of the pool had room for its one session at the draft allocation of {} CPU and {} for {}: Agent Substrate answered {}",
                 ran.cpu,
@@ -362,30 +524,27 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
                 ran.memory,
                 declared.cpu,
                 declared.memory,
-                seconds(last.after_ms),
+                waited,
                 said(last)
             ));
         }
         return Verdict::Refused(format!(
             "The agent did not answer within {}: after {} the router still answered {}. Agent Substrate sends a request only once its wakeup probe, `GET` {ready} on port 80 with `PORT=80` set, has answered, and gives up on an agent after 30 seconds.{}",
             seconds(START_WITHIN_SECONDS * 1000),
-            seconds(last.after_ms),
+            waited,
             said(last),
             exposed_words(exposed)
         ));
     };
-    if let Some(door) = &answer.door {
-        return Verdict::Failed(format!(
-            "The door refused the trial's request ({}): {}. The trial tells nothing of the image.",
-            shown_within(door, 40),
-            said(answer)
-        ));
-    }
+    let answer = &seen.answers[at];
+    // The start is timed from the request that went past the door and the
+    // driver: one they answered never reached the agent.
+    let start = answer.after_ms.saturating_sub(reached_at(seen, at));
     if crashed(&answer.said) {
         if smaller {
             return Verdict::Failed(format!(
                 "The agent's session crashed before it answered, {} after the first request, at the draft allocation of {} CPU and {}, less than the {} CPU and {} you declared: {}. An agent that needs more than that crashes there, so the trial tells nothing of the image at your size.",
-                seconds(answer.after_ms),
+                seconds(start),
                 ran.cpu,
                 ran.memory,
                 declared.cpu,
@@ -395,20 +554,10 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
         }
         return Verdict::Refused(format!(
             "The agent's session crashed before it answered, {} after the first request: {}. Agent Substrate's wakeup probe, `GET` {ready} on port 80 with `PORT=80` set, got no answer within its 30 seconds: the agent does not listen on port 80, its ready path does not answer, or it takes longer than that to start.{}",
-            seconds(answer.after_ms),
+            seconds(start),
             said(answer),
             exposed_words(exposed)
         ));
-    }
-    if matches!(answer.status, 400 | 401 | 403 | 404 | 429) || answer.status >= 500 {
-        // The agent's answer passed the probe; a refusal of the driver's
-        // reads the same through the door and is told apart by its words.
-        if driver_refused(&answer.said) {
-            return Verdict::Failed(format!(
-                "The session driver refused the trial's session: {}. The trial tells nothing of the image.",
-                said(answer)
-            ));
-        }
     }
     if answer.status != 200 {
         return Verdict::Refused(format!(
@@ -416,7 +565,6 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
             said(answer)
         ));
     }
-    let start = answer.after_ms;
     let expected = expected_start(start, &ran.cpu, &declared.cpu);
     if expected > RESUME_LIMIT_SECONDS * 1000 {
         let needed = cpu_for_limit(start, &ran.cpu);
@@ -443,25 +591,6 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
         ));
     }
     Verdict::Holds { start_ms: start }
-}
-
-/// What the session driver says when it refuses a request, as against an
-/// agent's answer to its ready path: the driver's words name the caller,
-/// the route, the session or the agent's limits.
-fn driver_refused(said: &str) -> bool {
-    [
-        "scenario account",
-        "trial account",
-        "candidate route",
-        "session driver",
-        "is not a caller",
-        "sessions at most",
-        "atOnce",
-        "does not hold",
-        "Tenir-Session",
-    ]
-    .iter()
-    .any(|w| said.contains(w))
 }
 
 fn exposed_words(exposed: &[String]) -> String {
@@ -625,6 +754,66 @@ pub fn refusal_text(workload: &WorkloadRef, why: &str) -> String {
     )
 }
 
+/// The start of the mark a card carries of the trial that ran for it.
+const RUN_MARK: &str = "<!-- tenir:trial-run ";
+
+/// What the mark of a trial that ran says, besides its entry's hash.
+#[derive(Serialize, Deserialize)]
+struct RunMark {
+    at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    passed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed: Option<String>,
+}
+
+/// The line a card carries of the trial that ran for it, passed or told
+/// nothing: its entry's hash, when it ran and what it found. A card made
+/// again for another reason, main having moved in what it reads, carries
+/// it, and no new trial runs while the hash is the same ([`earlier_run`]).
+/// Nothing for a trial that did not run.
+pub fn run_mark(trial: &crate::draft::Trialled) -> Option<String> {
+    let run = trial.run.as_ref()?;
+    let (passed, failed) = match &trial.outcome {
+        Outcome::Passed { start_ms } => (Some(*start_ms), None),
+        Outcome::Failed(why) => (None, Some(why.clone())),
+        Outcome::NotTried(_) => return None,
+    };
+    let json = serde_json::to_string(&RunMark {
+        at: run.at.clone(),
+        passed,
+        failed,
+    })
+    .ok()?;
+    // No `-` in the mark's JSON, written as JSON's own escape, so that
+    // nothing in it closes the comment.
+    Some(format!(
+        "{RUN_MARK}{} {} -->",
+        run.hash,
+        json.replace('-', "\\u002d")
+    ))
+}
+
+/// What the trial of the entry `hash` found, and when it ran, from a card's
+/// mark of it ([`run_mark`]).
+pub fn earlier_run(body: &str, hash: &str) -> Option<(Outcome, String)> {
+    body.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix(RUN_MARK)?.strip_suffix(" -->")?;
+        let (marked, json) = rest.split_once(' ')?;
+        if marked != hash {
+            return None;
+        }
+        let mark: RunMark = serde_json::from_str(json).ok()?;
+        mark.at.parse::<jiff::Timestamp>().ok()?;
+        let outcome = match (mark.passed, mark.failed) {
+            (Some(start_ms), None) => Outcome::Passed { start_ms },
+            (None, Some(why)) => Outcome::Failed(why),
+            _ => return None,
+        };
+        Some((outcome, mark.at))
+    })
+}
+
 /// What the card says of the trial, on its `Trial run:` line.
 pub fn card_line(trial: &crate::draft::Trialled, team: &Name, ready: &str) -> String {
     let (ran, declared) = (&trial.ran, &trial.declared);
@@ -676,6 +865,13 @@ pub fn card_line(trial: &crate::draft::Trialled, team: &Name, ready: &str) -> St
             out
         }
     };
+    if let Some(run) = trial.run.as_ref().filter(|r| r.carried) {
+        let _ = write!(
+            out,
+            " · this trial ran at {}, for an earlier card, and is not run again: the image, its ready path and what the trial runs with are the same",
+            run.at
+        );
+    }
     if !trial.outside.is_empty() {
         let hosts: Vec<String> = trial.outside.iter().map(|h| shown(h.as_str())).collect();
         let _ = write!(
@@ -821,6 +1017,7 @@ mod tests {
         Answer {
             status,
             after_ms,
+            sent_ms: 0,
             said: said.into(),
             door: None,
         }
@@ -1088,7 +1285,7 @@ mod tests {
         };
         assert!(matches!(
             judge(&door, "/r", &at("1"), &at("1"), &[]),
-            Verdict::Failed(_)
+            Verdict::NotReached(_)
         ));
         let driver = Seen {
             answers: vec![answer(
@@ -1100,7 +1297,7 @@ mod tests {
         };
         assert!(matches!(
             judge(&driver, "/r", &at("1"), &at("1"), &[]),
-            Verdict::Failed(_)
+            Verdict::NotReached(_)
         ));
         assert!(matches!(
             judge(&Seen::default(), "/r", &at("1"), &at("1"), &[]),
@@ -1114,6 +1311,124 @@ mod tests {
             judge(&full, "/r", &at("1"), &at("1"), &[]),
             Verdict::NoRoom(_)
         ));
+    }
+
+    /// The run's second trial of notes-twin: its Job ran before the door
+    /// held the draft version's route, the door answered its own 404 `no
+    /// such agent`, and the keeper refused a good image for it. The door's
+    /// own answer, and every other of the door's or the driver's, is waited
+    /// on, and a trial that never gets past them did not try the image.
+    #[test]
+    fn the_door_s_no_such_agent_is_waited_on_and_never_refuses_the_image() {
+        assert_eq!(whose(404, "no such agent\n", None), Some(NotTheAgent::Door));
+        assert!(goes_on(404, "no such agent\n", None));
+        assert_eq!(
+            ask_again_after(404, "no such agent\n", None),
+            std::time::Duration::from_secs(ASK_AGAIN_AFTER_SECONDS)
+        );
+        // As the run saw it: one answer, and the session's end refused too.
+        let seen = Seen {
+            answers: vec![answer(404, 31, "no such agent\n")],
+            ended: Some(404),
+            error: None,
+            cut: false,
+        };
+        let verdict = judge(&seen, "/healthz", &at("1"), &at("1"), &["80/tcp".into()]);
+        let Verdict::NotReached(why) = verdict else {
+            panic!("{verdict:?}")
+        };
+        assert!(why.contains("did not reach the agent"), "{why}");
+        assert!(why.contains("404 `no such agent`"), "{why}");
+        assert!(why.contains("the door's own"), "{why}");
+        // What the Job does now: it waits, and the driver has not read the
+        // file at first either; the agent then answers, and its start is
+        // timed from the first request that reached it.
+        let reached = Seen {
+            answers: vec![
+                answer(404, 31, "no such agent\n"),
+                Answer {
+                    sent_ms: 3_031,
+                    ..answer(
+                        503,
+                        3_040,
+                        "growth's session driver has not read this agent's file: try again later; the driver's log has the cause",
+                    )
+                },
+                Answer {
+                    sent_ms: 6_040,
+                    ..answer(200, 7_343, "ok")
+                },
+            ],
+            ended: Some(204),
+            error: None,
+            cut: false,
+        };
+        assert_eq!(
+            judge(&reached, "/healthz", &at("1"), &at("1"), &[]),
+            Verdict::Holds { start_ms: 1_303 }
+        );
+        assert_eq!(measured_start(&reached), Some(1_303));
+        // Envoy's own answers when the door reaches no router are the
+        // door's too; an agent's own 404 and 500 are the agent's.
+        assert_eq!(
+            whose(503, "no healthy upstream", None),
+            Some(NotTheAgent::Door)
+        );
+        assert_eq!(whose(404, "not found", None), None);
+        assert_eq!(whose(500, "internal error", None), None);
+        assert_eq!(whose(200, "growth's session driver", None), None);
+    }
+
+    /// A card carries what its trial found, and when it ran, in a mark that
+    /// a card made again reads back for the same entry alone.
+    #[test]
+    fn the_card_s_mark_of_its_trial_reads_back_for_the_same_entry() {
+        let mut trial = crate::draft::Trialled {
+            run: Some(crate::draft::TrialRun {
+                hash: "a1b2c3d4e5f6".into(),
+                at: "2026-12-14T20:35:43Z".into(),
+                carried: false,
+            }),
+            ..trialled(Outcome::Passed { start_ms: 1_303 }, "1", "1")
+        };
+        let mark = run_mark(&trial).unwrap();
+        // The comment's own two dashes, at its start and its end, alone.
+        assert_eq!(mark.matches("--").count(), 2, "{mark}");
+        let body = format!("card\n{mark}\nmore");
+        assert_eq!(
+            earlier_run(&body, "a1b2c3d4e5f6"),
+            Some((
+                Outcome::Passed { start_ms: 1_303 },
+                "2026-12-14T20:35:43Z".into()
+            ))
+        );
+        assert_eq!(earlier_run(&body, "a1b2c3d4e5f7"), None);
+        trial.outcome = Outcome::Failed("it said --> and\nmore".into());
+        let mark = run_mark(&trial).unwrap();
+        assert_eq!(mark.matches("-->").count(), 1, "{mark}");
+        assert_eq!(
+            earlier_run(&mark, "a1b2c3d4e5f6").map(|(o, _)| o),
+            Some(Outcome::Failed("it said --> and\nmore".into()))
+        );
+        trial.outcome = Outcome::NotTried("no room".into());
+        assert_eq!(run_mark(&trial), None);
+        // The card made again says when the trial it carries ran.
+        let carried = crate::draft::Trialled {
+            run: Some(crate::draft::TrialRun {
+                hash: "a1b2c3d4e5f6".into(),
+                at: "2026-12-14T20:35:43Z".into(),
+                carried: true,
+            }),
+            ..trialled(Outcome::Passed { start_ms: 1_303 }, "1", "1")
+        };
+        let line = card_line(&carried, &Name::new("growth").unwrap(), "/healthz");
+        assert!(line.contains("cold start 1.3 s"), "{line}");
+        assert!(
+            line.contains(
+                "this trial ran at 2026-12-14T20:35:43Z, for an earlier card, and is not run again"
+            ),
+            "{line}"
+        );
     }
 
     /// A trial runs at the draft allocation: a start measured there is
@@ -1179,6 +1494,7 @@ mod tests {
             ran: at(ran),
             declared: at(declared),
             outside: vec![Host::parse("api.example.com").unwrap()],
+            run: None,
         }
     }
 

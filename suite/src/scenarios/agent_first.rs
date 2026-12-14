@@ -3884,6 +3884,7 @@ mod tests {
             ran: size(DRAFT_CPU, DRAFT_MEMORY),
             declared: size(DRAFT_CPU, DRAFT_MEMORY),
             outside: Vec::new(),
+            run: None,
         };
         let team = tenir_record::Name::new(TEAM).unwrap();
         format!(
@@ -3974,6 +3975,7 @@ mod tests {
         let answer = |status: u16, after_ms: u64, said: &str| trial::Answer {
             status,
             after_ms,
+            sent_ms: 0,
             said: said.into(),
             door: None,
         };
