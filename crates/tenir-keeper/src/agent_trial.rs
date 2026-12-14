@@ -512,9 +512,9 @@ pub fn entry(
     number: u64,
     charter: &Charter,
 ) -> Result<Tried, String> {
-    let size = charter.draft_allocation().ok_or(
-        "the charter has no draft allocation, the size a trial that no person approved runs at",
-    )?;
+    let size = charter
+        .draft_allocation()
+        .ok_or(not_tried::NO_DRAFT_ALLOCATION)?;
     let allowed = charter.reach.get(&workload.team);
     let (hosts, outside): (Vec<Host>, Vec<Host>) = declared
         .reach
@@ -578,6 +578,53 @@ pub enum Outcome {
 /// The words before every reason a trial was not run.
 pub const NOT_TRIED: &str = "not tried";
 
+/// The words after a reason a trial was not run, on the card.
+pub const NOT_TRIED_RULE: &str =
+    "Tenir tries an image before its card only where the trial needs nothing a person must approve";
+
+/// Why a declared image was not tried, as the card says it: one sentence
+/// for each condition the trial needs. The keeper writes them, and readers
+/// of the card, such as the suite, take them from here.
+pub mod not_tried {
+    use tenir_record::Name;
+
+    /// The cluster has no platform file yet.
+    pub const NO_PLATFORM: &str =
+        "the cluster has no platform for agents yet, and an open declaration asks ops for none";
+    /// The charter does not allow agents.
+    pub const NO_AGENTS: &str = "the charter does not allow agents (mayRun has no type agent)";
+    /// The platform for agents waits for a change, or a part of it is not
+    /// installed: what follows says which.
+    pub const PLATFORM_NOT_BUILT: &str = "the platform for agents is not built as it stands";
+    /// The charter lets Tenir place no draft version alone: what follows
+    /// says what needs ops.
+    pub const NOT_ALONE: &str = "the charter does not let Tenir place its draft version alone";
+    /// The charter has no draft allocation.
+    pub const NO_DRAFT_ALLOCATION: &str =
+        "the charter has no draft allocation, the size a trial that no person approved runs at";
+
+    /// `team` has no agent placed, so its objects are not on the cluster.
+    pub fn team_has_no_agent(team: &Name) -> String {
+        format!(
+            "{team} has no agent placed yet, so its session driver and its trial account are not on the cluster, and a trial would bring them"
+        )
+    }
+}
+
+/// The first words of a refusal of `workload`'s image on its declaration.
+pub fn refusal_head(workload: &WorkloadRef) -> String {
+    format!("Tenir does not propose `{workload}` as it stands")
+}
+
+/// The refusal of `workload`'s image on its declaration, for `why`, as
+/// [`judge`] says it: what Tenir posts, before its mark.
+pub fn refusal_text(workload: &WorkloadRef, why: &str) -> String {
+    format!(
+        "{}. It ran the image once, as one session of a draft version that serves nobody, and:\n\n{why}\n\n{WHAT_NEXT}",
+        refusal_head(workload)
+    )
+}
+
 /// What the card says of the trial, on its `Trial run:` line.
 pub fn card_line(trial: &crate::draft::Trialled, team: &Name, ready: &str) -> String {
     let (ran, declared) = (&trial.ran, &trial.declared);
@@ -588,7 +635,7 @@ pub fn card_line(trial: &crate::draft::Trialled, team: &Name, ready: &str) -> St
     let mut out = match &trial.outcome {
         Outcome::NotTried(why) => {
             return format!(
-                "{NOT_TRIED}: {why}. Tenir tries an image before its card only where the trial needs nothing a person must approve: the platform for agents built, the team's objects on the cluster, the charter letting Tenir place the trial alone, and room for one session in the worker pool as it is"
+                "{NOT_TRIED}: {why}. {NOT_TRIED_RULE}: the platform for agents built, the team's objects on the cluster, the charter letting Tenir place the trial alone, and room for one session in the worker pool as it is"
             );
         }
         Outcome::Failed(why) => format!(

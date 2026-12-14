@@ -605,24 +605,22 @@ where
     ) -> Option<String> {
         let team = &workload.team;
         let Some(platform) = platform else {
-            return Some(
-                "the cluster has no platform for agents yet, and an open declaration asks ops for none"
-                    .into(),
-            );
+            return Some(agent_trial::not_tried::NO_PLATFORM.into());
         };
         if !charter
             .may_run
             .iter()
             .any(|m| m.kind == WorkloadType::Agent)
         {
-            return Some("the charter does not allow agents (mayRun has no type agent)".into());
+            return Some(agent_trial::not_tried::NO_AGENTS.into());
         }
         let mut missing = Vec::new();
         let plan = crate::plan::plan(main, &self.cluster, &self.packs, &self.inputs_now());
         let pending = materialise::pending(main, &self.cluster, &plan);
         if let Some(why) = materialise::platform_waits(platform, &pending) {
             missing.push(format!(
-                "the platform for agents is not built as it stands: {}",
+                "{}: {}",
+                agent_trial::not_tried::PLATFORM_NOT_BUILT,
                 why.trim_start_matches("it ")
             ));
         }
@@ -632,9 +630,7 @@ where
             .any(|a| &a.workload.team == team && a.trial.is_none())
             && materialise::agent_waits(platform, &pending, team).is_none();
         if !has_objects {
-            missing.push(format!(
-                "{team} has no agent placed yet, so its session driver and its trial account are not on the cluster, and a trial would bring them"
-            ));
+            missing.push(agent_trial::not_tried::team_has_no_agent(team));
         }
         if missing.is_empty() {
             let mut next = platform.clone();
@@ -658,7 +654,8 @@ where
                         draft::dry_run(main, &with_trial, charter.bot.as_str(), &self.packs);
                     if !needs.is_empty() {
                         missing.push(format!(
-                            "the charter does not let Tenir place its draft version alone: {}",
+                            "{}: {}",
+                            agent_trial::not_tried::NOT_ALONE,
                             needs.join("; ")
                         ));
                     }
@@ -735,10 +732,7 @@ where
         self.host
             .comment(
                 &status.change,
-                &format!(
-                    "Tenir does not propose `{workload}` as it stands. It ran the image once, as one session of a draft version that serves nobody, and:\n\n{why}\n\n{}\n\n{mark}",
-                    agent_trial::WHAT_NEXT
-                ),
+                &format!("{}\n\n{mark}", agent_trial::refusal_text(workload, &why)),
             )
             .await?;
         Ok(())

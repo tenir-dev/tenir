@@ -256,6 +256,58 @@ pub fn trial_url_pattern(team: &Name) -> String {
 /// the keeper starts a task's run there on demand, from its CronJob.
 pub const RUN_DRIVER_ACCOUNT: &str = "tenir-run-driver";
 
+/// The guard's rules, each with its own words, which the API server gives
+/// back when the rule refuses a Job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardRule {
+    /// A task's run carries no label of Agent Substrate's or the driver's.
+    Run,
+    /// The trial's account.
+    Account,
+    /// No token of the account's mounted.
+    Token,
+    /// Tenir's image, with no command, hook, probe or port of its own.
+    Container,
+    /// The trial's own arguments.
+    Arguments,
+    /// Run once, within its deadline.
+    Once,
+    /// No other container, node, placement or security context of its own.
+    Pod,
+    /// Nothing mounted but the door's token and trust bundle.
+    Volumes,
+    /// Only the keeper's labels.
+    Labels,
+    /// The keeper deletes a trial's Job alone.
+    Delete,
+}
+
+/// The words of `rule` for `team`'s runs namespace: the guard's message, and
+/// what a reader of a refusal, such as the suite, looks for.
+pub fn guard_words(rule: GuardRule, team: &Name) -> String {
+    let namespace = runs_namespace(team);
+    match rule {
+        GuardRule::Run => format!(
+            "a task's run in {namespace} and its pod carry no label of Agent Substrate's and none of the session driver's selector"
+        ),
+        GuardRule::Account => format!(
+            "the keeper's Job in {namespace} runs as {TRIAL_ACCOUNT}, or as {RUN_DRIVER_ACCOUNT} for a task's run"
+        ),
+        GuardRule::Token => "the trial's Job mounts no token of its account's".into(),
+        GuardRule::Container => "the trial's Job runs Tenir's own image, one container, with no command, working directory, hook, probe or port of its own, no environment and no privilege".into(),
+        GuardRule::Arguments => format!(
+            "the trial's Job runs tenir agent-trial against a candidate route of {team}'s on the door, with a ready path of no dot segment, query or encoded form, and nothing else"
+        ),
+        GuardRule::Once => format!(
+            "the trial's Job runs once, within {TRIAL_DEADLINE_SECONDS} seconds, with no selector, manager, suspension or failure policy of its own"
+        ),
+        GuardRule::Pod => "the trial's Job has no other container, no access to its node, and no node, node selector, affinity, toleration, priority or runtime class, host alias, DNS or user namespace of its own, and runs as the keeper sets it, as user 10001 with the runtime's default seccomp profile".into(),
+        GuardRule::Volumes => "the trial's Job mounts nothing but a short-lived token for the door and the trust bundle of the door's signer".into(),
+        GuardRule::Labels => "the trial's Job and its pod carry the labels the keeper sets and no other, and its pod no annotation".into(),
+        GuardRule::Delete => "the keeper deletes a trial's Job alone".into(),
+    }
+}
+
 /// What the guard admits of the keeper's Jobs in the team's runs
 /// namespace, in two shapes, one rule and its words each.
 ///
@@ -312,55 +364,65 @@ pub fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
     };
     let url = trial_url_pattern(team);
     let arg = |i: usize| format!("{spec}.containers[0].args[{i}]");
-    let namespace = runs_namespace(team);
     vec![
         (
-            of_run(format!("({}) && (!has({meta}) || ({}))", not_driver("object.metadata"), not_driver(meta))),
-            format!("a task's run in {namespace} and its pod carry no label of Agent Substrate's and none of the session driver's selector"),
+            of_run(format!(
+                "({}) && (!has({meta}) || ({}))",
+                not_driver("object.metadata"),
+                not_driver(meta)
+            )),
+            guard_words(GuardRule::Run, team),
         ),
         (
             trial(format!(
                 "{spec}.serviceAccountName == '{TRIAL_ACCOUNT}' && (!has({spec}.serviceAccount) || {spec}.serviceAccount == '{TRIAL_ACCOUNT}')"
             )),
-            format!("the keeper's Job in {namespace} runs as {TRIAL_ACCOUNT}, or as {RUN_DRIVER_ACCOUNT} for a task's run"),
+            guard_words(GuardRule::Account, team),
         ),
         (
             trial(format!(
                 "has({spec}.automountServiceAccountToken) && {spec}.automountServiceAccountToken == false"
             )),
-            "the trial's Job mounts no token of its account's".into(),
+            guard_words(GuardRule::Token, team),
         ),
         (
             trial(format!(
                 "size({spec}.containers) == 1 && {spec}.containers.all(c, c.image == '{image}' && !has(c.command) && !has(c.workingDir) && !has(c.env) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.livenessProbe) && !has(c.readinessProbe) && !has(c.startupProbe) && !has(c.ports) && (!has(c.securityContext) || ((!has(c.securityContext.privileged) || c.securityContext.privileged == false) && (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add)))))"
             )),
-            "the trial's Job runs Tenir's own image, one container, with no command, working directory, hook, probe or port of its own, no environment and no privilege".into(),
+            guard_words(GuardRule::Container, team),
         ),
         (
             trial(format!(
                 "has({spec}.containers[0].args) && size({spec}.containers[0].args) == 7 && {} == 'agent-trial' && {} == '--url' && {}.matches('{url}') && {} == '--ready' && {}.matches('{TRIAL_READY_PATTERN}') && !{}.matches('{TRIAL_DOT_SEGMENT}') && {} == '--within-seconds' && {}.matches('^[0-9]{{1,3}}$')",
-                arg(0), arg(1), arg(2), arg(3), arg(4), arg(4), arg(5), arg(6)
+                arg(0),
+                arg(1),
+                arg(2),
+                arg(3),
+                arg(4),
+                arg(4),
+                arg(5),
+                arg(6)
             )),
-            format!("the trial's Job runs tenir agent-trial against a candidate route of {team}'s on the door, with a ready path of no dot segment, query or encoded form, and nothing else"),
+            guard_words(GuardRule::Arguments, team),
         ),
         (
             trial(format!(
                 "{spec}.restartPolicy == 'Never' && has(object.spec.backoffLimit) && object.spec.backoffLimit == 0 && has(object.spec.activeDeadlineSeconds) && object.spec.activeDeadlineSeconds <= {TRIAL_DEADLINE_SECONDS} && (!has(object.spec.parallelism) || object.spec.parallelism == 1) && (!has(object.spec.completions) || object.spec.completions == 1) && (!has(object.spec.manualSelector) || object.spec.manualSelector == false) && !has(object.spec.managedBy) && (!has(object.spec.suspend) || object.spec.suspend == false) && !has(object.spec.podFailurePolicy)"
             )),
-            format!("the trial's Job runs once, within {TRIAL_DEADLINE_SECONDS} seconds, with no selector, manager, suspension or failure policy of its own"),
+            guard_words(GuardRule::Once, team),
         ),
         (
             trial(format!(
                 "!has({spec}.initContainers) && !has({spec}.ephemeralContainers) && (!has({spec}.hostNetwork) || {spec}.hostNetwork == false) && (!has({spec}.hostPID) || {spec}.hostPID == false) && (!has({spec}.hostIPC) || {spec}.hostIPC == false) && !has({spec}.nodeName) && !has({spec}.tolerations) && !has({spec}.priorityClassName) && !has({spec}.runtimeClassName) && !has({spec}.hostAliases) && !has({spec}.dnsConfig) && (!has({spec}.dnsPolicy) || {spec}.dnsPolicy == 'ClusterFirst') && !has({spec}.nodeSelector) && !has({spec}.affinity) && !has({spec}.hostUsers) && has({spec}.securityContext) && {spec}.securityContext.runAsNonRoot == true && {spec}.securityContext.runAsUser == 10001 && {spec}.securityContext.runAsGroup == 10001 && {spec}.securityContext.seccompProfile.type == 'RuntimeDefault' && !has({spec}.securityContext.fsGroup) && !has({spec}.securityContext.fsGroupChangePolicy) && !has({spec}.securityContext.supplementalGroups) && !has({spec}.securityContext.sysctls) && !has({spec}.securityContext.seLinuxOptions) && !has({spec}.securityContext.windowsOptions) && !has({spec}.securityContext.appArmorProfile)"
             )),
-            "the trial's Job has no other container, no access to its node, and no node, node selector, affinity, toleration, priority or runtime class, host alias, DNS or user namespace of its own, and runs as the keeper sets it, as user 10001 with the runtime's default seccomp profile".into(),
+            guard_words(GuardRule::Pod, team),
         ),
         (
             trial(format!(
                 "!has({spec}.volumes) || {spec}.volumes.all(v, has(v.projected) && v.projected.sources.all(s, !has(s.secret) && !has(s.configMap) && !has(s.downwardAPI) && ((has(s.serviceAccountToken) && s.serviceAccountToken.audience == '{}' && (!has(s.serviceAccountToken.expirationSeconds) || s.serviceAccountToken.expirationSeconds <= {TRIAL_TOKEN_SECONDS})) || (has(s.clusterTrustBundle) && s.clusterTrustBundle.signerName == '{TRIAL_CA_SIGNER}' && !has(s.clusterTrustBundle.name)))))",
                 door::AUDIENCE
             )),
-            "the trial's Job mounts nothing but a short-lived token for the door and the trust bundle of the door's signer".into(),
+            guard_words(GuardRule::Volumes, team),
         ),
         (
             trial(format!(
@@ -368,14 +430,14 @@ pub fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
                 labels_only("object.metadata"),
                 labels_only(meta)
             )),
-            "the trial's Job and its pod carry the labels the keeper sets and no other, and its pod no annotation".into(),
+            guard_words(GuardRule::Labels, team),
         ),
         (
             format!(
                 "request.operation != 'DELETE' || (has(oldObject.metadata.labels) && '{0}' in oldObject.metadata.labels && oldObject.metadata.labels['{0}'] == '{1}')",
                 TRIAL_JOB_LABEL.0, TRIAL_JOB_LABEL.1
             ),
-            "the keeper deletes a trial's Job alone".into(),
+            guard_words(GuardRule::Delete, team),
         ),
     ]
 }
