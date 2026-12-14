@@ -1429,7 +1429,15 @@ where
             let path = format!("workloads/{}/{}/workload.yaml", w.team, w.name);
             let Ok(commit) = tenir_githost::repo::run(
                 &repository,
-                &["log", "-1", "--first-parent", "--format=%H", &head.0, "--", &path],
+                &[
+                    "log",
+                    "-1",
+                    "--first-parent",
+                    "--format=%H",
+                    &head.0,
+                    "--",
+                    &path,
+                ],
             ) else {
                 continue;
             };
