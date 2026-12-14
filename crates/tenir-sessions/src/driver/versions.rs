@@ -1153,6 +1153,34 @@ async fn an_open_with_a_file_whose_version_is_gone_makes_nothing() {
     assert_eq!(template(&r, &a), template_of(&now, "v2"));
 }
 
+/// A pass's call to make sure of an agent's templates, with a file read in
+/// an earlier term, does nothing: it neither reads nor writes a template,
+/// nor keeps that file over the one served in the present term. Fails when
+/// the call checks the term only before each write: the older file, which
+/// lacks the retire mark, would then be what opens are held to.
+#[tokio::test]
+async fn templates_made_sure_of_with_a_file_of_an_earlier_term_do_nothing() {
+    let r = rig().await;
+    let earlier = r.driver.leadership().term();
+    r.driver.leadership().give_back().await.unwrap();
+    r.driver.leadership().renew().await.unwrap();
+    let term = r.driver.leadership().term();
+    assert_ne!(term, earlier);
+    r.driver.served([&retiring()], Some(term));
+    r.fake.forget_calls();
+    let done = r.driver.ensure_templates_in(&notes(), earlier).await;
+    assert!(matches!(done, Err(Error::NotLeader { .. })), "{done:?}");
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+    let c = caller("support/nightly-triage");
+    let late = r
+        .driver
+        .open_session(&notes(), &session(&c, "late").ask())
+        .await
+        .unwrap_err();
+    assert!(matches!(late, OpenError::Retiring { .. }), "{late:?}");
+    assert!(r.fake.templates(TEAM).is_empty() && r.fake.actors(TEAM).is_empty());
+}
+
 /// `n` sessions of `notes`, opened.
 async fn sessions(r: &Rig, n: usize) {
     for i in 0..n {

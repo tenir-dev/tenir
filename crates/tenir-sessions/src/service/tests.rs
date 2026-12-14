@@ -1772,3 +1772,29 @@ fn the_retry_of_a_failed_read_backs_off_and_starts_again_in_a_new_term() {
         Duration::from_secs(1)
     );
 }
+
+/// A pass whose read began in one term does no work on its agents in the
+/// next: its lease lapsed and came back while it read, and it stops before
+/// its first agent, as for a lease lost. Fails when the pass checks only
+/// that it acts, and goes on with the agents' reach and versions.
+#[tokio::test]
+async fn a_pass_does_no_work_on_agents_in_a_term_its_read_did_not_begin_in() {
+    let r = rig().await;
+    let fake = r.fake.clone();
+    let a = Arc::new(Service::new(Arc::new(r.driver), Gated::of(&["notes"])));
+    assert!(a.tick().await.unwrap().leading);
+    a.source.hold_next();
+    let passing = {
+        let a = a.clone();
+        tokio::spawn(async move { a.tick().await })
+    };
+    a.source.held().await;
+    a.leadership().give_back().await.unwrap();
+    a.leadership().renew().await.unwrap();
+    fake.forget_calls();
+    a.source.release();
+    let tick = passing.await.unwrap().unwrap();
+    assert!(!tick.leading);
+    assert!(tick.agents.is_empty(), "{:?}", tick.agents);
+    assert_eq!(fake.count("GetActorTemplate"), 0);
+}
