@@ -278,7 +278,7 @@ A proof belongs to one wrapped image. Tenir proves a workload when it is placed 
 
 ### A new version
 
-To change a kept workload, change its file in a pull request: name a new image by digest, or a new schedule, finish time, allocation or reach. There is no `tenir` command for it yet.
+To change a kept workload, change its file in a pull request: name a new image by digest, or a new schedule, finish time, allocation or reach. There is no `tenir` command for it yet: [your first workload](guides/first-workload.md#5-a-new-version) shows the pull request.
 
 Once that merges, Tenir places it again. When the running version was proven, the new one is placed beside it and proven there, and Tenir switches to it when its scenarios pass. If they fail, the running version stays, and the team gets one decision: keep the last version, or use the new one anyway. A draft has no scenarios, so its new version replaces it at once.
 

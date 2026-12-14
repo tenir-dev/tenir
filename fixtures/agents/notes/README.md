@@ -17,6 +17,8 @@ A scenario uses it to check that a session keeps what it wrote: call it twice wi
 | `GET /slow?seconds=<n>` | Answers after `n` seconds (at most 300), with one line a second: `second 1 of 3`. For long answers and requests in flight. |
 | anything else | 404. A method other than GET and POST, or POST on a path that only reads, is 405. |
 
+A build with the argument `EXIT_PATH` (`docker build --build-arg EXIT_PATH=/test/exit-now …`) has one more path: a request to it ends the process at once, with exit code 3 and no answer, so that a test can make an agent's process die inside a sandbox that runs (the suite's `agent-fault-worker`). The image built without it, as above, has no such path. A build with the argument `ANSWER_503_PATH` (`--build-arg ANSWER_503_PATH=/test/answer-503`) has another: the agent answers a request to it 503 itself, with the body `notes answers 503 itself, as this path asks`, so that a test can record what the door's log carries for an agent's own 503 (the suite's `agent-fault-worker`). The image built without it has no such path either.
+
 It needs no token and trusts no header: the door in front of it has already checked the caller. It never logs a request, and so never a request's headers.
 
 ## What it keeps, and what it loses
@@ -39,9 +41,9 @@ Two processes must not share one directory, and nothing locks it. Each reads the
 
 ## Why Go
 
-An image's start counts at every resume, and under gVisor at a small CPU limit it costs more than on a laptop: the spike's Python sample took 8.4 s to start at a quarter of a CPU, because its imports cost about two CPU-seconds (cluster check C1), and the router answers 503 at 9 seconds while the resume goes on. This agent is one static Go binary built from the standard library alone, which has no imports to load.
+An image's start counts at every resume, and under gVisor at a small CPU limit it costs more than on a laptop: a Python sample took 8.4 s to start at a quarter of a CPU on a real cluster, because its imports cost about two CPU-seconds, and the router answers 503 at 9 seconds while the resume goes on. This agent is one static Go binary built from the standard library alone, which has no imports to load.
 
-It does nothing for `SIGTERM`: Go's default ends the process, as in most plain images. The platform's own drain hook keeps a plain image's session safe (C6, C6b), and a sample must not hide a need for it.
+It does nothing for `SIGTERM`: Go's default ends the process, as in most plain images. The platform's own drain hook keeps a plain image's session safe, and a sample must not hide a need for it.
 
 The image is `scratch` and the binary, runs as user 10001, declares `EXPOSE 80`, `VOLUME /data` and a `HEALTHCHECK` (`/notes healthcheck http://localhost/healthz`, because there is no shell or curl; the command carries the ready path as an HTTP address on this machine, and asks it on `$PORT`). An inspection of the image reads the port from `EXPOSE`, the kept directory from `VOLUME` and the ready path from that address, the one form of health check whose meaning it knows, and drafts the agent's settings from them. Its root file system can be read-only.
 
@@ -70,4 +72,4 @@ Without Docker, from this folder: `go test ./...`, then `PORT=8080 NOTES_DIR=/tm
 
 ## Start time
 
-From the process's start to the first 200 on `/healthz`, measured on an Apple M3 Pro with a native build (`CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"`, 6.2 MB), 20 starts on empty directories, polling every half millisecond: median 22 ms, fastest 17.5 ms, slowest 220 ms (the first, cold start). Under gVisor at a quarter of a CPU it will take longer; the cluster scenario measures that.
+From the process's start to the first 200 on `/healthz`, measured on a laptop with a native build (`CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"`, 6.2 MB), 20 starts on empty directories, polling every half millisecond: median 22 ms, fastest 17.5 ms, slowest 220 ms (the first, cold start). Under gVisor at a quarter of a CPU it will take longer; the cluster scenario measures that.

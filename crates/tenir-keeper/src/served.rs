@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A placed agent is placed once the door serves it (design 19.13). When
+//! A placed agent is placed once the door serves it. When
 //! the change that places an agent merges, Argo CD still has to apply the
 //! door's ConfigMap and the agent's, the kubelet to project the door's into
 //! each door pod, Envoy to load it, and the team's session driver to read
@@ -442,8 +442,7 @@ mod tests {
     use super::*;
 
     /// Why a placed agent's rendered file cannot be read, which its status
-    /// then says as a wait rather than passing it over (second review,
-    /// finding 8).
+    /// then says as a wait rather than passing it over.
     #[test]
     fn a_rendered_file_that_cannot_be_read_says_why() {
         let lab = tenir_record::Name::new("lab").unwrap();

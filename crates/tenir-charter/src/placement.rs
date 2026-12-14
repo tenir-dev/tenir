@@ -5,7 +5,7 @@
 //! replace workloads alone, so a change that does must carry each one as
 //! its accepted file says: for a task the same image, schedule, finish
 //! time, allocation and reach; for an agent everything of it that renders,
-//! its image, `serve`, `keep`, reach and allocation (design 19.13). Entries
+//! its image, `serve`, `keep`, reach and allocation. Entries
 //! the change leaves alone are not checked: an owner's later edit, retirement
 //! or removal of the workload's file waits there until Tenir places it again,
 //! since everything that renders comes from the entry. When a change only
@@ -18,7 +18,7 @@
 //! hosts it reaches and its `atOnce` may change; no field that reaches its
 //! actor template may (its image, ready path, limits, kept directories and
 //! model), since a new version placed over a placed agent would drop the
-//! version its sessions run on (design 19.13) until versions are built.
+//! version its sessions run on until versions are built.
 
 use tenir_record::platform::Placed;
 use tenir_record::workload::Completeness;
@@ -460,7 +460,7 @@ mod tests {
         assert!(placements(&other, &other).is_empty());
     }
 
-    /// An agent placed again (register T28): the keeper's entry for a
+    /// An agent placed again: the keeper's entry for a
     /// change that is no new version passes, as the accepted file now is;
     /// an entry that is a new version of the placed one is refused, though
     /// it is the accepted file; an entry that is not the accepted file is
@@ -581,8 +581,8 @@ mod tests {
     }
 
     /// A team's first agent is of the class `team` though the team has a
-    /// placed task, and its first task though it has a placed agent (design
-    /// 19.13): each brings accounts and rights of its own.
+    /// placed task, and its first task though it has a placed agent:
+    /// each brings accounts and rights of its own.
     #[test]
     fn a_team_s_first_agent_and_its_first_task_each_bring_a_team() {
         let placed_new_team = |base: &Snapshot, head: &Snapshot, name: &str| -> bool {

@@ -735,7 +735,7 @@ mod tests {
             Some(("/healthz".into(), None))
         );
         // A bare argument that looks like a path is not read as one: it
-        // may be a socket, a file or anything else (review finding 6).
+        // may be a socket, a file or anything else.
         assert_eq!(test(&["CMD", "/notes", "healthcheck", "/healthz"]), None);
         assert_eq!(test(&["CMD", "/bin/probe", "/run/app/sock"]), None);
         // Another host, a file, the shell form's bare path, NONE: no path.

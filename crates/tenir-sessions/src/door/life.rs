@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! What the door's server knows of each session's life (design section 7):
+//! What the door's server knows of each session's life:
 //! which sessions run, which Agent Substrate reads crashed, which have a
 //! suspend or an end under way, and what the last pass listed. It lives
 //! beside the requests in flight, under the same lock ([`super::Flight`]), so
@@ -45,8 +45,8 @@ pub(super) struct Run {
     /// makes a save come sooner.
     pub since: Instant,
     /// When the server first took it to be running: its idle time counts
-    /// from no earlier (design section 7, the driver's restart: every
-    /// running session counts as having had a request just now).
+    /// from no earlier (on the driver's restart, every running session
+    /// counts as having had a request just now).
     pub seen: Instant,
     /// When the server's memory of it last changed.
     pub changed: Instant,
@@ -57,6 +57,43 @@ pub(super) struct Run {
 pub(super) enum Busy {
     Suspending,
     Ending,
+    /// A revert to the last durable save: a crash, or a
+    /// dead process.
+    Reverting,
+}
+
+/// Why a crashed session is left crashed, and refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Left {
+    /// Agent Substrate holds no durable save of it.
+    NoSave,
+    /// It crashed again after the restores the driver makes within ten
+    /// minutes ([`crate::driver::CRASHES_MOST`]).
+    TooOften,
+    /// Not reverted before `until` ([`crate::driver::Reverted::NotYet`]):
+    /// the sweep reverts it then, when the driver's count allows it.
+    NotYet { until: Instant },
+}
+
+/// A session reverted, whose answers carry `Tenir-Session-Restored` until it
+/// is saved again.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Restored {
+    /// What the header says: no later than the save it went back to.
+    pub save: std::time::SystemTime,
+    /// When it was reverted: a save made after this ends the header.
+    pub at: std::time::SystemTime,
+}
+
+/// A session on a worker Agent Substrate drains.
+#[derive(Debug, Clone)]
+pub(super) struct Draining {
+    /// When its suspend is due whatever is in flight: 2 minutes after the
+    /// worker was marked, on this replica's clock.
+    pub by: Instant,
+    /// The worker's pod: at most [`super::DRAIN_AT_ONCE`] of its sessions
+    /// are suspended at once.
+    pub worker: String,
 }
 
 /// The sessions' life, as the server knows it, in one term of the lease.
@@ -90,6 +127,16 @@ pub(super) struct Life {
     pub waiting: HashMap<String, usize>,
     /// What the last list said of each actor, for expiry.
     pub listed: HashMap<String, Seen>,
+    /// The crashed sessions the server leaves crashed, and why. Of this
+    /// term, as `crashed` is.
+    pub left: HashMap<String, Left>,
+    /// The sessions reverted, until each is saved again. Kept across terms:
+    /// what this replica did, which a change of leader does not undo; the
+    /// other replica does not know it.
+    pub restored: HashMap<String, Restored>,
+    /// The sessions on a draining worker, until each is suspended. Of this
+    /// term: the next leader finds them again from the workers.
+    pub draining: HashMap<String, Draining>,
     /// The sessions this server ended or saw deleted, and when: a list read
     /// before that does not bring them back.
     pub gone: HashMap<String, Instant>,
@@ -117,6 +164,8 @@ impl Life {
             self.held.clear();
             self.crashed.clear();
             self.listed.clear();
+            self.left.clear();
+            self.draining.clear();
             self.gone.clear();
             self.stopped.clear();
             self.backoff.clear();
@@ -207,6 +256,14 @@ impl Life {
             .is_some_and(|(until, _)| *until > now)
     }
 
+    /// When the last suspend of `actor` failed, if one did and it has not
+    /// been suspended since.
+    pub fn failed_at(&self, actor: &str) -> Option<Instant> {
+        self.backoff
+            .get(actor)
+            .and_then(|(until, wait)| until.checked_sub(*wait))
+    }
+
     /// The server suspended `actor`, or found it suspended, at `now`.
     pub fn suspended(&mut self, actor: &str, now: Instant) {
         self.backoff.remove(actor);
@@ -222,15 +279,19 @@ impl Life {
         seen.state = ate::ActorState::Suspended;
         seen.changed = Some(std::time::SystemTime::now());
         self.gone.remove(actor);
-        // A suspended session is no longer crashed, whatever a list said.
+        // A suspended session is no longer crashed, whatever a list said,
+        // and no longer on a draining worker.
         self.crashed.remove(actor);
+        self.left.remove(actor);
+        self.draining.remove(actor);
     }
 
     /// Agent Substrate reads `actor` crashed: it runs no more, and holds no
-    /// place of `atOnce` (design 6.4).
+    /// place of `atOnce`.
     pub fn crash(&mut self, actor: &str, now: Instant) {
         self.backoff.remove(actor);
         self.running.remove(actor);
+        self.draining.remove(actor);
         self.crashed.insert(actor.to_owned(), now);
     }
 
@@ -239,6 +300,9 @@ impl Life {
         self.backoff.remove(actor);
         self.running.remove(actor);
         self.crashed.remove(actor);
+        self.left.remove(actor);
+        self.restored.remove(actor);
+        self.draining.remove(actor);
         self.listed.remove(actor);
         self.gone.insert(actor.to_owned(), now);
     }
@@ -249,13 +313,18 @@ impl Life {
     /// the list may have been read between the moment the server let the
     /// request in and the router's resume. A session the server suspended
     /// after `since` stays suspended whatever the list says; those the list
-    /// reads running are returned, for the log.
+    /// reads running are returned, for the log. A crashed session whose
+    /// revert the driver sent without getting its answer (`unanswered`)
+    /// stays crashed whatever the list says, while the list has it: what
+    /// the list reads may be that revert's end, which only the next revert
+    /// the server asks counts and says (`Tenir-Session-Restored`).
     pub fn listed(
         &mut self,
         term: u64,
         since: Instant,
         seen: &[Seen],
         in_flight: impl Fn(&str) -> bool,
+        unanswered: impl Fn(&str) -> bool,
     ) -> Vec<String> {
         let mut kept = Vec::new();
         if term < self.term {
@@ -288,6 +357,9 @@ impl Life {
                 continue;
             }
             listed.insert(s.actor.clone(), s.clone());
+            if life.crashed.contains_key(&s.actor) && unanswered(&s.actor) {
+                continue;
+            }
             match s.state {
                 ate::ActorState::Running | ate::ActorState::Resuming => {
                     if !life.running.contains_key(&s.actor)
@@ -312,6 +384,11 @@ impl Life {
                     }
                 }
                 ate::ActorState::Crashed => {
+                    // Reverted or suspended after the list was read: the
+                    // crash it reads is over.
+                    if life.stopped.get(&s.actor).is_some_and(|at| !older(*at)) {
+                        continue;
+                    }
                     if life.running.get(&s.actor).is_none_or(|r| older(r.changed)) {
                         life.running.remove(&s.actor);
                         life.crashed.entry(s.actor.clone()).or_insert(since);
@@ -336,6 +413,8 @@ impl Life {
         });
         life.crashed
             .retain(|actor, at| listed.contains_key(actor) || !older(*at));
+        let crashed = &life.crashed;
+        life.left.retain(|actor, _| crashed.contains_key(actor));
         life.gone.retain(|_, at| !older(*at));
         life.stopped.retain(|_, at| !older(*at));
         life.listed = listed;

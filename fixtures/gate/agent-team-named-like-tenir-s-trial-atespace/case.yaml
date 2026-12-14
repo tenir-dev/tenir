@@ -1,5 +1,5 @@
-# A team named tenir-trial, the atespace where every team's trial runs live
-# (register G11): its agent would make its session driver an editor of that
+# A team named tenir-trial, the atespace where every team's trial runs live:
+# its agent would make its session driver an editor of that
 # atespace, and every driver would read a trial's actor as that team's
 # workload. The gate refuses the agent, with why. The team's tasks are judged
 # as any team's (task-team-named-like-tenir-s-trial-atespace).

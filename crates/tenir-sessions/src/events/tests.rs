@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The driver's Events: bounded by series and window, written only by the
-//! leader, never in the way of what they describe (S18).
+//! leader, never in the way of what they describe.
 
 use std::sync::atomic::AtomicBool;
 

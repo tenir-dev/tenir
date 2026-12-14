@@ -1,23 +1,25 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A team's session driver, as the renderer puts it into the record (design
-//! sections 5, 19.6 and 19.9): the objects of `tenir session-driver` under
+//! A team's session driver, as the renderer puts it into the record:
+//! the objects of `tenir session-driver` under
 //! `system/tenir-runs-<team>/`, which Argo CD applies. A team has them from
 //! its first placed agent to its last.
 //!
 //! - `session-driver.yaml`: the account, its Role and RoleBinding, the
 //!   headless Service, the Deployment of two replicas, a disruption budget
 //!   and a network policy.
-//! - `scenario.yaml`: the team's scenario account (design 19.10).
+//! - `session-driver-workers.yaml`: a Role and RoleBinding in the worker
+//!   pool's namespace, with which the driver lists the worker pods.
+//! - `scenario.yaml`: the team's scenario account.
 //! - `namespace.yaml`: the team's runs namespace, for a team that has no task
 //!   and so no `runs.yaml`.
 //!
 //! What the Deployment runs is what the command takes: its arguments and
 //! environment are the ones `crates/tenir/src/cmd/session_driver.rs` reads,
 //! and a test in `crates/tenir` parses them with the command's own parser.
-//! Where design 19.6 names something the command has no flag for yet, nothing
-//! here invents one.
+//! Where the driver needs something the command has no flag for yet,
+//! nothing here invents one.
 
 use serde_json::{Map, Value, json};
 use tenir_record::Name;
@@ -30,7 +32,7 @@ use super::workload::runs_namespace;
 pub const NAME: &str = "session-driver";
 /// The label that selects the driver's pods.
 pub const POD_LABEL: &str = "app.kubernetes.io/name";
-/// The driver's port: gRPC over TLS, for the door alone (design 19.6).
+/// The driver's port: gRPC over TLS, for the door alone.
 pub const GRPC_PORT: u16 = 9001;
 /// The probes' port, plain HTTP, for the kubelet alone.
 pub const PROBES_PORT: u16 = 8080;
@@ -38,10 +40,10 @@ pub const PROBES_PORT: u16 = 8080;
 pub const REPLICAS: u32 = 2;
 /// How long a new replica is ready before an old one is stopped, in
 /// seconds: long enough for the door's DNS to have seen it, since a
-/// cluster's DNS may keep an answer that long (design 19.9). A shorter wait
+/// cluster's DNS may keep an answer that long. A shorter wait
 /// costs refused requests during a rollout, never two writers.
 pub const MIN_READY_SECONDS: u32 = 30;
-/// The lease's length in seconds, which design 19.9 fixes at 15 and the
+/// The lease's length in seconds, fixed at 15, which the
 /// command takes as `--lease-seconds`.
 pub const LEASE_SECONDS: u64 = 15;
 /// Seconds between the driver's passes over its team's agents: the default
@@ -57,7 +59,7 @@ pub const MEMORY_MI: u64 = 128;
 pub const LIMIT_MI: u64 = 256;
 /// How many of the driver's pods the team's quota admits at once: its
 /// replicas, and one more for a rollout, which starts a new pod before it
-/// stops an old one (design 19.13).
+/// stops an old one.
 pub const QUOTA_PODS: u64 = REPLICAS as u64 + 1;
 
 /// The name of a team's quota, a task team's and an agent team's alike.
@@ -98,6 +100,9 @@ pub struct On<'a> {
     /// Tenir's own namespace, where the keeper's account is: the keeper
     /// starts an agent's trial in the team's runs namespace.
     pub keeper_namespace: &'a str,
+    /// The worker pool's namespace, whose pods the driver reads to see a
+    /// worker drain.
+    pub pool_namespace: &'a str,
 }
 
 /// The name of the Role that lets the keeper start an agent's trial in a
@@ -105,7 +110,7 @@ pub struct On<'a> {
 pub const TRIAL_ROLE: &str = "tenir-keeper-trial";
 
 /// The one client a driver's port admits: the door's pod certificate, by
-/// its SPIFFE identity, in the door's fixed namespace (design 19.6), the
+/// its SPIFFE identity, in the door's fixed namespace, the
 /// same namespace the driver's network policy lets in.
 pub fn door_identity() -> String {
     format!(
@@ -117,11 +122,13 @@ pub fn door_identity() -> String {
 
 /// The arguments of the driver's container: the command and the flags it
 /// takes, apart from the ones that its environment sets.
-pub fn args(substrate_namespace: &str) -> Vec<String> {
+pub fn args(substrate_namespace: &str, pool_namespace: &str) -> Vec<String> {
     [
         "session-driver",
         "--substrate-namespace",
         substrate_namespace,
+        "--worker-namespace",
+        pool_namespace,
         "--lease-seconds",
         &LEASE_SECONDS.to_string(),
         "--door-identity",
@@ -137,6 +144,12 @@ pub fn args(substrate_namespace: &str) -> Vec<String> {
 /// seconds, and a longer lease gets the time it needs.
 pub fn grace_seconds(lease_seconds: u64) -> u64 {
     (lease_seconds / 3 + 25).max(30)
+}
+
+/// The name of the Role and RoleBinding in the pool's namespace that let
+/// `team`'s driver list the worker pods.
+pub fn workers_reader(team: &Name) -> String {
+    format!("tenir-session-driver-{team}")
 }
 
 fn object(value: Value) -> Map<String, Value> {
@@ -182,14 +195,14 @@ pub fn namespace(team: &Name) -> Vec<Map<String, Value>> {
 }
 
 /// The team's scenario account: the trial, scenario and `tenir call` Jobs
-/// run as it, and the door tells the driver that it is the caller (design
-/// 19.10). It holds no right in Kubernetes.
+/// run as it, and the door tells the driver that it is the caller.
+/// It holds no right in Kubernetes.
 ///
-/// Beside it, the keeper's right to start an agent's trial here (design 4,
-/// step 3): to create and delete Jobs and to read their pods' logs in this
-/// namespace alone, the rest it reads already. A Job it starts here runs as
-/// the scenario account, which holds no right, so the keeper gains no right
-/// in the cluster through it.
+/// Beside it, the keeper's right to start an agent's trial here: to create
+/// and delete Jobs and to read their pods' logs in this namespace alone, the
+/// rest it reads already. A Job it starts here runs as the scenario account,
+/// which holds no right, so the keeper gains no right in the cluster through
+/// it.
 pub fn scenario(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
     let mut account = json!({
         "apiVersion": "v1",
@@ -232,6 +245,34 @@ pub const TRIAL_CPU_M: u64 = 50;
 pub const TRIAL_MEMORY_MI: u64 = 64;
 const _: () = assert!(TRIAL_CPU_M <= CPU_M && TRIAL_MEMORY_MI <= MEMORY_MI);
 
+/// What the driver may read in the worker pool's namespace, in a file of
+/// its own beside the driver's (as a task team's run driver's
+/// `workers.yaml`): the worker pods, listed. A pod marked for deletion is a
+/// draining worker, whose sessions the driver suspends.
+/// Agent Substrate refuses a team's editor the workers' list (a global call, as a real Agent Substrate showed), so the
+/// pods are where the driver learns it.
+pub fn workers(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
+    let namespace = runs_namespace(team);
+    let managed = managed(team);
+    vec![
+        object(json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": { "name": workers_reader(team), "namespace": on.pool_namespace, "labels": managed },
+            "rules": [
+                { "apiGroups": [""], "resources": ["pods"], "verbs": ["list"] },
+            ],
+        })),
+        object(json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": { "name": workers_reader(team), "namespace": on.pool_namespace, "labels": managed },
+            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": workers_reader(team) },
+            "subjects": [{ "kind": "ServiceAccount", "name": NAME, "namespace": namespace }],
+        })),
+    ]
+}
+
 /// The driver's objects.
 pub fn driver(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
     let namespace = runs_namespace(team);
@@ -243,7 +284,7 @@ pub fn driver(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
         "metadata": { "name": NAME, "namespace": namespace, "labels": managed },
     });
     // Tenir names the Secret and makes none: the user makes it in this
-    // namespace, as in Tenir's own (design 19.6).
+    // namespace, as in Tenir's own.
     if let Some(secret) = on.pull_secret {
         account["imagePullSecrets"] = json!([{ "name": secret }]);
     }
@@ -253,9 +294,9 @@ pub fn driver(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
         // ConfigMaps by their label (`ConfigMaps::agents`); it creates its
         // Lease once, then reads and replaces it (`Writer::take_lease`,
         // `hand_back_lease`); and it creates and patches Events in its own
-        // namespace, which the driver's Events pull request writes. It reads
-        // no pod: Agent Substrate's API is its only other way out, with its
-        // own token.
+        // namespace, which the driver's Events pull request writes. Beside
+        // Agent Substrate's API, with its own token, it reads only the
+        // worker pods ([`workers`]).
         object(json!({
             "apiVersion": "rbac.authorization.k8s.io/v1",
             "kind": "Role",
@@ -276,7 +317,7 @@ pub fn driver(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
             "subjects": [{ "kind": "ServiceAccount", "name": NAME, "namespace": namespace }],
         })),
         // Headless: the door's cluster holds each replica and finds the
-        // leader by gRPC's health check on this port (design 19.9). A
+        // leader by gRPC's health check on this port. A
         // replica that is not ready is not listed.
         object(json!({
             "apiVersion": "v1",
@@ -326,7 +367,7 @@ pub fn driver(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
                         "containers": [{
                             "name": NAME,
                             "image": on.tenir_image,
-                            "args": args(on.substrate_namespace),
+                            "args": args(on.substrate_namespace, on.pool_namespace),
                             "env": [
                                 { "name": "POD_NAME", "valueFrom": { "fieldRef": { "fieldPath": "metadata.name" } } },
                                 { "name": "POD_NAMESPACE", "valueFrom": { "fieldRef": { "fieldPath": "metadata.namespace" } } },

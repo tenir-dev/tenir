@@ -7,9 +7,9 @@
 //!
 //! - **Transport.** TLS to `api.<substrate namespace>.svc:443`, verified
 //!   against Substrate's `servicedns` trust bundle with that server name,
-//!   which is what the API's serving certificate carries (check C9). The
+//!   which is what the API's serving certificate carries. The
 //!   bundle is read when the client is made, to refuse one that cannot be
-//!   read, and **again for every new connection** (S7): after Substrate's
+//!   read, and **again for every new connection**: after Substrate's
 //!   CA rotates, the next reconnect verifies against the bundle as it is
 //!   then, with no restart. A connection that works is kept whatever the
 //!   file becomes, so a bundle half written, or one that drops the CA the
@@ -23,7 +23,7 @@
 //!   Substrate returns when another write lands first ("retry", in the
 //!   proto), is retried on every call: the write did not land. `UNAVAILABLE`
 //!   may come after Substrate acted (a synchronous suspend on a worker that
-//!   got `SIGTERM` answers it and leaves the actor `SUSPENDING`, C6), so it
+//!   got `SIGTERM` answers it and leaves the actor `SUSPENDING`), so it
 //!   is retried only for a call that is safe to repeat: the reads, and the
 //!   writes that a repeat cannot take further (a named create, which a
 //!   repeat finds `ALREADY_EXISTS`; a full replacement of an actor's template
@@ -38,8 +38,8 @@
 //! - **A guard on writes ([`Guard`]).** A client made with
 //!   [`Control::guarded`] asks its guard before every attempt of a write,
 //!   the repeats included, and gives up a write in flight the moment the
-//!   guard says writes must stop. The session driver's guard is its lease
-//!   (design 19.9). Reads are never guarded. A write given up in flight
+//!   guard says writes must stop. The session driver's guard is its lease.
+//!   Reads are never guarded. A write given up in flight
 //!   ends in [`Error::Lapsed`]: the client drops the call, which resets its
 //!   HTTP/2 stream, but **a call Substrate already received may still be
 //!   carried out**. Substrate sees the reset as a cancelled request; whether
@@ -48,9 +48,9 @@
 //!   `SUSPENDING`). Whoever acts next reads what the call left.
 //! - **Timeouts.** Substrate's blocking calls are slow by design.
 //!   `ResumeActor` returns when the wakeup probe has answered, 8 s and more
-//!   at a small CPU limit (C1, C9), and a synchronous `SuspendActor` waits
-//!   for the snapshot to reach object storage, about a second for 100 MB
-//!   (C5). Each call class has its own limit ([`Limits`]), none of them
+//!   at a small CPU limit, and a synchronous `SuspendActor` waits
+//!   for the snapshot to reach object storage, about a second for 100 MB.
+//!   Each call class has its own limit ([`Limits`]), none of them
 //!   unbounded.
 //!
 //! The calls take and return the generated messages ([`ate`]), with the
@@ -207,8 +207,8 @@ pub enum Repeat {
 /// | `UpdateActor`, `UpdateActorEgressPolicy` | safe | the client reads the object and writes the same content again, with the uid and version it read |
 /// | `DeleteActor`, `DeleteActorEgressPolicy` | safe | with the uid that was read (`DeleteOptions.uid`): a repeat after a lost answer finds `NOT_FOUND`, which the caller reads as gone, or a later object under the same name, which the uid leaves alone |
 /// | `DeleteActorTemplate` | safe | a template never changes, so a later one under the same name is the same; a repeat finds `NOT_FOUND` |
-/// | `SuspendActor` | once | after `SIGTERM` the first call answers `UNAVAILABLE` and leaves the actor `SUSPENDING` (C6); the proto calls a suspend of a `SUSPENDED` actor a success, but not of one in between |
-/// | `ResumeActor` | once | with no worker room the answer is `UNAVAILABLE` (the router's 503, C10): a retry only waits again, and a repeat meets `RESUMING` |
+/// | `SuspendActor` | once | after `SIGTERM` the first call answers `UNAVAILABLE` and leaves the actor `SUSPENDING`; the proto calls a suspend of a `SUSPENDED` actor a success, but not of one in between |
+/// | `ResumeActor` | once | with no worker room the answer is `UNAVAILABLE` (the router's 503): a retry only waits again, and a repeat meets `RESUMING` |
 /// | `RevertActor` | once | the proto reverts a crashed or running actor, and a suspended one only while it holds a node-local snapshot: a repeat after a lost answer meets the `SUSPENDED` actor the first left, refused when the first cleared that snapshot, and reverted again, losing work, if one was left |
 pub fn repeat_of(call: &str) -> Repeat {
     match call {
@@ -224,7 +224,7 @@ fn is_read(call: &str) -> bool {
 
 /// What a client asks before each write it sends, the repeats included, and
 /// watches while the write is in flight: for the session driver, whether this
-/// replica still holds its lease (design 19.9).
+/// replica still holds its lease.
 pub trait Guard: Send + Sync {
     /// `Ok` while writes may be sent, else why not.
     fn check(&self) -> Result<(), String>;
@@ -241,7 +241,7 @@ pub struct Limits {
     /// Reaching the API.
     pub connect: Duration,
     /// Reads, creates, deletes, updates and an asynchronous suspend: the API
-    /// answers these at once (`CreateActor`: 30 to 130 ms, C11).
+    /// answers these at once (`CreateActor`: 30 to 130 ms on a cluster).
     pub call: Duration,
     /// `ResumeActor`, which returns when the wakeup probe has answered. The
     /// template's probe waits 30 s, so this is twice that.
@@ -337,7 +337,7 @@ impl Config {
 
 /// Makes each new connection to the API: TCP, then TLS verified against the
 /// trust bundle as its file is at that moment, read again for every
-/// connection, with the server name the certificate carries (S7).
+/// connection, with the server name the certificate carries.
 #[derive(Clone)]
 struct Bundled {
     ca_file: Arc<PathBuf>,
@@ -468,7 +468,7 @@ pub struct Control {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Durability {
     /// Returns once the snapshot is in object storage, the only recovery
-    /// point that a crash goes back to. It cuts a request in flight (C5).
+    /// point that a crash goes back to. It cuts a request in flight.
     Synchronous,
     /// Returns once the snapshot is on the node. The upload takes minutes.
     Asynchronous,
@@ -729,7 +729,7 @@ impl Control {
 
     /// Points an actor at another template. Substrate refuses unless the
     /// actor is `SUSPENDED` and the template has the same volumes and the
-    /// same volume mounts (C8). The actor keeps its durable directories and
+    /// same volume mounts. The actor keeps its durable directories and
     /// starts its processes again at its next resume. It reads the actor
     /// first, for the uid and version that Substrate takes as preconditions,
     /// and reads again if another write lands in between.

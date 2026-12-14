@@ -674,10 +674,10 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
     }
 
     /// What the build under way said of the room when it opened, while the
-    /// cluster seemed to lack it (design section 10, "Room is said, and is
-    /// no gate"); nothing once its entry has closed or its change was
-    /// closed without a merge, and nothing for a build that had the room,
-    /// could not read it, or has no door.
+    /// cluster seemed to lack it (room is said, and is no gate); nothing once
+    /// its entry has closed or its change was closed without a merge, and
+    /// nothing for a build that had the room, could not read it, or has no
+    /// door.
     pub fn room_said(&self) -> Option<String> {
         self.room_said
             .lock()
@@ -3655,8 +3655,8 @@ where
         self.open_first(record, platform, planned, None).await
     }
 
-    /// Whether the change of the door waits on Agent Substrate's router
-    /// (design 19.7): the door's removal does not open while a router pod
+    /// Whether the change of the door waits on Agent Substrate's router:
+    /// the door's removal does not open while a router pod
     /// still lists the door, and its install not before every router pod
     /// lists it. Agent Substrate's settings change counts as done when it
     /// merges, and Tenir does not wait for the installer's Job, so the
@@ -5033,7 +5033,7 @@ where
             // is said first, the engine's words after it. While the registry
             // refuses the caller (or the cause is not known yet), the step
             // waits until the pull succeeds and its time to apply does not
-            // run (design 19.6); for any other cause, the time runs.
+            // run; for any other cause, the time runs.
             let wait = if pausing {
                 None
             } else {

@@ -1,9 +1,8 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! What the door's server does to a session's life (design 6.3, 6.4 and
-//! section 7), from what it counts of the requests in flight and what it
-//! knows of each session ([`super::life`]):
+//! What the door's server does to a session's life, from what it counts of the
+//! requests in flight and what it knows of each session ([`super::life`]):
 //!
 //! | When | What it does | What a caller sees |
 //! | --- | --- | --- |
@@ -14,13 +13,15 @@
 //! | A request needs a place to run and the agent runs `atOnce` sessions | Suspends the running session quiet longest with no request in flight, waits for the suspend, then lets the request in; one place for one session, however many of its requests come at once | The answer, later by the save; 503 with `Retry-After` when none can be suspended, or when the suspend outlasts [`super::WAIT_MOST`] (the place it frees is then held for the retry, [`super::HOLD_FOR`] at most) |
 //! | A request for a session with a suspend under way | Waits for the suspend to end, up to [`super::WAIT_MOST`] from the question's arrival, then lets the request in, and the router resumes the session; the session keeps its place through the suspend, for [`super::HOLD_FOR`] at most | Nothing at an idle suspend, one resume at a save; 503 with `Retry-After` past the wait |
 //! | A request for a session with an end under way | Lets nothing in | 503 with `Retry-After` |
-//! | A request for a session Agent Substrate reads crashed | Lets nothing in, and gives back its place | 503 with a fixed sentence: end the session |
+//! | A session Agent Substrate reads crashed | Reverts it to its last durable save, and the request waits for the revert; with no durable save, or a crash after three restores within ten minutes (one while the replica has led for less), lets nothing in and gives back its place | The answer, with `Tenir-Session-Restored` until the next save; else 503 with a fixed sentence: end the session |
+//! | A session on a worker whose pod is marked for deletion | Suspends it synchronously at its first moment without a request in flight, 2 minutes after the mark at the latest (`Door::drain`) | A request meanwhile waits up to 2 s, then 503 with `Retry-After`; the next resumes it on another worker |
+//! | The door's log shows a 503 for a session, `503 … connection termination` among them | Nothing: a 503 is no proof of a dead process (the module `door`, "Not here") | The 503, each time, until the caller ends the session |
 //!
 //! **What "in flight" is.** A request counts from the moment this server
 //! lets it in, under the lock that also marks a suspend, until its access-log
 //! line comes, or the agent's answer limit and [`super::LOG_SLACK`] pass.
 //! So a suspend never starts while a request it would cut is counted (a
-//! suspend cuts a request in flight, C5), and the request that arrives
+//! suspend cuts a request in flight, as seen on a cluster), and the request that arrives
 //! during a suspend waits until the suspend's call has returned and what
 //! came of it is kept, before it is let in and counted.
 //! A session's quiet time counts from when its last answer ended, by its
@@ -34,7 +35,7 @@
 //! **Why a request let in after a suspend keeps the save.** It reaches the
 //! router only once Agent Substrate has answered the suspend. A save is a
 //! synchronous suspend, which Agent Substrate answers once the snapshot is
-//! made (C5: 0.5 to 1.3 s with 100 MB, read back with the same hash after
+//! made (on a cluster, 0.5 to 1.3 s with 100 MB, read back with the same hash after
 //! the resume). So the router resumes the session from that snapshot, and
 //! the request cannot cut the save it waited for. The wait is bounded by
 //! [`super::WAIT_MOST`], a second under the door's deadline for the
@@ -62,10 +63,10 @@ use tokio::time::{Duration, Instant};
 
 #[cfg(doc)]
 use super::LOG_SLACK;
-use super::life::Busy;
+use super::life::{Busy, Left, Restored};
 use super::{Door, Flight, Refused, SWEEP_IN_FLIGHT, Sentence, lock};
 use crate::ask::{Ask, OpenError, Route};
-use crate::driver::{Deleted, EndFor, Ended, Seen, SuspendFor, Suspended};
+use crate::driver::{Deleted, EndFor, Ended, RevertFor, Reverted, Seen, SuspendFor, Suspended};
 use crate::leader::Lease;
 use crate::names::{Kind, agent_of};
 
@@ -147,6 +148,9 @@ enum Place {
     Wait,
     /// It runs only if a running session is suspended to make it room.
     Room,
+    /// Agent Substrate reads it crashed, and no revert of it is under way:
+    /// one is started, and the question waits for it.
+    Revert,
 }
 
 /// What a question that needs a place does next, once the lock is dropped.
@@ -172,6 +176,7 @@ pub struct Swept {
 enum Work<L> {
     Suspend(Arc<DriverFile>, String, SuspendFor, Marked<L>),
     Expire(Arc<DriverFile>, String, Marked<L>),
+    Revert(Arc<DriverFile>, String, Marked<L>),
 }
 
 impl<L: Lease> Door<L> {
@@ -269,12 +274,14 @@ impl<L: Lease> Door<L> {
     /// What `actor`'s place waits for, if anything: its own suspend, or the
     /// suspend that makes it room. An end is waited for by nobody.
     fn waits(flight: &Flight, actor: &str) -> Option<&'static str> {
-        if flight.life.busy.get(actor) == Some(&Busy::Suspending) {
-            Some("its suspend")
-        } else if flight.life.making.contains_key(actor) {
-            Some("the suspend that makes it room")
-        } else {
-            None
+        match flight.life.busy.get(actor) {
+            Some(Busy::Suspending) => Some("its suspend"),
+            Some(Busy::Reverting) => Some("its revert"),
+            _ if flight.life.making.contains_key(actor) => Some("the suspend that makes it room"),
+            _ if flight.life.draining.contains_key(actor) => {
+                Some("its suspend, since its worker is draining")
+            }
+            _ => None,
         }
     }
 
@@ -295,6 +302,9 @@ impl<L: Lease> Door<L> {
                     }
                     _ if life.busy.get(actor.as_str()) == Some(&Busy::Ending) => {
                         "being ended".to_owned()
+                    }
+                    _ if life.busy.get(actor.as_str()) == Some(&Busy::Reverting) => {
+                        "being reverted".to_owned()
                     }
                     _ if life.crashed.contains_key(actor.as_str()) => "crashed".to_owned(),
                     _ if life.held_for(actor, now, hold) => {
@@ -371,7 +381,7 @@ impl<L: Lease> Door<L> {
         }
     }
 
-    /// Why `actor` is to be suspended now, if it is (design section 7): it
+    /// Why `actor` is to be suspended now, if it is: it
     /// runs, nothing is under way for it, it has no request in flight, this
     /// replica is settled, and it has been idle for `suspendAfter` or run
     /// for `saveEvery`.
@@ -385,6 +395,7 @@ impl<L: Lease> Door<L> {
         let life = &flight.life;
         if life.busy.contains_key(actor)
             || life.crashed.contains_key(actor)
+            || life.draining.contains_key(actor)
             || life.backing_off(actor, now)
             || life.held_for(actor, now, self.hold())
         {
@@ -439,8 +450,11 @@ impl<L: Lease> Door<L> {
 
     /// The running session of `file`'s agent that has been quiet longest,
     /// with no request in flight, nothing under way and no place held for
-    /// it: the one that makes room (design 6.4 step 3), and how long it has
-    /// been quiet. None while this replica is not settled.
+    /// it: the one that makes room, and how long it has
+    /// been quiet. None while this replica is not settled. A session on a
+    /// draining worker is none: its own suspend is coming, and one more
+    /// beside the worker's [`super::DRAIN_AT_ONCE`] would load the node the
+    /// cap spares.
     fn victim(
         &self,
         flight: &Flight,
@@ -459,6 +473,7 @@ impl<L: Lease> Door<L> {
             .filter(|(actor, _)| {
                 !life.busy.contains_key(*actor)
                     && !life.crashed.contains_key(*actor)
+                    && !life.draining.contains_key(*actor)
                     && !life.backing_off(actor, now)
                     && !life.held_for(actor, now, hold)
             })
@@ -497,7 +512,9 @@ impl<L: Lease> Door<L> {
             .collect();
         let term = self.driver().leadership().term();
         let since = stamp_at(&stamp);
-        let kept = lock(&self.inner.flight).life_listed(term, since, &seen);
+        let kept = lock(&self.inner.flight).life_listed(term, since, &seen, |actor| {
+            self.driver().revert_unanswered(actor)
+        });
         super::say_kept(since, &kept);
         Ok(())
     }
@@ -526,6 +543,10 @@ impl<L: Lease> Door<L> {
                     Place::Room if self.victim(&flight, file, now).is_some() => return Ok(()),
                     Place::Room => Err(self.running_said(&flight, file, now)),
                     Place::Wait => Ok(self.waiting(&mut flight, actor)),
+                    Place::Revert => {
+                        self.start_revert(&mut flight, file, actor);
+                        Ok(self.waiting(&mut flight, actor))
+                    }
                 }
             };
             match waiting {
@@ -538,11 +559,44 @@ impl<L: Lease> Door<L> {
     /// What a question for `actor` may do now ([`Place`]).
     fn place_of(&self, flight: &Flight, file: &DriverFile, actor: &str) -> Place {
         let life = &flight.life;
-        if life.crashed.contains_key(actor) {
-            return Place::No(Refused::fixed(
-                Sentence::Crashed,
-                format!("session {actor} is crashed, as Agent Substrate reads it"),
-            ));
+        if life.crashed.contains_key(actor) && !life.busy.contains_key(actor) {
+            return match life.left.get(actor) {
+                Some(Left::NoSave) => Place::No(Refused::fixed(
+                    Sentence::Crashed,
+                    format!(
+                        "session {actor} is crashed, as Agent Substrate reads it, and Agent Substrate holds no durable save of it to go back to"
+                    ),
+                )),
+                Some(Left::TooOften) => Place::No(Refused::fixed(
+                    Sentence::CrashedOften,
+                    format!(
+                        "session {actor} is crashed, as Agent Substrate reads it, again after the restores the driver makes within {} minutes",
+                        crate::driver::CRASH_WINDOW.as_secs() / 60
+                    ),
+                )),
+                Some(Left::NotYet { until }) => {
+                    let mut refused = Refused::fixed(
+                        Sentence::RestoredLater,
+                        format!(
+                            "session {actor} is crashed, as Agent Substrate reads it, again after a restore, and this replica restores it in {} ms, once it has led alone for {} minutes or its own restores of it have left that window, whichever comes first",
+                            until.saturating_duration_since(Instant::now()).as_millis(),
+                            crate::driver::CRASH_WINDOW.as_secs() / 60
+                        ),
+                    );
+                    refused.retry_after = Some(
+                        until
+                            .saturating_duration_since(Instant::now())
+                            .as_secs()
+                            .saturating_add(1),
+                    );
+                    Place::No(refused)
+                }
+                None if !self.acting() => Place::No(Refused::fixed(
+                    Sentence::Later,
+                    format!("session {actor} is crashed, and this replica does not act"),
+                )),
+                None => Place::Revert,
+            };
         }
         if life.busy.get(actor) == Some(&Busy::Ending) {
             return Place::No(Refused::fixed(
@@ -564,7 +618,7 @@ impl<L: Lease> Door<L> {
     }
 
     /// Gives `actor` a place to run and counts the request `request_id` in
-    /// flight, in one step under the server's lock (design 6.4 step 3). When
+    /// flight, in one step under the server's lock. When
     /// every place of the agent is taken, the quietest running session with
     /// no request in flight is suspended first, in a task of its own, and
     /// its place given; this is tried once. While a place is being made for
@@ -600,6 +654,10 @@ impl<L: Lease> Door<L> {
                         return Ok(());
                     }
                     Place::Wait => Next::Wait(self.waiting(&mut flight, actor)),
+                    Place::Revert => {
+                        self.start_revert(&mut flight, file, actor);
+                        Next::Wait(self.waiting(&mut flight, actor))
+                    }
                     Place::Room if made_room => {
                         return Err(Refused::fixed(
                             Sentence::Later,
@@ -679,9 +737,16 @@ impl<L: Lease> Door<L> {
         // dropped, in one step: no question finds the place free between.
         let freed = match &done {
             Ok(Suspended::Done(_)) => {
+                let saved = self.driver().last_save(actor);
                 let mut flight = lock(&self.inner.flight);
                 let now = Instant::now();
                 flight.life.suspended(actor, now);
+                // Saved again since its revert: its answers say no more.
+                if let Some(restored) = flight.life.restored.get(actor)
+                    && saved.is_some_and(|saved| saved >= restored.at)
+                {
+                    flight.life.restored.remove(actor);
+                }
                 if marked.room_for.is_none() && flight.life.waiting.contains_key(actor) {
                     // Requests wait for this idle suspend or save: their
                     // session keeps its place, and they see nothing.
@@ -737,6 +802,122 @@ impl<L: Lease> Door<L> {
         freed
     }
 
+    /// Marks `actor`, which Agent Substrate reads crashed, being reverted,
+    /// and starts the revert in a task of its own, with the lock held: the
+    /// questions for it wait for the revert ([`super::WAIT_MOST`]), and the
+    /// revert goes on past them.
+    fn start_revert(&self, flight: &mut Flight, file: &DriverFile, actor: &str) {
+        let Some(file) = self.file_of(actor).filter(|f| f.agent == file.agent) else {
+            return;
+        };
+        let marked = self.mark(flight, actor, Busy::Reverting);
+        let door = self.clone();
+        let actor = actor.to_owned();
+        tokio::spawn(async move { door.revert_marked(&file, &actor, marked).await });
+    }
+
+    /// Reverts `actor`, which Agent Substrate read crashed, marked by
+    /// `marked`, and keeps what came of it: reverted, its answers carry
+    /// `Tenir-Session-Restored` until it is saved again; with no durable
+    /// save, or after [`crate::driver::CRASHES_MOST`] crashes in
+    /// [`crate::driver::CRASH_WINDOW`], it is left crashed, refused with a
+    /// sentence, holds no place, and its caller may end it.
+    pub(super) async fn revert_marked(
+        &self,
+        file: &DriverFile,
+        actor: &str,
+        mut marked: Marked<L>,
+    ) -> Option<Reverted> {
+        let why = RevertFor::Crash;
+        let done = self.driver().revert(file, actor, why).await;
+        let now = Instant::now();
+        let mut flight = lock(&self.inner.flight);
+        match &done {
+            Ok(Reverted::Done(reverted)) => {
+                let at = SystemTime::now();
+                // No later than the save it went back to: the last save this
+                // replica made, else the session's start.
+                let save = self.driver().last_save(actor).unwrap_or_else(|| {
+                    reverted
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.create_time.as_ref())
+                        .and_then(|t| {
+                            let seconds = u64::try_from(t.seconds).ok()?;
+                            SystemTime::UNIX_EPOCH
+                                .checked_add(std::time::Duration::from_secs(seconds))
+                        })
+                        .unwrap_or(SystemTime::UNIX_EPOCH)
+                });
+                if reverted.state() == ate::ActorState::Suspended {
+                    flight.life.suspended(actor, now);
+                } else {
+                    // Reverted, its answer lost, and resumed since for a
+                    // request let in before the crash was known: it runs.
+                    flight.life.resumed(actor, now);
+                }
+                flight
+                    .life
+                    .restored
+                    .insert(actor.to_owned(), Restored { save, at });
+                marked.release(&mut flight);
+                drop(flight);
+                lock(&self.inner.known).sessions.remove(actor);
+                eprintln!(
+                    "tenir session-driver: reverted session {actor} ({why:?}) to its last durable save"
+                );
+            }
+            Ok(Reverted::Nothing(_)) => {
+                flight.life.suspended(actor, now);
+                marked.release(&mut flight);
+                drop(flight);
+                eprintln!(
+                    "tenir session-driver: session {actor} is suspended: no revert ({why:?})"
+                );
+            }
+            Ok(Reverted::Suspending) => {
+                marked.release(&mut flight);
+                drop(flight);
+                eprintln!(
+                    "tenir session-driver: no revert of session {actor} ({why:?}): a suspend of it is under way"
+                );
+            }
+            Ok(Reverted::Later { state }) => {
+                flight.life.suspend_failed(actor, now);
+                marked.release(&mut flight);
+                drop(flight);
+                eprintln!(
+                    "tenir session-driver: no revert of session {actor} ({why:?}): it is {state}"
+                );
+            }
+            Ok(left @ (Reverted::NoSave | Reverted::GivenUp { .. } | Reverted::NotYet { .. })) => {
+                flight.life.crash(actor, now);
+                flight.life.left.insert(
+                    actor.to_owned(),
+                    match left {
+                        Reverted::NoSave => Left::NoSave,
+                        Reverted::NotYet { until, .. } => Left::NotYet { until: *until },
+                        _ => Left::TooOften,
+                    },
+                );
+                marked.release(&mut flight);
+                drop(flight);
+                lock(&self.inner.known).sessions.remove(actor);
+                eprintln!(
+                    "tenir session-driver: session {actor} is left crashed ({why:?}): {left:?}"
+                );
+            }
+            Err(e) => {
+                flight.life.suspend_failed(actor, now);
+                marked.release(&mut flight);
+                drop(flight);
+                eprintln!("tenir session-driver: reverting session {actor} ({why:?}): {e}");
+            }
+        }
+        drop(marked);
+        done.ok()
+    }
+
     /// Gives the place a suspend freed to `waiting`, the session it was made
     /// for, with the lock held: it takes the place as a request let in
     /// would, so that its question, or one that stopped waiting for the
@@ -766,7 +947,7 @@ impl<L: Lease> Door<L> {
         flight.life.hold(waiting, now);
     }
 
-    /// One look at the sessions' life (design section 7): every running
+    /// One look at the sessions' life: every running
     /// session idle for `suspendAfter` is suspended, every one that has run
     /// for `saveEvery` and has no request in flight is saved, and every
     /// session that has had no request for `sessions.expireAfter` (a
@@ -784,9 +965,18 @@ impl<L: Lease> Door<L> {
     /// since Agent Substrate last changed it ([`Seen::changed`]); never
     /// longer than this replica has acted (`quiet_for` in this module).
     pub async fn sweep(&self) -> Swept {
+        // The 503 lines left out in a minute that no later line told
+        // (`Said503`).
+        let left_out = lock(&self.inner.said_503).due(Instant::now());
+        for (agent, left) in left_out {
+            eprintln!(
+                "tenir session-driver: {left} lines of agent {agent} for the 503s the door answered were left out in the minute before"
+            );
+        }
         if !self.acting() || self.ensure_listed().await.is_err() {
             return Swept::default();
         }
+        self.drain().await;
         let now = Instant::now();
         let wall = SystemTime::now();
         let term_age = self
@@ -811,6 +1001,25 @@ impl<L: Lease> Door<L> {
                     let marked = self.mark(&mut flight, &actor, Busy::Suspending);
                     work.push(Work::Suspend(file, actor, why, marked));
                 }
+            }
+            let crashed: Vec<String> = flight.life.crashed.keys().cloned().collect();
+            for actor in crashed {
+                let life = &flight.life;
+                // One not reverted yet is reverted once its time has come.
+                let left = match life.left.get(&actor) {
+                    Some(Left::NotYet { until }) => *until > now,
+                    Some(_) => true,
+                    None => false,
+                };
+                if life.busy.contains_key(&actor) || left || life.backing_off(&actor, now) {
+                    continue;
+                }
+                flight.life.left.remove(&actor);
+                let Some(file) = self.file_of(&actor) else {
+                    continue;
+                };
+                let marked = self.mark(&mut flight, &actor, Busy::Reverting);
+                work.push(Work::Revert(file, actor, marked));
             }
             let listed: Vec<(String, Seen)> = flight
                 .life
@@ -845,7 +1054,7 @@ impl<L: Lease> Door<L> {
                 let expire = Duration::from_secs(file.settings.sessions.expire_after.seconds());
                 let limit = match kind {
                     Kind::Serving => expire,
-                    // Whatever expireAfter says (design 19.10).
+                    // Whatever expireAfter says.
                     Kind::Candidate => *lock(&self.inner.candidate_idle),
                 };
                 let Some(quiet) = quiet_for(&flight, &actor, &seen, term_age, now, wall) else {
@@ -864,6 +1073,10 @@ impl<L: Lease> Door<L> {
                         .suspend_marked(&file, &actor, why, marked)
                         .await
                         .then_some((actor, Some(why))),
+                    Work::Revert(file, actor, marked) => {
+                        self.revert_marked(&file, &actor, marked).await;
+                        None
+                    }
                     Work::Expire(file, actor, marked) => {
                         let ended = self
                             .end_marked(&file, &actor, EndFor::Expired, marked)
@@ -886,6 +1099,200 @@ impl<L: Lease> Door<L> {
         swept.suspended.sort_by(|a, b| a.0.cmp(&b.0));
         swept.expired.sort();
         swept
+    }
+
+    /// One look at the draining workers: while the team
+    /// has sessions running, the worker pods marked for deletion are read
+    /// ([`crate::workers::Workers`]), and, when there are any, the team's
+    /// actors, so that every session running on such a worker is known as
+    /// draining, with the moment its suspend is due whatever is in flight:
+    /// [`super::DRAIN_WAIT`] after the worker was marked. Then each draining
+    /// session with no request in flight, or past that moment, is suspended
+    /// synchronously, in a task of its own, so that a slow suspend holds no
+    /// other back. New requests for a draining session wait for its suspend
+    /// ([`super::WAIT_MOST`]) and are then let in, and the router resumes
+    /// the session on another worker; a request still in flight at the
+    /// moment is cut, as a suspend cuts one.
+    ///
+    /// At most [`super::DRAIN_AT_ONCE`] sessions of one worker are
+    /// suspended at once, and a session past its moment is suspended
+    /// whatever its backoff after a failed suspend says, at most once every
+    /// [`super::DRAIN_RETRY`]. A timer starts the suspends at each moment,
+    /// and a suspend that ends starts the next ([`Door::start_drains`]). The
+    /// bound, from the worker's mark to the start of the last suspend of its
+    /// sessions: [`super::DRAIN_WAIT`], plus the waves of
+    /// [`super::DRAIN_AT_ONCE`] suspends that the sessions busy until that
+    /// moment take, back to back (its docs give the worst case in numbers).
+    /// A replica that has acted
+    /// for less than the agent's answer limit cannot count every request in
+    /// flight, and waits for that or for the moment, whichever comes first.
+    pub(super) async fn drain(&self) {
+        let Some(workers) = lock(&self.inner.workers).clone() else {
+            return;
+        };
+        if lock(&self.inner.flight).life.running.is_empty() {
+            return;
+        }
+        let draining = match workers.draining().await {
+            Ok(draining) => draining,
+            Err(e) => {
+                eprintln!("tenir session-driver: the draining workers: {e}");
+                return;
+            }
+        };
+        if !draining.is_empty() {
+            let pods: std::collections::HashMap<String, Option<SystemTime>> =
+                draining.into_iter().map(|d| (d.pod, d.marked)).collect();
+            let read_at = Instant::now();
+            let actors = match self.driver().actors().await {
+                Ok(actors) => actors,
+                Err(e) => {
+                    eprintln!(
+                        "tenir session-driver: listing the sessions on draining workers: {e}"
+                    );
+                    return;
+                }
+            };
+            let wait = *lock(&self.inner.drain_wait);
+            let (now, wall) = (Instant::now(), SystemTime::now());
+            let mut deadlines = std::collections::BTreeSet::new();
+            let mut flight = lock(&self.inner.flight);
+            for actor in &actors {
+                if agent_of(actor.name()).is_none()
+                    || !matches!(
+                        actor.state(),
+                        ate::ActorState::Running | ate::ActorState::Resuming
+                    )
+                    || flight.life.draining.contains_key(actor.name())
+                    // Suspended by this server after the list was read, as
+                    // a drain's suspend that ended meanwhile: what the list
+                    // reads running is over, and brought back, it would be
+                    // suspended a second time.
+                    || flight
+                        .life
+                        .stopped
+                        .get(actor.name())
+                        .is_some_and(|at| *at >= read_at)
+                {
+                    continue;
+                }
+                let Some((worker, marked)) =
+                    crate::workers::pod_of(actor).and_then(|p| pods.get_key_value(p))
+                else {
+                    continue;
+                };
+                // Since the mark, by the API server's clock against this
+                // one's; at most the wait, and nothing for a mark ahead.
+                let since = marked
+                    .and_then(|m| wall.duration_since(m).ok())
+                    .unwrap_or_default()
+                    .min(wait);
+                let by = now + (wait - since);
+                deadlines.insert(by);
+                eprintln!(
+                    "tenir session-driver: session {} runs on worker pod {worker}, which is draining: suspended within {} ms",
+                    actor.name(),
+                    (wait - since).as_millis()
+                );
+                flight.life.draining.insert(
+                    actor.name().to_owned(),
+                    super::life::Draining {
+                        by,
+                        worker: worker.clone(),
+                    },
+                );
+                // It runs, whatever this server knew of it.
+                if !flight.life.running.contains_key(actor.name()) {
+                    flight.life.resumed(actor.name(), now);
+                }
+            }
+            drop(flight);
+            // At its deadline a session's suspend starts then, not at the
+            // first sweep after it.
+            for by in deadlines {
+                let door = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep_until(by).await;
+                    door.start_drains();
+                });
+            }
+        }
+        self.start_drains();
+    }
+
+    /// Starts the drain suspends that may start now: each draining session
+    /// with no request in flight, or past its deadline, up to
+    /// [`super::DRAIN_AT_ONCE`] under way for its worker, earliest deadline
+    /// first. Each runs in a task of its own, which calls this again when it
+    /// ends, so that the worker's next ready session takes the freed slot at
+    /// once, not at the next sweep. A session past its deadline whose
+    /// suspend failed is tried again only [`super::DRAIN_RETRY`] after the
+    /// failure: the worker is going, and asking it every second does not
+    /// help. A replica that does not act starts nothing.
+    pub(super) fn start_drains(&self) {
+        if !self.acting() {
+            return;
+        }
+        let now = Instant::now();
+        let mut due = Vec::new();
+        {
+            let mut flight = lock(&self.inner.flight);
+            // The drain suspends under way, by worker.
+            let mut under_way: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            let mut ready = Vec::new();
+            for (actor, d) in &flight.life.draining {
+                let life = &flight.life;
+                if life.busy.get(actor) == Some(&Busy::Suspending) {
+                    *under_way.entry(d.worker.clone()).or_default() += 1;
+                }
+                // Past its deadline, a session is suspended whatever its
+                // backoff says, but not again within DRAIN_RETRY of a
+                // failure past it: the worker will not wait, and is going.
+                let backing_off = if now < d.by {
+                    life.backing_off(actor, now)
+                } else {
+                    life.failed_at(actor)
+                        .is_some_and(|at| at >= d.by && now < at + super::DRAIN_RETRY)
+                };
+                if life.busy.contains_key(actor) || backing_off {
+                    continue;
+                }
+                let Some(file) = self.file_of(actor) else {
+                    continue;
+                };
+                let free = flight.actors.get(actor).is_none_or(|(n, _)| *n == 0)
+                    && self.settled(&file, now);
+                if free || now >= d.by {
+                    ready.push((d.by, !free, actor.clone(), d.worker.clone(), file));
+                }
+            }
+            // Earliest deadline first, a free session before a cut one.
+            ready.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+            for (_, cut, actor, worker, file) in ready {
+                let n = under_way.entry(worker).or_default();
+                if *n >= super::DRAIN_AT_ONCE {
+                    continue;
+                }
+                *n += 1;
+                let marked = self.mark(&mut flight, &actor, Busy::Suspending);
+                due.push((file, actor, marked, cut));
+            }
+        }
+        for (file, actor, marked, cut) in due {
+            if cut {
+                eprintln!(
+                    "tenir session-driver: session {actor}'s worker is draining and its wait is over: suspended with a request in flight, which is cut"
+                );
+            }
+            let door = self.clone();
+            tokio::spawn(async move {
+                door.suspend_marked(&file, &actor, SuspendFor::Draining, marked)
+                    .await;
+                // Its slot is free: the worker's next ready session starts.
+                door.start_drains();
+            });
+        }
     }
 
     /// Sweeps every `every` while `stop` is not done ([`Door::sweep`]).
@@ -930,7 +1337,7 @@ impl<L: Lease> Door<L> {
         ended
     }
 
-    /// The driver's answer to a path under `_tenir/` (design 6.3, 19.5):
+    /// The driver's answer to a path under `_tenir/`:
     /// `DELETE …/_tenir/session` ends the caller's own session, the one the
     /// same request would reach; nothing else is built yet.
     pub(super) async fn reserved(
@@ -969,7 +1376,7 @@ impl<L: Lease> Door<L> {
         let actor = admitted.actor;
         // A session that does not exist costs one read here: no lock of the
         // agent's and no task, so a caller sending fresh names queues
-        // nothing (S46 a). A read Envoy gives up on goes with the question.
+        // nothing. A read Envoy gives up on goes with the question.
         match self.driver().holds(&actor).await {
             Ok(true) => {}
             Ok(false) => {
@@ -1010,7 +1417,7 @@ impl<L: Lease> Door<L> {
 }
 
 /// How long `actor`, listed as `seen`, has had no request, for its expiry
-/// (design section 7: idle for `expireAfter` is no request for it). Where
+/// (idle for `expireAfter` is no request for it). Where
 /// this server saw its last request, the time since that request started
 /// or ended here, whichever came last: so a session with `suspendAfter`
 /// 45 s and `expireAfter` 2 m goes about 2 minutes after its last request,
@@ -1027,7 +1434,7 @@ impl<L: Lease> Door<L> {
 /// since its creation, and be deleted with its files at the new leader's
 /// first sweep; a Substrate clock behind this one would make every expiry
 /// early by the gap. So every session counts as having had a request when
-/// this replica started to act, as design section 7's restart row says of
+/// this replica started to act, as on a restart of the driver for
 /// running sessions: a replica deletes nothing it has not itself watched
 /// for `expireAfter`. What must be seen before the floor goes: a run of
 /// the suite's `agent-sessions` on a real Agent Substrate that prints an

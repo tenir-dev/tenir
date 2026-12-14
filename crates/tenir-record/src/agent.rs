@@ -66,7 +66,7 @@ pub const ANSWER_LIMIT_SECONDS: u64 = 5 * 60;
 
 /// The service a team's session driver answers in gRPC's health protocol
 /// (`grpc.health.v1.Health/Check`) on its one port, and that the door asks
-/// each replica about every second (design 19.9). A replica answers
+/// each replica about every second. A replica answers
 /// `SERVING` for it only while it holds the team's lease and may act, and
 /// stops [`DRIVER_SERVE_LEAD_MS`] before it stops acting; any other answer,
 /// or none, keeps the door's questions away from it. The door's renderer and
@@ -74,8 +74,8 @@ pub const ANSWER_LIMIT_SECONDS: u64 = 5 * 60;
 pub const DRIVER_HEALTH_SERVICE: &str = "tenir.session_driver.v1.Leader";
 
 /// How long before it stops acting a replica of a team's session driver
-/// stops answering `SERVING` for [`DRIVER_HEALTH_SERVICE`], in milliseconds
-/// (design 19.9): one check interval and two timeouts of the door's health
+/// stops answering `SERVING` for [`DRIVER_HEALTH_SERVICE`], in milliseconds:
+/// one check interval and two timeouts of the door's health
 /// check, the longest the door's health checker can go on taking a replica
 /// as serving after it last worked out `SERVING`. The door can use the
 /// replica for a little longer: the time Envoy takes to tell its workers,
@@ -227,14 +227,13 @@ impl Caller {
 }
 
 /// The service account that a team's trial, scenario and `tenir call` Jobs
-/// run under, in the team's runs namespace (design section 5, "Who holds
-/// what", and 6.7): the team's scenario account. The session driver admits
-/// it on the candidate route of the team's agents and nowhere else (design
-/// 19.10), and the Jobs that call the door run as it. Its one name is here.
+/// run under, in the team's runs namespace: the team's scenario account. The session driver admits
+/// it on the candidate route of the team's agents and nowhere else,
+/// and the Jobs that call the door run as it. Its one name is here.
 pub const SCENARIO_ACCOUNT: &str = "tenir-scenario";
 
 /// The namespace of a team's runs, which holds its session driver and its
-/// scenario account (design section 5, "Names").
+/// scenario account.
 pub fn runs_namespace(team: &Name) -> String {
     format!("tenir-runs-{team}")
 }
@@ -450,7 +449,7 @@ impl SessionVersion {
 
 /// What the team's session driver reads about one agent. A field this type
 /// does not know is ignored, so that a driver one release behind the renderer
-/// still reads it (design 19.1); no file that people write holds this type.
+/// still reads it; no file that people write holds this type.
 /// The renderer writes it into the agent's ConfigMap; nothing else decides
 /// it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

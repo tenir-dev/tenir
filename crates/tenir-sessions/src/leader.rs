@@ -1,9 +1,8 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Which of a team's two session drivers acts (spec section 7: "two
-//! replicas, of which the one holding a lease answers the door"; design
-//! 19.9).
+//! Which of a team's two session drivers acts: of two replicas, the one
+//! holding a lease answers the door.
 //!
 //! The lease is a Kubernetes Lease in the team's runs namespace, taken and
 //! renewed with the keeper's writes ([`tenir_cluster::lease`]): every write
@@ -56,12 +55,12 @@
 //!   replica serves by gRPC's health check on the driver's port, stops
 //!   sending to it before it stops acting. The pod's readiness does not
 //!   follow the lease ([`Leadership::ready`]): the standby is ready too, so
-//!   that a Deployment can roll them (design 19.9). A replica is ready once
+//!   that a Deployment can roll them. A replica is ready once
 //!   a look at the lease has **answered** (it holds the lease, or another
 //!   does), and from then on, through later failures too; one that has
 //!   never read the lease with an answer (a missing Role, no way to the API
 //!   server) is never ready, so a rollout that ships such a fault stops
-//!   before the old replicas go (S39 a).
+//!   before the old replicas go.
 //! - **A stop hands the lease back.** [`Leadership::run`] stops acting at
 //!   once when asked to stop, even in the middle of a renewal, drops the
 //!   renewals it has in flight, and then gives the lease back, within
@@ -71,7 +70,7 @@
 //!   hand-back's read and write (whose conflict makes the hand-back read
 //!   again and try once more), or not at all (the hand-back's write moved
 //!   the version, and the late write meets a conflict). None of these makes
-//!   this replica act again, since it is stopped for good (S39 c).
+//!   this replica act again, since it is stopped for good.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -122,11 +121,11 @@ pub fn conflict() -> Error {
     )
 }
 
-/// How long the lease lasts and how it is kept (design 19.9).
+/// How long the lease lasts and how it is kept.
 ///
 /// The seconds below are the default lease's: 15 s, renewed every 5 s, a
 /// 5 s margin, a serving lead of [`DRIVER_SERVE_LEAD_MS`] (2 s: what the
-/// door's health check can go on believing a replica, design 19.9), a look
+/// door's health check can go on believing a replica), a look
 /// every second, and 2.5 s before a renewal with no answer has another sent
 /// beside it. With
 /// `tenir session-driver --lease-seconds`, each but the look is the same
@@ -207,8 +206,8 @@ pub enum Role {
 }
 
 /// How long this replica has seen another holder's lease unchanged, on its
-/// own monotonic clock: what it judges the lease's freshness by (design
-/// 19.9). It never reads the holder's clock.
+/// own monotonic clock: what it judges the lease's freshness by.
+/// It never reads the holder's clock.
 #[derive(Debug, Default)]
 pub struct Watch(Mutex<Option<(String, Instant)>>);
 
@@ -319,7 +318,7 @@ pub struct Leadership<L> {
     /// included.
     looks: watch::Sender<u64>,
     /// Whether a look at the lease has answered once: this replica holds it,
-    /// or another does. What makes the pod ready (design 19.9).
+    /// or another does. What makes the pod ready.
     answered_once: AtomicBool,
     /// Whether this replica may take the lease now, when it does not act:
     /// else it only looks ([`Leadership::taking_only_while`]).
@@ -338,6 +337,12 @@ struct State {
     /// Who held the lease when this replica last looked before its present
     /// term began, if another did.
     took_from: Option<String>,
+    /// When the stretch began in which no other replica is known to have
+    /// acted ([`Leadership::alone_since`]).
+    alone_since: Option<Instant>,
+    /// Whether a look since this replica last acted read the lease as
+    /// another holder's.
+    other_seen: bool,
     /// Stopped for good: it acts no more.
     stopped: bool,
     /// When the loop that keeps the lease last went round.
@@ -366,8 +371,8 @@ impl<L: Lease> Leadership<L> {
     }
 
     /// The same, for a replica that may take the lease only while `may_take`
-    /// says so (design 19.9: a replica whose port for the door cannot serve
-    /// does not lead). While it says no, and this replica does not act, each
+    /// says so (a replica whose port for the door cannot serve does not
+    /// lead). While it says no, and this replica does not act, each
     /// renewal is a look ([`Lease::look`]): it reads the lease and writes
     /// nothing, so a look that answers still makes the replica ready, and a
     /// replica that reads a free lease does not take it. A replica that
@@ -458,9 +463,14 @@ impl<L: Lease> Leadership<L> {
         match taken {
             Taken::Held => {
                 if !self.acting() {
+                    let now = Instant::now();
                     state.term += 1;
-                    state.term_since = Some(Instant::now());
+                    state.term_since = Some(now);
                     state.took_from = state.holder.clone();
+                    if state.term == 1 || state.other_seen {
+                        state.alone_since = Some(now);
+                    }
+                    state.other_seen = false;
                 }
                 state.holder = None;
                 self.until.send_replace(Some(Until {
@@ -472,6 +482,7 @@ impl<L: Lease> Leadership<L> {
             }
             Taken::ByOther { holder } => {
                 state.holder = Some(holder.clone()).filter(|h| !h.is_empty());
+                state.other_seen |= state.holder.is_some();
                 self.until.send_replace(None);
                 Role::Standby { holder }
             }
@@ -498,6 +509,22 @@ impl<L: Lease> Leadership<L> {
         self.state().took_from.clone()
     }
 
+    /// Since when no other replica is known to have acted: the start of this
+    /// replica's first term, or of the latest term it took from another
+    /// holder. A term that follows a lapse of this replica's own, with no
+    /// other holder seen in between (a renewal that came late, a lease it
+    /// gave back and took again), keeps it: what this replica keeps in
+    /// memory of its own acts still covers the stretch. `None` before it
+    /// first acted.
+    ///
+    /// What this cannot see: another replica that took the lease and gave
+    /// it back between two looks of this one (a second apart, while it does
+    /// not act), or while this one's looks failed and the other's writes
+    /// went through.
+    pub fn alone_since(&self) -> Option<Instant> {
+        self.state().alone_since
+    }
+
     /// Whether this driver holds the lease, as far as it can tell.
     pub fn acting(&self) -> bool {
         self.holds_for(Duration::ZERO)
@@ -506,8 +533,7 @@ impl<L: Lease> Leadership<L> {
     /// Whether the door may send this replica its questions: while it acts,
     /// except the last `serve_lead` of it, so that serving ends before
     /// acting does when a lease lapses. A stopped replica never serves. The
-    /// door will ask it by gRPC's health check on the driver's port (design
-    /// 19.9).
+    /// door will ask it by gRPC's health check on the driver's port.
     pub fn serving(&self) -> bool {
         !self.state().stopped && self.holds_for(self.timing.serve_lead)
     }
@@ -516,9 +542,9 @@ impl<L: Lease> Leadership<L> {
     /// the lease has answered once (this replica holds it, or another does),
     /// its loop still goes round ([`Leadership::alive`]), and it has not been
     /// stopped. The leader and the standby are ready alike, so that a
-    /// Deployment can roll them (design 19.9).
+    /// Deployment can roll them.
     ///
-    /// A look that failed or had no answer does not make it ready (S39 a):
+    /// A look that failed or had no answer does not make it ready:
     /// a replica that can never read the lease (a missing Role, no way to
     /// the API server, a wrong namespace) is never ready, so a rollout that
     /// ships such a fault stops before the Deployment takes the old
@@ -660,7 +686,7 @@ impl<L: Lease> Leadership<L> {
     ///   flight, and gives the lease back, within `renew_every`: the other
     ///   replica takes it at its next look, a second or two later, however
     ///   slow the renewals were. Why a dropped renewal cannot take the lease
-    ///   back: see the module (S39 c).
+    ///   back: see the module.
     ///
     /// `on_error` hears every renewal that failed or had no answer within
     /// `attempt`, and a hand-back that failed or did not happen.
@@ -748,7 +774,7 @@ impl<L: Lease> Leadership<L> {
     }
 }
 
-/// The driver's writes ask its lease (design 19.9): see the module.
+/// The driver's writes ask its lease: see the module.
 impl<L: Lease> tenir_substrate::control::Guard for Leadership<L> {
     fn check(&self) -> Result<(), String> {
         self.require().map_err(|e| e.to_string())
@@ -1010,7 +1036,6 @@ pub(crate) mod tests {
 
     #[test]
     fn the_lease_lasts_15_seconds_and_is_renewed_every_5() {
-        // Design 19.9 (S20).
         let t = Timing::default();
         assert_eq!(t.duration, secs(15));
         assert_eq!(t.renew_every, secs(5));
@@ -1020,10 +1045,10 @@ pub(crate) mod tests {
             "a release is taken within a second or two"
         );
         assert!(t.serve_lead > Duration::ZERO && t.serve_lead < t.margin);
-        // S41 c: the lead is the one the door's render holds its health
+        // The lead is the one the door's render holds its health
         // check to, not a number of its own.
         assert_eq!(t.serve_lead, Duration::from_millis(DRIVER_SERVE_LEAD_MS));
-        // S34: a renewal with no answer has another sent beside it before serving falls,
+        // A renewal with no answer has another sent beside it before serving falls,
         // and a 2 s renewal needs none.
         assert_eq!(t.attempt, Duration::from_millis(2500));
         assert!(t.renew_every + t.attempt < t.duration - t.margin - t.serve_lead);
@@ -1381,7 +1406,7 @@ pub(crate) mod tests {
         assert!(!a.acting());
     }
 
-    /// S12: the other replica, looking every second, takes a lease handed
+    /// The other replica, looking every second, takes a lease handed
     /// back within a second or two, not after the 15 s of a crash.
     #[tokio::test(start_paused = true)]
     async fn the_other_replica_takes_a_lease_handed_back_within_a_second_or_two() {
@@ -1426,7 +1451,7 @@ pub(crate) mod tests {
         running_b.await.unwrap();
     }
 
-    /// Design 19.9, S41 a: a replica that may not take the lease (its port
+    /// A replica that may not take the lease (its port
     /// for the door cannot serve) races another for a free lease and never
     /// holds it: it looks, writes nothing, and is ready all the same; the
     /// other takes it. A lease handed back stays free while it may not
@@ -1505,7 +1530,7 @@ pub(crate) mod tests {
         running_a.await.unwrap();
     }
 
-    /// Design 19.9: the condition only keeps a replica from taking the
+    /// The condition only keeps a replica from taking the
     /// lease. A leader for which it turns false goes on renewing and acting.
     #[tokio::test(start_paused = true)]
     async fn a_leader_that_may_no_longer_take_keeps_the_lease() {
@@ -1587,12 +1612,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// S12: a stop is seen at once, between renewals and in the middle of
+    /// A stop is seen at once, between renewals and in the middle of
     /// one that hangs: the replica stops acting in the same instant. Then
     /// the hand-back is bounded by `renew_every`, and what it could not do is
     /// reported. Between renewals and in the middle of one alike, the
     /// release is sent and hangs: a renewal in flight is dropped, not waited
-    /// for (S39 c).
+    /// for.
     #[tokio::test(start_paused = true)]
     async fn a_stop_is_seen_in_the_middle_of_a_renewal_that_hangs() {
         struct Hangs(memory::MemoryLease, AtomicHang);
@@ -1699,10 +1724,7 @@ pub(crate) mod tests {
         assert_eq!(*seen.lock().unwrap(), 2, "the next, a look a second later");
         assert!(a.alive(), "liveness does not follow the lease");
         assert!(!a.serving());
-        assert!(
-            !a.ready(),
-            "no look has answered, so the pod is not ready (S39 a)"
-        );
+        assert!(!a.ready(), "no look has answered, so the pod is not ready");
         stop.send(()).unwrap();
         running.await.unwrap();
         assert_eq!(
@@ -1712,7 +1734,7 @@ pub(crate) mod tests {
         );
     }
 
-    // ---- S34: one failed renewal does not stop the leader ----
+    // ---- One failed renewal does not stop the leader ----
 
     /// What one renewal of a [`Scripted`] lease does.
     #[derive(Debug, Clone, Copy)]
@@ -1724,10 +1746,10 @@ pub(crate) mod tests {
         Slow(Duration),
         /// Reads at once, and its write lands this long after: a renewal
         /// whose write is slow at the API server, and meets a conflict when
-        /// another write lands between (S36, S37).
+        /// another write lands between.
         SlowWrite(Duration),
         /// Meets a conflict on this replica's own lease: an earlier write of
-        /// its own lands between its read and its write (S36).
+        /// its own lands between its read and its write.
         Conflict,
     }
 
@@ -1863,7 +1885,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// S34: exactly one renewal fails, the one at 5 s. It is tried again
+    /// Exactly one renewal fails, the one at 5 s. It is tried again
     /// at 6 s, and the replica neither stops acting nor stops being serving,
     /// and its term does not move.
     #[tokio::test(start_paused = true)]
@@ -1875,7 +1897,7 @@ pub(crate) mod tests {
         r.stop().await;
     }
 
-    /// S34: the same, with a renewal that hangs: given up at 7.5 s, after
+    /// The same, with a renewal that hangs: given up at 7.5 s, after
     /// 2.5 s, and tried again at once.
     #[tokio::test(start_paused = true)]
     async fn one_renewal_that_times_out_does_not_stop_the_leader() {
@@ -1886,7 +1908,7 @@ pub(crate) mod tests {
         r.stop().await;
     }
 
-    /// S34: every renewal takes 2 s and answers. They are timed from when
+    /// Every renewal takes 2 s and answers. They are timed from when
     /// each was sent, so the replica keeps serving and acting, for a minute.
     #[tokio::test(start_paused = true)]
     async fn renewals_that_take_2_seconds_every_time_drop_nothing() {
@@ -1897,7 +1919,7 @@ pub(crate) mod tests {
         r.stop().await;
     }
 
-    /// S34, at the times [`Timing`] states: renewals at 0, 5 and 10 s
+    /// Run at the times [`Timing`] states: renewals at 0, 5 and 10 s
     /// answer, so `S` is 10; from 15 s each fails at once, tried again
     /// every second. Serving falls at `S + 8` = 18 s, after the tries
     /// at 15, 16 and 17 failed; acting at `S + 10` = 20 s, after the tries
@@ -1928,7 +1950,7 @@ pub(crate) mod tests {
         r.stop().await;
     }
 
-    /// S34, at the times [`Timing`] states: from 15 s every renewal hangs,
+    /// Run at the times [`Timing`] states: from 15 s every renewal hangs,
     /// and is given up after 2.5 s: at 17.5 and at 20 s. Serving falls at
     /// 18 s, after one given up; acting at 20 s, as the second is.
     #[tokio::test(start_paused = true)]
@@ -1950,7 +1972,7 @@ pub(crate) mod tests {
         r.stop().await;
     }
 
-    // ---- S35 b: a suspend of the node ----
+    // ---- A suspend of the node ----
 
     /// A wall clock that runs with tokio's and that the test can move
     /// ahead (or back) of it, as a suspend of the node does.
@@ -1975,7 +1997,7 @@ pub(crate) mod tests {
         (jump, read)
     }
 
-    /// S35 b: the monotonic clock does not count a suspend of the node. A
+    /// The monotonic clock does not count a suspend of the node. A
     /// wall clock that moved ahead of it by more than the margin since the
     /// last good renewal makes the replica treat its lease as lapsed until
     /// its next renewal answers. Up to the margin, or a wall clock set back,
@@ -2024,7 +2046,7 @@ pub(crate) mod tests {
         assert_eq!(a.term(), 2);
     }
 
-    /// S35 b, through the loop: it looks at the clocks every second between
+    /// Through the loop: it looks at the clocks every second between
     /// renewals, and renews as soon as it finds its node was suspended,
     /// rather than at its next renewal's time.
     #[tokio::test(start_paused = true)]
@@ -2062,9 +2084,9 @@ pub(crate) mod tests {
         running.await.unwrap();
     }
 
-    // ---- S36: a conflict on the leader's own renewal ----
+    // ---- A conflict on the leader's own renewal ----
 
-    /// S36: the renewal at 5 s meets a conflict on this replica's own lease
+    /// The renewal at 5 s meets a conflict on this replica's own lease
     /// (an earlier write of its own lands between its read and its write).
     /// That is an error like a 500: it is reported, tried again at 6 s, and
     /// the replica neither stops acting nor stops serving, and its term does
@@ -2080,7 +2102,7 @@ pub(crate) mod tests {
         r.stop().await;
     }
 
-    /// S36 and S37, the second review's case: the renewal sent at 5 s has
+    /// The renewal sent at 5 s has
     /// its write still in the API server at 7.5 s, when another is sent
     /// beside it. That one reads the lease before the first one's write
     /// lands, at 7.6 s, so its own write, at 7.7 s, meets a conflict. The
@@ -2102,7 +2124,7 @@ pub(crate) mod tests {
         r.stop().await;
     }
 
-    /// S36 on the Kubernetes Lease: a conflict (409) on the write of a lease
+    /// On the Kubernetes Lease: a conflict (409) on the write of a lease
     /// read as this replica's own, or of a lease it was creating, is an
     /// error, not another holder. Only a lease read as another's and fresh
     /// is [`Taken::ByOther`]. The keeper's own take, which reads a conflict
@@ -2215,7 +2237,7 @@ pub(crate) mod tests {
         Writer::from_client(kube::Client::try_from(config).unwrap(), scope)
     }
 
-    // ---- S37 a: a slow API server ----
+    // ---- A slow API server ----
 
     /// Every renewal reads at once and its write lands `l` seconds later,
     /// for a minute. While `l` is under 5 s, the replica acts at every
@@ -2257,39 +2279,39 @@ pub(crate) mod tests {
         r.stop().await;
     }
 
-    /// S37 a: renewals of 2.6 s, which the first form of the loop gave up
+    /// Renewals of 2.6 s, which the first form of the loop gave up
     /// every time, so that the replica never acted again: nothing falls.
     #[tokio::test(start_paused = true)]
     async fn renewals_that_take_2_6_seconds_every_time_drop_nothing() {
         renewals_that_each_take(2.6).await;
     }
 
-    /// S37 a: up to 3 s, nothing falls.
+    /// Up to 3 s, nothing falls.
     #[tokio::test(start_paused = true)]
     async fn renewals_that_take_2_9_seconds_every_time_drop_nothing() {
         renewals_that_each_take(2.9).await;
     }
 
-    /// S37 a: above 3 s, serving falls for `l - 3` s of every 5, and acting
+    /// Above 3 s, serving falls for `l - 3` s of every 5, and acting
     /// does not.
     #[tokio::test(start_paused = true)]
     async fn renewals_that_take_3_5_seconds_every_time_stop_serving_for_half_a_second() {
         renewals_that_each_take(3.5).await;
     }
 
-    /// S37 a: renewals of 4 s, every time, for a minute: acting never falls.
+    /// Renewals of 4 s, every time, for a minute: acting never falls.
     #[tokio::test(start_paused = true)]
     async fn renewals_that_take_4_seconds_every_time_stop_serving_for_a_second_and_act_on() {
         renewals_that_each_take(4.0).await;
     }
 
-    /// S37 a: just under 5 s, acting still holds.
+    /// Just under 5 s, acting still holds.
     #[tokio::test(start_paused = true)]
     async fn renewals_that_take_4_9_seconds_every_time_still_act() {
         renewals_that_each_take(4.9).await;
     }
 
-    /// S37 a: above 5 s, acting falls too, and each time it comes back the
+    /// Above 5 s, acting falls too, and each time it comes back the
     /// term moves. Serving never outlasts acting.
     #[tokio::test(start_paused = true)]
     async fn renewals_that_take_5_5_seconds_stop_acting_and_move_the_term() {
@@ -2309,7 +2331,7 @@ pub(crate) mod tests {
         r.stop().await;
     }
 
-    /// S37 a: a renewal's answer gives acting until 10 s after it was sent,
+    /// A renewal's answer gives acting until 10 s after it was sent,
     /// so from 10 s on none gives any, and the replica never acts.
     #[tokio::test(start_paused = true)]
     async fn renewals_that_take_10_seconds_or_more_never_act() {
@@ -2327,7 +2349,7 @@ pub(crate) mod tests {
         r.stop().await;
     }
 
-    /// S39 c: a stop while a renewal is in flight drops it and hands the
+    /// A stop while a renewal is in flight drops it and hands the
     /// lease back at once. Writes: the first take (1) and the hand-back (2);
     /// the renewal sent at 5 s, whose write would land at 7 s, is dropped
     /// with its write unsent.
@@ -2356,7 +2378,7 @@ pub(crate) mod tests {
     /// A lease whose takes run on a task of their own, as a request does at
     /// the API server: dropping the take does not stop its write, which
     /// lands `write_after` after its read, as a write already sent to a real
-    /// API server may (S39 c). The first take answers at once.
+    /// API server may. The first take answers at once.
     struct Detached {
         store: Memory,
         holder: String,
@@ -2391,7 +2413,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// S39 c: a stop during a slow renewal leaves the lease free within a
+    /// A stop during a slow renewal leaves the lease free within a
     /// second or two, however slow the renewal is, and the renewal's write,
     /// which still lands after the hand-back, meets a conflict: the other
     /// replica, which took the lease meanwhile, keeps it.
@@ -2474,7 +2496,7 @@ pub(crate) mod tests {
         running_b.await.unwrap();
     }
 
-    /// S39 a: a replica whose every look fails, at once or by hanging, is
+    /// A replica whose every look fails, at once or by hanging, is
     /// never ready, and is alive: a rollout with a missing Role stops before
     /// the old replicas go.
     #[tokio::test(start_paused = true)]
@@ -2494,7 +2516,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// S39 a: a replica is ready from its first look that answered, not
+    /// A replica is ready from its first look that answered, not
     /// before, and from then on through every later failure, the API
     /// server's outage included, until it stops. Here the first two looks
     /// fail, the third (at 2 s) answers, and from 20 s on every look fails.
@@ -2531,7 +2553,7 @@ pub(crate) mod tests {
         assert!(!leadership.ready(), "stopped");
     }
 
-    /// S39 a: a look that finds the lease another's answered too: the
+    /// A look that finds the lease another's answered too: the
     /// standby is ready.
     #[tokio::test(start_paused = true)]
     async fn a_standby_whose_look_found_another_holder_is_ready() {
@@ -2557,9 +2579,9 @@ pub(crate) mod tests {
         running.await.unwrap();
     }
 
-    // ---- S38: serving follows the lease; the pod's readiness does not ----
+    // ---- Serving follows the lease; the pod's readiness does not ----
 
-    /// S38 (design 19.9, changed): both replicas' pods are ready once their
+    /// Both replicas' pods are ready once their
     /// loops have looked at the lease, the standby too, and stay ready
     /// while the loops go round, through a lapse of the lease as well. Only
     /// the leader serves. A stopped replica is neither.

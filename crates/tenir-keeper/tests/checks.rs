@@ -638,12 +638,12 @@ async fn drain_hook(sleeps: &[(&str, i64)]) -> CheckRecord {
 
 #[tokio::test]
 async fn a_worker_that_holds_sigterm_back_passes_the_drain_hook_check() {
-    let found = drain_hook(&[("worker", 30)]).await;
+    let found = drain_hook(&[("worker", 150)]).await;
     assert_eq!(found.result, CheckResult::Passed, "{}", found.evidence);
-    assert!(found.evidence.contains("30 s"), "{}", found.evidence);
+    assert!(found.evidence.contains("150 s"), "{}", found.evidence);
     // A longer hold is more than was asked for.
     assert_eq!(
-        drain_hook(&[("worker", 45)]).await.result,
+        drain_hook(&[("worker", 180)]).await.result,
         CheckResult::Passed
     );
 }
@@ -660,13 +660,13 @@ async fn a_worker_with_no_hook_or_a_short_one_fails_the_drain_hook_check() {
     let short = drain_hook(&[("worker", 10)]).await;
     assert_eq!(short.result, CheckResult::Failed);
     assert!(
-        short.evidence.contains("10 s") && short.evidence.contains("30 s are asked for"),
+        short.evidence.contains("10 s") && short.evidence.contains("150 s are asked for"),
         "{}",
         short.evidence
     );
     // Another container's hook is not the worker's.
     assert_eq!(
-        drain_hook(&[("sidecar", 30)]).await.result,
+        drain_hook(&[("sidecar", 150)]).await.result,
         CheckResult::Failed
     );
 }

@@ -47,7 +47,7 @@ pub(crate) fn control_config(uri: &str) -> Config {
 /// A driver of team `growth` that holds the lease.
 pub(crate) async fn rig() -> Rig {
     // The tests stand in for the router with `resume_actor`, which needs a
-    // worker with room (C10).
+    // worker with room.
     rig_on(|fake| fake.add_worker("w1", tenir_substrate::control::ate::WorkerState::Active)).await
 }
 
@@ -599,6 +599,12 @@ async fn a_crashed_session_is_reverted_to_suspended() {
         .unwrap();
     let name = opened.actor.name().to_owned();
     r.control.resume_actor(TEAM, &name).await.unwrap();
+    // Saved once, so that there is a durable snapshot to go back to.
+    r.control
+        .suspend_actor(TEAM, &name, Durability::Synchronous)
+        .await
+        .unwrap();
+    r.control.resume_actor(TEAM, &name).await.unwrap();
     r.fake.set_state(TEAM, &name, ate::ActorState::Crashed);
     let reverted = r
         .driver
@@ -917,7 +923,7 @@ async fn a_template_substrate_refuses_costs_that_version_alone() {
     );
 }
 
-// ---- versions the driver cannot use (design 19.1) ----
+// ---- versions the driver cannot use ----
 
 /// `notes`'s text with `change` made to the JSON of its second template.
 fn with_second_template(f: &AgentFile, change: impl FnOnce(&mut serde_json::Value)) -> DriverFile {
@@ -1387,7 +1393,7 @@ async fn a_template_that_disagrees_with_its_version_s_settings_is_served_with_a_
     assert!(done.iter().all(|t| t.warnings.is_empty()), "{done:?}");
 }
 
-/// S21 b: the warning fires for every field that the template and its
+/// The warning fires for every field that the template and its
 /// version's entry both hold: the ready path and the CPU and memory limits
 /// too, not only the image and the kept directories.
 #[tokio::test]
@@ -1413,7 +1419,7 @@ async fn a_template_whose_limits_or_ready_path_disagree_with_its_settings_is_war
     assert_eq!(done[0].made, Ok(Made::Created));
 }
 
-/// S21 d: a template Substrate refused is not sent again on every pass:
+/// A template Substrate refused is not sent again on every pass:
 /// the same verdict, with no create, until its wait has passed; then it is
 /// asked again. Another content is asked at once. In real time, with a
 /// first wait of 300 ms.
@@ -1709,7 +1715,7 @@ async fn opens_that_race_for_the_last_places_under_sessions_max_make_only_those(
     assert_eq!(standby.sessions(&agent.agent).await.unwrap().len(), 3);
 }
 
-/// S46 a: with the count known and full, a new session is refused after the
+/// With the count known and full, a new session is refused after the
 /// one `GetActor` that finds no actor, by [`Driver::find_session`] and by
 /// [`Driver::open_session`] alike, and neither takes the agent's lock: the
 /// test holds it. A session whose actor is there but not whole is no new
@@ -1776,7 +1782,7 @@ async fn a_full_agent_refuses_a_new_session_before_its_lock_and_still_mends_a_ha
     assert_eq!(r.fake.count("CreateActor"), 0);
 }
 
-/// S46 a: a counted delete under way stops the early check. The agent is
+/// A counted delete under way stops the early check. The agent is
 /// full; a delete of one of its sessions holds the agent's lock, its
 /// `DeleteActor` in flight; an open of a new name made meanwhile is not
 /// refused from the full count in memory: it waits for the lock, and is made
@@ -1824,7 +1830,7 @@ async fn a_new_session_asked_for_during_a_delete_is_made_once_the_delete_ends() 
     );
 }
 
-/// S46 a: a count of an earlier term refuses nothing early. The agent is
+/// A count of an earlier term refuses nothing early. The agent is
 /// full in one term; the lease goes to the other replica, which deletes the
 /// session, and comes back: in its new term this replica reads the count
 /// again, under the lock, and makes the new session.

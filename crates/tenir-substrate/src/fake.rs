@@ -6,56 +6,53 @@
 //! tests of this crate's client and of the crates that use it, behind the
 //! feature `fake`.
 //!
-//! **A test against this stand-in proves the driver's own logic only. Where
-//! the stand-in and the cluster checks disagree, the stand-in is wrong.** It
-//! follows what Agent Substrate v1.0.1 was seen to do on 2026-12-06
-//! (`docs/aegis/work/2026-12-05-agent-services/20-cluster-checks.md`, C1 to
-//! C12, in the private repo; the traces are under `docs-material/cluster-checks/`).
-//! Where the checks are silent it follows what `ateapi.proto` says, and where
-//! neither says, the case is refused loudly (`UNIMPLEMENTED`) or left out.
+//! **A test against this stand-in proves the driver's own logic only. Where the
+//! stand-in and a real cluster disagree, the stand-in is wrong.** It follows
+//! what Agent Substrate v1.0.1 was seen to do on a real cluster on 2026-12-06,
+//! in CI's `agent-checks` runs (run 47609452757 for most rows). Where those
+//! runs are silent it follows what `ateapi.proto` says, and where neither says,
+//! the case is refused loudly (`UNIMPLEMENTED`) or left out.
 //!
-//! Trace references read `13/checks-a/c05.log:128`: run 13
-//! (`run-13-47609452757-b06de7b`, the run of record for C1 and C4 to C12), the
-//! group's folder, the file and the line. `17` is run 17 (C6b). Each row names
-//! what it follows. **What was not seen on a cluster is marked**: SEEN (a trace
-//! shows it), PROTO (what a comment of the proto says, not seen) or ASSUMED (a
-//! choice made here, neither seen nor in the proto). A test must not match the
-//! text of a message marked ASSUMED, nor depend on a code marked ASSUMED.
+//! Each row names what it follows. **What was not seen on a cluster is
+//! marked**: SEEN (a run on a cluster showed it), PROTO (what a comment of the
+//! proto says, not seen) or ASSUMED (a choice made here, neither seen nor in
+//! the proto). A test must not match the text of a message marked ASSUMED, nor
+//! depend on a code marked ASSUMED.
 //!
 //! | Behaviour | Follows | Marked |
 //! | --- | --- | --- |
-//! | A template needs a digest-pinned image, limits, and mounts that name declared volumes | the proto's rules (C1 refused nothing of the kind) | PROTO; ASSUMED: the `INVALID_ARGUMENT` code and every message |
-//! | A new actor is `SUSPENDED` and has no worker | C5 (`13/checks-a/c05.log:7-9`: `kate create actor big` lists `ACTOR_STATE_SUSPENDED`, worker `<none>`, version 1) | SEEN for the state and the missing worker. PROTO: it has no snapshot (the proto: a suspend writes the first). C11 timed `CreateActor` (`c11.log:9-17`, 31 to 125 ms, rc 0) and shows no rows |
-//! | A suspend of an actor with no durable directory (at `VOLUMES` fidelity) fails `INTERNAL` with C1's text and leaves the actor `CRASHED` | C1 (`13/checks-a/c01.log:338`, the trace cuts the text short; the note completes it) | SEEN for a synchronous suspend. C10 saw an asynchronous suspend of such an actor return in 46 ms and the actor end `CRASHED` (`13/checks-b/c10.log:61,65`): the end state, not the call's own result. ASSUMED: the asynchronous call's answer (the same as the synchronous one), and the crash message |
-//! | An actor is pointed at another template only while `SUSPENDED`, with the same volumes and mounts; the refusals are `FAILED_PRECONDITION` with C8's texts, the running one ending `(got: ACTOR_STATE_RUNNING)` | C8 (`13/checks-a/c08.log:33,81,86`) | SEEN |
+//! | A template needs a digest-pinned image, limits, and mounts that name declared volumes | the proto's rules (a cluster refused nothing of the kind) | PROTO; ASSUMED: the `INVALID_ARGUMENT` code and every message |
+//! | A new actor is `SUSPENDED` and has no worker | a cluster run (`kate create actor big` lists `ACTOR_STATE_SUSPENDED`, worker `<none>`, version 1) | SEEN for the state and the missing worker. PROTO: it has no snapshot (the proto: a suspend writes the first). A timed run of `CreateActor` took 31 to 125 ms, rc 0, and shows no rows |
+//! | A suspend of an actor with no durable directory (at `VOLUMES` fidelity) fails `INTERNAL` with the text a cluster gave and leaves the actor `CRASHED` | a cluster run (the trace cuts the text short; the stand-in completes it) | SEEN for a synchronous suspend. Another run saw an asynchronous suspend of such an actor return in 46 ms and the actor end `CRASHED`: the end state, not the call's own result. ASSUMED: the asynchronous call's answer (the same as the synchronous one), and the crash message |
+//! | An actor is pointed at another template only while `SUSPENDED`, with the same volumes and mounts; the refusals are `FAILED_PRECONDITION` with the texts a cluster gave, the running one ending `(got: ACTOR_STATE_RUNNING)` | a cluster run | SEEN |
 //! | Updates carry the uid and version they read; a stale one is refused | the proto (`UpdateActorRequest`: uid and version are required preconditions) | PROTO; ASSUMED: the code `ABORTED` and the text |
-//! | A synchronous suspend returns the actor with its snapshot `COMPLETED`, and the older snapshots are gone: after generation 2 only generation 2 was listed | C5 (`13/checks-a/c05.log:21-52`) | SEEN |
-//! | An asynchronous suspend returns with its snapshot `PENDING`, beside the older durable snapshot; it is durable only when the test calls [`Fake::finish_upload`], and then both are listed, oldest first, both `COMPLETED` | C5 (`c05.log:68` the call returned in 0.578 s; `:69-127` generation 2 `COMPLETED`, generation 3 `PENDING`; `:128` both `COMPLETED` after 304 s) | SEEN. PROTO, not seen: the pending snapshot is node-local (`Snapshot.locality`, `durable_snapshot`; `c05.log:69-127` show generation and state only). ASSUMED: a newer pending snapshot supersedes an older pending one; several asynchronous suspends in a row keep every durable snapshot until a synchronous one, up to 16 (`ActorStatus.snapshots` holds at most 16, `ateapi.proto` `maxItems=16`; the 17th asynchronous suspend is refused loudly, because what Substrate does then was not seen); a failed upload ([`Fake::fail_upload`]) drops the pending snapshot (the proto has no failed state) |
+//! | A synchronous suspend returns the actor with its snapshot `COMPLETED`, and the older snapshots are gone: after generation 2 only generation 2 was listed | a cluster run | SEEN |
+//! | An asynchronous suspend returns with its snapshot `PENDING`, beside the older durable snapshot; it is durable only when the test calls [`Fake::finish_upload`], and then both are listed, oldest first, both `COMPLETED` | a cluster run (the call returned in 0.578 s; generation 2 `COMPLETED`, generation 3 `PENDING`; both `COMPLETED` after 304 s) | SEEN. PROTO, not seen: the pending snapshot is node-local (`Snapshot.locality`, `durable_snapshot`; the trace shows generation and state only). ASSUMED: a newer pending snapshot supersedes an older pending one; several asynchronous suspends in a row keep every durable snapshot until a synchronous one, up to 16 (`ActorStatus.snapshots` holds at most 16, `ateapi.proto` `maxItems=16`; the 17th asynchronous suspend is refused loudly, because what Substrate does then was not seen); a failed upload ([`Fake::fail_upload`]) drops the pending snapshot (the proto has no failed state) |
 //! | A suspend of a `SUSPENDED` actor returns it as it is | the proto | PROTO. The session driver does not rely on it: it reads a session first and asks no suspend of a suspended one |
-//! | An actor's status lists its snapshots (generation, fidelity, `locality`, state, URI) and `last_assigned_generation`, which never goes down | C5 (`c05.log:21-52` shows the fields), the proto (`ActorStatus`, even during a revert) | SEEN for the fields; PROTO for the rest. The proto has **no time on a snapshot**; [`Fake::last_save`] gives the capture time of the last durable snapshot, for a test to compare with |
-//! | A resume through the router goes to an `ACTIVE` worker with room and restores the files of the latest snapshot, a node-local one included; with `ResumeActor`, `resumed: false` for a running actor | C6 (the router, `13/checks-c/c06.log`), C9 (`13/checks-a/c09.log:15-19`: `ResumeActor` and a synchronous `SuspendActor` answered ok), the proto | SEEN; PROTO: a resume uses the node-local snapshot while it exists |
-//! | A worker's limits are its capacity; the allocation is the sum of its actors' limits; an empty worker has no `allocated` at all; a worker's name is a UUID equal to its pod's UID, distinct from the pod's name; its `metadata.uid` is a third value, distinct from both | C10 (`13/checks-b/c10-workers-empty.json`, `-full.json`: for all three workers `metadata.name` = `workerPodUid`, `metadata.uid` and `workerPod` differ from it), C4 (`c04-e1-after.yaml:50-57`) | SEEN. A test names a worker by its pod's name ([`Fake::add_worker`]); the API shows the UUID |
-//! | A worker's actor count bounds placement too | the proto (`WorkerResources.actors`; C10 filled the CPU and memory only) | PROTO |
-//! | Which worker an actor lands on: C11 saw five sessions started one after another go to two workers in an order that is not first-fit, while the first had room for all | C11 (`13/checks-a/c11.log:29-33`) | SEEN that it is not first-fit; the rule was not seen. The stand-in's choice, the first `ACTIVE` worker with room, is **there to be deterministic**: no test may depend on it. A test that needs a worker says so with [`Fake::place_on`] |
-//! | `ResumeActor` with no room answers `UNAVAILABLE` | the router's 503 text (`13/checks-b/c10.log:29`) | ASSUMED: the call's code (the call was not seen without room) |
-//! | The router ([`Fake::request`]): a suspended actor is resumed and answered; no room: `503 … no worker has room for the actor` | C10 (`c10.log:29,55-57`) | SEEN. Not modelled: the 5 s hold, the 9 s `still resuming` and a parked request that is served when room appears |
-//! | A process that exits leaves the actor `RUNNING`, and a request gets `503 … reset reason: connection termination` ([`Fake::kill_process`]) | C4 (`13/checks-b/c04.log:27,33`) | SEEN. **That text alone does not prove a dead process**: a request cut by a suspend got the same text (C5, `13/checks-a/c05.log:140`, a 20 s request in flight when the suspend arrived), so a driver must not take it as a dead process without the actor's state. The stand-in returns it only for `kill_process`; C6 never answered a request with it |
-//! | A memory kill ([`Fake::crash_out_of_memory`]) and a killed sandbox ([`Fake::kill_sandbox`]) make the actor `CRASHED`, with the crash message and time, from the moment the test calls them, or, after [`Fake::report_crashes_after`], once the stand-in's clock has moved on by the time set (C4 read it 2.9 s after the trigger, polling every 2 to 3 s, `13/checks-b/c04.log:122-123`); a request gets `503 … AssignWorker prerequisite not met … (got: ACTOR_STATE_CRASHED, want ACTOR_STATE_SUSPENDED)` | C4 (`13/checks-b/c04-m1-after.yaml:15`, `c04-k1-after.yaml`, `c04.log:122-124`) | SEEN. The memory kill is seen only on a kernel with memory-pressure counters (PSI); on one without, the worker cannot tell (`20-cluster-checks.md`, C4) |
-//! | A revert of a `RUNNING` (dead process or not) or `CRASHED` actor ends `SUSPENDED` at the last durable snapshot: kept files as of the last durable save, later writes lost | C4 (`13/checks-b/c04.log:105,203`, all three cases), C7 (live running actor) | SEEN. PROTO, not seen: "the crash cleared" and "the last durable one" (C4 never had a pending snapshot and never read the actor back after its reverts). ASSUMED: a revert of a `CRASHED` actor with no durable snapshot gives an empty `SUSPENDED` actor |
-//! | A revert of a `SUSPENDED` actor succeeds only while a snapshot of it has a `locality` (what the proto calls node-local: a reading of ours) and goes back to the last durable one; with none it is `FAILED_PRECONDITION`, "nothing to revert". A revert, a detach ([`Fake::detach`]) or a later checkpoint clears the older copies' `locality`; a detach also makes the latest local snapshot durable (a pending one becomes `COMPLETED`) | the proto (`RevertActor`, `Snapshot.locality`; `ActorSnapshotState.latest_local`, `upload_due_time`); C5 saw the `locality` of a `SUSPENDED` actor's `COMPLETED` snapshot (`13/checks-a/c05.log:32`) | PROTO; ASSUMED: the code, and that a suspend leaves the snapshot node-local until a revert, a detach or a later checkpoint. No check detached or reverted a suspended actor |
+//! | An actor's status lists its snapshots (generation, fidelity, `locality`, state, URI) and `last_assigned_generation`, which never goes down | a cluster run (it shows the fields), the proto (`ActorStatus`, even during a revert) | SEEN for the fields; PROTO for the rest. The proto has **no time on a snapshot**; [`Fake::last_save`] gives the capture time of the last durable snapshot, for a test to compare with |
+//! | A resume through the router goes to an `ACTIVE` worker with room and restores the files of the latest snapshot, a node-local one included; with `ResumeActor`, `resumed: false` for a running actor | cluster runs (through the router; `ResumeActor` and a synchronous `SuspendActor` answered ok), the proto | SEEN; PROTO: a resume uses the node-local snapshot while it exists |
+//! | A worker's limits are its capacity; the allocation is the sum of its actors' limits; an empty worker has no `allocated` at all; a worker's name is a UUID equal to its pod's UID, distinct from the pod's name; its `metadata.uid` is a third value, distinct from both | cluster runs (the workers read empty and full: for all three `metadata.name` = `workerPodUid`, `metadata.uid` and `workerPod` differ from it) | SEEN. A test names a worker by its pod's name ([`Fake::add_worker`]); the API shows the UUID |
+//! | A worker's actor count bounds placement too | the proto (`WorkerResources.actors`; the cluster run filled the CPU and memory only) | PROTO |
+//! | Which worker an actor lands on: a cluster run saw five sessions started one after another go to two workers in an order that is not first-fit, while the first had room for all | a cluster run | SEEN that it is not first-fit; the rule was not seen. The stand-in's choice, the first `ACTIVE` worker with room, is **there to be deterministic**: no test may depend on it. A test that needs a worker says so with [`Fake::place_on`] |
+//! | `ResumeActor` with no room answers `UNAVAILABLE` | the router's 503 text, seen on a cluster | ASSUMED: the call's code (the call was not seen without room) |
+//! | The router ([`Fake::request`]): a suspended actor is resumed and answered; no room: `503 … no worker has room for the actor` | a cluster run | SEEN. Not modelled: the 5 s hold, the 9 s `still resuming` and a parked request that is served when room appears |
+//! | A process that exits leaves the actor `RUNNING`, and a request gets `503 … reset reason: connection termination` ([`Fake::kill_process`]) | a cluster run | SEEN. **That text alone does not prove a dead process**: a request cut by a suspend got the same text (a 20 s request in flight when the suspend arrived, on a cluster), so a driver must not take it as a dead process without the actor's state. The stand-in returns it only for `kill_process`; the runs of a worker's end never answered a request with it |
+//! | A memory kill ([`Fake::crash_out_of_memory`]) and a killed sandbox ([`Fake::kill_sandbox`]) make the actor `CRASHED`, with the crash message and time, from the moment the test calls them, or, after [`Fake::report_crashes_after`], once the stand-in's clock has moved on by the time set (a cluster run read it 2.9 s after the trigger, polling every 2 to 3 s); a request gets `503 … AssignWorker prerequisite not met … (got: ACTOR_STATE_CRASHED, want ACTOR_STATE_SUSPENDED)` | a cluster run | SEEN. The memory kill is seen only on a kernel with memory-pressure counters (PSI); on one without, the worker cannot tell |
+//! | A revert of a `RUNNING` (dead process or not) or `CRASHED` actor ends `SUSPENDED` at the last durable snapshot: kept files as of the last durable save, later writes lost | cluster runs (all three cases, and a live running actor) | SEEN. PROTO, not seen: "the crash cleared" and "the last durable one" (those runs never had a pending snapshot and never read the actor back after their reverts). ASSUMED: a revert of a `CRASHED` actor with no durable snapshot gives an empty `SUSPENDED` actor |
+//! | A revert of a `SUSPENDED` actor succeeds only while a snapshot of it has a `locality` (what the proto calls node-local: a reading of ours) and goes back to the last durable one; with none it is `FAILED_PRECONDITION`, "nothing to revert". A revert, a detach ([`Fake::detach`]) or a later checkpoint clears the older copies' `locality`; a detach also makes the latest local snapshot durable (a pending one becomes `COMPLETED`) | the proto (`RevertActor`, `Snapshot.locality`; `ActorSnapshotState.latest_local`, `upload_due_time`); a cluster run saw the `locality` of a `SUSPENDED` actor's `COMPLETED` snapshot | PROTO; ASSUMED: the code, and that a suspend leaves the snapshot node-local until a revert, a detach or a later checkpoint. No run detached or reverted a suspended actor |
 //! | A revert of a `SUSPENDING` (or `RESUMING`, `REVERTING`, `DELETING`) actor is `FAILED_PRECONDITION` | the proto: a revert accepts crashed and running actors and suspended ones with a node-local snapshot | PROTO; ASSUMED: the code and the text |
 //! | A suspend or a resume of a `SUSPENDING` (or `RESUMING`, `REVERTING`, `DELETING`) actor answers `UNIMPLEMENTED` | nothing: no trace and no proto line says what they answer | refused loudly, and counted ([`Fake::refusals`]) |
-//! | A suspend of a `CRASHED` actor, and `ResumeActor` of one (with the router's text), are `FAILED_PRECONDITION` | the router's text for a crashed actor (`13/checks-b/c04.log:124`) | ASSUMED: both codes; the suspend's text |
-//! | A resume that fails ([`Fake::fail_next_resume`]) leaves the actor `CRASHED`, with no worker; a revert of a `CRASHED` actor recovers it | C1, the control image (`13/checks-a/c01.log:253-264`: 31.7 s, ten 503s, `CRASHED`, version 3); the revert is C4's (`13/checks-b/c04.log:105,203`), C1 reverted nothing | SEEN for the end state; the crash message and the 503's text were not read (empty here). Through `ResumeActor` the answer was not seen: the call is refused loudly (`UNIMPLEMENTED`, counted) **before anything changes**, and the failure stays armed for the router |
-//! | A worker has a state (`ACTIVE`, `DRAINING`, `UNAVAILABLE`); [`Fake::drain_worker`] shows `DRAINING` at once, before any `SIGTERM` | C6b, the runs with the hook (`17/checks-c/c06b.log:104-105,115` and `:125-126,136`: `DRAINING` seen 0.27 to 0.31 s after the pod terminates, the worker's `SIGTERM` 20 s later); C6 (`13/checks-c/c06.log:32,34`: `DRAINING` 0.3 s after the pod's deletion). Without the hook the signal came within the same second (`c06b.log:44,54`) | SEEN |
-//! | Placement skips a worker that is not `ACTIVE` | the proto (`WorkerState`: `DRAINING` is "Pod terminating. Not schedulable."; `UNAVAILABLE` "Not schedulable") | PROTO. No trace shows it: in C6 and C6b the request that resumed elsewhere came after the old pod was gone |
+//! | A suspend of a `CRASHED` actor, and `ResumeActor` of one (with the router's text), are `FAILED_PRECONDITION` | the router's text for a crashed actor, seen on a cluster | ASSUMED: both codes; the suspend's text |
+//! | A resume that fails ([`Fake::fail_next_resume`]) leaves the actor `CRASHED`, with no worker; a revert of a `CRASHED` actor recovers it | a cluster run of a control image (31.7 s, ten 503s, `CRASHED`, version 3); the revert is another run's, as that one reverted nothing | SEEN for the end state; the crash message and the 503's text were not read (empty here). Through `ResumeActor` the answer was not seen: the call is refused loudly (`UNIMPLEMENTED`, counted) **before anything changes**, and the failure stays armed for the router |
+//! | A worker has a state (`ACTIVE`, `DRAINING`, `UNAVAILABLE`); [`Fake::drain_worker`] shows `DRAINING` at once, before any `SIGTERM` | cluster runs with the drain hook (`DRAINING` seen 0.27 to 0.31 s after the pod terminates, the worker's `SIGTERM` 20 s later) and without it (`DRAINING` 0.3 s after the pod's deletion). Without the hook the signal came within the same second | SEEN |
+//! | Placement skips a worker that is not `ACTIVE` | the proto (`WorkerState`: `DRAINING` is "Pod terminating. Not schedulable."; `UNAVAILABLE` "Not schedulable") | PROTO. No trace shows it: in the runs of a worker's end, the request that resumed elsewhere came after the old pod was gone |
 //! | A request to a running actor on a `DRAINING` worker is answered 200, and [`Fake::drain_worker`] leaves its actors alone | nothing: no trace has a request in that window | ASSUMED |
-//! | After [`Fake::sigterm_worker`] a process that does not ignore `SIGTERM` is dead, and the actor reads `RUNNING` until its synchronous suspend fails `UNAVAILABLE` (atelet's text); the actor is then `SUSPENDING` and a request gets `(got: ACTOR_STATE_SUSPENDING, want ACTOR_STATE_SUSPENDED)`; it is `CRASHED` only when the test removes the worker (the old pod is gone, six seconds and more later); one that ignores `SIGTERM` ([`Fake::ignore_sigterm`]), or one suspended before the signal (the `preStop` hook), is suspended and resumes elsewhere with every file | C6 (`13/checks-c/c06.log:28-30` the `SUSPENDING` reads; `:34` the plain image's failed suspend; `:45-111` the other images: the `log` and `wrapped` ones suspended, `:57,103`, the `exit` one failed like the plain one, `:80`), C6b (`17/checks-c/c06b.log:43,54,57` the run without the hook, the old pod gone +11.7 s; `:99-139` the runs with the `preStop` hook, suspended before the signal) | SEEN. Not seen: what a request gets between the signal and the failed suspend (the stand-in refuses it loudly); the crash message when the old pod goes (ASSUMED: the worker-gone text); that an asynchronous suspend fails the same (ASSUMED) |
-//! | A worker removed without warning ([`Fake::remove_worker`]) crashes its actors at once: `worker pod went away while hosting the actor`; a revert and a request resume them on another worker with the last durable files | C6, killed (`13/checks-c/c06.log:121-139`) | SEEN |
+//! | After [`Fake::sigterm_worker`] a process that does not ignore `SIGTERM` is dead, and the actor reads `RUNNING` until its synchronous suspend fails `UNAVAILABLE` (atelet's text); the actor is then `SUSPENDING` and a request gets `(got: ACTOR_STATE_SUSPENDING, want ACTOR_STATE_SUSPENDED)`; it is `CRASHED` only when the test removes the worker (the old pod is gone, six seconds and more later); one that ignores `SIGTERM` ([`Fake::ignore_sigterm`]), or one suspended before the signal (the `preStop` hook), is suspended and resumes elsewhere with every file | cluster runs of a worker's end (the `SUSPENDING` reads; the plain image's failed suspend; the other images: the `log` and `wrapped` ones suspended, the `exit` one failed like the plain one; without the hook, the old pod gone +11.7 s; with the `preStop` hook, suspended before the signal) | SEEN. Not seen: what a request gets between the signal and the failed suspend (the stand-in refuses it loudly); the crash message when the old pod goes (ASSUMED: the worker-gone text); that an asynchronous suspend fails the same (ASSUMED) |
+//! | A worker removed without warning ([`Fake::remove_worker`]) crashes its actors at once: `worker pod went away while hosting the actor`; a revert and a request resume them on another worker with the last durable files | a cluster run, the worker's pod killed | SEEN |
 //! | A delete with a uid or a version that is not the object's (`DeleteOptions`: a later actor or policy under the same name) is refused and removes nothing | the proto (`DeleteOptions`: "delete only if the resource still has this uid") | PROTO; ASSUMED: the code `FAILED_PRECONDITION` and the text. The driver reads the actor after any failed delete and does not depend on the code |
 //! | A slow delete ([`Fake::delete_slowly`]): `DeleteActor` answers, and the actor reads `DELETING` until the stand-in's clock has moved on by the time set; then it goes, with its egress policy | the proto (`ActorState.DELETING`); no check saw an actor in that state | PROTO for the state; ASSUMED: how long it lasts, that the call answers before the actor goes, and that a repeat of the delete answers as the first did |
 //! | A delete that leaves the egress policy behind ([`Fake::delete_leaves_policy`]): the actor goes and its policy stays, held under the actor's name, until it is deleted by its own uid (a delete of it that sends no uid is refused `FAILED_PRECONDITION`, so a test sees the uid was sent); a create of a policy under that name is `ALREADY_EXISTS` | nothing: the proto says the policy goes with the actor | ASSUMED, all of it: a case the session driver must survive, not one seen |
-//! | `DeleteActor` removes an actor at once, in any state, with its egress policy | C9 (`13/checks-a/c09.log:27`: `DeleteActor` answered ok in 17 ms), C7 (`13/checks-b/c07.log:95`); the proto (`DeleteActor`: a running actor's workload is terminated and its worker released before the record is removed) | SEEN that a call answered ok. PROTO for a running actor. ASSUMED: the removal is at once in every state, with no `DELETING` step in between, and the policy goes with it. The session driver does not rely on either: it reads the actor after a delete (one still there is "deleting", and an open of it waits), and deletes a policy left behind |
+//! | `DeleteActor` removes an actor at once, in any state, with its egress policy | cluster runs (`DeleteActor` answered ok in 17 ms); the proto (`DeleteActor`: a running actor's workload is terminated and its worker released before the record is removed) | SEEN that a call answered ok. PROTO for a running actor. ASSUMED: the removal is at once in every state, with no `DELETING` step in between, and the policy goes with it. The session driver does not rely on either: it reads the actor after a delete (one still there is "deleting", and an open of it waits), and deletes a policy left behind |
 //! | The router ([`Fake::request`]) answers `404 actor <atespace>/<name> not found` for an actor that does not exist | nothing: no trace has the text | ASSUMED: the status and the text |
 //! | A template cannot be deleted while actors point at it | nothing | ASSUMED: the code and the text |
 //! | Times (create, update, crash) come from a clock the test sets ([`Fake::set_time`], [`Fake::advance`]) | the stand-in's own choice, so that the driver's tests can compare times | ASSUMED; the server's real times are its own |
@@ -63,14 +60,14 @@
 //! | The global access policy and an atespace's are named `default`; a read that names none is refused with `name: Required value` | suite run 48688791646 (`agent-first`: the keeper's check `access-policies` stood on `GetGlobalAccessPolicy: name: Required value`), the proto (`GetGlobalAccessPolicyRequest.name`: "Must be \"default\"") | SEEN: the text; ASSUMED: the code `INVALID_ARGUMENT` |
 //!
 //! **Not modelled** (the stand-in does not pretend): a request in flight when a
-//! suspend arrives, and a request during a suspend (C5). The consequence: such
-//! a request got `503 … connection termination` (`c05.log:140`), the text the
+//! suspend arrives, and a request during a suspend. The consequence: such
+//! a request got `503 … connection termination` on a cluster, the text the
 //! stand-in gives only for a process that exited, so a driver that read that
 //! text alone as a dead process would pass here and could fail on a cluster;
 //! an actor with more than 16 snapshots (the 17th asynchronous suspend is
 //! refused; Substrate's answer was not seen); the resume's duration
-//! and the router's waits (C1, C10); a suspend of an actor whose process has
-//! exited (C4 did not try it: the call answers `UNIMPLEMENTED`); the states
+//! and the router's waits; a suspend of an actor whose process has
+//! exited (no run tried it: the call answers `UNIMPLEMENTED`); the states
 //! `RESUMING` and `REVERTING`, and `SUSPENDING` except after a failed
 //! suspend; the actor's `metadata.version`, which jumps by several for each
 //! transition on a cluster (here by one: do not compare the numbers); worker
@@ -104,12 +101,12 @@ type Key = (String, String);
 /// What `ActorStatus.snapshots` holds at most (`ateapi.proto`, `maxItems=16`).
 const MAX_SNAPSHOTS: usize = 16;
 
-/// What C4 saw in `status.crash.message`.
+/// What a cluster gave in `status.crash.message`.
 const OUT_OF_MEMORY: &str = "killed for exceeding its memory limit";
 const SANDBOX_KILLED: &str = "gVisor sandbox exited";
-/// What C6 saw when a pod was force-deleted.
+/// What a cluster gave when a pod was force-deleted.
 const WORKER_GONE: &str = "worker pod went away while hosting the actor";
-/// What a request gets while the process of a running actor is gone (C4).
+/// What a request gets while the process of a running actor is gone.
 const CONNECTION_TERMINATION: &str = "upstream connect error or disconnect/reset before headers. reset reason: connection termination";
 
 /// A delete's preconditions (`DeleteOptions`): the uid and the version the
@@ -149,13 +146,15 @@ struct Fault {
     method: String,
     code: Code,
     message: String,
+    /// The calls of `method` that pass before it fails.
+    skip: u32,
     left: u32,
 }
 
 /// The files of an actor's kept directories: path to content.
 pub type Files = BTreeMap<String, Vec<u8>>;
 
-/// 2026-12-06T00:00:00Z, the day of the cluster checks: where the clock
+/// 2026-12-06T00:00:00Z, the day of the cluster runs: where the clock
 /// starts.
 const START: u64 = 1_796_515_200;
 
@@ -178,9 +177,9 @@ struct Snap {
 /// Why a running actor's process is gone while the actor is `RUNNING`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dead {
-    /// It exited by itself (C4).
+    /// It exited by itself.
     Exited,
-    /// `SIGTERM` reached it with the worker's end (C6).
+    /// `SIGTERM` reached it with the worker's end.
     Sigterm,
 }
 
@@ -199,7 +198,7 @@ struct Rt {
     limits: (i64, i64),
 }
 
-/// What a request through the router was answered, as C4 and C10 saw it.
+/// What a request through the router was answered, as a cluster answered it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
     pub status: u16,
@@ -229,6 +228,9 @@ struct State {
     calls: Vec<(String, Option<String>)>,
     suspends: Vec<i32>,
     faults: Vec<Fault>,
+    /// The calls, by method, that are made and then answer `UNAVAILABLE`,
+    /// as an answer lost on its way back: how many more.
+    lost: BTreeMap<String, u32>,
     delays: BTreeMap<String, Duration>,
     /// The calls of each method in the server now, and the most at once.
     in_flight: BTreeMap<String, (usize, usize)>,
@@ -250,6 +252,27 @@ struct State {
     policy_deletes: Vec<String>,
     page_size: usize,
     require_token: Option<String>,
+    /// What follows the next revert whose answer is lost, when a test set
+    /// it ([`Fake::after_lost_revert`]).
+    after_lost_revert: Option<AfterLostRevert>,
+    /// The actors whose next reads say `REVERTING`, and how many more.
+    reads_reverting: BTreeMap<Key, u32>,
+    /// The calls, by method, whose answer waits once the state is read
+    /// ([`Fake::delay_answer`]).
+    answer_delays: BTreeMap<String, Duration>,
+}
+
+/// What follows a revert whose answer the stand-in lost
+/// ([`Fake::lose_answers`]), before the driver reads the actor again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterLostRevert {
+    /// The next `reads` reads of the actor say `REVERTING`, as on a control
+    /// plane slow enough for the revert's answer to time out; the actor is
+    /// suspended all the same.
+    ReadsReverting { reads: u32 },
+    /// The actor is resumed at once, as the router does for a request let
+    /// in before its crash was known: the next read says `RUNNING`.
+    Resumed,
 }
 
 /// The fake's objects and the record of what was asked of it. Clones share
@@ -399,8 +422,7 @@ impl Drop for Leaves<'_> {
 
 /// The name a test gives a worker, which is its pod's name. The API's own
 /// name for a worker is a UUID, equal to its pod's UID and distinct from the
-/// pod's name (run 13 `checks-b/c10-workers-empty.json`, `name`;
-/// `c04-e1-after.yaml` lines 50 to 57, `worker.name` and `workerPodUid`).
+/// pod's name (`worker.name` and `workerPodUid`, as a cluster read them).
 fn worker_name(w: &ate::Worker) -> &str {
     w.worker_pod.as_str()
 }
@@ -420,7 +442,7 @@ fn limits_of(t: &ate::ActorTemplate) -> (i64, i64) {
 }
 
 /// What a worker holds: millicores, bytes and actors, the sum of its actors'
-/// limits (C10).
+/// limits.
 fn allocated(s: &State, worker: &str) -> (i64, i64, i32) {
     s.rt.values()
         .filter(|r| r.worker.as_deref() == Some(worker))
@@ -429,7 +451,7 @@ fn allocated(s: &State, worker: &str) -> (i64, i64, i32) {
         })
 }
 
-/// Whether an `ACTIVE` worker has room for limits (C10).
+/// Whether an `ACTIVE` worker has room for limits.
 fn has_room(s: &State, w: &ate::Worker, limits: (i64, i64)) -> bool {
     let cap = w
         .status
@@ -443,13 +465,13 @@ fn has_room(s: &State, w: &ate::Worker, limits: (i64, i64)) -> bool {
         && n < cap.actors
 }
 
-/// Where an actor is placed. Whether a worker has room is what C10 saw; which
-/// of several that have room is **not**: C11 saw five sessions started one
-/// after another land on two workers in an order that is not first-fit (run 13
-/// `checks-a/c11.log` lines 29 to 33), while the first had room for all of
-/// them. The stand-in's own choice, the first `ACTIVE` worker with room, is
-/// there only to be deterministic: no test may depend on it. A test that needs
-/// a worker says so with [`Fake::place_on`].
+/// Where an actor is placed. Whether a worker has room is what a cluster
+/// showed; which of several that have room is **not**: a cluster run saw five
+/// sessions started one after another land on two workers in an order that is
+/// not first-fit, while the first had room for all of them. The stand-in's own
+/// choice, the first `ACTIVE` worker with room, is there only to be
+/// deterministic: no test may depend on it. A test that needs a worker says so
+/// with [`Fake::place_on`].
 fn place(s: &State, k: &Key, limits: (i64, i64)) -> Option<String> {
     if let Some(name) = s.pins.get(k) {
         return s
@@ -468,8 +490,7 @@ fn place(s: &State, k: &Key, limits: (i64, i64)) -> Option<String> {
 fn listed(s: &State, w: &ate::Worker) -> ate::Worker {
     let mut w = w.clone();
     let (cpu_millicores, memory_bytes, actors) = allocated(s, worker_name(&w));
-    // An empty worker has no `allocated` at all, not zeros (run 13
-    // `checks-b/c10-workers-empty.json`).
+    // An empty worker has no `allocated` at all, not zeros, as on a cluster.
     if let Some(status) = w.status.as_mut() {
         status.allocated = (actors > 0).then_some(ate::WorkerResources {
             cpu_millicores,
@@ -577,7 +598,7 @@ fn report_crashes(s: &mut State) {
 }
 
 /// An actor ends `CRASHED`: its worker is let go, what ran is lost, and the
-/// crash says why and when (C4, C6).
+/// crash says why and when.
 fn crash(s: &mut State, k: &Key, message: &str) {
     let at = now(s);
     if let Some(rt) = s.rt.get_mut(k) {
@@ -600,8 +621,7 @@ fn crash(s: &mut State, k: &Key, message: &str) {
 }
 
 /// The router's answer for an actor it cannot start. Character for
-/// character as the traces have it: run 13 `checks-b/c04.log` line 124,
-/// `checks-c/c06.log` lines 28 and 40, run 17 `c06b.log` line 57. There is a
+/// character as a cluster's traces have it. There is a
 /// colon after `got` and none after `want`.
 fn not_suspended(k: &Key, state: ate::ActorState) -> String {
     format!(
@@ -618,7 +638,7 @@ fn not_suspended(k: &Key, state: ate::ActorState) -> String {
 enum Refusal {
     NotFound,
     NoRoom,
-    /// The start failed: the wakeup probe never answered (C1).
+    /// The start failed: the wakeup probe never answered.
     StartFailed,
     State(ate::ActorState),
 }
@@ -796,12 +816,38 @@ impl Fake {
     /// The next `times` calls of `method` (such as `"GetActor"`) answer with
     /// `code`.
     pub fn fail(&self, method: &str, code: Code, message: &str, times: u32) {
+        self.fail_after(method, 0, code, message, times);
+    }
+
+    /// As [`Fake::fail`], once `skip` calls of `method` have passed.
+    pub fn fail_after(&self, method: &str, skip: u32, code: Code, message: &str, times: u32) {
         self.lock().faults.push(Fault {
             method: method.to_owned(),
             code,
             message: message.to_owned(),
+            skip,
             left: times,
         });
+    }
+
+    /// The next `times` calls of `method` are made, and then answer
+    /// `UNAVAILABLE`, as when the answer is lost on its way back (a timeout,
+    /// a dropped connection). Only `RevertActor` takes it so far.
+    pub fn lose_answers(&self, method: &str, times: u32) {
+        self.lock().lost.insert(method.to_owned(), times);
+    }
+
+    /// What follows the next revert whose answer is lost
+    /// ([`Fake::lose_answers`]).
+    pub fn after_lost_revert(&self, then: AfterLostRevert) {
+        self.lock().after_lost_revert = Some(then);
+    }
+
+    /// Every call of `method` reads the state and then waits `by` before it
+    /// answers, so that what it answers may be stale by then. Only
+    /// `ListActors` takes it so far.
+    pub fn delay_answer(&self, method: &str, by: Duration) {
+        self.lock().answer_delays.insert(method.to_owned(), by);
     }
 
     /// Every call of `method` waits `by` before it answers.
@@ -902,7 +948,7 @@ impl Fake {
 
     /// From now on, a memory kill or a killed sandbox leaves the actor
     /// reading `RUNNING` until the stand-in's clock ([`Fake::advance`]) has
-    /// moved on by `by`, and then `CRASHED`, as C4 read a memory kill 2.9 s
+    /// moved on by `by`, and then `CRASHED`, as a cluster run read a memory kill 2.9 s
     /// after it. SEEN for that one read; ASSUMED: that the actor reads
     /// `RUNNING` meanwhile, and that a request is answered as before the
     /// crash.
@@ -934,7 +980,7 @@ impl Fake {
         self.add_worker_sized(name, state, 16_000, 64 << 30, 1000);
     }
 
-    /// Adds a worker whose limits are its capacity (C10): millicores, bytes
+    /// Adds a worker whose limits are its capacity: millicores, bytes
     /// and the number of actors.
     pub fn add_worker_sized(
         &self,
@@ -950,8 +996,7 @@ impl Fake {
         let n = s.workers.len() + 1;
         // The API's name for a worker is its pod's UID; the worker has a UID
         // of its own beside it, distinct from the name and from the pod's name
-        // (run 13 `checks-b/c10-workers-empty.json` and `-full.json`, all
-        // three workers).
+        // (all three workers of a cluster run).
         let own_uid = Self::new_uid(&mut s);
         let mut meta = metadata("", &uid);
         born(&mut meta, own_uid, at);
@@ -977,7 +1022,7 @@ impl Fake {
     }
 
     /// The pod is marked for deletion: the worker shows `DRAINING` at once,
-    /// before `SIGTERM` reaches it, and takes no new actor (C6, C6b). Its
+    /// before `SIGTERM` reaches it, and takes no new actor. Its
     /// actors are left alone.
     pub fn drain_worker(&self, name: &str) {
         let mut s = self.lock();
@@ -991,7 +1036,7 @@ impl Fake {
     }
 
     /// `SIGTERM` reaches the worker's actors (after the pod's `preStop` hook,
-    /// if it has one, C6b). A process that does not ignore it dies (C6); the
+    /// if it has one). A process that does not ignore it dies; the
     /// actor stays `RUNNING`.
     pub fn sigterm_worker(&self, name: &str) {
         let mut s = self.lock();
@@ -1002,7 +1047,7 @@ impl Fake {
         }
     }
 
-    /// The worker's pod goes away without warning (C6, killed): the worker is
+    /// The worker's pod goes away without warning: the worker is
     /// gone and the actors it hosted are `CRASHED` at once.
     pub fn remove_worker(&self, name: &str) {
         let mut s = self.lock();
@@ -1017,22 +1062,21 @@ impl Fake {
         s.workers.retain(|w| worker_name(w) != name);
     }
 
-    /// The next resume of the actor fails as C1's control image did: the
-    /// wakeup probe never answers, and the actor ends `CRASHED` with no
-    /// worker (run 13 `checks-a/c01.log` lines 260 to 264: 31.7 s, ten 503s,
-    /// `ACTOR_STATE_CRASHED`, version 3). The crash message was not read, so it
-    /// is empty here; the router's 503 text was not kept either; the duration
-    /// is not modelled. Through `ResumeActor` the call's answer was not seen:
-    /// `UNIMPLEMENTED`.
+    /// The next resume of the actor fails as a control image's did on a
+    /// cluster: the wakeup probe never answers, and the actor ends `CRASHED`
+    /// with no worker (31.7 s, ten 503s, `ACTOR_STATE_CRASHED`, version 3). The
+    /// crash message was not read, so it is empty here; the router's 503 text
+    /// was not kept either; the duration is not modelled. Through `ResumeActor`
+    /// the call's answer was not seen: `UNIMPLEMENTED`.
     pub fn fail_next_resume(&self, atespace: &str, name: &str) {
         self.lock().failing_resumes.insert(key(atespace, name));
     }
 
     /// The next placement of the actor is on `worker`, if it is `ACTIVE` and
     /// has room, and no worker otherwise (the actor stays suspended). Which
-    /// worker an actor lands on when several have room was not seen (C11, run
-    /// 13 `checks-a/c11.log` lines 29 to 33): a test that cares says it here,
-    /// and a test that does not must not depend on the stand-in's choice.
+    /// worker an actor lands on when several have room was not seen: a test
+    /// that cares says it here, and a test that does not must not depend on the
+    /// stand-in's choice.
     pub fn place_on(&self, atespace: &str, name: &str, worker: &str) {
         self.lock()
             .pins
@@ -1048,10 +1092,10 @@ impl Fake {
             .map(|w| listed(&s, w))
     }
 
-    // Actors that go wrong, as C4 saw them.
+    // Actors that go wrong, as a cluster showed them.
 
     /// Whether the process of the actor ignores `SIGTERM`. By default it does
-    /// not: a plain image dies of it (C6).
+    /// not: a plain image dies of it.
     pub fn ignore_sigterm(&self, atespace: &str, name: &str, ignores: bool) {
         if let Some(rt) = self.lock().rt.get_mut(&key(atespace, name)) {
             rt.ignores_sigterm = ignores;
@@ -1059,7 +1103,7 @@ impl Fake {
     }
 
     /// The agent's process exits inside a live sandbox: the actor stays
-    /// `RUNNING` and a request gets a 503 (C4).
+    /// `RUNNING` and a request gets a 503.
     ///
     /// # Panics
     /// If the actor is not running.
@@ -1069,8 +1113,7 @@ impl Fake {
         running(&mut s, &k).dead = Some(Dead::Exited);
     }
 
-    /// The actor is killed for exceeding its memory limit: `CRASHED` at once
-    /// (C4).
+    /// The actor is killed for exceeding its memory limit: `CRASHED` at once.
     ///
     /// # Panics
     /// If the actor is not running.
@@ -1078,7 +1121,7 @@ impl Fake {
         self.crash_or_later(&key(atespace, name), OUT_OF_MEMORY);
     }
 
-    /// The sandbox is killed: `CRASHED` at once (C4).
+    /// The sandbox is killed: `CRASHED` at once.
     ///
     /// # Panics
     /// If the actor is not running.
@@ -1127,8 +1170,8 @@ impl Fake {
     }
 
     /// The upload of the pending snapshot ends: it becomes the last durable
-    /// one, and the older durable snapshot stays listed (C5: it took 304 s,
-    /// run 13 `checks-a/c05.log` line 128). `false` if none was pending.
+    /// one, and the older durable snapshot stays listed (it took 304 s
+    /// on a cluster). `false` if none was pending.
     pub fn finish_upload(&self, atespace: &str, name: &str) -> bool {
         let k = key(atespace, name);
         let mut s = self.lock();
@@ -1138,9 +1181,8 @@ impl Fake {
         let Some(pending) = rt.snaps.pop_if(|x| !x.durable) else {
             return false;
         };
-        // The older durable snapshot stays: run 13 `checks-a/c05.log` line
-        // 128 lists generation 2 and generation 3, both `COMPLETED`, once the
-        // upload has ended.
+        // The older durable snapshot stays: a cluster listed generation 2 and
+        // generation 3, both `COMPLETED`, once the upload has ended.
         rt.snaps.push(Snap {
             durable: true,
             ..pending
@@ -1211,8 +1253,8 @@ impl Fake {
     /// A request for the actor through the router, which is what resumes a
     /// suspended actor (the driver never does). A suspended actor is resumed
     /// onto a worker with room and answered 200; with no room the answer is
-    /// the 503 of C10 and the actor stays suspended; a crashed actor and one
-    /// whose process exited get the 503s of C4.
+    /// the router's 503 for no room and the actor stays suspended; a crashed
+    /// actor and one whose process exited get the 503s a cluster gave.
     pub fn request(&self, atespace: &str, name: &str) -> Answer {
         let k = key(atespace, name);
         let mut s = self.lock();
@@ -1230,8 +1272,8 @@ impl Fake {
                     let worker = s.rt.get(&k).and_then(|r| r.worker.clone());
                     answer(200, String::new(), worker)
                 }
-                // The 503's text was not kept (run 13 `checks-a/c01.log`
-                // line 260 gives only its status).
+                // The 503's text was not kept (the trace gives only its
+                // status).
                 Err(Refusal::StartFailed) => answer(503, String::new(), None),
                 Err(Refusal::NoRoom) => answer(
                     503,
@@ -1247,7 +1289,7 @@ impl Fake {
                 if rt.is_some_and(|r| r.dead == Some(Dead::Sigterm)) {
                     drop(s);
                     panic!(
-                        "a request to an actor between SIGTERM and its failed suspend: the traces show no such request (C6's first sample already read SUSPENDING)"
+                        "a request to an actor between SIGTERM and its failed suspend: the traces show no such request (the first sample on a cluster already read SUSPENDING)"
                     );
                 }
                 if rt.is_some_and(|r| r.dead.is_some()) {
@@ -1397,9 +1439,13 @@ impl Fake {
                 .faults
                 .iter_mut()
                 .find(|f| f.method == method && f.left > 0)
-                .map(|f| {
+                .and_then(|f| {
+                    if f.skip > 0 {
+                        f.skip -= 1;
+                        return None;
+                    }
                     f.left -= 1;
-                    Status::new(f.code, f.message.clone())
+                    Some(Status::new(f.code, f.message.clone()))
                 });
             (fault, s.delays.get(method).copied())
         };
@@ -1477,12 +1523,20 @@ impl Service for Fake {
     ) -> Result<Response<ate::Actor>, Status> {
         self.enter("GetActor", &request).await?;
         let k = reference(&request.get_ref().actor)?;
-        let s = self.lock();
-        s.actors
+        let mut s = self.lock();
+        let mut actor = s
+            .actors
             .get(&k)
             .cloned()
-            .map(Response::new)
-            .ok_or_else(|| not_found("actor", &k))
+            .ok_or_else(|| not_found("actor", &k))?;
+        if let Some(left) = s.reads_reverting.get_mut(&k) {
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                s.reads_reverting.remove(&k);
+            }
+            set_state(&mut actor, ate::ActorState::Reverting);
+        }
+        Ok(Response::new(actor))
     }
 
     async fn create_actor(
@@ -1606,10 +1660,10 @@ impl Service for Fake {
             ate::ActorState::Running => {
                 let rt = s.rt.get(&k).expect("an actor has a record");
                 match rt.dead {
-                    // C6, C6b: the worker's end killed the process, and the
+                    // The worker's end killed the process, and the
                     // checkpoint cannot reach the worker. After the failed
-                    // suspend the actor is `SUSPENDING` (run 13
-                    // `checks-c/c06.log` lines 28 to 30), not `CRASHED`: that
+                    // suspend the actor is `SUSPENDING` (as on a
+                    // cluster), not `CRASHED`: that
                     // comes only when
                     // the old pod is gone ([`Fake::remove_worker`]), six
                     // seconds and more later.
@@ -1625,7 +1679,7 @@ impl Service for Fake {
                     Some(Dead::Exited) => {
                         return Err(refuse(
                             &mut s,
-                            "the stand-in does not model a suspend of an actor whose process exited: C4 did not try it".to_owned(),
+                            "the stand-in does not model a suspend of an actor whose process exited: no cluster run tried it".to_owned(),
                         ));
                     }
                     None => {}
@@ -1682,13 +1736,12 @@ impl Service for Fake {
                 };
                 if synchronous {
                     // The new durable snapshot replaces the older ones: after
-                    // generation 2, only generation 2 was listed (run 13
-                    // `checks-a/c05.log` lines 21 to 52).
+                    // generation 2, only generation 2 was listed on a cluster.
                     rt.snaps.clear();
                 } else {
                     // The older durable snapshot stays beside the new pending
-                    // one (`c05.log` lines 69 to 127: generation 2 `COMPLETED`
-                    // and generation 3 `PENDING`). A newer pending snapshot
+                    // one (on a cluster, generation 2 `COMPLETED` and
+                    // generation 3 `PENDING`). A newer pending snapshot
                     // supersedes an older pending one (ASSUMED). A later
                     // checkpoint clears the older snapshots' node-local
                     // copies (PROTO, `Snapshot.locality`).
@@ -1739,8 +1792,8 @@ impl Service for Fake {
         let k = reference(&request.get_ref().actor)?;
         let mut s = self.lock();
         // A resume that is set to fail is refused before anything changes:
-        // what `ResumeActor` answers when the start fails was not seen (C1 saw
-        // it through the router only), and a refusal must not crash the actor
+        // what `ResumeActor` answers when the start fails was not seen (a cluster
+        // run saw it through the router only), and a refusal must not crash the actor
         // as a side effect. The failure stays armed.
         if s.failing_resumes.contains(&k)
             && s.actors
@@ -1749,23 +1802,23 @@ impl Service for Fake {
         {
             return Err(refuse(
                 &mut s,
-                "the stand-in does not model what ResumeActor answers when the start fails: C1 saw it through the router only".to_owned(),
+                "the stand-in does not model what ResumeActor answers when the start fails: it was seen through the router only".to_owned(),
             ));
         }
         let resumed = match resume(&mut s, &k) {
             Ok(resumed) => resumed,
             Err(Refusal::NotFound) => return Err(not_found("actor", &k)),
-            // Not seen: C1 started its control image through the router, not
-            // through this call.
+            // Not seen: the control image was started through the router,
+            // not through this call.
             Err(Refusal::StartFailed) => {
                 unreachable!("refused before the resume, above");
             }
-            // The router's 503 was seen (C10); the call's code was not.
+            // The router's 503 was seen; the call's code was not.
             Err(Refusal::NoRoom) => {
                 return Err(Status::unavailable("no worker has room for the actor"));
             }
-            // Not seen: the router's text was (run 13 `checks-c/c06.log`
-            // line 28), the call's answer was not.
+            // Not seen: the router's text was, the call's answer was
+            // not.
             Err(Refusal::State(
                 state @ (ate::ActorState::Suspending
                 | ate::ActorState::Resuming
@@ -1781,8 +1834,7 @@ impl Service for Fake {
                 ));
             }
             // ASSUMED: the code. The router's text for a crashed actor was
-            // seen (run 13 `checks-b/c04.log` line 124); the call's code was
-            // not.
+            // seen; the call's code was not.
             Err(Refusal::State(state)) => {
                 return Err(Status::failed_precondition(not_suspended(&k, state)));
             }
@@ -1803,8 +1855,8 @@ impl Service for Fake {
         let at = now(&s);
         let actor = s.actors.get(&k).ok_or_else(|| not_found("actor", &k))?;
         match state_of(actor) {
-            // C4: a dead process, a memory kill and a killed sandbox all end
-            // SUSPENDED; C7: a live running actor too.
+            // A dead process, a memory kill and a killed sandbox all end
+            // SUSPENDED, and a live running actor too.
             ate::ActorState::Crashed | ate::ActorState::Running => {}
             ate::ActorState::Suspended => {
                 // The proto: a suspended actor with no node-local snapshot is
@@ -1839,6 +1891,21 @@ impl Service for Fake {
         set_state(actor, ate::ActorState::Suspended);
         bump(&mut actor.metadata, at);
         sync_status(&mut s, &k);
+        if let Some(left) = s.lost.get_mut("RevertActor").filter(|n| **n > 0) {
+            *left -= 1;
+            match s.after_lost_revert.take() {
+                Some(AfterLostRevert::ReadsReverting { reads }) => {
+                    s.reads_reverting.insert(k.clone(), reads);
+                }
+                Some(AfterLostRevert::Resumed) => {
+                    let _ = resume(&mut s, &k);
+                }
+                None => {}
+            }
+            return Err(Status::unavailable(
+                "the stand-in made the revert and lost its answer",
+            ));
+        }
         Ok(Response::new(ate::RevertActorResponse {
             actor: s.actors.get(&k).cloned(),
         }))
@@ -2008,14 +2075,24 @@ impl Service for Fake {
     ) -> Result<Response<ate::ListActorsResponse>, Status> {
         self.enter("ListActors", &request).await?;
         let r = request.get_ref();
-        let s = self.lock();
-        let all: Vec<ate::Actor> = s
-            .actors
-            .iter()
-            .filter(|((a, _), _)| r.atespace.is_empty() || *a == r.atespace)
-            .map(|(_, v)| v.clone())
-            .collect();
-        let (actors, next_page_token) = page(&all, &r.options, s.page_size);
+        let (actors, next_page_token, late) = {
+            let s = self.lock();
+            let all: Vec<ate::Actor> = s
+                .actors
+                .iter()
+                .filter(|((a, _), _)| r.atespace.is_empty() || *a == r.atespace)
+                .map(|(_, v)| v.clone())
+                .collect();
+            let (actors, next_page_token) = page(&all, &r.options, s.page_size);
+            (
+                actors,
+                next_page_token,
+                s.answer_delays.get("ListActors").copied(),
+            )
+        };
+        if let Some(late) = late {
+            tokio::time::sleep(late).await;
+        }
         Ok(Response::new(ate::ListActorsResponse {
             actors,
             next_page_token,

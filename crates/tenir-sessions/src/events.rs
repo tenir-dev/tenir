@@ -1,10 +1,10 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The Kubernetes Events a team's session driver writes (S18, design
-//! sections 5 and 8): the keeping counts crashes, refusals and saves from
-//! them. They go in the driver's own namespace, on the agent's ConfigMap,
-//! or on the driver's Lease for what is about the lease.
+//! The Kubernetes Events a team's session driver writes: the keeping counts
+//! crashes, refusals and saves from them. They go in the driver's own
+//! namespace, on the agent's ConfigMap, or on the driver's Lease for what is
+//! about the lease.
 //!
 //! | Reason | Type | Object | When |
 //! | --- | --- | --- | --- |

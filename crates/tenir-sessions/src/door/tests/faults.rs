@@ -1,0 +1,772 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What goes wrong in a session's life: a crash, which
+//! is reverted to its last durable save; a 503 the door's access log shows,
+//! which nothing acts on; a draining worker, whose sessions are suspended.
+//! In real time, with the driver's quiet time after a suspend cut short.
+
+use super::*;
+use crate::driver::{SuspendFor, Suspended};
+
+/// The quiet time of these tests' drivers.
+const QUIET: Duration = Duration::from_millis(600);
+
+/// A rig whose driver's quiet time is [`QUIET`], and whose replica has led
+/// for longer than that and than the answer limit, 1 s.
+async fn settled(file: DriverFile) -> Rig {
+    let r = rig_quiet(file, Some(QUIET)).await;
+    r.door.set_slack(Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    r
+}
+
+/// `notes`, quick, with no idle suspend of its own.
+fn kept() -> DriverFile {
+    quick(|f| f.settings.suspend_after = every("1h"))
+}
+
+/// A session `name` that runs, saved once by the driver synchronously, and
+/// resumed again by a request still in flight: its actor, the request's id
+/// and when the save began. The save ended the quiet time before this
+/// returns, so no suspend explains a 503 from now on.
+async fn saved(r: &Rig, file: &DriverFile, name: &str) -> (String, String, std::time::SystemTime) {
+    let (actor, id) = let_in(r, Claims::Pod(LISTED_POD), name).await;
+    r.door.logged(&line(&id, 200));
+    let done = r
+        .driver
+        .suspend(file, &actor, SuspendFor::Save)
+        .await
+        .unwrap();
+    assert!(matches!(done, Suspended::Done(_)), "{done:?}");
+    let save = r.driver.last_save(&actor).unwrap();
+    tokio::time::sleep(QUIET + Duration::from_millis(50)).await;
+    let (again, id) = let_in(r, Claims::Pod(LISTED_POD), name).await;
+    assert_eq!(again, actor);
+    (actor, id, save)
+}
+
+/// The access-log line of `request_id` answered with Agent Substrate's
+/// router's `503 … connection termination`, which the door sent
+/// `ended_ago` before now.
+fn terminated_line(request_id: &str, ended_ago: Duration) -> StreamAccessLogsMessage {
+    let mut message = timed_line(request_id, ended_ago);
+    let response = message.http_logs.as_mut().unwrap().log_entry[0]
+        .response
+        .as_mut()
+        .unwrap();
+    response.response_code = Some(503);
+    response.response_body_bytes = CONNECTION_TERMINATION.len() as u64;
+    message
+}
+
+/// What `Tenir-Session-Restored` an allowed answer carries.
+fn restored_of(response: &CheckResponse) -> Option<String> {
+    match &response.http_response {
+        Some(HttpResponse::OkResponse(ok)) => {
+            assert!(ok.response_headers_to_add.len() <= 1, "{ok:?}");
+            ok.response_headers_to_add.first().map(|h| {
+                let h = h.header.as_ref().unwrap();
+                assert_eq!(h.key, RESTORED_HEADER);
+                h.value.clone()
+            })
+        }
+        other => panic!("not allowed: {other:?}"),
+    }
+}
+
+/// Waits until `done` holds, for `most` at most.
+async fn until(most: Duration, done: impl Fn() -> bool) -> bool {
+    let end = tokio::time::Instant::now() + most;
+    while tokio::time::Instant::now() < end {
+        if done() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    done()
+}
+
+/// A session Agent Substrate reads
+/// crashed is reverted to its last durable save; the request that finds it
+/// waits for the revert and is let in; its answers carry
+/// `Tenir-Session-Restored` with the time of that save, until the session
+/// is saved again.
+#[tokio::test]
+async fn a_crashed_session_is_reverted_to_its_last_save_and_its_answers_say_so_until_it_is_saved_again()
+ {
+    let file = quick(|_| {});
+    let r = settled(file.clone()).await;
+    let (one, id, save) = saved(&r, &file, "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.kill_sandbox("growth", &one);
+    pass(&r).await;
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let id = request_id(&q);
+    let answer = r.ask(q).await;
+    assert_eq!(target(&answer).as_deref(), Some(&*format!("growth/{one}")));
+    assert_eq!(restored_of(&answer), Some(restored_value(save)));
+    assert_eq!(r.fake.count("RevertActor"), 1);
+    assert_eq!(r.fake.request("growth", &one).status, 200);
+    r.door.logged(&line(&id, 200));
+    // Its next answer says the same.
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let id = request_id(&q);
+    assert_eq!(restored_of(&r.ask(q).await), Some(restored_value(save)));
+    r.door.logged(&line(&id, 200));
+    // Idle for `suspendAfter`, it is saved again: the header goes.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(one.clone(), SuspendFor::Idle)]
+    );
+    let answer = r
+        .ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+        .await;
+    assert_eq!(restored_of(&answer), None);
+}
+
+/// A revert whose
+/// answer was lost on its way back still tells the caller: the request that
+/// found the crash is let in, and its answer carries
+/// `Tenir-Session-Restored`. Fails when the driver takes the session it
+/// reads suspended after the lost answer as one it did not revert.
+#[tokio::test]
+async fn a_revert_whose_answer_was_lost_still_says_the_session_was_restored() {
+    let file = quick(|_| {});
+    let r = settled(file.clone()).await;
+    let (one, id, save) = saved(&r, &file, "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.kill_sandbox("growth", &one);
+    r.fake.lose_answers("RevertActor", 1);
+    pass(&r).await;
+    let answer = r
+        .ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+        .await;
+    assert_eq!(target(&answer).as_deref(), Some(&*format!("growth/{one}")));
+    assert_eq!(restored_of(&answer), Some(restored_value(save)));
+}
+
+/// The driver's usual order of work after a revert whose answer was lost,
+/// with no request waiting: the sweep finds the session crashed and
+/// reverts it, the answer is lost and what `then` arms follows it, a list
+/// then reads the session `listed`, and a later sweep asks again. The
+/// revert is counted once and said: the next answer carries
+/// `Tenir-Session-Restored`. With `in_flight`, a request let in before the
+/// crash was known is still in flight through it all.
+async fn a_lost_revert_answer_is_found_by_the_sweep(
+    then: impl FnOnce(&Rig),
+    in_flight: bool,
+    listed: ActorState,
+) {
+    let file = quick(|_| {});
+    let r = settled(file.clone()).await;
+    let (one, id, save) = saved(&r, &file, "one").await;
+    if !in_flight {
+        r.door.logged(&line(&id, 200));
+    }
+    r.fake.kill_sandbox("growth", &one);
+    r.fake.lose_answers("RevertActor", 1);
+    then(&r);
+    pass(&r).await;
+    r.door.sweep().await;
+    assert_eq!(r.fake.count("RevertActor"), 1);
+    assert!(r.driver.revert_unanswered(&one));
+    assert_eq!(r.driver.reverts_counted(&one), 0);
+    // The next pass's list reads the revert's end.
+    pass(&r).await;
+    assert_eq!(state(&r, &one), listed);
+    assert!(lock(&r.door.inner.flight).life.crashed.contains_key(&one));
+    // Once the failed revert's wait is over, the sweep asks again, reads
+    // that end, and counts and says it, with no second revert.
+    tokio::time::sleep(SUSPEND_BACKOFF_FIRST + Duration::from_millis(100)).await;
+    r.door.sweep().await;
+    assert_eq!(r.fake.count("RevertActor"), 1);
+    assert!(!r.driver.revert_unanswered(&one));
+    assert_eq!(r.driver.reverts_counted(&one), 1);
+    let answer = r
+        .ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+        .await;
+    assert_eq!(target(&answer).as_deref(), Some(&*format!("growth/{one}")));
+    assert_eq!(restored_of(&answer), Some(restored_value(save)));
+}
+
+/// The revert's answer is lost and the read after it says `REVERTING`, as
+/// on a control plane slow enough to time out; the next list reads the
+/// session suspended. Fails when that list drops the session from the
+/// crashed ones, so that nothing asks the revert again.
+#[tokio::test]
+async fn a_lost_revert_answer_then_a_reverting_read_is_counted_and_said_after_a_list() {
+    a_lost_revert_answer_is_found_by_the_sweep(
+        |r| {
+            r.fake
+                .after_lost_revert(tenir_substrate::fake::AfterLostRevert::ReadsReverting {
+                    reads: 1,
+                });
+        },
+        false,
+        ActorState::Suspended,
+    )
+    .await;
+}
+
+/// The revert's answer is lost and the read after it times out too; the
+/// next list reads the session suspended.
+#[tokio::test]
+async fn a_lost_revert_answer_then_a_failed_read_is_counted_and_said_after_a_list() {
+    a_lost_revert_answer_is_found_by_the_sweep(
+        |r| {
+            r.fake
+                .fail_after("GetActor", 1, tonic::Code::DeadlineExceeded, "timed out", 1);
+        },
+        false,
+        ActorState::Suspended,
+    )
+    .await;
+}
+
+/// The revert's answer is lost, and the router resumes the session for a
+/// request let in before the crash was known: the read after it, and the
+/// next list, say `RUNNING`.
+#[tokio::test]
+async fn a_lost_revert_answer_then_a_resume_is_counted_and_said_after_a_list() {
+    a_lost_revert_answer_is_found_by_the_sweep(
+        |r| {
+            r.fake
+                .after_lost_revert(tenir_substrate::fake::AfterLostRevert::Resumed);
+        },
+        true,
+        ActorState::Running,
+    )
+    .await;
+}
+
+/// A 503 the
+/// door's log shows is acted on by nothing, whatever its body. A session
+/// whose process is dead while Agent Substrate reads it running is left as
+/// it is: no revert, no read of Agent Substrate, no refusal; its next
+/// request is let in and reads the router's 503 again, and its caller can
+/// end it. Another 503, from a session Agent Substrate reads crashed, costs
+/// no read either: the sweep's list finds the crash.
+#[tokio::test]
+async fn a_503_the_door_reports_is_acted_on_by_nothing() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let (one, id, _) = saved(&r, &file, "one").await;
+    r.fake.kill_process("growth", &one);
+    r.fake.forget_calls();
+    r.door.logged(&terminated_line(&id, Duration::ZERO));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(r.fake.count("RevertActor"), 0);
+    assert_eq!(r.fake.count("GetActor"), 0, "{:?}", r.fake.calls());
+    assert_eq!(state(&r, &one), ActorState::Running);
+    // Its next request is let in, and gets the router's 503 again.
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let id = request_id(&q);
+    assert_eq!(
+        target(&r.ask(q).await).as_deref(),
+        Some(&*format!("growth/{one}"))
+    );
+    assert_eq!(r.fake.request("growth", &one).status, 503);
+    r.door.logged(&terminated_line(&id, Duration::ZERO));
+    // Another 503, its body not the router's words.
+    let (two, id) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
+    r.fake.kill_sandbox("growth", &two);
+    r.fake.forget_calls();
+    let mut other = line(&id, 503);
+    other.http_logs.as_mut().unwrap().log_entry[0]
+        .response
+        .as_mut()
+        .unwrap()
+        .response_body_bytes = 40;
+    r.door.logged(&other);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(r.fake.count("RevertActor"), 0);
+    assert_eq!(r.fake.count("GetActor"), 0, "{:?}", r.fake.calls());
+    // The caller ends the dead one; the name opens a new session.
+    let ended = r.ask(end_of(Claims::Pod(LISTED_POD), "one")).await;
+    assert_eq!(refusal(&ended).0, 204);
+}
+
+/// A session that
+/// crashes again after a revert by a replica that has not led alone for the
+/// crash window is not left crashed for the term. Its caller reads a fixed
+/// sentence with a `Retry-After` until the window has passed, and the sweep
+/// then reverts it, so its answers carry `Tenir-Session-Restored`. (A
+/// window of 6 s here, wide enough for a slow runner's first steps.) Fails when such a session is given up.
+#[tokio::test]
+async fn a_session_a_new_leader_will_not_revert_yet_is_reverted_once_it_may() {
+    let file = quick(|_| {});
+    let window = Duration::from_secs(6);
+    let r = rig_tuned(file.clone(), |d| {
+        d.set_suspend_quiet(QUIET);
+        d.set_crash_window(window);
+    })
+    .await;
+    r.door.set_slack(Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (one, id, save) = saved(&r, &file, "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.kill_sandbox("growth", &one);
+    pass(&r).await;
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let id = request_id(&q);
+    assert_eq!(restored_of(&r.ask(q).await), Some(restored_value(save)));
+    // The router resumes it for the request.
+    assert_eq!(r.fake.request("growth", &one).status, 200);
+    r.door.logged(&line(&id, 200));
+    assert_eq!(r.fake.count("RevertActor"), 1);
+    // It crashes again within the window, in the replica's first.
+    let since = r.driver.leadership().alone_since().unwrap();
+    assert!(
+        since.elapsed() + Duration::from_secs(2) < window,
+        "the test's steps took {:?} of the window",
+        since.elapsed()
+    );
+    r.fake.kill_sandbox("growth", &one);
+    pass(&r).await;
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let id = request_id(&q);
+    let (status, body, retry_after) = refusal(&r.ask(q).await);
+    assert_eq!(status, 503);
+    assert_eq!(
+        body,
+        format!("{}\n", Sentence::RestoredLater.sentence("growth", &id))
+    );
+    let retry_after: u64 = retry_after.unwrap().parse().unwrap();
+    assert!(
+        (1..=window.as_secs() + 1).contains(&retry_after),
+        "{retry_after}"
+    );
+    assert_eq!(r.fake.count("RevertActor"), 1);
+    // The sweep does not revert it before its time.
+    r.door.sweep().await;
+    assert_eq!(r.fake.count("RevertActor"), 1);
+    // Once the replica has led alone for the window, the sweep reverts it.
+    tokio::time::sleep_until(since + window + Duration::from_millis(20)).await;
+    r.door.sweep().await;
+    assert_eq!(r.fake.count("RevertActor"), 2);
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+    let answer = r
+        .ask(serving("x", Claims::Pod(LISTED_POD), Some("one")))
+        .await;
+    assert_eq!(restored_of(&answer), Some(restored_value(save)));
+}
+
+/// The draining workers as the stand-in Substrate reads them: what the
+/// driver learns from the worker pods in a cluster, where a pod marked for
+/// deletion is a `DRAINING` worker.
+struct StandInWorkers(tenir_substrate::fake::Fake);
+
+impl crate::workers::Workers for StandInWorkers {
+    fn draining(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<crate::workers::Draining>, String>>
+                + Send
+                + '_,
+        >,
+    > {
+        let draining = ["w1", "w2"]
+            .iter()
+            .filter_map(|w| self.0.worker(w))
+            .filter(|w| {
+                w.status.as_ref().map(|s| s.state)
+                    == Some(tenir_substrate::control::ate::WorkerState::Draining as i32)
+            })
+            .map(|w| crate::workers::Draining {
+                pod: w.worker_pod.clone(),
+                marked: None,
+            })
+            .collect();
+        Box::pin(std::future::ready(Ok(draining)))
+    }
+}
+
+/// A settled rig with two workers, whose server learns the draining ones.
+async fn two_workers(file: DriverFile) -> Rig {
+    let mut r = settled(file).await;
+    r.fake
+        .add_worker("w2", tenir_substrate::control::ate::WorkerState::Active);
+    r.door = r
+        .door
+        .clone()
+        .with_workers(Arc::new(StandInWorkers(r.fake.clone())));
+    r
+}
+
+/// Where `actor` runs.
+fn worker_of(r: &Rig, actor: &str) -> Option<String> {
+    r.fake
+        .actor("growth", actor)
+        .and_then(|a| a.status)
+        .and_then(|s| s.worker_assignment)
+        .map(|w| w.worker_pod)
+}
+
+/// A session on a worker Agent Substrate drains is
+/// suspended synchronously at its first moment without a request in
+/// flight; a request that comes meanwhile waits for that suspend; the next
+/// request resumes it on another worker, with the files it kept.
+#[tokio::test]
+async fn a_session_on_a_draining_worker_is_suspended_once_its_request_ends_and_resumes_elsewhere() {
+    let r = two_workers(kept()).await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    assert_eq!(worker_of(&r, &one).as_deref(), Some("w1"));
+    r.fake
+        .write_file("growth", &one, "/data/note", b"before the drain");
+    r.fake.drain_worker("w1");
+    r.fake.forget_calls();
+    r.door.sweep().await;
+    assert_eq!(r.fake.count("SuspendActor"), 0, "a request is in flight");
+    assert_eq!(state(&r, &one), ActorState::Running);
+    r.door.logged(&line(&id, 200));
+    r.door.sweep().await;
+    assert!(
+        until(Duration::from_secs(2), || state(&r, &one)
+            == ActorState::Suspended)
+        .await,
+        "suspended once its request ended"
+    );
+    assert_eq!(
+        r.fake.suspend_modes(),
+        [tenir_substrate::control::ate::DurabilityMode::Synchronous]
+    );
+    let (again, _) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    assert_eq!(again, one);
+    assert_eq!(worker_of(&r, &one).as_deref(), Some("w2"));
+    assert_eq!(
+        r.fake
+            .files("growth", &one)
+            .get("/data/note")
+            .map(Vec::as_slice),
+        Some(&b"before the drain"[..])
+    );
+}
+
+/// A session whose request outlasts the wait after its
+/// worker was marked is suspended anyway, and the request is cut. Here the
+/// wait is 300 ms instead of 2 minutes.
+#[tokio::test]
+async fn a_session_on_a_draining_worker_is_suspended_when_the_wait_is_over_with_a_request_in_flight()
+ {
+    let r = two_workers(kept()).await;
+    r.door.set_drain_wait(Duration::from_millis(300));
+    let (one, _id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.fake.drain_worker("w1");
+    r.door.sweep().await;
+    assert_eq!(state(&r, &one), ActorState::Running);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    r.door.sweep().await;
+    assert!(
+        until(Duration::from_secs(2), || state(&r, &one)
+            == ActorState::Suspended)
+        .await,
+        "suspended with its request in flight"
+    );
+}
+
+/// A list of the draining
+/// worker's sessions read before a drain's suspend ended, and answered
+/// after it, reads the session running: the drain does not take it back,
+/// so it is not suspended a second time. Fails when the drain puts back a
+/// session this server suspended after the list was read (a second
+/// suspend reads it again).
+#[tokio::test]
+async fn a_list_read_before_a_drain_s_suspend_ended_does_not_put_the_session_back() {
+    let r = two_workers(kept()).await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.delay("SuspendActor", Duration::from_millis(300));
+    r.fake.drain_worker("w1");
+    r.door.sweep().await;
+    assert!(
+        until(Duration::from_secs(1), || r.fake.in_server("SuspendActor")
+            == 1)
+        .await
+    );
+    r.fake.forget_calls();
+    // This sweep's list is read now, while the suspend is under way, and
+    // answered after it ended.
+    r.fake
+        .delay_answer("ListActors", Duration::from_millis(600));
+    r.door.sweep().await;
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(r.fake.count("GetActor"), 0, "{:?}", r.fake.calls());
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+    let flight = lock(&r.door.inner.flight);
+    assert!(!flight.life.draining.contains_key(&one));
+    assert!(!flight.life.running.contains_key(&one));
+}
+
+/// A draining session whose
+/// moment has passed is suspended whatever its backoff after a failed
+/// suspend says, since the worker does not wait. Order held: the worker is
+/// marked; the session's drain suspend fails, which backs it off 2 s; its
+/// moment, 400 ms after the mark, passes; the next sweep suspends it. Fails
+/// when the backoff holds it past its moment.
+#[tokio::test]
+async fn a_draining_session_past_its_moment_is_suspended_whatever_its_backoff_says() {
+    let r = two_workers(kept()).await;
+    r.door.set_drain_wait(Duration::from_millis(400));
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.fail(
+        "SuspendActor",
+        tonic::Code::Unavailable,
+        "the worker is unavailable",
+        1,
+    );
+    r.fake.drain_worker("w1");
+    r.door.sweep().await;
+    assert!(until(Duration::from_secs(1), || r.fake.count("SuspendActor") == 1).await);
+    assert_eq!(state(&r, &one), ActorState::Running);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    r.door.sweep().await;
+    assert!(
+        until(Duration::from_secs(1), || state(&r, &one)
+            == ActorState::Suspended)
+        .await,
+        "suspended once its moment passed, within the backoff of {:?}",
+        SUSPEND_BACKOFF_FIRST
+    );
+}
+
+/// The drain suspends of one
+/// worker run [`DRAIN_AT_ONCE`] at a time, and the others follow as places
+/// free; every session is suspended. Fails when every session's suspend
+/// starts at once.
+#[tokio::test]
+async fn a_draining_worker_s_sessions_are_suspended_at_most_four_at_once() {
+    let r = two_workers(kept()).await;
+    let mut sessions = Vec::new();
+    for n in 0..DRAIN_AT_ONCE + 2 {
+        let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), &format!("s{n}")).await;
+        r.door.logged(&line(&id, 200));
+        assert_eq!(worker_of(&r, &actor).as_deref(), Some("w1"));
+        sessions.push(actor);
+    }
+    r.fake.delay("SuspendActor", Duration::from_millis(400));
+    r.fake.drain_worker("w1");
+    r.door.sweep().await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    r.door.sweep().await;
+    assert_eq!(r.fake.count("SuspendActor"), DRAIN_AT_ONCE);
+    let all = || {
+        sessions
+            .iter()
+            .all(|s| state(&r, s) == ActorState::Suspended)
+    };
+    for _ in 0..20 {
+        if all() {
+            break;
+        }
+        r.door.sweep().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(all(), "every session suspended");
+    assert_eq!(r.fake.count("SuspendActor"), DRAIN_AT_ONCE + 2);
+    assert_eq!(r.fake.most_at_once("SuspendActor"), DRAIN_AT_ONCE);
+}
+
+/// A slot a drain
+/// suspend frees is taken by the worker's next ready session from the task
+/// that ended, with no sweep: one sweep starts the first four, and the two
+/// others follow as they end. Fails when a freed slot waits for the next
+/// sweep.
+#[tokio::test]
+async fn a_drain_slot_that_frees_is_taken_at_once_with_no_sweep() {
+    let r = two_workers(kept()).await;
+    let mut sessions = Vec::new();
+    for n in 0..DRAIN_AT_ONCE + 2 {
+        let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), &format!("s{n}")).await;
+        r.door.logged(&line(&id, 200));
+        sessions.push(actor);
+    }
+    r.fake.delay("SuspendActor", Duration::from_millis(300));
+    r.fake.drain_worker("w1");
+    r.door.sweep().await;
+    let all = || {
+        sessions
+            .iter()
+            .all(|s| state(&r, s) == ActorState::Suspended)
+    };
+    assert!(
+        until(Duration::from_secs(5), all).await,
+        "every session suspended after one sweep"
+    );
+    assert_eq!(r.fake.count("SuspendActor"), DRAIN_AT_ONCE + 2);
+    assert_eq!(r.fake.most_at_once("SuspendActor"), DRAIN_AT_ONCE);
+}
+
+/// A draining session
+/// busy until its deadline is suspended at the deadline, by a timer the
+/// sweep that saw the mark started, not at a later sweep. Fails when the
+/// suspend waits for a sweep.
+#[tokio::test]
+async fn a_draining_session_s_suspend_starts_at_its_deadline_with_no_sweep() {
+    let r = two_workers(kept()).await;
+    r.door.set_drain_wait(Duration::from_millis(400));
+    let (one, _id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.fake.request("growth", &one);
+    r.fake.drain_worker("w1");
+    r.door.sweep().await;
+    assert_eq!(r.fake.count("SuspendActor"), 0, "a request is in flight");
+    assert!(
+        until(Duration::from_secs(3), || state(&r, &one)
+            == ActorState::Suspended)
+        .await,
+        "suspended at its deadline with no sweep"
+    );
+}
+
+/// Past its deadline,
+/// a drain suspend that keeps failing is asked again at most once every
+/// [`DRAIN_RETRY`], however often the sweep runs. Fails when it is asked at
+/// every sweep.
+#[tokio::test]
+async fn a_drain_suspend_that_keeps_failing_past_its_deadline_waits_between_tries() {
+    let r = two_workers(kept()).await;
+    r.door.set_drain_wait(Duration::from_millis(100));
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.fail(
+        "SuspendActor",
+        tonic::Code::Unavailable,
+        "the worker is unavailable",
+        100,
+    );
+    r.fake.drain_worker("w1");
+    r.door.sweep().await;
+    // Its first try fails before its deadline; the try at the deadline
+    // fails too; then none within DRAIN_RETRY, however many sweeps.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let tries = r.fake.count("SuspendActor");
+    assert!((1..=2).contains(&tries), "{tries}");
+    let started = tokio::time::Instant::now();
+    while started.elapsed() < Duration::from_millis(1500) {
+        r.door.sweep().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        r.fake.count("SuspendActor") <= 2,
+        "{}",
+        r.fake.count("SuspendActor")
+    );
+    assert_eq!(state(&r, &one), ActorState::Running);
+}
+
+/// A session on a
+/// draining worker that waits for its turn among the worker's four is no
+/// session to make room with: a room suspend of it would run beside the
+/// four. With every place taken, a new session is refused instead. Fails
+/// when the room suspend picks it.
+#[tokio::test]
+async fn a_room_suspend_does_not_pick_a_session_of_a_draining_worker() {
+    let at_once = DRAIN_AT_ONCE + 1;
+    let r = two_workers(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = u32::try_from(at_once).unwrap();
+    }))
+    .await;
+    for n in 0..at_once {
+        let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), &format!("s{n}")).await;
+        r.door.logged(&line(&id, 200));
+        assert_eq!(worker_of(&r, &actor).as_deref(), Some("w1"));
+    }
+    r.fake.delay("SuspendActor", Duration::from_millis(600));
+    r.fake.drain_worker("w1");
+    r.door.sweep().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(r.fake.in_server("SuspendActor"), DRAIN_AT_ONCE);
+    let refused = refusal(
+        &r.ask(serving("x", Claims::Pod(LISTED_POD), Some("new")))
+            .await,
+    );
+    assert_eq!(refused.0, 503, "{refused:?}");
+    assert_eq!(r.fake.most_at_once("SuspendActor"), DRAIN_AT_ONCE);
+}
+
+/// What the driver logs of a 503 the door answered for a request it let in,
+/// for a later change that tells a dead process apart on a real Agent
+/// Substrate: the line's flags, Envoy's details, the body's length and the
+/// router's `x-envoy-upstream-service-time` from the door's metadata, and
+/// nothing of another status.
+#[test]
+fn the_driver_logs_what_the_door_s_line_says_of_a_503() {
+    let mut message = terminated_line("r1", Duration::ZERO);
+    let entry = &mut message.http_logs.as_mut().unwrap().log_entry[0];
+    entry.response.as_mut().unwrap().response_code_details = "via_upstream".into();
+    let common = entry.common_properties.get_or_insert_default();
+    common.response_flags = Some(ResponseFlags {
+        upstream_connection_termination: true,
+        downstream_connection_termination: true,
+        ..Default::default()
+    });
+    common.metadata = Some(Metadata {
+        filter_metadata: [(
+            "tenir.door.answer".to_owned(),
+            Struct {
+                fields: [(
+                    "upstream_service_time".to_owned(),
+                    Value {
+                        kind: Some(ValueKind::StringValue("7".into())),
+                    },
+                )]
+                .into(),
+            },
+        )]
+        .into(),
+    });
+    assert_eq!(
+        facts_of_503(entry).as_deref(),
+        Some(
+            "response flags UC,DC, details \"via_upstream\", body 95 bytes, x-envoy-upstream-service-time \"7\", router's first byte after none, connection failure \"none\""
+        )
+    );
+    entry.response.as_mut().unwrap().response_code = Some(200);
+    assert_eq!(facts_of_503(entry), None);
+}
+
+/// The driver's line
+/// for a 503 is bounded for each agent, [`LINES_503_PER_MINUTE`] a minute,
+/// whatever rate a caller or an agent sets, and the first line of the next
+/// minute says how many were left out. Another agent has its own bound.
+#[test]
+fn the_line_for_a_503_is_bounded_for_each_agent_each_minute() {
+    let mut said = Said503::default();
+    let start = tokio::time::Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    for n in 0..LINES_503_PER_MINUTE {
+        assert_eq!(said.admit("notes", at(n as u64)), Some(0));
+    }
+    for n in 0..25 {
+        assert_eq!(said.admit("notes", at(100 + n)), None);
+    }
+    assert_eq!(said.admit("other", at(200)), Some(0));
+    assert_eq!(said.admit("notes", at(60_000)), Some(25));
+    assert_eq!(said.admit("notes", at(60_001)), Some(0));
+}
+
+/// The lines for a 503
+/// left out in an agent's minute are counted and written by the sweep once
+/// the minute has ended, when no later line of that agent comes to say so;
+/// once, and then forgotten. Fails when only the agent's next line says
+/// them.
+#[test]
+fn the_left_out_503_lines_are_written_by_the_sweep_with_no_later_line() {
+    let mut said = Said503::default();
+    let start = tokio::time::Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    for n in 0..LINES_503_PER_MINUTE + 7 {
+        said.admit("notes", at(n as u64));
+    }
+    assert_eq!(said.admit("other", at(100)), Some(0));
+    assert_eq!(said.due(at(59_999)), []);
+    assert_eq!(said.due(at(60_000)), [("notes".to_owned(), 7)]);
+    assert_eq!(said.due(at(120_000)), []);
+    assert!(said.agents.is_empty());
+    assert_eq!(said.admit("notes", at(120_001)), Some(0));
+}

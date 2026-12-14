@@ -1,11 +1,10 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The placement's render for an agent (design 5, 19.1, 19.6, 19.9, 19.10,
-//! 19.13): an accepted, placed agent's file under `apps/`, rendered from its
-//! placement entry, and its team's session driver under
-//! `system/tenir-runs-<team>/`, with the team's first agent, removed with its
-//! last. The fixture `agents-placed` is a platform the planner and the
+//! The placement's render for an agent: an accepted, placed agent's file under
+//! `apps/`, rendered from its placement entry, and its team's session driver
+//! under `system/tenir-runs-<team>/`, with the team's first agent, removed with
+//! its last. The fixture `agents-placed` is a platform the planner and the
 //! renderer build (`crates/tenir-keeper/tests/place_agent.rs`). Nothing here
 //! has run on a cluster.
 
@@ -202,6 +201,7 @@ fn a_placed_agent_renders_its_file_and_its_team_s_driver() {
         [
             "platform/lab/system/tenir-runs-growth/namespace.yaml",
             "platform/lab/system/tenir-runs-growth/scenario.yaml",
+            "platform/lab/system/tenir-runs-growth/session-driver-workers.yaml",
             "platform/lab/system/tenir-runs-growth/session-driver.yaml",
             "platform/lab/apps/growth/release-helper.yaml",
         ]
@@ -327,7 +327,7 @@ fn a_placed_agent_s_objects_are_kubernetes_objects() {
     let spec = deployment.spec.unwrap();
     assert_eq!(spec.replicas, Some(2));
     // A new replica is ready for 30 seconds before an old one stops: long
-    // enough for the door's DNS to have seen it (design 19.9).
+    // enough for the door's DNS to have seen it.
     assert_eq!(spec.min_ready_seconds, Some(30));
     // The default strategy, which for two replicas is a surge of one and
     // none unavailable: both old replicas stay until a new one is ready.
@@ -335,7 +335,7 @@ fn a_placed_agent_s_objects_are_kubernetes_objects() {
 }
 
 #[test]
-fn the_driver_s_deployment_is_what_design_19_9_says() {
+fn the_driver_s_pod_has_its_account_image_client_and_probes() {
     let tree = rendered(&placed(&[RELEASE_HELPER]));
     let all = objects(&tree, DRIVER);
     let deployment: Deployment = typed(object(&all, "Deployment", "session-driver"));
@@ -380,7 +380,7 @@ fn the_driver_s_deployment_is_what_design_19_9_says() {
             .as_str()
     };
     // The one client the driver admits: the door's identity, in the door's
-    // fixed namespace, the namespace its network policy lets in (S41 b).
+    // fixed namespace, the namespace its network policy lets in.
     let args = container.args.as_ref().unwrap();
     let at = args.iter().position(|a| a == "--door-identity").unwrap();
     assert_eq!(
@@ -654,9 +654,11 @@ fn two_agents_of_one_team_share_a_driver_and_a_second_team_has_its_own() {
         [
             "platform/lab/system/tenir-runs-claims/namespace.yaml",
             "platform/lab/system/tenir-runs-claims/scenario.yaml",
+            "platform/lab/system/tenir-runs-claims/session-driver-workers.yaml",
             "platform/lab/system/tenir-runs-claims/session-driver.yaml",
             "platform/lab/system/tenir-runs-growth/namespace.yaml",
             "platform/lab/system/tenir-runs-growth/scenario.yaml",
+            "platform/lab/system/tenir-runs-growth/session-driver-workers.yaml",
             "platform/lab/system/tenir-runs-growth/session-driver.yaml",
             "platform/lab/apps/claims/intake.yaml",
             "platform/lab/apps/growth/notes.yaml",
@@ -711,6 +713,7 @@ fn the_last_agent_of_a_team_takes_its_driver_with_it() {
         [
             "platform/lab/system/tenir-runs-claims/namespace.yaml",
             "platform/lab/system/tenir-runs-claims/scenario.yaml",
+            "platform/lab/system/tenir-runs-claims/session-driver-workers.yaml",
             "platform/lab/system/tenir-runs-claims/session-driver.yaml",
             "platform/lab/apps/claims/intake.yaml",
         ]
@@ -894,7 +897,7 @@ fn a_team_s_quota_has_room_for_a_rollout_of_its_driver() {
 /// An agent's file is rendered from its placement entry and the charter
 /// alone: what its owner later does to its workload file, whether a change,
 /// its removal, or making it a task, renders nothing until Tenir places it
-/// again (design 19.13).
+/// again.
 #[test]
 fn a_placed_agent_renders_from_its_entry_whatever_its_file_now_says() {
     let record = placed(&[RELEASE_HELPER]);

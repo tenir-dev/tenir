@@ -1,9 +1,8 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The driver's answer to the door (design 6.4, 19.3, 19.5, 19.6, 19.9 and
-//! 19.10): the gRPC server on the driver's one port, 9001, over TLS
-//! ([`tls`]), which serves three services and nothing else.
+//! The driver's answer to the door: the gRPC server on the driver's one port,
+//! 9001, over TLS ([`tls`]), which serves three services and nothing else.
 //!
 //! - **Envoy's external authorisation** (`envoy.service.auth.v3.Authorization`):
 //!   may this caller call, and which actor serves it.
@@ -21,23 +20,23 @@
 //!
 //! 1. **Not acting: refuse.** A replica that does not act answers every
 //!    question 503 with `Retry-After`, whatever the door believes about who
-//!    leads (S39 e). It looks again after anything that waits: a find, an
+//!    leads. It looks again after anything that waits: a find, an
 //!    open, the lock of a session.
 //! 2. **Whose route.** The team and the agent come from the route the door
 //!    puts in the check's context (`route`: `<team>/<agent>`, or
 //!    `<team>/<agent>/_candidate`), never from a header or the path. A route
 //!    of another team is refused (403); an agent this driver does not hold is
 //!    404 only when the driver knows it does not exist, and otherwise 503
-//!    with `Retry-After` ([`Missing`], S47 b). The candidate route's version is the path's segment after
+//!    with `Retry-After` ([`Missing`]). The candidate route's version is the path's segment after
 //!    `_candidate/`, which the door's route requires; the agent's file must
 //!    hold it ([`Driver::admit`]).
 //! 3. **Who asks.** [`VerifiedCaller::from_door`], from the verified claims
 //!    the door puts in the check's metadata under [`crate::POD_CLAIMS`] or
 //!    [`crate::ACTOR_CLAIMS`], and nothing else: exactly one issuer's key, whose
 //!    claims carry a `sub`. Both keys, neither, or a key whose claims carry no
-//!    `sub` are refused, 403 (S33 e, N1, N3). So is a token that lives longer
+//!    `sub` are refused, 403. So is a token that lives longer
 //!    than its issuer's bound or does not say how long, and a pod's token
-//!    bound to no pod (design 6.2, S45 b; [`crate::caller`]). No header and no token is read
+//!    bound to no pod ([`crate::caller`]). No header and no token is read
 //!    for identity: the door sends neither `authorization` nor a cookie.
 //! 4. **Which session.** `Tenir-Session` and `Tenir-Tenant`, through
 //!    [`Ask`].
@@ -59,7 +58,7 @@
 //!    find and the open run as one task, one at a time for one session, so
 //!    that a caller's ten requests for a new session make one actor, and the
 //!    door's deadline drops neither (`Door::find_or_open`).
-//! 7. **A place to run** (design 6.4 step 3). A session that does not run
+//! 7. **A place to run**. A session that does not run
 //!    takes a place of the agent's `atOnce` when its request is let in, and
 //!    the router resumes it. With every place taken, the running session
 //!    that has been quiet longest and has no request in flight is suspended
@@ -77,7 +76,7 @@
 //!
 //! | When | Status | Body | Headers |
 //! | --- | --- | --- | --- |
-//! | Allowed | (the door passes it on) | | request: `ate-target-actor` |
+//! | Allowed | (the door passes it on) | | request: `ate-target-actor`; response, after a revert until the next save: `Tenir-Session-Restored` |
 //! | Not acting | 503 | this replica does not lead | `Retry-After`, `content-type` |
 //! | Another team's route, no route, a path not under the route | 403 | why | `content-type` |
 //! | An agent no ConfigMap names, in a read begun at most [`READ_FRESH`] before the question | 404 | why | `content-type` |
@@ -87,7 +86,8 @@
 //! | `DELETE …/_tenir/session`: the session ended | 204 | | |
 //! | `DELETE …/_tenir/session`: no such session of the caller's; a tenant named in `Tenir-Tenant`; another method | 404, 403, 405 | a fixed sentence ([`Sentence`]) | `content-type` |
 //! | Another call under `_tenir/` | 501 | not built yet | `content-type` |
-//! | A session Agent Substrate reads crashed | 503 | a fixed sentence ([`Sentence::Crashed`]) | `content-type` |
+//! | A session Agent Substrate reads crashed with no durable save, or crashed again after three reverts in ten minutes | 503 | a fixed sentence ([`Sentence::Crashed`], [`Sentence::CrashedOften`]) | `content-type` |
+//! | A session that crashed again after one revert by a replica that has not led alone for ten minutes: reverted when it has, or sooner, once that revert is ten minutes old | 503 | a fixed sentence ([`Sentence::RestoredLater`]) | `Retry-After` (the seconds until then), `content-type` |
 //! | A session with an end under way; one with a suspend under way, or a place being made for it, past [`WAIT_MOST`] | 503 ([`Answer::TryLater`]) | a fixed sentence | `Retry-After`, `content-type` |
 //! | `sessions.max` | 429 ([`Answer::Full`]) | why | `content-type` |
 //! | `atOnce`: a session that does not run, of an agent with `atOnce` sessions running and none of them free to suspend | 503 ([`Answer::AtOnce`]) | why | `Retry-After` ([`AT_ONCE_RETRY_AFTER_SECONDS`]), `content-type` |
@@ -97,7 +97,7 @@
 //! | A fault of the driver or of Substrate's answer | 500 ([`Answer::Fault`]) | a fixed sentence ([`Sentence`]) | `content-type` |
 //!
 //! A fixed sentence names the request's id, the door's `x-request-id`, and
-//! the driver's log holds the cause under the same id (design 19.5, S45 c):
+//! the driver's log holds the cause under the same id:
 //! the cause may hold Agent Substrate's error text, which no caller reads.
 //!
 //! # Envoy's deadline
@@ -105,10 +105,10 @@
 //! The door gives up on a question after its filter's timeout, 3 s
 //! (`DRIVER_ANSWER_TIMEOUT` in the door's render), and refuses the request
 //! 503 with `Retry-After` and a sentence of its own (`status_on_error` and
-//! the door's mapping of its local replies, S47 a). The find of a session
+//! the door's mapping of its local replies). The find of a session
 //! this server does not hold in memory, and the open after it when the
 //! session is not there, run as one task of their own, which the handler
-//! only waits for (`Door::find_or_open`, S47 d): Envoy dropping the
+//! only waits for (`Door::find_or_open`): Envoy dropping the
 //! handler drops the wait and not the reads or the open. When they end the
 //! session is kept as found, so the caller's retry is answered from memory,
 //! and a retry that comes while they run waits on the same task. So a
@@ -132,7 +132,7 @@
 //!   person with `kubectl`) is still answered from memory until the next
 //!   pass lists the team's actors without it: up to one pass, `--tick`
 //!   (30 s by default). Until then the door sends its requests to an actor
-//!   that is gone, and the router refuses them. A later slice may drop the
+//!   that is gone, and the router refuses them. A later release may drop the
 //!   entry when the access log shows the router's 404 or 503 for that actor.
 //! - **The opens under way**, one lock for each session being opened:
 //!   removed when its open ends, so bounded by the opens in flight.
@@ -153,7 +153,7 @@
 //! that was not found. So a caller the agent lists can make the driver ask
 //! Substrate once for every request it sends with a new session name, an
 //! agent at `sessions.max` or `atOnce` included (each then ends in 429 or
-//! 503). The sessions it can make are bounded by `atOnce` (S44). That is bounded
+//! 503). The sessions it can make are bounded by `atOnce`. That is bounded
 //! by the caller's own request rate. The finds and opens it starts run one
 //! at a time for one session name, under that name's lock. A question takes
 //! the lock in its own handler and starts a task only once it holds it, so
@@ -166,22 +166,22 @@
 //!
 //! # `atOnce` at run time
 //!
-//! `atOnce` bounds the sessions that run, serving and candidate together
-//! (design 6.4 step 3, S44). A new session starts suspended, so an open
+//! `atOnce` bounds the sessions that run, serving and candidate together.
+//! A new session starts suspended, so an open
 //! counts it towards `sessions.max` alone ([`Driver::open_session`]); a
 //! request that would resume a session needs a place to run, which this
 //! server gives under its one lock , so two requests that race
 //! for the last place get one. When every place is taken, it suspends the
 //! quietest running session with no request in flight and gives its place.
 //! When none can be suspended, the request is refused with 503 and
-//! `Retry-After`, from memory and before any call or lock of the driver's
-//! (S46 a): a caller that sends new names to an agent that runs all it may
+//! `Retry-After`, from memory and before any call or lock of the driver's:
+//! a caller that sends new names to an agent that runs all it may
 //! queues nothing. A full `sessions.max` is refused as before.
 //!
 //! # A session's life
 //!
 //! The server times each session from the requests in flight it counts
-//! ([`Door::sweep`], design section 7): it suspends a session idle for
+//! ([`Door::sweep`]): it suspends a session idle for
 //! `suspendAfter`, saves one that has run for `saveEvery` at its first
 //! moment with no request in flight, deletes one idle for
 //! `sessions.expireAfter` (a candidate session after 10 minutes), and ends
@@ -195,11 +195,37 @@
 //! replica let in may still be in flight, and their log lines may never
 //! come here.
 //!
+//! # What goes wrong
+//!
+//! - **A worker that drains.** The sweep lists the worker pods marked for
+//!   deletion ([`crate::workers`]) while sessions run, and suspends each
+//!   session on such a worker synchronously at its first moment without a
+//!   request in flight, [`DRAIN_WAIT`] after the mark at the latest; its
+//!   requests wait for that suspend meanwhile.
+//! - **A crash.** A session Agent Substrate reads crashed is reverted to
+//!   its last durable save ([`Driver::revert`]), by the sweep or by the
+//!   question that finds it; its allowed answers then carry
+//!   `Tenir-Session-Restored` until it is saved again. One with no durable
+//!   save, or that crashed [`crate::driver::CRASHES_MOST`] times within
+//!   [`crate::driver::CRASH_WINDOW`], is refused with a fixed sentence,
+//!   holds no place, and its caller may end it. One that a replica will
+//!   not revert yet ([`crate::driver::Reverted::NotYet`]) is refused the same way, with
+//!   its own sentence and a `Retry-After`, and reverted once the replica
+//!   may. Each signal is Agent
+//!   Substrate's own word: a list, a read, a suspend's answer.
+//!
 //! # Not here
 //!
-//! `Tenir-Session-Restored` after a revert (step 4), and reverts: this
-//! server never calls [`Driver::revert`] (see `Door::logged`, where it
-//! will). A crashed session is refused, and its caller may end it.
+//! **A dead process.** A session whose process exited inside a sandbox
+//! that runs stays `RUNNING` in Agent Substrate, and its requests get
+//! the router's `503 … connection termination`
+//! ([`envoy::CONNECTION_TERMINATION`]). This server does not act on a 503
+//! its access log shows, whatever its body: it reverts nothing, marks
+//! nothing crashed, refuses nothing and reads nothing of Agent Substrate
+//! for it. The caller reads the 503, and may end the session. A 503 of that
+//! body is no proof of a dead process: the door's own Envoy writes the same
+//! one when its connection to the router drops, and an agent can answer it
+//! itself. See `Door::logged` for what a revert on it will need.
 
 mod acts;
 pub use acts::Swept;
@@ -253,6 +279,20 @@ pub const SESSION_HEADER: &str = "tenir-session";
 pub const TENANT_HEADER: &str = "tenir-tenant";
 /// The header the door makes its own request id in.
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
+/// The header of an answer from a session reverted to its last save, until
+/// it is saved again.
+pub const RESTORED_HEADER: &str = "tenir-session-restored";
+
+/// What `Tenir-Session-Restored` says for a save at `save`: the time in
+/// RFC 3339, UTC, to the second, rounded down, so never later than the save.
+pub fn restored_value(save: std::time::SystemTime) -> String {
+    let second = save
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    k8s_openapi::jiff::Timestamp::from_second(second)
+        .unwrap_or(k8s_openapi::jiff::Timestamp::UNIX_EPOCH)
+        .to_string()
+}
 
 /// What a refusal of a passing condition asks the caller to wait, in
 /// seconds: about the time a new leader takes to be found by the door.
@@ -275,6 +315,51 @@ pub const HOLD_FOR: Duration = Duration::from_secs(WAIT_MOST.as_secs() + RETRY_A
 /// How often the server looks at its sessions' life: idle suspends, saves
 /// and expiry ([`Door::sweep`]).
 pub const SWEEP_EVERY: Duration = Duration::from_secs(1);
+/// How long after its worker was marked for deletion a session's suspend
+/// waits for its requests in flight at most: then it is
+/// suspended, and a request still in flight is cut. The worker pods hold
+/// `SIGTERM` back longer than this and the time to see the mark and make
+/// the suspends (`preStopSeconds`, 150 s).
+pub const DRAIN_WAIT: Duration = Duration::from_secs(120);
+/// How many sessions of one draining worker are suspended at once: the others wait for a place, earliest deadline first, a
+/// session with no request in flight before one whose request is cut.
+///
+/// Runs on a real Agent Substrate timed one synchronous suspend at a time: 0.5 s with
+/// a few files, 1.3 to 1.6 s with 100 MB kept, 3.3 s when it cut
+/// a request in flight; suspends in parallel on one worker were not
+/// tried, and five session starts at once on the workers took 11.4 s where
+/// one took 8.4 s: they share the node's CPU and disk. Four at once
+/// keeps that sharing small, and is the number to measure on a cluster.
+///
+/// The worst case is every session on the worker busy until its deadline,
+/// [`DRAIN_WAIT`] after the mark. From the code: the sweep that first sees
+/// the mark (within a second of it, [`SWEEP_EVERY`], and its two reads)
+/// keeps each session's deadline by the mark's time and starts a timer for
+/// it; at the deadline the timer starts the first four suspends, and each
+/// suspend that ends starts the worker's next session from its own task,
+/// so the slots stay full with no wait for a sweep. The worker gets
+/// `SIGTERM` no sooner than the pool's `preStopSeconds`, 150 s, after the
+/// mark, so 30 s are left after the deadline, less the offset between this
+/// replica's clock and the API server's. At 3.3 s for each suspend, nine
+/// waves of four fit: 36 such sessions (72 at 1.6 s), if four take no
+/// longer than one, which no run has measured. Sessions that become free
+/// before their deadline are suspended as they do, at the next sweep or as
+/// a slot frees, four at a time, so a worker of sessions that are not all
+/// busy for 2 minutes drains far more. Past the bound, a suspend still to
+/// run when the worker gets `SIGTERM` fails (the worker is unavailable):
+/// Agent Substrate reads the session crashed, and the driver reverts
+/// it to its last durable save, losing what it wrote since; one with no
+/// durable save is refused, and its caller ends it. After a change of the
+/// leading driver, a session with no request in flight is taken as free
+/// only once the new leader has led for the agent's answer limit and
+/// [`LOG_SLACK`]; before that it waits for that moment or its deadline,
+/// whichever comes first.
+pub const DRAIN_AT_ONCE: usize = 4;
+/// How long after a failed suspend of a session past its drain deadline
+/// the server asks it again: not at every sweep, since the worker is going
+/// and a failure says it is gone or busy; until a list reads the session
+/// crashed, or the suspend succeeds.
+pub const DRAIN_RETRY: Duration = Duration::from_secs(3);
 /// How long the server waits before it asks again a suspend that failed or
 /// found its session between two states; the wait doubles at each failure
 /// in a row, up to [`SUSPEND_BACKOFF_MOST`]. The session keeps its place
@@ -285,8 +370,8 @@ pub const SUSPEND_BACKOFF_MOST: Duration = Duration::from_secs(60);
 /// How many suspends and ends one sweep runs at once.
 pub const SWEEP_IN_FLIGHT: usize = 16;
 /// How often an access-log stream looks whether this replica still serves:
-/// a stream ends within this of the replica no longer serving (design 19.9
-/// asks for about 100 ms).
+/// a stream ends within this of the replica no longer serving (about
+/// 100 ms is the aim).
 pub const STREAM_LOOK: Duration = Duration::from_millis(50);
 /// How long a client has to finish its TLS handshake.
 pub const HANDSHAKE_TIME: Duration = Duration::from_secs(10);
@@ -300,13 +385,13 @@ pub const IN_FLIGHT_MOST: usize = 100_000;
 pub const LOG_SLACK: Duration = Duration::from_secs(5);
 
 /// How recent a read of the team's agent ConfigMaps must be for the driver
-/// to answer that an agent it does not serve does not exist (S47 b): one
+/// to answer that an agent it does not serve does not exist: one
 /// that began at most this long before the question arrived. An older read
 /// is made again, at most one at a time, so a caller that asks for an agent
 /// that is gone costs at most about one list of the ConfigMaps a second.
 pub const READ_FRESH: Duration = Duration::from_secs(1);
 
-/// Why a driver serves no file of an agent the door asks about (S47 b).
+/// Why a driver serves no file of an agent the door asks about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Missing {
     /// The driver knows the agent does not exist: a read of the team's
@@ -317,7 +402,7 @@ pub enum Missing {
     /// The agent may exist, and the driver has no file of it to serve from:
     /// no read has ended since this replica started; a ConfigMap names the
     /// agent and its file is not taken yet (a new agent before the next
-    /// pass, or a file that cannot be read after a restart, design 19.1); or
+    /// pass, or a file that cannot be read after a restart); or
     /// the driver could not read the ConfigMaps in time to tell. The words
     /// are the cause, for the driver's log: 503 with `Retry-After` and a
     /// fixed sentence ([`Sentence::NotRead`]).
@@ -526,7 +611,7 @@ struct Open {
     until: Instant,
 }
 
-/// The requests in flight, for each actor (design 6.4, 19.5): one more when
+/// The requests in flight, for each actor: one more when
 /// a question is allowed, one fewer when its log line arrives, matched by
 /// the request id the door makes. A request whose line never comes is given
 /// up after the route's answer limit and [`LOG_SLACK`]. A line for a request
@@ -620,7 +705,8 @@ impl Flight {
     }
 
     /// A pass of `term` listed `seen` after `since`: the sessions' life
-    /// takes it, a session with a request in flight staying running.
+    /// takes it, a session with a request in flight staying running, and a
+    /// crashed one whose revert is `unanswered` staying crashed.
     /// The sessions the list read running that this server suspended
     /// after the list was read, which stay suspended, are returned, for
     /// [`say_kept`].
@@ -629,11 +715,16 @@ impl Flight {
         term: u64,
         since: Instant,
         seen: &[crate::driver::Seen],
+        unanswered: impl Fn(&str) -> bool,
     ) -> Vec<String> {
         let actors = &self.actors;
-        self.life.listed(term, since, seen, |actor| {
-            actors.get(actor).is_some_and(|(n, _)| *n > 0)
-        })
+        self.life.listed(
+            term,
+            since,
+            seen,
+            |actor| actors.get(actor).is_some_and(|(n, _)| *n > 0),
+            unanswered,
+        )
     }
 
     /// A pass listed `actors` after `since`: an actor with nothing in
@@ -688,6 +779,119 @@ fn line_age(common: Option<&envoy::AccessLogCommon>, wall: std::time::SystemTime
         .unwrap_or(Duration::ZERO)
 }
 
+/// How many lines for a 503 the driver writes for each agent in a minute
+/// (`Said503`).
+pub const LINES_503_PER_MINUTE: usize = 10;
+
+/// The bound on the driver's lines for the 503s the door answered: at most
+/// [`LINES_503_PER_MINUTE`] for each agent in a minute, a minute that
+/// starts with the agent's first line after the last one ended. The lines
+/// left out are counted, and the first line of the next minute says how
+/// many; with no such line, the sweep writes the count once the minute has
+/// ended ([`Said503::due`]), so an agent's count is written at most once a
+/// minute and none is kept for ever. The lines are there for the suite's `agent-fault-worker`, which
+/// records what the door's line carries when an agent's process dies, and
+/// for the later change that will tell a dead process apart from them;
+/// nothing acts on them. Without the bound, a caller or an agent that
+/// answers 503 sets the rate of the driver's log.
+#[derive(Debug, Default)]
+struct Said503 {
+    /// By agent: when its minute began, the lines written in it, and the
+    /// lines left out.
+    agents: HashMap<String, (Instant, usize, usize)>,
+}
+
+/// A minute of [`Said503`].
+const MINUTE: Duration = Duration::from_secs(60);
+
+impl Said503 {
+    /// The agents whose minute has ended at `now` with lines left out, each
+    /// with how many, for the sweep to write: they are forgotten, so the
+    /// agent's next line starts a new minute and says nothing of them.
+    fn due(&mut self, now: Instant) -> Vec<(String, usize)> {
+        let mut due = Vec::new();
+        self.agents.retain(|agent, (began, _, left)| {
+            if now.saturating_duration_since(*began) < MINUTE {
+                return true;
+            }
+            if *left > 0 {
+                due.push((agent.clone(), *left));
+            }
+            false
+        });
+        due.sort();
+        due
+    }
+
+    /// Whether a line for a 503 of `agent` at `now` is written: `Some`
+    /// with the lines left out in the minute before, which it says, or
+    /// `None` when it is left out.
+    fn admit(&mut self, agent: &str, now: Instant) -> Option<usize> {
+        self.agents.retain(|_, (began, _, left)| {
+            now.saturating_duration_since(*began) < MINUTE || *left > 0
+        });
+        let entry = self.agents.entry(agent.to_owned()).or_insert((now, 0, 0));
+        let (began, written, left) = entry;
+        if now.saturating_duration_since(*began) >= MINUTE {
+            let before = *left;
+            *entry = (now, 1, 0);
+            return Some(before);
+        }
+        if *written < LINES_503_PER_MINUTE {
+            *written += 1;
+            Some(0)
+        } else {
+            *left += 1;
+            None
+        }
+    }
+}
+
+/// What the door's log line says of a 503 it answered for a request this
+/// server let in, for the driver's log: what a later change needs to tell a
+/// dead process from the door's own reply and from an agent's answer (the
+/// suite's `agent-fault-worker` records it on a real Agent Substrate). Its
+/// response flags, Envoy's details of the status (`via_upstream`: the
+/// router's answer, passed on), the body's length, whether the answer
+/// carried the router's `x-envoy-upstream-service-time` (in the door's
+/// metadata, `tenir.door.answer`), when the router's first byte came, and
+/// why the connection to the router failed. No header of the request, no
+/// body, no claim. `None` for another status.
+fn facts_of_503(entry: &envoy::HttpAccessLogEntry) -> Option<String> {
+    let response = entry.response.as_ref()?;
+    if response.response_code != Some(503) {
+        return None;
+    }
+    let common = entry.common_properties.as_ref();
+    let flags = common
+        .and_then(|c| c.response_flags.as_ref())
+        .map_or_else(|| "-".to_owned(), envoy::ResponseFlags::codes);
+    let service_time = common
+        .and_then(|c| c.metadata.as_ref())
+        .and_then(|m| m.filter_metadata.get("tenir.door.answer"))
+        .and_then(|s| s.fields.get("upstream_service_time"))
+        .and_then(|v| match &v.kind {
+            Some(prost_types::value::Kind::StringValue(text)) => Some(format!("{text:?}")),
+            Some(prost_types::value::Kind::NumberValue(n)) => Some(n.to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "none".to_owned());
+    let first_byte = common
+        .and_then(|c| c.time_to_first_upstream_rx_byte.as_ref())
+        .map_or_else(
+            || "none".to_owned(),
+            |d| format!("{} ms", d.seconds * 1000 + i64::from(d.nanos / 1_000_000)),
+        );
+    let failure = common
+        .map(|c| c.upstream_transport_failure_reason.as_str())
+        .filter(|r| !r.is_empty())
+        .unwrap_or("none");
+    Some(format!(
+        "response flags {flags}, details {:?}, body {} bytes, x-envoy-upstream-service-time {service_time}, router's first byte after {first_byte}, connection failure {failure:?}",
+        response.response_code_details, response.response_body_bytes
+    ))
+}
+
 /// A refusal, as the door gets it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
@@ -701,8 +905,8 @@ pub struct Refused {
     pub cause: Option<(Sentence, String)>,
 }
 
-/// The kinds of refusal whose words are a fixed sentence, not their cause
-/// (design 19.5, register S45 c): a cause may hold Agent Substrate's error
+/// The kinds of refusal whose words are a fixed sentence, not their cause:
+/// a cause may hold Agent Substrate's error
 /// text, a holder's pod name or a panic's message, which no caller reads.
 /// The caller gets the sentence, with the request's id when the door gave
 /// one; the driver's log gets the cause, with the same id.
@@ -713,15 +917,24 @@ pub enum Sentence {
     /// A passing condition: 503 with `Retry-After`.
     Later,
     /// An agent whose file the driver has not read, or cannot take yet,
-    /// and which may exist ([`Missing::NotRead`], S47 b): 503 with
+    /// and which may exist ([`Missing::NotRead`]): 503 with
     /// `Retry-After`.
     NotRead,
     /// A version that cannot be used: 503 without `Retry-After`; its owner
     /// reads why in the agent's `VersionUnusable` Event.
     VersionUnusable,
-    /// A session Agent Substrate reads crashed: 503 without `Retry-After`.
-    /// Until crash reverts are built, the caller ends it and starts again.
+    /// A session Agent Substrate reads crashed and holds no durable save
+    /// of: 503 without `Retry-After`. The caller ends it and starts again.
     Crashed,
+    /// A session that crashed again after three reverts in ten minutes:
+    /// 503 without `Retry-After`. The caller ends it and starts again.
+    CrashedOften,
+    /// A session that crashed again after a revert by a replica that has
+    /// not yet led alone for ten minutes ([`crate::driver::Reverted::NotYet`]): 503 with
+    /// `Retry-After`, the seconds until that replica may revert it: the
+    /// sooner of its having led alone for ten minutes and its own reverts of
+    /// the session leaving that window.
+    RestoredLater,
     /// `DELETE …/_tenir/session` for a session of the caller's that does
     /// not exist: 404.
     NoSession,
@@ -753,7 +966,13 @@ impl Sentence {
                 "the version this agent gives new sessions cannot be used now, and its owner sees why in the agent's events{id}"
             ),
             Sentence::Crashed => format!(
-                "this session has crashed, and {team}'s session driver does not restore a crashed session yet: end it with DELETE on its _tenir/session path, and the same name then opens a new, empty session{id}"
+                "this session has crashed before its first save, so {team}'s session driver has nothing to restore it to: end it with DELETE on its _tenir/session path, and the same name then opens a new, empty session{id}"
+            ),
+            Sentence::CrashedOften => format!(
+                "this session has crashed again soon after it was restored, and {team}'s session driver restores it no more: end it with DELETE on its _tenir/session path, and the same name then opens a new, empty session{id}"
+            ),
+            Sentence::RestoredLater => format!(
+                "this session has crashed again soon after it was restored, and {team}'s session driver, which began to lead lately and cannot know every restore of it, restores it once it may, in the seconds Retry-After gives: try again then, or end it with DELETE on its _tenir/session path to start a new, empty session at once{id}"
             ),
             Sentence::NoSession => {
                 format!("there is no session of yours under this name to end{id}")
@@ -798,8 +1017,10 @@ impl Refused {
     fn fixed(kind: Sentence, cause: String) -> Self {
         let (status, retry_after) = match kind {
             Sentence::Fault => (500, None),
-            Sentence::Later | Sentence::NotRead => (503, Some(RETRY_AFTER_SECONDS)),
-            Sentence::VersionUnusable | Sentence::Crashed => (503, None),
+            Sentence::Later | Sentence::NotRead | Sentence::RestoredLater => {
+                (503, Some(RETRY_AFTER_SECONDS))
+            }
+            Sentence::VersionUnusable | Sentence::Crashed | Sentence::CrashedOften => (503, None),
             Sentence::NoSession => (404, None),
             Sentence::SharedTenant => (403, None),
             Sentence::OnlyDelete => (405, None),
@@ -849,9 +1070,13 @@ impl From<OpenError> for Refused {
 /// The answer the server decided on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
-    /// Allowed, to this actor of the team's atespace.
+    /// Allowed, to this actor of the team's atespace. After a revert, until
+    /// the session is saved again, `restored` is what
+    /// `Tenir-Session-Restored` says: a time no later than the save the
+    /// session went back to.
     Allowed {
         actor: String,
+        restored: Option<std::time::SystemTime>,
     },
     Refused(Refused),
 }
@@ -888,6 +1113,13 @@ struct Inner<L> {
     candidate_idle: Mutex<Duration>,
     /// [`HOLD_FOR`], or less in a test.
     hold: Mutex<Duration>,
+    /// Where the server learns which workers drain, if it does.
+    workers: Mutex<Option<Arc<dyn crate::workers::Workers>>>,
+    /// [`DRAIN_WAIT`], or less in a test.
+    drain_wait: Mutex<Duration>,
+    /// How many lines for a 503 the driver wrote and left out, by agent, in
+    /// the present minute ([`Said503`]).
+    said_503: Mutex<Said503>,
     /// Woken each time a suspend or an end under way ends, for the
     /// questions that wait for one ([`WAIT_MOST`]).
     changed: tokio::sync::Notify,
@@ -1047,6 +1279,9 @@ impl<L: Lease> Door<L> {
             slack: Mutex::new(LOG_SLACK),
             candidate_idle: Mutex::new(crate::driver::CANDIDATE_IDLE),
             hold: Mutex::new(HOLD_FOR),
+            workers: Mutex::new(None),
+            drain_wait: Mutex::new(DRAIN_WAIT),
+            said_503: Mutex::new(Said503::default()),
             changed: tokio::sync::Notify::new(),
             counters: Counters::default(),
             news: Mutex::new(None),
@@ -1072,7 +1307,9 @@ impl<L: Lease> Door<L> {
                         lock(&inner.known).listed(term, since, &actors);
                         let mut flight = lock(&inner.flight);
                         flight.listed(since, &actors);
-                        let kept = flight.life_listed(term, since, &seen);
+                        let kept = flight.life_listed(term, since, &seen, |actor| {
+                            inner.driver.revert_unanswered(actor)
+                        });
                         drop(flight);
                         say_kept(since, &kept);
                         #[cfg(test)]
@@ -1111,6 +1348,20 @@ impl<L: Lease> Door<L> {
         *lock(&self.inner.hold) = hold;
     }
 
+    /// Another wait for a draining worker than [`DRAIN_WAIT`], for the tests
+    /// that run in real time.
+    #[cfg(test)]
+    pub(crate) fn set_drain_wait(&self, wait: Duration) {
+        *lock(&self.inner.drain_wait) = wait;
+    }
+
+    /// The server, learning from `workers` which workers drain: its sweep
+    /// then suspends the sessions on them.
+    pub fn with_workers(self, workers: Arc<dyn crate::workers::Workers>) -> Self {
+        *lock(&self.inner.workers) = Some(workers);
+        self
+    }
+
     fn driver(&self) -> &Driver<L> {
         &self.inner.driver
     }
@@ -1140,8 +1391,8 @@ impl<L: Lease> Door<L> {
         }
     }
 
-    /// The requests in flight to `actor` now, for the slices that will act
-    /// on them (the idle suspend). Nothing acts on it here. A new term of
+    /// The requests in flight to `actor` now, for what will act on them
+    /// (the idle suspend). Nothing acts on it here. A new term of
     /// the lease does not reset them (the module's "What the server keeps in
     /// memory"): the count errs on the busy side.
     pub fn in_flight(&self, actor: &str) -> usize {
@@ -1152,8 +1403,7 @@ impl<L: Lease> Door<L> {
 
     /// Since when `actor` has had no request in flight: `None` while it has
     /// one. A replica that took the lease treats every session as having
-    /// had a request when its term began (design section 7, the last row of
-    /// the first table), since the requests the previous leader let through
+    /// had a request when its term began, since the requests the previous leader let through
     /// may still be in flight: so the answer is never earlier than that.
     pub fn quiet_since(&self, actor: &str) -> Option<Instant> {
         let mut flight = lock(&self.inner.flight);
@@ -1269,7 +1519,14 @@ impl<L: Lease> Door<L> {
     /// driver's log, both with the request's id.
     pub async fn decide(&self, request: &envoy::CheckRequest) -> Decision {
         match self.decision(request).await {
-            Ok(actor) => Decision::Allowed { actor },
+            Ok(actor) => {
+                let restored = lock(&self.inner.flight)
+                    .life
+                    .restored
+                    .get(&actor)
+                    .map(|r| r.save);
+                Decision::Allowed { actor, restored }
+            }
             Err(mut refused) => {
                 if let Some((kind, cause)) = &refused.cause {
                     let id = request_id_of(request);
@@ -1313,7 +1570,7 @@ impl<L: Lease> Door<L> {
         let question = self.read_route(http, context)?;
         let Some(file) = self.inner.agents.agent(&question.agent) else {
             // 404 only for an agent the driver knows not to exist; "try
-            // later" for one it may not have read yet (S47 b).
+            // later" for one it may not have read yet.
             let missing = tokio::time::timeout_at(
                 deadline,
                 self.inner.agents.missing(&question.agent, asked),
@@ -1378,7 +1635,7 @@ impl<L: Lease> Door<L> {
     }
 
     /// Finds the session `actor`, and opens it when it is not there, as one
-    /// task of its own, one at a time for one session (S47 d). The question
+    /// task of its own, one at a time for one session. The question
     /// takes the session's lock itself, looks again whether the session is
     /// known, and only then starts the task, with the lock moved into it. A
     /// question that waits for the lock waits in its own handler, and goes
@@ -1452,12 +1709,11 @@ impl<L: Lease> Door<L> {
         term: u64,
     ) -> Result<(), Refused> {
         match self.driver().find_session(file, ask).await? {
+            // Crashed: the place to run starts its revert (`Door::place`).
             Some(whole) if whole.actor.state() == ate::ActorState::Crashed => {
                 lock(&self.inner.flight).life.crash(actor, Instant::now());
-                Err(Refused::fixed(
-                    Sentence::Crashed,
-                    format!("session {actor} is crashed"),
-                ))
+                lock(&self.inner.known).keep(term, actor, Instant::now());
+                Ok(())
             }
             Some(_whole) => {
                 lock(&self.inner.known).keep(term, actor, Instant::now());
@@ -1487,7 +1743,7 @@ impl<L: Lease> Door<L> {
             append_action: OVERWRITE_IF_EXISTS_OR_ADD,
         };
         match decision {
-            Decision::Allowed { actor } => CheckResponse {
+            Decision::Allowed { actor, restored } => CheckResponse {
                 status: Some(RpcStatus {
                     code: RPC_OK,
                     message: String::new(),
@@ -1497,6 +1753,10 @@ impl<L: Lease> Door<L> {
                         TARGET_HEADER,
                         format!("{}/{actor}", self.driver().atespace()),
                     )],
+                    response_headers_to_add: restored
+                        .map(|save| header(RESTORED_HEADER, restored_value(save)))
+                        .into_iter()
+                        .collect(),
                 })),
             },
             Decision::Refused(refused) => {
@@ -1540,6 +1800,7 @@ impl<L: Lease> Door<L> {
         let wall = std::time::SystemTime::now();
         let mut flight = lock(&self.inner.flight);
         let mut quiet = Vec::new();
+        let mut said = Vec::new();
         for entry in &logs.log_entry {
             bump(&self.inner.counters.log_lines);
             let id = entry.request.as_ref().map_or("", |r| r.request_id.as_str());
@@ -1548,33 +1809,83 @@ impl<L: Lease> Door<L> {
                 flight.unmatched += 1;
             } else if let Some(actor) = flight.open.get(id).map(|o| o.actor.clone()) {
                 flight.end(id, now, age);
+                // One line for each 503, within a bound for each agent
+                // (`Said503`): for the suite's check and a later change,
+                // never acted on.
+                if let Some(facts) = facts_of_503(entry) {
+                    let agent = crate::names::agent_of(&actor).map_or("", |(a, _)| a);
+                    if let Some(before) = lock(&self.inner.said_503).admit(agent, now) {
+                        let before = if before == 0 {
+                            String::new()
+                        } else {
+                            format!(
+                                " ({before} such lines of agent {agent} left out in the minute before)"
+                            )
+                        };
+                        said.push(format!(
+                            "tenir session-driver: the door answered 503 for session {actor}, request {id}, and the driver does nothing for it: {facts}{before}"
+                        ));
+                    }
+                }
                 if flight.actors.get(&actor).is_some_and(|(n, _)| *n == 0) {
                     quiet.push(actor);
                 }
             } else {
                 flight.end(id, now, age);
             }
-            // Here a later slice reverts a session whose line is
-            // `503 … connection termination` from an actor Substrate still
-            // calls running (design section 7, C4). This server never calls
-            // `Driver::revert`. When it does, it holds the three rules of
-            // register S40 (d):
+            // No 503 is acted on here, whatever its body: a dead process
+            // is left to a later change, once a run on a real cluster has shown
+            // what the door's log line carries when an agent's process dies
+            // on a real Agent Substrate (the suite's `agent-fault-worker`
+            // records it). What a revert asked from here will need:
             //
-            // 1. It never asks a revert again for a connection termination
-            //    whose first ask came back `Reverted::Suspending` or
-            //    `Reverted::Later`.
-            // 2. The door's report carries the time of the 503, and the
-            //    guard (`Driver::suspending`) compares that time, not when
-            //    the revert is asked: after a change of leader, a
-            //    minutes-long synchronous suspend by the old leader and a
-            //    late repeat of the revert, the new leader must not revert a
-            //    healthy session and lose the work since its resume.
-            // 3. A suspend and a revert of one session are serialised.
+            // - Which lines may ever be taken as a dead process.
+            //   The body's length is no
+            //   proof: the door's own Envoy writes the same
+            //   `503 … connection termination` when its connection to the
+            //   router drops (a router restart would then revert every
+            //   session with a request in flight), and an agent can answer
+            //   it itself, or pass on an upstream's. Only a line where the
+            //   door passed the router's own answer on
+            //   (`response_code_details` `via_upstream`, no `UC` flag), and
+            //   where a mark the agent cannot forge says the router made
+            //   that answer (its `x-envoy-upstream-service-time` is on an
+            //   actor's answers and not on its own replies), may count.
+            // - The three rules that
+            //   `Driver::suspending_at` and `Driver::revert` hold for
+            //   `RevertFor::ConnectionTermination`:
+            //   1. The report carries the time the door sent the 503 (the
+            //      line's start and its time to last byte, on this
+            //      replica's clock), and the guard compares that time, not
+            //      the time the revert is asked.
+            //   2. A suspend and a revert of one session are serialised
+            //      (`Driver::act_on`), no 503 seen while a suspend of the
+            //      session was under way or within the quiet time after one
+            //      is a dead process, and a new leader takes none seen in
+            //      its first quiet time as one.
+            //   3. The session is read again first, one that is not
+            //      `RUNNING` is never reverted for it, and one line is one
+            //      ask, never repeated, whatever it came to.
+            // - Rule 2 must also know the driver's own reverts and ends
+            //   (its own cuts count too): a revert or an end cuts the requests in flight
+            //   with the same 503, so a second line of the same death, or
+            //   the line of a request an end cut, must not revert the
+            //   session again, nor a new session opened under the same name
+            //   since (its actor has the same name). Record the end of
+            //   every revert and every end as a suspend's end is recorded,
+            //   or drop a line whose request was let in before the
+            //   session's last revert or end.
+            // - A revert asked for a 503 must never leave a `RUNNING`
+            //   session marked crashed (`Reverted::NoSave`,
+            //   `Reverted::GivenUp`), refused, or out of its place.
         }
         // A session that runs past `saveEvery` is saved at its first moment
-        // with no request in flight (design section 7): this one.
+        // with no request in flight: this one.
         let due = self.due_saves(&mut flight, &quiet, now);
         drop(flight);
+        for line in said {
+            eprintln!("{line}");
+        }
         for (file, actor, busy) in due {
             let door = self.clone();
             tokio::spawn(async move {
@@ -1591,7 +1902,7 @@ impl<L: Lease> Door<L> {
     ///
     /// The tasks that accept connections and read the files again end with
     /// this future, however it ends: when `stop` ends, when the server
-    /// fails, and when the task it runs in is aborted or dropped (S41 g).
+    /// fails, and when the task it runs in is aborted or dropped.
     /// The listener goes with them, so a port whose server is gone refuses
     /// connections instead of finishing handshakes that nobody serves.
     pub async fn serve(
@@ -1691,8 +2002,7 @@ impl<L: Lease> Authorization for Door<L> {
 impl<L: Lease> AccessLogService for Door<L> {
     /// Taken only while this replica serves, and ended within
     /// [`STREAM_LOOK`] of its no longer serving: Envoy keeps a stream on the
-    /// replica it opened it on, and opens the next on the leader (design
-    /// 19.9).
+    /// replica it opened it on, and opens the next on the leader.
     async fn stream_access_logs(
         &self,
         request: Request<Streaming<envoy::StreamAccessLogsMessage>>,

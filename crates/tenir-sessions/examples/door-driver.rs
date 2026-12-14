@@ -26,7 +26,7 @@
 //!   call (`Retry`'s default): a question for a session the server does not hold
 //!   is then refused by the server itself, 503 with `Retry-After`. Once it
 //!   holds `crash`, every actor of the stand-in Substrate is made
-//!   `CRASHED`, as a memory kill leaves one (C4), and the next list tells
+//!   `CRASHED`, as a memory kill leaves one, and the next list tells
 //!   the server. While it holds `slow-suspend`, every `SuspendActor` of the
 //!   stand-in takes 2.6 s, longer than the server waits for a suspend
 //!   (`WAIT_MOST`, 2 s) and shorter than the door's 3 s. While it holds
@@ -36,7 +36,23 @@
 //!   names ([`Missing::Gone`]). While it holds `slow-reads`, every
 //!   `GetActor` of the stand-in takes 3.5 s and every
 //!   `GetActorEgressPolicy` 1 s: the find of a session the server does not
-//!   hold outlasts the door's 3 s alone.
+//!   hold outlasts the door's 3 s alone. A line `<word> <actor>` acts on
+//!   one session, once for each new content of the file: `save` suspends it synchronously through the driver, as a save at
+//!   `saveEvery` does, and the router's stand-in loop resumes it
+//!   (`save-slow`: the same, its `SuspendActor` taking 2.6 s);
+//!   `kill-sandbox` makes it `CRASHED`, as on a real Agent Substrate; `kill-process` leaves it
+//!   `RUNNING` with its process gone, as on a real Agent Substrate, and the router's stand-in then
+//!   answers a request that carries `x-test-dead-process` as Agent
+//!   Substrate's router does; `suspending` and `running` set its state.
+//!   `drain <worker>` marks a worker `DRAINING`, as a worker pod's deletion
+//!   does.
+//! - `--suspend-quiet`: the driver's quiet time after a suspend, in
+//!   milliseconds, instead of a minute.
+//!
+//! The stand-in Substrate has two workers, `w1` and `w2`; it places a
+//! session on the first with room, `w1`, until `w1` drains. The server
+//! learns which workers drain from the stand-in, as the command learns it
+//! from the worker pods.
 //!
 //! Beside the server run its sweep of the sessions' life, every second, as
 //! in `tenir session-driver`, and a list of the team's actors every second,
@@ -59,9 +75,30 @@ use tenir_record::agent::{AgentFile, DriverFile};
 use tenir_sessions::door::tls::{Tls, TlsFiles};
 use tenir_sessions::door::{Agents, Door, Missing, SWEEP_EVERY};
 use tenir_sessions::leader::memory::Memory;
+use tenir_sessions::workers::{Draining, Workers};
 use tenir_sessions::{Driver, Leadership, Timing};
 use tenir_substrate::control::{ActorExt, Config, Control, Limits, Retry, ate};
 use tenir_substrate::fake::Fake;
+
+/// The draining workers, as the stand-in reads them.
+struct StandInWorkers(Fake);
+
+impl Workers for StandInWorkers {
+    fn draining(&self) -> Pin<Box<dyn Future<Output = Result<Vec<Draining>, String>> + Send + '_>> {
+        let draining = ["w1", "w2"]
+            .iter()
+            .filter_map(|w| self.0.worker(w))
+            .filter(|w| {
+                w.status.as_ref().map(|s| s.state) == Some(ate::WorkerState::Draining as i32)
+            })
+            .map(|w| Draining {
+                pod: w.worker_pod.clone(),
+                marked: None,
+            })
+            .collect();
+        Box::pin(std::future::ready(Ok(draining)))
+    }
+}
 
 /// The one agent the harness serves, as the switch says: served, not read
 /// yet, or gone.
@@ -139,6 +176,7 @@ async fn run() -> Result<(), String> {
     // old to the server's expiry.
     fake.set_time(std::time::SystemTime::now());
     fake.add_worker("w1", ate::WorkerState::Active);
+    fake.add_worker("w2", ate::WorkerState::Active);
     let serving = fake.serve().await;
     let control = Control::connect(&Config {
         uri: serving.uri.clone(),
@@ -169,12 +207,19 @@ async fn run() -> Result<(), String> {
                 .await;
         });
     }
-    let driver = Arc::new(Driver::new(control, &team, leadership.clone()));
+    let mut driver = Driver::new(control, &team, leadership.clone());
+    if let Some(ms) = args.get("suspend-quiet") {
+        let ms: u64 = ms.parse().map_err(|e| format!("--suspend-quiet: {e}"))?;
+        driver = driver.with_suspend_quiet(Duration::from_millis(ms));
+    }
+    let driver = Arc::new(driver);
+    let file = Arc::new(file);
     let agents = Arc::new(Switched {
-        file: Arc::new(file),
+        file: file.clone(),
         said: Mutex::new(String::new()),
     });
-    let door = Door::new(driver.clone(), agents.clone());
+    let door = Door::new(driver.clone(), agents.clone())
+        .with_workers(Arc::new(StandInWorkers(fake.clone())));
     {
         let door = door.clone();
         tokio::spawn(async move { door.run_life(SWEEP_EVERY, std::future::pending()).await });
@@ -226,8 +271,55 @@ async fn run() -> Result<(), String> {
     let mut crashed = false;
     let mut slow = false;
     let mut slow_reads = false;
+    let mut acted = String::new();
     loop {
         let said = std::fs::read_to_string(&switch).unwrap_or_default();
+        if said.trim() != acted {
+            acted = said.trim().to_owned();
+            if let Some((word, name)) = acted.split_once(' ') {
+                let name = name.trim().trim_start_matches(&format!("{team}/"));
+                eprintln!("door-driver: {word} {name}, as the switch says");
+                let running = || {
+                    fake.actor(team.as_str(), name)
+                        .is_some_and(|a| a.state() == ate::ActorState::Running)
+                };
+                match word {
+                    "save" => {
+                        let driver = driver.clone();
+                        let file = file.clone();
+                        let name = name.to_owned();
+                        tokio::spawn(async move {
+                            let done = driver
+                                .suspend(&file, &name, tenir_sessions::driver::SuspendFor::Save)
+                                .await;
+                            eprintln!("door-driver: saved {name}: {done:?}");
+                        });
+                    }
+                    "save-slow" => {
+                        let driver = driver.clone();
+                        let file = file.clone();
+                        let fake = fake.clone();
+                        let name = name.to_owned();
+                        fake.delay("SuspendActor", Duration::from_millis(2600));
+                        tokio::spawn(async move {
+                            let done = driver
+                                .suspend(&file, &name, tenir_sessions::driver::SuspendFor::Save)
+                                .await;
+                            fake.delay("SuspendActor", Duration::ZERO);
+                            eprintln!("door-driver: saved {name} slowly: {done:?}");
+                        });
+                    }
+                    "kill-sandbox" if running() => fake.kill_sandbox(team.as_str(), name),
+                    "kill-process" if running() => fake.kill_process(team.as_str(), name),
+                    "suspending" => {
+                        fake.set_state(team.as_str(), name, ate::ActorState::Suspending);
+                    }
+                    "running" => fake.set_state(team.as_str(), name, ate::ActorState::Running),
+                    "drain" => fake.drain_worker(name),
+                    _ => eprintln!("door-driver: cannot {word} {name} now"),
+                }
+            }
+        }
         *agents.said.lock().unwrap_or_else(|e| e.into_inner()) = said.trim().to_owned();
         if slow_reads != (said.trim() == "slow-reads") {
             slow_reads = !slow_reads;
@@ -306,6 +398,15 @@ async fn run() -> Result<(), String> {
             "create_actor": fake.count("CreateActor"),
             "delete_actor": fake.count("DeleteActor"),
             "suspend_actor": fake.count("SuspendActor"),
+            "revert_actor": fake.count("RevertActor"),
+            "get_actor": fake.count("GetActor"),
+            "placed": fake.actors(team.as_str()).iter().map(|a| {
+                let worker = a.status.as_ref()
+                    .and_then(|s| s.worker_assignment.as_ref())
+                    .map(|w| w.worker_pod.clone())
+                    .unwrap_or_default();
+                (a.name().to_owned(), (state_word(a.state()), worker))
+            }).collect::<BTreeMap<_, _>>(),
             "actors": fake.actors(team.as_str()).iter().map(|a| a.name().to_owned()).collect::<Vec<_>>(),
             "calls": calls,
         });
@@ -314,5 +415,19 @@ async fn run() -> Result<(), String> {
             let _ = std::fs::rename(&next, &state);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// An actor's state, in a word.
+fn state_word(state: ate::ActorState) -> &'static str {
+    match state {
+        ate::ActorState::Running => "running",
+        ate::ActorState::Suspended => "suspended",
+        ate::ActorState::Suspending => "suspending",
+        ate::ActorState::Crashed => "crashed",
+        ate::ActorState::Resuming => "resuming",
+        ate::ActorState::Reverting => "reverting",
+        ate::ActorState::Deleting => "deleting",
+        _ => "unknown",
     }
 }
