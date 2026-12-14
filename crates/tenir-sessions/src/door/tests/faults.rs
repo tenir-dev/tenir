@@ -591,6 +591,59 @@ async fn an_answer_of_the_process_whose_line_comes_late_stops_the_revert() {
     assert_eq!(state(&r, &one), ActorState::Running);
 }
 
+/// A session past `saveEvery` whose router's 503 was just counted is not
+/// saved: neither when that line ends its last request in flight nor at a
+/// sweep. Once its own process answers again it is saved. Fails when a
+/// counted 503 does not hold the save.
+#[tokio::test]
+async fn a_session_with_a_counted_503_is_not_saved_until_its_process_answers() {
+    let r = settled_rig_for(
+        quick(|f| {
+            f.settings.suspend_after = every("1h");
+            f.settings.save_every = Some(every("1s"));
+        }),
+        1,
+    )
+    .await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    r.door.logged(&terminated_line(&id, Duration::ZERO));
+    assert_eq!(r.door.sweep().await, Swept::default());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(r.fake.count("SuspendActor"), 0, "saved with a 503 held");
+    assert_eq!(state(&r, &one), ActorState::Running);
+    let (_, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&own_answer_line(&id));
+    assert!(
+        until(Duration::from_secs(2), || state(&r, &one)
+            == ActorState::Suspended)
+        .await,
+        "not saved once its process answered"
+    );
+    assert_eq!(r.fake.suspend_modes(), [DurabilityMode::Synchronous]);
+}
+
+/// A session idle past `suspendAfter` whose router's 503 was counted gets
+/// no idle suspend; once its own process answers again, and has been idle
+/// that long since, it does. Fails when a counted 503 does not hold the
+/// idle suspend.
+#[tokio::test]
+async fn a_session_with_a_counted_503_gets_no_idle_suspend_until_its_process_answers() {
+    let r = settled(quick(|_| {})).await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&terminated_line(&id, Duration::ZERO));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(r.door.sweep().await, Swept::default());
+    assert_eq!(state(&r, &one), ActorState::Running);
+    let (_, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&own_answer_line(&id));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(one.clone(), SuspendFor::Idle)]
+    );
+}
+
 /// Another 503, its body not the router's words, from a session Agent
 /// Substrate reads crashed, is acted on by nothing and costs no read: the
 /// sweep's list finds the crash.

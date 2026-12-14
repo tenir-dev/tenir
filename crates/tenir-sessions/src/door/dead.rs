@@ -41,6 +41,13 @@
 //!   proof is complete and by the driver again under the session's lock).
 //!   The driver reads the session first and reverts only one it reads
 //!   `RUNNING`; one proof is one ask, never repeated.
+//! - **No save meanwhile** ([`Dead::held`]): while a counted line is held
+//!   for a session, until its own process answers, the line is forgotten
+//!   or the revert asked is over, the session gets no save at `saveEvery`
+//!   and no idle suspend: a save then would keep the files as a dying
+//!   process may have left them in place of the last save taken at a quiet
+//!   moment, the one a revert goes back to. A suspend to make room, a
+//!   drain and an end are as ever.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -222,6 +229,20 @@ impl Dead {
         self.asking.remove(actor);
     }
 
+    /// Whether a counted 503 of `actor` is held at `now`: a line kept as the
+    /// first of two, not yet forgotten ([`DEAD_KEPT`]) nor cleared by an
+    /// answer of its own process, or a revert asked for it and not yet
+    /// answered. Meanwhile the session gets no save at `saveEvery` and no
+    /// idle suspend: either would be a save of the files as a dying process
+    /// may have left them, in place of the last one taken at a quiet moment.
+    pub fn held(&self, actor: &str, now: Instant) -> bool {
+        self.asking.contains(actor)
+            || self
+                .first
+                .get(actor)
+                .is_some_and(|c| now.saturating_duration_since(c.sent) < DEAD_KEPT)
+    }
+
     /// Whether a line of `actor` is kept as a first one.
     #[cfg(test)]
     pub fn holds(&self, actor: &str) -> bool {
@@ -384,6 +405,30 @@ mod tests {
             said_of(&entry(None, "via_upstream", false)),
             Said::RouterTermination
         );
+    }
+
+    /// A counted line is held, and keeps the session from a save, until its
+    /// process answers, or until it is forgotten; a revert asked holds the
+    /// session until it is answered.
+    #[test]
+    fn a_counted_line_is_held_until_an_answer_of_the_process_or_a_minute() {
+        let t = Instant::now();
+        let mut dead = Dead::default();
+        dead.termination(S, counted("r1", t, t), t);
+        assert!(dead.held(S, t));
+        assert!(!dead.held(S, t + DEAD_KEPT), "forgotten after a minute");
+        dead.own_answer(S, t + Duration::from_millis(10), t);
+        assert!(!dead.held(S, t), "its process answered");
+        dead.termination(S, counted("r2", t, t + Duration::from_millis(20)), t);
+        let proof = dead.termination(
+            S,
+            counted("r3", t + Duration::from_secs(2), t + Duration::from_secs(2)),
+            t,
+        );
+        assert!(proof.is_some());
+        assert!(dead.held(S, t + DEAD_KEPT), "the revert is asked");
+        dead.answered(S);
+        assert!(!dead.held(S, t));
     }
 
     /// Lines of two terms of the lease make no proof together.

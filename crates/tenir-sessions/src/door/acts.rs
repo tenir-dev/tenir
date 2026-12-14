@@ -15,7 +15,7 @@
 //! | A request for a session with an end under way | Lets nothing in | 503 with `Retry-After` |
 //! | A session Agent Substrate reads crashed | Reverts it to its last durable save, and the request waits for the revert; with no durable save, or a crash after three restores within ten minutes (one while the replica has led for less), lets nothing in and gives back its place | The answer, with `Tenir-Session-Restored` until the next save; else 503 with a fixed sentence: end the session |
 //! | A session on a worker whose pod is marked for deletion | Suspends it synchronously at its first moment without a request in flight, 2 minutes after the mark at the latest (`Door::drain`) | A request meanwhile waits up to 2 s, then 503 with `Retry-After`; the next resumes it on another worker |
-//! | The door's log shows Agent Substrate's router's own `503 … connection termination` for two requests of a session in a row, a second or more apart, and no answer of the agent's own process between, while the session reads `RUNNING` | Reverts it to its last durable save, unless the driver's own suspend, revert, end or open of the session, or a change of leader, may have cut the requests; past the bound on reverts, or with no durable save, nothing (the module `door`, "A dead process") | The router's 503 for those two; the next request resumes the session at its last save, with `Tenir-Session-Restored` until the next save |
+//! | The door's log shows Agent Substrate's router's own `503 … connection termination` for two requests of a session in a row, a second or more apart, and no answer of the agent's own process between, while the session reads `RUNNING` | Reverts it to its last durable save, unless the driver's own suspend, revert, end or open of the session, or a change of leader, may have cut the requests; past the bound on reverts, or with no durable save, nothing (the module `door`, "A dead process"). From the first counted 503 until its process answers again, the line is forgotten or the revert is over, no save at `saveEvery` and no idle suspend | The router's 503 for those two; the next request resumes the session at its last save, with `Tenir-Session-Restored` until the next save |
 //! | The door's log shows any other 503 for a session, an agent's own among them | Nothing | The 503 |
 //!
 //! **What "in flight" is.** A request counts from the moment this server
@@ -399,8 +399,9 @@ impl<L: Lease> Door<L> {
 
     /// Why `actor` is to be suspended now, if it is: it
     /// runs, nothing is under way for it, it has no request in flight, this
-    /// replica is settled, and it has been idle for `suspendAfter` or run
-    /// for `saveEvery`.
+    /// replica is settled, no 503 of the router's own is held for it
+    /// ([`super::dead::Dead::held`]), and it has been idle for
+    /// `suspendAfter` or run for `saveEvery`.
     fn due(
         &self,
         flight: &Flight,
@@ -414,6 +415,7 @@ impl<L: Lease> Door<L> {
             || life.draining.contains_key(actor)
             || life.backing_off(actor, now)
             || life.held_for(actor, now, self.hold())
+            || lock(&self.inner.dead).held(actor, now)
         {
             return None;
         }

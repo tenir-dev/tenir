@@ -242,9 +242,14 @@
 //! session is reverted to its last durable save, as after a crash: the
 //! request that completed the proof has had the router's 503; the next is
 //! let in once the revert is over, the router resumes the session, and its
-//! answers carry `Tenir-Session-Restored`. What counts, and the guard that
-//! keeps a request the driver's own act cut from counting, are in the
-//! module `dead`. The revert counts in the same bound as a crash's; past
+//! answers carry `Tenir-Session-Restored`. While a counted 503 is held for
+//! the session, until its process answers again, the line is forgotten or
+//! the revert is over, the session gets no save at `saveEvery` and no idle
+//! suspend: a save then would keep its files as the dying process may have
+//! left them in place of the last save taken at a quiet moment. What
+//! counts, and the guard that keeps a request the driver's own act cut
+//! from counting, are in the module `dead`. The revert counts in the same
+//! bound as a crash's; past
 //! it, or with no durable save, nothing is done: the session is not marked
 //! crashed, not refused, and keeps its place, and its caller reads the 503
 //! and may end it. A 503 of that body alone is no proof: the door's own
@@ -1964,9 +1969,6 @@ impl<L: Lease> Door<L> {
                 flight.end(id, now, age);
             }
         }
-        // A session that runs past `saveEvery` is saved at its first moment
-        // with no request in flight: this one.
-        let due = self.due_saves(&mut flight, &quiet, now);
         drop(flight);
         for (actor, what, line, facts) in lines {
             let verdict = self.weigh(&actor, what, line.clone(), now);
@@ -1998,6 +2000,11 @@ impl<L: Lease> Door<L> {
         for line in said {
             eprintln!("{line}");
         }
+        // A session that runs past `saveEvery` is saved at its first moment
+        // with no request in flight: this one, once its lines are weighed,
+        // so that one whose 503 was just counted is not saved
+        // (`Door::due`).
+        let due = self.due_saves(&mut lock(&self.inner.flight), &quiet, now);
         for (file, actor, busy) in due {
             let door = self.clone();
             tokio::spawn(async move {
