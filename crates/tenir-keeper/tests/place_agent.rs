@@ -4672,7 +4672,8 @@ async fn a_card_the_host_refuses_starts_no_new_trial_on_every_tick() {
     let door = Door::default();
     let dir = TempDir::new().unwrap();
     let tries = Arc::new(Tries::default());
-    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let mut keeper = trial_keeper(&dir, &record, &door, &tries);
+    keeper.draft_again_after = std::time::Duration::ZERO;
     let helper = keeper
         .host
         .open_change_as(declared_agent("helper"), "alice")
@@ -4687,4 +4688,11 @@ async fn a_card_the_host_refuses_starts_no_new_trial_on_every_tick() {
     ticks_for(&keeper, &door, 6).await;
     assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(trial_entries(&keeper).is_empty());
+    // Once the host takes comments again, the card is posted with what
+    // that one trial found.
+    keeper.host.refuse_comments(&helper, false);
+    tick_until(&keeper, &door, 4, |k| card_of(k, &helper).is_some()).await;
+    let card = card_of(&keeper, &helper).unwrap();
+    assert!(card.contains("cold start 1.4 s"), "{card}");
+    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

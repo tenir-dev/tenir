@@ -84,8 +84,9 @@ pub(crate) struct Trying {
     /// Whether main moved in what a card reads, by declaration, the main
     /// the card was made on and main now: read once for each.
     moved: BTreeMap<(u64, String, String), bool>,
-    /// The heads whose card the Git host refused, by declaration.
-    cards_refused: BTreeMap<u64, tenir_githost::Revision>,
+    /// What the trial of a head found whose card the Git host refused, by
+    /// declaration: the card is posted again with it, and no new trial runs.
+    cards_refused: BTreeMap<u64, (tenir_githost::Revision, Option<Box<Trialled>>)>,
     /// When this keeper first wanted each trial's draft version placed, by
     /// declaration and entry.
     wanted_since: BTreeMap<(u64, String), Instant>,
@@ -107,14 +108,33 @@ impl Trying {
         self.tried.clear();
     }
 
-    /// The Git host refused the card of `head` on `number`.
-    pub fn card_refused(&mut self, number: u64, head: &tenir_githost::Revision) {
-        self.cards_refused.insert(number, head.clone());
+    /// The Git host refused the card of `head` on `number`, which carried
+    /// what its trial found.
+    pub fn card_refused(
+        &mut self,
+        number: u64,
+        head: &tenir_githost::Revision,
+        trialled: Option<Box<Trialled>>,
+    ) {
+        self.cards_refused.insert(number, (head.clone(), trialled));
     }
 
-    /// Whether the Git host refused the card of `head` on `number`.
-    pub fn card_was_refused(&self, number: u64, head: &tenir_githost::Revision) -> bool {
-        self.cards_refused.get(&number) == Some(head)
+    /// The card of `number` is posted.
+    pub fn card_posted(&mut self, number: u64) {
+        self.cards_refused.remove(&number);
+    }
+
+    /// What the trial of `head` on `number` found, when the host refused
+    /// its card: `Some(None)` for a card with no trial.
+    pub fn refused_card(
+        &self,
+        number: u64,
+        head: &tenir_githost::Revision,
+    ) -> Option<Option<Box<Trialled>>> {
+        self.cards_refused
+            .get(&number)
+            .filter(|(h, _)| h == head)
+            .map(|(_, t)| t.clone())
     }
 
     /// Whether main moved in what a card reads, when it was read already.

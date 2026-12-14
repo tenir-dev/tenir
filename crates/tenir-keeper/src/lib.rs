@@ -910,13 +910,7 @@ where
             }
             // A head whose trial refused the image is not tried again: the
             // refusal on its pull request says so, after a restart too.
-            if trying::refused_on(&comments, charter, &status.head)
-                || self
-                    .trying
-                    .lock()
-                    .ok()
-                    .is_some_and(|t| t.card_was_refused(status.change.number, &status.head))
-            {
+            if trying::refused_on(&comments, charter, &status.head) {
                 continue;
             }
             // What is accepted is what was tried: an image the person
@@ -988,11 +982,23 @@ where
                 // agent's bounds, whatever the stage printed.
                 let mut found = *found;
                 found.inspection = found.inspection.take().map(tenir_oci::Inspection::bounded);
+                // What the trial of this head found, kept when the host
+                // refused its card: the card is posted again without a new
+                // trial.
+                let kept = self
+                    .trying
+                    .lock()
+                    .ok()
+                    .and_then(|t| t.refused_card(number, &status.head));
+                let mut found_trial = None;
                 let card = match draft::agent_held(&found, charter) {
                     Some(why) => Err(why),
                     None => {
                         let agent = self.agent_draft(main, dir, &workload, charter, &found);
                         let step = match &agent {
+                            Ok(_) if kept.is_some() => {
+                                trying::Step::Card(kept.clone().unwrap_or_default())
+                            }
                             Ok(agent) => {
                                 self.agent_trial_step(trying::Ask {
                                     main,
@@ -1020,6 +1026,7 @@ where
                             }
                             (trying::Step::Held(why), _) => Err(why),
                             (trying::Step::Card(trialled), Ok(mut agent)) => {
+                                found_trial = Some(trialled.clone());
                                 if let Some(trialled) = trialled {
                                     draft::with_trial(&mut agent, &dir.workload, *trialled);
                                 } else if let Some(note) =
@@ -1060,13 +1067,20 @@ where
                         if let Ok(mut unread) = self.unread.lock() {
                             unread.remove(&number);
                         }
+                        if let Ok(mut trying) = self.trying.lock() {
+                            trying.card_posted(number);
+                        }
                     }
                     Err(why) => {
-                        // A card made and refused by the host is recorded
-                        // for its head: no new trial starts for it on every
-                        // tick, and a new push tries again.
-                        if made && let Ok(mut trying) = self.trying.lock() {
-                            trying.card_refused(number, &status.head);
+                        // A card made and refused by the host keeps what
+                        // the trial found for its head: the card is posted
+                        // again later with no new trial, and a new push
+                        // tries again.
+                        if made
+                            && let Some(trialled) = found_trial
+                            && let Ok(mut trying) = self.trying.lock()
+                        {
+                            trying.card_refused(number, &status.head, trialled);
                         }
                         if let Err(e) = self
                             .hold_agent_draft(&status, &workload, &comments, charter, why)
