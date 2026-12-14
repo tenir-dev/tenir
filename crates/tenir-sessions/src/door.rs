@@ -222,7 +222,14 @@
 //!   requests wait for that suspend meanwhile.
 //! - **A crash.** A session Agent Substrate reads crashed is reverted to
 //!   its last durable save ([`Driver::revert`]), by the sweep or by the
-//!   question that finds it; its allowed answers then carry
+//!   question that finds it. A session this server takes as running is let
+//!   in from memory, so the first request after its crash reaches the
+//!   router and reads the router's own 503 with Agent Substrate's words; the
+//!   door's log line for that 503 makes the server read the session at
+//!   once ([`Door::look_again`], [`LOOK_AGAIN_EVERY`], [`LOOKS_AT_ONCE`]),
+//!   and one read `CRASHED` is then reverted as a list's would be; with no
+//!   request, the pass's list finds the crash within half a minute. Its
+//!   allowed answers then carry
 //!   `Tenir-Session-Restored` until it is saved again. One with no durable
 //!   save, or that crashed [`crate::driver::CRASHES_MOST`] times within
 //!   [`crate::driver::CRASH_WINDOW`], is refused with a fixed sentence,

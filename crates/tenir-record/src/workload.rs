@@ -230,12 +230,17 @@ impl Run {
 /// kept files. After a change of the leading session driver, a draining
 /// worker's sessions are suspended only once the new leader has led for the
 /// agent's `answerWithin` and 5 seconds, or at their 2 minutes if that
-/// comes first, still before the worker stops. A session that crashed (its sandbox or its worker gone
-/// without warning, or a failed resume) gets one error and is then
-/// restored to its last durable save: its answers
-/// carry `Tenir-Session-Restored` with a time no later than that save, in
+/// comes first, still before the worker stops. A session that crashed (its
+/// sandbox or its worker gone without warning, or a failed resume) gets one
+/// error and is then restored to its last durable save: the first request
+/// after the crash reads 503 with Agent Substrate's router's words for a
+/// crashed session (`… unavailable: … got: ACTOR_STATE_CRASHED …`), the
+/// session driver then reads the session and restores it, and the next
+/// request gets it as of its last save, its answers
+/// carrying `Tenir-Session-Restored` with a time no later than that save, in
 /// RFC 3339 UTC, until it is saved again, and work written after that time
-/// is gone. The time can be earlier than the true last save, never later.
+/// is gone. With no request, the session driver finds the crash within half
+/// a minute and restores it then. The time can be earlier than the true last save, never later.
 /// The header belongs to the replica of the session driver that restored the
 /// session, so after a change of the leading session driver the session's
 /// callers stop reading it before its next save. It is the session driver's alone: the door drops a
