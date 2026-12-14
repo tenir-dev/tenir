@@ -198,7 +198,8 @@ impl Run {
 /// caller's `DELETE …/_tenir/session`, and keeps at most `atOnce` running by
 /// suspending the quietest. It suspends the sessions on a worker that is
 /// draining, and reverts a session to its last durable save when Agent
-/// Substrate reads it crashed. Tenir drafts a
+/// Substrate reads it crashed, or when its process answered nothing to two
+/// requests in a row. Tenir drafts a
 /// declared agent from its image, which it copies into the charter's
 /// registry by its digest and inspects. It does not yet run a trial of an
 /// agent, place a new version over a placed agent, take one off, or
@@ -246,14 +247,28 @@ impl Run {
 /// ten minutes before is restored when that driver has led for ten
 /// minutes, or sooner, once its own restore of the session is ten minutes
 /// old: until then it is refused 503 with a `Retry-After` of the seconds
-/// left. A session whose
-/// process exited while its sandbox runs is not restored either: Agent
-/// Substrate still reads it running, so each of its requests gets 503 with
-/// Agent Substrate's router's words, `upstream connect error or
-/// disconnect/reset before headers. reset reason: connection termination`,
-/// until its caller ends it with `DELETE …/_tenir/session`; the same name
-/// then opens a new session, which starts without the files the old one
-/// kept. Candidate sessions do not count towards
+/// left. A session whose process exited while its sandbox runs is read
+/// running by Agent Substrate, and its router answers each of its requests
+/// itself with 503 and Envoy's words, `upstream connect error or
+/// disconnect/reset before headers. reset reason: connection termination`.
+/// Once two requests of the session in a row, the second sent a second or
+/// more after the first one's answer and within a minute of it, got that
+/// answer from the router, with
+/// no answer of the agent's own between them, the session is restored to
+/// its last durable save as after a crash: the next request finds it there,
+/// and its answers carry `Tenir-Session-Restored`. So an agent whose
+/// process answers nothing to two requests in a row, by exiting or by
+/// closing the connection without an answer, is put back to its last save,
+/// and what it wrote since is gone; an agent that answers 503 itself is
+/// left as it is, whatever its body. Such a session with no durable save,
+/// or past the three restores within ten minutes (one, for a session
+/// driver that began to lead less than ten minutes before), is left as it
+/// is, in its place: each request gets the router's 503 until its caller
+/// ends it with `DELETE …/_tenir/session`, and the same name then opens a
+/// new session, which starts without the files the old one kept. A request
+/// cut by the session driver's own suspend, restore or end, or sent before
+/// a session driver that began to lead had led for `answerWithin` and 5
+/// seconds, does not count towards the two. Candidate sessions do not count towards
 /// `sessions.max` and have a cap of their own, as many, and each is deleted
 /// after 10 minutes without a request, whatever `expireAfter` says. After a
 /// change of the leading session driver, an agent that runs `atOnce`
