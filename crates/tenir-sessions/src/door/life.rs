@@ -114,6 +114,15 @@ pub(super) struct Life {
     /// suspend makes it: one place for one session, however many of its
     /// requests come at once. Kept across terms, as `busy` is.
     pub making: HashMap<String, String>,
+    /// The sessions reserved to make room, by the session each would make
+    /// room for: the session to suspend, and when it was reserved. A
+    /// reserved session is not being suspended: its requests are let in at
+    /// once, which takes the reservation away, its caller may end it, a
+    /// drain suspends it as any other, and no other session takes it to make
+    /// room. Only the suspend that makes the room, once the session it is
+    /// for has been found or opened, marks it busy. Of this term, as
+    /// `running` is.
+    pub reserved: HashMap<String, (String, Instant)>,
     /// The places held for a session that has not come back for them yet,
     /// each with the moment it was held, which is also its `Run::changed`:
     /// the place a suspend made for it, or its own place kept through its
@@ -165,6 +174,7 @@ impl Life {
             self.listed_at = None;
             self.running.clear();
             self.held.clear();
+            self.reserved.clear();
             self.crashed.clear();
             self.listed.clear();
             self.left.clear();
@@ -174,6 +184,20 @@ impl Life {
             self.backoff.clear();
         }
         self
+    }
+
+    /// Whether `victim` is reserved to make room for a session other than
+    /// `actor`.
+    pub fn reserved_for_other(&self, victim: &str, actor: &str) -> bool {
+        self.reserved
+            .iter()
+            .any(|(waiting, (v, _))| v == victim && waiting != actor)
+    }
+
+    /// `victim` is no longer reserved to make room for anyone: a request of
+    /// its own was let in, or it was suspended, ended or crashed.
+    pub fn unreserve(&mut self, victim: &str) {
+        self.reserved.retain(|_, (v, _)| v != victim);
     }
 
     /// Whether a list of this term has been applied.
@@ -279,6 +303,7 @@ impl Life {
 
     /// The server suspended `actor`, or found it suspended, at `now`.
     pub fn suspended(&mut self, actor: &str, now: Instant) {
+        self.unreserve(actor);
         self.backoff.remove(actor);
         self.running.remove(actor);
         self.stopped.insert(actor.to_owned(), now);
@@ -302,6 +327,7 @@ impl Life {
     /// Agent Substrate reads `actor` crashed: it runs no more, and holds no
     /// place of `atOnce`.
     pub fn crash(&mut self, actor: &str, now: Instant) {
+        self.unreserve(actor);
         self.backoff.remove(actor);
         self.running.remove(actor);
         self.draining.remove(actor);
@@ -310,6 +336,8 @@ impl Life {
 
     /// `actor` was ended or deleted.
     pub fn ended(&mut self, actor: &str, now: Instant) {
+        self.unreserve(actor);
+        self.reserved.remove(actor);
         self.backoff.remove(actor);
         self.running.remove(actor);
         self.crashed.remove(actor);

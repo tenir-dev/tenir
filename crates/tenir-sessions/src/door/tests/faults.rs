@@ -445,6 +445,47 @@ async fn a_session_on_a_draining_worker_is_suspended_once_its_request_ends_and_r
     );
 }
 
+/// The worker of a session reserved to make room starts to drain while
+/// the new session's actor is opened: the drain suspends the session at
+/// once, as any other on that worker, one suspend in one slot, and the new
+/// session takes the place it frees with no other suspend. Fails when the
+/// reservation reads as a suspend under way, which the drain skips.
+#[tokio::test]
+async fn a_drain_suspends_a_reserved_session_during_the_open_in_one_slot() {
+    let r = two_workers(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 1;
+    }))
+    .await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    assert_eq!(worker_of(&r, &one).as_deref(), Some("w1"));
+    r.fake.delay("CreateActor", Duration::from_secs(2));
+    let door = r.door.clone();
+    let for_new = tokio::spawn(async move {
+        door.decide(&serving("x", Claims::Pod(LISTED_POD), Some("new")))
+            .await
+    });
+    assert!(
+        until(Duration::from_secs(1), || r.fake.in_server("CreateActor")
+            == 1)
+        .await
+    );
+    r.fake.drain_worker("w1");
+    r.door.sweep().await;
+    assert!(
+        until(Duration::from_secs(1), || state(&r, &one)
+            == ActorState::Suspended)
+        .await,
+        "the drain did not suspend the reserved session during the open"
+    );
+    assert_eq!(r.fake.in_server("CreateActor"), 1, "the open still runs");
+    let for_new = for_new.await.unwrap();
+    assert!(matches!(for_new, Decision::Allowed { .. }), "{for_new:?}");
+    assert_eq!(r.fake.count("SuspendActor"), 1);
+    assert_eq!(r.fake.most_at_once("SuspendActor"), 1);
+}
+
 /// A session whose request outlasts the wait after its
 /// worker was marked is suspended anyway, and the request is cut. Here the
 /// wait is a second instead of 2 minutes: long enough that a slow runner
