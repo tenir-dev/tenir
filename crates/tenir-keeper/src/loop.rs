@@ -599,6 +599,7 @@ async fn metrics(State(shared): State<Shared>) -> impl IntoResponse {
         Status::Proving { .. } => "proving",
         Status::Applying { .. } => "applying",
         Status::Checking { .. } => "checking",
+        Status::AwaitingDrivers { .. } => "awaiting_drivers",
         Status::Declined { .. } => "declined",
         Status::HeldBack { .. } => "held_back",
         Status::Refused { .. } => "refused",

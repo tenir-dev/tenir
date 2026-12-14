@@ -100,6 +100,8 @@ pub struct LocalHost {
     /// The pull requests whose comments the host refuses, as a host that
     /// fails would.
     refuses: Mutex<std::collections::BTreeSet<u64>>,
+    /// How many times the comments of each pull request were read.
+    comments_read: Mutex<BTreeMap<u64, usize>>,
 }
 
 /// A pull request as the gate sees it now.
@@ -159,6 +161,7 @@ impl LocalHost {
             on_runs: false,
             said: Mutex::new(BTreeMap::new()),
             refuses: Mutex::new(std::collections::BTreeSet::new()),
+            comments_read: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -187,6 +190,16 @@ impl LocalHost {
             .lock()
             .expect("what is said")
             .insert(revision.to_owned(), brought);
+    }
+
+    /// How many times the comments of `change` were read.
+    pub fn comments_read(&self, change: &ChangeRef) -> usize {
+        self.comments_read
+            .lock()
+            .expect("the reads")
+            .get(&change.number)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Refuses every comment on `change` from now on, or takes them again.
@@ -612,6 +625,12 @@ impl GitHost for LocalHost {
     }
 
     async fn comments(&self, change: &ChangeRef) -> Result<Vec<Comment>, Error> {
+        *self
+            .comments_read
+            .lock()
+            .expect("the reads")
+            .entry(change.number)
+            .or_insert(0) += 1;
         let _held = self.lock.lock().expect("the lock");
         Ok(self.load(change.number)?.comments)
     }

@@ -169,6 +169,23 @@ impl Checker for NoChecks {
 /// `progressDeadlineSeconds`): an hour holds both, with room for Argo CD.
 pub const ROUTER_WITHIN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+/// How long a step that restarts the pool's workers waits, by default, for
+/// every team's session driver to have a replica that leads before the
+/// status calls the wait overdue. A rollout of a driver leaves a gap of
+/// seconds, and a crashed leader up to 15: an hour is a fault.
+pub const DRIVERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// How long a team's session driver must lead, without a tick that sees it
+/// not lead, before a team that was seen without a leader counts as leading
+/// again: four of the Lease's durations, a minute with the rendered 15 s.
+/// The keeper sees a holder that stopped renewing only once its Lease has
+/// gone unrenewed for a duration, and its first look at a Lease can accept a
+/// holder that stopped up to one more before: a lead of four durations has
+/// outlasted both, twice. A leader that crashes and comes back on a loop
+/// does not count as leading, so its wait goes on, and becomes overdue.
+pub const DRIVERS_LEAD_FOR: std::time::Duration =
+    std::time::Duration::from_secs(4 * tenir_packs::render::session_driver::LEASE_SECONDS);
+
 /// How long a step's objects have, by default, from the merge of the step's
 /// pull request, to be applied synced and healthy.
 pub const APPLY_WITHIN: std::time::Duration = std::time::Duration::from_secs(30 * 60);
@@ -216,6 +233,26 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// by the change's phase and version: a cache that a restart empties,
     /// which only makes the wait start again.
     router_since: Mutex<BTreeMap<String, Timestamp>>,
+    /// How long a step that restarts the pool's workers waits for every
+    /// team's session driver to have a replica that leads before the status
+    /// says that it is overdue and that nothing rolls without ops. The wait
+    /// itself goes on until the drivers lead (`drivers_wait`).
+    pub drivers_within: std::time::Duration,
+    /// How long a team's driver that was seen without a leader must lead
+    /// before the team counts as leading again (`DRIVERS_LEAD_FOR`).
+    pub drivers_lead_for: std::time::Duration,
+    /// What this keeper saw of each team's session driver since it first
+    /// saw it without a leader, by team: a cache that a restart empties,
+    /// which only makes the wait start again.
+    drivers_since: Mutex<BTreeMap<String, DriverSeen>>,
+    /// The overdue wait for the drivers that ops were told of, or that the
+    /// keeper tries to tell them of, by the teams and since when the
+    /// earliest was seen without a leader, with what came of it.
+    drivers_told: Mutex<Option<(String, Told)>>,
+    /// How far ahead of the wall clock this keeper times its waits for the
+    /// session drivers: nothing, but in tests, which move it on
+    /// (`move_drivers_clock`) to pass a wait's time without waiting it.
+    drivers_ahead: Mutex<std::time::Duration>,
     /// When this keeper last saw a step's pod wait to pull Tenir's image for
     /// a cause a pull Secret answers, by the step's changelog entry and id:
     /// the step's time to apply runs from then at the earliest, so the time
@@ -384,6 +421,11 @@ impl<H, S> Keeper<H, S> {
             apply_within: APPLY_WITHIN,
             router_within: ROUTER_WITHIN,
             router_since: Mutex::new(BTreeMap::new()),
+            drivers_within: DRIVERS_WITHIN,
+            drivers_lead_for: DRIVERS_LEAD_FOR,
+            drivers_since: Mutex::new(BTreeMap::new()),
+            drivers_told: Mutex::new(None),
+            drivers_ahead: Mutex::new(std::time::Duration::ZERO),
             pull_waited: Mutex::new(BTreeMap::new()),
             driver_pass: served::DRIVER_PASS,
             trial_read_within: agent_trial::TRIAL_READ_WITHIN,
@@ -442,6 +484,37 @@ impl<H, S> Keeper<H, S> {
 }
 
 impl<H, S, G, C> Keeper<H, S, G, C> {
+    /// For tests only: moves the clock that times the waits for the session
+    /// drivers `by` ahead, so that a test passes the minute a driver must
+    /// lead or the hour a step waits without waiting them. Only those waits
+    /// read it, and nothing but the tests moves it: the keeper's clock is
+    /// the wall clock.
+    #[doc(hidden)]
+    pub fn move_drivers_clock(&self, by: std::time::Duration) {
+        let mut ahead = self
+            .drivers_ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *ahead += by;
+    }
+
+    /// Now, as the waits for the session drivers count it.
+    fn drivers_now(&self) -> Timestamp {
+        let ahead = *self
+            .drivers_ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = now();
+        if ahead.is_zero() {
+            return at;
+        }
+        jiff::SignedDuration::try_from(ahead)
+            .ok()
+            .and_then(|ahead| at.as_jiff().checked_add(ahead).ok())
+            .and_then(|later| Timestamp::parse(&later.to_string()).ok())
+            .unwrap_or(at)
+    }
+
     /// The same keeper with a GitOps engine, a checker and the planner's inputs.
     pub fn with<G2, C2>(self, gitops: G2, checker: C2, inputs: Inputs) -> Keeper<H, S, G2, C2> {
         Keeper {
@@ -456,6 +529,11 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             apply_within: self.apply_within,
             router_within: self.router_within,
             router_since: self.router_since,
+            drivers_within: self.drivers_within,
+            drivers_lead_for: self.drivers_lead_for,
+            drivers_since: self.drivers_since,
+            drivers_told: self.drivers_told,
+            drivers_ahead: self.drivers_ahead,
             pull_waited: self.pull_waited,
             driver_pass: self.driver_pass,
             trial_read_within: self.trial_read_within,
@@ -1458,6 +1536,12 @@ where
             if !open.change.branch.starts_with(&prefix) || !self.own(record, &open) {
                 continue;
             }
+            if self.close_moved_hold(record, &open).await? {
+                continue;
+            }
+            if let MergeHold::Held { status, .. } = self.held_merge(record, &open).await? {
+                return Ok(Some(status));
+            }
             if open.gate == Gate::Passed {
                 let revision = self.host.merge(&open.change).await?;
                 return Ok(Some(Status::Merged {
@@ -1571,10 +1655,28 @@ where
                     let Some(before) = self.platform_before(record, reverted).await? else {
                         continue;
                     };
-                    files.extend(
+                    let reverted_files =
                         execute::platform_files(record, &self.cluster, &self.packs, &before)
-                            .map_err(Error::Change)?,
-                    );
+                            .map_err(Error::Change)?;
+                    // A revert that renders the pool's workers as they were
+                    // restarts them, as the change it reverts did: it waits
+                    // for every team's session driver to lead.
+                    // The task whose run it repairs fails meanwhile, which a
+                    // session's lost work would cost more than.
+                    if self.pool_changes(record, platform, &reverted_files)
+                        && let Some(held) = self
+                            .drivers_wait(
+                                record,
+                                platform,
+                                &format!("The repair that reverts {reverted}"),
+                                "",
+                                Overdue::Told,
+                            )
+                            .await
+                    {
+                        return Ok(Some(held));
+                    }
+                    files.extend(reverted_files);
                 }
                 repair::Repair::RaiseMemory { to, .. } => {
                     let memory = tenir_record::values::Quantity::parse(&format!("{to}Mi"))
@@ -2797,7 +2899,38 @@ where
         // component's that the record no longer leads to is closed instead,
         // with a comment that says why.
         self.catch_up(None);
+        // A pull request whose merge was held for the drivers merges only on
+        // the main it was made on, and only while it is the plan's step:
+        // otherwise Tenir closes it here, and this tick goes on as if it were
+        // not open, so that the step opens again from main as it is, under
+        // the same hold. Each of Tenir's open pull requests on the platform
+        // is asked before anything of this tick can merge one, so no later
+        // merge of the tick asks again: a step opened again, a settings
+        // change, a way out beside a held pull request. A repair's pull
+        // request, which need not touch `platform.yaml`, asks in `repair`.
+        //
+        // One window is left: a person's merge between this read and a merge
+        // later in this tick. The host's merge names the pull request's head,
+        // not main's, so it cannot be told to refuse a main that moved; the
+        // window is the rest of one tick.
+        let mut kept = Vec::with_capacity(open.len());
+        for change in open {
+            if !self.close_moved_hold(&record, &change).await? {
+                kept.push(change);
+            }
+        }
+        let open = kept;
         if let Some(change) = open.first() {
+            // A step that restarts the pool's workers merges only while
+            // every team's session driver leads. Its pull request stays
+            // open meanwhile. Inside a change under way nothing else of the
+            // platform moves; before a change starts, its ways out do.
+            if let MergeHold::Held { status, under_way } = self.held_merge(&record, change).await? {
+                if under_way {
+                    return Ok(status);
+                }
+                return self.ways_out_beside(&record, &open[1..], status).await;
+            }
             if change.gate == Gate::Passed {
                 let revision = self.host.merge(&change.change).await?;
                 return Ok(Status::Merged {
@@ -2864,7 +2997,7 @@ where
         // The settings that the workloads changed come before the changes of
         // components that are built on them.
         if let Some(status) = self.reconfigure(&record, &platform).await? {
-            return Ok(status);
+            return self.ways_out(&record, &platform, status).await;
         }
         self.say_recorded_declines(&record).await;
         let (next, held_by) = self.next_planned(&record);
@@ -3006,7 +3139,8 @@ where
             Some(planned) => {
                 let copies =
                     plan::plan(&record, &self.cluster, &self.packs, &self.inputs_now()).copies;
-                self.start(&record, &platform, &planned, &copies).await
+                let status = self.start(&record, &platform, &planned, &copies).await?;
+                self.ways_out(&record, &platform, status).await
             }
         }
     }
@@ -3057,6 +3191,22 @@ where
                 .await
                 .map(Some);
         }
+        // A change that restarts workers waits for every team's session
+        // driver to lead, before its schedules are paused and before it
+        // opens or merges.
+        if settings.restarts
+            && let Some(held) = self
+                .drivers_wait(
+                    record,
+                    platform,
+                    &format!("The change of {}'s settings", settings.component.name),
+                    "",
+                    Overdue::Told,
+                )
+                .await
+        {
+            return Ok(Some(held));
+        }
         if settings.pauses {
             return self
                 .pause_for(record, platform, settings, id, branch)
@@ -3080,7 +3230,7 @@ where
         let change = tenir_githost::NewChange {
             branch: branch.clone(),
             title: title.clone(),
-            body: settings_body(settings),
+            body: settings_body(settings, !platform.agents.is_empty()),
             files,
         };
         match self.closed.branch(&self.host, &branch).await? {
@@ -3179,7 +3329,7 @@ where
         let title = format!("{}: the {} step", entry.summary, plan::PAUSE_STEP);
         let body = format!(
             "{}\n\nThis pull request pauses every task's schedule and changes nothing else: the change is under way on `{name}`, at its {} step, which the gate judges. Once it is applied, Tenir waits for the runs in flight to end, and opens the pull request that brings the new settings. The schedules go on only once every worker is the new one. If ops close that pull request, Tenir lifts the pause and records the decline; if the wait or the roll fails, the decision for ops says that the schedules are paused, and since when.",
-            settings_body(settings),
+            settings_body(settings, !platform.agents.is_empty()),
             step.id
         );
         self.open(
@@ -3746,6 +3896,18 @@ where
                 }
             }
         }
+        // A change that restarts the pool's workers at any of its steps
+        // asks the drivers before its first step opens: held here, nothing
+        // of it has begun and nothing is paused, and the ways out move
+        // (`ways_out`). The checks before its pause and its roll stay, for a
+        // driver lost in the middle.
+        if self.planned_restarts(planned)
+            && let Some(held) = self
+                .drivers_wait(record, platform, &planned_words(planned), "", Overdue::Told)
+                .await
+        {
+            return Ok(held);
+        }
         match self.router_wait(record, platform, planned).await? {
             RouterWait::Open => {}
             RouterWait::Waits(waiting) => return Ok(waiting),
@@ -3756,6 +3918,690 @@ where
             }
         }
         self.open_first(record, platform, planned, None).await
+    }
+
+    /// Whether the planned change restarts the pool's workers at one of its
+    /// steps: an upgrade of the worker pool, or a change whose steps roll
+    /// the pools, as Agent Substrate's upgrade does after steps that come
+    /// before its pause. The drivers are asked before such a change starts
+    /// at all, so that a hold comes with nothing begun and nothing paused.
+    fn planned_restarts(&self, planned: &Planned) -> bool {
+        if planned.phase == Phase::Upgrade
+            && planned.component.pack.as_str() == tenir_packs::index::WORKER_POOL
+        {
+            return true;
+        }
+        self.packs
+            .get(planned.component.pack.as_str())
+            .is_some_and(|pack| {
+                execute::phase_steps(pack, planned.phase, &planned.component.version)
+                    .iter()
+                    .any(|s| s.action == Some(Action::RollPools))
+            })
+    }
+
+    /// The step, in words, that the merge of `found`, an open pull request
+    /// of Tenir's, starts and that restarts the pool's workers, with the
+    /// change it is a step of when that change is under way, with the step
+    /// that fails once its wait is overdue, and whether that change's
+    /// schedules are paused. The same pull
+    /// requests whose opening waits for the drivers: the step of a change
+    /// under way that rolls the pools or pauses the schedules for a later
+    /// step that does, the step of a paused settings change that brings its
+    /// settings, and the first pull request of a settings change that
+    /// restarts workers or of a change that `planned_restarts`.
+    fn restarts_on_merge(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        found: &ChangeStatus,
+    ) -> Option<Restarts> {
+        let branch = found.change.branch.as_str();
+        // A repair that reverts a change of the pool renders its workers as
+        // they were.
+        if branch.starts_with(&format!("{}repair/", self.branch_prefix)) {
+            let pools = self.pool_files(platform);
+            return found
+                .paths
+                .iter()
+                .any(|p| pools.contains(p))
+                .then(|| Restarts {
+                    step: format!("The repair \"{}\"", found.title),
+                    under_way: None,
+                    paused: false,
+                    merge: Merge::Restarts,
+                });
+        }
+        let under_way: Vec<&Component> = platform
+            .components
+            .iter()
+            .filter(|c| c.change.is_some())
+            .collect();
+        for component in &under_way {
+            let change = component.change.as_ref().expect("a change under way");
+            if self.pausing(record, change) {
+                if branch == self.step_branch(&change.entry, change.step.as_str()) {
+                    // Its pause step fails, whose undo lifts the pause.
+                    return Some(Restarts {
+                        step: format!(
+                            "The {} step of {}'s settings change",
+                            change.step, component.name
+                        ),
+                        under_way: Some((
+                            change.clone(),
+                            Some(format!(
+                                "the {} step of {}'s settings change",
+                                plan::PAUSE_STEP,
+                                component.name
+                            )),
+                        )),
+                        paused: true,
+                        merge: Merge::Restarts,
+                    });
+                }
+                continue;
+            }
+            let Some(pack) = self.packs.get(component.pack.as_str()) else {
+                continue;
+            };
+            let steps = execute::phase_steps(pack, change.phase, &component.version);
+            let Some(at) = steps.iter().position(|s| s.id == change.step) else {
+                continue;
+            };
+            if let Some(following) = steps.get(at + 1)
+                && opens_a_roll(&steps, at + 1)
+                && branch == self.step_branch(&change.entry, following.id.as_str())
+            {
+                // The step before it fails, the one the change is at, unless
+                // its failure would leave the schedules paused for good.
+                let fails = (!fails_paused(change, steps[at], &steps))
+                    .then(|| format!("the {} step of {}", change.step, component.name));
+                return Some(Restarts {
+                    step: format!("The {} step of {}", following.id, component.name),
+                    under_way: Some((change.clone(), fails)),
+                    paused: change.paused,
+                    merge: if following.action == Some(Action::RollPools) {
+                        Merge::Restarts
+                    } else {
+                        Merge::PausesUpgrade
+                    },
+                });
+            }
+        }
+        if !under_way.is_empty() {
+            return None;
+        }
+        let plan = plan::plan(record, &self.cluster, &self.packs, &self.inputs_now());
+        if let Some(settings) = plan.settings.first()
+            && settings.restarts
+        {
+            let id = execute::entry_id(record, &self.cluster, &settings.stem());
+            let opens = if settings.pauses {
+                self.step_branch(&id, plan::PAUSE_STEP)
+            } else {
+                format!("{}{id}", self.branch_prefix)
+            };
+            if branch == opens {
+                return Some(Restarts {
+                    step: format!("The change of {}'s settings", settings.component.name),
+                    under_way: None,
+                    paused: false,
+                    merge: if settings.pauses {
+                        Merge::PausesSettings
+                    } else {
+                        Merge::Restarts
+                    },
+                });
+            }
+        }
+        if let (Some(planned), _) = self.next_planned(record)
+            && self.planned_restarts(&planned)
+            && let Some(first) = planned.steps.first()
+        {
+            let id = execute::entry_id(record, &self.cluster, &execute::stem(&planned));
+            if branch == self.step_branch(&id, &first.id) {
+                return Some(Restarts {
+                    step: planned_words(&planned),
+                    under_way: None,
+                    paused: false,
+                    merge: self.first_merge(&planned, &first.id),
+                });
+            }
+        }
+        None
+    }
+
+    /// What the merge of `first`, the first step of the planned change
+    /// `planned` that restarts the pool's workers, does: the pool's own
+    /// upgrade restarts them at once; another change's first step only
+    /// starts it, unless it is the one that pauses or rolls.
+    fn first_merge(&self, planned: &Planned, first: &str) -> Merge {
+        if planned.component.pack.as_str() == tenir_packs::index::WORKER_POOL {
+            return Merge::Restarts;
+        }
+        let action = self
+            .packs
+            .get(planned.component.pack.as_str())
+            .and_then(|pack| {
+                execute::phase_steps(pack, planned.phase, &planned.component.version)
+                    .iter()
+                    .find(|s| s.id.as_str() == first)
+                    .and_then(|s| s.action)
+            });
+        match action {
+            Some(Action::RollPools) => Merge::Restarts,
+            Some(Action::PauseRuns) => Merge::PausesUpgrade,
+            _ => Merge::Starts,
+        }
+    }
+
+    /// The worker pools' files that hold the workers' template and their
+    /// count, one for each worker pool on `platform`: a change of one of
+    /// them restarts or removes workers.
+    fn pool_files(&self, platform: &Platform) -> Vec<String> {
+        platform
+            .components
+            .iter()
+            .filter(|c| c.pack.as_str() == tenir_packs::index::WORKER_POOL)
+            .map(|c| {
+                format!(
+                    "platform/{}/system/{}/workerpool.yaml",
+                    self.cluster, c.name
+                )
+            })
+            .collect()
+    }
+
+    /// Whether `files`, the platform's files as a change would write them,
+    /// change a worker pool's workers from what `platform` renders now.
+    fn pool_changes(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        files: &tenir_githost::Files,
+    ) -> bool {
+        let Ok(now) = execute::platform_files(record, &self.cluster, &self.packs, platform) else {
+            return true;
+        };
+        self.pool_files(platform)
+            .iter()
+            .any(|path| files.get(path) != now.get(path))
+    }
+
+    /// Holds the merge of `found`, an open pull request of Tenir's whose
+    /// merge would restart the pool's workers (`restarts_on_merge`), while
+    /// a team's session driver does not lead. The pull request stays open,
+    /// whoever approved it, and keeps its approval: Tenir says once on it
+    /// why its merge waits, and merges it once every team's driver leads.
+    async fn held_merge(
+        &self,
+        record: &Snapshot,
+        found: &ChangeStatus,
+    ) -> Result<MergeHold, Error> {
+        let Some(platform) = record.platforms.get(&self.cluster) else {
+            return Ok(MergeHold::Free);
+        };
+        if platform.agents.is_empty() {
+            return Ok(MergeHold::Free);
+        }
+        let Some(Restarts {
+            step,
+            under_way: change,
+            paused,
+            merge,
+        }) = self.restarts_on_merge(record, platform, found)
+        else {
+            return Ok(MergeHold::Free);
+        };
+        let extra = match (&change, paused) {
+            (Some((change, _)), true) => self.paused_words(record, change).await,
+            _ => String::new(),
+        };
+        let under_way = change.is_some();
+        let overdue = match &change {
+            None => Overdue::Told,
+            Some((_, Some(fails))) => Overdue::Fails(fails),
+            Some((_, None)) => Overdue::Waits,
+        };
+        let Some(held) = self
+            .drivers_wait(record, platform, &step, &extra, overdue)
+            .await
+        else {
+            return Ok(MergeHold::Free);
+        };
+        let (why, since, late) = match &held {
+            Status::AwaitingDrivers {
+                why, since, late, ..
+            } => (why.clone(), since.clone(), *late),
+            other => (format!("{other:?}"), String::new(), false),
+        };
+        // Inside a change under way, an overdue wait fails the step: its
+        // pull request is closed, as one the record no longer leads to, so
+        // that the step fails at the next tick and its branch is free. Not
+        // where that failure would leave the schedules paused for good.
+        if matches!(overdue, Overdue::Fails(_)) && late {
+            let body = format!(
+                "{}: {}, and a team's session driver has not led for over {}m inside a change under way. {why}\n\nNobody declined it, so the record holds no decline.",
+                branch::CLOSED_BY_TENIR,
+                merge.does(),
+                self.drivers_within.as_secs() / 60
+            );
+            self.host.comment(&found.change, &body).await?;
+            self.host.close_change(&found.change).await?;
+            self.forget_open();
+            self.catch_up(None);
+            return Ok(MergeHold::Held {
+                status: held,
+                under_way,
+            });
+        }
+        // Said once for each wait: a wait that ends and begins again has
+        // another start, and is said again.
+        let key = format!("Its merge waits for the drivers seen without a leader since {since}.");
+        let said = self.host.comments(&found.change).await?;
+        if !said.iter().any(|c| c.body.contains(&key)) {
+            // What becomes of it is not the same inside a change under way,
+            // which fails its step once the wait is overdue.
+            let then = match overdue {
+                Overdue::Fails(fails) => format!(
+                    "This change is under way. The pull request stays open, and keeps its approval, while the wait lasts: Tenir merges it once every team's driver leads. If they do not lead within {}m, Tenir closes it, {fails} fails, and the decision for a failed step asks ops what to do.",
+                    self.drivers_within.as_secs() / 60
+                ),
+                Overdue::Waits => "This upgrade is under way with every task's schedule paused. The pull request stays open, and keeps its approval, whatever time passes: Tenir merges it once every team's driver has led for a minute, and no answer of ops' ends the wait.".to_owned(),
+                Overdue::Told => "The pull request stays open, and keeps its approval: Tenir merges it once every team's driver leads.".to_owned(),
+            };
+            // Inside a change only a person's merge moves main.
+            let moved = if under_way {
+                HELD_MOVED_UNDER_WAY
+            } else {
+                HELD_MOVED
+            };
+            let body = format!(
+                "{HELD_MERGE}: {}, and it must not be merged while a team's session driver does not lead. {key} {why}\n\n{then} {moved} {HELD_BY_HAND} {}",
+                merge.does(),
+                merge.by_hand()
+            );
+            self.host.comment(&found.change, &body).await?;
+        }
+        Ok(MergeHold::Held {
+            status: held,
+            under_way,
+        })
+    }
+
+    /// For a step that restarts the pool's workers: every team that has a
+    /// placed agent has a session driver with a replica that leads, or the
+    /// step does not start. `None` when every one does, and on a platform
+    /// with no placed agent, which asks the cluster nothing. Else the
+    /// status names the teams whose driver does not lead and since when
+    /// this keeper saw it, with what it read, and `extra` after it.
+    ///
+    /// What happens once the wait is overdue is `overdue`'s.
+    async fn drivers_wait(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        step: &str,
+        extra: &str,
+        overdue: Overdue<'_>,
+    ) -> Option<Status> {
+        let down = self.drivers_seen(platform).await?;
+        Some(
+            self.drivers_status(record, &down, step, extra, overdue)
+                .await,
+        )
+    }
+
+    /// The teams with a placed agent whose session driver does not lead, as
+    /// this keeper sees them now: `None` when every one leads, and on a
+    /// platform with no placed agent, which asks the cluster nothing.
+    async fn drivers_seen(&self, platform: &Platform) -> Option<DriversDown> {
+        let teams: BTreeMap<String, Name> = platform
+            .agents
+            .iter()
+            .map(|a| (a.workload.team.to_string(), a.workload.team.clone()))
+            .collect();
+        if teams.is_empty() {
+            return None;
+        }
+        let teams: Vec<Name> = teams.into_values().collect();
+        let down = self.checker.drivers_down(&teams).await;
+        let at = self.drivers_now();
+        let (earliest, names, said) = {
+            // A lock that a panic poisoned still holds what was seen: the
+            // step waits, never goes on for want of it.
+            let mut seen = self
+                .drivers_since
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            seen.retain(|team, _| teams.iter().any(|t| t.as_str() == team));
+            for d in &down {
+                let entry = seen.entry(d.team.to_string()).or_insert(DriverSeen {
+                    since: at,
+                    leads_since: None,
+                });
+                entry.leads_since = None;
+            }
+            // A team seen without a leader counts as leading again only once
+            // its driver has led for `drivers_lead_for`: until then it still
+            // holds the step, and its wait keeps the time it began.
+            seen.retain(|team, s| {
+                if down.iter().any(|d| d.team.as_str() == team) {
+                    return true;
+                }
+                let leads = *s.leads_since.get_or_insert(at);
+                !past(leads, self.drivers_lead_for, at)
+            });
+            if seen.is_empty() {
+                return None;
+            }
+            let mut earliest = at;
+            let mut said = Vec::new();
+            for (team, s) in seen.iter() {
+                if s.since.as_jiff() < earliest.as_jiff() {
+                    earliest = s.since;
+                }
+                match (down.iter().find(|d| d.team.as_str() == team), s.leads_since) {
+                    (Some(d), _) => said.push(format!("{team} since {}: {}", s.since, d.why)),
+                    (None, Some(leads)) => said.push(format!(
+                        "{team} since {}: its driver leads again since {leads}, and counts once it has led for {}s",
+                        s.since,
+                        self.drivers_lead_for.as_secs()
+                    )),
+                    (None, None) => {}
+                }
+            }
+            (
+                earliest,
+                seen.keys().cloned().collect::<Vec<String>>(),
+                said,
+            )
+        };
+        let late = past(earliest, self.drivers_within, at);
+        Some(DriversDown {
+            names,
+            since: earliest,
+            said,
+            late,
+        })
+    }
+
+    /// What the status says of a wait for the drivers, `down`, at `step`,
+    /// with `extra` after it: the words ops read are true for each case.
+    /// Before a change starts, nothing of it has begun, its ways out move,
+    /// and the wait has no end but the drivers leading: past its time, ops
+    /// are told once. Inside a change under way nothing else of the platform
+    /// moves, and past its time the step `fails` names fails: the step the
+    /// change is at, before the one that waits.
+    async fn drivers_status(
+        &self,
+        record: &Snapshot,
+        down: &DriversDown,
+        step: &str,
+        extra: &str,
+        overdue: Overdue<'_>,
+    ) -> Status {
+        let minutes = self.drivers_within.as_secs() / 60;
+        let mut why = format!(
+            "{step} waits: the session driver of {} does not lead ({}). The step does not start until every team's driver does, so that no session loses what it wrote since its last save.",
+            down.names.join(", "),
+            down.said.join("; ")
+        );
+        if let Overdue::Fails(fails) = overdue {
+            if down.late {
+                why.push_str(&format!(
+                    " This has lasted over {minutes}m inside a change under way, so {fails} fails as a step that cannot go on: Tenir closes the open pull request of the step that waits, if there is one, and the decision for a failed step asks ops what to do. Nothing rolls by itself."
+                ));
+            } else {
+                why.push_str(&format!(
+                    " {DRIVERS_UNDER_WAY} If they do not lead within {minutes}m, {fails} fails: Tenir closes the open pull request of the step that waits, if there is one, and the decision for a failed step asks ops what to do. Nothing rolls by itself."
+                ));
+            }
+        } else {
+            // Before a change starts, and inside an upgrade whose failed
+            // step would leave the schedules paused for good, the wait has
+            // no end of its own: past its time, ops are told once.
+            let words = if matches!(overdue, Overdue::Waits) {
+                DRIVERS_NO_END
+            } else {
+                DRIVERS_BEFORE
+            };
+            if down.late {
+                let told = self
+                    .drivers_overdue(record, step, &down.names, down.since, &down.said, words)
+                    .await;
+                why.push_str(&format!(
+                    " This has lasted over {minutes}m: {told} {words} A restart of the keeper counts the time again."
+                ));
+            } else {
+                why.push_str(&format!(" {words}"));
+            }
+        }
+        if !extra.is_empty() {
+            why.push(' ');
+            why.push_str(extra);
+        }
+        Status::AwaitingDrivers {
+            step: step.to_owned(),
+            teams: down.names.clone(),
+            since: down.since.to_string(),
+            late: down.late,
+            why,
+        }
+    }
+
+    /// The failed check of a step inside a change under way whose wait for
+    /// the drivers, `down`, is overdue: which teams' drivers do not lead,
+    /// since when, and what the keeper read of each, then `then`, what
+    /// becomes of the schedules and what ops' answers do.
+    fn drivers_check(&self, down: &DriversDown, then: &str) -> CheckRecord {
+        CheckRecord {
+            name: DRIVERS_CHECK.into(),
+            result: CheckResult::Failed,
+            at: now(),
+            evidence: format!(
+                "the session driver of {} has not led since {}, over the {}m a step that restarts the workers waits for it ({}). {then}",
+                down.names.join(", "),
+                down.since,
+                self.drivers_within.as_secs() / 60,
+                down.said.join("; ")
+            ),
+        }
+    }
+
+    /// Tells the charter's ops, once for each overdue wait for the drivers,
+    /// that a step that restarts the workers waits: the step, the teams,
+    /// since when, what the keeper read of each driver and the way out. A
+    /// wait is the same while its teams and its start are: one that ends
+    /// and begins again is told again. What the status says of it.
+    ///
+    /// The wait counts as told only once the webhook took the post. A post
+    /// that fails is tried again at the next tick, `DRIVERS_TELL_TRIES` times
+    /// in all for one wait, and the status says that ops were not told and
+    /// why.
+    async fn drivers_overdue(
+        &self,
+        record: &Snapshot,
+        step: &str,
+        teams: &[String],
+        since: Timestamp,
+        said: &[String],
+        words: &str,
+    ) -> String {
+        let key = format!("{} since {since}", teams.join(", "));
+        let before = self
+            .drivers_told
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, told)| told.clone());
+        let tries = match before {
+            Some(Told::At(at)) => return format!("ops were told at {at}."),
+            Some(Told::Failed { tries, why }) if tries >= DRIVERS_TELL_TRIES => {
+                return format!(
+                    "ops are not told: the keeper tried {tries} times, and the last post failed ({why})."
+                );
+            }
+            Some(Told::Failed { tries, .. }) => tries,
+            None => 0,
+        };
+        let (Some(notifier), Some(charter)) = (&self.notifier, record.charters.get(&self.cluster))
+        else {
+            return "ops are not told: the keeper has no notifier.".to_owned();
+        };
+        let line = format!(
+            "{step} has waited since {since} for the session driver of {} to lead ({}). {words}",
+            teams.join(", "),
+            said.join("; ")
+        );
+        let link = format!(
+            "{}/tree/main/platform/{}",
+            notifier.record_url.trim_end_matches('/'),
+            self.cluster
+        );
+        let (told, words) = match notifier
+            .post(charter, &tenir_record::Crew::Ops, &line, &link)
+            .await
+        {
+            Ok(true) => {
+                let at = now();
+                (Told::At(at), format!("ops were told at {at}."))
+            }
+            Ok(false) => {
+                return "ops are not told: the charter names no webhook for ops.".to_owned();
+            }
+            Err(why) => {
+                eprintln!("tenir keeper: {why}");
+                let tries = tries + 1;
+                let words = format!(
+                    "ops are not told yet: the post failed ({why}), and the keeper tries again at its next tick, {} more times.",
+                    DRIVERS_TELL_TRIES.saturating_sub(tries)
+                );
+                (Told::Failed { tries, why }, words)
+            }
+        };
+        *self
+            .drivers_told
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, told));
+        words
+    }
+
+    /// What goes on while a change that restarts the pool's workers waits
+    /// for the drivers before it starts (`status`, from `reconfigure` or
+    /// `start`): the ways out of the wait, and no more. Tenir's own release
+    /// moves, since it may bring a driver that leads, and a task that is no
+    /// longer accepted comes off. Any other status is returned as it is.
+    async fn ways_out(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        status: Status,
+    ) -> Result<Status, Error> {
+        if !matches!(status, Status::AwaitingDrivers { .. }) {
+            return Ok(status);
+        }
+        if let Some(moved) = self.move_self(record, platform).await? {
+            return Ok(moved);
+        }
+        if let Some(unplaced) = materialise::unplace(
+            &self.host,
+            record,
+            &self.cluster,
+            platform,
+            &self.packs,
+            &self.branch_prefix,
+            &self.closed,
+        )
+        .await?
+        {
+            return Ok(unplaced);
+        }
+        Ok(status)
+    }
+
+    /// The ways out while the merge of Tenir's open pull request that
+    /// starts a change that restarts the pool's workers waits for the
+    /// drivers (`status`): another of Tenir's open pull requests in `others`
+    /// whose merge restarts nothing merges once its gate passed, and then
+    /// what `ways_out` does.
+    async fn ways_out_beside(
+        &self,
+        record: &Snapshot,
+        others: &[ChangeStatus],
+        status: Status,
+    ) -> Result<Status, Error> {
+        let Some(platform) = record.platforms.get(&self.cluster) else {
+            return Ok(status);
+        };
+        for other in others {
+            if other.gate == Gate::Passed
+                && self.restarts_on_merge(record, platform, other).is_none()
+            {
+                let revision = self.host.merge(&other.change).await?;
+                return Ok(Status::Merged {
+                    change: other.change.number,
+                    revision: revision.0,
+                });
+            }
+        }
+        self.ways_out(record, platform, status).await
+    }
+
+    /// Closes `found`, an open pull request of Tenir's whose merge was held
+    /// for the session drivers, once it may no longer merge as it stands:
+    /// main moved past it while it was held, as a release of Tenir or a
+    /// workload's coming-off moves it beside a held pull request, or the
+    /// plan changed under it, so that it is no longer the plan's step that
+    /// restarts the workers, as when a release brings another version of
+    /// Agent Substrate. Its gate and its approval were given to what it
+    /// held then, so they count for nothing now. Tenir says why on it, with
+    /// its own mark, so that the close records no decline, and the step
+    /// opens again from main as it is, through the same wait for the
+    /// drivers. Whether it closed it.
+    async fn close_moved_hold(
+        &self,
+        record: &Snapshot,
+        found: &ChangeStatus,
+    ) -> Result<bool, Error> {
+        // Only a platform with a placed agent holds a merge for the drivers:
+        // on any other the host is asked nothing more.
+        if record
+            .platforms
+            .get(&self.cluster)
+            .is_none_or(|platform| platform.agents.is_empty())
+        {
+            return Ok(false);
+        }
+        let said = self.host.comments(&found.change).await?;
+        if !said
+            .iter()
+            .any(|c| c.author == found.author && c.body.starts_with(HELD_MERGE))
+        {
+            return Ok(false);
+        }
+        let step = record
+            .platforms
+            .get(&self.cluster)
+            .is_some_and(|platform| self.restarts_on_merge(record, platform, found).is_some());
+        // Only a step the record still leads to opens again: after a pin,
+        // or a plan that changed, nothing may.
+        let why = if !step {
+            "the plan changed while its merge was held for the session drivers, and the record no longer leads to it: a release of Tenir, for one, can bring another version of a component, and a pin can hold a component back. Tenir opens what the record leads to now, if anything, from main as it is; this step opens again only if the record leads to it again."
+        } else if self.host.behind(&found.head).await? {
+            "main moved past it while its merge was held for the session drivers, by a change beside it such as a release of Tenir, a workload's coming-off or a person's merge, so it was made for a main that is gone. Tenir opens the step again, from main as it is now, once every team's session driver leads."
+        } else {
+            return Ok(false);
+        };
+        let body = format!(
+            "{}: {why}\n\nThe approval given to this pull request does not carry over: it was given to other content, and the new pull request needs its own. Nobody declined it, so the record holds no decline.",
+            branch::CLOSED_BY_TENIR
+        );
+        self.host.comment(&found.change, &body).await?;
+        self.host.close_change(&found.change).await?;
+        self.forget_open();
+        Ok(true)
     }
 
     /// Whether the change of the door waits on Agent Substrate's router:
@@ -4381,8 +5227,8 @@ where
                 .is_some_and(|s| s.id.as_str() == plan::PAUSE_STEP && s.finished_at.is_none())
     }
 
-    /// When every task's schedule was paused for the settings change
-    /// `change`, in words: since the merge of its pause pull request, or the
+    /// When every task's schedule was paused for the settings change or the
+    /// upgrade `change`, at its pause step, in words: since the merge of its pause pull request, or the
     /// pause step's start when the host knows of no merge.
     async fn paused_words(&self, record: &Snapshot, change: &InChange) -> String {
         let started = record
@@ -4399,7 +5245,13 @@ where
             })) => format!("since #{} merged at {at}", pull.number),
             _ => started.map_or_else(|| "for this change".to_owned(), |at| format!("since {at}")),
         };
-        format!("Every task's schedule is paused {since}, for this change of the pool.")
+        if plan::is_settings(change.entry.as_str()) {
+            format!("Every task's schedule is paused {since}, for this change of the pool.")
+        } else {
+            format!(
+                "Every task's schedule is paused {since}, for this upgrade: they go on once the move is done."
+            )
+        }
     }
 
     /// A paused settings change whose pause failed: Argo CD did not apply
@@ -4429,6 +5281,7 @@ where
             .map(|c| format!("{}: {}", c.name, c.evidence))
             .collect();
         let evidence = evidence.join("; ");
+        let drivers_failed = drivers_failed(&checks);
         let words = self.paused_words(record, change).await;
         let at = now();
         changelog::finish(
@@ -4467,6 +5320,9 @@ where
             retry.cost = "The schedules pause again until the runs in flight end.".into();
             leave.summary = format!("Keep {name}'s settings as they are for now.");
             leave.cost = "The plan waits: nothing that needs these settings opens.".into();
+            if drivers_failed {
+                retry.cost = format!("{} {DRIVERS_RETRY}", retry.cost);
+            }
         }
         decision.fallback = format!("{name} keeps its settings, and the plan waits.");
         let decision_id = Id::new(execute::failed_decision_id(id, plan::PAUSE_STEP, 1))
@@ -4579,6 +5435,47 @@ where
                 },
                 other => other,
             });
+        }
+        // The new settings restart the workers: every team's driver must
+        // lead before the pull request that brings them opens or merges.
+        // This change is under way, with the schedules paused: once the
+        // wait is overdue its pause step fails, as one whose wait for the
+        // runs fails, and its undo lifts the pause.
+        if let Some(down) = self.drivers_seen(platform).await {
+            if down.late {
+                let checks = vec![
+                    CheckRecord {
+                        name: upgrade::name(Action::PauseRuns).into(),
+                        result: CheckResult::Passed,
+                        at,
+                        evidence: evidence.clone(),
+                    },
+                    self.drivers_check(
+                        &down,
+                        &format!("{DRIVERS_PAUSE_LIFTS} {DRIVERS_MEND}, which pauses them again"),
+                    ),
+                ];
+                return self
+                    .pause_failed(record, head, platform, component, change, checks)
+                    .await;
+            }
+            let words = self.paused_words(record, change).await;
+            return Ok(self
+                .drivers_status(
+                    record,
+                    &down,
+                    &format!(
+                        "The {} step of {}'s settings change",
+                        step.id, component.name
+                    ),
+                    &words,
+                    Overdue::Fails(&format!(
+                        "the {} step of {}'s settings change",
+                        plan::PAUSE_STEP,
+                        component.name
+                    )),
+                )
+                .await);
         }
         let mut next = platform.clone();
         if let Some(wanted) = plan::settings_for(
@@ -5285,7 +6182,7 @@ where
                     .await,
             );
         }
-        let failed = checks.iter().any(|c| c.result == CheckResult::Failed);
+        let mut failed = checks.iter().any(|c| c.result == CheckResult::Failed);
         if !failed && let Some(unknown) = checks.iter().find(|c| c.result != CheckResult::Passed) {
             let mut why = format!("{}: {}", unknown.name, unknown.evidence);
             if plan::is_settings(change.entry.as_str()) && change.paused {
@@ -5296,6 +6193,57 @@ where
                 step: step.id.to_string(),
                 why,
             });
+        }
+        // A step that rolls the worker pools waits for every team's session
+        // driver to lead, and so does the step that pauses the schedules for
+        // it: the drivers were asked before the change started, and are
+        // asked again for a driver lost in the middle. A driver lost between
+        // the pause and the roll holds the roll with the schedules paused:
+        // the status says so, and since when. Once that wait is overdue,
+        // this step fails as a step that cannot go on, with the drivers'
+        // check as its reason: a decision asks ops, who can have the change
+        // undone, and nothing rolls by itself. Where that failure would
+        // leave the schedules paused for good (`fails_paused`), the wait
+        // has no end of its own instead: ops are told once, and the keeper
+        // goes on once the drivers lead.
+        if !failed
+            && let Some(following) = steps.get(index + 1)
+            && opens_a_roll(&steps, index + 1)
+            && let Some(down) = self.drivers_seen(platform).await
+        {
+            let waits = fails_paused(&change, step, &steps);
+            if waits || !down.late {
+                let paused = if change.paused {
+                    self.paused_words(record, &change).await
+                } else {
+                    String::new()
+                };
+                let fails = format!("the {} step of {}", step.id, component.name);
+                return Ok(self
+                    .drivers_status(
+                        record,
+                        &down,
+                        &format!("The {} step of {}", following.id, component.name),
+                        &paused,
+                        if waits {
+                            Overdue::Waits
+                        } else {
+                            Overdue::Fails(&fails)
+                        },
+                    )
+                    .await);
+            }
+            // A step that fails here undoes by restoring, and `retry` runs
+            // it again.
+            let then = if change.paused {
+                format!(
+                    "Every task's schedule stays paused while ops decide, and answering leave keeps them paused. {DRIVERS_MEND}"
+                )
+            } else {
+                format!("Nothing is paused. {DRIVERS_MEND}")
+            };
+            checks.push(self.drivers_check(&down, &then));
+            failed = true;
         }
         let passed = !failed;
         let mut entry = record
@@ -5434,6 +6382,7 @@ where
             .map(|c| format!("{}: {}", c.name, c.evidence))
             .collect();
         let evidence = evidence.join("; ");
+        let drivers_failed = drivers_failed(&checks);
         changelog::finish(
             &mut entry,
             step.id.as_str(),
@@ -5474,6 +6423,12 @@ where
         } else {
             String::new()
         };
+        // The keeper counts a driver that was seen without a leader again
+        // only once it has led for `drivers_lead_for`, so a retry before
+        // then fails at once: the decision says what to wait for.
+        if drivers_failed && let Some(retry) = decision.options.first_mut() {
+            retry.cost = format!("{} {DRIVERS_RETRY}", retry.cost);
+        }
         let decision_id = Id::new(execute::failed_decision_id(id, step.id.as_str(), tries))
             .map_err(|e| Error::Change(e.to_string()))?;
         let undo_branch = format!(
@@ -5488,6 +6443,13 @@ where
         // schedules running. Other upgrades' steps, AX's and Agent
         // Substrate's from their backup on, undo by restoring, which this
         // release cannot render.
+        //
+        // No undo here restarts the pool's workers, so none waits for the
+        // drivers: the steps that roll them (`worker-pools`, the pool's own
+        // `pool` step, a settings change's step that brings its settings)
+        // undo by restoring, which renders nothing, and a revert of a step
+        // before them (a pause, or an earlier step of Agent Substrate's)
+        // leaves the pool as it is. A repair's revert can, and waits.
         if step.undo == tenir_record::UndoKind::Revert {
             let whole = steps
                 .iter()
@@ -5611,6 +6573,204 @@ impl std::fmt::Display for Since {
 /// Agent Substrate's check that its router lists what the record renders.
 const ROUTER_CHECK: &str = "router-identities";
 
+/// The check, in a step's changelog, that fails a step inside a change under
+/// way whose wait for the session drivers is overdue.
+const DRIVERS_CHECK: &str = "session-drivers";
+
+/// How Tenir's comment begins on a pull request of its own whose merge it
+/// holds for the session drivers: such a pull request merges only on the
+/// main it was made on, and while it is the plan's step
+/// (`close_moved_hold`).
+const HELD_MERGE: &str = "Tenir holds the merge of this pull request";
+
+/// What becomes of a pull request held for the drivers when main moves
+/// past it, or the plan changes under it (`close_moved_hold`).
+const HELD_MOVED: &str = "It merges only on the main it was made on, and while it is the plan's step: if main moves past it meanwhile, as a release of Tenir or a workload's coming-off can move it, Tenir closes it and opens the step again from main as it is, and if the plan no longer leads to it, Tenir closes it and opens it again only if the record leads to it again. The approval given to it does not carry over.";
+
+/// What a merge by hand of a pull request held for the drivers does, as
+/// Tenir says it on that pull request. The gate does not read the cluster.
+const HELD_BY_HAND: &str = "A person can still merge it by hand: it keeps its approval and its gate passed, since the gate does not read the cluster.";
+
+/// What becomes of a pull request held inside a change under way when main
+/// moves past it: there only a person's merge moves main.
+const HELD_MOVED_UNDER_WAY: &str = "It merges only on the main it was made on: if a person's merge moves main past it meanwhile, Tenir closes it and opens the step again from main as it is once every team's driver leads, and the approval given to it does not carry over.";
+
+/// What ops read of a wait for the drivers before a change starts.
+const DRIVERS_BEFORE: &str = "Nothing of the change has begun and nothing is paused: it waits until every team's driver leads, whatever time passes, since only a team's driver saves the sessions on a worker that goes away. A release of Tenir and a workload's coming-off still move meanwhile. Ops can also take the change away: if its first pull request is open, closing it declines the change, and for an upgrade, a pin of the component in the charter at the version it runs holds the upgrade back; a settings change of the pool has no pin. An agent cannot be taken off yet, so for a team whose driver cannot be brought back the way out is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace: the keeper then goes on by itself.";
+
+/// What becomes of the schedules when a paused settings change's pause step
+/// fails for the drivers.
+const DRIVERS_PAUSE_LIFTS: &str = "The pause step's undo lifts the pause, so every task's schedule goes on and the workers keep their settings.";
+
+/// The way on after a step failed for the drivers, where `retry` runs it
+/// again.
+const DRIVERS_MEND: &str = "An agent cannot be taken off yet, so the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace, and then answer retry";
+
+/// What ops read of a wait for the drivers inside an upgrade whose step
+/// before the roll, the pause, would leave the schedules paused for good if
+/// it failed (`fails_paused`): the wait has no end of its own.
+const DRIVERS_NO_END: &str = "This upgrade is under way with every task's schedule paused, and it waits until every team's driver leads, whatever time passes: a failed step here would leave the schedules paused with no answer of ops' that resumes them, so nothing fails and no decision opens, and no answer of ops' ends the wait. Nothing else of the platform moves meanwhile, neither a release of Tenir nor a workload's coming-off. An agent cannot be taken off yet, so the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace: the keeper goes on by itself once the driver has led for a minute, and the schedules resume at the upgrade's end.";
+
+/// What ops read of `retry` in a decision about a step that failed for the
+/// drivers: a driver seen without a leader counts again only once it has
+/// led for a minute (`DRIVERS_LEAD_FOR`).
+const DRIVERS_RETRY: &str = "Answer retry only once every team's session driver has led again for a minute: the keeper counts a driver seen without a leader again only then, so a retry before then fails again as soon as the step's checks run.";
+
+/// What happens once a wait for the drivers is overdue.
+#[derive(Clone, Copy)]
+enum Overdue<'a> {
+    /// Before a change starts: ops are told once, and its ways out move.
+    Told,
+    /// Inside a change under way: the step these words name fails.
+    Fails(&'a str),
+    /// Inside an upgrade whose failed step would leave the schedules paused
+    /// for good: nothing fails, ops are told once, and nothing else moves.
+    Waits,
+}
+
+/// Whether a failure of `step`, the step that the upgrade `change` is at,
+/// would leave every task's schedule paused with no answer of ops' that
+/// resumes them. Such a step undoes by a revert that does not take the
+/// upgrade back whole: the revert closes the changelog entry and keeps the
+/// upgrade's marker, still paused, so `retry` cannot add a try to the closed
+/// entry and `leave` lifts nothing. So is the pause of Agent Substrate's
+/// upgrade.
+fn fails_paused(change: &InChange, step: &Step, steps: &[&Step]) -> bool {
+    change.paused
+        && change.phase == Phase::Upgrade
+        && !plan::is_settings(change.entry.as_str())
+        && !step.by_current
+        && step.undo == tenir_record::UndoKind::Revert
+        && !steps
+            .iter()
+            .all(|s| s.undo == tenir_record::UndoKind::Revert)
+}
+
+/// Whether the drivers' check is among `checks`, failed.
+fn drivers_failed(checks: &[CheckRecord]) -> bool {
+    checks
+        .iter()
+        .any(|c| c.name == DRIVERS_CHECK && c.result == CheckResult::Failed)
+}
+
+/// What ops read of a wait for the drivers inside a change under way.
+const DRIVERS_UNDER_WAY: &str = "This change is under way, so nothing else of the platform moves while it waits, neither a release of Tenir nor a workload's coming-off. An agent cannot be taken off yet: mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace, and the keeper goes on by itself.";
+
+/// How many times the keeper posts one overdue wait for the drivers to
+/// ops' webhook before it stops trying.
+const DRIVERS_TELL_TRIES: u32 = 5;
+
+/// What came of telling ops of an overdue wait for the drivers.
+#[derive(Debug, Clone)]
+enum Told {
+    /// The webhook took the post, at this time.
+    At(Timestamp),
+    /// The posts failed, this many times, the last for `why`.
+    Failed { tries: u32, why: String },
+}
+
+/// The teams whose session driver does not lead, as the keeper sees them.
+struct DriversDown {
+    names: Vec<String>,
+    /// When this keeper first saw the earliest of them without a leader.
+    since: Timestamp,
+    /// What it read of each, with since when.
+    said: Vec<String>,
+    /// Whether the wait has lasted `drivers_within`.
+    late: bool,
+}
+
+/// What the keeper saw of a team's session driver since it first saw it
+/// without a leader.
+#[derive(Debug, Clone, Copy)]
+struct DriverSeen {
+    /// When this keeper first saw it without a leader.
+    since: Timestamp,
+    /// When it was first seen to lead again, at the ticks since the last
+    /// one that saw it not lead.
+    leads_since: Option<Timestamp>,
+}
+
+/// A pull request whose merge restarts the pool's workers, as
+/// `restarts_on_merge` finds it.
+struct Restarts {
+    /// Its step, in words.
+    step: String,
+    /// The change under way it is a step of, with the step that fails, in
+    /// words, once its wait for the drivers is overdue: none where that
+    /// failure would leave the schedules paused for good, and the wait has
+    /// no end of its own (`fails_paused`).
+    under_way: Option<(InChange, Option<String>)>,
+    /// Whether that change's schedules are paused.
+    paused: bool,
+    /// What its merge does.
+    merge: Merge,
+}
+
+/// What the merge of a held pull request does, by its kind: what Tenir says
+/// on it, and what a merge by hand does while a driver does not lead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Merge {
+    /// It restarts the pool's workers: the pool's own upgrade, a roll, the
+    /// step that brings a settings change's new settings, a settings change
+    /// that does not pause, and a repair that reverts the pool.
+    Restarts,
+    /// It pauses every task's schedule for an upgrade's roll that follows.
+    PausesUpgrade,
+    /// It pauses every task's schedule for a settings change of the pool.
+    PausesSettings,
+    /// It starts a change that restarts the workers at a later step.
+    Starts,
+}
+
+impl Merge {
+    /// What it does, after "Tenir holds the merge of this pull request: ".
+    fn does(self) -> &'static str {
+        match self {
+            Self::Restarts => "it restarts the worker pool's workers",
+            Self::PausesUpgrade => {
+                "it pauses every task's schedule for the upgrade's roll of the worker pool's workers, which follows it"
+            }
+            Self::PausesSettings => {
+                "it pauses every task's schedule for a change of the worker pool's settings that restarts its workers"
+            }
+            Self::Starts => {
+                "it starts a change that restarts the worker pool's workers at a later step"
+            }
+        }
+    }
+
+    /// What a merge by hand does while a team's driver does not lead.
+    fn by_hand(self) -> &'static str {
+        match self {
+            Self::Restarts => {
+                "Merged by hand, it restarts the workers while a team's session driver does not lead, and the sessions of that team lose what they wrote since their last save."
+            }
+            Self::PausesUpgrade => {
+                "Merged by hand, it pauses every task's schedule while the roll after it is still held: the schedules then stay paused until every team's driver has led for a minute, whatever time passes, and the roll goes on after that."
+            }
+            Self::PausesSettings => {
+                "Merged by hand, it pauses every task's schedule while the pull request that brings the new settings is still held until every team's driver has led for a minute; if they do not lead within an hour, the pause step fails and its undo lifts the pause."
+            }
+            Self::Starts => {
+                "Merged by hand, it starts the change: its steps go on until the one that pauses the schedules for its roll, which waits for every team's driver to lead; if they do not lead within an hour, the step before that one fails, and the decision for a failed step asks ops what to do."
+            }
+        }
+    }
+}
+
+/// Whether an open pull request of Tenir's may merge as far as the drivers
+/// go.
+enum MergeHold {
+    /// Its merge waits for the drivers: `status` says why. `under_way` when
+    /// it is a step of a change already under way.
+    Held {
+        status: Status,
+        under_way: bool,
+    },
+    Free,
+}
+
 /// Whether a change of the door opens, waits on the router, or waited past
 /// its time.
 enum RouterWait {
@@ -5629,6 +6789,30 @@ fn router_words(phase: Phase) -> (&'static str, &'static str) {
         ("removal", "no longer lists the door")
     } else {
         ("install", "lists the door")
+    }
+}
+
+/// A planned change of a component, in words, as the wait for the drivers
+/// names it.
+fn planned_words(planned: &Planned) -> String {
+    let what = match planned.phase {
+        Phase::Install => "install",
+        Phase::Upgrade => "upgrade",
+        Phase::Remove => "removal",
+    };
+    format!("The {what} of {}", planned.component.name)
+}
+
+/// Whether opening `steps[at]` starts what restarts the pool's workers:
+/// the step rolls the pools, or it pauses the schedules for a later step
+/// that does.
+fn opens_a_roll(steps: &[&Step], at: usize) -> bool {
+    match steps.get(at).and_then(|s| s.action) {
+        Some(Action::RollPools) => true,
+        Some(Action::PauseRuns) => steps[at + 1..]
+            .iter()
+            .any(|s| s.action == Some(Action::RollPools)),
+        _ => false,
     }
 }
 
@@ -5698,8 +6882,9 @@ fn settings_step(step: &Step, component: &Component) -> Step {
 }
 
 /// The body of a settings change's pull request: what changes, with each
-/// parameter's class and undo, and the words for ops.
-fn settings_body(settings: &plan::Settings) -> String {
+/// parameter's class and undo, and the words for ops. `agents` when the
+/// platform has a placed agent.
+fn settings_body(settings: &plan::Settings, agents: bool) -> String {
     let mut body = format!(
         "The accepted workloads change what `{}` should have. Tenir changes its parameters in `platform.yaml`, at the version it is at. The gate judges each by its own class; Argo CD applies the objects again, and runs again the Jobs that changed.\n",
         settings.component.name
@@ -5715,7 +6900,7 @@ fn settings_body(settings: &plan::Settings) -> String {
         ));
     }
     body.push_str("\n\nFor ops:\n");
-    for line in plan::settings_words(settings) {
+    for line in plan::settings_words(settings, agents) {
         body.push_str(&format!("\n- {line}"));
     }
     body

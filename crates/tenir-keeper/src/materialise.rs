@@ -731,23 +731,57 @@ pub async fn materialise<H: GitHost + Sync>(
             title,
         }));
     }
-    // Only a task comes off: a placed agent stays until retiring is built.
+    let failed = failed.or(waits);
+    if unrendered.is_some() {
+        return Ok(failed);
+    }
+    Ok(unplace(
+        host,
+        record,
+        cluster,
+        platform,
+        packs,
+        branch_prefix,
+        closed,
+    )
+    .await?
+    .or(failed))
+}
+
+/// Takes the first placed task that the record no longer accepts off the
+/// platform, in a change of its own: nothing when there is none, or when
+/// its change is open or a person closed it. Only a task comes off: a placed
+/// agent stays until retiring is built. Its own step, so that it goes on
+/// while a change that restarts the pool's workers waits for the drivers.
+pub async fn unplace<H: GitHost + Sync>(
+    host: &H,
+    record: &Snapshot,
+    cluster: &Name,
+    platform: &Platform,
+    packs: &tenir_packs::Index,
+    branch_prefix: &str,
+    closed: &crate::branch::Closed,
+) -> Result<Option<Status>, Error> {
     let gone: Vec<&WorkloadRef> = platform
         .workloads
         .iter()
         .map(|p| &p.workload)
-        .filter(|w| !accepted.iter().any(|(a, f)| a == w && !f.is_agent()))
+        .filter(|w| {
+            !record
+                .workloads
+                .get(*w)
+                .is_some_and(|dir| accepts(dir) && !dir.workload.is_agent())
+        })
         .collect();
-    let failed = failed.or(waits);
-    let Some(first) = gone.first().filter(|_| unrendered.is_none()) else {
-        return Ok(failed);
+    let Some(first) = gone.first() else {
+        return Ok(None);
     };
     let branch = format!("{branch_prefix}unplace/{}/{}", first.team, first.name);
     if matches!(
         closed.branch(host, &branch).await?,
         Branch::Open(_) | Branch::Closed(_)
     ) {
-        return Ok(failed);
+        return Ok(None);
     }
     let mut next = platform.clone();
     next.workloads.retain(|p| &p.workload != *first);
