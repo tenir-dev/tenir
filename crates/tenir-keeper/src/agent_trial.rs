@@ -257,7 +257,8 @@ fn reached_at(seen: &Seen, at: usize) -> u64 {
 /// on every answer of the door's or the session driver's own: none of them
 /// says anything of the image.
 pub fn goes_on(status: u16, said: &str, door: Option<&str>) -> bool {
-    (door.is_none() && status == 503 && (resuming(said) || no_room(said)))
+    (door.is_none()
+        && ((status == 503 && (resuming(said) || no_room(said))) || door_timeout(status, said)))
         || whose(status, said, door).is_some()
 }
 
@@ -360,6 +361,15 @@ const DRIVER_WORDS: [&str; 26] = [
 /// past its wait of 9 seconds.
 fn resuming(said: &str) -> bool {
     said.contains("still resuming")
+}
+
+/// Envoy's own answer, 504, when the door's route gives up waiting on the
+/// router: the agent's `answerWithin`, which an owner may set below the
+/// router's 9 seconds, ran out while the session still resumed. The
+/// request reached the router, and the start goes on: the Job asks again at
+/// once, as after "still resuming".
+fn door_timeout(status: u16, said: &str) -> bool {
+    status == 504 && said.trim() == "upstream request timeout"
 }
 
 /// The router answers this when no worker has room for the session after 5
@@ -1593,6 +1603,38 @@ mod tests {
                 "{why}"
             );
         }
+    }
+
+    /// The door's route gives up on the router after the agent's own
+    /// `answerWithin`, which may be shorter than the router's 9 seconds, and
+    /// Envoy answers 504 while the session still resumes: the Job asks
+    /// again, and the start runs on from the first request.
+    #[test]
+    fn the_door_s_timeout_during_a_start_is_waited_through() {
+        assert!(goes_on(504, "upstream request timeout", None));
+        assert_eq!(
+            ask_again_after(504, "upstream request timeout", None),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(whose(504, "upstream request timeout", None), None);
+        let seen = Seen {
+            answers: vec![
+                answer(504, 5_010, "upstream request timeout"),
+                Answer {
+                    sent_ms: 5_010,
+                    ..answer(200, 7_200, "ok")
+                },
+            ],
+            ended: Some(204),
+            error: None,
+            cut: false,
+        };
+        assert_eq!(
+            judge(&seen, "/healthz", &at("1"), &at("1"), &[]),
+            Verdict::Holds { start_ms: 7_200 }
+        );
+        // An agent's own 504 is its answer.
+        assert!(!goes_on(504, "gateway timeout from my backend", None));
     }
 
     /// A trial runs at the draft allocation: a start measured there is
