@@ -275,7 +275,7 @@ fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
 /// account, image or label on a Job's create, so the right alone would let
 /// the keeper run any image here with Agent Substrate's access label, as
 /// the session driver. The guard, an admission policy on this namespace,
-/// admits from the keeper only the trial's own Job ([`trial_rules`]), and
+/// admits from the keeper only the trial's own Job (`trial_rules`), and
 /// lets it delete only that Job. The keeper reads the guard on the cluster
 /// before it uses the right, and starts no trial without it.
 pub fn scenario(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
