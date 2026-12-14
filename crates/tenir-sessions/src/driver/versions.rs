@@ -466,6 +466,52 @@ async fn a_template_no_session_is_left_on_goes_once_the_file_names_it_no_longer(
     assert!(deleted[0].contains(&v1), "{deleted:?}");
 }
 
+/// An actor made on a template between the pass's list and its delete
+/// keeps the template: the delete lists the actors again, under the
+/// agent's lock, and asks nothing. Fails without that fresh list.
+#[tokio::test]
+async fn an_actor_made_on_a_template_after_the_pass_s_list_keeps_it() {
+    let r = rig().await;
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    let actors = r.driver.actors().await.unwrap();
+    let templates = r.driver.templates().await.unwrap();
+    // After the pass's lists: a session on v1, from a file that names it.
+    let a = open(&r, &notes(), "a").await;
+    let only_v2 = read(&agent_file("notes", &[("v2", &["/data"])], "v2", 200));
+    let passed = r
+        .driver
+        .versions_pass(&only_v2, &actors, &templates)
+        .await
+        .unwrap();
+    assert_eq!(passed, VersionsPass::default());
+    assert!(r.fake.templates(TEAM).contains(&template(&r, &a)));
+    assert_eq!(r.fake.count("DeleteActorTemplate"), 0, "not even asked");
+}
+
+/// Agent Substrate refusing the delete of a template, as it refuses one it
+/// holds an actor on, leaves the template, says so in an Event, and a
+/// later pass deletes it. Fails when a refusal is not said.
+#[tokio::test]
+async fn a_delete_agent_substrate_refuses_leaves_the_template_and_is_said() {
+    let mut r = rig().await;
+    let written = add_events(&mut r.driver, Duration::from_millis(10));
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    let v1 = template_of(&notes(), "v1");
+    let only_v2 = read(&agent_file("notes", &[("v2", &["/data"])], "v2", 200));
+    r.fake.fail(
+        "DeleteActorTemplate",
+        Code::FailedPrecondition,
+        "template has actors",
+        1,
+    );
+    assert_eq!(pass(&r, &only_v2).await, VersionsPass::default());
+    assert!(r.fake.templates(TEAM).contains(&v1));
+    let kept = said(&r, &written, "TemplateKept").await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].contains("template has actors"), "{kept:?}");
+    assert_eq!(pass(&r, &only_v2).await.deleted, std::slice::from_ref(&v1));
+}
+
 /// A candidate session holds its template as a serving one does.
 #[tokio::test]
 async fn a_template_a_candidate_session_is_on_is_kept() {

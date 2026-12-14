@@ -2980,9 +2980,18 @@ impl<L: Lease> Driver<L> {
                 self.note(agent.agent.as_str(), Reason::TemplateDeleted, said);
                 Ok(true)
             }
-            // Gone already, or Agent Substrate holds an actor on it after
-            // all: kept, and a later pass looks again.
-            Err(ControlError::NotFound(_) | ControlError::FailedPrecondition(_)) => Ok(false),
+            Err(ControlError::NotFound(_)) => Ok(false),
+            // Agent Substrate refuses it, as for a template it holds an
+            // actor on: kept, said, and a later pass looks again.
+            Err(ControlError::FailedPrecondition(message)) => {
+                let said = format!(
+                    "kept template {name} of agent {}: Agent Substrate refused its delete ({message}); a later pass looks again",
+                    agent.agent
+                );
+                eprintln!("tenir session-driver: {said}");
+                self.note(agent.agent.as_str(), Reason::TemplateKept, said);
+                Ok(false)
+            }
             Err(e) => Err(e.into()),
         }
     }

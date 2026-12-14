@@ -236,3 +236,26 @@ async fn a_candidate_session_is_never_moved() {
     assert_eq!(r.fake.count("UpdateActor"), 0);
     assert_eq!(template(&r, &actor), template_of(&notes(), "v2"));
 }
+
+/// At most [`MOVES_AT_ONCE`] suspended sessions move in one sweep; the
+/// next sweep moves the rest. Fails without the bound.
+#[tokio::test]
+async fn a_sweep_moves_a_bounded_number_of_sessions() {
+    let (r, agents) = swapping().await;
+    let n = MOVES_AT_ONCE + 2;
+    let mut ids = Vec::new();
+    for i in 0..n {
+        let (_, id) = let_in(&r, Claims::Pod(LISTED_POD), &format!("s{i}")).await;
+        ids.push(id);
+    }
+    for id in &ids {
+        r.door.logged(&line(id, 200));
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(r.door.sweep().await.suspended.len(), n);
+    pass(&r).await;
+    agents.set(marked());
+    assert_eq!(r.door.sweep().await.moved.len(), MOVES_AT_ONCE);
+    assert_eq!(r.door.sweep().await.moved.len(), 2);
+    assert_eq!(r.fake.count("UpdateActor"), n);
+}

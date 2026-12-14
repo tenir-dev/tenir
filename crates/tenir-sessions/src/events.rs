@@ -20,6 +20,7 @@
 //! | `NotMoved` | Warning | the agent's ConfigMap | a session cannot move to the version marked "move everyone", since the two keep other directories: said once for each session and version |
 //! | `MoveFailed` | Warning | the agent's ConfigMap | a move failed: the session stays suspended on its version, and a later look tries again |
 //! | `TemplateDeleted` | Normal | the agent's ConfigMap | a template the agent's file no longer names, and no session is on, was deleted, or one of a retiring agent |
+//! | `TemplateKept` | Warning | the agent's ConfigMap | Agent Substrate refused the delete of such a template, with its message: kept, and a later pass looks again |
 //! | `Retired` | Normal | the agent's ConfigMap | a retiring agent has no session and no template left: its ConfigMap may go |
 //! | `LeaseTaken` | Normal | the Lease | this replica began to act, taking a free lease or one another replica no longer held |
 //! | `LeaseLost` | Warning | the Lease | this replica acts again after its own lease lapsed |
@@ -104,6 +105,7 @@ pub enum Reason {
     NotMoved,
     MoveFailed,
     TemplateDeleted,
+    TemplateKept,
     Retired,
     LeaseTaken,
     LeaseLost,
@@ -124,6 +126,7 @@ impl Reason {
             Reason::NotMoved => "NotMoved",
             Reason::MoveFailed => "MoveFailed",
             Reason::TemplateDeleted => "TemplateDeleted",
+            Reason::TemplateKept => "TemplateKept",
             Reason::Retired => "Retired",
             Reason::LeaseTaken => "LeaseTaken",
             Reason::LeaseLost => "LeaseLost",
@@ -140,6 +143,7 @@ impl Reason {
             | Reason::Reverted
             | Reason::NotMoved
             | Reason::MoveFailed
+            | Reason::TemplateKept
             | Reason::LeaseLost => "Warning",
             Reason::TemplateCreated
             | Reason::Saved
