@@ -101,6 +101,8 @@ use tenir_record::changelog::CheckResult;
 
 use super::common::{self, lab};
 
+#[path = "agent_fault_worker.rs"]
+pub(super) mod fault_worker;
 #[path = "agent_sessions.rs"]
 pub(super) mod sessions;
 use super::task::{image, image_from, root, run as command, tenir as command_tenir};
@@ -619,8 +621,17 @@ impl Calls<'_> {
 }
 
 async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
-    // The images: the sample agent, and the callers' client.
-    let notes = image(AGENT, &root().join("fixtures/agents/notes"), &[])?;
+    // The images: the sample agent, with the path that ends its process
+    // and the one it answers 503 on itself, which agent-fault-worker asks
+    // once each (its step 5), and the callers' client.
+    let notes = image(
+        AGENT,
+        &root().join("fixtures/agents/notes"),
+        &[
+            format!("EXIT_PATH={}", fault_worker::EXIT_PATH),
+            format!("ANSWER_503_PATH={}", fault_worker::ANSWER_503_PATH),
+        ],
+    )?;
     let client = image_from(
         "door-caller",
         ALPINE,

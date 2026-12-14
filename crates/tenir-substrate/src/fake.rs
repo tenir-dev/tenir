@@ -146,6 +146,8 @@ struct Fault {
     method: String,
     code: Code,
     message: String,
+    /// The calls of `method` that pass before it fails.
+    skip: u32,
     left: u32,
 }
 
@@ -226,6 +228,9 @@ struct State {
     calls: Vec<(String, Option<String>)>,
     suspends: Vec<i32>,
     faults: Vec<Fault>,
+    /// The calls, by method, that are made and then answer `UNAVAILABLE`,
+    /// as an answer lost on its way back: how many more.
+    lost: BTreeMap<String, u32>,
     delays: BTreeMap<String, Duration>,
     /// The calls of each method in the server now, and the most at once.
     in_flight: BTreeMap<String, (usize, usize)>,
@@ -247,6 +252,27 @@ struct State {
     policy_deletes: Vec<String>,
     page_size: usize,
     require_token: Option<String>,
+    /// What follows the next revert whose answer is lost, when a test set
+    /// it ([`Fake::after_lost_revert`]).
+    after_lost_revert: Option<AfterLostRevert>,
+    /// The actors whose next reads say `REVERTING`, and how many more.
+    reads_reverting: BTreeMap<Key, u32>,
+    /// The calls, by method, whose answer waits once the state is read
+    /// ([`Fake::delay_answer`]).
+    answer_delays: BTreeMap<String, Duration>,
+}
+
+/// What follows a revert whose answer the stand-in lost
+/// ([`Fake::lose_answers`]), before the driver reads the actor again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterLostRevert {
+    /// The next `reads` reads of the actor say `REVERTING`, as on a control
+    /// plane slow enough for the revert's answer to time out; the actor is
+    /// suspended all the same.
+    ReadsReverting { reads: u32 },
+    /// The actor is resumed at once, as the router does for a request let
+    /// in before its crash was known: the next read says `RUNNING`.
+    Resumed,
 }
 
 /// The fake's objects and the record of what was asked of it. Clones share
@@ -790,12 +816,38 @@ impl Fake {
     /// The next `times` calls of `method` (such as `"GetActor"`) answer with
     /// `code`.
     pub fn fail(&self, method: &str, code: Code, message: &str, times: u32) {
+        self.fail_after(method, 0, code, message, times);
+    }
+
+    /// As [`Fake::fail`], once `skip` calls of `method` have passed.
+    pub fn fail_after(&self, method: &str, skip: u32, code: Code, message: &str, times: u32) {
         self.lock().faults.push(Fault {
             method: method.to_owned(),
             code,
             message: message.to_owned(),
+            skip,
             left: times,
         });
+    }
+
+    /// The next `times` calls of `method` are made, and then answer
+    /// `UNAVAILABLE`, as when the answer is lost on its way back (a timeout,
+    /// a dropped connection). Only `RevertActor` takes it so far.
+    pub fn lose_answers(&self, method: &str, times: u32) {
+        self.lock().lost.insert(method.to_owned(), times);
+    }
+
+    /// What follows the next revert whose answer is lost
+    /// ([`Fake::lose_answers`]).
+    pub fn after_lost_revert(&self, then: AfterLostRevert) {
+        self.lock().after_lost_revert = Some(then);
+    }
+
+    /// Every call of `method` reads the state and then waits `by` before it
+    /// answers, so that what it answers may be stale by then. Only
+    /// `ListActors` takes it so far.
+    pub fn delay_answer(&self, method: &str, by: Duration) {
+        self.lock().answer_delays.insert(method.to_owned(), by);
     }
 
     /// Every call of `method` waits `by` before it answers.
@@ -1387,9 +1439,13 @@ impl Fake {
                 .faults
                 .iter_mut()
                 .find(|f| f.method == method && f.left > 0)
-                .map(|f| {
+                .and_then(|f| {
+                    if f.skip > 0 {
+                        f.skip -= 1;
+                        return None;
+                    }
                     f.left -= 1;
-                    Status::new(f.code, f.message.clone())
+                    Some(Status::new(f.code, f.message.clone()))
                 });
             (fault, s.delays.get(method).copied())
         };
@@ -1467,12 +1523,20 @@ impl Service for Fake {
     ) -> Result<Response<ate::Actor>, Status> {
         self.enter("GetActor", &request).await?;
         let k = reference(&request.get_ref().actor)?;
-        let s = self.lock();
-        s.actors
+        let mut s = self.lock();
+        let mut actor = s
+            .actors
             .get(&k)
             .cloned()
-            .map(Response::new)
-            .ok_or_else(|| not_found("actor", &k))
+            .ok_or_else(|| not_found("actor", &k))?;
+        if let Some(left) = s.reads_reverting.get_mut(&k) {
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                s.reads_reverting.remove(&k);
+            }
+            set_state(&mut actor, ate::ActorState::Reverting);
+        }
+        Ok(Response::new(actor))
     }
 
     async fn create_actor(
@@ -1827,6 +1891,21 @@ impl Service for Fake {
         set_state(actor, ate::ActorState::Suspended);
         bump(&mut actor.metadata, at);
         sync_status(&mut s, &k);
+        if let Some(left) = s.lost.get_mut("RevertActor").filter(|n| **n > 0) {
+            *left -= 1;
+            match s.after_lost_revert.take() {
+                Some(AfterLostRevert::ReadsReverting { reads }) => {
+                    s.reads_reverting.insert(k.clone(), reads);
+                }
+                Some(AfterLostRevert::Resumed) => {
+                    let _ = resume(&mut s, &k);
+                }
+                None => {}
+            }
+            return Err(Status::unavailable(
+                "the stand-in made the revert and lost its answer",
+            ));
+        }
         Ok(Response::new(ate::RevertActorResponse {
             actor: s.actors.get(&k).cloned(),
         }))
@@ -1996,14 +2075,24 @@ impl Service for Fake {
     ) -> Result<Response<ate::ListActorsResponse>, Status> {
         self.enter("ListActors", &request).await?;
         let r = request.get_ref();
-        let s = self.lock();
-        let all: Vec<ate::Actor> = s
-            .actors
-            .iter()
-            .filter(|((a, _), _)| r.atespace.is_empty() || *a == r.atespace)
-            .map(|(_, v)| v.clone())
-            .collect();
-        let (actors, next_page_token) = page(&all, &r.options, s.page_size);
+        let (actors, next_page_token, late) = {
+            let s = self.lock();
+            let all: Vec<ate::Actor> = s
+                .actors
+                .iter()
+                .filter(|((a, _), _)| r.atespace.is_empty() || *a == r.atespace)
+                .map(|(_, v)| v.clone())
+                .collect();
+            let (actors, next_page_token) = page(&all, &r.options, s.page_size);
+            (
+                actors,
+                next_page_token,
+                s.answer_delays.get("ListActors").copied(),
+            )
+        };
+        if let Some(late) = late {
+            tokio::time::sleep(late).await;
+        }
         Ok(Response::new(ate::ListActorsResponse {
             actors,
             next_page_token,

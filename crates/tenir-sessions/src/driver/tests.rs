@@ -599,6 +599,12 @@ async fn a_crashed_session_is_reverted_to_suspended() {
         .unwrap();
     let name = opened.actor.name().to_owned();
     r.control.resume_actor(TEAM, &name).await.unwrap();
+    // Saved once, so that there is a durable snapshot to go back to.
+    r.control
+        .suspend_actor(TEAM, &name, Durability::Synchronous)
+        .await
+        .unwrap();
+    r.control.resume_actor(TEAM, &name).await.unwrap();
     r.fake.set_state(TEAM, &name, ate::ActorState::Crashed);
     let reverted = r
         .driver

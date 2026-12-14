@@ -58,6 +58,7 @@ pub const ALL: &[&str] = &[
     "engine-eval",
     "agent-first",
     "agent-sessions",
+    "agent-fault-worker",
 ];
 
 /// The scenarios whose platform needs more nodes than one, and how many.
@@ -69,8 +70,12 @@ pub const ALL: &[&str] = &[
 /// longer compare with those of runs before.
 ///
 /// `agent-sessions` runs on the platform `agent-first` leaves, after it, in
-/// the same job.
-const NODES: &[(&str, usize)] = &[("agent-first", 2), ("agent-sessions", 2)];
+/// the same job, and `agent-fault-worker` after `agent-sessions`.
+const NODES: &[(&str, usize)] = &[
+    ("agent-first", 2),
+    ("agent-sessions", 2),
+    ("agent-fault-worker", 2),
+];
 
 /// How many nodes the scenario's cluster needs: one for all but those of
 /// [`NODES`].
@@ -121,6 +126,7 @@ pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
         "engine-eval" => engine_eval::run(cluster).await,
         "agent-first" => agent_first::run(cluster).await,
         "agent-sessions" => agent_first::sessions::run(cluster).await,
+        "agent-fault-worker" => agent_first::fault_worker::run(cluster).await,
         // Not among ALL: it needs a person in a Slack channel.
         "slack-live" => slack_live::run(cluster).await,
         // Not among ALL, so that a full run needs no Chrome: a release's
@@ -141,6 +147,7 @@ mod tests {
     fn the_agent_scenarios_alone_need_two_nodes() {
         assert_eq!(nodes_needed("agent-first"), 2);
         assert_eq!(nodes_needed("agent-sessions"), 2);
+        assert_eq!(nodes_needed("agent-fault-worker"), 2);
         for name in ALL.iter().filter(|n| !n.starts_with("agent-")) {
             assert_eq!(nodes_needed(name), 1, "{name}");
         }
@@ -150,7 +157,10 @@ mod tests {
     #[test]
     fn a_full_run_on_one_node_leaves_out_the_agent_scenarios_alone() {
         let (run, left) = full_run(1);
-        assert_eq!(left, ["agent-first", "agent-sessions"]);
+        assert_eq!(
+            left,
+            ["agent-first", "agent-sessions", "agent-fault-worker"]
+        );
         let before: Vec<&str> = ALL
             .iter()
             .copied()

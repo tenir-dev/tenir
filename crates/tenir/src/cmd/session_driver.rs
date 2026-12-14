@@ -64,8 +64,10 @@
 //!
 //! Beside the door's server runs its sweep, every second
 //! ([`tenir_sessions::door::Door::sweep`]): while this replica acts, it
-//! suspends idle sessions, saves sessions that run long, and deletes
-//! sessions that have expired.
+//! suspends idle sessions, saves sessions that run long, suspends the
+//! sessions on a draining worker (a pod of `--worker-namespace` marked for
+//! deletion, which it lists while sessions run), reverts crashed sessions,
+//! and deletes sessions that have expired.
 //!
 //! The replica that acts writes Kubernetes Events in its own namespace
 //! ([`tenir_sessions::events`]). Its writer acts in that namespace alone;
@@ -94,6 +96,7 @@ use tenir_record::Name;
 use tenir_record::agent::DRIVER_SERVE_LEAD_MS;
 use tenir_sessions::door::tls::{Tls, TlsFiles};
 use tenir_sessions::door::{Agents, Door, SWEEP_EVERY};
+use tenir_sessions::workers::Pods;
 use tenir_sessions::{
     ConfigMaps, Driver, EgressOutcome, Events, KubeEvents, KubeLease, Leadership, Lease, Made,
     ReachOutcome, Service, Tick, Timing,
@@ -133,6 +136,10 @@ pub struct SessionDriver {
     /// Agent Substrate's namespace, where its API runs.
     #[arg(long, default_value = "ate-system")]
     pub substrate_namespace: String,
+    /// The worker pool's namespace, whose pods it lists: a pod marked for
+    /// deletion is a draining worker, whose sessions it suspends.
+    #[arg(long, default_value = "tenir-workers")]
+    pub worker_namespace: String,
     /// The projected service account token for the API's audience, read
     /// again on every call.
     #[arg(long, default_value = "/var/run/secrets/ateapi/token")]
@@ -296,9 +303,10 @@ pub fn run(args: &SessionDriver) -> anyhow::Result<ExitCode> {
             .await
             .with_context(|| format!("listening for the door on {}", args.door_listen))?;
         let driver = Arc::new(Driver::new(control, &team, leadership).with_events(events));
+        let workers = Arc::new(Pods::new(reader.clone(), &args.worker_namespace));
         let service = Arc::new(Service::new(driver.clone(), ConfigMaps::new(reader, &namespace)));
         let agents: Arc<dyn Agents> = service.clone();
-        let server = Door::new(driver, agents);
+        let server = Door::new(driver, agents).with_workers(workers);
         // The sessions' life: it acts only while this replica acts.
         let life = {
             let server = server.clone();
@@ -932,7 +940,7 @@ mod tests {
         use tenir_packs::render::session_driver as render;
 
         // The arguments, as the Deployment gives them, after the command.
-        let args = render::args("ate-system");
+        let args = render::args("ate-system", "tenir-workers");
         assert_eq!(args[0], "session-driver");
         let parsed = Cli::try_parse_from(
             ["x", "--team", "growth"]
@@ -943,6 +951,10 @@ mod tests {
         .expect("the command parses every argument the renderer writes");
         let a = parsed.args;
         assert_eq!(a.substrate_namespace, "ate-system");
+        assert_eq!(
+            a.worker_namespace, "tenir-workers",
+            "the pods the driver's Role lets it list"
+        );
         assert_eq!(a.lease_seconds, render::LEASE_SECONDS);
         assert_eq!(
             a.timing().duration,

@@ -196,11 +196,13 @@ impl Run {
 /// suspends a session idle for `suspendAfter`, saves one that runs past
 /// `saveEvery`, deletes one idle for `sessions.expireAfter`, ends one at its
 /// caller's `DELETE …/_tenir/session`, and keeps at most `atOnce` running by
-/// suspending the quietest. Tenir drafts a declared agent from its image,
-/// which it copies into the charter's registry by its digest and inspects.
-/// It does not yet run a trial of an agent, place a new version over a
-/// placed agent, take one off, measure a resume, or restore a crashed
-/// session. So `resumeWithin` and
+/// suspending the quietest. It suspends the sessions on a worker that is
+/// draining, and reverts a session to its last durable save when Agent
+/// Substrate reads it crashed. Tenir drafts a
+/// declared agent from its image, which it copies into the charter's
+/// registry by its digest and inspects. It does not yet run a trial of an
+/// agent, place a new version over a placed agent, take one off, or
+/// measure a resume. So `resumeWithin` and
 /// `moveEveryone` are accepted and not acted on yet. A change of a placed
 /// agent's `callers`, `resumeWithin`, `answerWithin`, `suspendAfter`,
 /// `sessions` or `moveEveryone`, here, of `keep.saveEvery`, of the hosts,
@@ -218,9 +220,40 @@ impl Run {
 /// ended, it gets 503 with `Retry-After: 2`. An end cuts the session's
 /// requests in flight. A request still uploading its body after
 /// `answerWithin` (5 minutes without it) and 5 seconds is no longer counted
-/// in flight, so the session's next suspend can cut it. A crashed session
-/// is refused 503 with no `Retry-After`: a retry gets the same answer until
-/// its caller ends it. Candidate sessions do not count towards
+/// in flight, so the session's next suspend can cut it. When the worker a
+/// session runs on is going (its pod is being deleted), the session is
+/// suspended at its first moment without a request in flight, and 2 minutes
+/// after the worker began to go at the latest, which cuts a request still
+/// in flight; a request that comes meanwhile waits for that suspend, as for
+/// any, and the next one resumes the session on another worker with its
+/// kept files. After a change of the leading session driver, a draining
+/// worker's sessions are suspended only once the new leader has led for the
+/// agent's `answerWithin` and 5 seconds, or at their 2 minutes if that
+/// comes first, still before the worker stops. A session that crashed (its sandbox or its worker gone
+/// without warning, or a failed resume) gets one error and is then
+/// restored to its last durable save: its answers
+/// carry `Tenir-Session-Restored` with a time no later than that save, in
+/// RFC 3339 UTC, until it is saved again, and work written after that time
+/// is gone. The time can be earlier than the true last save, never later.
+/// The header belongs to the replica of the session driver that restored the
+/// session, so after a change of the leading session driver the session's
+/// callers stop reading it before its next save. It is the session driver's alone: the door drops a
+/// `Tenir-Session-Restored` that the agent sets on its own answer. A session with no durable save (one that crashed before its
+/// first save), and one that crashed again after three restores within ten
+/// minutes, is not restored: it is refused 503 with no `Retry-After`, and a
+/// retry gets the same answer until its caller ends it. One that crashed
+/// again after a restore by a session driver that began to lead less than
+/// ten minutes before is restored when that driver has led for ten
+/// minutes, or sooner, once its own restore of the session is ten minutes
+/// old: until then it is refused 503 with a `Retry-After` of the seconds
+/// left. A session whose
+/// process exited while its sandbox runs is not restored either: Agent
+/// Substrate still reads it running, so each of its requests gets 503 with
+/// Agent Substrate's router's words, `upstream connect error or
+/// disconnect/reset before headers. reset reason: connection termination`,
+/// until its caller ends it with `DELETE …/_tenir/session`; the same name
+/// then opens a new session, which starts without the files the old one
+/// kept. Candidate sessions do not count towards
 /// `sessions.max` and have a cap of their own, as many, and each is deleted
 /// after 10 minutes without a request, whatever `expireAfter` says. After a
 /// change of the leading session driver, an agent that runs `atOnce`
@@ -331,10 +364,10 @@ impl Serve {
 pub struct Keep {
     /// The directories that are to survive a suspend, a new version, a
     /// replaced worker and a Substrate upgrade. Nothing else is to. They
-    /// survive a suspend and the resume after it. Not built yet: a session
-    /// whose worker ends is refused as crashed, since crashed sessions are
-    /// not restored yet, and its caller can only end it, which loses its
-    /// files.
+    /// survive a suspend and the resume after it, and a worker's end: the
+    /// session is suspended before its worker goes, and resumes on another
+    /// with them. A session that crashes goes back to them as of its last
+    /// save.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<KeptDir>,
     /// How often a session that never goes idle is saved: a suspend that

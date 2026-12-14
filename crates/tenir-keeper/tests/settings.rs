@@ -813,7 +813,7 @@ async fn the_last_agent_s_changes_go_router_then_door_then_pool() {
     for words in [
         "with the Role goes the right to patch the workers' Deployment",
         "The hook that the Job applied stays on atecontroller's Deployment, on purpose",
-        "It holds SIGTERM back 30 seconds.",
+        "It holds SIGTERM back 150 seconds.",
         "each worker takes that long longer to end",
     ] {
         assert!(
@@ -1014,7 +1014,7 @@ async fn the_pool_s_change_pauses_the_schedules_and_waits_for_runs_and_the_roll(
     let pool = titled(&keeper, &title).await;
     let platform = shown(&keeper, &pool.change.branch, "platform/lab/platform.yaml");
     assert!(
-        platform.contains("preStopSeconds: '30'") || platform.contains("preStopSeconds: \"30\""),
+        platform.contains("preStopSeconds: '150'") || platform.contains("preStopSeconds: \"150\""),
         "{platform}"
     );
     assert!(
@@ -1625,7 +1625,7 @@ outcome: declined
     for part in [
         "Ops declined these values of tenir-workers before",
         &format!("changelog/lab/{stem}.yaml"),
-        "`preStopSeconds` (none) to 30",
+        "`preStopSeconds` (none) to 150",
         "This upgrade brings them all the same",
     ] {
         assert!(words.contains(part), "{part:?} in {words}");
@@ -2079,7 +2079,7 @@ impl Probe for Cluster {
             wanted: 1,
             ready: 1,
             images: Vec::new(),
-            pre_stop_sleeps: BTreeMap::from([("worker".into(), 30)]),
+            pre_stop_sleeps: BTreeMap::from([("worker".into(), 150)]),
         }))
     }
     async fn missing_crds(&self, _: &[String]) -> Result<Vec<String>, String> {

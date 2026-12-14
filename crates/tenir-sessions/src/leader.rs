@@ -337,6 +337,12 @@ struct State {
     /// Who held the lease when this replica last looked before its present
     /// term began, if another did.
     took_from: Option<String>,
+    /// When the stretch began in which no other replica is known to have
+    /// acted ([`Leadership::alone_since`]).
+    alone_since: Option<Instant>,
+    /// Whether a look since this replica last acted read the lease as
+    /// another holder's.
+    other_seen: bool,
     /// Stopped for good: it acts no more.
     stopped: bool,
     /// When the loop that keeps the lease last went round.
@@ -457,9 +463,14 @@ impl<L: Lease> Leadership<L> {
         match taken {
             Taken::Held => {
                 if !self.acting() {
+                    let now = Instant::now();
                     state.term += 1;
-                    state.term_since = Some(Instant::now());
+                    state.term_since = Some(now);
                     state.took_from = state.holder.clone();
+                    if state.term == 1 || state.other_seen {
+                        state.alone_since = Some(now);
+                    }
+                    state.other_seen = false;
                 }
                 state.holder = None;
                 self.until.send_replace(Some(Until {
@@ -471,6 +482,7 @@ impl<L: Lease> Leadership<L> {
             }
             Taken::ByOther { holder } => {
                 state.holder = Some(holder.clone()).filter(|h| !h.is_empty());
+                state.other_seen |= state.holder.is_some();
                 self.until.send_replace(None);
                 Role::Standby { holder }
             }
@@ -495,6 +507,22 @@ impl<L: Lease> Leadership<L> {
     /// term began: `None` when it saw it free, or held by nobody else.
     pub fn took_from(&self) -> Option<String> {
         self.state().took_from.clone()
+    }
+
+    /// Since when no other replica is known to have acted: the start of this
+    /// replica's first term, or of the latest term it took from another
+    /// holder. A term that follows a lapse of this replica's own, with no
+    /// other holder seen in between (a renewal that came late, a lease it
+    /// gave back and took again), keeps it: what this replica keeps in
+    /// memory of its own acts still covers the stretch. `None` before it
+    /// first acted.
+    ///
+    /// What this cannot see: another replica that took the lease and gave
+    /// it back between two looks of this one (a second apart, while it does
+    /// not act), or while this one's looks failed and the other's writes
+    /// went through.
+    pub fn alone_since(&self) -> Option<Instant> {
+        self.state().alone_since
     }
 
     /// Whether this driver holds the lease, as far as it can tell.
