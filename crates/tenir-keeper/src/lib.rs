@@ -780,7 +780,8 @@ where
             // So is a card made on a main that moved since in what the card
             // reads: what it says may no longer hold, and `tenir accept`
             // waits for the new one.
-            let again = match card.map(|c| (c, draft::without_digest(&c.body))) {
+            let mut carded = None;
+            let mut again = match card.map(|c| (c, draft::without_digest(&c.body))) {
                 None => None,
                 Some((_, Some(unpinned))) => Some(unpinned),
                 Some((card, None)) => match self
@@ -788,7 +789,13 @@ where
                     .await
                 {
                     Some(moved) => Some(moved),
-                    None => continue,
+                    None => {
+                        carded = tenir_githost::drafted::Draft::read(&card.body);
+                        if carded.is_none() {
+                            continue;
+                        }
+                        None
+                    }
                 },
             };
             let Some(workload) = status
@@ -818,8 +825,25 @@ where
             if trying::refused_on(&comments, charter, &status.head) {
                 continue;
             }
-            // Nothing is drafted over what a person changed since the card.
-            if let Some(before) = &again
+            // What is accepted is what was tried: an image the person
+            // declares after the card gets a card of its own, and its own
+            // trial, never the old card's measurements.
+            let mut image_changed = false;
+            if let Some(before) = carded {
+                if self
+                    .image_changed_since(status.change.number, &before, &head, &workload)
+                    .await
+                {
+                    again = Some(before);
+                    image_changed = true;
+                } else {
+                    continue;
+                }
+            }
+            // Nothing else is drafted over what a person changed since the
+            // card.
+            if !image_changed
+                && let Some(before) = &again
                 && !self.unchanged_since(before, &head, &workload).await?
             {
                 continue;
@@ -1212,6 +1236,39 @@ where
             trying.saw_moved(key, moved);
         }
         moved.then_some(draft)
+    }
+
+    /// Whether the image the declaration names at `head` is another than
+    /// the one it named when the card `draft` was made from it.
+    async fn image_changed_since(
+        &self,
+        number: u64,
+        draft: &tenir_githost::drafted::Draft,
+        head: &Snapshot,
+        workload: &tenir_record::values::WorkloadRef,
+    ) -> bool {
+        let now = head
+            .workload(workload.team.as_str(), workload.name.as_str())
+            .map(|d| d.workload.image.clone());
+        let key = (
+            number,
+            format!("image {}", draft.on.0),
+            now.as_ref().map(ToString::to_string).unwrap_or_default(),
+        );
+        if let Some(changed) = self.trying.lock().ok().and_then(|t| t.moved(&key)) {
+            return changed;
+        }
+        let Ok((then, _)) = self.source.record(&draft.on).await else {
+            return false;
+        };
+        let was = then
+            .workload(workload.team.as_str(), workload.name.as_str())
+            .map(|d| d.workload.image.clone());
+        let changed = now.is_some() && was.is_some() && now != was;
+        if let Ok(mut trying) = self.trying.lock() {
+            trying.saw_moved(key, changed);
+        }
+        changed
     }
 
     async fn unchanged_since(

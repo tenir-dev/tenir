@@ -4263,3 +4263,51 @@ async fn a_card_is_made_again_when_main_moves_in_what_it_reads() {
         tenir_githost::drafted::card_main(&first)
     );
 }
+
+/// What is accepted is what was tried: an image that the owner declares
+/// after the card gets a card of its own, from a trial of its own, never
+/// the old card's measurements.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_changed_after_the_card_gets_a_new_card_and_a_new_trial() {
+    let record = all_placed();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let helper = keeper
+        .host
+        .open_change_as(declared_agent("helper"), "alice")
+        .unwrap();
+    *tries.seen.lock().unwrap() = Some(started_in(1_400));
+    tick_until(&keeper, &door, 16, |k| {
+        card_of(k, &helper).is_some() && trial_entries(k).is_empty()
+    })
+    .await;
+    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let cards = |k: &DoorKeeper| {
+        bodies(k, &helper)
+            .into_iter()
+            .filter(|b| b.contains(tenir_keeper::draft::DRAFTED))
+            .collect::<Vec<_>>()
+    };
+    // alice declares another image on the same pull request.
+    let mut again = declared_agent("helper");
+    let file = again.files.values_mut().next().unwrap().as_mut().unwrap();
+    *file = String::from_utf8(file.clone())
+        .unwrap()
+        .replace("helper:1.0", "helper:2.0")
+        .into_bytes();
+    keeper
+        .host
+        .push_to_change_as(&helper, again.files, "alice")
+        .unwrap();
+    *tries.seen.lock().unwrap() = Some(started_in(2_100));
+    tick_until(&keeper, &door, 20, |k| {
+        cards(k).len() == 2 && trial_entries(k).is_empty()
+    })
+    .await;
+    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let second = cards(&keeper).pop().unwrap();
+    assert!(second.contains("cold start 2.1 s"), "{second}");
+    assert!(second.contains("ghcr.io/acme/helper:2.0"), "{second}");
+}

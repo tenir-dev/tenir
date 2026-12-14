@@ -720,3 +720,46 @@ async fn accept_brings_main_in_and_stops_when_main_moved_in_what_the_card_reads(
         tenir_githost::State::Open
     );
 }
+
+/// What is accepted is what Tenir's card tried: a workload file that alice
+/// changed after the card to name another image is hers, and `tenir accept`
+/// commits nothing over it, so it stops, and says that Tenir posts a new
+/// card for the image at the head.
+#[tokio::test]
+async fn accept_stops_when_the_image_at_the_head_is_not_the_card_s() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (host, change) = declared_and_drafted(&dir).await;
+    let other = drafted_summarizer().replace(
+        "summarizer@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "summarizer@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+    );
+    host.push_to_change_as(
+        &change,
+        [(
+            "workloads/growth/summarizer/workload.yaml".to_owned(),
+            Some(other.into_bytes()),
+        )]
+        .into(),
+        "alice",
+    )
+    .unwrap();
+    let root = dir.path().to_str().unwrap();
+    let out = tenir(&[
+        "accept",
+        "growth/summarizer",
+        "--local",
+        root,
+        "--as",
+        "alice",
+    ]);
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("names the image ghcr.io/acme/agents/summarizer@sha256:2222"),
+        "{error}"
+    );
+    assert!(
+        error.contains("Tenir posts a new card for the image at the head"),
+        "{error}"
+    );
+}

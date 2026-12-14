@@ -215,6 +215,32 @@ pub fn brought_main_words(login: &str) -> String {
     )
 }
 
+/// The image at a pull request's head and the one Tenir's card drafted,
+/// when a workload file the person kept as theirs names another image than
+/// the card's: the card's measurements are of the card's image alone, so
+/// `tenir accept` stops, and Tenir posts a new card for the image at the
+/// head. `None` when they name the same, or either does not read.
+pub fn image_differs(drafted: &[u8], head: &[u8]) -> Option<(String, String)> {
+    let image = |bytes: &[u8]| {
+        std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| {
+                tenir_record::parse::from_yaml::<tenir_record::workload::Workload>(text).ok()
+            })
+            .map(|w| w.image.to_string())
+    };
+    let (tried, now) = (image(drafted)?, image(head)?);
+    (tried != now).then_some((now, tried))
+}
+
+/// What `tenir accept` says when the image at the head is not the card's;
+/// `at` names the head, such as `pull request #7's head`.
+pub fn image_differs_words(at: &str, now: &str, tried: &str) -> String {
+    format!(
+        "the workload file at {at} names the image {now}, and Tenir's card drafted {tried}: what the card says, its trial too, is of that image alone. Tenir posts a new card for the image at the head; read it, then accept again"
+    )
+}
+
 /// Whether `revision` is a full commit id, as Tenir's card names the head
 /// it drafted from.
 pub fn is_revision(revision: &str) -> bool {
