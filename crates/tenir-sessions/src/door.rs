@@ -580,6 +580,27 @@ impl<L> Drop for Opening<L> {
     }
 }
 
+/// The reservation to make room for a session, while the task of
+/// [`Door::find_or_open`] finds or opens it: dropped by the task when they
+/// fail (or the task panics). The question that started the task has no
+/// part in it: the door may have given that question up.
+struct Reserving<'a, L> {
+    door: &'a Door<L>,
+    actor: &'a str,
+    found: bool,
+}
+
+impl<L> Drop for Reserving<'_, L> {
+    fn drop(&mut self) {
+        if !self.found {
+            lock(&self.door.inner.flight)
+                .life
+                .reserved
+                .remove(self.actor);
+        }
+    }
+}
+
 /// The sessions this server found whole, in one term of the lease.
 #[derive(Default)]
 struct Known {
@@ -1647,13 +1668,11 @@ impl<L: Lease> Door<L> {
         let term = self.driver().leadership().term();
         if lock(&self.inner.known).holds(term, &actor) {
             bump(&self.inner.counters.from_memory);
-        } else if let Err(refused) = self
-            .find_or_open(&file, &caller, &question.route, &ask, &actor, term)
-            .await
-        {
-            // The session reserved to make its room is given back.
-            lock(&self.inner.flight).life.reserved.remove(&actor);
-            return Err(refused);
+        } else {
+            // The session reserved to make its room is given back by the
+            // task when its find or open fails (`Reserving`).
+            self.find_or_open(&file, &caller, &question.route, &ask, &actor, term)
+                .await?;
         }
         // Anything above may have waited: a replica that stopped acting
         // meanwhile refuses.
@@ -1718,7 +1737,14 @@ impl<L: Lease> Door<L> {
                 session: session.as_deref(),
                 tenant: tenant.as_deref(),
             };
+            let mut reserving = Reserving {
+                door: &door,
+                actor: &actor,
+                found: false,
+            };
             let done = door.find_else_open(&file, &ask, &actor, term).await;
+            reserving.found = done.is_ok();
+            drop(reserving);
             drop(opening);
             done
         });
