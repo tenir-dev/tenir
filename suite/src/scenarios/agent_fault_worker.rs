@@ -92,8 +92,9 @@
 //!    instead, a pod killed without warning, and the block says which and
 //!    why. Agent Substrate reads the session `CRASHED`. The first request
 //!    after it reads the router's 503 with Agent Substrate's words for a
-//!    crashed session; the driver, reading the session again for that
-//!    503, reverts it for the crash, once, within 10 s of that request,
+//!    crashed session; the driver's read of the session for that 503
+//!    starts its revert for the crash (its line says so), once, within
+//!    10 s of that request,
 //!    with no wait for its pass; its `Reverted` Event carries Agent
 //!    Substrate's crash message; the next request reads the first note and
 //!    not the second, with `Tenir-Session-Restored`. All of it goes into `crash.txt`
@@ -1413,6 +1414,12 @@ async fn crash(
         "the first request after the crash read {} {:?}, not the router's 503 with Agent Substrate's words for a crashed session",
         first.status,
         first.body.trim()
+    );
+    ensure!(
+        looked
+            .iter()
+            .any(|l| l.contains("reverting it for the crash")),
+        "the driver's read after the router's 503 did not start the revert of {actor}: {looked:?}"
     );
     ensure!(
         !reverts.is_empty() && reverted_after < CRASH_REVERTED_WITHIN,
