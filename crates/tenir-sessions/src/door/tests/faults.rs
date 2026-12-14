@@ -84,6 +84,18 @@ fn own_line(request_id: &str) -> StreamAccessLogsMessage {
     message
 }
 
+/// The line of `request_id` of a 200 the agent's own process sent: the
+/// router's service-time header in the door's metadata.
+fn own_answer_line(request_id: &str) -> StreamAccessLogsMessage {
+    let mut message = own_line(request_id);
+    message.http_logs.as_mut().unwrap().log_entry[0]
+        .response
+        .as_mut()
+        .unwrap()
+        .response_code = Some(200);
+    message
+}
+
 /// The line of `request_id` of the 503 the door's own Envoy wrote when its
 /// connection to the router dropped, with the router's very body and no
 /// service-time header: with the flag `UC` (`flagged`), or with Envoy's
@@ -550,6 +562,33 @@ async fn a_volley_of_the_door_s_own_503s_reverts_no_session() {
     for (actor, _, _) in &sessions {
         assert_eq!(state(&r, actor), ActorState::Running);
     }
+}
+
+/// The other door pod's line of an answer the session's own process sent
+/// after the first counted 503 comes after the second one's, within the
+/// wait for late lines: the driver reads it once the wait is over, and
+/// asks no revert. Fails without that second look.
+#[tokio::test]
+async fn an_answer_of_the_process_whose_line_comes_late_stops_the_revert() {
+    // An answer limit of 5 s: the request whose answer comes late is still
+    // counted in flight when its line comes.
+    let file = quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.answer_within = every("5s");
+    });
+    let r = settled_rig_for(file.clone(), 5).await;
+    let (one, first, _) = saved(&r, &file, "one").await;
+    // A request in flight beside the first, answered by the process later.
+    let (_, late) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&terminated_line(&first, Duration::ZERO));
+    apart().await;
+    let (_, second) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&terminated_line(&second, Duration::ZERO));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    r.door.logged(&own_answer_line(&late));
+    past_the_wait().await;
+    assert_eq!(r.fake.count("RevertActor"), 0);
+    assert_eq!(state(&r, &one), ActorState::Running);
 }
 
 /// Another 503, its body not the router's words, from a session Agent
