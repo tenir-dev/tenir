@@ -4337,6 +4337,15 @@ where
         record: &Snapshot,
         found: &ChangeStatus,
     ) -> Result<bool, Error> {
+        // Only a platform with a placed agent holds a merge for the drivers:
+        // on any other the host is asked nothing more.
+        if record
+            .platforms
+            .get(&self.cluster)
+            .is_none_or(|platform| platform.agents.is_empty())
+        {
+            return Ok(false);
+        }
         let said = self.host.comments(&found.change).await?;
         if !said
             .iter()

@@ -5289,3 +5289,43 @@ async fn a_person_s_merge_beside_a_held_roll_inside_a_change_closes_it_once_and_
     numbers.extend(&opened);
     assert_eq!(closes_and_opens(&keeper, &branch, &numbers).await, (1, 2));
 }
+
+/// A platform with tasks alone has no session driver: while the pool's
+/// change waits for its gate, the keeper reads nothing of its pull request
+/// that it read before the wait for the drivers came in, and the comments
+/// least of all.
+#[tokio::test]
+async fn a_platform_with_tasks_alone_reads_no_comment_of_an_open_pull_request() {
+    let dir = TempDir::new().unwrap();
+    let files = record(all, false, built_for_tasks);
+    let host = LocalHost::create(
+        dir.path(),
+        &files,
+        "tenir[bot]",
+        Identity {
+            name: "tenir[bot]".into(),
+            email: "tenir@example.test".into(),
+        },
+        Box::new(|_| Gate::Pending),
+    )
+    .unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let keeper = Keeper::new(lab(), host, source, Index::builtin().unwrap())
+        .with(Applies::default(), Checks::default(), inputs())
+        .with_runs(Arc::new(Running::default()));
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    let pause = titled(&keeper, "Change tenir-workers's settings: the pause step").await;
+    let before = keeper.host.comments_read(&pause.change);
+    for _ in 0..4 {
+        keeper.tick().await;
+    }
+    assert_eq!(open(&keeper).await.len(), 1, "it waits for its gate, open");
+    assert_eq!(
+        keeper.host.comments_read(&pause.change),
+        before,
+        "no comment read"
+    );
+}
