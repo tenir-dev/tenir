@@ -4125,11 +4125,11 @@ where
         if let Overdue::Fails(fails) = overdue {
             if down.late {
                 why.push_str(&format!(
-                    " This has lasted over {minutes}m inside a change under way, so {fails} fails as a step that cannot go on, and the decision for a failed step asks ops what to do. Nothing rolls by itself."
+                    " This has lasted over {minutes}m inside a change under way, so {fails} fails as a step that cannot go on: Tenir closes the open pull request of the step that waits, if there is one, and the decision for a failed step asks ops what to do. Nothing rolls by itself."
                 ));
             } else {
                 why.push_str(&format!(
-                    " {DRIVERS_UNDER_WAY} If they do not lead within {minutes}m, {fails} fails, and the decision for a failed step asks ops what to do. Nothing rolls by itself."
+                    " {DRIVERS_UNDER_WAY} If they do not lead within {minutes}m, {fails} fails: Tenir closes the open pull request of the step that waits, if there is one, and the decision for a failed step asks ops what to do. Nothing rolls by itself."
                 ));
             }
         } else {

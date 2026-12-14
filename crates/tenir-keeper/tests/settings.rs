@@ -3201,7 +3201,7 @@ async fn a_pool_change_waits_for_a_team_whose_driver_does_not_lead_and_says_whic
     let why = said.expect("the pool step is held");
     assert!(why.contains("pool step"), "{why}");
     assert!(
-        why.contains("If they do not lead within 60m, the pause step of tenir-workers's settings change fails,"),
+        why.contains("If they do not lead within 60m, the pause step of tenir-workers's settings change fails: Tenir closes the open pull request of the step that waits, if there is one,"),
         "{why}"
     );
     assert!(why.contains("0 of 2 replicas ready"), "{why}");
@@ -4042,7 +4042,7 @@ async fn a_driver_lost_before_agent_substrate_s_pause_holds_it_with_nothing_paus
     // The step that fails is the one the upgrade is at, before the pause.
     assert!(
         why.contains(
-            "If they do not lead within 60m, the node-agent step of agent-substrate fails,"
+            "If they do not lead within 60m, the node-agent step of agent-substrate fails: Tenir closes the open pull request of the step that waits, if there is one,"
         ),
         "{why}"
     );
