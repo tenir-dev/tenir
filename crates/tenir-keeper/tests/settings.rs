@@ -5241,6 +5241,91 @@ async fn a_person_s_merge_beside_a_held_first_pull_request_closes_it_once_and_op
     );
 }
 
+/// A held pull request that is not the first of Tenir's open ones is asked
+/// too when main moves: an older pull request of Tenir's that waits for its
+/// gate comes first, and the held one, behind it, is closed with Tenir's
+/// own mark in the same tick.
+#[tokio::test]
+async fn a_held_pull_request_behind_another_open_one_is_closed_once_main_moves() {
+    const STRAY: &str = "docs/stray.md";
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let files = with_a_placed_agent(record(all, false, built_for_all));
+    let host = LocalHost::create(
+        dir.path(),
+        &files,
+        "tenir[bot]",
+        Identity {
+            name: "tenir[bot]".into(),
+            email: "tenir@example.test".into(),
+        },
+        Box::new(|input| {
+            if input.paths.iter().any(|p| p == STRAY) {
+                Gate::Pending
+            } else {
+                Gate::Passed
+            }
+        }),
+    )
+    .unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let mut keeper = Keeper::new(lab(), host, source, Index::builtin().unwrap())
+        .with(Applies::default(), checks.clone(), inputs())
+        .with_runs(Arc::new(Running::default()));
+    keeper.drivers_lead_for = std::time::Duration::ZERO;
+    // An older pull request of Tenir's on the platform, closed while the
+    // pause opens and reopened once it is held, so that it comes first.
+    let platform = files["platform/lab/platform.yaml"].clone().unwrap();
+    let older = keeper
+        .host
+        .open_change_as(
+            NewChange {
+                branch: "tenir/older".into(),
+                title: "An older change".into(),
+                body: String::new(),
+                files: BTreeMap::from([
+                    (
+                        "platform/lab/platform.yaml".to_owned(),
+                        Some([platform, b"# older\n".to_vec()].concat()),
+                    ),
+                    (STRAY.to_owned(), Some(b"Older.\n".to_vec())),
+                ]),
+            },
+            "tenir[bot]",
+        )
+        .unwrap();
+    keeper.host.close(&older).unwrap();
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    let held = titled(&keeper, "Change tenir-workers's settings: the pause step").await;
+    checks.driver_down("growth", DOWN);
+    assert!(matches!(
+        keeper.tick().await,
+        Status::AwaitingDrivers { .. }
+    ));
+    keeper.host.reopen(&older).unwrap();
+    let both = open(&keeper).await;
+    assert_eq!(
+        both.iter().map(|c| c.change.number).collect::<Vec<_>>(),
+        [older.number, held.change.number],
+        "the held one comes second"
+    );
+    move_main_by_a_note(&keeper).await;
+    keeper.tick().await;
+    let still = open(&keeper).await;
+    assert!(
+        !still.iter().any(|c| c.change.number == held.change.number),
+        "closed in the same tick: {still:#?}"
+    );
+    closed_by_tenir(&keeper, &held).await;
+    assert!(
+        still.iter().any(|c| c.change.number == older.number),
+        "the older one is not Tenir's to close here: {still:#?}"
+    );
+}
+
 /// A person's own merge beside the roll's pull request held inside Agent
 /// Substrate's upgrade, the only way main moves beside it there: Tenir
 /// closes it with its own mark, and opens the step again only once the
