@@ -84,6 +84,28 @@ fn own_line(request_id: &str) -> StreamAccessLogsMessage {
     message
 }
 
+/// The line of `request_id` of the 503 the door's own Envoy wrote when its
+/// connection to the router dropped, with the router's very body and no
+/// service-time header: with the flag `UC` (`flagged`), or with Envoy's
+/// details of its own reset in place of `via_upstream`.
+fn door_own_line(request_id: &str, flagged: bool) -> StreamAccessLogsMessage {
+    let mut message = terminated_line(request_id, Duration::ZERO);
+    let entry = &mut message.http_logs.as_mut().unwrap().log_entry[0];
+    if flagged {
+        entry
+            .common_properties
+            .get_or_insert_default()
+            .response_flags = Some(ResponseFlags {
+            upstream_connection_termination: true,
+            ..Default::default()
+        });
+    } else {
+        entry.response.as_mut().unwrap().response_code_details =
+            "upstream_reset_before_response_started{connection_termination}".into();
+    }
+    message
+}
+
 /// One request of session `name`, let in, answered as the stand-in router
 /// answers it, and its line sent to the door's log: the router's own 503
 /// for a process that is gone ([`terminated_line`]), else a line of the
@@ -496,6 +518,38 @@ async fn a_dead_process_with_no_save_is_left_running_in_its_place() {
     );
     let ended = r.ask(end_of(Claims::Pod(LISTED_POD), "one")).await;
     assert_eq!(refusal(&ended).0, 204);
+}
+
+/// The door's own Envoy answers the router's very 503 when its connection
+/// to the router drops, as when the router restarts: a volley of such
+/// lines, two requests in a row for each of four saved sessions, flagged
+/// `UC` for two of them and with Envoy's details of its own reset for the
+/// other two, reverts none and reads nothing of Agent Substrate. Fails
+/// when either mark is not looked at.
+#[tokio::test]
+async fn a_volley_of_the_door_s_own_503s_reverts_no_session() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let mut sessions = Vec::new();
+    for n in 0..4 {
+        let (actor, id, _) = saved(&r, &file, &format!("s{n}")).await;
+        sessions.push((actor, id, n < 2));
+    }
+    r.fake.forget_calls();
+    for (_, id, flagged) in &sessions {
+        r.door.logged(&door_own_line(id, *flagged));
+    }
+    apart().await;
+    for (n, (_, _, flagged)) in sessions.iter().enumerate() {
+        let (_, id) = let_in(&r, Claims::Pod(LISTED_POD), &format!("s{n}")).await;
+        r.door.logged(&door_own_line(&id, *flagged));
+    }
+    past_the_wait().await;
+    assert_eq!(r.fake.count("RevertActor"), 0);
+    assert_eq!(r.fake.count("GetActor"), 0, "{:?}", r.fake.calls());
+    for (actor, _, _) in &sessions {
+        assert_eq!(state(&r, actor), ActorState::Running);
+    }
 }
 
 /// Another 503, its body not the router's words, from a session Agent

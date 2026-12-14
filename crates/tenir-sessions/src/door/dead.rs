@@ -322,6 +322,70 @@ mod tests {
         assert_eq!(dead.termination(S, second, t), None);
     }
 
+    /// A 503 with the router's very body that the door's own Envoy wrote,
+    /// when its connection to the router dropped, counts for nothing: its
+    /// line has a response flag, or Envoy's details of its own reset in
+    /// place of `via_upstream`. With the router's service-time header, the
+    /// line is the agent's own answer; with neither mark, the router's.
+    #[test]
+    fn the_door_s_own_503_counts_for_nothing() {
+        let entry = |flags: Option<envoy::ResponseFlags>, details: &str, time: bool| {
+            let mut common = envoy::AccessLogCommon {
+                response_flags: flags,
+                ..Default::default()
+            };
+            if time {
+                common.metadata = Some(envoy::Metadata {
+                    filter_metadata: [(
+                        super::super::ANSWER_METADATA.to_owned(),
+                        prost_types::Struct {
+                            fields: [(
+                                super::super::ANSWER_SERVICE_TIME.to_owned(),
+                                prost_types::Value {
+                                    kind: Some(prost_types::value::Kind::StringValue("4".into())),
+                                },
+                            )]
+                            .into(),
+                        },
+                    )]
+                    .into(),
+                });
+            }
+            envoy::HttpAccessLogEntry {
+                common_properties: Some(common),
+                request: None,
+                response: Some(envoy::HttpResponseProperties {
+                    response_code: Some(503),
+                    response_body_bytes: CONNECTION_TERMINATION.len() as u64,
+                    response_code_details: details.to_owned(),
+                }),
+            }
+        };
+        let uc = envoy::ResponseFlags {
+            upstream_connection_termination: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            said_of(&entry(Some(uc), "via_upstream", false)),
+            Said::Other,
+            "a line with a flag"
+        );
+        assert_eq!(
+            said_of(&entry(
+                None,
+                "upstream_reset_before_response_started{connection_termination}",
+                false
+            )),
+            Said::Other,
+            "the door's own details"
+        );
+        assert_eq!(said_of(&entry(None, "via_upstream", true)), Said::OwnAnswer);
+        assert_eq!(
+            said_of(&entry(None, "via_upstream", false)),
+            Said::RouterTermination
+        );
+    }
+
     /// Lines of two terms of the lease make no proof together.
     #[test]
     fn two_lines_of_two_terms_make_no_proof() {
