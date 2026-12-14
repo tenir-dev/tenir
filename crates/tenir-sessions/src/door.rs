@@ -213,6 +213,12 @@
 //! replica let in may still be in flight, and their log lines may never
 //! come here.
 //!
+//! When the agent's file marks a version "move everyone", each suspend
+//! moves its session to it in the same act, and the sweep moves the
+//! sessions that were suspended already, [`MOVES_AT_ONCE`] at a time, each
+//! marked as a suspend is: a request that comes meanwhile waits for the
+//! move as for a suspend, then resumes the session on the marked version.
+//!
 //! # What goes wrong
 //!
 //! - **A worker that drains.** The sweep lists the worker pods marked for

@@ -13,6 +13,29 @@
 //! carries no version, so only the template says what it is. A session's
 //! version is the one whose template the session's actor names.
 //!
+//! **A session stays on its version.** A new session gets the version the
+//! file gives new sessions; every other session keeps the template its actor
+//! names through suspends, resumes, saves, drains and reverts, and a session
+//! whose version the file no longer names goes on as it is. Three things the
+//! file says change that:
+//!
+//! - **A version marked "move everyone"** (`settings.moveEveryone`): each
+//!   serving session on another template is pointed at the marked version's
+//!   while it is suspended ([`Driver::move_everyone`]), so it resumes there
+//!   with the directories it kept. A suspend and a revert move their session
+//!   in the same act, under its lock, before they answer; a session that was
+//!   suspended already is moved by the door's sweep, marked as a suspend is.
+//!   A session that runs is not cut for it: its next suspend moves it. Only
+//!   a session whose kept directories are those of the marked version moves;
+//!   one that cannot stays, said once for that session and version. A move
+//!   that fails leaves the session suspended on its version, is said, and is
+//!   tried again. Candidate sessions never move.
+//! - **A version no session is left on**: its template goes, once the file
+//!   no longer names it and no actor is on it ([`Driver::versions_pass`]).
+//! - **A retiring agent** (`retire`): no new session and no new template;
+//!   every session ends, then every template goes, and the driver says once
+//!   that nothing is left ([`Driver::versions_pass`]).
+//!
 //! A version the driver cannot use costs that version alone:
 //! its template could not be read whole, it is for another atespace than the
 //! team's, or Substrate holds another template under its name, which the
@@ -73,8 +96,8 @@
 //! it has expired with [`Driver::end_session`], suspends the sessions of a
 //! draining worker, and reverts with [`Driver::revert`] a crashed session
 //! and one whose process answered nothing to two requests in a row
-//! ([`RevertFor::DeadProcess`]). Left to other slices: moves
-//! ([`Driver::move_to`]).
+//! ([`RevertFor::DeadProcess`]). A pass ([`crate::service`]) deletes the
+//! templates no session is left on and ends a retiring agent's sessions.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -118,7 +141,7 @@ pub enum Move {
     /// Pointed now at the marked version's template, from `from` (a
     /// version, or the template of one the file no longer names).
     Moved {
-        actor: ate::Actor,
+        actor: Box<ate::Actor>,
         from: String,
         to: Name,
     },
@@ -2321,9 +2344,9 @@ impl<L: Lease> Driver<L> {
         // Back at a save, suspended: moved in the same act to the version
         // marked "move everyone", as after a suspend.
         match self.revert_acting(agent, actor, why).await {
-            Ok(Reverted::Done(session)) if session.state() == ate::ActorState::Suspended => Ok(
-                Reverted::Done(self.moved_or(agent, actor, session).await),
-            ),
+            Ok(Reverted::Done(session)) if session.state() == ate::ActorState::Suspended => {
+                Ok(Reverted::Done(self.moved_or(agent, actor, session).await))
+            }
             done => done,
         }
     }
@@ -2628,7 +2651,7 @@ impl<L: Lease> Driver<L> {
             return session;
         }
         match self.move_held(agent, actor, session.clone()).await {
-            Ok(Move::Moved { actor, .. }) => actor,
+            Ok(Move::Moved { actor, .. }) => *actor,
             Ok(Move::Stays | Move::CannotMove) | Err(_) => session,
         }
     }
@@ -2661,7 +2684,9 @@ impl<L: Lease> Driver<L> {
         let name = agent.agent.as_str();
         match self.point(agent, actor, session, &to).await {
             Ok(moved) => {
-                eprintln!("tenir session-driver: moved session {actor} from {from} to version {to}, which is marked to move everyone");
+                eprintln!(
+                    "tenir session-driver: moved session {actor} from {from} to version {to}, which is marked to move everyone"
+                );
                 if let Some(events) = &self.events {
                     events.record_of(
                         events.agent(name),
@@ -2671,14 +2696,16 @@ impl<L: Lease> Driver<L> {
                     );
                 }
                 Ok(Move::Moved {
-                    actor: moved,
+                    actor: Box::new(moved),
                     from,
                     to,
                 })
             }
             Err(Error::OtherFiles { .. }) => {
                 self.unmovable().insert(key);
-                let said = format!("session {actor} stays on {from}: version {to}, marked to move everyone, keeps other directories, and a session moves only between versions that keep the same ones");
+                let said = format!(
+                    "session {actor} stays on {from}: version {to}, marked to move everyone, keeps other directories, and a session moves only between versions that keep the same ones"
+                );
                 eprintln!("tenir session-driver: {said}");
                 if let Some(events) = &self.events {
                     events.record_of(
@@ -2691,7 +2718,9 @@ impl<L: Lease> Driver<L> {
                 Ok(Move::CannotMove)
             }
             Err(e) => {
-                let said = format!("moving session {actor} from {from} to version {to} failed, and it stays suspended on {from} until a later look tries again: {e}");
+                let said = format!(
+                    "moving session {actor} from {from} to version {to} failed, and it stays suspended on {from} until a later look tries again: {e}"
+                );
                 eprintln!("tenir session-driver: {said}");
                 self.note(name, Reason::MoveFailed, said);
                 Err(e)
@@ -2912,7 +2941,9 @@ pub fn is_template_of(agent: &Name, name: &str) -> bool {
         .and_then(|rest| rest.strip_prefix('-'))
         .is_some_and(|hex| {
             hex.len() == TEMPLATE_HASH_DIGITS
-                && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         })
 }
 
@@ -3203,3 +3234,6 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 mod safety;
+
+#[cfg(test)]
+mod versions;

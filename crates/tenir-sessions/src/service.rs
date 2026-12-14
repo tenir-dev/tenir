@@ -504,7 +504,11 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                     "tenir session-driver: {} template(s) of agents that no ConfigMap names are left as they are, for the keeper to take: {}{}",
                     left.len(),
                     shown.join(", "),
-                    if left.len() > shown.len() { ", …" } else { "" }
+                    if left.len() > shown.len() {
+                        ", …"
+                    } else {
+                        ""
+                    }
                 );
             }
             *said = left;

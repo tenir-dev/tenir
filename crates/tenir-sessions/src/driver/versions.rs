@@ -1,0 +1,626 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the agent's file says about versions, against the in-process fake
+//! of Agent Substrate: a session stays on its version; a version marked
+//! "move everyone" takes every session at its next suspend; a template no
+//! session is left on goes; a retiring agent's sessions end, then its
+//! templates go.
+
+use std::time::Duration;
+
+use tenir_record::agent::AgentFile;
+use tenir_substrate::control::ate;
+use tonic::Code;
+
+use super::tests::{Rig, add_events, caller, driver_of, notes, notes_file, rig, template_of, v};
+use super::*;
+use crate::testing::{TEAM, agent_file, read, session};
+
+/// Opens the session `name` of `support/nightly-triage` with `agent`, and
+/// returns its actor's name.
+async fn open(r: &Rig, agent: &DriverFile, name: &str) -> String {
+    let c = caller("support/nightly-triage");
+    r.driver
+        .open_session(agent, &session(&c, name).ask())
+        .await
+        .unwrap()
+        .actor
+        .name()
+        .to_owned()
+}
+
+/// Opens the candidate session `name` of the scenario account on
+/// `version`.
+async fn open_candidate(r: &Rig, agent: &DriverFile, name: &str, version: &str) -> String {
+    r.driver
+        .open_session(
+            agent,
+            &session(&crate::testing::scenario(), name).on(version).ask(),
+        )
+        .await
+        .unwrap()
+        .actor
+        .name()
+        .to_owned()
+}
+
+fn template(r: &Rig, actor: &str) -> String {
+    r.fake.actor(TEAM, actor).unwrap().template().to_owned()
+}
+
+fn state(r: &Rig, actor: &str) -> ate::ActorState {
+    r.fake.actor(TEAM, actor).unwrap().state()
+}
+
+/// The router resumes `actor` for a request.
+fn resume(r: &Rig, actor: &str) {
+    assert_eq!(r.fake.request(TEAM, actor).status, 200, "{actor}");
+}
+
+/// `notes`, changed by `change`, as the driver reads it.
+fn notes_with(change: impl FnOnce(&mut AgentFile)) -> DriverFile {
+    let mut f = notes_file();
+    change(&mut f);
+    read(&f)
+}
+
+/// `notes` giving new sessions `v2` and marking it "move everyone".
+fn marked() -> DriverFile {
+    notes_with(|f| {
+        f.settings.new_sessions = v("v2");
+        f.settings.move_everyone = Some(v("v2"));
+    })
+}
+
+/// `notes` marked retiring.
+fn retiring() -> DriverFile {
+    notes_with(|f| f.retire = true)
+}
+
+/// The Events written with `reason`: their messages, oldest first.
+async fn said(r: &Rig, written: &crate::events::memory::Written, reason: &str) -> Vec<String> {
+    r.driver.events().unwrap().settled().await;
+    written
+        .creates()
+        .iter()
+        .filter(|e| e.reason.as_deref() == Some(reason))
+        .map(|e| e.message.clone().unwrap_or_default())
+        .collect()
+}
+
+async fn pass(r: &Rig, agent: &DriverFile) -> VersionsPass {
+    let actors = r.driver.actors().await.unwrap();
+    let templates = r.driver.templates().await.unwrap();
+    r.driver
+        .versions_pass(agent, &actors, &templates)
+        .await
+        .unwrap()
+}
+
+// A session stays on its version.
+
+/// A file that gives new sessions another version, with no mark: a session
+/// keeps its template through every suspend, save, drain, resume and
+/// revert, and only a new session gets the new version. Nothing is moved.
+#[tokio::test]
+async fn a_session_stays_on_its_version_through_suspends_saves_drains_and_reverts() {
+    let r = rig().await;
+    let a = open(&r, &notes(), "a").await;
+    let after = notes_with(|f| f.settings.new_sessions = v("v2"));
+    let v1 = template_of(&after, "v1");
+    for why in [SuspendFor::Idle, SuspendFor::Save, SuspendFor::Draining] {
+        resume(&r, &a);
+        let done = r.driver.suspend(&after, &a, why).await.unwrap();
+        assert!(
+            matches!(&done, Suspended::Done(s) if s.template() == v1),
+            "{why:?}: {done:?}"
+        );
+        assert_eq!(template(&r, &a), v1, "{why:?}");
+    }
+    resume(&r, &a);
+    r.fake.set_state(TEAM, &a, ate::ActorState::Crashed);
+    r.driver.revert(&after, &a, RevertFor::Crash).await.unwrap();
+    assert_eq!(template(&r, &a), v1);
+    resume(&r, &a);
+    assert_eq!(template(&r, &a), v1);
+    let b = open(&r, &after, "b").await;
+    assert_eq!(template(&r, &b), template_of(&after, "v2"));
+    assert_eq!(r.fake.count("UpdateActor"), 0);
+    // A pass deletes nothing: both versions are named and have sessions.
+    assert_eq!(pass(&r, &after).await, VersionsPass::default());
+}
+
+/// A session whose version the file no longer names goes on as it is: it
+/// suspends, resumes and is reverted on its template, which no pass
+/// deletes while it is on it.
+#[tokio::test]
+async fn a_session_whose_version_the_file_no_longer_names_goes_on_as_it_is() {
+    let r = rig().await;
+    let a = open(&r, &notes(), "a").await;
+    let v1 = template_of(&notes(), "v1");
+    let only_v2 = read(&agent_file("notes", &[("v2", &["/data"])], "v2", 200));
+    resume(&r, &a);
+    r.driver
+        .suspend(&only_v2, &a, SuspendFor::Idle)
+        .await
+        .unwrap();
+    resume(&r, &a);
+    r.fake.set_state(TEAM, &a, ate::ActorState::Crashed);
+    r.driver
+        .revert(&only_v2, &a, RevertFor::Crash)
+        .await
+        .unwrap();
+    assert_eq!(template(&r, &a), v1);
+    r.driver.ensure_templates(&only_v2).await.unwrap();
+    assert_eq!(pass(&r, &only_v2).await.deleted, Vec::<String>::new());
+    assert!(r.fake.templates(TEAM).contains(&v1));
+    assert_eq!(r.fake.count("UpdateActor"), 0);
+}
+
+// "Move everyone".
+
+/// With `v2` marked "move everyone", a suspend and a revert move the
+/// session in the same act, before they answer; the files it kept go with
+/// it, and each move is said in an Event, one series for each pair of
+/// versions. Fails when the suspend or the revert does not move.
+#[tokio::test]
+async fn a_suspend_and_a_revert_move_the_session_to_the_version_marked_move_everyone() {
+    let mut r = rig().await;
+    let written = add_events(&mut r.driver, Duration::from_millis(10));
+    let a = open(&r, &notes(), "a").await;
+    let b = open(&r, &notes(), "b").await;
+    let v2 = template_of(&marked(), "v2");
+    // a: an idle suspend.
+    resume(&r, &a);
+    r.fake.write_file(TEAM, &a, "/data/note", b"kept");
+    let done = r
+        .driver
+        .suspend(&marked(), &a, SuspendFor::Idle)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&done, Suspended::Done(s) if s.template() == v2),
+        "{done:?}"
+    );
+    resume(&r, &a);
+    assert_eq!(template(&r, &a), v2);
+    assert_eq!(
+        r.fake.files(TEAM, &a).get("/data/note").map(Vec::as_slice),
+        Some(&b"kept"[..])
+    );
+    // b: saved, crashed, reverted to its save.
+    resume(&r, &b);
+    r.driver
+        .suspend(&notes(), &b, SuspendFor::Save)
+        .await
+        .unwrap();
+    resume(&r, &b);
+    r.fake.set_state(TEAM, &b, ate::ActorState::Crashed);
+    let reverted = r
+        .driver
+        .revert(&marked(), &b, RevertFor::Crash)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&reverted, Reverted::Done(s) if s.template() == v2),
+        "{reverted:?}"
+    );
+    assert_eq!(r.fake.count("UpdateActor"), 2);
+    let moved = said(&r, &written, "Moved").await;
+    assert_eq!(moved.len(), 1, "one series for v1 to v2: {moved:?}");
+    assert!(
+        moved[0].contains("from version v1 to version v2"),
+        "{moved:?}"
+    );
+}
+
+/// A session that runs is not cut for the mark: a look at it moves
+/// nothing and asks nothing of Agent Substrate.
+#[tokio::test]
+async fn a_running_session_is_not_moved() {
+    let r = rig().await;
+    let a = open(&r, &notes(), "a").await;
+    resume(&r, &a);
+    r.fake.forget_calls();
+    assert_eq!(
+        r.driver.move_everyone(&marked(), &a).await.unwrap(),
+        Move::Stays
+    );
+    assert_eq!(r.fake.count("UpdateActor"), 0);
+    assert_eq!(state(&r, &a), ate::ActorState::Running);
+}
+
+/// The mark holds for the version it came with: a file that names `v3`
+/// for new sessions and marks `v2` moves sessions to `v2`; a later file
+/// that names another version for new sessions without the mark moves
+/// nobody. Fails when the driver moves to the version for new sessions.
+#[tokio::test]
+async fn the_mark_holds_for_its_version_and_a_file_without_it_moves_nobody() {
+    let r = rig().await;
+    let three = |mark: Option<&str>| {
+        let mut f = agent_file(
+            "notes",
+            &[("v1", &["/data"]), ("v2", &["/data"]), ("v3", &["/data"])],
+            "v1",
+            200,
+        );
+        f.settings.new_sessions = v("v3");
+        f.settings.move_everyone = mark.map(v);
+        read(&f)
+    };
+    let a = open(&r, &three(None), "a").await;
+    let b = open(&r, &notes(), "b").await;
+    resume(&r, &a);
+    r.driver
+        .suspend(&three(Some("v2")), &a, SuspendFor::Idle)
+        .await
+        .unwrap();
+    assert_eq!(template(&r, &a), template_of(&three(None), "v2"));
+    // The mark taken back: b stays on v1.
+    resume(&r, &b);
+    r.driver
+        .suspend(&three(None), &b, SuspendFor::Idle)
+        .await
+        .unwrap();
+    assert_eq!(
+        r.driver.move_everyone(&three(None), &b).await.unwrap(),
+        Move::Stays
+    );
+    assert_eq!(template(&r, &b), template_of(&notes(), "v1"));
+    assert_eq!(r.fake.count("UpdateActor"), 1);
+}
+
+/// A session whose kept directories are not those of the marked version
+/// stays on its version, and that is said once for that session and
+/// version, in an Event: a later suspend, or a later look, asks nothing.
+/// Fails when the driver points it at the marked version's template, or
+/// says it at every suspend.
+#[tokio::test]
+async fn a_session_that_keeps_other_directories_stays_and_is_said_once() {
+    let mut r = rig().await;
+    let written = add_events(&mut r.driver, Duration::from_millis(10));
+    let before = read(&agent_file("notes", &[("v0", &["/cache"])], "v0", 200));
+    let a = open(&r, &before, "a").await;
+    let v0 = template_of(&before, "v0");
+    let mut after = agent_file("notes", &[("v1", &["/data"])], "v1", 200);
+    after.settings.move_everyone = Some(v("v1"));
+    let after = read(&after);
+    for _ in 0..2 {
+        resume(&r, &a);
+        let done = r
+            .driver
+            .suspend(&after, &a, SuspendFor::Idle)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&done, Suspended::Done(s) if s.template() == v0),
+            "{done:?}"
+        );
+    }
+    r.fake.forget_calls();
+    assert_eq!(
+        r.driver.move_everyone(&after, &a).await.unwrap(),
+        Move::CannotMove
+    );
+    assert!(!r.driver.moves(&after, &a, &v0));
+    assert_eq!(r.fake.count("UpdateActor"), 0);
+    assert_eq!(r.fake.count("GetActorTemplate"), 0, "not compared again");
+    let not_moved = said(&r, &written, "NotMoved").await;
+    assert_eq!(not_moved.len(), 1, "{not_moved:?}");
+    assert!(
+        not_moved[0].contains("keeps other directories"),
+        "{not_moved:?}"
+    );
+    assert_eq!(template(&r, &a), v0);
+}
+
+/// A move that fails in a suspend leaves the session suspended on its
+/// version, never on a template the file does not hold, and is said; a
+/// later look moves it.
+#[tokio::test]
+async fn a_move_that_fails_leaves_the_session_suspended_on_its_version_and_is_said() {
+    let mut r = rig().await;
+    let written = add_events(&mut r.driver, Duration::from_millis(10));
+    let a = open(&r, &notes(), "a").await;
+    resume(&r, &a);
+    r.fake.fail(
+        "UpdateActor",
+        Code::Unavailable,
+        "Agent Substrate is busy",
+        3,
+    );
+    let done = r
+        .driver
+        .suspend(&marked(), &a, SuspendFor::Idle)
+        .await
+        .unwrap();
+    assert!(matches!(&done, Suspended::Done(_)), "{done:?}");
+    assert_eq!(state(&r, &a), ate::ActorState::Suspended);
+    assert_eq!(template(&r, &a), template_of(&notes(), "v1"));
+    let failed = said(&r, &written, "MoveFailed").await;
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(
+        failed[0].contains("stays suspended on version v1"),
+        "{failed:?}"
+    );
+    let moved = r.driver.move_everyone(&marked(), &a).await.unwrap();
+    assert!(matches!(&moved, Move::Moved { .. }), "{moved:?}");
+    assert_eq!(template(&r, &a), template_of(&marked(), "v2"));
+}
+
+/// A candidate session is never moved, by a suspend or a look. Fails when
+/// a candidate session is moved.
+#[tokio::test]
+async fn a_candidate_session_is_never_moved() {
+    let r = rig().await;
+    let c = open_candidate(&r, &notes(), "c", "v1").await;
+    resume(&r, &c);
+    r.driver
+        .suspend(&marked(), &c, SuspendFor::Idle)
+        .await
+        .unwrap();
+    assert_eq!(
+        r.driver.move_everyone(&marked(), &c).await.unwrap(),
+        Move::Stays
+    );
+    assert!(!r.driver.moves(&marked(), &c, &template_of(&notes(), "v1")));
+    assert_eq!(template(&r, &c), template_of(&notes(), "v1"));
+    assert_eq!(r.fake.count("UpdateActor"), 0);
+}
+
+// A version no session is left on.
+
+/// A template the file no longer names is kept while a session is on it,
+/// and deleted by the next pass once none is, with an Event; the file's
+/// own template stays. Fails when a pass deletes a template with a session
+/// on it, or deletes none.
+#[tokio::test]
+async fn a_template_no_session_is_left_on_goes_once_the_file_names_it_no_longer() {
+    let mut r = rig().await;
+    let written = add_events(&mut r.driver, Duration::from_millis(10));
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    let a = open(&r, &notes(), "a").await;
+    let (v1, v2) = (template_of(&notes(), "v1"), template_of(&notes(), "v2"));
+    let only_v2 = read(&agent_file("notes", &[("v2", &["/data"])], "v2", 200));
+    assert_eq!(pass(&r, &only_v2).await, VersionsPass::default());
+    assert_eq!(r.fake.count("DeleteActorTemplate"), 0);
+    r.driver
+        .end_session(&only_v2, &a, EndFor::Caller)
+        .await
+        .unwrap();
+    assert_eq!(pass(&r, &only_v2).await.deleted, std::slice::from_ref(&v1));
+    assert_eq!(r.fake.templates(TEAM), std::slice::from_ref(&v2));
+    assert_eq!(pass(&r, &only_v2).await, VersionsPass::default());
+    let deleted = said(&r, &written, "TemplateDeleted").await;
+    assert_eq!(deleted.len(), 1);
+    assert!(deleted[0].contains(&v1), "{deleted:?}");
+}
+
+/// A candidate session holds its template as a serving one does.
+#[tokio::test]
+async fn a_template_a_candidate_session_is_on_is_kept() {
+    let r = rig().await;
+    let c = open_candidate(&r, &notes(), "c", "v2").await;
+    let only_v1 = read(&agent_file("notes", &[("v1", &["/data"])], "v1", 200));
+    r.driver.ensure_templates(&only_v1).await.unwrap();
+    assert_eq!(pass(&r, &only_v1).await, VersionsPass::default());
+    assert!(r.fake.templates(TEAM).contains(&template(&r, &c)));
+}
+
+/// A pass deletes only this agent's templates: never another agent's,
+/// one whose name starts with this agent's (`notes-a`) among them.
+#[tokio::test]
+async fn templates_of_another_agent_and_of_one_whose_name_starts_with_this_one_are_kept() {
+    let r = rig().await;
+    let others = [
+        read(&agent_file("notes-a", &[("v1", &["/data"])], "v1", 10)),
+        read(&agent_file("todos", &[("v1", &["/data"])], "v1", 10)),
+    ];
+    for f in &others {
+        r.driver.ensure_templates(f).await.unwrap();
+        assert!(!is_template_of(&v("notes"), &template_of(f, "v1")));
+    }
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    let only_v2 = read(&agent_file("notes", &[("v2", &["/data"])], "v2", 200));
+    assert_eq!(
+        pass(&r, &only_v2).await.deleted,
+        [template_of(&notes(), "v1")]
+    );
+    let mut left = r.fake.templates(TEAM);
+    left.sort();
+    let mut want = vec![
+        template_of(&others[0], "v1"),
+        template_of(&others[1], "v1"),
+        template_of(&notes(), "v2"),
+    ];
+    want.sort();
+    assert_eq!(left, want);
+    assert!(is_template_of(&v("notes"), &template_of(&notes(), "v1")));
+    assert!(!is_template_of(&v("notes"), "notes-a-1234abcd"));
+    assert!(!is_template_of(&v("notes"), "notes-1234ABCD"));
+    assert!(!is_template_of(&v("notes"), "notes-1234abcd0"));
+}
+
+/// At most [`TEMPLATE_DELETES_A_PASS`] templates go in one pass; the next
+/// pass takes the rest.
+#[tokio::test]
+async fn a_pass_deletes_a_bounded_number_of_templates() {
+    let r = rig().await;
+    let names = ["v1", "v2", "v3", "v4", "v5", "v6"];
+    let versions: Vec<(&str, &[&str])> = names.iter().map(|n| (*n, &["/data"][..])).collect();
+    r.driver
+        .ensure_templates(&read(&agent_file("notes", &versions, "v1", 200)))
+        .await
+        .unwrap();
+    let only_v6 = read(&agent_file("notes", &[("v6", &["/data"])], "v6", 200));
+    assert_eq!(
+        pass(&r, &only_v6).await.deleted.len(),
+        TEMPLATE_DELETES_A_PASS
+    );
+    assert_eq!(pass(&r, &only_v6).await.deleted.len(), 1);
+    assert_eq!(r.fake.templates(TEAM), [template_of(&only_v6, "v6")]);
+}
+
+/// A file with a template entry for no version of its settings may hold
+/// any template under it: nothing is deleted.
+#[tokio::test]
+async fn a_file_with_a_template_entry_for_no_version_deletes_nothing() {
+    let r = rig().await;
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    let stray = notes_with(|f| {
+        f.settings.versions.retain(|s| s.name.as_str() == "v2");
+        f.settings.new_sessions = v("v2");
+    });
+    assert!(!stray.stray.is_empty());
+    assert_eq!(pass(&r, &stray).await, VersionsPass::default());
+    assert_eq!(r.fake.templates(TEAM).len(), 2);
+}
+
+// A retiring agent.
+
+/// A retiring agent's sessions end, a running one too, then its templates
+/// go, the ones its file names among them, and a `Retired` Event says so
+/// once. Fails when a retiring agent's sessions are left, or its templates.
+#[tokio::test]
+async fn a_retiring_agent_s_sessions_end_then_its_templates_go_and_it_is_said_once() {
+    let mut r = rig().await;
+    let written = add_events(&mut r.driver, Duration::from_millis(10));
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    let running = open(&r, &notes(), "running").await;
+    resume(&r, &running);
+    let suspended = open(&r, &notes(), "suspended").await;
+    let candidate = open_candidate(&r, &notes(), "c", "v2").await;
+    let other = read(&agent_file("todos", &[("v1", &["/data"])], "v1", 10));
+    let kept = open(&r, &other, "kept").await;
+    let first = pass(&r, &retiring()).await;
+    let mut ended = first.retiring.clone().unwrap().ended;
+    ended.sort();
+    let mut want = vec![running, suspended, candidate];
+    want.sort();
+    assert_eq!(ended, want);
+    assert!(
+        first.deleted.is_empty(),
+        "the templates wait for the next pass"
+    );
+    assert!(!first.retiring.unwrap().done);
+    let second = pass(&r, &retiring()).await;
+    assert_eq!(second.deleted.len(), 2);
+    assert!(second.retiring.unwrap().done);
+    assert_eq!(
+        r.fake.templates(TEAM),
+        [template_of(&other, "v1")],
+        "another agent's template stays"
+    );
+    assert_eq!(
+        r.fake
+            .actors(TEAM)
+            .iter()
+            .map(|a| a.name().to_owned())
+            .collect::<Vec<_>>(),
+        [kept]
+    );
+    let third = pass(&r, &retiring()).await;
+    assert!(third.retiring.unwrap().done);
+    let retired = said(&r, &written, "Retired").await;
+    assert_eq!(retired.len(), 1, "{retired:?}");
+    assert!(
+        retired[0].contains("3 session(s) and 2 template(s)"),
+        "{retired:?}"
+    );
+}
+
+/// `n` sessions of `notes`, opened.
+async fn sessions(r: &Rig, n: usize) {
+    for i in 0..n {
+        open(r, &notes(), &format!("s{i}")).await;
+    }
+}
+
+/// A retire is taken up by a new leader from what Agent Substrate holds:
+/// the first ends [`RETIRE_ENDS_A_PASS`] sessions and hands the lease
+/// over; the second ends the rest, deletes the templates and says the
+/// agent retired.
+#[tokio::test]
+async fn a_retire_goes_on_across_a_change_of_leader() {
+    let r = rig().await;
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    sessions(&r, RETIRE_ENDS_A_PASS + 2).await;
+    let mut standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    let written = add_events(&mut standby, Duration::from_millis(10));
+    let first = pass(&r, &retiring()).await.retiring.unwrap();
+    assert_eq!((first.ended.len(), first.left), (RETIRE_ENDS_A_PASS, 2));
+    r.driver.leadership().give_back().await.unwrap();
+    standby.leadership().renew().await.unwrap();
+    assert!(r.driver.versions_pass(&retiring(), &[], &[]).await.is_err());
+    let second = standby
+        .versions_pass(
+            &retiring(),
+            &r.driver.actors().await.unwrap(),
+            &r.driver.templates().await.unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.retiring.unwrap().ended.len(), 2);
+    let third = standby
+        .versions_pass(
+            &retiring(),
+            &r.driver.actors().await.unwrap(),
+            &r.driver.templates().await.unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(third.deleted.len(), 2);
+    assert!(third.retiring.unwrap().done);
+    assert!(r.fake.actors(TEAM).is_empty() && r.fake.templates(TEAM).is_empty());
+    standby.events().unwrap().settled().await;
+    let retired: Vec<_> = written
+        .creates()
+        .into_iter()
+        .filter(|e| e.reason.as_deref() == Some("Retired"))
+        .collect();
+    assert_eq!(retired.len(), 1);
+}
+
+/// A session busy with a suspend when its agent retires is ended once the
+/// suspend is over, never in its middle.
+#[tokio::test]
+async fn a_retire_ends_a_session_busy_with_a_suspend_after_the_suspend() {
+    let r = rig().await;
+    let a = open(&r, &notes(), "a").await;
+    resume(&r, &a);
+    r.fake.delay("SuspendActor", Duration::from_millis(300));
+    r.fake.forget_calls();
+    let file = notes();
+    let suspending = r.driver.suspend(&file, &a, SuspendFor::Save);
+    let retire = async {
+        while r.fake.in_server("SuspendActor") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        pass(&r, &retiring()).await
+    };
+    let (suspended, retired) = tokio::join!(suspending, retire);
+    assert!(matches!(suspended.unwrap(), Suspended::Done(_)));
+    assert_eq!(retired.retiring.unwrap().ended, std::slice::from_ref(&a));
+    let calls = r.fake.calls();
+    let at = |m: &str| calls.iter().position(|c| c == m).unwrap();
+    assert!(at("SuspendActor") < at("DeleteActor"), "{calls:?}");
+    assert!(r.fake.actor(TEAM, &a).is_none());
+}
+
+/// The retire mark taken back before the end stops the ending: the
+/// sessions left stay, and the file's templates with them. Fails when a
+/// pass goes on ending without the mark.
+#[tokio::test]
+async fn the_retire_mark_taken_back_stops_the_ending() {
+    let r = rig().await;
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    sessions(&r, RETIRE_ENDS_A_PASS + 2).await;
+    pass(&r, &retiring()).await;
+    assert_eq!(r.fake.actors(TEAM).len(), 2);
+    r.fake.forget_calls();
+    assert_eq!(pass(&r, &notes()).await, VersionsPass::default());
+    assert_eq!(r.fake.count("DeleteActor"), 0);
+    assert_eq!(r.fake.actors(TEAM).len(), 2);
+    assert_eq!(r.fake.templates(TEAM).len(), 2);
+}
