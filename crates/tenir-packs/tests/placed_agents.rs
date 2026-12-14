@@ -1103,7 +1103,15 @@ fn the_keeper_s_right_in_a_team_s_namespace_comes_with_its_guard() {
         "serviceAccountName == 'tenir-trial'",
         "!has(c.command) && !has(c.workingDir)",
         "size(object.spec.template.spec.containers[0].args) == 7",
-        "args[2].matches('^https://agents\\\\.tenir-door\\\\.svc/growth/",
+        "args[2].matches('^https://agents[.]tenir-door[.]svc/growth/",
+        "!has(c.lifecycle) && !has(c.livenessProbe) && !has(c.readinessProbe) && !has(c.startupProbe)",
+        "restartPolicy == 'Never'",
+        "object.spec.backoffLimit == 0",
+        "object.spec.activeDeadlineSeconds <= 180",
+        "object.spec.manualSelector == false",
+        "!has(object.spec.template.spec.nodeName) && !has(object.spec.template.spec.tolerations)",
+        "s.serviceAccountToken.expirationSeconds <= 3600",
+        "!k.contains('ate.dev') && !(k == 'app.kubernetes.io/name'",
         "labels.all(k, k in [",
         "automountServiceAccountToken == false",
         "size(object.spec.template.spec.containers) == 1",
@@ -1119,7 +1127,7 @@ fn the_keeper_s_right_in_a_team_s_namespace_comes_with_its_guard() {
     // for a create, so each rule reads one of the two.
     for expression in &expressions {
         assert!(
-            expression.starts_with("request.operation == 'DELETE' || (")
+            expression.starts_with("request.operation == 'DELETE' || ")
                 || expression.starts_with("request.operation != 'DELETE' || ("),
             "{expression}"
         );
@@ -1155,4 +1163,44 @@ fn the_keeper_s_right_is_applied_after_its_guard() {
     assert_eq!(wave(guard, "ValidatingAdmissionPolicyBinding"), policy);
     assert!(wave(right, "Role") > policy);
     assert!(wave(right, "RoleBinding") > policy);
+}
+
+/// The guard judges the keeper's Jobs in two shapes: a task's run, whose pod
+/// runs as the tasks' run driver, is held to one rule, no label of Agent
+/// Substrate's and none of the session driver's selector; every other Job
+/// is held to the trial's rules, which a task's run skips.
+#[test]
+fn the_guard_holds_a_task_s_run_to_its_own_rule_and_every_other_job_to_the_trial_s() {
+    use k8s_openapi::api::admissionregistration::v1::ValidatingAdmissionPolicy;
+    let tree = rendered(&placed(&[RELEASE_HELPER]));
+    let in_scenario = objects(&tree, "platform/lab/system/tenir-runs-growth/scenario.yaml");
+    let policy: ValidatingAdmissionPolicy = typed(object(
+        &in_scenario,
+        "ValidatingAdmissionPolicy",
+        "tenir-keeper-trial-growth",
+    ));
+    let run = "(has(object.spec.template.spec.serviceAccountName) && object.spec.template.spec.serviceAccountName == 'tenir-run-driver'";
+    let validations = policy.spec.unwrap().validations.unwrap();
+    let (runs, trials): (Vec<_>, Vec<_>) = validations
+        .iter()
+        .filter(|v| {
+            v.expression
+                .starts_with("request.operation == 'DELETE' || ")
+        })
+        .partition(|v| {
+            v.expression
+                .starts_with(&format!("request.operation == 'DELETE' || !{run}"))
+        });
+    assert_eq!(runs.len(), 1, "{runs:#?}");
+    assert!(runs[0].expression.contains("!k.contains('ate.dev')"));
+    assert!(runs[0].message.as_deref().unwrap().contains("a task's run"));
+    assert_eq!(trials.len(), 8, "{trials:#?}");
+    for rule in trials {
+        assert!(
+            rule.expression
+                .starts_with(&format!("request.operation == 'DELETE' || {run}")),
+            "{}",
+            rule.expression
+        );
+    }
 }

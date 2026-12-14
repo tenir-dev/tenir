@@ -103,7 +103,7 @@ pub const TRIAL_READ_WITHIN: std::time::Duration = std::time::Duration::from_sec
 
 /// How long a trial's Job may run in all: its requests, the end of its
 /// session, and the pull of Tenir's image.
-pub const JOB_DEADLINE_SECONDS: u64 = 180;
+pub const JOB_DEADLINE_SECONDS: u64 = tenir_packs::render::session_driver::TRIAL_DEADLINE_SECONDS;
 
 /// The most answers the Job keeps: a start of 45 seconds is five of the
 /// router's 9-second waits, and a full pool answers every 5.
@@ -707,7 +707,7 @@ pub fn job(spec: &TrialJob<'_>) -> k8s_openapi::api::batch::v1::Job {
                         { "name": "door", "projected": { "sources": [
                             { "serviceAccountToken": {
                                 "audience": tenir_packs::render::door::AUDIENCE,
-                                "expirationSeconds": 3600,
+                                "expirationSeconds": tenir_packs::render::session_driver::TRIAL_TOKEN_SECONDS,
                                 "path": "token",
                             } },
                         ] } },
@@ -754,6 +754,94 @@ mod tests {
             cpu: cpu(text),
             memory: cpu("2Gi"),
         }
+    }
+
+    /// The keeper's own trial Job is inside every rule of the guard on its
+    /// right: what each rule reads, held here against the Job it makes.
+    #[test]
+    fn the_keeper_s_own_trial_job_is_inside_the_guard() {
+        use tenir_packs::render::session_driver as sd;
+        let workload = WorkloadRef::parse("growth/notes").unwrap();
+        let version = Name::new("v4be1a3c5").unwrap();
+        let job = serde_json::to_value(job(&TrialJob {
+            workload: &workload,
+            number: 7,
+            tenir_image: "ghcr.io/tenir-dev/tenir:0.8.2",
+            version: &version,
+            ready: "/healthz",
+        }))
+        .unwrap();
+        let spec = &job["spec"];
+        let pod = &spec["template"]["spec"];
+        assert_eq!(
+            pod["serviceAccountName"],
+            tenir_record::agent::TRIAL_ACCOUNT
+        );
+        assert_eq!(pod["automountServiceAccountToken"], false);
+        assert_eq!(pod["restartPolicy"], "Never");
+        assert_eq!(spec["backoffLimit"], 0);
+        assert!(spec["activeDeadlineSeconds"].as_u64().unwrap() <= sd::TRIAL_DEADLINE_SECONDS);
+        for absent in ["parallelism", "completions", "manualSelector", "selector"] {
+            assert!(spec.get(absent).is_none(), "{absent}");
+        }
+        for absent in [
+            "initContainers",
+            "ephemeralContainers",
+            "hostNetwork",
+            "nodeName",
+            "tolerations",
+            "priorityClassName",
+            "runtimeClassName",
+        ] {
+            assert!(pod.get(absent).is_none(), "{absent}");
+        }
+        let containers = pod["containers"].as_array().unwrap();
+        assert_eq!(containers.len(), 1);
+        let c = &containers[0];
+        for absent in [
+            "command",
+            "workingDir",
+            "env",
+            "envFrom",
+            "lifecycle",
+            "livenessProbe",
+            "readinessProbe",
+            "startupProbe",
+        ] {
+            assert!(c.get(absent).is_none(), "{absent}");
+        }
+        let args: Vec<&str> = c["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        assert_eq!(args.len(), 7);
+        assert_eq!(
+            [args[0], args[1], args[3], args[5]],
+            ["agent-trial", "--url", "--ready", "--within-seconds"]
+        );
+        let url = regex::Regex::new(&sd::trial_url_pattern(&workload.team)).unwrap();
+        assert!(url.is_match(args[2]), "{}", args[2]);
+        assert!(!url.is_match(&args[2].replace("/growth/", "/claims/")));
+        assert!(!url.is_match(&args[2].replace("/_candidate/", "/")));
+        let ready = regex::Regex::new(sd::TRIAL_READY_PATTERN).unwrap();
+        let dots = regex::Regex::new(sd::TRIAL_DOT_SEGMENT).unwrap();
+        assert!(ready.is_match(args[4]) && !dots.is_match(args[4]));
+        for bad in ["/../x", "/a/./b", "/%2e%2e/x", "/x?y=1", "/x#y", "/a\\b"] {
+            assert!(!ready.is_match(bad) || dots.is_match(bad), "{bad}");
+        }
+        assert!(regex::Regex::new("^[0-9]{1,3}$").unwrap().is_match(args[6]));
+        let token = &pod["volumes"][0]["projected"]["sources"][0]["serviceAccountToken"];
+        assert!(token["expirationSeconds"].as_u64().unwrap() <= sd::TRIAL_TOKEN_SECONDS);
+        for at in [
+            &job["metadata"]["labels"],
+            &spec["template"]["metadata"]["labels"],
+        ] {
+            let keys: Vec<&String> = at.as_object().unwrap().keys().collect();
+            assert_eq!(keys.len(), 4, "{keys:?}");
+        }
+        assert!(spec["template"]["metadata"].get("annotations").is_none());
     }
 
     #[test]

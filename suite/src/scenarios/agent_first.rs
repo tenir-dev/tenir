@@ -1660,6 +1660,12 @@ where
     Ok(())
 }
 
+/// A task's CronJob as Tenir renders it, which a task's run is made from.
+const TASK_CRONJOB: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../fixtures/records/trees/materialised/platform/lab/apps/growth/triage.yaml"
+));
+
 /// The keeper's own account, as the suite impersonates it.
 const KEEPER_USER: &str = "system:serviceaccount:tenir-system:tenir-keeper";
 
@@ -1721,35 +1727,38 @@ where
             *found = value;
         }
     }
-    let forged: [Forge; 5] = [
-        (
-            "Tenir's image with other arguments",
-            "runs tenir agent-trial against a candidate route of growth's",
-            |j| {
-                set(
-                    j,
-                    "/spec/template/spec/containers/0/args",
-                    serde_json::json!(["call", "growth/notes"]),
-                );
-            },
-        ),
-        (
-            "a candidate route of another team's",
-            "runs tenir agent-trial against a candidate route of growth's",
-            |j| {
-                let url = j
-                    .pointer("/spec/template/spec/containers/0/args/2")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .replace("/growth/", "/claims/");
-                set(
-                    j,
-                    "/spec/template/spec/containers/0/args/2",
-                    Value::from(url),
-                );
-            },
-        ),
-        ("the scenario account", "runs as tenir-trial alone", |j| {
+    const ACCOUNT: &str = "runs as tenir-trial, or as tenir-run-driver for a task's run";
+    const ARGS: &str = "runs tenir agent-trial against a candidate route of growth's";
+    const CONTAINER: &str = "runs Tenir's own image, one container, with no command";
+    const LABELS: &str = "carry the labels the keeper sets and no other";
+    let forged: Vec<Forge> = vec![
+        ("Tenir's image with other arguments", ARGS, |j| {
+            set(
+                j,
+                "/spec/template/spec/containers/0/args",
+                serde_json::json!(["call", "growth/notes"]),
+            );
+        }),
+        ("a candidate route of another team's", ARGS, |j| {
+            let url = j
+                .pointer("/spec/template/spec/containers/0/args/2")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .replace("/growth/", "/claims/");
+            set(
+                j,
+                "/spec/template/spec/containers/0/args/2",
+                Value::from(url),
+            );
+        }),
+        ("a ready path with a dot segment", ARGS, |j| {
+            set(
+                j,
+                "/spec/template/spec/containers/0/args/4",
+                Value::from("/../../growth/other/_candidate/v1/x"),
+            );
+        }),
+        ("the scenario account", ACCOUNT, |j| {
             set(
                 j,
                 "/spec/template/spec/serviceAccountName",
@@ -1757,26 +1766,91 @@ where
             );
         }),
         (
-            "the session driver's label",
-            "carry the labels the keeper sets and no other",
+            "a token of its account's mounted",
+            "mounts no token of its account's",
             |j| {
-                if let Some(labels) = j
-                    .pointer_mut("/spec/template/metadata/labels")
-                    .and_then(Value::as_object_mut)
-                {
-                    labels.insert(
-                        "app.kubernetes.io/name".into(),
-                        Value::from("session-driver"),
-                    );
-                }
+                set(
+                    j,
+                    "/spec/template/spec/automountServiceAccountToken",
+                    Value::from(true),
+                );
             },
         ),
-        ("another image", "runs Tenir's own image", |j| {
+        ("another image", CONTAINER, |j| {
             set(
                 j,
                 "/spec/template/spec/containers/0/image",
                 Value::from("registry.k8s.io/pause:3.10"),
             );
+        }),
+        ("a command of its own", CONTAINER, |j| {
+            set(
+                j,
+                "/spec/template/spec/containers/0/command",
+                serde_json::json!(["/bin/sh"]),
+            );
+        }),
+        ("an environment variable", CONTAINER, |j| {
+            set(
+                j,
+                "/spec/template/spec/containers/0/env",
+                serde_json::json!([{ "name": "X", "value": "1" }]),
+            );
+        }),
+        ("a lifecycle hook", CONTAINER, |j| {
+            set(
+                j,
+                "/spec/template/spec/containers/0/lifecycle",
+                serde_json::json!({ "postStart": { "exec": { "command": ["sleep", "1"] } } }),
+            );
+        }),
+        ("a longer deadline", "runs once, within 180 seconds", |j| {
+            set(j, "/spec/activeDeadlineSeconds", Value::from(3600));
+        }),
+        ("an init container", "has no other container", |j| {
+            let init = j
+                .pointer("/spec/template/spec/containers/0")
+                .cloned()
+                .unwrap_or_default();
+            set(
+                j,
+                "/spec/template/spec/initContainers",
+                serde_json::json!([init]),
+            );
+        }),
+        (
+            "a Secret volume",
+            "mounts nothing but a short-lived token for the door",
+            |j| {
+                if let Some(volumes) = j
+                    .pointer_mut("/spec/template/spec/volumes")
+                    .and_then(Value::as_array_mut)
+                {
+                    volumes.push(serde_json::json!({ "name": "s", "secret": { "secretName": "growth-openai" } }));
+                }
+            },
+        ),
+        ("the session driver's label on its pod", LABELS, |j| {
+            if let Some(labels) = j
+                .pointer_mut("/spec/template/metadata/labels")
+                .and_then(Value::as_object_mut)
+            {
+                labels.insert(
+                    "app.kubernetes.io/name".into(),
+                    Value::from("session-driver"),
+                );
+            }
+        }),
+        ("the session driver's label on the Job", LABELS, |j| {
+            if let Some(labels) = j
+                .pointer_mut("/metadata/labels")
+                .and_then(Value::as_object_mut)
+            {
+                labels.insert(
+                    "app.kubernetes.io/name".into(),
+                    Value::from("session-driver"),
+                );
+            }
         }),
     ];
     for (what, words, forge) in forged {
@@ -1800,6 +1874,105 @@ where
             }
         }
     }
+    // A task's run, the Job the keeper makes from a task's CronJob, is held
+    // to its own rule: admitted as Tenir renders it, refused with a label of
+    // Agent Substrate's or the session driver's.
+    let task = TASK_CRONJOB
+        .split("\n---\n")
+        .find(|d| d.contains("kind: CronJob"))
+        .context("the fixture's task has no CronJob")?;
+    let cronjob: k8s_openapi::api::batch::v1::CronJob =
+        serde_json::from_str(&cluster.kubectl_with(
+            &["create", "--dry-run=client", "-o", "json", "-f", "-"],
+            Some(task.as_bytes()),
+        )?)?;
+    let mut run = serde_json::to_value(
+        tenir_keeper::runs::job_from(&cronjob).map_err(|e| anyhow::anyhow!(e))?,
+    )?;
+    if let Some(metadata) = run["metadata"].as_object_mut() {
+        metadata.remove("generateName");
+        metadata.remove("ownerReferences");
+        metadata.insert("name".into(), Value::from("tenir-run-guard"));
+        metadata.insert("namespace".into(), Value::from(RUNS));
+    }
+    create(&run, true).context("the guard refused a task's run as Tenir makes it")?;
+    trace.say("as the keeper, a task's run as Tenir makes it from its CronJob is admitted in growth's runs namespace");
+    for (what, key, value) in [
+        (
+            "Agent Substrate's access label",
+            "ate.dev/api-access",
+            "true",
+        ),
+        (
+            "the session driver's label",
+            "app.kubernetes.io/name",
+            "session-driver",
+        ),
+    ] {
+        let mut labelled = run.clone();
+        if let Some(labels) = labelled
+            .pointer_mut("/spec/template/metadata/labels")
+            .and_then(Value::as_object_mut)
+        {
+            labels.insert(key.into(), Value::from(value));
+        }
+        let e = create(&labelled, true)
+            .err()
+            .with_context(|| format!("the guard admitted a task's run with {what}"))?
+            .to_string();
+        ensure!(
+            e.contains(
+                "a task's run in tenir-runs-growth and its pod carry no label of Agent Substrate's"
+            ),
+            "a task's run with {what} was refused, but not by the run's rule: {e}"
+        );
+        trace.say(format!(
+            "as the keeper, a task's run with {what} is refused by the guard"
+        ));
+    }
+    // The keeper deletes a trial's Job alone: another Job of the namespace,
+    // made here by the suite, is refused it.
+    cluster.kubectl_with(
+        &["-n", RUNS, "create", "-f", "-"],
+        Some(
+            serde_json::to_string(&serde_json::json!({
+                "apiVersion": "batch/v1", "kind": "Job",
+                "metadata": { "name": "tenir-not-a-trial", "namespace": RUNS },
+                "spec": { "suspend": true, "template": { "spec": {
+                    "restartPolicy": "Never",
+                    "containers": [{ "name": "c", "image": "registry.k8s.io/pause:3.10" }],
+                } } },
+            }))?
+            .as_bytes(),
+        ),
+    )?;
+    let deleted = cluster.kubectl(&[
+        "-n",
+        RUNS,
+        "delete",
+        "job",
+        "tenir-not-a-trial",
+        "--as",
+        KEEPER_USER,
+        "--dry-run=server",
+    ]);
+    let _ = cluster.kubectl(&[
+        "-n",
+        RUNS,
+        "delete",
+        "job",
+        "tenir-not-a-trial",
+        "--wait=false",
+    ]);
+    let e = deleted
+        .err()
+        .context("the guard let the keeper delete a Job that is not a trial's")?
+        .to_string();
+    ensure!(
+        e.contains("the keeper deletes a trial's Job alone"),
+        "the keeper's delete of another Job was refused, but not by the guard's rule: {e}"
+    );
+    trace.say("as the keeper, the delete of a Job that is not a trial's is refused by the guard");
     // The trial's own Job is admitted, and run against notes' candidate
     // route: the driver refuses the trial account there.
     create(&own, true).context("the guard refused the trial's own Job")?;

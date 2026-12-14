@@ -222,29 +222,72 @@ const TRIAL_LABELS: [&str; 8] = [
     "job-name",
 ];
 
+/// How long a trial's Job may run in all, at most: the guard refuses a
+/// longer one. The keeper's Job asks for this.
+pub const TRIAL_DEADLINE_SECONDS: u64 = 180;
+
+/// How long the door's token in a trial's pod may live, at most.
+pub const TRIAL_TOKEN_SECONDS: u64 = 3600;
+
+/// What the guard takes as a trial's ready path: a path of plain
+/// characters, with no query, fragment or encoded form ...
+pub const TRIAL_READY_PATTERN: &str = "^/[A-Za-z0-9._~!$&()*+,;=:@/-]*$";
+
+/// ... and no `.` or `..` segment.
+pub const TRIAL_DOT_SEGMENT: &str = "(^|/)[.][.]?(/|$)";
+
+/// What the guard takes as a trial's URL: a candidate route of `team`'s on
+/// the door, whole.
+pub fn trial_url_pattern(team: &Name) -> String {
+    format!(
+        "^https://{}/{team}/[a-z0-9]([-a-z0-9]*[a-z0-9])?/{}/[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+        door::HOST.replace('.', "[.]"),
+        door::CANDIDATE
+    )
+}
+
+/// The account the tasks' run driver runs as, in a team's runs namespace:
+/// the keeper starts a task's run there on demand, from its CronJob.
+pub const RUN_DRIVER_ACCOUNT: &str = "tenir-run-driver";
+
 /// What the guard admits of the keeper's Jobs in the team's runs
-/// namespace, one rule and its words each: only the trial's own Job. It
-/// runs as the team's trial account, which the session driver admits on the
-/// candidate route of a draft version on trial alone, with no token of its
-/// own mounted; Tenir's image, told to run `tenir agent-trial` against a
-/// candidate route of the team's under the door's address and nothing else;
-/// no environment, privilege, Secret or host access; and only the labels
-/// the keeper sets. A pod of Agent Substrate's access label gets the
-/// session driver's identity, editor of the team's atespace, and one of the
-/// driver's selector labels joins its Service, so a Job of any other shape
-/// would make the keeper's right a way into the team's agents.
+/// namespace, in two shapes, one rule and its words each.
+///
+/// - **A task's run**, a Job whose pod runs as the tasks' run driver, which
+///   the keeper starts on demand from the task's CronJob under its older
+///   right to create Jobs in a team with tasks: it and its pod carry no
+///   label of Agent Substrate's and none of the session driver's selector.
+///   Everything else of it is as Tenir renders it, and not pinned here.
+/// - **Every other Job is the trial's own**: it runs as the team's trial
+///   account, which the session driver admits on the candidate route of a
+///   draft version on trial alone, with no token of its own mounted;
+///   Tenir's image, told to run `tenir agent-trial` against a candidate
+///   route of the team's under the door's address and nothing else, with
+///   no command, hook or probe of its own; no environment, privilege,
+///   Secret, node, toleration, priority or runtime class of its own; once,
+///   within [`TRIAL_DEADLINE_SECONDS`]; and only the labels the keeper sets.
+///
+/// The keeper deletes a trial's Job alone. A pod of Agent Substrate's access
+/// label gets the session driver's identity, editor of the team's
+/// atespace, and one of the driver's selector labels joins its Service, so
+/// a Job of any other shape would make the keeper's right a way into the
+/// team's agents.
 ///
 /// Each rule is written for Kubernetes' CEL: a field that may be absent is
 /// asked with `has()` before it is read, a list's length with `size()`, and
-/// the URL with `matches()` (RE2), anchored at both ends. A rule that fails
-/// to evaluate refuses, since the policy fails closed. Every rule of a
-/// create reads `request.operation == 'DELETE' ||`, so that a delete is
-/// judged by its own rule alone.
+/// text with `matches()` (RE2), anchored at both ends. A rule that fails to
+/// evaluate refuses, since the policy fails closed. Every rule of a create
+/// reads `request.operation == 'DELETE' ||`, so that a delete is judged by
+/// its own rule alone, and each rule names the shape it holds.
 pub fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
     let spec = "object.spec.template.spec";
     let meta = "object.spec.template.metadata";
     let image = on.tenir_image.replace('\'', "");
-    let create = |rule: String| format!("request.operation == 'DELETE' || ({rule})");
+    let run = format!(
+        "(has({spec}.serviceAccountName) && {spec}.serviceAccountName == '{RUN_DRIVER_ACCOUNT}' && (!has({spec}.serviceAccount) || {spec}.serviceAccount == '{RUN_DRIVER_ACCOUNT}'))"
+    );
+    let trial = |rule: String| format!("request.operation == 'DELETE' || {run} || ({rule})");
+    let of_run = |rule: String| format!("request.operation == 'DELETE' || !{run} || ({rule})");
     let allowed = TRIAL_LABELS
         .iter()
         .map(|k| format!("'{k}'"))
@@ -256,57 +299,70 @@ pub fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
             TRIAL_JOB_LABEL.0, TRIAL_JOB_LABEL.1
         )
     };
-    let url = format!(
-        "^https://{}/{team}/[a-z0-9]([-a-z0-9]*[a-z0-9])?/{}/[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
-        door::HOST.replace('.', "\\\\."),
-        door::CANDIDATE
-    );
+    let not_driver = |at: &str| {
+        format!(
+            "!has({at}.labels) || {at}.labels.all(k, !k.contains('ate.dev') && !(k == '{POD_LABEL}' && {at}.labels[k] == '{NAME}'))"
+        )
+    };
+    let url = trial_url_pattern(team);
+    let arg = |i: usize| format!("{spec}.containers[0].args[{i}]");
     let namespace = runs_namespace(team);
     vec![
         (
-            create(format!(
+            of_run(format!("({}) && (!has({meta}) || ({}))", not_driver("object.metadata"), not_driver(meta))),
+            format!("a task's run in {namespace} and its pod carry no label of Agent Substrate's and none of the session driver's selector"),
+        ),
+        (
+            trial(format!(
                 "{spec}.serviceAccountName == '{TRIAL_ACCOUNT}' && (!has({spec}.serviceAccount) || {spec}.serviceAccount == '{TRIAL_ACCOUNT}')"
             )),
-            format!("the keeper's Job in {namespace} runs as {TRIAL_ACCOUNT} alone"),
+            format!("the keeper's Job in {namespace} runs as {TRIAL_ACCOUNT}, or as {RUN_DRIVER_ACCOUNT} for a task's run"),
         ),
         (
-            create(format!(
+            trial(format!(
                 "has({spec}.automountServiceAccountToken) && {spec}.automountServiceAccountToken == false"
             )),
-            "the keeper's Job mounts no token of its account's".into(),
+            "the trial's Job mounts no token of its account's".into(),
         ),
         (
-            create(format!(
-                "size({spec}.containers) == 1 && {spec}.containers.all(c, c.image == '{image}' && !has(c.command) && !has(c.workingDir) && !has(c.env) && !has(c.envFrom) && (!has(c.securityContext) || ((!has(c.securityContext.privileged) || c.securityContext.privileged == false) && (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add)))))"
+            trial(format!(
+                "size({spec}.containers) == 1 && {spec}.containers.all(c, c.image == '{image}' && !has(c.command) && !has(c.workingDir) && !has(c.env) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.livenessProbe) && !has(c.readinessProbe) && !has(c.startupProbe) && (!has(c.securityContext) || ((!has(c.securityContext.privileged) || c.securityContext.privileged == false) && (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add)))))"
             )),
-            "the keeper's Job runs Tenir's own image, one container, with no command of its own, no working directory, no environment and no privilege".into(),
+            "the trial's Job runs Tenir's own image, one container, with no command, working directory, hook or probe of its own, no environment and no privilege".into(),
         ),
         (
-            create(format!(
-                "has({spec}.containers[0].args) && size({spec}.containers[0].args) == 7 && {spec}.containers[0].args[0] == 'agent-trial' && {spec}.containers[0].args[1] == '--url' && {spec}.containers[0].args[2].matches('{url}') && {spec}.containers[0].args[3] == '--ready' && {spec}.containers[0].args[4].startsWith('/') && {spec}.containers[0].args[5] == '--within-seconds' && {spec}.containers[0].args[6].matches('^[0-9]{{1,3}}$')"
+            trial(format!(
+                "has({spec}.containers[0].args) && size({spec}.containers[0].args) == 7 && {} == 'agent-trial' && {} == '--url' && {}.matches('{url}') && {} == '--ready' && {}.matches('{TRIAL_READY_PATTERN}') && !{}.matches('{TRIAL_DOT_SEGMENT}') && {} == '--within-seconds' && {}.matches('^[0-9]{{1,3}}$')",
+                arg(0), arg(1), arg(2), arg(3), arg(4), arg(4), arg(5), arg(6)
             )),
-            format!("the keeper's Job runs tenir agent-trial against a candidate route of {team}'s on the door, and nothing else"),
+            format!("the trial's Job runs tenir agent-trial against a candidate route of {team}'s on the door, with a ready path of no dot segment, query or encoded form, and nothing else"),
         ),
         (
-            create(format!(
-                "!has({spec}.initContainers) && !has({spec}.ephemeralContainers) && (!has({spec}.hostNetwork) || {spec}.hostNetwork == false) && (!has({spec}.hostPID) || {spec}.hostPID == false) && (!has({spec}.hostIPC) || {spec}.hostIPC == false)"
+            trial(format!(
+                "{spec}.restartPolicy == 'Never' && has(object.spec.backoffLimit) && object.spec.backoffLimit == 0 && has(object.spec.activeDeadlineSeconds) && object.spec.activeDeadlineSeconds <= {TRIAL_DEADLINE_SECONDS} && (!has(object.spec.parallelism) || object.spec.parallelism == 1) && (!has(object.spec.completions) || object.spec.completions == 1) && (!has(object.spec.manualSelector) || object.spec.manualSelector == false)"
             )),
-            "the keeper's Job has no other container and no access to its node".into(),
+            format!("the trial's Job runs once, within {TRIAL_DEADLINE_SECONDS} seconds, with no selector of its own"),
         ),
         (
-            create(format!(
-                "!has({spec}.volumes) || {spec}.volumes.all(v, has(v.projected) && v.projected.sources.all(s, !has(s.secret) && !has(s.configMap) && !has(s.downwardAPI) && ((has(s.serviceAccountToken) && s.serviceAccountToken.audience == '{}') || has(s.clusterTrustBundle))))",
+            trial(format!(
+                "!has({spec}.initContainers) && !has({spec}.ephemeralContainers) && (!has({spec}.hostNetwork) || {spec}.hostNetwork == false) && (!has({spec}.hostPID) || {spec}.hostPID == false) && (!has({spec}.hostIPC) || {spec}.hostIPC == false) && !has({spec}.nodeName) && !has({spec}.tolerations) && !has({spec}.priorityClassName) && !has({spec}.runtimeClassName)"
+            )),
+            "the trial's Job has no other container, no access to its node, and no node, toleration, priority or runtime class of its own".into(),
+        ),
+        (
+            trial(format!(
+                "!has({spec}.volumes) || {spec}.volumes.all(v, has(v.projected) && v.projected.sources.all(s, !has(s.secret) && !has(s.configMap) && !has(s.downwardAPI) && ((has(s.serviceAccountToken) && s.serviceAccountToken.audience == '{}' && (!has(s.serviceAccountToken.expirationSeconds) || s.serviceAccountToken.expirationSeconds <= {TRIAL_TOKEN_SECONDS})) || has(s.clusterTrustBundle))))",
                 door::AUDIENCE
             )),
-            "the keeper's Job mounts nothing but a token for the door and the door's trust bundle".into(),
+            "the trial's Job mounts nothing but a short-lived token for the door and the door's trust bundle".into(),
         ),
         (
-            create(format!(
+            trial(format!(
                 "({}) && has({meta}) && ({}) && (!has({meta}.annotations) || size({meta}.annotations) == 0)",
                 labels_only("object.metadata"),
                 labels_only(meta)
             )),
-            "the keeper's Job and its pod carry the labels the keeper sets and no other, and its pod no annotation".into(),
+            "the trial's Job and its pod carry the labels the keeper sets and no other, and its pod no annotation".into(),
         ),
         (
             format!(
