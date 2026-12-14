@@ -2444,6 +2444,18 @@ async fn after_agent_substrate_s_pause_failed_retry_pauses_again_and_the_upgrade
     }
     answer_open(&keeper.host, &record, "pause", "retry");
     fails.set(false);
+    // The try changes no step of the marker, so the gate judges it as
+    // Tenir's note: ops' answer asked for it, and it merges alone.
+    match keeper.tick().await {
+        Status::Opened { title, .. } => {
+            assert_eq!(title, "Move agent-substrate v1.0.1: the pause step, try 2");
+        }
+        other => panic!("{other:?}"),
+    }
+    match keeper.tick().await {
+        Status::Merged { .. } => {}
+        other => panic!("{other:?}"),
+    }
     let (opened, _) = ticks_until(
         &keeper,
         |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the worker-pools step")),
@@ -2451,10 +2463,7 @@ async fn after_agent_substrate_s_pause_failed_retry_pauses_again_and_the_upgrade
     .await;
     assert_eq!(
         opened,
-        [
-            "Move agent-substrate v1.0.1: the pause step, try 2",
-            "Move agent-substrate v1.0.1: the worker-pools step"
-        ]
+        ["Move agent-substrate v1.0.1: the worker-pools step"]
     );
     assert!(
         head_of(&keeper).await.platforms[&lab].paused(),
