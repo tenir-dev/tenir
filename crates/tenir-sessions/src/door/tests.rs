@@ -2866,6 +2866,65 @@ async fn a_reservation_outlives_the_question_envoy_gives_up_and_the_retry_finds_
     assert_eq!(state(&r, &one), ActorState::Suspended);
 }
 
+/// A new session's open takes longer than a reservation is kept, and the
+/// door gives up its question during the open: the session reserved to
+/// make its room stays reserved while the open runs and for the hold time
+/// after it ends, so a third new session is refused meanwhile before
+/// anything is opened for it, and the first one's retry gets in. Fails when
+/// the hold time counts from the first question: the third takes the
+/// reserved session once the hold has passed, during the open.
+#[tokio::test]
+async fn an_open_slower_than_the_hold_time_keeps_its_reservation_and_the_retry_gets_in() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 1;
+    }))
+    .await;
+    r.door.set_hold(Duration::from_millis(500));
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.delay("CreateActor", Duration::from_millis(1500));
+    let door = r.door.clone();
+    let first = tokio::spawn(async move {
+        door.decide(&serving("x", Claims::Pod(LISTED_POD), Some("new")))
+            .await
+    });
+    under_way(&r, "CreateActor").await;
+    first.abort();
+    let _ = first.await;
+    let made = r.fake.count("CreateActor");
+    // Past the hold time, with the open still running.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(r.fake.in_server("CreateActor"), 1, "the open still runs");
+    let third = r
+        .door
+        .decide(&serving("x", Claims::Pod(LISTED_POD), Some("third")))
+        .await;
+    assert!(is_at_once(&third), "{third:?}");
+    assert_eq!(
+        r.fake.count("CreateActor"),
+        made,
+        "nothing opened for third"
+    );
+    for _ in 0..200 {
+        if r.fake.in_server("CreateActor") == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let again = r
+        .door
+        .decide(&serving("x", Claims::Pod(LISTED_POD), Some("new")))
+        .await;
+    assert!(matches!(again, Decision::Allowed { .. }), "{again:?}");
+    assert_eq!(
+        r.fake.count("CreateActor"),
+        made,
+        "the retry opened nothing"
+    );
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+}
+
 /// A session reserved to make room is not being suspended: a request of
 /// its own that comes while the new session's actor is opened is let in at
 /// once, which takes the reservation away; the new session then finds no

@@ -153,9 +153,11 @@
 //!   exist, as the sessions found whole are.
 //! - **The reservations to make room**, one for each new session that
 //!   needs a place, with the session to suspend for it: dropped when that
-//!   session's place is looked at, when its find or open fails, after
-//!   [`HOLD_FOR`], or at a new term. So they are bounded by the new
-//!   sessions asked for within [`HOLD_FOR`], and each holds one session
+//!   session's place is looked at, when its find or open fails,
+//!   [`HOLD_FOR`] after the find and the open ended (or after it was made,
+//!   when no find or open ran), or at a new term. So they are bounded by
+//!   the new sessions asked for within [`HOLD_FOR`] and those whose find
+//!   or open runs, at most one for each name, and each holds one session
 //!   that no other takes.
 //!
 //! # What a listed caller can cost
@@ -581,22 +583,38 @@ impl<L> Drop for Opening<L> {
 }
 
 /// The reservation to make room for a session, while the task of
-/// [`Door::find_or_open`] finds or opens it: dropped by the task when they
-/// fail (or the task panics). The question that started the task has no
-/// part in it: the door may have given that question up.
+/// [`Door::find_or_open`] finds or opens it: kept with no time while the
+/// task runs, so that [`HOLD_FOR`] counts from the moment the find and the
+/// open end, however long they take; dropped by the task when they fail
+/// (or the task panics), and timed from then when they succeed. The
+/// question that started the task has no part in it: the door may have
+/// given that question up.
 struct Reserving<'a, L> {
     door: &'a Door<L>,
     actor: &'a str,
     found: bool,
 }
 
+impl<'a, L> Reserving<'a, L> {
+    fn start(door: &'a Door<L>, actor: &'a str) -> Self {
+        if let Some((_, at)) = lock(&door.inner.flight).life.reserved.get_mut(actor) {
+            *at = None;
+        }
+        Self {
+            door,
+            actor,
+            found: false,
+        }
+    }
+}
+
 impl<L> Drop for Reserving<'_, L> {
     fn drop(&mut self) {
+        let mut flight = lock(&self.door.inner.flight);
         if !self.found {
-            lock(&self.door.inner.flight)
-                .life
-                .reserved
-                .remove(self.actor);
+            flight.life.reserved.remove(self.actor);
+        } else if let Some((_, at)) = flight.life.reserved.get_mut(self.actor) {
+            *at = Some(Instant::now());
         }
     }
 }
@@ -1737,11 +1755,7 @@ impl<L: Lease> Door<L> {
                 session: session.as_deref(),
                 tenant: tenant.as_deref(),
             };
-            let mut reserving = Reserving {
-                door: &door,
-                actor: &actor,
-                found: false,
-            };
+            let mut reserving = Reserving::start(&door, &actor);
             let done = door.find_else_open(&file, &ask, &actor, term).await;
             reserving.found = done.is_ok();
             drop(reserving);

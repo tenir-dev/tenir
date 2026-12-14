@@ -551,8 +551,10 @@ impl<L: Lease> Door<L> {
     /// for this question: a find or an open goes on when the door gives up
     /// the question, and the caller's retry finds the reservation its own.
     /// It goes when that session's place is looked at ([`Door::place`]),
-    /// when its find or open fails, or after [`super::HOLD_FOR`], as a held
-    /// place does.
+    /// when its find or open fails (the task that runs them drops it), or
+    /// [`super::HOLD_FOR`] after they ended, as a held place does: the time
+    /// counts from the end of the find and the open, however long they
+    /// took, and not from the question.
     pub(super) async fn before_find(
         &self,
         file: &DriverFile,
@@ -573,7 +575,10 @@ impl<L: Lease> Door<L> {
                     Place::Room if flight.life.reserved.contains_key(actor) => return Ok(()),
                     Place::Room => match self.victim(&flight, file, actor, now) {
                         Some((victim, _)) => {
-                            flight.life.reserved.insert(actor.to_owned(), (victim, now));
+                            flight
+                                .life
+                                .reserved
+                                .insert(actor.to_owned(), (victim, Some(now)));
                             return Ok(());
                         }
                         None => Err(self.running_said(&flight, file, now)),
