@@ -255,11 +255,15 @@ impl Run {
 /// more after the first one's answer and within a minute of it, got that
 /// answer from the router, with
 /// no answer of the agent's own between them, the session is restored to
-/// its last durable save as after a crash: the next request finds it there,
-/// and its answers carry `Tenir-Session-Restored`. From the first such 503
-/// until the agent's process answers again, a minute passes or the restore
-/// is over, the session gets no save at `saveEvery` and no idle suspend, so
-/// that the save it goes back to is one taken before its process stopped answering. So an agent whose
+/// its last durable save as after a crash. A request sent within about 2
+/// seconds of the second one still reads the router's 503, since the
+/// session driver waits that long for a late word of an answer of the
+/// agent's own before it restores; a request after that waits for the
+/// restore, finds the session at its last save, and its answers carry
+/// `Tenir-Session-Restored`. From the first such 503 until the agent's
+/// process answers again, a minute passes or the restore is over, the
+/// session gets no save at `saveEvery` and no idle suspend, so that the
+/// save it goes back to is one taken before its process stopped answering. So an agent whose
 /// process answers nothing to two requests in a row, by exiting or by
 /// closing the connection without an answer, is put back to its last save,
 /// and what it wrote since is gone; an agent that answers 503 itself is

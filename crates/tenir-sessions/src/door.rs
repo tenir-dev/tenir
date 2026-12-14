@@ -239,17 +239,20 @@
 //! `503 … connection termination` ([`envoy::CONNECTION_TERMINATION`]).
 //! Once the door's log shows that answer, written by the router itself and
 //! not by the agent, for two requests in a row, a second or more apart, the
-//! session is reverted to its last durable save, as after a crash: the
-//! request that completed the proof has had the router's 503; the next is
-//! let in once the revert is over, the router resumes the session, and its
-//! answers carry `Tenir-Session-Restored`. While a counted 503 is held for
-//! the session, until its process answers again, the line is forgotten or
-//! the revert is over, the session gets no save at `saveEvery` and no idle
-//! suspend: a save then would keep its files as the dying process may have
-//! left them in place of the last save taken at a quiet moment. What
-//! counts, and the guard that keeps a request the driver's own act cut
-//! from counting, are in the module `dead`. The revert counts in the same
-//! bound as a crash's; past
+//! session is reverted to its last durable save, as after a crash. The
+//! request that completed the proof has had the router's 503, and so does
+//! one let in during the [`DEAD_LINES_LATE`] the server waits for a late
+//! line of an answer of the agent's own before it asks the revert: the
+//! session is not marked until then. A request that comes once the revert
+//! is under way waits for it, is let in once it is over, the router
+//! resumes the session, and its answers carry `Tenir-Session-Restored`.
+//! While a counted 503 is held for the session, until its process answers
+//! again, the line is forgotten or the revert is over, the session gets no
+//! save at `saveEvery` and no idle suspend: a save then would keep its
+//! files as the dying process may have left them in place of the last save
+//! taken at a quiet moment. What counts, and the guard that keeps a request
+//! the driver's own act cut from counting, are in the module `dead`. The
+//! revert counts in the same bound as a crash's; past
 //! it, or with no durable save, nothing is done: the session is not marked
 //! crashed, not refused, and keeps its place, and its caller reads the 503
 //! and may end it. A 503 of that body alone is no proof: the door's own
