@@ -4341,3 +4341,113 @@ async fn an_image_changed_after_the_card_gets_a_new_card_and_a_new_trial() {
     assert!(second.contains("cold start 2.1 s"), "{second}");
     assert!(second.contains("ghcr.io/acme/helper:2.0"), "{second}");
 }
+
+/// The number of the change the keeper opened with `title` among
+/// `statuses`.
+fn opened_as(statuses: &[Status], title: &str) -> Option<u64> {
+    statuses.iter().find_map(|s| match s {
+        Status::Opened { change, title: t } if t == title => Some(*change),
+        _ => None,
+    })
+}
+
+/// A person who closes the change that ends a trial is told so on the
+/// declaration, and the draft version stays while the declaration is open;
+/// once it is closed, Tenir opens the change again, under another name, and
+/// the draft version comes off: a closed End change holds nothing for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_end_change_is_said_and_opened_again_once_the_declaration_closes() {
+    let record = all_placed();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let helper = keeper
+        .host
+        .open_change_as(declared_agent("helper"), "alice")
+        .unwrap();
+    *tries.seen.lock().unwrap() = Some(started_in(1_400));
+    let mut statuses = Vec::new();
+    for _ in 0..16 {
+        statuses.extend(ticks_for(&keeper, &door, 1).await);
+        if opened_as(&statuses, "End the trial of growth/helper on lab").is_some() {
+            break;
+        }
+    }
+    let end = opened_as(&statuses, "End the trial of growth/helper on lab").expect("an End change");
+    keeper
+        .host
+        .close(&tenir_githost::ChangeRef {
+            number: end,
+            branch: String::new(),
+        })
+        .unwrap();
+    ticks_for(&keeper, &door, 3).await;
+    assert_eq!(
+        trial_entries(&keeper).len(),
+        1,
+        "the closed change holds it"
+    );
+    assert!(
+        bodies(&keeper, &helper)
+            .iter()
+            .any(|b| b.contains(&format!("A person closed #{end}"))
+                && b.contains("Tenir opens the change again")),
+        "{:#?}",
+        bodies(&keeper, &helper)
+    );
+    // alice closes her declaration: the change is opened again, and the
+    // draft version comes off.
+    keeper.host.close(&helper).unwrap();
+    let statuses = tick_until(&keeper, &door, 8, |k| trial_entries(k).is_empty()).await;
+    let again =
+        opened_as(&statuses, "End the trial of growth/helper on lab").expect("opened again");
+    assert_ne!(again, end);
+    // Under another name than the closed one, which a person's close holds.
+    let branch = futures_lite_block(keeper.host.change(&tenir_githost::ChangeRef {
+        number: again,
+        branch: String::new(),
+    }))
+    .change
+    .branch;
+    assert!(branch.ends_with("-again"), "{branch}");
+}
+
+/// A person who closes the change that places a trial's draft version
+/// gets a card that says the image was not tried, and why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_try_change_is_said_on_the_card_as_not_tried() {
+    let record = all_placed();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let helper = keeper
+        .host
+        .open_change_as(declared_agent("helper"), "alice")
+        .unwrap();
+    let mut statuses = Vec::new();
+    for _ in 0..12 {
+        statuses.extend(ticks_for(&keeper, &door, 1).await);
+        if opened_as(&statuses, "Try growth/helper on lab").is_some() {
+            break;
+        }
+    }
+    let try_change = opened_as(&statuses, "Try growth/helper on lab").expect("a Try change");
+    keeper
+        .host
+        .close(&tenir_githost::ChangeRef {
+            number: try_change,
+            branch: String::new(),
+        })
+        .unwrap();
+    tick_until(&keeper, &door, 6, |k| card_of(k, &helper).is_some()).await;
+    let card = card_of(&keeper, &helper).unwrap();
+    assert!(
+        card.contains(&format!(
+            "not tried: a person closed #{try_change}, the change that placed its draft version for the trial"
+        )),
+        "{card}"
+    );
+    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

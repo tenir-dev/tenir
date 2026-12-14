@@ -84,6 +84,9 @@ pub(crate) struct Trying {
     /// Whether main moved in what a card reads, by declaration, the main
     /// the card was made on and main now: read once for each.
     moved: BTreeMap<(u64, String, String), bool>,
+    /// The changes that take a trial's draft version off that a person
+    /// closed, by agent, as the last look at the platform found them.
+    end_closed: BTreeMap<WorkloadRef, u64>,
     /// What the trials' Jobs printed, as the keeper read it, by declaration:
     /// the last [`READ_KEPT`] of them.
     pub read: Vec<(u64, agent_trial::Seen)>,
@@ -644,7 +647,10 @@ where
         platform: &Platform,
     ) -> Result<Option<Status>, Error> {
         let (wants, kept, open) = match self.trying.lock() {
-            Ok(t) => (t.wants.clone(), t.kept.clone(), t.kept_open.clone()),
+            Ok(mut t) => {
+                t.end_closed.clear();
+                (t.wants.clone(), t.kept.clone(), t.kept_open.clone())
+            }
             Err(_) => return Ok(None),
         };
         let cluster = &self.cluster;
@@ -664,11 +670,32 @@ where
                 if kept.contains(&(w.clone(), hash.clone())) && !accepted(w) {
                     continue;
                 }
-                let branch = end_branch(&self.branch_prefix, w, &hash);
+                // A person who closed the change that takes it off holds it
+                // there while the declaration's trial is all it serves.
+                // Once the declaration is closed or accepted, or a later
+                // head of it waits for a trial behind this entry, Tenir
+                // opens the change again, under another name, once.
+                let reopen = accepted(w)
+                    || !open.contains(&number)
+                    || wants
+                        .get(w)
+                        .is_some_and(|(n, e)| *n == number && e != entry);
+                let mut branch = end_branch(&self.branch_prefix, w, &hash);
+                if let Branch::Closed(closed) = self.closed.branch(&self.host, &branch).await? {
+                    if !reopen {
+                        self.end_closed(w, closed.change.number);
+                        self.say_end_closed(number, w, closed.change.number, true)
+                            .await?;
+                        continue;
+                    }
+                    branch = format!("{branch}-again");
+                }
                 match self.closed.branch(&self.host, &branch).await? {
                     Branch::Open(_) => continue,
                     Branch::Closed(closed) => {
-                        self.say_end_closed(number, w, closed.change.number).await?;
+                        self.end_closed(w, closed.change.number);
+                        self.say_end_closed(number, w, closed.change.number, false)
+                            .await?;
                         continue;
                     }
                     Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
@@ -757,10 +784,36 @@ where
         Ok(None)
     }
 
+    /// Notes that a person closed `closed`, the change that takes off the
+    /// draft version of `w`'s trial, for the words of what waits on it.
+    fn end_closed(&self, w: &WorkloadRef, closed: u64) {
+        if let Ok(mut trying) = self.trying.lock() {
+            trying.end_closed.insert(w.clone(), closed);
+        }
+    }
+
+    /// What an accepted agent's hold says while the draft version its
+    /// trial ran stays because a person closed the change that takes it
+    /// off, if one did.
+    pub(crate) fn end_closed_words(&self, w: &WorkloadRef) -> Option<String> {
+        let closed = self.trying.lock().ok()?.end_closed.get(w).copied()?;
+        Some(format!(
+            "{}: a person closed #{closed}, the change that takes it off; reopen #{closed}, or take the draft version off by hand",
+            materialise::TRIAL_WAITS
+        ))
+    }
+
     /// Says once on the declaration that a person closed the change that
     /// takes its trial's draft version off: it stays on the platform until
-    /// a person takes it off or reopens that change.
-    async fn say_end_closed(&self, number: u64, w: &WorkloadRef, closed: u64) -> Result<(), Error> {
+    /// a person takes it off or reopens that change, or, while `again` says
+    /// so, until Tenir opens it again.
+    async fn say_end_closed(
+        &self,
+        number: u64,
+        w: &WorkloadRef,
+        closed: u64,
+        again: bool,
+    ) -> Result<(), Error> {
         let declaration = ChangeRef {
             number,
             branch: String::new(),
@@ -776,9 +829,15 @@ where
         self.host
             .comment(
                 &declaration,
-                &format!(
-                    "A person closed #{closed}, the change that takes off the draft version of `{w}` that its trial ran. It stays on the platform, serving nobody, until #{closed} is reopened and merged or a person takes it off: Tenir opens no other change for it.\n\n{mark}"
-                ),
+                &if again {
+                    format!(
+                        "A person closed #{closed}, the change that takes off the draft version of `{w}` that its trial ran. It stays on the platform, serving nobody, until #{closed} is reopened and merged; Tenir opens the change again, under another name, once this declaration is closed or accepted, or a later push to it waits for a trial.\n\n{mark}"
+                    )
+                } else {
+                    format!(
+                        "A person closed #{closed}, the change that takes off the draft version of `{w}` that its trial ran, which Tenir had opened again. It stays on the platform, serving nobody, until #{closed} is reopened and merged or a person takes it off: Tenir opens no other change for it.\n\n{mark}"
+                    )
+                },
             )
             .await?;
         Ok(())

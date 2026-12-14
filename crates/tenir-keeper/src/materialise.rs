@@ -171,6 +171,10 @@ pub fn agent_waits(
     None
 }
 
+/// What an accepted agent says while the draft version its trial ran is
+/// still on the platform.
+pub const TRIAL_WAITS: &str = "it waits until the draft version its trial ran is taken off";
+
 /// Why the platform cannot serve agents yet, whatever their team, if it
 /// cannot: Agent Substrate, the worker pool and the door are installed,
 /// none declined and none waiting. `pending` is what [`pending`] gives.
@@ -457,10 +461,7 @@ pub async fn materialise<H: GitHost + Sync>(
                     .iter()
                     .any(|p| &p.workload == *workload && p.trial.is_some())
             {
-                said.insert(
-                    (*workload).clone(),
-                    "it waits until the draft version its trial ran is taken off".to_owned(),
-                );
+                said.insert((*workload).clone(), TRIAL_WAITS.to_owned());
                 continue;
             }
             // A placed task whose file became an agent comes off as a task

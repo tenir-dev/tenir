@@ -3059,6 +3059,15 @@ where
                             &mut said,
                         )
                         .await?;
+                        // An accepted agent held behind its trial's draft
+                        // version names the closed change that keeps it.
+                        for (w, why) in said.iter_mut() {
+                            if why == materialise::TRIAL_WAITS
+                                && let Some(words) = self.end_closed_words(w)
+                            {
+                                *why = words;
+                            }
+                        }
                         self.name_pull_waits(&record, &platform, &mut said).await;
                         // A placed agent is placed once the door serves
                         // it: until then the keeper is not idle.
