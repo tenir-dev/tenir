@@ -2242,3 +2242,340 @@ async fn a_failed_job_runs_again_when_ops_answer_retry() {
     let mismatches = tenir_packs::render::check(&record, &packs, &ArgoCd);
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
+
+/// The pause step's checks fail while the flag holds: the runs in flight
+/// did not end in its time. Every other step passes.
+#[derive(Clone, Default)]
+struct PauseFails(Arc<std::sync::atomic::AtomicBool>);
+
+impl PauseFails {
+    fn failing() -> Self {
+        let fails = Self::default();
+        fails.set(true);
+        fails
+    }
+
+    fn set(&self, fails: bool) {
+        self.0.store(fails, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Checker for PauseFails {
+    async fn check(&self, _: &Name, _: &Component, _: &Pack, step: &Step) -> Vec<CheckRecord> {
+        let fails = step.id.as_str() == "pause" && self.0.load(std::sync::atomic::Ordering::SeqCst);
+        vec![CheckRecord {
+            name: format!("{}-checks", step.id),
+            result: if fails {
+                CheckResult::Failed
+            } else {
+                CheckResult::Passed
+            },
+            at: now(),
+            evidence: if fails {
+                "a run of growth/notes did not end within the step's time".into()
+            } else {
+                "ready".into()
+            },
+        }]
+    }
+}
+
+type Pausing = Keeper<LocalHost, GitDir, Applies, PauseFails>;
+
+/// A keeper of this release, with its gate, on `files`, whose pause step
+/// fails while `fails` says so.
+fn pausing_keeper(dir: &TempDir, files: Files, fails: &PauseFails) -> Pausing {
+    let packs = Index::builtin().unwrap();
+    let host = LocalHost::create(
+        dir.path(),
+        &files,
+        "tenir[bot]",
+        identity(),
+        gate(packs.clone()),
+    )
+    .unwrap();
+    // Every image the workload's proof runs is a wrapped one.
+    keeper_with(host, packs, "wrap-", fails.clone(), Applies::default())
+}
+
+/// The record on `keeper`'s main.
+async fn head_of<C>(keeper: &Keeper<LocalHost, GitDir, Applies, C>) -> Snapshot {
+    let head = keeper.host.head().await.unwrap();
+    let (record, errors) = Snapshot::from_git(keeper.host.repository(), &head.0).unwrap();
+    assert!(errors.is_empty(), "{errors:#?}");
+    record
+}
+
+/// Ticks, ops approving what waits for them, until `until` says so of a
+/// status. The titles opened, and the last status.
+async fn ticks_until(keeper: &Pausing, until: impl Fn(&Status) -> bool) -> (Vec<String>, Status) {
+    let mut opened = Vec::new();
+    for _ in 0..80 {
+        let status = keeper.tick().await;
+        match &status {
+            Status::Opened { title, .. } => opened.push(title.clone()),
+            Status::Failed { error, .. } => panic!("after {opened:#?}: {error}"),
+            Status::Waiting {
+                change,
+                title,
+                gate,
+            } => {
+                assert!(
+                    format!("{gate:?}").contains("approval from ops"),
+                    "{title}: {gate:?}"
+                );
+                let open = keeper.host.all_open_changes().await.unwrap();
+                let found = open
+                    .iter()
+                    .find(|c| c.change.number == *change)
+                    .expect("the change waiting");
+                keeper.host.approve(&found.change, "avery").unwrap();
+            }
+            _ => {}
+        }
+        if until(&status) {
+            return (opened, status);
+        }
+    }
+    panic!("not yet: {opened:#?}");
+}
+
+/// The upgrade's changelog entry of `component`.
+fn upgrade_entry<'r>(
+    record: &'r Snapshot,
+    component: &str,
+) -> (
+    &'r tenir_record::Id,
+    &'r tenir_record::changelog::ChangelogEntry,
+) {
+    record
+        .changelog
+        .iter()
+        .find(|((_, id), _)| id.as_str().starts_with(&format!("upgrade-{component}-")))
+        .map(|((_, id), entry)| (id, entry))
+        .expect("the upgrade's entry")
+}
+
+/// After a failed pause: the upgrade's entry stays open, its last pause
+/// failed, and its marker stays at the pause, which the undo lifted. One
+/// decision asks ops, with `retry` and `leave` and no other answer. Gives
+/// that decision.
+fn failed_pause_stays_open(record: &Snapshot, component: &str) -> tenir_record::decision::Decision {
+    let lab = Name::new("lab").unwrap();
+    let (_, entry) = upgrade_entry(record, component);
+    assert_eq!(entry.outcome, None, "the entry stays open");
+    let pause = entry
+        .steps
+        .iter()
+        .rev()
+        .find(|s| s.id.as_str() == "pause")
+        .expect("the pause step");
+    assert_eq!(pause.result, Some(StepResult::Failed));
+    let change = record.platforms[&lab]
+        .component(component)
+        .unwrap()
+        .change
+        .clone()
+        .expect("the upgrade stays under way");
+    assert_eq!(change.step.as_str(), "pause");
+    assert!(!change.paused, "the undo lifts the pause");
+    assert!(!record.platforms[&lab].paused(), "the schedules go on");
+    assert!(
+        cronjob(record).contains("suspend: false"),
+        "the schedule runs again"
+    );
+    let open: Vec<_> = record
+        .decisions
+        .values()
+        .filter(|d| d.is_open() && d.cause.starts_with(&format!("check/{component}/")))
+        .collect();
+    assert_eq!(open.len(), 1, "{open:#?}");
+    let decision = open[0].clone();
+    assert!(decision.cause.ends_with("/pause"), "{}", decision.cause);
+    let ids: Vec<&str> = decision.options.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(ids, ["retry", "leave"], "no answer that leads nowhere");
+    assert!(
+        decision.question.contains(&format!(
+            "This pull request lifts that pause, so the schedules go on while ops decide, and {component}'s upgrade stays at its pause step."
+        )),
+        "{}",
+        decision.question
+    );
+    decision
+}
+
+/// Agent Substrate's pause fails for a reason of its own: a run that did
+/// not end within the step's time. Its undo lifts the pause, and the
+/// upgrade stays open at its pause step while ops decide. `retry` pauses
+/// again, in a pull request the gate passes, and the upgrade goes on from
+/// there; the schedules resume at its end.
+#[tokio::test]
+async fn after_agent_substrate_s_pause_failed_retry_pauses_again_and_the_upgrade_goes_on() {
+    let lab = Name::new("lab").unwrap();
+    let dir = TempDir::new().unwrap();
+    let fails = PauseFails::failing();
+    let keeper = pausing_keeper(&dir, built_by_the_previous_release(), &fails);
+    let (opened, _) = ticks_until(&keeper, |s| matches!(s, Status::HeldBack { .. })).await;
+    assert!(
+        opened
+            .iter()
+            .any(|t| t.ends_with("the pause step failed its checks")),
+        "{opened:#?}"
+    );
+    let record = head_of(&keeper).await;
+    let decision = failed_pause_stays_open(&record, "agent-substrate");
+    let (retry, leave) = (&decision.options[0], &decision.options[1]);
+    assert_eq!(
+        retry.summary,
+        "Pause the schedules and wait for the runs again."
+    );
+    for words in [
+        "What the certificates and node-agent steps moved stays at v1.0.1, as their Jobs left it, and every other part of agent-substrate stays at v1.0.0",
+        "no answer takes them back. The platform's check reads agent-substrate as it is.",
+        "Tenir does not plan the move to v1.0.1 again",
+    ] {
+        assert!(leave.cost.contains(words), "{words:?} in {}", leave.cost);
+    }
+    for _ in 0..3 {
+        match keeper.tick().await {
+            Status::HeldBack { component } => assert_eq!(component, "agent-substrate"),
+            other => panic!("nothing moves while ops decide: {other:?}"),
+        }
+    }
+    answer_open(&keeper.host, &record, "pause", "retry");
+    fails.set(false);
+    let (opened, _) = ticks_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the worker-pools step")),
+    )
+    .await;
+    assert_eq!(
+        opened,
+        [
+            "Move agent-substrate v1.0.1: the pause step, try 2",
+            "Move agent-substrate v1.0.1: the worker-pools step"
+        ]
+    );
+    assert!(
+        head_of(&keeper).await.platforms[&lab].paused(),
+        "the try pauses the schedules again"
+    );
+    ticks_until(&keeper, |s| matches!(s, Status::Idle { .. })).await;
+    let record = head_of(&keeper).await;
+    let substrate = record.platforms[&lab].component("agent-substrate").unwrap();
+    assert_eq!(substrate.version, NEXT);
+    assert!(substrate.change.is_none());
+    assert!(!record.platforms[&lab].paused(), "they resume at its end");
+    let (_, entry) = upgrade_entry(&record, "agent-substrate");
+    assert_eq!(entry.outcome, Some(Outcome::Done));
+    let pauses: Vec<Option<StepResult>> = entry
+        .steps
+        .iter()
+        .filter(|s| s.id.as_str() == "pause")
+        .map(|s| s.result)
+        .collect();
+    assert_eq!(pauses, [Some(StepResult::Failed), Some(StepResult::Passed)]);
+}
+
+/// `leave` after Agent Substrate's failed pause ends the upgrade there, as
+/// `leave` ends a paused settings change: the cluster's tree goes back to
+/// the commit where the upgrade began, the marker goes, the schedules run,
+/// and the entry ends failed, since the steps before the pause undo by
+/// restoring. The keeper does not try the move again.
+#[tokio::test]
+async fn after_agent_substrate_s_pause_failed_leave_ends_the_upgrade_there() {
+    let lab = Name::new("lab").unwrap();
+    let dir = TempDir::new().unwrap();
+    let fails = PauseFails::failing();
+    let files = built_by_the_previous_release();
+    let keeper = pausing_keeper(&dir, files.clone(), &fails);
+    ticks_until(&keeper, |s| matches!(s, Status::HeldBack { .. })).await;
+    let record = head_of(&keeper).await;
+    failed_pause_stays_open(&record, "agent-substrate");
+    answer_open(&keeper.host, &record, "pause", "leave");
+    let (opened, _) = ticks_until(&keeper, |s| matches!(s, Status::Idle { .. })).await;
+    assert_eq!(
+        opened,
+        ["Move agent-substrate v1.0.1: left at the pause step"]
+    );
+    let record = head_of(&keeper).await;
+    let substrate = record.platforms[&lab].component("agent-substrate").unwrap();
+    assert_eq!(substrate.version, AT, "it stays at its version");
+    assert!(substrate.change.is_none(), "the marker goes");
+    assert!(!record.platforms[&lab].paused());
+    for (path, bytes) in &files {
+        if path.starts_with("platform/lab/") {
+            assert_eq!(
+                record.files.get(path),
+                bytes.as_ref(),
+                "{path} is back as it was committed"
+            );
+        }
+    }
+    let (_, entry) = upgrade_entry(&record, "agent-substrate");
+    assert_eq!(entry.outcome, Some(Outcome::Failed));
+    assert!(
+        !record.decisions.values().any(|d| d.is_open()),
+        "no decision is open"
+    );
+    let decisions = record.decisions.len();
+    for _ in 0..4 {
+        match keeper.tick().await {
+            Status::Idle { .. } => {}
+            other => panic!("the keeper stops: {other:?}"),
+        }
+    }
+    assert!(keeper.host.all_open_changes().await.unwrap().is_empty());
+    assert_eq!(head_of(&keeper).await.decisions.len(), decisions);
+}
+
+/// AX's pause is its upgrade's first step, so its revert takes back all
+/// the upgrade did: `leave` there is the undo of the whole change, and the
+/// decision says so and offers no other. The tree goes back as it was
+/// committed, AX stays at its version with its schedule running, and the
+/// entry ends undone. The keeper does not try the move again.
+#[tokio::test]
+async fn after_ax_s_pause_failed_leave_takes_the_whole_upgrade_back() {
+    let lab = Name::new("lab").unwrap();
+    let dir = TempDir::new().unwrap();
+    let fails = PauseFails::failing();
+    let keeper = pausing_keeper(&dir, base(), &fails);
+    ticks_until(&keeper, |s| matches!(s, Status::HeldBack { .. })).await;
+    let record = head_of(&keeper).await;
+    let decision = failed_pause_stays_open(&record, "ax");
+    let leave = &decision.options[1];
+    assert_eq!(leave.summary, "End ax's upgrade here.");
+    for words in [
+        "the upgrade is taken back whole",
+        "Nothing of the upgrade has changed the cluster yet, so nothing of it stays: ax stays at 0123456789ab, as it was before the upgrade.",
+    ] {
+        assert!(leave.cost.contains(words), "{words:?} in {}", leave.cost);
+    }
+    answer_open(&keeper.host, &record, "pause", "leave");
+    let (opened, _) = ticks_until(&keeper, |s| matches!(s, Status::Idle { .. })).await;
+    assert_eq!(opened.len(), 1, "{opened:#?}");
+    assert!(opened[0].ends_with("left at the pause step"), "{opened:#?}");
+    let record = head_of(&keeper).await;
+    let ax = record.platforms[&lab].component("ax").unwrap();
+    assert_eq!(ax.version, OLD_AX);
+    assert!(ax.change.is_none());
+    assert!(cronjob(&record).contains("suspend: false"));
+    for (path, bytes) in base() {
+        if path.starts_with("platform/lab/") {
+            assert_eq!(
+                record.files.get(&path),
+                bytes.as_ref(),
+                "{path} is back as it was committed"
+            );
+        }
+    }
+    let (_, entry) = upgrade_entry(&record, "ax");
+    assert_eq!(entry.outcome, Some(Outcome::Undone));
+    for _ in 0..4 {
+        match keeper.tick().await {
+            Status::Idle { .. } => {}
+            other => panic!("the keeper stops: {other:?}"),
+        }
+    }
+    assert!(keeper.host.all_open_changes().await.unwrap().is_empty());
+}

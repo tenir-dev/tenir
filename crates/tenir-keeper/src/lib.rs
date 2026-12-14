@@ -1317,11 +1317,20 @@ where
         busy: bool,
     ) -> Result<Option<Status>, Error> {
         let prefix = format!("{}repair/", self.branch_prefix);
+        let platform_path = RecordPath::Platform {
+            cluster: self.cluster.clone(),
+        };
         for open in self.open_now().await? {
             if !open.change.branch.starts_with(&prefix) || !self.own(record, &open) {
                 continue;
             }
-            if self.close_moved_hold(record, &open).await? {
+            // A repair that writes `platform.yaml`, as one that reverts
+            // does, was asked at the tick's start: it is asked once a tick.
+            let asked = open
+                .paths
+                .iter()
+                .any(|p| tenir_githost::is_under(p, &platform_path));
+            if !asked && self.close_moved_hold(record, &open).await? {
                 continue;
             }
             if let MergeHold::Held { status, .. } = self.held_merge(record, &open).await? {
@@ -2691,8 +2700,9 @@ where
         // the same hold. Each of Tenir's open pull requests on the platform
         // is asked before anything of this tick can merge one, so no later
         // merge of the tick asks again: a step opened again, a settings
-        // change, a way out beside a held pull request. A repair's pull
-        // request, which need not touch `platform.yaml`, asks in `repair`.
+        // change, a way out beside a held pull request, a repair that
+        // writes `platform.yaml`. A repair's pull request that does not
+        // touch it asks in `repair`.
         //
         // One window is left: a person's merge between this read and a merge
         // later in this tick. The host's merge names the pull request's head,
@@ -3767,11 +3777,11 @@ where
                         ),
                         under_way: Some((
                             change.clone(),
-                            Some(format!(
+                            format!(
                                 "the {} step of {}'s settings change",
                                 plan::PAUSE_STEP,
                                 component.name
-                            )),
+                            ),
                         )),
                         paused: true,
                         merge: Merge::Restarts,
@@ -3790,10 +3800,8 @@ where
                 && opens_a_roll(&steps, at + 1)
                 && branch == self.step_branch(&change.entry, following.id.as_str())
             {
-                // The step before it fails, the one the change is at, unless
-                // its failure would leave the schedules paused for good.
-                let fails = (!fails_paused(change, steps[at], &steps))
-                    .then(|| format!("the {} step of {}", change.step, component.name));
+                // The step before it fails, the one the change is at.
+                let fails = format!("the {} step of {}", change.step, component.name);
                 return Some(Restarts {
                     step: format!("The {} step of {}", following.id, component.name),
                     under_way: Some((change.clone(), fails)),
@@ -3938,8 +3946,7 @@ where
         let under_way = change.is_some();
         let overdue = match &change {
             None => Overdue::Told,
-            Some((_, Some(fails))) => Overdue::Fails(fails),
-            Some((_, None)) => Overdue::Waits,
+            Some((_, fails)) => Overdue::Fails(fails),
         };
         let Some(held) = self
             .drivers_wait(record, platform, &step, &extra, overdue)
@@ -3955,8 +3962,7 @@ where
         };
         // Inside a change under way, an overdue wait fails the step: its
         // pull request is closed, as one the record no longer leads to, so
-        // that the step fails at the next tick and its branch is free. Not
-        // where that failure would leave the schedules paused for good.
+        // that the step fails at the next tick and its branch is free.
         if matches!(overdue, Overdue::Fails(_)) && late {
             let body = format!(
                 "{}: {}, and a team's session driver has not led for over {}m inside a change under way. {why}\n\nNobody declined it, so the record holds no decline.",
@@ -3985,7 +3991,6 @@ where
                     "This change is under way. The pull request stays open, and keeps its approval, while the wait lasts: Tenir merges it once every team's driver leads. If they do not lead within {}m, Tenir closes it, {fails} fails, and the decision for a failed step asks ops what to do.",
                     self.drivers_within.as_secs() / 60
                 ),
-                Overdue::Waits => "This upgrade is under way with every task's schedule paused. The pull request stays open, and keeps its approval, whatever time passes: Tenir merges it once every team's driver has led for a minute, and no answer of ops' ends the wait.".to_owned(),
                 Overdue::Told => "The pull request stays open, and keeps its approval: Tenir merges it once every team's driver leads.".to_owned(),
             };
             // Inside a change only a person's merge moves main.
@@ -4136,14 +4141,9 @@ where
                 ));
             }
         } else {
-            // Before a change starts, and inside an upgrade whose failed
-            // step would leave the schedules paused for good, the wait has
-            // no end of its own: past its time, ops are told once.
-            let words = if matches!(overdue, Overdue::Waits) {
-                DRIVERS_NO_END
-            } else {
-                DRIVERS_BEFORE
-            };
+            // Before a change starts the wait has no end of its own: past
+            // its time, ops are told once.
+            let words = DRIVERS_BEFORE;
             if down.late {
                 let told = self
                     .drivers_overdue(record, step, &down.names, down.since, &down.said, words)
@@ -5009,12 +5009,21 @@ where
     /// upgrade `change`, at its pause step, in words: since the merge of its pause pull request, or the
     /// pause step's start when the host knows of no merge.
     async fn paused_words(&self, record: &Snapshot, change: &InChange) -> String {
-        let started = record
+        // An upgrade's pause that failed and was tried again paused the
+        // schedules anew at its last try: its undo had lifted them.
+        let entry = record
             .changelog
-            .get(&(self.cluster.clone(), change.entry.clone()))
-            .and_then(|e| e.steps.iter().find(|s| s.id.as_str() == plan::PAUSE_STEP))
+            .get(&(self.cluster.clone(), change.entry.clone()));
+        let started = entry
+            .and_then(|e| {
+                e.steps
+                    .iter()
+                    .rev()
+                    .find(|s| s.id.as_str() == plan::PAUSE_STEP)
+            })
             .map(|s| s.started_at);
-        let branch = self.step_branch(&change.entry, plan::PAUSE_STEP);
+        let tries = entry.map_or(1, |e| execute::tries(e, plan::PAUSE_STEP));
+        let branch = self.try_branch(&change.entry, plan::PAUSE_STEP, tries);
         let since = match branch::branch(&self.host, &branch).await {
             Ok(Branch::Merged(ChangeStatus {
                 change: pull,
@@ -5443,6 +5452,128 @@ where
         .map(Some)
     }
 
+    /// An upgrade whose pause failed (`lifts_pause`), and ops answered
+    /// `leave`: the upgrade ends at its pause step, as a paused settings
+    /// change ends after `leave`. The pause was lifted when the step
+    /// failed. This release renders only its own versions, so the
+    /// component cannot be rendered at the version it stays at with a
+    /// marker of its own: the cluster's tree goes back to the commit where
+    /// the upgrade began, as it was committed there, which takes out the
+    /// marker and the files of the steps before the pause. What those steps
+    /// did in the cluster stays: they undo by restoring, which Tenir does
+    /// not do by itself. The entry ends undone when no step came before
+    /// the pause, and failed otherwise. `None` when that is not the case.
+    async fn end_left_upgrade(
+        &self,
+        record: &Snapshot,
+        component: &Component,
+        change: &InChange,
+        tries: usize,
+    ) -> Result<Option<Status>, Error> {
+        if change.phase != Phase::Upgrade || plan::is_settings(change.entry.as_str()) {
+            return Ok(None);
+        }
+        let Some(pack) = self.packs.get(component.pack.as_str()) else {
+            return Ok(None);
+        };
+        let steps = execute::phase_steps(pack, change.phase, &component.version);
+        let Some(index) = steps.iter().position(|s| s.id == change.step) else {
+            return Ok(None);
+        };
+        if !lifts_pause(change, steps[index], &steps) {
+            return Ok(None);
+        }
+        let Some(from) = &change.from else {
+            return Ok(None);
+        };
+        let id = &change.entry;
+        let step = change.step.as_str();
+        let Some(mut entry) = record
+            .changelog
+            .get(&(self.cluster.clone(), id.clone()))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let failed = entry
+            .steps
+            .iter()
+            .rev()
+            .find(|s| s.id.as_str() == step)
+            .is_some_and(|s| s.result == Some(StepResult::Failed));
+        let asked = execute::failed_decision_id(id, step, tries);
+        let left = record.decisions.iter().any(|(d, decision)| {
+            d.as_str() == asked
+                && decision
+                    .answer
+                    .as_ref()
+                    .is_some_and(|a| a.option.as_str() == "leave")
+        });
+        if !(failed && left) {
+            return Ok(None);
+        }
+        let before: Vec<&str> = steps[..index].iter().map(|s| s.id.as_str()).collect();
+        let name = &component.name;
+        let target = change.target.as_deref().unwrap_or_default();
+        let (outcome, stays) = if before.is_empty() {
+            (
+                Outcome::Undone,
+                format!(
+                    "No step before it had changed the cluster, so the upgrade is taken back whole: {name} stays at {}.",
+                    component.version
+                ),
+            )
+        } else {
+            (
+                Outcome::Failed,
+                format!(
+                    "What the {} step{} moved stays at {target}, as {} left it, and every other part of {name} stays at {}: Tenir restores nothing by itself, and the platform's check reads {name} as it is.",
+                    words_list(&before),
+                    if before.len() == 1 { "" } else { "s" },
+                    if before.len() == 1 {
+                        "its Job"
+                    } else {
+                        "their Jobs"
+                    },
+                    component.version
+                ),
+            )
+        };
+        changelog::close(&mut entry, outcome);
+        let (to, _) = self.source.record(&Revision(from.clone())).await?;
+        let mut platform = record
+            .platforms
+            .get(&self.cluster)
+            .cloned()
+            .ok_or_else(|| Error::Change(format!("{} has no platform", self.cluster)))?;
+        if let Some(slot) = platform.components.iter_mut().find(|c| c.name == *name) {
+            slot.change = None;
+        }
+        let t = Transition {
+            platform,
+            entry: (id.clone(), entry.clone()),
+            closes: None,
+            decision: None,
+            branch: format!(
+                "{}{id}-leave-{step}{}",
+                self.branch_prefix,
+                execute::try_suffix(tries)
+            ),
+            title: format!("{}: left at the {step} step", entry.summary),
+            body: format!(
+                "Ops answered leave to the failed {step} step, whose undo had already lifted the pause, so every task's schedule goes on. {name}'s upgrade ends here: the cluster's tree goes back to {from}, where the upgrade began, as it was committed there. {stays} Tenir does not plan the move to {target} again; a later release that pins another version plans a new move."
+            ),
+        };
+        let files = execute::reverted_files(record, &self.cluster, &to, &t);
+        let built = tenir_githost::NewChange {
+            branch: t.branch.clone(),
+            title: t.title.clone(),
+            body: t.body.clone(),
+            files,
+        };
+        self.open_built(record, t, built).await.map(Some)
+    }
+
     /// The branch of a change's step: the changelog entry's name with the
     /// step's.
     fn step_branch(&self, entry: &Id, step: &str) -> String {
@@ -5672,10 +5803,17 @@ where
             format!(
                 "Argo CD has deleted the {step} step's Jobs. This pull request brings them back as they were, so that they run anew, and the step's checks run again."
             )
+        } else if pack_step.action == Some(Action::PauseRuns) {
+            format!(
+                "Ops answered retry to the failed {step} step, whose undo lifted the pause. This pull request pauses every task's schedule again: the keeper waits for the runs in flight to end, and the upgrade goes on from there. The schedules resume at its end."
+            )
         } else {
             format!("Ops answered retry to the failed {step} step: its checks run again.")
         };
         slot.rerun = false;
+        // The step's own effect on the marker comes back with its try: a
+        // pause whose undo lifted it pauses again.
+        upgrade::opening(slot, pack_step.action);
         let n = tries + 1;
         entry.steps.push(changelog::started(
             &PlannedStep {
@@ -5780,6 +5918,12 @@ where
             && let Some(status) = self
                 .lift_left_pause(record, platform, component, &change, tries)
                 .await?
+        {
+            return Ok(status);
+        }
+        if let Some(status) = self
+            .end_left_upgrade(record, component, &change, tries)
+            .await?
         {
             return Ok(status);
         }
@@ -5979,18 +6123,15 @@ where
         // the pause and the roll holds the roll with the schedules paused:
         // the status says so, and since when. Once that wait is overdue,
         // this step fails as a step that cannot go on, with the drivers'
-        // check as its reason: a decision asks ops, who can have the change
-        // undone, and nothing rolls by itself. Where that failure would
-        // leave the schedules paused for good (`fails_paused`), the wait
-        // has no end of its own instead: ops are told once, and the keeper
-        // goes on once the drivers lead.
+        // check as its reason: a decision asks ops, and nothing rolls by
+        // itself. An upgrade's pause that fails so is undone by its revert,
+        // which lifts the pause while ops decide.
         if !failed
             && let Some(following) = steps.get(index + 1)
             && opens_a_roll(&steps, index + 1)
             && let Some(down) = self.drivers_seen(platform).await
         {
-            let waits = fails_paused(&change, step, &steps);
-            if waits || !down.late {
+            if !down.late {
                 let paused = if change.paused {
                     self.paused_words(record, &change).await
                 } else {
@@ -6003,17 +6144,16 @@ where
                         &down,
                         &format!("The {} step of {}", following.id, component.name),
                         &paused,
-                        if waits {
-                            Overdue::Waits
-                        } else {
-                            Overdue::Fails(&fails)
-                        },
+                        Overdue::Fails(&fails),
                     )
                     .await);
             }
             // A step that fails here undoes by restoring, and `retry` runs
-            // it again.
-            let then = if change.paused {
+            // it again, but for an upgrade's pause, whose revert lifts the
+            // pause while ops decide.
+            let then = if lifts_pause(&change, step, &steps) {
+                format!("{DRIVERS_UPGRADE_PAUSE_LIFTS} {DRIVERS_MEND}, which pauses them again")
+            } else if change.paused {
                 format!(
                     "Every task's schedule stays paused while ops decide, and answering leave keeps them paused. {DRIVERS_MEND}"
                 )
@@ -6198,6 +6338,57 @@ where
                 step.id
             );
             format!(" {words}")
+        } else if lifts_pause(&change, step, &steps) {
+            // An upgrade's pause: its revert lifts the pause, and the
+            // upgrade stays open at this step while ops decide (below).
+            let words = self.paused_words(record, &change).await;
+            let name = &component.name;
+            let target = change.target.as_deref().unwrap_or_default();
+            let before: Vec<&str> = steps[..index].iter().map(|s| s.id.as_str()).collect();
+            decision.question = format!(
+                "{} {words} This pull request lifts that pause, so the schedules go on while ops decide, and {name}'s upgrade stays at its {} step.",
+                decision.question, step.id
+            );
+            let (stays, ends) = if before.is_empty() {
+                (
+                    format!(
+                        "Nothing of the upgrade has changed the cluster yet, so nothing of it stays: {name} stays at {}, as it was before the upgrade.",
+                        component.version
+                    ),
+                    "the upgrade is taken back whole",
+                )
+            } else {
+                (
+                    format!(
+                        "What the {} step{} moved stays at {target}, as {} left it, and every other part of {name} stays at {}: those steps undo by restoring, which Tenir does not do by itself, so no answer takes them back. The platform's check reads {name} as it is.",
+                        words_list(&before),
+                        if before.len() == 1 { "" } else { "s" },
+                        if before.len() == 1 {
+                            "its Job"
+                        } else {
+                            "their Jobs"
+                        },
+                        component.version
+                    ),
+                    "the upgrade ends at this step",
+                )
+            };
+            if let [retry, leave] = decision.options.as_mut_slice() {
+                retry.summary = "Pause the schedules and wait for the runs again.".into();
+                retry.cost = "The schedules pause again until the runs in flight end, and the upgrade goes on from this step; they resume at its end.".into();
+                leave.summary = format!("End {name}'s upgrade here.");
+                leave.cost = format!(
+                    "The cluster's tree goes back to the commit where the upgrade began, and {ends}. {stays} Tenir does not plan the move to {target} again; a later release that pins another version plans a new move."
+                );
+            }
+            decision.fallback = format!(
+                "The schedules go on, and {name}'s upgrade stays at its {} step.",
+                step.id
+            );
+            format!(
+                " This pull request lifts the pause, so every task's schedule goes on, and {name}'s upgrade stays at its {} step while ops decide.",
+                step.id
+            )
         } else {
             String::new()
         };
@@ -6232,6 +6423,7 @@ where
             let whole = steps
                 .iter()
                 .all(|s| s.undo == tenir_record::UndoKind::Revert);
+            let mut closes = true;
             match change.phase {
                 Phase::Install => next.components.retain(|c| c.name != component.name),
                 Phase::Upgrade if step.by_current => {
@@ -6280,6 +6472,24 @@ where
                         };
                         return self.open_built(record, t, change).await;
                     }
+                    // Any other upgrade takes back this step alone: its
+                    // revert, and the change stays open at it, with its
+                    // entry, until ops answer. Such a step is an upgrade's
+                    // pause, and its revert lifts the pause, so the
+                    // schedules go on meanwhile. Nothing else of the
+                    // upgrade's marker moves: `retry` pauses again from it
+                    // (`run_again`), and `leave` ends the upgrade there
+                    // (`end_left_upgrade`).
+                    closes = false;
+                    if let Some(c) = next
+                        .components
+                        .iter_mut()
+                        .find(|c| c.name == component.name)
+                        .and_then(|c| c.change.as_mut())
+                        && step.action == Some(Action::PauseRuns)
+                    {
+                        c.paused = false;
+                    }
                 }
                 Phase::Remove => {
                     if let Some(slot) = next
@@ -6291,7 +6501,9 @@ where
                     }
                 }
             }
-            changelog::close(&mut entry, Outcome::Undone);
+            if closes {
+                changelog::close(&mut entry, Outcome::Undone);
+            }
         }
         // A patch was proposed when the step first failed, before main moved.
         if self.catching_up().is_none() {
@@ -6384,10 +6596,10 @@ const DRIVERS_PAUSE_LIFTS: &str = "The pause step's undo lifts the pause, so eve
 /// again.
 const DRIVERS_MEND: &str = "An agent cannot be taken off yet, so the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace, and then answer retry";
 
-/// What ops read of a wait for the drivers inside an upgrade whose step
-/// before the roll, the pause, would leave the schedules paused for good if
-/// it failed (`fails_paused`): the wait has no end of its own.
-const DRIVERS_NO_END: &str = "This upgrade is under way with every task's schedule paused, and it waits until every team's driver leads, whatever time passes: a failed step here would leave the schedules paused with no answer of ops' that resumes them, so nothing fails and no decision opens, and no answer of ops' ends the wait. Nothing else of the platform moves meanwhile, neither a release of Tenir nor a workload's coming-off. An agent cannot be taken off yet, so the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace: the keeper goes on by itself once the driver has led for a minute, and the schedules resume at the upgrade's end.";
+/// What becomes of the schedules when an upgrade's pause step fails for the
+/// drivers: its revert lifts the pause, and the upgrade stays at its pause
+/// step while ops decide.
+const DRIVERS_UPGRADE_PAUSE_LIFTS: &str = "The pause step's undo lifts the pause, so every task's schedule goes on while ops decide, and nothing of the pools has rolled.";
 
 /// What ops read of `retry` in a decision about a step that failed for the
 /// drivers: a driver seen without a leader counts again only once it has
@@ -6401,27 +6613,30 @@ enum Overdue<'a> {
     Told,
     /// Inside a change under way: the step these words name fails.
     Fails(&'a str),
-    /// Inside an upgrade whose failed step would leave the schedules paused
-    /// for good: nothing fails, ops are told once, and nothing else moves.
-    Waits,
 }
 
 /// Whether a failure of `step`, the step that the upgrade `change` is at,
-/// would leave every task's schedule paused with no answer of ops' that
-/// resumes them. Such a step undoes by a revert that does not take the
-/// upgrade back whole: the revert closes the changelog entry and keeps the
-/// upgrade's marker, still paused, so `retry` cannot add a try to the closed
-/// entry and `leave` lifts nothing. So is the pause of Agent Substrate's
-/// upgrade.
-fn fails_paused(change: &InChange, step: &Step, steps: &[&Step]) -> bool {
-    change.paused
-        && change.phase == Phase::Upgrade
+/// lifts the upgrade's pause and leaves the change open at that step: an
+/// upgrade's pause, undone by a revert, in an upgrade that does not go back
+/// whole. A settings change's pause ends otherwise (`pause_failed`).
+fn lifts_pause(change: &InChange, step: &Step, steps: &[&Step]) -> bool {
+    change.phase == Phase::Upgrade
         && !plan::is_settings(change.entry.as_str())
         && !step.by_current
+        && step.action == Some(Action::PauseRuns)
         && step.undo == tenir_record::UndoKind::Revert
         && !steps
             .iter()
             .all(|s| s.undo == tenir_record::UndoKind::Revert)
+}
+
+/// Names in words: "a", "a and b", "a, b and c".
+fn words_list(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 /// Whether the drivers' check is among `checks`, failed.
@@ -6475,10 +6690,8 @@ struct Restarts {
     /// Its step, in words.
     step: String,
     /// The change under way it is a step of, with the step that fails, in
-    /// words, once its wait for the drivers is overdue: none where that
-    /// failure would leave the schedules paused for good, and the wait has
-    /// no end of its own (`fails_paused`).
-    under_way: Option<(InChange, Option<String>)>,
+    /// words, once its wait for the drivers is overdue.
+    under_way: Option<(InChange, String)>,
     /// Whether that change's schedules are paused.
     paused: bool,
     /// What its merge does.
@@ -6525,13 +6738,13 @@ impl Merge {
                 "Merged by hand, it restarts the workers while a team's session driver does not lead, and the sessions of that team lose what they wrote since their last save."
             }
             Self::PausesUpgrade => {
-                "Merged by hand, it pauses every task's schedule while the roll after it is still held: the schedules then stay paused until every team's driver has led for a minute, whatever time passes, and the roll goes on after that."
+                "Merged by hand, it pauses every task's schedule while the roll after it is still held until every team's driver has led for a minute; if a team's driver does not lead within an hour of when Tenir first saw it down, the pause step fails and its undo lifts the pause."
             }
             Self::PausesSettings => {
-                "Merged by hand, it pauses every task's schedule while the pull request that brings the new settings is still held until every team's driver has led for a minute; if they do not lead within an hour, the pause step fails and its undo lifts the pause."
+                "Merged by hand, it pauses every task's schedule while the pull request that brings the new settings is still held until every team's driver has led for a minute; if a team's driver does not lead within an hour of when Tenir first saw it down, the pause step fails and its undo lifts the pause."
             }
             Self::Starts => {
-                "Merged by hand, it starts the change: its steps go on until the one that pauses the schedules for its roll, which waits for every team's driver to lead; if they do not lead within an hour, the step before that one fails, and the decision for a failed step asks ops what to do."
+                "Merged by hand, it starts the change: its steps go on until the one that pauses the schedules for its roll, which waits for every team's driver to lead; if a team's driver does not lead within an hour of when Tenir first saw it down, the step before that one fails, and the decision for a failed step asks ops what to do."
             }
         }
     }
