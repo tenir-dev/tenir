@@ -910,7 +910,13 @@ where
             }
             // A head whose trial refused the image is not tried again: the
             // refusal on its pull request says so, after a restart too.
-            if trying::refused_on(&comments, charter, &status.head) {
+            if trying::refused_on(&comments, charter, &status.head)
+                || self
+                    .trying
+                    .lock()
+                    .ok()
+                    .is_some_and(|t| t.card_was_refused(status.change.number, &status.head))
+            {
                 continue;
             }
             // What is accepted is what was tried: an image the person
@@ -1033,6 +1039,7 @@ where
                 // A card the host refuses holds this declaration alone:
                 // the others in the tick are drafted all the same.
                 let card = card.map(|body| with_main(&body, main_at));
+                let made = card.is_ok();
                 let card = match card {
                     Ok(body) if body.chars().count() > tenir_githost::COMMENT_CHARS_MAX => {
                         Err(format!(
@@ -1055,6 +1062,12 @@ where
                         }
                     }
                     Err(why) => {
+                        // A card made and refused by the host is recorded
+                        // for its head: no new trial starts for it on every
+                        // tick, and a new push tries again.
+                        if made && let Ok(mut trying) = self.trying.lock() {
+                            trying.card_refused(number, &status.head);
+                        }
                         if let Err(e) = self
                             .hold_agent_draft(&status, &workload, &comments, charter, why)
                             .await

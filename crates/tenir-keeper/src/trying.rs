@@ -84,6 +84,11 @@ pub(crate) struct Trying {
     /// Whether main moved in what a card reads, by declaration, the main
     /// the card was made on and main now: read once for each.
     moved: BTreeMap<(u64, String, String), bool>,
+    /// The heads whose card the Git host refused, by declaration.
+    cards_refused: BTreeMap<u64, tenir_githost::Revision>,
+    /// When this keeper first wanted each trial's draft version placed, by
+    /// declaration and entry.
+    wanted_since: BTreeMap<(u64, String), Instant>,
     /// The changes that take a trial's draft version off that a person
     /// closed, by agent, as the last look at the platform found them.
     end_closed: BTreeMap<WorkloadRef, u64>,
@@ -100,6 +105,16 @@ impl Trying {
         self.open.clear();
         self.wants.clear();
         self.tried.clear();
+    }
+
+    /// The Git host refused the card of `head` on `number`.
+    pub fn card_refused(&mut self, number: u64, head: &tenir_githost::Revision) {
+        self.cards_refused.insert(number, head.clone());
+    }
+
+    /// Whether the Git host refused the card of `head` on `number`.
+    pub fn card_was_refused(&self, number: u64, head: &tenir_githost::Revision) -> bool {
+        self.cards_refused.get(&number) == Some(head)
     }
 
     /// Whether main moved in what a card reads, when it was read already.
@@ -130,6 +145,9 @@ impl Trying {
         let open = self.open.clone();
         self.placed_seen
             .retain(|(number, _), _| open.contains(number));
+        self.wanted_since
+            .retain(|(number, _), _| open.contains(number));
+        self.cards_refused.retain(|number, _| open.contains(number));
         self.moved.retain(|(number, _, _), _| open.contains(number));
     }
 }
@@ -459,11 +477,44 @@ where
                     return card(Outcome::NotTried(why));
                 }
                 let branch = try_branch(&self.branch_prefix, workload, &hash);
-                if let Branch::Closed(closed) = self.closed.branch(&self.host, &branch).await? {
+                let state = self.closed.branch(&self.host, &branch).await?;
+                if let Branch::Closed(closed) = &state {
                     return card(Outcome::NotTried(format!(
                         "a person closed #{}, the change that placed its draft version for the trial",
                         closed.change.number
                     )));
+                }
+                // A draft version that is not placed in time is not
+                // tried: its change, if it is open, is closed.
+                let waited = self.trying.lock().ok().is_some_and(|mut t| {
+                    t.wanted_since
+                        .entry(key.clone())
+                        .or_insert_with(Instant::now)
+                        .elapsed()
+                        >= self.trial_read_within
+                });
+                if waited {
+                    let minutes = self.trial_read_within.as_secs() / 60;
+                    let why = match &state {
+                        Branch::Open(found) => {
+                            self.host
+                                .comment(
+                                    &found.change,
+                                    &format!(
+                                        "{}: it did not merge within {minutes} minutes, and the trial of `{workload}` is said on #{number} as not tried.",
+                                        crate::branch::CLOSED_BY_TENIR
+                                    ),
+                                )
+                                .await?;
+                            self.host.close_change(&found.change).await?;
+                            format!(
+                                "#{}, the change that places its draft version for the trial, did not merge within {minutes} minutes, and Tenir closed it",
+                                found.change.number
+                            )
+                        }
+                        _ => format!("its draft version was not placed within {minutes} minutes"),
+                    };
+                    return card(Outcome::NotTried(why));
                 }
                 if let Ok(mut trying) = self.trying.lock() {
                     trying

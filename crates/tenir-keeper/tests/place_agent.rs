@@ -4524,13 +4524,17 @@ async fn a_trial_that_never_ran_the_image_says_not_tried() {
         if refused {
             *tries.refuse_start.lock().unwrap() =
                 Some("jobs.batch is forbidden: denied by the guard".into());
-        } else {
-            keeper.trial_read_within = std::time::Duration::ZERO;
         }
         let helper = keeper
             .host
             .open_change_as(declared_agent("helper"), "alice")
             .unwrap();
+        if !refused {
+            // The time runs out once the draft version is placed, before
+            // its Job starts.
+            tick_until(&keeper, &door, 12, |k| !trial_entries(k).is_empty()).await;
+            keeper.trial_read_within = std::time::Duration::ZERO;
+        }
         tick_until(&keeper, &door, 16, |k| {
             card_of(k, &helper).is_some() && trial_entries(k).is_empty()
         })
@@ -4551,4 +4555,79 @@ async fn a_trial_that_never_ran_the_image_says_not_tried() {
         assert!(line.contains(why), "{refused}: {line}");
         assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
+}
+
+/// A Try change that never merges has a bound: past it, Tenir closes the
+/// change and the card says the image was not tried, and why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_try_change_that_never_merges_is_closed_and_said_as_not_tried() {
+    let record = all_placed();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    // A gate that never passes Tenir's Try change.
+    let host = host_gated(&dir, &record, Gate::Pending);
+    let mut checks = tenir_keeper::checks::platform::PlatformChecks::new(door.clone());
+    checks.attempts = 1;
+    checks.pause = std::time::Duration::ZERO;
+    let source = GitDir(host.repository().to_owned());
+    let mut keeper = Keeper::new(lab(), host, source, packs())
+        .with_trials(tries.clone())
+        .with(tenir_keeper::NoEngine, checks, inputs());
+    keeper.driver_pass = std::time::Duration::ZERO;
+    let helper = keeper
+        .host
+        .open_change_as(declared_agent("helper"), "alice")
+        .unwrap();
+    let mut statuses = Vec::new();
+    for _ in 0..12 {
+        statuses.extend(ticks_for(&keeper, &door, 1).await);
+        if opened_as(&statuses, "Try growth/helper on lab").is_some() {
+            break;
+        }
+    }
+    let try_change = opened_as(&statuses, "Try growth/helper on lab").expect("a Try change");
+    keeper.trial_read_within = std::time::Duration::ZERO;
+    tick_until(&keeper, &door, 6, |k| card_of(k, &helper).is_some()).await;
+    let card = card_of(&keeper, &helper).unwrap();
+    assert!(
+        card.contains(&format!(
+            "not tried: #{try_change}, the change that places its draft version for the trial, did not merge within 0 minutes, and Tenir closed it"
+        )),
+        "{card}"
+    );
+    let closed = keeper
+        .host
+        .change(&tenir_githost::ChangeRef {
+            number: try_change,
+            branch: String::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(closed.state, tenir_githost::State::Closed);
+}
+
+/// A card the Git host refuses is recorded for its head: the trial is not
+/// run again on every tick, and its draft version still comes off.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_the_host_refuses_starts_no_new_trial_on_every_tick() {
+    let record = all_placed();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let helper = keeper
+        .host
+        .open_change_as(declared_agent("helper"), "alice")
+        .unwrap();
+    tick_until(&keeper, &door, 12, |_| {
+        !tries.started.lock().unwrap().is_empty()
+    })
+    .await;
+    keeper.host.refuse_comments(&helper, true);
+    *tries.seen.lock().unwrap() = Some(started_in(1_400));
+    tick_until(&keeper, &door, 8, |k| trial_entries(k).is_empty()).await;
+    ticks_for(&keeper, &door, 6).await;
+    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(trial_entries(&keeper).is_empty());
 }
