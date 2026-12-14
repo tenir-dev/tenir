@@ -5570,6 +5570,52 @@ where
         };
         changelog::close(&mut entry, outcome);
         let (to, _) = self.source.record(&Revision(from.clone())).await?;
+        // The tree goes back whole, so whatever else reached it since the
+        // upgrade began, such as a person's merge while ops decided, goes
+        // back with it: the pull request names those files.
+        let prefix = format!("platform/{}/", self.cluster);
+        // The upgrade's own: the platform file, what renders from it as a
+        // whole, and the component's folder, which its steps render.
+        let own = [
+            format!("{prefix}platform.yaml"),
+            RecordPath::Rebuild {
+                cluster: self.cluster.clone(),
+            }
+            .to_string(),
+            format!("{prefix}system/{name}/"),
+        ];
+        let mut others: Vec<&str> = record
+            .files
+            .iter()
+            .filter(|(path, bytes)| {
+                path.starts_with(&prefix) && to.files.get(*path) != Some(*bytes)
+            })
+            .map(|(path, _)| path.as_str())
+            .chain(
+                to.files
+                    .keys()
+                    .filter(|path| path.starts_with(&prefix) && !record.files.contains_key(*path))
+                    .map(String::as_str),
+            )
+            .filter(|path| {
+                !own.iter()
+                    .any(|o| *path == o || (o.ends_with('/') && path.starts_with(o.as_str())))
+            })
+            .collect();
+        others.sort_unstable();
+        others.dedup();
+        let also = if others.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " It also takes back what changed under `{prefix}` since then and is not this upgrade's own: {}. Make those changes again once it merges, if they are still wanted.",
+                others
+                    .iter()
+                    .map(|p| format!("`{p}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
         let mut platform = record
             .platforms
             .get(&self.cluster)
@@ -5590,7 +5636,7 @@ where
             ),
             title: format!("{}: left at the {step} step", entry.summary),
             body: format!(
-                "Ops answered leave to the failed {step} step, whose undo had already lifted the pause, so every task's schedule goes on. {name}'s upgrade ends here: the cluster's tree goes back to {from}, where the upgrade began, as it was committed there. {stays} Tenir does not plan the move to {target} again; a later release that pins another version plans a new move."
+                "Ops answered leave to the failed {step} step, whose undo had already lifted the pause, so every task's schedule goes on. {name}'s upgrade ends here: the cluster's tree goes back to {from}, where the upgrade began, as it was committed there.{also} {stays} Tenir does not plan the move to {target} again; a later release that pins another version plans a new move."
             ),
         };
         let files = execute::reverted_files(record, &self.cluster, &to, &t);
@@ -6488,7 +6534,7 @@ where
                 retry.cost = "The schedules pause again until the runs in flight end, and the upgrade goes on from this step; they resume at its end.".into();
                 leave.summary = format!("End {name}'s upgrade here.");
                 leave.cost = format!(
-                    "The cluster's tree goes back to the commit where the upgrade began, and {ends}. {stays} Tenir does not plan the move to {target} again; a later release that pins another version plans a new move."
+                    "The cluster's tree goes back to the commit where the upgrade began, with anything else merged under it since, which its pull request names, and {ends}. {stays} Tenir does not plan the move to {target} again; a later release that pins another version plans a new move."
                 );
             }
             decision.fallback = format!(

@@ -2588,3 +2588,161 @@ async fn after_ax_s_pause_failed_leave_takes_the_whole_upgrade_back() {
     }
     assert!(keeper.host.all_open_changes().await.unwrap().is_empty());
 }
+
+/// A person pushes `files` to main, as a merge of their own does.
+fn person_pushes(host: &LocalHost, files: BTreeMap<String, Option<Vec<u8>>>) {
+    let clone = TempDir::new().unwrap();
+    let work = tenir_githost::repo::Workdir::clone(
+        host.repository().to_str().unwrap(),
+        &clone.path().join("work"),
+        Identity {
+            name: "avery".into(),
+            email: "avery@example.test".into(),
+        },
+    )
+    .unwrap();
+    work.checkout("main").unwrap();
+    work.commit(&files, "a person's change").unwrap();
+    work.push("main").unwrap();
+}
+
+/// The body of the pull request the keeper opened last with `title`'s end.
+fn opened_body(dir: &TempDir, ends: &str) -> String {
+    let mut found = None;
+    for entry in std::fs::read_dir(dir.path().join("pulls")).unwrap() {
+        let pull: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap();
+        let number = pull["number"].as_u64().unwrap_or(0);
+        if pull["title"].as_str().is_some_and(|t| t.ends_with(ends))
+            && found.as_ref().is_none_or(|(n, _)| number > *n)
+        {
+            found = Some((number, pull["body"].as_str().unwrap().to_owned()));
+        }
+    }
+    found.expect("the pull request").1
+}
+
+/// A pause tried again that fails again has a decision of its own, and
+/// `leave` to that one ends the upgrade there, with both tries of the pause
+/// failed in the entry.
+#[tokio::test]
+async fn after_agent_substrate_s_pause_failed_twice_leave_ends_the_upgrade_there() {
+    let lab = Name::new("lab").unwrap();
+    let dir = TempDir::new().unwrap();
+    let fails = PauseFails::failing();
+    let keeper = pausing_keeper(&dir, built_by_the_previous_release(), &fails);
+    ticks_until(&keeper, |s| matches!(s, Status::HeldBack { .. })).await;
+    let record = head_of(&keeper).await;
+    let first = answer_open(&keeper.host, &record, "pause", "retry");
+    let (opened, _) = ticks_until(&keeper, |s| matches!(s, Status::HeldBack { .. })).await;
+    assert_eq!(
+        opened,
+        [
+            "Move agent-substrate v1.0.1: the pause step, try 2",
+            "Move agent-substrate v1.0.1: the pause step failed its checks"
+        ]
+    );
+    let record = head_of(&keeper).await;
+    failed_pause_stays_open(&record, "agent-substrate");
+    let second = answer_open(&keeper.host, &record, "pause", "leave");
+    assert_eq!(second, format!("{first}-2"), "a decision for each try");
+    let (opened, _) = ticks_until(&keeper, |s| matches!(s, Status::Idle { .. })).await;
+    assert_eq!(
+        opened,
+        ["Move agent-substrate v1.0.1: left at the pause step"]
+    );
+    let record = head_of(&keeper).await;
+    let substrate = record.platforms[&lab].component("agent-substrate").unwrap();
+    assert_eq!(substrate.version, AT);
+    assert!(substrate.change.is_none());
+    assert!(!record.platforms[&lab].paused());
+    let (_, entry) = upgrade_entry(&record, "agent-substrate");
+    assert_eq!(entry.outcome, Some(Outcome::Failed));
+    let pauses: Vec<Option<StepResult>> = entry
+        .steps
+        .iter()
+        .filter(|s| s.id.as_str() == "pause")
+        .map(|s| s.result)
+        .collect();
+    assert_eq!(pauses, [Some(StepResult::Failed), Some(StepResult::Failed)]);
+    for _ in 0..3 {
+        match keeper.tick().await {
+            Status::Idle { .. } => {}
+            other => panic!("the keeper stops: {other:?}"),
+        }
+    }
+}
+
+/// AX's pause that failed and is tried again: the try pauses the
+/// schedules again, and AX's upgrade goes on from there to its end.
+#[tokio::test]
+async fn after_ax_s_pause_failed_retry_pauses_again_and_ax_moves() {
+    let lab = Name::new("lab").unwrap();
+    let dir = TempDir::new().unwrap();
+    let fails = PauseFails::failing();
+    let keeper = pausing_keeper(&dir, base(), &fails);
+    ticks_until(&keeper, |s| matches!(s, Status::HeldBack { .. })).await;
+    let record = head_of(&keeper).await;
+    failed_pause_stays_open(&record, "ax");
+    answer_open(&keeper.host, &record, "pause", "retry");
+    fails.set(false);
+    let (opened, _) = ticks_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the backup-database step")),
+    )
+    .await;
+    assert!(opened[0].ends_with("the pause step, try 2"), "{opened:#?}");
+    assert!(head_of(&keeper).await.platforms[&lab].paused());
+    ticks_until(&keeper, |s| matches!(s, Status::Idle { .. })).await;
+    let record = head_of(&keeper).await;
+    let ax = record.platforms[&lab].component("ax").unwrap();
+    assert_eq!(ax.version, NEW_AX);
+    assert!(ax.change.is_none());
+    assert!(cronjob(&record).contains("suspend: false"));
+    let (_, entry) = upgrade_entry(&record, "ax");
+    assert_eq!(entry.outcome, Some(Outcome::Done));
+    let pauses: Vec<Option<StepResult>> = entry
+        .steps
+        .iter()
+        .filter(|s| s.id.as_str() == "pause")
+        .map(|s| s.result)
+        .collect();
+    assert_eq!(pauses, [Some(StepResult::Failed), Some(StepResult::Passed)]);
+}
+
+/// `leave` brings the platform's folder back whole to where the upgrade
+/// began, so a person's merge under it while ops decided goes back with
+/// it: the pull request names that file.
+#[tokio::test]
+async fn a_leave_names_what_a_person_merged_under_the_platform_while_ops_decided() {
+    const OTHER: &str = "platform/lab/system/ax/server.yaml";
+    let dir = TempDir::new().unwrap();
+    let fails = PauseFails::failing();
+    let files = built_by_the_previous_release();
+    let keeper = pausing_keeper(&dir, files.clone(), &fails);
+    ticks_until(&keeper, |s| matches!(s, Status::HeldBack { .. })).await;
+    let before = files[OTHER].clone().unwrap();
+    person_pushes(
+        &keeper.host,
+        BTreeMap::from([(
+            OTHER.to_owned(),
+            Some([before.clone(), b"# a person's note\n".to_vec()].concat()),
+        )]),
+    );
+    let record = head_of(&keeper).await;
+    answer_open(&keeper.host, &record, "pause", "leave");
+    ticks_until(&keeper, |s| matches!(s, Status::Idle { .. })).await;
+    let said = opened_body(&dir, "left at the pause step");
+    assert!(
+        said.contains(&format!(
+            "It also takes back what changed under `platform/lab/` since then and is not this upgrade's own: `{OTHER}`."
+        )),
+        "{said}"
+    );
+    assert!(
+        !said.contains("upgrade-certificates.yaml"),
+        "the upgrade's own files are not named: {said}"
+    );
+    let record = head_of(&keeper).await;
+    assert_eq!(record.files[OTHER], before, "taken back with it");
+}

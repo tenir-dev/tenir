@@ -4284,9 +4284,21 @@ async fn a_driver_lost_after_agent_substrate_s_pause_past_its_time_fails_the_pau
     tick_until(&keeper, |s| matches!(s, Status::HeldBack { .. })).await;
     pause_failed_for_the_drivers(&head(&keeper).await);
     checks.driver_leads("growth");
-    keeper.tick().await;
+    // While ops decide, the keeper reads the drivers: the driver's minute
+    // runs from then, so a retry answered once it has gone by opens at
+    // once.
+    match keeper.tick().await {
+        Status::HeldBack { component } => assert_eq!(component, "agent-substrate"),
+        other => panic!("{other:?}"),
+    }
     keeper.move_drivers_clock(std::time::Duration::from_secs(61));
     answer(&keeper, "pause", "retry").await;
+    match keeper.tick().await {
+        Status::Opened { title, .. } => {
+            assert_eq!(title, "Move agent-substrate v1.0.1: the pause step, try 2");
+        }
+        other => panic!("the driver has led for its minute: {other:?}"),
+    }
     let (opened, _) = tick_until(
         &keeper,
         |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the worker-pools step")),
@@ -4294,10 +4306,7 @@ async fn a_driver_lost_after_agent_substrate_s_pause_past_its_time_fails_the_pau
     .await;
     assert_eq!(
         opened,
-        [
-            "Move agent-substrate v1.0.1: the pause step, try 2",
-            "Move agent-substrate v1.0.1: the worker-pools step"
-        ]
+        ["Move agent-substrate v1.0.1: the worker-pools step"]
     );
     assert!(
         head(&keeper).await.platforms[&lab()].paused(),
