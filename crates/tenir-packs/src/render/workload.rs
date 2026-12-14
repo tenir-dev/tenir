@@ -498,7 +498,7 @@ fn workload_files(
                     "template": {
                         "metadata": { "labels": pod_labels },
                         "spec": {
-                            "serviceAccountName": "tenir-run-driver",
+                            "serviceAccountName": session_driver::RUN_DRIVER_ACCOUNT,
                             "restartPolicy": "Never",
                             "enableServiceLinks": false,
                             "securityContext": {
@@ -747,20 +747,20 @@ fn team_files(
         object(json!({
             "apiVersion": "v1",
             "kind": "ServiceAccount",
-            "metadata": { "name": "tenir-run-driver", "namespace": namespace, "labels": managed },
+            "metadata": { "name": session_driver::RUN_DRIVER_ACCOUNT, "namespace": namespace, "labels": managed },
         })),
         object(json!({
             "apiVersion": "rbac.authorization.k8s.io/v1",
             "kind": "Role",
-            "metadata": { "name": "tenir-run-driver", "namespace": namespace, "labels": managed },
+            "metadata": { "name": session_driver::RUN_DRIVER_ACCOUNT, "namespace": namespace, "labels": managed },
             "rules": [{ "apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["get", "patch"] }],
         })),
         object(json!({
             "apiVersion": "rbac.authorization.k8s.io/v1",
             "kind": "RoleBinding",
-            "metadata": { "name": "tenir-run-driver", "namespace": namespace, "labels": managed },
-            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "tenir-run-driver" },
-            "subjects": [{ "kind": "ServiceAccount", "name": "tenir-run-driver", "namespace": namespace }],
+            "metadata": { "name": session_driver::RUN_DRIVER_ACCOUNT, "namespace": namespace, "labels": managed },
+            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": session_driver::RUN_DRIVER_ACCOUNT },
+            "subjects": [{ "kind": "ServiceAccount", "name": session_driver::RUN_DRIVER_ACCOUNT, "namespace": namespace }],
         })),
         // AX reads the team's credentials, which live here, and no team's
         // but those whose runs namespace gives it this Role.
@@ -794,7 +794,7 @@ fn team_files(
             "subjects": [{ "kind": "ServiceAccount", "name": "tenir-keeper", "namespace": on.keeper_namespace }],
         })),
     ];
-    let reader = format!("tenir-run-driver-{team}");
+    let reader = format!("{}-{team}", session_driver::RUN_DRIVER_ACCOUNT);
     let workers = vec![
         object(json!({
             "apiVersion": "rbac.authorization.k8s.io/v1",
@@ -810,7 +810,7 @@ fn team_files(
             "kind": "RoleBinding",
             "metadata": { "name": reader, "namespace": on.pool_namespace, "labels": managed },
             "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": reader },
-            "subjects": [{ "kind": "ServiceAccount", "name": "tenir-run-driver", "namespace": namespace }],
+            "subjects": [{ "kind": "ServiceAccount", "name": session_driver::RUN_DRIVER_ACCOUNT, "namespace": namespace }],
         })),
     ];
     Ok(vec![
