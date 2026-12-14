@@ -401,8 +401,12 @@ where
                         .entry(key.clone())
                         .or_insert_with(Instant::now);
                 }
+                // Its Job never started: the image did not run.
                 if overdue() {
-                    return card(Outcome::Failed(overdue_words));
+                    return card(Outcome::NotTried(format!(
+                        "its draft version was placed, and the door did not serve it, or the trial's Job did not start, within {} minutes, so Tenir took it off",
+                        self.trial_read_within.as_secs() / 60
+                    )));
                 }
                 mark_tried();
                 if !self.seen_served(main, workload) {
@@ -439,9 +443,11 @@ where
                         );
                         Ok(Step::Waits)
                     }
-                    Err(e) => card(Outcome::Failed(format!(
-                        "Tenir could not start the trial's Job in {}: {e}",
-                        tenir_record::agent::runs_namespace(&workload.team)
+                    // The cluster refused the Job: the image did not run.
+                    Err(e) => card(Outcome::NotTried(format!(
+                        "the cluster refused the trial's Job in {}: {}",
+                        tenir_record::agent::runs_namespace(&workload.team),
+                        crate::draft::shown_within(&e, 300)
                     ))),
                 }
             }

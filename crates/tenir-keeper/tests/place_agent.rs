@@ -3525,6 +3525,8 @@ struct Tries {
     starts: std::sync::atomic::AtomicUsize,
     /// How many times the keeper asked for the guard.
     guards: std::sync::atomic::AtomicUsize,
+    /// Why the cluster refuses the trial's Job, when it does.
+    refuse_start: std::sync::Mutex<Option<String>>,
 }
 
 impl Trials for Tries {
@@ -3597,6 +3599,9 @@ impl Trials for Tries {
         job: &'a k8s_openapi::api::batch::v1::Job,
         trial: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        if let Some(why) = self.refuse_start.lock().unwrap().clone() {
+            return Box::pin(async move { Err(why) });
+        }
         self.started
             .lock()
             .unwrap()
@@ -4502,5 +4507,48 @@ async fn a_first_placement_holds_an_image_that_is_not_the_card_s() {
                 "{why}"
             );
         }
+    }
+}
+
+/// A trial that never ran the image says so: a Job the cluster refused, and
+/// a trial whose time ran out before its Job started, are "not tried", with
+/// the reason, never "tried once".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trial_that_never_ran_the_image_says_not_tried() {
+    for refused in [true, false] {
+        let record = all_placed();
+        let door = Door::default();
+        let dir = TempDir::new().unwrap();
+        let tries = Arc::new(Tries::default());
+        let mut keeper = trial_keeper(&dir, &record, &door, &tries);
+        if refused {
+            *tries.refuse_start.lock().unwrap() =
+                Some("jobs.batch is forbidden: denied by the guard".into());
+        } else {
+            keeper.trial_read_within = std::time::Duration::ZERO;
+        }
+        let helper = keeper
+            .host
+            .open_change_as(declared_agent("helper"), "alice")
+            .unwrap();
+        tick_until(&keeper, &door, 16, |k| {
+            card_of(k, &helper).is_some() && trial_entries(k).is_empty()
+        })
+        .await;
+        let card = card_of(&keeper, &helper).unwrap();
+        let line = card
+            .lines()
+            .find(|l| l.starts_with("Trial run:"))
+            .unwrap()
+            .to_owned();
+        assert!(line.contains("not tried: "), "{refused}: {line}");
+        assert!(!line.contains("tried once"), "{refused}: {line}");
+        let why = if refused {
+            "the cluster refused the trial's Job in tenir-runs-growth"
+        } else {
+            "the trial's Job did not start, within 0 minutes"
+        };
+        assert!(line.contains(why), "{refused}: {line}");
+        assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }
