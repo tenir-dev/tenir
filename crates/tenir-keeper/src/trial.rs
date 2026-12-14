@@ -226,6 +226,16 @@ pub trait Trials: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async {})
     }
+    /// Deletes the trial Jobs of declaration `number` in `team`'s runs
+    /// namespace, with their pods: for a declaration that is closed or
+    /// accepted, whose trial ends at once.
+    fn end_agent_trial<'a>(
+        &'a self,
+        _team: &'a tenir_record::Name,
+        _number: u64,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
 }
 
 /// Where a declared agent's trial Job is.
@@ -958,13 +968,15 @@ impl Trials for ClusterTrials {
         &'a self,
         declaration: &'a Declaration,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(async move {
-            let namespace = tenir_record::agent::runs_namespace(&declaration.workload.team);
-            for job in self.agent_jobs(declaration).await.unwrap_or_default() {
-                let name = job.metadata.name.unwrap_or_default();
-                let _ = self.writer.delete_job(&namespace, &name).await;
-            }
-        })
+        Box::pin(self.delete_agent_jobs(&declaration.workload.team, declaration.change.number))
+    }
+
+    fn end_agent_trial<'a>(
+        &'a self,
+        team: &'a tenir_record::Name,
+        number: u64,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.delete_agent_jobs(team, number))
     }
 }
 
@@ -1013,12 +1025,27 @@ impl ClusterTrials {
         Ok(())
     }
 
+    /// Deletes the trial Jobs of declaration `number` in `team`'s runs
+    /// namespace.
+    async fn delete_agent_jobs(&self, team: &tenir_record::Name, number: u64) {
+        let namespace = tenir_record::agent::runs_namespace(team);
+        for job in self.jobs_of(team, number).await.unwrap_or_default() {
+            let name = job.metadata.name.unwrap_or_default();
+            let _ = self.writer.delete_job(&namespace, &name).await;
+        }
+    }
+
     /// A declared agent's trial Jobs, in its team's runs namespace.
     async fn agent_jobs(&self, declaration: &Declaration) -> Result<Vec<Job>, String> {
-        let namespace = tenir_record::agent::runs_namespace(&declaration.workload.team);
+        self.jobs_of(&declaration.workload.team, declaration.change.number)
+            .await
+    }
+
+    /// The trial Jobs of declaration `number` in `team`'s runs namespace.
+    async fn jobs_of(&self, team: &tenir_record::Name, number: u64) -> Result<Vec<Job>, String> {
+        let namespace = tenir_record::agent::runs_namespace(team);
         let params = ListParams::default().labels(&format!(
-            "{DECLARATION_LABEL}={},tenir.dev/job=agent-trial",
-            declaration.change.number
+            "{DECLARATION_LABEL}={number},tenir.dev/job=agent-trial"
         ));
         self.reader
             .list_in::<Job>(&namespace, &params)

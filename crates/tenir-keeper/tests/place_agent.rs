@@ -3527,6 +3527,8 @@ struct Tries {
     guards: std::sync::atomic::AtomicUsize,
     /// Why the cluster refuses the trial's Job, when it does.
     refuse_start: std::sync::Mutex<Option<String>>,
+    /// The declarations whose trial Jobs the keeper ended at once.
+    ended: std::sync::Mutex<Vec<u64>>,
 }
 
 impl Trials for Tries {
@@ -3609,6 +3611,15 @@ impl Trials for Tries {
         self.starts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Ok(()) })
+    }
+
+    fn end_agent_trial<'a>(
+        &'a self,
+        _team: &'a Name,
+        number: u64,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        self.ended.lock().unwrap().push(number);
+        Box::pin(async {})
     }
 
     fn agent_trial_guard<'a>(
@@ -4195,6 +4206,12 @@ async fn an_unread_trial_is_ended_in_time_a_closed_declaration_ends_its_trial_an
     .await;
     keeper.host.close(&second).unwrap();
     let statuses = tick_until(&keeper, &door, 6, |k| trial_entries(k).is_empty()).await;
+    // Its Job is deleted by the keeper, not left to its time to live.
+    assert!(
+        tries.ended.lock().unwrap().contains(&second.number),
+        "{:?}",
+        tries.ended.lock().unwrap()
+    );
     assert!(
         statuses.iter().any(|s| matches!(s,
             Status::Opened { title, .. } if title == "End the trial of growth/twice on lab")),

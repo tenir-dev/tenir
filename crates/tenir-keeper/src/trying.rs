@@ -727,6 +727,13 @@ where
                 if kept.contains(&(w.clone(), hash.clone())) && !accepted(w) {
                     continue;
                 }
+                // A declaration that is closed or accepted ends its trial
+                // at once: its Job too, not left to its time to live.
+                if (accepted(w) || !open.contains(&number))
+                    && let Some(trials) = &self.trials
+                {
+                    trials.end_agent_trial(&w.team, number).await;
+                }
                 // A person who closed the change that takes it off holds it
                 // there while the declaration's trial is all it serves.
                 // Once the declaration is closed or accepted, or a later
