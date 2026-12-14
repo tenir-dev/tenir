@@ -3738,6 +3738,7 @@ where
                     step: format!("The repair \"{}\"", found.title),
                     under_way: None,
                     paused: false,
+                    merge: Merge::Restarts,
                 });
         }
         let under_way: Vec<&Component> = platform
@@ -3764,6 +3765,7 @@ where
                             )),
                         )),
                         paused: true,
+                        merge: Merge::Restarts,
                     });
                 }
                 continue;
@@ -3787,6 +3789,11 @@ where
                     step: format!("The {} step of {}", following.id, component.name),
                     under_way: Some((change.clone(), fails)),
                     paused: change.paused,
+                    merge: if following.action == Some(Action::RollPools) {
+                        Merge::Restarts
+                    } else {
+                        Merge::PausesUpgrade
+                    },
                 });
             }
         }
@@ -3808,6 +3815,11 @@ where
                     step: format!("The change of {}'s settings", settings.component.name),
                     under_way: None,
                     paused: false,
+                    merge: if settings.pauses {
+                        Merge::PausesSettings
+                    } else {
+                        Merge::Restarts
+                    },
                 });
             }
         }
@@ -3821,10 +3833,35 @@ where
                     step: planned_words(&planned),
                     under_way: None,
                     paused: false,
+                    merge: self.first_merge(&planned, &first.id),
                 });
             }
         }
         None
+    }
+
+    /// What the merge of `first`, the first step of the planned change
+    /// `planned` that restarts the pool's workers, does: the pool's own
+    /// upgrade restarts them at once; another change's first step only
+    /// starts it, unless it is the one that pauses or rolls.
+    fn first_merge(&self, planned: &Planned, first: &str) -> Merge {
+        if planned.component.pack.as_str() == tenir_packs::index::WORKER_POOL {
+            return Merge::Restarts;
+        }
+        let action = self
+            .packs
+            .get(planned.component.pack.as_str())
+            .and_then(|pack| {
+                execute::phase_steps(pack, planned.phase, &planned.component.version)
+                    .iter()
+                    .find(|s| s.id.as_str() == first)
+                    .and_then(|s| s.action)
+            });
+        match action {
+            Some(Action::RollPools) => Merge::Restarts,
+            Some(Action::PauseRuns) => Merge::PausesUpgrade,
+            _ => Merge::Starts,
+        }
     }
 
     /// The worker pools' files that hold the workers' template and their
@@ -3880,6 +3917,7 @@ where
             step,
             under_way: change,
             paused,
+            merge,
         }) = self.restarts_on_merge(record, platform, found)
         else {
             return Ok(MergeHold::Free);
@@ -3912,8 +3950,9 @@ where
         // where that failure would leave the schedules paused for good.
         if matches!(overdue, Overdue::Fails(_)) && late {
             let body = format!(
-                "{}: it restarts the worker pool's workers, and a team's session driver has not led for over {}m inside a change under way. {why}\n\nNobody declined it, so the record holds no decline.",
+                "{}: {}, and a team's session driver has not led for over {}m inside a change under way. {why}\n\nNobody declined it, so the record holds no decline.",
                 branch::CLOSED_BY_TENIR,
+                merge.does(),
                 self.drivers_within.as_secs() / 60
             );
             self.host.comment(&found.change, &body).await?;
@@ -3940,8 +3979,16 @@ where
                 Overdue::Waits => "This upgrade is under way with every task's schedule paused. The pull request stays open, and keeps its approval, whatever time passes: Tenir merges it once every team's driver has led for a minute, and no answer of ops' ends the wait.".to_owned(),
                 Overdue::Told => "The pull request stays open, and keeps its approval: Tenir merges it once every team's driver leads.".to_owned(),
             };
+            // Inside a change only a person's merge moves main.
+            let moved = if under_way {
+                HELD_MOVED_UNDER_WAY
+            } else {
+                HELD_MOVED
+            };
             let body = format!(
-                "{HELD_MERGE}: it restarts the worker pool's workers, and it must not be merged while a team's session driver does not lead. {key} {why}\n\n{then} {HELD_MOVED} {HELD_BY_HAND}"
+                "{HELD_MERGE}: {}, and it must not be merged while a team's session driver does not lead. {key} {why}\n\n{then} {moved} {HELD_BY_HAND} {}",
+                merge.does(),
+                merge.by_hand()
             );
             self.host.comment(&found.change, &body).await?;
         }
@@ -6303,7 +6350,11 @@ const HELD_MOVED: &str = "It merges only on the main it was made on, and while i
 
 /// What a merge by hand of a pull request held for the drivers does, as
 /// Tenir says it on that pull request. The gate does not read the cluster.
-const HELD_BY_HAND: &str = "A person can still merge it by hand: it keeps its approval and its gate passed, since the gate does not read the cluster. Merged by hand, it restarts the workers while a team's session driver does not lead, and the sessions of that team lose what they wrote since their last save.";
+const HELD_BY_HAND: &str = "A person can still merge it by hand: it keeps its approval and its gate passed, since the gate does not read the cluster.";
+
+/// What becomes of a pull request held inside a change under way when main
+/// moves past it: there only a person's merge moves main.
+const HELD_MOVED_UNDER_WAY: &str = "It merges only on the main it was made on: if a person's merge moves main past it meanwhile, Tenir closes it and opens the step again from main as it is once every team's driver leads, and the approval given to it does not carry over.";
 
 /// What ops read of a wait for the drivers before a change starts.
 const DRIVERS_BEFORE: &str = "Nothing of the change has begun and nothing is paused: it waits until every team's driver leads, whatever time passes, since only a team's driver saves the sessions on a worker that goes away. A release of Tenir and a workload's coming-off still move meanwhile. Ops can also take the change away: if its first pull request is open, closing it declines the change, and for an upgrade, a pin of the component in the charter at the version it runs holds the upgrade back; a settings change of the pool has no pin. An agent cannot be taken off yet, so for a team whose driver cannot be brought back the way out is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace: the keeper then goes on by itself.";
@@ -6413,6 +6464,60 @@ struct Restarts {
     under_way: Option<(InChange, Option<String>)>,
     /// Whether that change's schedules are paused.
     paused: bool,
+    /// What its merge does.
+    merge: Merge,
+}
+
+/// What the merge of a held pull request does, by its kind: what Tenir says
+/// on it, and what a merge by hand does while a driver does not lead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Merge {
+    /// It restarts the pool's workers: the pool's own upgrade, a roll, the
+    /// step that brings a settings change's new settings, a settings change
+    /// that does not pause, and a repair that reverts the pool.
+    Restarts,
+    /// It pauses every task's schedule for an upgrade's roll that follows.
+    PausesUpgrade,
+    /// It pauses every task's schedule for a settings change of the pool.
+    PausesSettings,
+    /// It starts a change that restarts the workers at a later step.
+    Starts,
+}
+
+impl Merge {
+    /// What it does, after "Tenir holds the merge of this pull request: ".
+    fn does(self) -> &'static str {
+        match self {
+            Self::Restarts => "it restarts the worker pool's workers",
+            Self::PausesUpgrade => {
+                "it pauses every task's schedule for the upgrade's roll of the worker pool's workers, which follows it"
+            }
+            Self::PausesSettings => {
+                "it pauses every task's schedule for a change of the worker pool's settings that restarts its workers"
+            }
+            Self::Starts => {
+                "it starts a change that restarts the worker pool's workers at a later step"
+            }
+        }
+    }
+
+    /// What a merge by hand does while a team's driver does not lead.
+    fn by_hand(self) -> &'static str {
+        match self {
+            Self::Restarts => {
+                "Merged by hand, it restarts the workers while a team's session driver does not lead, and the sessions of that team lose what they wrote since their last save."
+            }
+            Self::PausesUpgrade => {
+                "Merged by hand, it pauses every task's schedule while the roll after it is still held: the schedules then stay paused until every team's driver has led for a minute, whatever time passes, and the roll goes on after that."
+            }
+            Self::PausesSettings => {
+                "Merged by hand, it pauses every task's schedule while the pull request that brings the new settings is still held until every team's driver has led for a minute; if they do not lead within an hour, the pause step fails and its undo lifts the pause."
+            }
+            Self::Starts => {
+                "Merged by hand, it starts the change: its steps go on until the one that pauses the schedules for its roll, which waits for every team's driver to lead; if they do not lead within an hour, the step before that one fails, and the decision for a failed step asks ops what to do."
+            }
+        }
+    }
 }
 
 /// Whether an open pull request of Tenir's may merge as far as the drivers

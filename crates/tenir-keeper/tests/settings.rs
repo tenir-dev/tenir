@@ -3298,14 +3298,14 @@ async fn an_approved_pull_request_that_restarts_workers_keeps_its_approval_throu
     let said = keeper.host.comments(&pause.change).await.unwrap();
     assert_eq!(said.len(), 1, "said once: {said:#?}");
     assert!(
-        said[0].body.starts_with("Tenir holds the merge of this pull request: it restarts the worker pool's workers, and it must not be merged while a team's session driver does not lead."),
+        said[0].body.starts_with("Tenir holds the merge of this pull request: it pauses every task's schedule for a change of the worker pool's settings that restarts its workers, and it must not be merged while a team's session driver does not lead."),
         "{}",
         said[0].body
     );
     for words in [
         "The pull request stays open, and keeps its approval: Tenir merges it once every team's driver leads.",
         "It merges only on the main it was made on, and while it is the plan's step: if main moves past it meanwhile, as a release of Tenir or a workload's coming-off can move it, or the plan changes under it, Tenir closes it and opens the step again from main as it is, and the approval given to it does not carry over.",
-        "A person can still merge it by hand: it keeps its approval and its gate passed, since the gate does not read the cluster. Merged by hand, it restarts the workers while a team's session driver does not lead, and the sessions of that team lose what they wrote since their last save.",
+        "A person can still merge it by hand: it keeps its approval and its gate passed, since the gate does not read the cluster. Merged by hand, it pauses every task's schedule while the pull request that brings the new settings is still held until every team's driver has led for a minute; if they do not lead within an hour, the pause step fails and its undo lifts the pause.",
     ] {
         assert!(
             said[0].body.contains(words),
@@ -4442,7 +4442,9 @@ async fn a_pool_step_held_inside_a_change_says_that_it_is_closed_once_the_wait_i
     for words in [
         "This change is under way. The pull request stays open, and keeps its approval, while the wait lasts: Tenir merges it once every team's driver leads.",
         "If they do not lead within 60m, Tenir closes it, the pause step of tenir-workers's settings change fails, and the decision for a failed step asks ops what to do.",
-        "It merges only on the main it was made on, and while it is the plan's step",
+        "It merges only on the main it was made on: if a person's merge moves main past it meanwhile, Tenir closes it and opens the step again from main as it is once every team's driver leads, and the approval given to it does not carry over.",
+        "Tenir holds the merge of this pull request: it restarts the worker pool's workers,",
+        "Merged by hand, it restarts the workers while a team's session driver does not lead, and the sessions of that team lose what they wrote since their last save.",
     ] {
         assert!(
             said[0].body.contains(words),
@@ -4885,6 +4887,17 @@ async fn closing_a_held_first_pull_request_declines_the_change() {
         keeper.tick().await,
         Status::AwaitingDrivers { .. }
     ));
+    let comments = keeper.host.comments(&held.change).await.unwrap();
+    for words in [
+        "Tenir holds the merge of this pull request: it starts a change that restarts the worker pool's workers at a later step,",
+        "Merged by hand, it starts the change: its steps go on until the one that pauses the schedules for its roll, which waits for every team's driver to lead; if they do not lead within an hour, the step before that one fails, and the decision for a failed step asks ops what to do.",
+    ] {
+        assert!(
+            comments[0].body.contains(words),
+            "{words:?} in {}",
+            comments[0].body
+        );
+    }
     keeper.host.close_change(&held.change).await.unwrap();
     let said = never_merges(&keeper, &held, 6).await;
     assert!(
@@ -5084,4 +5097,56 @@ async fn after_a_step_failed_for_the_drivers_retry_goes_on_once_the_driver_has_l
         |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the pause step")),
     )
     .await;
+}
+
+/// Agent Substrate's pause pull request, open when a driver is lost while
+/// the upgrade is at the step before it, is held, and Tenir says what it
+/// does and what a merge by hand does: every task's schedule pauses, and the
+/// roll is still held.
+#[tokio::test]
+async fn a_held_pause_says_that_a_merge_by_hand_pauses_the_schedules_and_the_roll_still_waits() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let keeper = keeper_with(
+        &dir,
+        &built_before(&["agent-substrate", "tenir-workers"]),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the pause step")),
+    )
+    .await;
+    let pause = open(&keeper)
+        .await
+        .into_iter()
+        .find(|c| c.title.ends_with("the pause step"))
+        .expect("the pause's pull request");
+    checks.driver_down("growth", DOWN);
+    match keeper.tick().await {
+        Status::AwaitingDrivers { step, .. } => {
+            assert_eq!(step, "The pause step of agent-substrate");
+        }
+        other => panic!("{other:?}"),
+    }
+    let said = keeper.host.comments(&pause.change).await.unwrap();
+    assert_eq!(said.len(), 1, "{said:#?}");
+    for words in [
+        "Tenir holds the merge of this pull request: it pauses every task's schedule for the upgrade's roll of the worker pool's workers, which follows it,",
+        "If they do not lead within 60m, Tenir closes it, the node-agent step of agent-substrate fails",
+        "Merged by hand, it pauses every task's schedule while the roll after it is still held: the schedules then stay paused until every team's driver has led for a minute, whatever time passes, and the roll goes on after that.",
+    ] {
+        assert!(
+            said[0].body.contains(words),
+            "{words:?} in {}",
+            said[0].body
+        );
+    }
+    assert!(
+        !said[0].body.contains("it restarts the workers while"),
+        "{}",
+        said[0].body
+    );
 }
