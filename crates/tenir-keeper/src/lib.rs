@@ -5609,6 +5609,19 @@ where
         format!("{}{entry}-{step}", self.branch_prefix)
     }
 
+    /// Whether a failure of the step the upgrade `change` of `component` is
+    /// at lifts the upgrade's pause (`lifts_pause`).
+    fn lifts_pause_at(&self, component: &Component, change: &InChange) -> bool {
+        let Some(pack) = self.packs.get(component.pack.as_str()) else {
+            return false;
+        };
+        let steps = execute::phase_steps(pack, change.phase, &component.version);
+        steps
+            .iter()
+            .find(|s| s.id == change.step)
+            .is_some_and(|step| lifts_pause(change, step, &steps))
+    }
+
     /// Whether `branch` is one of the pull requests of a try that ops asked
     /// for of the step `change` is at: the one that takes its Jobs out
     /// first, or the one that starts the try.
@@ -5958,7 +5971,31 @@ where
                 let n = found.change.number;
                 let status = Status::declined(found.title, n);
                 // A paused settings change's schedules stay paused while
-                // that pull request is closed: the status says so.
+                // that pull request is closed, and so do an upgrade's whose
+                // pause failed, since that pull request is its undo, which
+                // lifts the pause: the status says so.
+                let upgrade_pause = !plan::is_settings(change.entry.as_str())
+                    && change.paused
+                    && self.lifts_pause_at(component, &change);
+                if upgrade_pause {
+                    let words = self.paused_words(record, &change).await;
+                    let lifts = format!(
+                        "#{n} records the failed {at_step} step, lifts that pause and asks ops what to do, and it was closed without a merge, so the schedules stay paused and {}'s upgrade stays at its {at_step} step: reopen #{n}. Once it merges, the schedules go on, and ops' answer either pauses them again or ends the upgrade there.",
+                        component.name
+                    );
+                    return Ok(match status {
+                        Status::Declined {
+                            title,
+                            change,
+                            way_back,
+                        } => Status::Declined {
+                            title,
+                            change,
+                            way_back: format!("{words} {lifts} {way_back}"),
+                        },
+                        other => other,
+                    });
+                }
                 if !(plan::is_settings(change.entry.as_str()) && change.paused) {
                     return Ok(status);
                 }

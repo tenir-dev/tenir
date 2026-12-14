@@ -4422,6 +4422,54 @@ async fn a_retry_of_agent_substrate_s_pause_waits_for_the_drivers_like_the_first
     .await;
 }
 
+/// Ops close the pull request that records Agent Substrate's failed pause,
+/// which is also the one that lifts the pause: the schedules stay paused,
+/// and the status names that pull request, says so, and what to do.
+#[tokio::test]
+async fn closing_the_pull_request_that_lifts_a_failed_pause_says_the_schedules_stay_paused() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let mut keeper = keeper_with(
+        &dir,
+        &built_before(&["agent-substrate", "tenir-workers"]),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    substrate_paused(&mut keeper).await;
+    checks.driver_down("growth", DOWN);
+    keeper.tick().await;
+    keeper.move_drivers_clock(std::time::Duration::from_secs(61 * 60));
+    let (opened, _) = tick_until(&keeper, |s| matches!(s, Status::Opened { .. })).await;
+    assert_eq!(
+        opened,
+        ["Move agent-substrate v1.0.1: the pause step failed its checks"]
+    );
+    let undo = titled(
+        &keeper,
+        "Move agent-substrate v1.0.1: the pause step failed its checks",
+    )
+    .await;
+    keeper.host.close_change(&undo.change).await.unwrap();
+    let n = undo.change.number;
+    for _ in 0..3 {
+        match keeper.tick().await {
+            Status::Declined { way_back, .. } => {
+                for words in [
+                    "Every task's schedule is paused since #".to_owned(),
+                    format!(
+                        "#{n} records the failed pause step, lifts that pause and asks ops what to do, and it was closed without a merge, so the schedules stay paused and agent-substrate's upgrade stays at its pause step: reopen #{n}. Once it merges, the schedules go on, and ops' answer either pauses them again or ends the upgrade there."
+                    ),
+                ] {
+                    assert!(way_back.contains(&words), "{words:?} in {way_back}");
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(head(&keeper).await.platforms[&lab()].paused());
+}
+
 /// The roll's pull request open when a driver is lost, and the driver not
 /// back within the real hour: Tenir closes it, with its own mark, and the
 /// pause fails, whose undo lifts the pause. `leave` then ends the upgrade
