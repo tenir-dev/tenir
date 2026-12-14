@@ -473,9 +473,12 @@ impl<H, S> Keeper<H, S> {
 }
 
 impl<H, S, G, C> Keeper<H, S, G, C> {
-    /// Moves the clock that times the waits for the session drivers `by`
-    /// ahead: for tests, which pass the minute a driver must lead or the
-    /// hour a step waits without waiting them. Only those waits read it.
+    /// For tests only: moves the clock that times the waits for the session
+    /// drivers `by` ahead, so that a test passes the minute a driver must
+    /// lead or the hour a step waits without waiting them. Only those waits
+    /// read it, and nothing but the tests moves it: the keeper's clock is
+    /// the wall clock.
+    #[doc(hidden)]
     pub fn move_drivers_clock(&self, by: std::time::Duration) {
         let mut ahead = self
             .drivers_ahead
