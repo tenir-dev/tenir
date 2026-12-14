@@ -4097,7 +4097,47 @@ async fn a_trial_that_would_need_a_person_s_approval_is_not_run_and_the_card_say
     let ask = with_charter(&all_placed(), |c| {
         c.replace("workload-same-version: alone", "workload-same-version: ask")
     });
-    let cases: [Case; 3] = [
+    // The platform with no worker pool: not built as it stands.
+    let mut unbuilt = all_placed();
+    {
+        let platform = unbuilt.platforms.get_mut(&lab()).unwrap();
+        platform
+            .components
+            .retain(|c| c.pack.as_str() != "worker-pool");
+        let text = serde_saphyr::to_string(&*platform).unwrap();
+        unbuilt
+            .files
+            .insert("platform/lab/platform.yaml".into(), text.into_bytes());
+    }
+    let no_agents_allowed = with_charter(&all_placed(), no_agents);
+    let no_draft = with_charter(&all_placed(), |c| {
+        c.replace(
+            "  draft: { cpu: \"1\", memory: 2Gi, atOnce: 1, expiresAfter: 72h }\n",
+            "",
+        )
+    });
+    let cases: [Case; 6] = [
+        (
+            unbuilt,
+            None,
+            "growth",
+            "alice",
+            "the platform for agents is not built as it stands",
+        ),
+        (
+            no_agents_allowed,
+            None,
+            "growth",
+            "alice",
+            "the charter does not allow agents",
+        ),
+        (
+            no_draft,
+            None,
+            "growth",
+            "alice",
+            "the charter has no draft allocation",
+        ),
         (
             placed(&["growth/notes", "growth/release-helper"]),
             None,
