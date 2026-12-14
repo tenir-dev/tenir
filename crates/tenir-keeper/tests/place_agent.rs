@@ -4451,3 +4451,56 @@ async fn a_closed_try_change_is_said_on_the_card_as_not_tried() {
     );
     assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+/// What is placed is what the card named, also after a merge by hand: an
+/// accepted agent whose declaration merged with an image other than the one
+/// its last card drafted is not placed, and says which image the card named
+/// and what to do; with the card's image it is placed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_placement_holds_an_image_that_is_not_the_card_s() {
+    let record = placed(&["growth/notes"]);
+    let path = "workloads/growth/release-helper/workload.yaml";
+    let accepted = String::from_utf8(record.files[path].clone()).unwrap();
+    let carded = accepted.replace("4be1a3c5", "5be1a3c5");
+    for (card, placed) in [(carded.clone(), false), (accepted.clone(), true)] {
+        let door = Door::default();
+        let dir = TempDir::new().unwrap();
+        let keeper = door_keeper(&dir, &record, &door);
+        // The declaration, merged by hand with the file as main holds it,
+        // after a card that drafted `card`.
+        let mut declared = declared_in("growth", "release-helper", "");
+        declared.files = [(path.to_owned(), Some(accepted.clone().into_bytes()))].into();
+        let change = keeper.host.open_change_as(declared, "alice").unwrap();
+        let draft = tenir_githost::drafted::Draft {
+            on: keeper.host.change(&change).await.unwrap().head,
+            files: [(path.to_owned(), card.clone().into_bytes())].into(),
+        };
+        keeper
+            .host
+            .comment(
+                &change,
+                &format!("The card.\n\n{}", draft.section().unwrap()),
+            )
+            .await
+            .unwrap();
+        keeper.host.approve(&change, "bob").unwrap();
+        keeper.host.merge(&change).await.unwrap();
+        let statuses = ticks_for(&keeper, &door, 3).await;
+        let opened = opened_as(&statuses, "Place growth/release-helper on lab");
+        let said = keeper.agents_said();
+        let why = said
+            .get(&workload("growth/release-helper"))
+            .cloned()
+            .unwrap_or_default();
+        if placed {
+            assert!(opened.is_some(), "{statuses:#?} {why}");
+        } else {
+            assert!(opened.is_none(), "{statuses:#?}");
+            assert!(
+                why.contains("is not the one Tenir's card on #")
+                    && why.contains("release-helper@sha256:5be1a3c5"),
+                "{why}"
+            );
+        }
+    }
+}

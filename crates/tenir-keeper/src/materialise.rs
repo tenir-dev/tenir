@@ -171,6 +171,40 @@ pub fn agent_waits(
     None
 }
 
+/// The declaration of `workload` that merged, and the image its last card
+/// drafted, when that image is not `file`'s: a declaration merged by hand
+/// with an image changed after the card would otherwise place an image no
+/// card tried. `None` where no declaration of it merged from
+/// `declare/<team>/<name>`, or its card holds no drafted file.
+async fn card_image_differs<H: GitHost + Sync>(
+    host: &H,
+    workload: &WorkloadRef,
+    file: &Workload,
+    bot: &str,
+) -> Result<Option<(u64, String)>, Error> {
+    let branch = format!("declare/{}/{}", workload.team, workload.name);
+    let Some(found) = host.find_change(&branch).await? else {
+        return Ok(None);
+    };
+    if found.state != tenir_githost::State::Merged {
+        return Ok(None);
+    }
+    let comments = host.comments(&found.change).await?;
+    let path = format!(
+        "workloads/{}/{}/workload.yaml",
+        workload.team, workload.name
+    );
+    let carded = tenir_githost::drafted::latest(&comments, bot)
+        .and_then(|c| tenir_githost::drafted::Draft::read(&c.body))
+        .and_then(|d| d.files.get(&path).cloned())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| tenir_record::parse::from_yaml::<Workload>(&text).ok())
+        .map(|w| w.image);
+    Ok(carded
+        .filter(|image| *image != file.image)
+        .map(|image| (found.change.number, image.to_string())))
+}
+
 /// What an accepted agent says while the draft version its trial ran is
 /// still on the platform.
 pub const TRIAL_WAITS: &str = "it waits until the draft version its trial ran is taken off";
@@ -500,6 +534,25 @@ pub async fn materialise<H: GitHost + Sync>(
                 continue;
             }
             if let Some(why) = agent_waits(platform, pending, &workload.team) {
+                said.insert((*workload).clone(), why.clone());
+                failed.get_or_insert(Status::Materialising {
+                    workload: workload.to_string(),
+                    why,
+                });
+                continue;
+            }
+            // What is placed is what the card named: at an agent's first
+            // placement from a declaration, merged with `tenir accept` or by
+            // hand, its image is the one its last card drafted and tried.
+            if again.is_none()
+                && let Some(bot) = charter.map(|c| c.bot.to_string())
+                && let Some((number, carded)) =
+                    card_image_differs(host, workload, file, &bot).await?
+            {
+                let why = format!(
+                    "it is not placed: its image {} is not the one Tenir's card on #{number} named, {carded}, and what is placed is what its card tried. Declare the image again, so that Tenir tries it and posts its card, or change the file back to the card's image",
+                    file.image
+                );
                 said.insert((*workload).clone(), why.clone());
                 failed.get_or_insert(Status::Materialising {
                     workload: workload.to_string(),

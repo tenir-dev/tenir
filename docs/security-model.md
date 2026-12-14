@@ -84,6 +84,7 @@ The gate is `tenir verify`, run by the workflow `.github/workflows/tenir-verify.
 - **Change by change.** The gate lists every change in the pull request, gives each its class and undo kind, and judges each one. The pull request passes only when every change is allowed and neither revision has an error.
 - **With the release the record follows.** The gate judges with the newest of its workflow's own release and those that `platform/<cluster>/platform.yaml` names at the base and at the head. A pull request can move the gate forward, never back.
 - **Closed when in doubt.** A cluster the head cannot be rendered in makes every generated file the change touches a mismatch. The keeper does not apply a commit that places a wrapped image it cannot read in the registry.
+- **What is placed is what the card tried.** The gate judges files, and a declaration's card is a comment on its pull request, so the gate refuses an agent's image outside the charter's registry but cannot tell one staged image from another. `tenir accept` stops when the image at the head is not the one Tenir's card drafted. And at an agent's first placement from a declaration, merged with `tenir accept` or by hand, the keeper compares the accepted image with the last card on the merged pull request from `declare/<team>/<name>`, and holds the placement on a difference: the agent's status names the image the card tried, and says to declare the image again or change the file back.
 
 ### Who checks the images
 
