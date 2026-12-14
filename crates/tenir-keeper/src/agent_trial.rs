@@ -60,6 +60,10 @@
 //!   than the probe's 30 seconds. Where the trial ran with less CPU or memory
 //!   than declared, that tells nothing of the image at its size, and is no
 //!   refusal;
+//! - an agent whose session never came up, which Agent Substrate's router
+//!   says with its own 500 that the resume failed, is not proposed: its
+//!   wakeup probe got no 200 before it gave up. An agent's own 500 on its
+//!   ready path is its own answer;
 //! - an agent whose ready path answers anything but 200 is not proposed;
 //! - an agent whose cold start, taken to the declared CPU by its CPU-seconds
 //!   ([`expected_start`]), is longer than
@@ -371,6 +375,41 @@ fn crashed(said: &str) -> bool {
     said.contains("has crashed") || said.contains("ACTOR_STATE_CRASHED")
 }
 
+/// The start of Agent Substrate's router's own answer, with 500, when a
+/// session's resume failed: its wakeup probe got no 200 before it gave up,
+/// and the router answers the caller itself. These are the router's words
+/// as a real Agent Substrate wrote them through the door in a run of the
+/// suite's `agent-first`, for an image built to listen on 8080:
+/// `500 error resuming actor growth/notes-8080--p5a17e4c05a7288ade5f6`. The
+/// door's log tells the router's answer from the agent's by the router's
+/// `x-envoy-upstream-service-time`, which the door does not pass on to a
+/// caller; in the trial's Job, the status and these words are what there is.
+const ROUTER_RESUME_FAILED: &str = "error resuming actor ";
+
+/// The router's own answer that the session's resume failed, as against an
+/// agent's own 500 on its ready path.
+fn resume_failed(status: u16, said: &str) -> bool {
+    status == 500 && said.trim_start().starts_with(ROUTER_RESUME_FAILED)
+}
+
+/// The first words of a refusal of an agent whose session never came up:
+/// the router said its resume failed.
+pub const NEVER_CAME_UP: &str = "The agent's session never came up";
+/// The first words of a refusal of an agent whose session crashed before
+/// it answered.
+pub const CRASHED_FIRST: &str = "The agent's session crashed before it answered";
+/// The first words of a refusal of an agent that did not answer in time.
+pub const NO_ANSWER: &str = "The agent did not answer within";
+
+/// What Agent Substrate asks of an agent before it sends a session a
+/// request, as each refusal for a start that never came says it.
+pub fn probe_words(ready: &str) -> String {
+    format!(
+        "Agent Substrate asks `GET` {} on port 80, with `PORT=80` set, before it sends the session a request",
+        shown(ready)
+    )
+}
+
 /// What the trial found.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
@@ -470,6 +509,7 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
     let Some(first) = seen.answers.first() else {
         return Verdict::Failed("The trial's Job got no answer from the door.".into());
     };
+    let raw_ready = ready;
     let ready = shown(ready);
     let smaller = ran.cpu < declared.cpu || ran.memory < declared.memory;
     let started = seen
@@ -529,10 +569,11 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
             ));
         }
         return Verdict::Refused(format!(
-            "The agent did not answer within {}: after {} the router still answered {}. Agent Substrate sends a request only once its wakeup probe, `GET` {ready} on port 80 with `PORT=80` set, has answered, and gives up on an agent after 30 seconds.{}",
+            "{NO_ANSWER} {}: after {} the router still answered {}. {}, and gives up after 30 seconds without a 200.{}",
             seconds(START_WITHIN_SECONDS * 1000),
             waited,
             said(last),
+            probe_words(raw_ready),
             exposed_words(exposed)
         ));
     };
@@ -553,9 +594,32 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
             ));
         }
         return Verdict::Refused(format!(
-            "The agent's session crashed before it answered, {} after the first request: {}. Agent Substrate's wakeup probe, `GET` {ready} on port 80 with `PORT=80` set, got no answer within its 30 seconds: the agent does not listen on port 80, its ready path does not answer, or it takes longer than that to start.{}",
+            "{CRASHED_FIRST}, {} after the first request: {}. {}, and got no answer within 30 seconds: the agent does not listen on port 80, its ready path does not answer, or it takes longer than that to start.{}",
             seconds(start),
             said(answer),
+            probe_words(raw_ready),
+            exposed_words(exposed)
+        ));
+    }
+    // The router's own answer that the resume failed: the session never
+    // came up, and its ready path never answered.
+    if resume_failed(answer.status, &answer.said) {
+        if smaller {
+            return Verdict::Failed(format!(
+                "{NEVER_CAME_UP} at the draft allocation of {} CPU and {}, less than the {} CPU and {} you declared: after {}, Agent Substrate's router answered {}, its own words that the session's resume failed. An agent that needs more than that may not start there, so the trial tells nothing of the image at your size.",
+                ran.cpu,
+                ran.memory,
+                declared.cpu,
+                declared.memory,
+                seconds(start),
+                said(answer)
+            ));
+        }
+        return Verdict::Refused(format!(
+            "{NEVER_CAME_UP}: after {}, Agent Substrate's router answered {}, its own words that the session's resume failed, not the agent's. {}, and got no 200 before it gave up: that is what an image that listens on another port, or takes longer than 30 seconds to start, looks like.{}",
+            seconds(start),
+            said(answer),
+            probe_words(raw_ready),
             exposed_words(exposed)
         ));
     }
@@ -1429,6 +1493,106 @@ mod tests {
             ),
             "{line}"
         );
+    }
+
+    /// The run's notes-8080, an image that listens on 8080: on a real Agent
+    /// Substrate its wakeup probe never answered, and the router answered
+    /// its own 500 that the resume failed. The owner reads that the session
+    /// never came up and why, never that the ready path answered 500; an
+    /// agent's own 500 on its ready path stays its own answer.
+    #[test]
+    fn the_router_s_failed_resume_is_said_as_a_session_that_never_came_up() {
+        let failed = "error resuming actor growth/notes-8080--p5a17e4c05a7288ade5f6";
+        let seen = Seen {
+            answers: vec![
+                answer(
+                    503,
+                    9_010,
+                    "actor growth/notes-8080--p5a17e4c05a7288ade5f6 is still resuming, retry",
+                ),
+                answer(
+                    503,
+                    18_020,
+                    "actor growth/notes-8080--p5a17e4c05a7288ade5f6 is still resuming, retry",
+                ),
+                answer(
+                    503,
+                    27_030,
+                    "actor growth/notes-8080--p5a17e4c05a7288ade5f6 is still resuming, retry",
+                ),
+                answer(500, 31_200, failed),
+            ],
+            ended: Some(204),
+            error: None,
+            cut: false,
+        };
+        let verdict = judge(
+            &seen,
+            "/healthz",
+            &at("250m"),
+            &at("250m"),
+            &["8080/tcp".into()],
+        );
+        let Verdict::Refused(why) = verdict else {
+            panic!("{verdict:?}")
+        };
+        assert!(why.starts_with(NEVER_CAME_UP), "{why}");
+        assert!(why.contains(&probe_words("/healthz")), "{why}");
+        assert!(why.contains("after 31.2 s"), "{why}");
+        assert!(
+            why.contains("its own words that the session's resume failed, not the agent's"),
+            "{why}"
+        );
+        assert!(
+            why.contains("listens on another port, or takes longer than 30 seconds to start"),
+            "{why}"
+        );
+        assert!(why.contains("`8080/tcp`, not port 80"), "{why}");
+        assert!(!why.contains("Its ready path"), "{why}");
+        let refusal = refusal_text(&WorkloadRef::parse("growth/notes-8080").unwrap(), &why);
+        assert!(refusal.contains(WHAT_NEXT), "{refusal}");
+        // At less than the declared size, it tells nothing of the image.
+        let small = Size {
+            cpu: cpu("250m"),
+            memory: cpu("256Mi"),
+        };
+        assert!(matches!(
+            judge(&seen, "/healthz", &small, &at("1"), &[]),
+            Verdict::Failed(_)
+        ));
+        // An agent's own 500 on its ready path is what it is.
+        let own = Seen {
+            answers: vec![answer(500, 1_200, "internal error")],
+            ..seen.clone()
+        };
+        let Verdict::Refused(why) = judge(&own, "/healthz", &at("1"), &at("1"), &[]) else {
+            panic!()
+        };
+        assert!(
+            why.starts_with("Its ready path `/healthz` answered 500 `internal error`"),
+            "{why}"
+        );
+        // The sentences for a start that never came all say what Agent
+        // Substrate asks of the agent.
+        for seen in [
+            Seen {
+                answers: vec![answer(503, 31_000, "this session has crashed")],
+                ..seen.clone()
+            },
+            Seen {
+                answers: vec![answer(503, 45_000, "still resuming")],
+                ..seen.clone()
+            },
+        ] {
+            let Verdict::Refused(why) = judge(&seen, "/healthz", &at("1"), &at("1"), &[]) else {
+                panic!()
+            };
+            assert!(why.contains(&probe_words("/healthz")), "{why}");
+            assert!(
+                why.starts_with(CRASHED_FIRST) || why.starts_with(NO_ANSWER),
+                "{why}"
+            );
+        }
     }
 
     /// A trial runs at the draft allocation: a start measured there is

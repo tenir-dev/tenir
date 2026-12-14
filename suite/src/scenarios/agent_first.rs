@@ -3051,13 +3051,15 @@ fn judge_tried(trial: &str, start_ms: u64) -> anyhow::Result<()> {
 
 /// The refusal on the declaration of `agent` says, in the keeper's words,
 /// that the image was not proposed because it did not answer on port 80:
-/// its session crashed when the probe gave up, or no answer came in time.
+/// its session never came up, as a real Agent Substrate's router says when
+/// the probe gave up, or crashed, or no answer came in time.
 fn judge_refusal(refusal: &str, agent: &str) -> anyhow::Result<()> {
+    use tenir_keeper::agent_trial::{CRASHED_FIRST, NEVER_CAME_UP, NO_ANSWER};
     let workload = tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{agent}"))
         .map_err(|e| anyhow::anyhow!(e))?;
     for said in [
         tenir_keeper::agent_trial::refusal_head(&workload),
-        "wakeup probe, `GET` `/healthz` on port 80 with `PORT=80` set".to_owned(),
+        tenir_keeper::agent_trial::probe_words("/healthz"),
         tenir_keeper::agent_trial::WHAT_NEXT.to_owned(),
     ] {
         ensure!(
@@ -3066,8 +3068,9 @@ fn judge_refusal(refusal: &str, agent: &str) -> anyhow::Result<()> {
         );
     }
     ensure!(
-        refusal.contains("The agent's session crashed before it answered")
-            || refusal.contains("The agent did not answer within"),
+        [NEVER_CAME_UP, CRASHED_FIRST, NO_ANSWER]
+            .iter()
+            .any(|first| refusal.contains(first)),
         "the refusal is not for an agent that does not answer on port 80: {refusal}"
     );
     Ok(())
@@ -3984,6 +3987,15 @@ mod tests {
             vec![
                 answer(503, 9_000, "still resuming"),
                 answer(503, 45_000, "still resuming"),
+            ],
+            // What a real Agent Substrate answered for notes-8080.
+            vec![
+                answer(503, 9_010, "still resuming"),
+                answer(
+                    500,
+                    31_200,
+                    "error resuming actor growth/notes-8080--p5a17e4c05a7288ade5f6",
+                ),
             ],
         ] {
             let seen = trial::Seen {
