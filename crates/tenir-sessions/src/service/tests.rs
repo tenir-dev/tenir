@@ -1751,3 +1751,24 @@ async fn a_lease_that_lapses_and_comes_back_starts_a_pass_at_once() {
     stop.send(()).unwrap();
     running.await.unwrap();
 }
+
+/// The wait before a pass is tried again, while the files held were not
+/// read in the present term, doubles from [`PASS_RETRY`] up to the time
+/// between passes, and starts again from [`PASS_RETRY`] in a new term.
+/// Fails when a read that keeps failing is retried at the same pace for
+/// ever.
+#[test]
+fn the_retry_of_a_failed_read_backs_off_and_starts_again_in_a_new_term() {
+    let every = Duration::from_secs(30);
+    let mut backoff = Backoff::new();
+    let waits: Vec<u64> = (0..6).map(|_| backoff.wait(1, every).as_secs()).collect();
+    assert_eq!(waits, [2, 4, 8, 16, 30, 30]);
+    assert_eq!(backoff.wait(2, every), PASS_RETRY);
+    assert_eq!(backoff.wait(2, every), PASS_RETRY * 2);
+    // Never more than the time between passes, however short.
+    let mut short = Backoff::new();
+    assert_eq!(
+        short.wait(1, Duration::from_secs(1)),
+        Duration::from_secs(1)
+    );
+}

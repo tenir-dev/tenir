@@ -101,12 +101,46 @@ use crate::driver::{
 use crate::events::Reason;
 use crate::leader::{Leadership, Lease};
 
-/// How long the loop waits before it tries a pass again while the files
-/// it holds were not read in the present term (the first pass of a term
-/// failed, or was given up): the `Retry-After` the door answers a new
+/// How long the loop first waits before it tries a pass again while the
+/// files it holds were not read in the present term (the first pass of a
+/// term failed, or was given up): the `Retry-After` the door answers a new
 /// session with meanwhile ([`crate::door::RETRY_AFTER_SECONDS`]), not the
-/// time between passes.
+/// time between passes. Each failure after it in the same term doubles the
+/// wait, up to the time between passes.
 pub const PASS_RETRY: Duration = Duration::from_secs(crate::door::RETRY_AFTER_SECONDS);
+
+/// The wait before a pass is tried again while the files held were not
+/// read in the present term: [`PASS_RETRY`] at the first failure of a
+/// term, then twice as long at each one after, up to the time between
+/// passes; [`PASS_RETRY`] again in a new term. So an API server that does
+/// not answer is asked a few times in the first half minute of a term, then
+/// once a pass's interval, as before.
+#[derive(Debug)]
+struct Backoff {
+    term: u64,
+    next: Duration,
+}
+
+impl Backoff {
+    fn new() -> Self {
+        Self {
+            term: 0,
+            next: PASS_RETRY,
+        }
+    }
+
+    /// The wait after a pass of `term` that left the files unread, at most
+    /// `most`.
+    fn wait(&mut self, term: u64, most: Duration) -> Duration {
+        if self.term != term {
+            self.term = term;
+            self.next = PASS_RETRY;
+        }
+        let wait = self.next.min(most);
+        self.next = self.next.saturating_mul(2).min(most);
+        wait
+    }
+}
 
 /// What one pass found and did.
 #[derive(Debug, Default)]
@@ -782,10 +816,11 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
     /// the term, is given up for it. Until a pass whose read began in the
     /// present term has served the files, the driver makes no new session
     /// and moves none ([`Driver::served`]); while such a pass fails (the
-    /// ConfigMaps cannot be read), it is tried again every [`PASS_RETRY`],
-    /// not every `every`. So a change of leader holds new sessions and moves
-    /// back until a read in the new term succeeds: one read when the API
-    /// server answers. Sessions that exist answer throughout.
+    /// ConfigMaps cannot be read), it is tried again after [`PASS_RETRY`],
+    /// then after twice as long each time, up to `every`. So a change of
+    /// leader holds new sessions and moves back until a read in the new term
+    /// succeeds: one read when the API server answers. Sessions that exist
+    /// answer throughout.
     ///
     /// **A stop is seen at once**, not only between passes: a
     /// pass in flight, a read that hangs included, is given up, which drops
@@ -816,6 +851,7 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
             // A pass that panics stops the replica as a stop does, so that
             // the lease is still handed back; the panic goes on after.
             let passed = AssertUnwindSafe(async {
+                let mut backoff = Backoff::new();
                 tokio::pin!(stop);
                 tokio::select! {
                     biased;
@@ -831,7 +867,7 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                             () = self.leadership().term_after(term) => continue,
                         }
                         let wait = if self.leadership().acting() && !self.driver.files_of_term() {
-                            PASS_RETRY
+                            backoff.wait(self.leadership().term(), every)
                         } else {
                             every
                         };
