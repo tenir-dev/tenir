@@ -2725,7 +2725,7 @@ impl<L: Lease> Driver<L> {
     /// `read_in` is the term of the lease the pass's read of the files
     /// began in, when this replica acted as it began, and `None` when it did
     /// not: from then on, a new session and a move wait for files read in
-    /// the present term ([`Driver::may_make`]).
+    /// the present term.
     pub fn served<'a>(
         &self,
         files: impl IntoIterator<Item = &'a DriverFile>,
