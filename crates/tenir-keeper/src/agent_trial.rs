@@ -158,7 +158,7 @@ pub struct Seen {
 /// from the pod's status.
 pub const TERMINATION_BYTES_MAX: usize = 4096;
 
-/// The line the Job writes to its termination message: [`line`], within
+/// The line the Job writes to its termination message: [`line()`], within
 /// [`TERMINATION_BYTES_MAX`]. Where it would not fit, what each answer said
 /// is cut, to 100 characters and then to nothing, and the line says it was
 /// cut: every answer's status and time stay, and so does the start the
