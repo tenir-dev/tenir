@@ -294,7 +294,7 @@ pub fn guard_words(rule: GuardRule, team: &Name) -> String {
             "the keeper's Job in {namespace} runs as {TRIAL_ACCOUNT}, or as {RUN_DRIVER_ACCOUNT} for a task's run"
         ),
         GuardRule::Token => "the trial's Job mounts no token of its account's".into(),
-        GuardRule::Container => "the trial's Job runs Tenir's own image, one container, with no command, working directory, hook, probe or port of its own, no environment and no privilege".into(),
+        GuardRule::Container => "the trial's Job runs Tenir's own image, one container, with no command, working directory, hook, probe or port of its own, no environment and no privilege, and a security context of its own that only drops what the pod's allows: no escalation, a read-only root, capabilities dropped".into(),
         GuardRule::Arguments => format!(
             "the trial's Job runs tenir agent-trial against a candidate route of {team}'s on the door, with a ready path of no dot segment, query or encoded form, and nothing else"
         ),
@@ -387,7 +387,7 @@ pub fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
         ),
         (
             trial(format!(
-                "size({spec}.containers) == 1 && {spec}.containers.all(c, c.image == '{image}' && !has(c.command) && !has(c.workingDir) && !has(c.env) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.livenessProbe) && !has(c.readinessProbe) && !has(c.startupProbe) && !has(c.ports) && (!has(c.securityContext) || ((!has(c.securityContext.privileged) || c.securityContext.privileged == false) && (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add)))))"
+                "size({spec}.containers) == 1 && {spec}.containers.all(c, c.image == '{image}' && !has(c.command) && !has(c.workingDir) && !has(c.env) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.livenessProbe) && !has(c.readinessProbe) && !has(c.startupProbe) && !has(c.ports) && has(c.securityContext) && has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation == false && (!has(c.securityContext.readOnlyRootFilesystem) || c.securityContext.readOnlyRootFilesystem == true) && (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add)) && !has(c.securityContext.privileged) && !has(c.securityContext.runAsUser) && !has(c.securityContext.runAsGroup) && !has(c.securityContext.runAsNonRoot) && !has(c.securityContext.seccompProfile) && !has(c.securityContext.seLinuxOptions) && !has(c.securityContext.windowsOptions) && !has(c.securityContext.appArmorProfile) && (!has(c.securityContext.procMount) || c.securityContext.procMount == 'Default'))"
             )),
             guard_words(GuardRule::Container, team),
         ),

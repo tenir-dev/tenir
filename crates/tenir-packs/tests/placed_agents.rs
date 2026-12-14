@@ -1114,6 +1114,8 @@ fn the_keeper_s_right_in_a_team_s_namespace_comes_with_its_guard() {
         "object.spec.template.spec.securityContext.runAsUser == 10001",
         "!has(object.spec.managedBy) && (!has(object.spec.suspend) || object.spec.suspend == false) && !has(object.spec.podFailurePolicy)",
         "!has(c.ports)",
+        "c.securityContext.allowPrivilegeEscalation == false",
+        "!has(c.securityContext.runAsUser) && !has(c.securityContext.runAsGroup) && !has(c.securityContext.runAsNonRoot) && !has(c.securityContext.seccompProfile)",
         "!k.contains('ate.dev') && !(k == 'app.kubernetes.io/name'",
         "labels.all(k, k in [",
         "automountServiceAccountToken == false",

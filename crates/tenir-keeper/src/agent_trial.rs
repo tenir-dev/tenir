@@ -900,6 +900,31 @@ mod tests {
             pod["securityContext"]["seccompProfile"]["type"],
             "RuntimeDefault"
         );
+        // The container's security context only drops what the pod's
+        // allows: it sets no user, group or seccomp profile of its own.
+        let mut container: Vec<&String> = pod["containers"][0]["securityContext"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        container.sort();
+        assert_eq!(
+            container,
+            [
+                "allowPrivilegeEscalation",
+                "capabilities",
+                "readOnlyRootFilesystem"
+            ]
+        );
+        assert_eq!(
+            pod["containers"][0]["securityContext"]["allowPrivilegeEscalation"],
+            false
+        );
+        assert!(
+            pod["containers"][0]["securityContext"]["capabilities"]
+                .get("add")
+                .is_none()
+        );
         let bundle = &pod["volumes"][1]["projected"]["sources"][0]["clusterTrustBundle"];
         assert_eq!(bundle["signerName"], sd::TRIAL_CA_SIGNER);
         assert!(bundle.get("name").is_none());

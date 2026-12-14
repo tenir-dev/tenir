@@ -1841,6 +1841,18 @@ where
                 serde_json::json!({ "preStop": { "exec": { "command": ["sleep", "1"] } } }),
             );
         }),
+        (
+            "a container that runs as root over the pod's user",
+            CONTAINER,
+            |j| {
+                if let Some(security) = j
+                    .pointer_mut("/spec/template/spec/containers/0/securityContext")
+                    .and_then(Value::as_object_mut)
+                {
+                    security.insert("runAsUser".into(), Value::from(0));
+                }
+            },
+        ),
         ("a probe", CONTAINER, |j| {
             set(
                 j,
