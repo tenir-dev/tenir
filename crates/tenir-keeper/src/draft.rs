@@ -962,7 +962,7 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
             .and_then(|k| k.save_every.clone())
             .unwrap_or_else(|| default(tenir_record::agent::SAVE_EVERY_DEFAULT));
         format!(
-            "files under {}, across its suspends · saved at least every {save} · not memory · not a session whose worker died: a crashed session is not restored yet",
+            "files under {}, across its suspends and a worker that drains · saved at least every {save} · after a crash, its files as of its last save, and a session never saved is refused · not memory",
             crate::build::and_list(&files)
         )
     };
