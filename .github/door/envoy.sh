@@ -3087,6 +3087,63 @@ else
   : >"${work}/switch-growth"
   fresh_state "real driver: slow reads"
 
+  echo "-- real driver: a session saved on one version moves to the version marked to move everyone, and resumes there with what it kept"
+  # New sessions get v9e3b2f10, and both versions keep /data and /cache.
+  # A session that wrote a note is saved there; then the agent's file
+  # gives new sessions v7c1d09aa and marks it "move everyone", as a pass
+  # serves a changed ConfigMap. The server's sweep points the suspended
+  # session at v7c1d09aa's template, and the next request resumes it there,
+  # with the note it kept. Fails without the move: it stays on v9e3b2f10.
+  from_template=$(yq -r '.templates[] | select(.version == "v9e3b2f10") | .name' "${work}/release-helper.yaml")
+  to_template=$(yq -r '.templates[] | select(.version == "v7c1d09aa") | .name' "${work}/release-helper.yaml")
+  running_session move-me "move everyone"
+  moved=${opened}
+  [[ "$(real_state ".templates_of[\"${moved}\"]")" == "${from_template}" ]] ||
+    fail "real driver: move everyone: ${moved} is on $(real_state ".templates_of[\"${moved}\"]"), not ${from_template}"
+  switch note "${moved}"
+  wait_state ".notes[\"${moved}\"] == \"kept before the move\"" 5 || fail "real driver: move everyone: no note in ${moved}"
+  saves=$(real_state '.suspend_actor')
+  switch save "${moved}"
+  wait_state ".suspend_actor > ${saves} and .placed[\"${moved}\"][0] == \"suspended\"" 5 ||
+    fail "real driver: move everyone: ${moved} was not saved"
+  [[ "$(real_state ".templates_of[\"${moved}\"]")" == "${from_template}" ]] ||
+    fail "real driver: move everyone: ${moved} left ${from_template} before the mark"
+  yq '.settings.newSessions = "v7c1d09aa" | .settings.moveEveryone = "v7c1d09aa"' "${work}/release-helper.yaml" \
+    >"${work}/release-helper-move.yaml"
+  switch file "${work}/release-helper-move.yaml"
+  wait_state ".templates_of[\"${moved}\"] == \"${to_template}\"" 5 ||
+    fail "real driver: move everyone: ${moved} is on $(real_state ".templates_of[\"${moved}\"]") 5 s after the mark, not ${to_template}"
+  [[ "$(real_state ".placed[\"${moved}\"][0]")" == suspended ]] ||
+    fail "real driver: move everyone: ${moved} is $(real_state ".placed[\"${moved}\"][0]") after its move, not suspended"
+  expect 200 "real driver: move everyone, helpdesk, session move-me, after the move" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: move-me" "${door}/growth/release-helper/whoami"
+  [[ "$(last_actor)" == "${moved}" ]] || fail "real driver: move everyone: the request reached $(last_actor), not ${moved}"
+  wait_state ".placed[\"${moved}\"][0] == \"running\"" 5 || fail "real driver: move everyone: ${moved} does not run after its move"
+  echo "real driver: move everyone: ${moved} runs on $(real_state ".templates_of[\"${moved}\"]"), keeping '$(real_state ".notes[\"${moved}\"]")'; UpdateActor calls: $(real_state '.update_actor')"
+  [[ "$(real_state ".templates_of[\"${moved}\"]")" == "${to_template}" ]] || fail "real driver: move everyone: ${moved} resumed off ${to_template}"
+  [[ "$(real_state ".notes[\"${moved}\"]")" == "kept before the move" ]] || fail "real driver: move everyone: ${moved} lost its note"
+  grep -F "moved session ${moved} from version v9e3b2f10 to version v7c1d09aa" "${real}/driver.log" ||
+    fail "real driver: move everyone: the driver's log says no move of ${moved}"
+
+  echo "-- real driver: a retiring agent's sessions end, a running one too, then its templates go"
+  # The agent's file now carries the retire mark: the pass ends every
+  # session of the agent, then deletes its templates, and says once that
+  # nothing is left. A new session is refused 404, as for a retiring agent
+  # before. Fails without the retire: the sessions stay.
+  [[ "$(real_state ".placed[\"${moved}\"][0]")" == running ]] || fail "real driver: retire: ${moved} does not run before the mark"
+  echo "real driver: retire: before the mark, sessions $(real_state '.actors | length'), templates $(real_state '.templates | length')"
+  yq '.retire = true' "${work}/release-helper-move.yaml" >"${work}/release-helper-retire.yaml"
+  switch file "${work}/release-helper-retire.yaml"
+  wait_state '(.actors | length) == 0 and (.templates | length) == 0' 10 ||
+    fail "real driver: retire: $(real_state '.actors | length') session(s) and $(real_state '.templates | length') template(s) left 10 s after the mark"
+  for _ in $(seq 30); do
+    grep -qF "agent release-helper is retired" "${real}/driver.log" && break
+    sleep 0.1
+  done
+  grep -F "agent release-helper is retired" "${real}/driver.log" || fail "real driver: retire: the driver's log does not say the agent retired"
+  expect 404 "real driver: retire, helpdesk, a new session of a retiring agent" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: after-retire" "${door}/growth/release-helper/whoami"
+
   echo "-- real driver: a client without the door's certificate cannot ask"
   grpc_probe() {
     curl -s --http2 -m 5 -o /dev/null -w '%{http_code}' --cacert "${pki}/ca.pem" \
