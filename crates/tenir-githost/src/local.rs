@@ -102,6 +102,9 @@ pub struct LocalHost {
     refuses: Mutex<std::collections::BTreeSet<u64>>,
     /// How many times the comments of each pull request were read.
     comments_read: Mutex<BTreeMap<u64, usize>>,
+    /// The pull requests whose comments cannot be read, as from a host that
+    /// fails or limits its rate.
+    unreadable: Mutex<std::collections::BTreeSet<u64>>,
 }
 
 /// A pull request as the gate sees it now.
@@ -162,6 +165,7 @@ impl LocalHost {
             said: Mutex::new(BTreeMap::new()),
             refuses: Mutex::new(std::collections::BTreeSet::new()),
             comments_read: Mutex::new(BTreeMap::new()),
+            unreadable: Mutex::new(std::collections::BTreeSet::new()),
         })
     }
 
@@ -193,6 +197,17 @@ impl LocalHost {
     }
 
     /// How many times the comments of `change` were read.
+    /// Whether reading the comments of `change` fails, as from a host that
+    /// fails or limits its rate.
+    pub fn fail_comment_reads(&self, change: &ChangeRef, fail: bool) {
+        let mut unreadable = self.unreadable.lock().expect("the unreadable");
+        if fail {
+            unreadable.insert(change.number);
+        } else {
+            unreadable.remove(&change.number);
+        }
+    }
+
     pub fn comments_read(&self, change: &ChangeRef) -> usize {
         self.comments_read
             .lock()
@@ -631,6 +646,17 @@ impl GitHost for LocalHost {
             .expect("the reads")
             .entry(change.number)
             .or_insert(0) += 1;
+        if self
+            .unreadable
+            .lock()
+            .expect("the unreadable")
+            .contains(&change.number)
+        {
+            return Err(Error::Host(format!(
+                "the comments of pull request #{} cannot be read now",
+                change.number
+            )));
+        }
         let _held = self.lock.lock().expect("the lock");
         Ok(self.load(change.number)?.comments)
     }

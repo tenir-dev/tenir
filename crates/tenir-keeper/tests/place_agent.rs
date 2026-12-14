@@ -4738,3 +4738,150 @@ async fn a_job_whose_pod_never_started_says_not_tried() {
         "{card}"
     );
 }
+
+/// A declaration of release-helper merged with `card` posted on it, as
+/// Tenir's card, and Tenir's picking-up mark; `refused` adds a refusal of
+/// its image. Its file differs from main's in a comment alone, so its merge
+/// brings the file.
+async fn merged_declaration(
+    keeper: &DoorKeeper,
+    card: Option<&str>,
+    refused: bool,
+) -> tenir_githost::ChangeRef {
+    let path = "workloads/growth/release-helper/workload.yaml";
+    let accepted = String::from_utf8(main_now(keeper).files[path].clone()).unwrap();
+    let mut declared = declared_in("growth", "release-helper", "");
+    declared.files = [(
+        path.to_owned(),
+        Some(format!("{accepted}# accepted\n").into_bytes()),
+    )]
+    .into();
+    let change = keeper.host.open_change_as(declared, "alice").unwrap();
+    keeper
+        .host
+        .comment(
+            &change,
+            &format!("Tenir is drafting.\n\n{}", tenir_keeper::declare::DRAFTING),
+        )
+        .await
+        .unwrap();
+    if refused {
+        keeper
+            .host
+            .comment(
+                &change,
+                "Tenir does not propose it.\n\n<!-- tenir:declaration refused abc 000000 -->",
+            )
+            .await
+            .unwrap();
+    }
+    if let Some(card) = card {
+        post_card(keeper, &change, card).await;
+    }
+    keeper.host.approve(&change, "bob").unwrap();
+    keeper.host.merge(&change).await.unwrap();
+    change
+}
+
+/// Posts Tenir's card on `change`, drafting release-helper's file as `card`.
+async fn post_card(keeper: &DoorKeeper, change: &tenir_githost::ChangeRef, card: &str) {
+    let path = "workloads/growth/release-helper/workload.yaml";
+    let draft = tenir_githost::drafted::Draft {
+        on: keeper.host.change(change).await.unwrap().head,
+        files: [(path.to_owned(), card.as_bytes().to_vec())].into(),
+    };
+    keeper
+        .host
+        .comment(
+            change,
+            &format!("The card.\n\n{}", draft.section().unwrap()),
+        )
+        .await
+        .unwrap();
+}
+
+fn helper_why(keeper: &DoorKeeper) -> String {
+    keeper
+        .agents_said()
+        .get(&workload("growth/release-helper"))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// A check that cannot read holds and never places: with the declaration's
+/// comments unreadable, the first placement waits and says what could not
+/// be read; the next pass, with the read working, places by the card.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_placement_whose_check_cannot_read_waits_and_is_read_again() {
+    let record = placed(&["growth/notes"]);
+    let accepted =
+        String::from_utf8(record.files["workloads/growth/release-helper/workload.yaml"].clone())
+            .unwrap();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let keeper = door_keeper(&dir, &record, &door);
+    let change = merged_declaration(&keeper, Some(&accepted), false).await;
+    keeper.host.fail_comment_reads(&change, true);
+    let statuses = ticks_for(&keeper, &door, 3).await;
+    assert!(
+        opened_as(&statuses, "Place growth/release-helper on lab").is_none(),
+        "{statuses:#?}"
+    );
+    let why = helper_why(&keeper);
+    assert!(
+        why.contains(&format!(
+            "Tenir could not read the comments of #{}",
+            change.number
+        )) && why.contains("it tries again at its next pass"),
+        "{why}"
+    );
+    keeper.host.fail_comment_reads(&change, false);
+    let statuses = ticks_for(&keeper, &door, 3).await;
+    assert!(
+        opened_as(&statuses, "Place growth/release-helper on lab").is_some(),
+        "{statuses:#?} {}",
+        helper_why(&keeper)
+    );
+}
+
+/// A hold has a way out: a declaration merged with no card naming its
+/// image waits, and a card that lands later lifts the hold at the next read;
+/// one whose image its trial refused says to declare another image or take
+/// the file away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_first_placement_is_lifted_by_a_later_card_and_says_what_to_do() {
+    let record = placed(&["growth/notes"]);
+    let accepted =
+        String::from_utf8(record.files["workloads/growth/release-helper/workload.yaml"].clone())
+            .unwrap();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let mut keeper = door_keeper(&dir, &record, &door);
+    keeper.placement_read_again = std::time::Duration::ZERO;
+    let change = merged_declaration(&keeper, None, false).await;
+    let statuses = ticks_for(&keeper, &door, 3).await;
+    assert!(opened_as(&statuses, "Place growth/release-helper on lab").is_none());
+    let why = helper_why(&keeper);
+    assert!(
+        why.contains("merged with no card of Tenir's naming its image")
+            && why.contains("Declare the image again, so that Tenir posts a card that names it"),
+        "{why}"
+    );
+    post_card(&keeper, &change, &accepted).await;
+    let statuses = ticks_for(&keeper, &door, 3).await;
+    assert!(
+        opened_as(&statuses, "Place growth/release-helper on lab").is_some(),
+        "{statuses:#?} {}",
+        helper_why(&keeper)
+    );
+    // Refused: another image, or the file away.
+    let dir = TempDir::new().unwrap();
+    let keeper = door_keeper(&dir, &record, &door);
+    merged_declaration(&keeper, None, true).await;
+    ticks_for(&keeper, &door, 3).await;
+    let why = helper_why(&keeper);
+    assert!(
+        why.contains("its trial refused the image. Declare another image, or take the file away"),
+        "{why}"
+    );
+}

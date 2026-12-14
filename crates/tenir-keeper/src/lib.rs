@@ -272,6 +272,10 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// from when the keeper first sees its draft version placed: then it is
     /// ended, and its card says so ([`agent_trial::TRIAL_READ_WITHIN`]).
     pub trial_read_within: std::time::Duration,
+    /// How long a first placement found to wait for a card stays held
+    /// before the keeper reads the declaration's cards again
+    /// ([`PLACEMENT_HOLD_READ_AGAIN`]).
+    pub placement_read_again: std::time::Duration,
     /// What the build under way said of the room, by its entry, while the
     /// cluster seemed to lack it: kept until that entry closes, or until
     /// neither the record nor an open change holds it
@@ -429,6 +433,7 @@ impl<H, S> Keeper<H, S> {
             pull_waited: Mutex::new(BTreeMap::new()),
             driver_pass: served::DRIVER_PASS,
             trial_read_within: agent_trial::TRIAL_READ_WITHIN,
+            placement_read_again: PLACEMENT_HOLD_READ_AGAIN,
             room_said: Mutex::new(None),
             serving: Mutex::new(served::Serving::default()),
             checker: NoChecks,
@@ -537,6 +542,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             pull_waited: self.pull_waited,
             driver_pass: self.driver_pass,
             trial_read_within: self.trial_read_within,
+            placement_read_again: self.placement_read_again,
             room_said: self.room_said,
             serving: self.serving,
             checker,
@@ -1387,16 +1393,20 @@ where
     }
 
     /// The accepted agents not placed yet whose first placement waits, and
-    /// why: what is placed is what a card of its declaration tried. For
+    /// why: what is placed is what a card of its declaration named. For
     /// each, the keeper finds the commit that last changed its file on
-    /// main and the pull request merged as that commit. Where that pull
-    /// request is a declaration, one Tenir picked up, and no card of
-    /// Tenir's on it names the file's image, the placement waits, saying
-    /// what to do: so a declaration merged by hand with an image changed
-    /// after the card, or one merged with no card at all, places no image
-    /// a card did not try. A file that came by no declaration, written by
-    /// hand in a pull request Tenir never picked up, is the gate's to judge,
-    /// and is not held here; nor is one whose commit the host cannot place.
+    /// main and every merged pull request the Git host lists for that
+    /// commit, however it was merged: a squash, a merge commit or a rebase.
+    /// Where one of them is a declaration, one Tenir picked up, and no card
+    /// of Tenir's on it names the file's image, the placement waits, saying
+    /// what to do. A file that came by no declaration, written by hand in a
+    /// pull request Tenir never picked up, is the gate's to judge, and is
+    /// not held here.
+    ///
+    /// A read that fails, of the history, of the host's answer or of the
+    /// comments, holds the placement and says what could not be read: the
+    /// next pass asks again. A hold is read again every
+    /// [`Self::placement_read_again`], so a card that lands later lifts it.
     async fn first_placement_holds(
         &self,
         record: &Snapshot,
@@ -1422,12 +1432,23 @@ where
         if firsts.is_empty() {
             return held;
         }
-        let Ok(repository) = self.source.history().await else {
-            return held;
+        let unread = |what: String| {
+            format!(
+                "it is not placed yet: Tenir could not read {what}, which it reads to find the card that named its image; it tries again at its next pass"
+            )
+        };
+        let repository = match self.source.history().await {
+            Ok(repository) => repository,
+            Err(e) => {
+                for (w, _) in firsts {
+                    held.insert(w.clone(), unread(format!("the record's history ({e})")));
+                }
+                return held;
+            }
         };
         for (w, dir) in firsts {
             let path = format!("workloads/{}/{}/workload.yaml", w.team, w.name);
-            let Ok(commit) = tenir_githost::repo::run(
+            let commit = match tenir_githost::repo::run(
                 &repository,
                 &[
                     "log",
@@ -1438,39 +1459,64 @@ where
                     "--",
                     &path,
                 ],
-            ) else {
-                continue;
+            ) {
+                Ok(commit) if !commit.trim().is_empty() => commit.trim().to_owned(),
+                Ok(_) => {
+                    held.insert(w.clone(), unread(format!("which commit brought {path}")));
+                    continue;
+                }
+                Err(e) => {
+                    held.insert(
+                        w.clone(),
+                        unread(format!("which commit brought {path} ({e})")),
+                    );
+                    continue;
+                }
             };
-            let commit = commit.trim().to_owned();
             let image = dir.workload.image.to_string();
             let key = (w.clone(), commit.clone(), image.clone());
             if let Some(found) = self
                 .trying
                 .lock()
                 .ok()
-                .and_then(|t| t.placement_checked(&key))
+                .and_then(|t| t.placement_checked(&key, self.placement_read_again))
             {
                 if let Some(why) = found {
                     held.insert(w.clone(), why);
                 }
                 continue;
             }
-            let Ok(Some(number)) = self
+            let numbers = match self
                 .host
-                .brought(&tenir_githost::Revision(commit.clone()))
+                .merged_changes(&tenir_githost::Revision(commit.clone()))
                 .await
-                .map(|b| b.and_then(|b| b.change))
-            else {
-                continue;
+            {
+                Ok(numbers) => numbers,
+                Err(e) => {
+                    held.insert(
+                        w.clone(),
+                        unread(format!("which pull request brought commit {commit} ({e})")),
+                    );
+                    continue;
+                }
             };
-            let change = tenir_githost::ChangeRef {
-                number,
-                branch: String::new(),
-            };
-            let Ok(comments) = self.host.comments(&change).await else {
-                continue;
-            };
-            let why = if declare::marked(&comments, charter, declare::DRAFTING) {
+            let mut why = None;
+            let mut failed = None;
+            for number in numbers {
+                let change = tenir_githost::ChangeRef {
+                    number,
+                    branch: String::new(),
+                };
+                let comments = match self.host.comments(&change).await {
+                    Ok(comments) => comments,
+                    Err(e) => {
+                        failed = Some(unread(format!("the comments of #{number} ({e})")));
+                        break;
+                    }
+                };
+                if !declare::marked(&comments, charter, declare::DRAFTING) {
+                    continue;
+                }
                 let bot = charter.bot.to_string();
                 let carded: Vec<String> = comments
                     .iter()
@@ -1485,19 +1531,31 @@ where
                     .map(|w| w.image.to_string())
                     .collect();
                 if carded.contains(&image) {
-                    None
-                } else if let Some(last) = carded.last() {
-                    Some(format!(
-                        "it is not placed: its image {image} is not the one Tenir's card on #{number}, the declaration that brought it, named, {last}, and what is placed is what a card tried. Declare the image again, so that Tenir tries it and posts its card, or change the file back to the card's image"
-                    ))
-                } else {
-                    Some(format!(
-                        "it is not placed: #{number}, the declaration that brought it, merged with no card of Tenir's naming its image {image}, and what is placed is what a card tried. Declare the image again, so that Tenir tries it and posts its card"
-                    ))
+                    why = None;
+                    break;
                 }
-            } else {
-                None
-            };
+                let refused = comments.iter().any(|c| {
+                    c.author.eq_ignore_ascii_case(&bot)
+                        && c.body.contains("<!-- tenir:declaration refused ")
+                });
+                why = Some(if let Some(last) = carded.last() {
+                    format!(
+                        "it is not placed: its image {image} is not the one Tenir's card on #{number}, the declaration that brought it, named, {last}, and what is placed is an image a card named. Declare the image again, so that Tenir posts a card that names it, or change the file back to the card's image"
+                    )
+                } else if refused {
+                    format!(
+                        "it is not placed: #{number}, the declaration that brought it, merged with no card of Tenir's naming its image {image}: its trial refused the image. Declare another image, or take the file away"
+                    )
+                } else {
+                    format!(
+                        "it is not placed: #{number}, the declaration that brought it, merged with no card of Tenir's naming its image {image}, and what is placed is an image a card named. Declare the image again, so that Tenir posts a card that names it"
+                    )
+                });
+            }
+            if let Some(failed) = failed {
+                held.insert(w.clone(), failed);
+                continue;
+            }
             if let Ok(mut trying) = self.trying.lock() {
                 trying.checked_placement(key, why.clone());
             }
@@ -7098,6 +7156,11 @@ fn plan_body(planned: &Planned) -> String {
         planned.component.reason
     )
 }
+
+/// How long a first placement found to wait for a card is held before the
+/// keeper reads the declaration's cards again: a card that lands later
+/// lifts the hold without a restart.
+pub const PLACEMENT_HOLD_READ_AGAIN: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// A card's body with the line that names the main it was made on, before
 /// Tenir's mark.
