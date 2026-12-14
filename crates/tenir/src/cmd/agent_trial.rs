@@ -159,12 +159,22 @@ fn urls(args: &AgentTrial) -> Result<(Url, Url), String> {
     if !args.ready.starts_with('/') {
         return Err("--ready: a path starts with /".into());
     }
+    tenir_record::agent::UrlPath::parse(&args.ready).map_err(|e| format!("--ready: {e}"))?;
     let ready = Url::parse(&format!("{base}{}", args.ready))
         .map_err(|e| format!("--ready: not a path: {e}"))?;
     let end = Url::parse(&format!("{base}/_tenir/session")).map_err(|e| format!("--url: {e}"))?;
+    // Both stay under the candidate route, whatever the URL parser made of
+    // the path.
+    let under = format!("{}/", base.path().trim_end_matches('/'));
     for url in [&ready, &end] {
         if url.scheme() != "https" || url.host_str() != base.host_str() {
             return Err("the trial's requests go to the door alone, over https".into());
+        }
+        if !url.path().starts_with(&under) {
+            return Err(format!(
+                "the trial's requests stay under {under} on the door, and {} does not",
+                url.path()
+            ));
         }
     }
     Ok((ready, end))
@@ -278,6 +288,13 @@ mod tests {
             ("https://user:pw@agents.tenir-door.svc/x", "/healthz"),
             (base, "healthz"),
             (base, "@elsewhere.example/x"),
+            // Out of the candidate route, plainly or percent-encoded.
+            (base, "/../../../growth/helper/_candidate/v1/x"),
+            (base, "/%2e%2e/%2E%2E/growth/helper"),
+            (base, "/.%2e/x"),
+            (base, "/./healthz"),
+            (base, "/a\\..\\..\\b"),
+            (base, "/a%2f..%2fb"),
         ] {
             assert!(super::urls(&args(url, ready)).is_err(), "{url} {ready}");
         }
