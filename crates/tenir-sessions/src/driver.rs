@@ -2676,6 +2676,17 @@ impl<L: Lease> Driver<L> {
             .insert(agent.agent.clone(), HeldFile::of(agent));
     }
 
+    /// The files a pass serves the agents from, in place of the last ones:
+    /// what moves and opens are held to from now on. A pass calls it where
+    /// it takes the files, on every replica and before it acts, so that a
+    /// replica that leads again holds no file of its earlier lead.
+    pub fn served<'a>(&self, files: impl IntoIterator<Item = &'a DriverFile>) {
+        *self.files_held() = files
+            .into_iter()
+            .map(|f| (f.agent.clone(), HeldFile::of(f)))
+            .collect();
+    }
+
     /// Whether the agent's file, as a pass was served it last, carries the
     /// retire mark.
     fn retiring_now(&self, agent: &Name) -> bool {

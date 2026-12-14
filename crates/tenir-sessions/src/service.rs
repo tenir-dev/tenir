@@ -343,6 +343,9 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                     next.insert(agent.clone(), last.clone());
                 }
             }
+            // What moves and opens are held to, on every replica, before
+            // this pass or any later one acts.
+            self.driver.served(next.values().map(|l| l.file.as_ref()));
             *files = next;
             self.note_named(began, naming.into_keys().collect());
         }
