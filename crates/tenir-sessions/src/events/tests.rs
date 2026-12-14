@@ -182,6 +182,88 @@ async fn each_session_s_revert_for_each_cause_is_its_own_event() {
     assert_eq!(written.creates().len(), 5);
 }
 
+/// Every session of an agent reverted together, or a caller who opens a
+/// new session for each crash, writes a bounded number of Events: at most
+/// [`SUBJECTS_MAX`] series with a subject for the agent's ConfigMap and
+/// `Reverted`, then one with none, which counts the rest and keeps the
+/// latest words. A series quiet for two windows frees its place. Fails
+/// without the cap: a thousand sessions are a thousand Events.
+#[tokio::test(start_paused = true)]
+async fn reverts_of_many_sessions_are_capped_series() {
+    let (written, events) = events(Arc::new(AtomicBool::new(true)));
+    for n in 0..1000 {
+        events.record_of(
+            notes(),
+            Reason::Reverted,
+            &format!("s{n} for a crash"),
+            format!("reverted session s{n}"),
+        );
+    }
+    // Another reason on the same object has its own places.
+    events.record_of(notes(), Reason::Crashed, "s0", "crashed s0");
+    events.settled().await;
+    let reverted: Vec<Event> = written
+        .creates()
+        .into_iter()
+        .filter(|e| e.reason.as_deref() == Some("Reverted"))
+        .collect();
+    assert_eq!(reverted.len(), SUBJECTS_MAX + 1);
+    assert_eq!(written.reasons().len(), SUBJECTS_MAX + 2);
+    // A session that has its own series keeps it past the cap.
+    events.record_of(notes(), Reason::Reverted, "s3 for a crash", "again s3");
+    // The rest are counted in the series with no subject, with the latest
+    // words.
+    advance(WINDOW).await;
+    events.flush();
+    events.settled().await;
+    let patches = written.patches();
+    let rest = patches
+        .iter()
+        .find(|(_, _, m)| m == "reverted session s999")
+        .expect("the latest words are kept");
+    assert_eq!(rest.1, 1000 - SUBJECTS_MAX as i32);
+    assert!(patches.iter().any(|(_, c, m)| m == "again s3" && *c == 2));
+    // Quiet for two windows: the places are free again.
+    advance(WINDOW * 2).await;
+    events.flush();
+    events.record_of(notes(), Reason::Reverted, "new for a crash", "new");
+    events.settled().await;
+    assert_eq!(
+        written.creates().last().unwrap().message.as_deref(),
+        Some("new")
+    );
+}
+
+/// A series whose write keeps failing stays, to be tried again, and is
+/// bounded by the same cap: a thousand subjects while the API server
+/// fails hold at most [`SUBJECTS_MAX`] + 1 series. Fails without the cap.
+#[tokio::test(start_paused = true)]
+async fn failing_writes_hold_a_bounded_number_of_series() {
+    let (written, events) = events(Arc::new(AtomicBool::new(true)));
+    written.broken.store(true, Ordering::SeqCst);
+    for round in 0..3 {
+        for n in 0..1000 {
+            events.record_of(
+                notes(),
+                Reason::Reverted,
+                &format!("r{round}s{n} for a crash"),
+                format!("reverted session r{round}s{n}"),
+            );
+        }
+        events.settled().await;
+        advance(WINDOW * 3).await;
+        events.flush();
+        events.settled().await;
+    }
+    assert!(events.failed() > 0);
+    assert_eq!(events.state().series.len(), SUBJECTS_MAX + 1);
+    written.broken.store(false, Ordering::SeqCst);
+    advance(WINDOW).await;
+    events.flush();
+    events.settled().await;
+    assert_eq!(written.creates().len(), SUBJECTS_MAX + 1);
+}
+
 /// Only the leader writes: a record made while the replica does not act is
 /// dropped, and not counted.
 #[tokio::test(start_paused = true)]

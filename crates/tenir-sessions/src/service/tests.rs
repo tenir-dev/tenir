@@ -862,3 +862,197 @@ async fn a_pass_writes_its_events_and_reminds_a_stale_last_file() {
         1
     );
 }
+
+/// The calls that change a session's version or a template's life.
+fn version_writes(fake: &Fake) -> Vec<String> {
+    fake.calls()
+        .into_iter()
+        .filter(|c| ["UpdateActor", "DeleteActorTemplate", "DeleteActor"].contains(&c.as_str()))
+        .collect()
+}
+
+/// An agent whose file has one version, no "move everyone" mark and no
+/// retire mark is served as before: its sessions are suspended, resumed
+/// and reverted on their template, and the passes move, end and delete
+/// nothing.
+#[tokio::test]
+async fn an_agent_with_one_version_no_mark_and_no_retire_changes_as_before() {
+    use tenir_substrate::control::{ActorExt, ate};
+
+    let r = rig().await;
+    let fake = r.fake.clone();
+    let service = service(r.driver, Fixed::of(&["notes"]));
+    service.tick().await.unwrap();
+    let agent = service.agent(&Name::new("notes").unwrap()).unwrap();
+    let c = tenir_record::agent::Caller::parse("support/nightly-triage").unwrap();
+    let driver = service.driver().clone();
+    let a = driver
+        .open_session(&agent, &session(&c, "a").ask())
+        .await
+        .unwrap()
+        .actor
+        .name()
+        .to_owned();
+    let template = fake.actor("growth", &a).unwrap().template().to_owned();
+    for why in [
+        crate::driver::SuspendFor::Idle,
+        crate::driver::SuspendFor::Save,
+    ] {
+        assert_eq!(fake.request("growth", &a).status, 200);
+        driver.suspend(&agent, &a, why).await.unwrap();
+        let tick = service.tick().await.unwrap();
+        assert_eq!(
+            tick.agents[0].versions,
+            Some(Ok(crate::driver::VersionsPass::default()))
+        );
+    }
+    assert_eq!(fake.request("growth", &a).status, 200);
+    fake.set_state("growth", &a, ate::ActorState::Crashed);
+    driver
+        .revert(&agent, &a, crate::driver::RevertFor::Crash)
+        .await
+        .unwrap();
+    service.tick().await.unwrap();
+    assert_eq!(fake.actor("growth", &a).unwrap().template(), template);
+    assert_eq!(fake.templates("growth"), [template]);
+    assert!(version_writes(&fake).is_empty(), "{:?}", fake.calls());
+}
+
+/// An agent served from its last file, because its ConfigMap's file cannot
+/// be taken now, gets nothing done about its versions: its last file may
+/// name templates or carry a retire mark that the ConfigMap no longer
+/// does. Fails when a pass acts on a last file.
+#[tokio::test]
+async fn an_agent_served_from_its_last_file_has_nothing_ended_or_deleted() {
+    let r = rig().await;
+    let fake = r.fake.clone();
+    let source = Fixed::of(&["notes"]);
+    {
+        let mut loaded = source.0.lock().unwrap();
+        let mut f = crate::testing::agent_file("notes", &[("v1", &["/data"])], "v1", 10);
+        f.retire = true;
+        loaded.agents[0].file = crate::testing::read(&f);
+    }
+    let service = service(r.driver, source);
+    // Served once from the file that is the last one after.
+    service.tick().await.unwrap();
+    // A session, and a template of a version the file does not name with
+    // no session on it.
+    let other = file("notes", &[("v2", &["/data"]), ("v3", &["/data"])], "v2", 10);
+    service.driver().ensure_templates(&other).await.unwrap();
+    let c = tenir_record::agent::Caller::parse("support/nightly-triage").unwrap();
+    service
+        .driver()
+        .open_session(&other, &session(&c, "a").ask())
+        .await
+        .unwrap();
+    unreadable(&service.source);
+    fake.forget_calls();
+    let tick = service.tick().await.unwrap();
+    assert!(tick.agents[0].from_last_file && tick.agents[0].file.retire);
+    assert_eq!(tick.agents[0].versions, None);
+    assert!(version_writes(&fake).is_empty(), "{:?}", fake.calls());
+    assert_eq!(fake.actors("growth").len(), 1);
+}
+
+/// The templates of an agent no ConfigMap names are left alone: the
+/// keeper takes them. Fails when a pass deletes them.
+#[tokio::test]
+async fn templates_of_an_agent_no_config_map_names_are_left_alone() {
+    let r = rig().await;
+    let fake = r.fake.clone();
+    let service = service(r.driver, Fixed::of(&["notes", "todos"]));
+    service.tick().await.unwrap();
+    service
+        .source
+        .0
+        .lock()
+        .unwrap()
+        .agents
+        .retain(|a| a.config_map != "todos");
+    for _ in 0..2 {
+        let tick = service.tick().await.unwrap();
+        assert_eq!(tick.agents.len(), 1);
+    }
+    assert_eq!(fake.templates("growth").len(), 2);
+    assert!(version_writes(&fake).is_empty(), "{:?}", fake.calls());
+    assert_eq!(service.left_said.lock().unwrap().len(), 1);
+}
+
+/// Serves `file` as the only agent of `source`'s next reads.
+fn serve(source: &Fixed, file: DriverFile) {
+    let mut loaded = source.0.lock().unwrap();
+    loaded.agents = vec![Found {
+        config_map: file.agent.as_str().to_owned(),
+        file,
+    }];
+}
+
+/// A replica that led, lost the lease while the agent's file dropped a
+/// version, and leads again holds a move to the file it read as a standby,
+/// not to the file of its earlier lead: a move with its old file, which
+/// marks the dropped version, makes that version's template nowhere again
+/// and points no session at it. Fails when the file a move is held to is
+/// written only where a leader makes sure of the templates.
+#[tokio::test]
+async fn a_replica_that_leads_again_holds_a_move_to_the_file_it_read_as_a_standby() {
+    use tenir_substrate::control::ActorExt;
+
+    let r = rig().await;
+    let fake = r.fake.clone();
+    let both = file("notes", &[("v1", &["/data"]), ("v2", &["/data"])], "v1", 10);
+    let only_v1 = file("notes", &[("v1", &["/data"])], "v1", 10);
+    let mut marked =
+        crate::testing::agent_file("notes", &[("v1", &["/data"]), ("v2", &["/data"])], "v1", 10);
+    marked.settings.new_sessions = Name::new("v2").unwrap();
+    marked.settings.move_everyone = Some(Name::new("v2").unwrap());
+    let marked = crate::testing::read(&marked);
+    let v2 = marked
+        .usable(&Name::new("v2").unwrap())
+        .unwrap()
+        .name
+        .clone();
+
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    let a = service(r.driver, Fixed::of(&[]));
+    let b = service(standby, Fixed::of(&[]));
+    serve(&a.source, both.clone());
+    serve(&b.source, both.clone());
+    assert!(a.tick().await.unwrap().leading);
+    let c = tenir_record::agent::Caller::parse("support/nightly-triage").unwrap();
+    // On v1, as the file gives new sessions.
+    let session_a = a
+        .driver()
+        .open_session(&both, &session(&c, "s").ask())
+        .await
+        .unwrap()
+        .actor
+        .name()
+        .to_owned();
+    assert!(fake.templates("growth").contains(&v2));
+
+    // B leads while the file drops v2, and deletes its template.
+    a.leadership().give_back().await.unwrap();
+    b.leadership().renew().await.unwrap();
+    serve(&b.source, only_v1.clone());
+    assert!(b.tick().await.unwrap().leading);
+    assert!(!fake.templates("growth").contains(&v2));
+    // A reads the same file as a standby, then leads again.
+    serve(&a.source, only_v1);
+    assert!(!a.tick().await.unwrap().leading);
+    b.leadership().give_back().await.unwrap();
+    a.leadership().renew().await.unwrap();
+
+    fake.forget_calls();
+    assert_eq!(
+        a.driver().move_everyone(&marked, &session_a).await.unwrap(),
+        crate::driver::Move::Stays
+    );
+    assert_eq!(fake.count("CreateActorTemplate"), 0);
+    assert_eq!(fake.count("UpdateActor"), 0);
+    assert!(!fake.templates("growth").contains(&v2));
+    assert_ne!(
+        fake.actor("growth", &session_a).unwrap().template(),
+        v2.as_str()
+    );
+}

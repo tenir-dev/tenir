@@ -60,6 +60,9 @@ pub(super) enum Busy {
     /// A revert to the last durable save: a crash, or a
     /// dead process.
     Reverting,
+    /// A suspended session pointed at the template of the version marked
+    /// "move everyone".
+    Moving,
 }
 
 /// Why a crashed session is left crashed, and refused.
@@ -334,6 +337,7 @@ impl Life {
             actor: actor.to_owned(),
             state: ate::ActorState::Suspended,
             changed: None,
+            template: None,
         });
         seen.state = ate::ActorState::Suspended;
         seen.changed = Some(std::time::SystemTime::now());
@@ -515,6 +519,7 @@ mod tests {
             actor: ONE.to_owned(),
             state,
             changed: None,
+            template: None,
         }]
     }
 

@@ -14,8 +14,14 @@
 //! | `SessionRefused` | Warning | the agent's ConfigMap | a new session was refused because the agent has `sessions.max` |
 //! | `Saved` | Normal | the agent's ConfigMap | a synchronous suspend put a session's files in storage |
 //! | `Crashed` | Warning | the agent's ConfigMap | a suspend found the session crashed, with Substrate's message |
-//! | `Reverted` | Warning | the agent's ConfigMap | a session was reverted to its last durable save, with why: Substrate's crash message, or that its process answered nothing; one series for each session and cause |
-//! | `SessionRemoved` | Normal | the agent's ConfigMap | a session was deleted (an idle candidate, a half-made one) |
+//! | `Reverted` | Warning | the agent's ConfigMap | a session was reverted to its last durable save, with why: Substrate's crash message, or that its process answered nothing; one series for each session and cause, up to 16 open at once, then one series for the rest |
+//! | `SessionRemoved` | Normal | the agent's ConfigMap | a session was deleted (an idle candidate, a half-made one, one of a retiring agent) |
+//! | `Moved` | Normal | the agent's ConfigMap | a suspended session was pointed at the template of the version marked "move everyone"; one series for each pair of versions |
+//! | `NotMoved` | Warning | the agent's ConfigMap | a session cannot move to the version marked "move everyone", since the two keep other directories: recorded once for each session and version, in a series of its own for the first 16 sessions open at once, and past them counted in one series for the agent, with the latest words |
+//! | `MoveFailed` | Warning | the agent's ConfigMap | a move failed: the session stays suspended on its version, and a later look tries again |
+//! | `TemplateDeleted` | Normal | the agent's ConfigMap | a template the agent's file no longer names, and no session is on, was deleted, or one of a retiring agent |
+//! | `TemplateKept` | Warning | the agent's ConfigMap | Agent Substrate refused the delete of such a template, with its message: kept, and a later pass looks again |
+//! | `Retired` | Normal | the agent's ConfigMap | a retiring agent has no session and no template left, as lists under the agent's lock read it: its ConfigMap may go. Said once by each replica that leads when it finds that, so once more after a change of leader |
 //! | `LeaseTaken` | Normal | the Lease | this replica began to act, taking a free lease or one another replica no longer held |
 //! | `LeaseLost` | Warning | the Lease | this replica acts again after its own lease lapsed |
 //!
@@ -31,11 +37,17 @@
 //! session and cause (`<actor> for a crash`, `<actor> for a dead
 //! process`), so two reverts of two sessions, or of one session for two
 //! causes, are two Events with their own words, and a session that
-//! crash-loops is still one write a window. That costs at most one write a
-//! window for each session reverted, and the driver reverts one session at
-//! most three times in ten minutes; a series with a subject is forgotten
-//! once it is written and quiet for two windows, so memory holds only the
-//! sessions reverted lately.
+//! crash-loops is still one write a window. **At most [`SUBJECTS_MAX`]
+//! series with a subject are open for each object and reason**: a record
+//! with a new subject past that is counted in the object and reason's
+//! series with no subject, so its count and its latest words are still
+//! written, in one more series. So every session of an agent crashing
+//! together, or a caller who opens a new session for each crash, costs at
+//! most [`SUBJECTS_MAX`] + 1 writes a window for each object and reason,
+//! and holds as many series in memory. A series with a subject is forgotten
+//! once it is written and quiet for two windows, which frees its place; one
+//! whose write keeps failing keeps its place, and is bounded by the same
+//! cap.
 //!
 //! **Never in the way.** A record writes nothing itself: the write runs on a
 //! task of its own, and one that fails is counted ([`Events::failed`]) and
@@ -74,6 +86,10 @@ pub const COMPONENT: &str = "tenir-session-driver";
 /// The most characters of an Event's message.
 const MESSAGE_MAX: usize = 1024;
 
+/// The most series with a subject open at once for each object and reason;
+/// past it, a record with a new subject goes in the series with none.
+pub const SUBJECTS_MAX: usize = 16;
+
 /// Why an Event is written: see the module's table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reason {
@@ -85,6 +101,12 @@ pub enum Reason {
     Crashed,
     Reverted,
     SessionRemoved,
+    Moved,
+    NotMoved,
+    MoveFailed,
+    TemplateDeleted,
+    TemplateKept,
+    Retired,
     LeaseTaken,
     LeaseLost,
 }
@@ -100,6 +122,12 @@ impl Reason {
             Reason::Crashed => "Crashed",
             Reason::Reverted => "Reverted",
             Reason::SessionRemoved => "SessionRemoved",
+            Reason::Moved => "Moved",
+            Reason::NotMoved => "NotMoved",
+            Reason::MoveFailed => "MoveFailed",
+            Reason::TemplateDeleted => "TemplateDeleted",
+            Reason::TemplateKept => "TemplateKept",
+            Reason::Retired => "Retired",
             Reason::LeaseTaken => "LeaseTaken",
             Reason::LeaseLost => "LeaseLost",
         }
@@ -113,10 +141,16 @@ impl Reason {
             | Reason::SessionRefused
             | Reason::Crashed
             | Reason::Reverted
+            | Reason::NotMoved
+            | Reason::MoveFailed
+            | Reason::TemplateKept
             | Reason::LeaseLost => "Warning",
             Reason::TemplateCreated
             | Reason::Saved
             | Reason::SessionRemoved
+            | Reason::Moved
+            | Reason::TemplateDeleted
+            | Reason::Retired
             | Reason::LeaseTaken => "Normal",
         }
     }
@@ -213,6 +247,18 @@ struct State {
     series: BTreeMap<Key, Series>,
     /// Each agent's ConfigMap, as the last pass served it.
     config_maps: BTreeMap<String, String>,
+}
+
+impl State {
+    /// How many series with a subject `object` and `reason` hold.
+    fn subjects(&self, object: &Object, reason: Reason) -> usize {
+        let from = (object.clone(), reason, String::new());
+        self.series
+            .range(from..)
+            .take_while(|((o, r, _), _)| o == object && *r == reason)
+            .filter(|((_, _, subject), _)| !subject.is_empty())
+            .count()
+    }
 }
 
 struct Inner {
@@ -320,8 +366,14 @@ impl Events {
             }
             message.truncate(end);
         }
-        let key = (object, reason, subject.to_owned());
         let mut state = self.state();
+        let mut key = (object, reason, subject.to_owned());
+        if !subject.is_empty()
+            && !state.series.contains_key(&key)
+            && state.subjects(&key.0, reason) >= SUBJECTS_MAX
+        {
+            key.2 = String::new();
+        }
         let series = state.series.entry(key.clone()).or_insert(Series {
             name: None,
             count: 0,

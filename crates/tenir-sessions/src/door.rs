@@ -213,6 +213,12 @@
 //! replica let in may still be in flight, and their log lines may never
 //! come here.
 //!
+//! When the agent's file marks a version "move everyone", each suspend
+//! moves its session to it in the same act, and the sweep moves the
+//! sessions that were suspended already, [`MOVES_AT_ONCE`] at a time, each
+//! marked as a suspend is: a request that comes meanwhile waits for the
+//! move as for a suspend, then resumes the session on the marked version.
+//!
 //! # What goes wrong
 //!
 //! - **A worker that drains.** The sweep lists the worker pods marked for
@@ -417,6 +423,12 @@ pub const SUSPEND_BACKOFF_FIRST: Duration = Duration::from_secs(2);
 pub const SUSPEND_BACKOFF_MOST: Duration = Duration::from_secs(60);
 /// How many suspends and ends one sweep runs at once.
 pub const SWEEP_IN_FLIGHT: usize = 16;
+/// How many sessions, suspended when their agent's file marked a version
+/// "move everyone", one sweep moves at most: each a read, a template read
+/// and an `UpdateActor` under the session's lock, a second apart from the
+/// next sweep's, so that a mark on an agent with thousands of suspended
+/// sessions is a bounded load on Agent Substrate.
+pub const MOVES_AT_ONCE: usize = 8;
 /// How often an access-log stream looks whether this replica still serves:
 /// a stream ends within this of the replica no longer serving (about
 /// 100 ms is the aim).

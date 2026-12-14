@@ -34,9 +34,13 @@
 //! - **Lifecycle**: idle suspends, saves, expiry, the idle delete of
 //!   candidate sessions, the end of a session at its caller's request and
 //!   room under `atOnce` are the door's server's ([`door::Door::sweep`]),
-//!   timed from the requests in flight it counts. Not built yet:
-//!   draining workers, reverts after crashes ([`Driver::revert`]) and moving
-//!   sessions to a new version ([`Driver::move_to`]).
+//!   timed from the requests in flight it counts, and so are draining
+//!   workers, reverts after crashes ([`Driver::revert`]) and moves of
+//!   suspended sessions to the version marked "move everyone"
+//!   ([`Driver::move_everyone`]).
+//! - **Versions**: a pass deletes the templates no session is left on, and
+//!   ends a retiring agent's sessions, then its templates
+//!   ([`Driver::versions_pass`]).
 
 pub mod ask;
 pub mod caller;
