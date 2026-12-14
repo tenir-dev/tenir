@@ -115,35 +115,6 @@ impl<L> Drop for Marked<L> {
     }
 }
 
-/// A session reserved to make room for `actor` ([`super::life::Life`]'s
-/// `reserved`), from the question's `Door::before_find` to its
-/// `Door::place`: the reservation goes when it is released, under the lock,
-/// or when this is dropped. Never dropped with the server's lock held.
-pub(super) struct Reservation<L> {
-    door: Door<L>,
-    actor: String,
-    released: bool,
-}
-
-impl<L> Reservation<L> {
-    /// Gives the reservation back, with the lock held.
-    fn release(&mut self, flight: &mut Flight) {
-        if !std::mem::replace(&mut self.released, true) {
-            flight.life.reserved.remove(&self.actor);
-        }
-    }
-}
-
-impl<L> Drop for Reservation<L> {
-    fn drop(&mut self) {
-        if !self.released {
-            let inner = Arc::clone(&self.door.inner);
-            let mut flight = lock(&inner.flight);
-            self.release(&mut flight);
-        }
-    }
-}
-
 /// A question counted as waiting for its session's suspend, under the lock
 /// that found the suspend under way, until this is dropped: its session
 /// keeps its place through the suspend. Never dropped with the server's
@@ -571,20 +542,23 @@ impl<L: Lease> Door<L> {
     /// that runs all it may with none to suspend are refused; a session
     /// whose place waits for a suspend under way waits for it, until
     /// `deadline`. A session that needs room has the session whose suspend
-    /// would make it reserved here, before its find and its open, and gets
-    /// the reservation for [`Door::place`]: of two new sessions that need
-    /// the one place a suspend can free, the second finds no session to
-    /// suspend and is refused before anything is opened for it. A
-    /// reservation suspends nothing and keeps nothing waiting: a request of
-    /// the reserved session is let in, which takes the reservation away.
-    /// Dropped, as when the find or the open fails, the reservation gives the
-    /// session back.
+    /// would make it reserved here, before its find and its open: of two
+    /// new sessions that need the one place a suspend can free, the second
+    /// finds no session to suspend and is refused before anything is opened
+    /// for it. A reservation suspends nothing and keeps nothing waiting: a
+    /// request of the reserved session is let in, which takes the
+    /// reservation away. It is kept for the session it was made for, not
+    /// for this question: a find or an open goes on when the door gives up
+    /// the question, and the caller's retry finds the reservation its own.
+    /// It goes when that session's place is looked at ([`Door::place`]),
+    /// when its find or open fails, or after [`super::HOLD_FOR`], as a held
+    /// place does.
     pub(super) async fn before_find(
         &self,
         file: &DriverFile,
         actor: &str,
         deadline: Instant,
-    ) -> Result<Option<Reservation<L>>, Refused> {
+    ) -> Result<(), Refused> {
         self.ensure_listed().await?;
         let hold = self.hold();
         loop {
@@ -594,15 +568,13 @@ impl<L: Lease> Door<L> {
                 flight.life.give_up_held(now, hold);
                 match self.place_of(&flight, file, actor) {
                     Place::No(refused) => return Err(refused),
-                    Place::Free => return Ok(None),
+                    Place::Free => return Ok(()),
+                    // Its own, made for an earlier question of it.
+                    Place::Room if flight.life.reserved.contains_key(actor) => return Ok(()),
                     Place::Room => match self.victim(&flight, file, actor, now) {
                         Some((victim, _)) => {
                             flight.life.reserved.insert(actor.to_owned(), (victim, now));
-                            return Ok(Some(Reservation {
-                                door: self.clone(),
-                                actor: actor.to_owned(),
-                                released: false,
-                            }));
+                            return Ok(());
                         }
                         None => Err(self.running_said(&flight, file, now)),
                     },
@@ -689,10 +661,9 @@ impl<L: Lease> Door<L> {
     /// `actor`, its other questions wait for that suspend, until `deadline`,
     /// and make no room of their own: one place for one session.
     ///
-    /// `reserved` is the reservation [`Door::before_find`] made before the
-    /// find. It is given back in the step that looks at the place again, and
-    /// the session to suspend chosen anew in that same step, by the same
-    /// rules: what the find and the open took meanwhile (a new term of the
+    /// The reservation [`Door::before_find`] made for `actor` is given back
+    /// in the step that looks at the place again, and the session to suspend
+    /// chosen anew in that same step, by the same rules: what the find and the open took meanwhile (a new term of the
     /// lease, a place freed, a request of the reserved session, a quieter
     /// session) counts, and nothing comes between. A request let in here
     /// takes away any reservation of its own session to make room for
@@ -703,7 +674,6 @@ impl<L: Lease> Door<L> {
         actor: &str,
         request_id: &str,
         deadline: Instant,
-        mut reserved: Option<Reservation<L>>,
     ) -> Result<(), Refused> {
         let limit = self.limit_of(file);
         let hold = self.hold();
@@ -712,9 +682,7 @@ impl<L: Lease> Door<L> {
             self.ensure_listed().await?;
             let room = {
                 let mut flight = lock(&self.inner.flight);
-                if let Some(reserved) = reserved.as_mut() {
-                    reserved.release(&mut flight);
-                }
+                flight.life.reserved.remove(actor);
                 let now = Instant::now();
                 flight.life.give_up_held(now, hold);
                 match self.place_of(&flight, file, actor) {
@@ -753,9 +721,6 @@ impl<L: Lease> Door<L> {
                     },
                 }
             };
-            // Released above, with the lock held: dropped here, it only
-            // wakes the questions that wait.
-            drop(reserved.take());
             let (victim, marked) = match room {
                 Next::Room(victim, marked) => (victim, marked),
                 Next::Wait(waiting) => {

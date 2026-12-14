@@ -1621,21 +1621,26 @@ impl<L: Lease> Door<L> {
         // What this server knows of the session's life, before any call: a
         // crashed session, one being suspended or ended, and an agent that
         // runs all it may with none to suspend are refused here.
-        let reserved = self.before_find(&file, &actor, deadline).await?;
+        self.before_find(&file, &actor, deadline).await?;
         let term = self.driver().leadership().term();
         if lock(&self.inner.known).holds(term, &actor) {
             bump(&self.inner.counters.from_memory);
-        } else {
-            self.find_or_open(&file, &caller, &question.route, &ask, &actor, term)
-                .await?;
+        } else if let Err(refused) = self
+            .find_or_open(&file, &caller, &question.route, &ask, &actor, term)
+            .await
+        {
+            // The session reserved to make its room is given back.
+            lock(&self.inner.flight).life.reserved.remove(&actor);
+            return Err(refused);
         }
         // Anything above may have waited: a replica that stopped acting
         // meanwhile refuses.
         if !self.acting() {
+            lock(&self.inner.flight).life.reserved.remove(&actor);
             return Err(not_acting());
         }
         // A place to run, and the request counted in flight, in one step.
-        self.place(&file, &actor, question.request_id, deadline, reserved)
+        self.place(&file, &actor, question.request_id, deadline)
             .await?;
         Ok(actor)
     }

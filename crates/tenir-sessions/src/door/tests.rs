@@ -2817,6 +2817,55 @@ async fn a_session_reserved_for_an_open_that_fails_is_given_back() {
     assert_eq!(state(&r, &one), ActorState::Suspended);
 }
 
+/// The door gives up a new session's question while its actor is still
+/// being opened, slowly; the open goes on as its own task, and so does the
+/// reservation of the session that will make its room: a second new
+/// session that comes meanwhile finds nothing to suspend and is refused
+/// before anything is opened for it, and the first one's retry gets in.
+/// Fails when the reservation goes with the question.
+#[tokio::test]
+async fn a_reservation_outlives_the_question_envoy_gives_up_and_the_retry_finds_it() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 1;
+    }))
+    .await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.delay("CreateActor", Duration::from_millis(1500));
+    let door = r.door.clone();
+    let first = tokio::spawn(async move {
+        door.decide(&serving("x", Claims::Pod(LISTED_POD), Some("new")))
+            .await
+    });
+    under_way(&r, "CreateActor").await;
+    // The door gives the question up; the open goes on.
+    first.abort();
+    let _ = first.await;
+    let made = r.fake.count("CreateActor");
+    let other = r
+        .door
+        .decide(&serving("x", Claims::Pod(LISTED_POD), Some("other")))
+        .await;
+    assert!(is_at_once(&other), "{other:?}");
+    assert_eq!(
+        r.fake.count("CreateActor"),
+        made,
+        "nothing opened for other"
+    );
+    let again = r
+        .door
+        .decide(&serving("x", Claims::Pod(LISTED_POD), Some("new")))
+        .await;
+    assert!(matches!(again, Decision::Allowed { .. }), "{again:?}");
+    assert_eq!(
+        r.fake.count("CreateActor"),
+        made,
+        "the retry opened nothing"
+    );
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+}
+
 /// A session reserved to make room is not being suspended: a request of
 /// its own that comes while the new session's actor is opened is let in at
 /// once, which takes the reservation away; the new session then finds no
