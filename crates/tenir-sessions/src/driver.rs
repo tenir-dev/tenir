@@ -2856,11 +2856,12 @@ impl<L: Lease> Driver<L> {
         let mut deleted = Vec::new();
         if sessions.is_empty() {
             deleted = self.delete_unused(agent, actors, templates, true).await?;
-            let left = templates
-                .iter()
-                .filter(|t| self.ours(agent, t) && !deleted.iter().any(|d| d == template_name(t)))
-                .count();
-            retiring.done = left == 0;
+            // Nothing left, as a list taken once more under the agent's lock
+            // reads it: an open that took the file before the retire mark,
+            // and waited for the lock a delete held, has made its template
+            // and its session by then, or makes them after this list, under
+            // the lock, and the next pass ends them.
+            retiring.done = self.nothing_left(agent).await?;
         }
         let mut retired = self.retired();
         let count = retired.entry(agent.agent.clone()).or_default();
@@ -2879,6 +2880,19 @@ impl<L: Lease> Driver<L> {
             deleted,
             retiring: Some(retiring),
         })
+    }
+
+    /// Whether Agent Substrate holds no session and no template of
+    /// `agent`, as lists taken under the agent's lock read it.
+    async fn nothing_left(&self, agent: &DriverFile) -> Result<bool, Error> {
+        let _held = self.lock(&agent.agent).await;
+        self.leadership.require()?;
+        let actors = self.control.list_actors(&self.atespace).await?;
+        if actors.iter().any(|a| is_session_of(&agent.agent, a.name())) {
+            return Ok(false);
+        }
+        let templates = self.control.list_templates(&self.atespace).await?;
+        Ok(!templates.iter().any(|t| self.ours(agent, t)))
     }
 
     fn retired(&self) -> std::sync::MutexGuard<'_, BTreeMap<Name, RetireCount>> {
