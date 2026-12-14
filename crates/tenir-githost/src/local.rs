@@ -339,16 +339,25 @@ impl LocalHost {
     /// Brings main into the branch of `change` with a merge, as `login`
     /// would with GitHub's "Update branch": the gate then judges the pull
     /// request's own changes over main as it is. Whether it moved the
-    /// branch: a branch that holds main already is left as it is.
+    /// branch: a branch that holds main already is left as it is. A merge
+    /// that stops on a conflict is aborted and nothing is pushed: the error
+    /// says to bring main in by hand.
     pub fn bring_main_as(&self, change: &ChangeRef, login: &str) -> Result<bool, Error> {
         let _held = self.lock.lock().expect("the lock");
         let mut pull = self.load(change.number)?;
         self.work.fetch()?;
         self.work.checkout(&pull.branch)?;
         let before = self.work.rev_parse("HEAD")?;
-        let after = self
+        let after = match self
             .work
-            .merge(MAIN, &format!("Merge branch '{MAIN}' into {}", pull.branch))?;
+            .merge(MAIN, &format!("Merge branch '{MAIN}' into {}", pull.branch))
+        {
+            Ok(after) => after,
+            Err(Error::Conflict(_)) => {
+                return Err(Error::Host(conflict_words(change.number)));
+            }
+            Err(e) => return Err(e),
+        };
         if after == before {
             return Ok(false);
         }
@@ -736,4 +745,12 @@ impl GitHost for LocalHost {
         self.run(&mut pull)?;
         self.save(&pull)
     }
+}
+
+/// What `tenir accept` says when main cannot be brought into a declaration
+/// without a conflict.
+pub fn conflict_words(number: u64) -> String {
+    format!(
+        "main cannot be brought into pull request #{number}: its changes and main's conflict. Bring main into its branch by hand, resolving the conflict, then accept again; nothing was pushed, and the checkout is as it was"
+    )
 }
