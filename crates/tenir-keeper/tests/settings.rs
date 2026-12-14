@@ -4156,8 +4156,7 @@ async fn a_driver_lost_after_the_pause_past_its_time_fails_the_step_and_the_undo
     for words in [
         "session-drivers: the session driver of growth has not led since ",
         "0 of 2 replicas ready",
-        "The pause step's undo lifts the pause, so every task's schedule goes on and the workers keep their settings; answering retry pauses them again.",
-        "An agent cannot be taken off yet, so the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace, and then answer retry",
+        "The pause step's undo lifts the pause, so every task's schedule goes on and the workers keep their settings. An agent cannot be taken off yet, so the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace, and then answer retry, which pauses them again",
         "This pull request lifts the pause",
     ] {
         assert!(said.contains(words), "{words:?} in {said}");
@@ -4237,16 +4236,13 @@ async fn a_driver_lost_after_agent_substrate_s_pause_past_its_time_fails_the_ste
         .find(|d| d.is_open() && d.cause.starts_with("check/agent-substrate/"))
         .expect("ops' decision");
     assert!(
-        decision.options[0].cost.contains(
-            "Answer retry only once every team's session driver has led again for a minute"
-        ),
+        decision.options[0].cost.contains("It does not run the pause step again: the step's undo closed the upgrade's changelog entry, and the record does not accept a step added to a closed entry."),
         "{:#?}",
         decision.options
     );
     for words in [
         "session-drivers: the session driver of growth",
-        "Every task's schedule stays paused while ops decide, and answering leave keeps them paused; they resume when the upgrade ends.",
-        "the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace, and then answer retry",
+        "Every task's schedule stays paused while ops decide, and answering leave keeps them paused. Answering retry does not run the pause step again: its undo closed the upgrade's changelog entry",
     ] {
         assert!(
             decision.question.contains(words),

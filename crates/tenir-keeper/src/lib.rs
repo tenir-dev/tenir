@@ -4073,7 +4073,7 @@ where
             result: CheckResult::Failed,
             at: now(),
             evidence: format!(
-                "the session driver of {} has not led since {}, over the {}m a step that restarts the workers waits for it ({}). {then} An agent cannot be taken off yet, so the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace, and then answer retry",
+                "the session driver of {} has not led since {}, over the {}m a step that restarts the workers waits for it ({}). {then}",
                 down.names.join(", "),
                 down.since,
                 self.drivers_within.as_secs() / 60,
@@ -5114,7 +5114,10 @@ where
                         at,
                         evidence: evidence.clone(),
                     },
-                    self.drivers_check(&down, DRIVERS_PAUSE_LIFTS),
+                    self.drivers_check(
+                        &down,
+                        &format!("{DRIVERS_PAUSE_LIFTS} {DRIVERS_MEND}, which pauses them again"),
+                    ),
                 ];
                 return self
                     .pause_failed(record, head, platform, component, change, checks)
@@ -5885,14 +5888,19 @@ where
                     )
                     .await);
             }
-            // `main` keeps an upgrade's schedules paused after any of its
-            // failed steps, whatever ops answer, but `retry`.
+            // The schedules are paused only when this step is the pause.
+            // Its undo, a revert that does not take the upgrade back whole,
+            // closes the changelog entry and keeps the upgrade's marker, as
+            // for a pause that fails for any reason: the schedules stay
+            // paused whatever ops answer, and `retry` cannot add a try to
+            // the closed entry. A step before the pause undoes by restoring,
+            // and `retry` runs it again.
             let then = if change.paused {
-                DRIVERS_PAUSE_STAYS
+                DRIVERS_PAUSE_STAYS.to_owned()
             } else {
-                "Nothing is paused."
+                format!("Nothing is paused. {DRIVERS_MEND}")
             };
-            checks.push(self.drivers_check(&down, then));
+            checks.push(self.drivers_check(&down, &then));
             failed = true;
         }
         let passed = !failed;
@@ -6077,7 +6085,12 @@ where
         // only once it has led for `drivers_lead_for`, so a retry before
         // then fails at once: the decision says what to wait for.
         if drivers_failed && let Some(retry) = decision.options.first_mut() {
-            retry.cost = format!("{} {DRIVERS_RETRY}", retry.cost);
+            let words = if change.paused {
+                DRIVERS_RETRY_CLOSED
+            } else {
+                DRIVERS_RETRY
+            };
+            retry.cost = format!("{} {words}", retry.cost);
         }
         let decision_id = Id::new(execute::failed_decision_id(id, step.id.as_str(), tries))
             .map_err(|e| Error::Change(e.to_string()))?;
@@ -6246,12 +6259,20 @@ const DRIVERS_BEFORE: &str = "Nothing of the change has begun and nothing is pau
 
 /// What becomes of the schedules when a paused settings change's pause step
 /// fails for the drivers.
-const DRIVERS_PAUSE_LIFTS: &str = "The pause step's undo lifts the pause, so every task's schedule goes on and the workers keep their settings; answering retry pauses them again.";
+const DRIVERS_PAUSE_LIFTS: &str = "The pause step's undo lifts the pause, so every task's schedule goes on and the workers keep their settings.";
+
+/// The way on after a step failed for the drivers, where `retry` runs it
+/// again.
+const DRIVERS_MEND: &str = "An agent cannot be taken off yet, so the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace, and then answer retry";
 
 /// What becomes of the schedules when an upgrade's step fails for the
 /// drivers after its pause: they stay paused, as after any of its failed
 /// steps.
-const DRIVERS_PAUSE_STAYS: &str = "Every task's schedule stays paused while ops decide, and answering leave keeps them paused; they resume when the upgrade ends.";
+const DRIVERS_PAUSE_STAYS: &str = "Every task's schedule stays paused while ops decide, and answering leave keeps them paused. Answering retry does not run the pause step again: its undo closed the upgrade's changelog entry, and the record does not accept a step added to a closed entry. An agent cannot be taken off yet: mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace all the same";
+
+/// What ops read of `retry` in a decision about an upgrade's pause step
+/// that failed for the drivers (`DRIVERS_PAUSE_STAYS`).
+const DRIVERS_RETRY_CLOSED: &str = "It does not run the pause step again: the step's undo closed the upgrade's changelog entry, and the record does not accept a step added to a closed entry.";
 
 /// What ops read of `retry` in a decision about a step that failed for the
 /// drivers: a driver seen without a leader counts again only once it has
