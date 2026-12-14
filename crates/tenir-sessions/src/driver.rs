@@ -737,6 +737,8 @@ pub struct Driver<L> {
     refused_templates: std::sync::Mutex<BTreeMap<String, RefusedTemplate>>,
     /// [`TEMPLATE_RETRY_FIRST`], or less in a test.
     template_retry: Duration,
+    /// [`RETIRE_WAIT_SAID_AFTER`], or less in a test.
+    retire_wait_after: Duration,
     /// The sessions that cannot move to the version marked "move
     /// everyone", by session and the marked version's template: said once,
     /// and not tried again while the mark stays.
@@ -783,7 +785,29 @@ struct RetireCount {
     sessions: usize,
     templates: usize,
     said: bool,
+    /// The agent's sessions that Agent Substrate was deleting as the last
+    /// pass listed them, and since when this replica's passes have seen
+    /// each so: at most the agent's sessions.
+    deleting: BTreeMap<String, tokio::time::Instant>,
+    /// When the sessions still deleting past [`RETIRE_WAIT_SAID_AFTER`]
+    /// were last said.
+    waits_said: Option<tokio::time::Instant>,
 }
+
+/// How long a retiring agent's session may stay `DELETING` in Agent
+/// Substrate before the driver says that its retire waits for it. Agent
+/// Substrate deletes an actor within seconds, a slow worker's teardown
+/// within a minute or two; a session left deleting holds `Retired` back for
+/// as long, and nothing else would say why.
+pub const RETIRE_WAIT_SAID_AFTER: Duration = Duration::from_secs(5 * 60);
+
+/// How often, at most, the driver says again that a retire waits for
+/// sessions kept deleting: the time between two passes.
+pub const RETIRE_WAIT_SAID_EVERY: Duration = Duration::from_secs(30);
+
+/// How many of the sessions a retire waits for are named in what the
+/// driver says; the rest are counted.
+const RETIRE_WAIT_NAMED: usize = 10;
 
 /// A revert this replica sent whose answer it did not get.
 #[derive(Debug, Clone)]
@@ -1048,6 +1072,7 @@ impl<L: Lease> Driver<L> {
             events: None,
             refused_templates: std::sync::Mutex::new(BTreeMap::new()),
             template_retry: TEMPLATE_RETRY_FIRST,
+            retire_wait_after: RETIRE_WAIT_SAID_AFTER,
             unmovable: std::sync::Mutex::new(BTreeSet::new()),
             files_held: std::sync::Mutex::new(Served::default()),
             retired: std::sync::Mutex::new(BTreeMap::new()),
@@ -2936,7 +2961,12 @@ impl<L: Lease> Driver<L> {
     ///   templates are deleted, the ones the file names too. When lists
     ///   taken under the agent's lock find nothing left, a `Retired` Event
     ///   says so: once for each replica that leads then, so once more after
-    ///   a change of leader.
+    ///   a change of leader. A session that Agent Substrate keeps deleting
+    ///   holds that back: once this replica's passes have seen one so for
+    ///   [`RETIRE_WAIT_SAID_AFTER`], the driver says which sessions the
+    ///   retire still waits for, in its log and in one `RetireWaits` Event
+    ///   series for the agent, at most once every
+    ///   [`RETIRE_WAIT_SAID_EVERY`].
     ///
     /// It keeps nothing but what it says: a new leader, or a pass after a
     /// restart, goes on from what Agent Substrate holds.
@@ -2984,10 +3014,11 @@ impl<L: Lease> Driver<L> {
             }
         }
         retiring.left = sessions.len() - retiring.ended.len();
-        self.retired()
-            .entry(agent.agent.clone())
-            .or_default()
-            .sessions += retiring.ended.len();
+        let waits = self.retire_waits(agent, &sessions, retiring.ended.len());
+        if let Some(said) = waits {
+            eprintln!("tenir session-driver: {said}");
+            self.note(agent.agent.as_str(), Reason::RetireWaits, said);
+        }
         let mut deleted = Vec::new();
         if sessions.is_empty() {
             deleted = self.delete_unused(agent, actors, templates, true).await?;
@@ -3015,6 +3046,62 @@ impl<L: Lease> Driver<L> {
             deleted,
             retiring: Some(retiring),
         })
+    }
+
+    /// Counts the `ended` sessions of retiring `agent`, keeps since when
+    /// each of its `sessions` (as the pass listed them) has been seen
+    /// deleting, and says which the retire still waits for, when one has
+    /// been deleting for [`RETIRE_WAIT_SAID_AFTER`] and nothing was said
+    /// within [`RETIRE_WAIT_SAID_EVERY`].
+    fn retire_waits(
+        &self,
+        agent: &DriverFile,
+        sessions: &[&ate::Actor],
+        ended: usize,
+    ) -> Option<String> {
+        let now = tokio::time::Instant::now();
+        let deleting: BTreeSet<&str> = sessions
+            .iter()
+            .filter(|s| s.state() == ate::ActorState::Deleting)
+            .map(|s| s.name())
+            .collect();
+        let mut retired = self.retired();
+        let count = retired.entry(agent.agent.clone()).or_default();
+        count.sessions += ended;
+        count
+            .deleting
+            .retain(|name, _| deleting.contains(name.as_str()));
+        for name in deleting {
+            count.deleting.entry(name.to_owned()).or_insert(now);
+        }
+        let long: Vec<&str> = count
+            .deleting
+            .iter()
+            .filter(|(_, since)| now.duration_since(**since) >= self.retire_wait_after)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if long.is_empty()
+            || count
+                .waits_said
+                .is_some_and(|t| now.duration_since(t) < RETIRE_WAIT_SAID_EVERY)
+        {
+            return None;
+        }
+        let named: Vec<&str> = long.iter().take(RETIRE_WAIT_NAMED).copied().collect();
+        let said = format!(
+            "agent {} is retiring, and is not retired yet: Agent Substrate has kept {} of its session(s) deleting for {} s or more, and the driver waits for them to go before it deletes the agent's templates: {}{}",
+            agent.agent,
+            long.len(),
+            self.retire_wait_after.as_secs(),
+            named.join(", "),
+            if long.len() > named.len() {
+                format!(" and {} more", long.len() - named.len())
+            } else {
+                String::new()
+            }
+        );
+        count.waits_said = Some(now);
+        Some(said)
     }
 
     /// Whether Agent Substrate holds no session and no template of

@@ -22,6 +22,7 @@
 //! | `TemplateDeleted` | Normal | the agent's ConfigMap | a template the agent's file no longer names, and no session is on, was deleted, or one of a retiring agent |
 //! | `TemplateKept` | Warning | the agent's ConfigMap | Agent Substrate refused the delete of such a template, with its message: kept, and a later pass looks again |
 //! | `Retired` | Normal | the agent's ConfigMap | a retiring agent has no session and no template left, as lists under the agent's lock read it: its ConfigMap may go. Said once by each replica that leads when it finds that, so once more after a change of leader |
+//! | `RetireWaits` | Warning | the agent's ConfigMap | a retiring agent is not retired yet because Agent Substrate has kept some of its sessions deleting for five minutes or more: which ones, at most once every half minute |
 //! | `LeaseTaken` | Normal | the Lease | this replica began to act, taking a free lease or one another replica no longer held |
 //! | `LeaseLost` | Warning | the Lease | this replica acts again after its own lease lapsed |
 //!
@@ -107,6 +108,7 @@ pub enum Reason {
     TemplateDeleted,
     TemplateKept,
     Retired,
+    RetireWaits,
     LeaseTaken,
     LeaseLost,
 }
@@ -128,6 +130,7 @@ impl Reason {
             Reason::TemplateDeleted => "TemplateDeleted",
             Reason::TemplateKept => "TemplateKept",
             Reason::Retired => "Retired",
+            Reason::RetireWaits => "RetireWaits",
             Reason::LeaseTaken => "LeaseTaken",
             Reason::LeaseLost => "LeaseLost",
         }
@@ -144,6 +147,7 @@ impl Reason {
             | Reason::NotMoved
             | Reason::MoveFailed
             | Reason::TemplateKept
+            | Reason::RetireWaits
             | Reason::LeaseLost => "Warning",
             Reason::TemplateCreated
             | Reason::Saved

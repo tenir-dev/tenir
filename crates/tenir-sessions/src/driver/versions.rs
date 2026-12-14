@@ -914,6 +914,46 @@ async fn a_session_kept_deleting_is_ended_once_and_counted_once() {
     );
 }
 
+/// A session that Agent Substrate keeps `DELETING` is said once this
+/// replica's passes have seen it so for the bound: which sessions the
+/// retire still waits for, in one `RetireWaits` Event, not again at the
+/// next pass. Fails when such a session holds `Retired` back unsaid.
+#[tokio::test]
+async fn a_session_kept_deleting_past_the_bound_is_said() {
+    let mut r = rig().await;
+    let written = add_events(&mut r.driver, Duration::from_millis(10));
+    r.driver.retire_wait_after = Duration::from_millis(50);
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    let a = open(&r, &notes(), "a").await;
+    r.fake.delete_slowly(Duration::from_secs(60));
+    pass(&r, &retiring()).await;
+    assert_eq!(state(&r, &a), ate::ActorState::Deleting);
+    // Seen deleting from this pass on: not said yet.
+    assert!(!pass(&r, &retiring()).await.retiring.unwrap().done);
+    assert!(said(&r, &written, "RetireWaits").await.is_empty());
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    pass(&r, &retiring()).await;
+    pass(&r, &retiring()).await;
+    let waits = said(&r, &written, "RetireWaits").await;
+    assert_eq!(waits.len(), 1, "{waits:?}");
+    assert!(
+        waits[0].contains(&a) && waits[0].contains("1 of its session(s)"),
+        "{waits:?}"
+    );
+    // Past the Events' window: a second record would be written now.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    r.driver.events().unwrap().flush();
+    r.driver.events().unwrap().settled().await;
+    let again: Vec<_> = written
+        .patches()
+        .into_iter()
+        .filter(|(_, _, m)| m.contains("is not retired yet"))
+        .collect();
+    assert!(again.is_empty(), "said once: {again:?}");
+    r.fake.advance(Duration::from_secs(61));
+    assert!(pass(&r, &retiring()).await.retiring.unwrap().done);
+}
+
 /// `n` sessions of `notes`, opened.
 async fn sessions(r: &Rig, n: usize) {
     for i in 0..n {
