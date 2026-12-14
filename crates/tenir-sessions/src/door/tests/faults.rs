@@ -725,6 +725,70 @@ async fn an_agent_s_own_503_in_other_words_reads_nothing() {
     assert_eq!(state(&r, &one), ActorState::Running);
 }
 
+/// The router's refusals of one session make one read of it within
+/// [`LOOK_AGAIN_EVERY`], and a refusal after that time makes another.
+/// Fails without the rule for one session.
+#[tokio::test]
+async fn the_router_s_refusals_read_one_session_once_every_five_seconds() {
+    let r = settled_rig_for(
+        quick(|f| {
+            f.settings.suspend_after = every("1h");
+            f.settings.answer_within = every("10s");
+        }),
+        1,
+    )
+    .await;
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let (_, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+        ids.push(id);
+    }
+    r.fake.forget_calls();
+    for id in &ids[..3] {
+        r.door.logged(&router_refusal_line(id, 120));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(r.fake.count("GetActor"), 1, "{:?}", r.fake.calls());
+    tokio::time::sleep(LOOK_AGAIN_EVERY).await;
+    r.door.logged(&router_refusal_line(&ids[3], 120));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(r.fake.count("GetActor"), 2, "a read again past the 5 s");
+}
+
+/// A read that fails gives its slot back: after [`LOOKS_AT_ONCE`] reads
+/// that Agent Substrate refuses, the router's refusal of another session
+/// is still read. Fails when a failed read keeps its slot.
+#[tokio::test]
+async fn a_read_that_fails_gives_its_slot_back() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let mut ids = Vec::new();
+    for n in 0..=LOOKS_AT_ONCE {
+        let (_, id) = let_in(&r, Claims::Pod(LISTED_POD), &format!("s{n}")).await;
+        ids.push(id);
+    }
+    r.fake.forget_calls();
+    r.fake.fail(
+        "GetActor",
+        Code::Internal,
+        "the read fails",
+        u32::try_from(LOOKS_AT_ONCE).unwrap(),
+    );
+    for id in &ids[..LOOKS_AT_ONCE] {
+        r.door.logged(&router_refusal_line(id, 120));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(r.fake.count("GetActor"), LOOKS_AT_ONCE);
+    r.door
+        .logged(&router_refusal_line(&ids[LOOKS_AT_ONCE], 120));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        r.fake.count("GetActor"),
+        LOOKS_AT_ONCE + 1,
+        "its slot was given back"
+    );
+}
+
 /// A volley of the router's own refusals reads each session once within
 /// [`LOOK_AGAIN_EVERY`], and at most [`LOOKS_AT_ONCE`] sessions at once;
 /// the rest are left to the pass.
