@@ -381,8 +381,13 @@ where
             ));
         };
         let card = |outcome: Outcome| {
-            // A trial that ran says when, on the card's mark.
-            let run = matches!(outcome, Outcome::Passed { .. } | Outcome::Failed(_)).then(|| {
+            // A trial whose verdict came from the agent's own answers says
+            // when it ran, on the card's mark, and the next card carries
+            // it. One that failed for a passing reason (the Job could not
+            // ask the door, ran out of time, or its result was not read in
+            // time, or a measurement that tells nothing) gets no mark: the
+            // next card of the declaration tries again.
+            let run = matches!(outcome, Outcome::Passed { .. }).then(|| {
                 draft::TrialRun {
                     hash: carry.clone(),
                     at: jiff::Timestamp::now()

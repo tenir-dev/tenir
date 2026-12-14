@@ -4411,6 +4411,70 @@ async fn a_card_is_made_again_when_main_moves_in_what_it_reads() {
     assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+/// A trial that failed for a passing reason, here a Job that could not ask
+/// the door, is carried by no later card: when main moves in what the card
+/// reads, the card is made again from a new trial.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trial_that_failed_for_a_passing_reason_is_run_again_for_the_next_card() {
+    let record = all_placed();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let helper = keeper
+        .host
+        .open_change_as(declared_agent("helper"), "alice")
+        .unwrap();
+    *tries.seen.lock().unwrap() = Some(tenir_keeper::agent_trial::Seen {
+        error: Some("asking the door: connection refused".into()),
+        ..Default::default()
+    });
+    tick_until(&keeper, &door, 16, |k| {
+        card_of(k, &helper).is_some() && trial_entries(k).is_empty()
+    })
+    .await;
+    let first = card_of(&keeper, &helper).unwrap();
+    assert!(first.contains("could not ask the door"), "{first}");
+    assert!(!first.contains("tenir:trial-run"), "{first}");
+    *tries.seen.lock().unwrap() = Some(started_in(1_400));
+    let charter = String::from_utf8(record.files["charter/lab.yaml"].clone()).unwrap();
+    let edited = keeper
+        .host
+        .open_change(tenir_githost::NewChange {
+            branch: "charter-notify".into(),
+            title: "Name a channel".into(),
+            body: String::new(),
+            files: [(
+                "charter/lab.yaml".to_owned(),
+                Some(
+                    charter
+                        .replace("allocation: ask", "allocation: ask\n# a note")
+                        .into_bytes(),
+                ),
+            )]
+            .into(),
+        })
+        .await
+        .unwrap();
+    keeper.host.approve(&edited, "avery").unwrap();
+    keeper.host.merge(&edited).await.unwrap();
+    tick_until(&keeper, &door, 20, |k| {
+        bodies(k, &helper)
+            .iter()
+            .filter(|b| b.contains(tenir_keeper::draft::DRAFTED))
+            .count()
+            == 2
+            && trial_entries(k).is_empty()
+    })
+    .await;
+    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let second = bodies(&keeper, &helper)
+        .into_iter()
+        .rfind(|b| b.contains(tenir_keeper::draft::DRAFTED))
+        .unwrap();
+    assert!(second.contains("cold start 1.4 s"), "{second}");
+}
+
 /// A trial that runs again for the same entry, here after a card that
 /// found no room and a move of main in what it reads, waits for the door
 /// to serve its draft version again: the keeper forgets what it saw of an
