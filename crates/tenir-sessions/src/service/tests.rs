@@ -1406,3 +1406,96 @@ async fn a_pass_that_runs_on_into_a_new_term_makes_nothing_from_its_read() {
     assert_eq!(fake.count("CreateActorTemplate"), 0);
     assert!(fake.templates("growth").is_empty() && fake.actors("growth").is_empty());
 }
+
+/// A pass reads the term, and whether this replica acts, before it reads
+/// the files: a standby whose read is under way when it takes the lease
+/// serves those files as read while it did not act, and makes no new
+/// session from them until a pass of its term has read the files again.
+/// Fails when the pass asks after its read.
+#[tokio::test]
+async fn a_pass_reads_the_term_before_it_reads_the_files() {
+    let r = rig().await;
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    let b = Arc::new(Service::new(Arc::new(standby), Gated::of(&["notes"])));
+    b.source.hold_next();
+    let passing = {
+        let b = b.clone();
+        tokio::spawn(async move { b.tick().await })
+    };
+    b.source.held().await;
+    r.driver.leadership().give_back().await.unwrap();
+    b.leadership().renew().await.unwrap();
+    assert!(b.leadership().acting());
+    b.source.release();
+    let tick = passing.await.unwrap().unwrap();
+    assert!(!tick.leading, "{tick:?}");
+    assert!(!b.driver().files_of_term());
+    let notes = b.agent(&Name::new("notes").unwrap()).unwrap();
+    let c = tenir_record::agent::Caller::parse("support/nightly-triage").unwrap();
+    r.fake.forget_calls();
+    let early = b
+        .driver()
+        .open_session(&notes, &session(&c, "new").ask())
+        .await;
+    assert!(
+        matches!(
+            &early,
+            Err(crate::ask::OpenError::Later(Error::FilesNotRead { .. }))
+        ),
+        "{early:?}"
+    );
+    assert_eq!(r.fake.count("CreateActor"), 0);
+    assert_eq!(r.fake.count("CreateActorTemplate"), 0);
+}
+
+/// A lease that lapses and comes back to the same replica starts a pass at
+/// once, as a handover does: the new term's files are read without
+/// waiting for the time between passes. Fails when only a handover wakes
+/// the loop.
+#[tokio::test]
+async fn a_lease_that_lapses_and_comes_back_starts_a_pass_at_once() {
+    let r = rig().await;
+    // A replica of its own, on a lease that lasts 3 s, acted on for 2.
+    let timing = Timing {
+        duration: Duration::from_secs(3),
+        renew_every: Duration::from_secs(1),
+        attempt: Duration::from_millis(500),
+        margin: Duration::from_secs(1),
+        look_every: Duration::from_millis(100),
+        serve_lead: Duration::from_millis(100),
+    };
+    let lease = Memory::new();
+    let leadership = Arc::new(Leadership::new(
+        lease.holder("driver-c", timing.duration),
+        timing,
+    ));
+    let driver = Driver::new(r.control.clone(), &Name::new("growth").unwrap(), leadership);
+    let c = Arc::new(service(driver, Fixed::of(&["notes"])));
+    let (passes, stop, running) = run_kept(c.clone(), Duration::from_secs(600));
+    assert!(came(&passes, Duration::from_secs(5), |p| *p == Ok(true)).await);
+    let first = c.leadership().term();
+    lease.break_api(true);
+    let lapsed = Instant::now() + Duration::from_secs(5);
+    while c.leadership().acting() && Instant::now() < lapsed {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!c.leadership().acting());
+    lease.break_api(false);
+    let led = || {
+        passes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| **p == Ok(true))
+            .count()
+    };
+    let back = Instant::now() + Duration::from_secs(5);
+    while led() < 2 && Instant::now() < back {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(led() >= 2, "{:?}", passes.lock().unwrap());
+    assert!(c.leadership().term() > first);
+    assert!(c.driver().files_of_term());
+    stop.send(()).unwrap();
+    running.await.unwrap();
+}
