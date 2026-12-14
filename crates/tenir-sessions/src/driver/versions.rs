@@ -597,14 +597,26 @@ async fn a_retire_ends_a_session_busy_with_a_suspend_after_the_suspend() {
         while r.fake.in_server("SuspendActor") == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        pass(&r, &retiring()).await
+        let marked = retiring();
+        let passing = pass(&r, &marked);
+        tokio::pin!(passing);
+        loop {
+            tokio::select! {
+                done = &mut passing => break done,
+                () = tokio::time::sleep(Duration::from_millis(5)) => {
+                    // Read before the suspend's state: a delete counted
+                    // while the suspend is still under way cut it.
+                    let deleted = r.fake.count("DeleteActor");
+                    if r.fake.in_server("SuspendActor") == 1 {
+                        assert_eq!(deleted, 0, "a delete during the suspend");
+                    }
+                }
+            }
+        }
     };
     let (suspended, retired) = tokio::join!(suspending, retire);
     assert!(matches!(suspended.unwrap(), Suspended::Done(_)));
     assert_eq!(retired.retiring.unwrap().ended, std::slice::from_ref(&a));
-    let calls = r.fake.calls();
-    let at = |m: &str| calls.iter().position(|c| c == m).unwrap();
-    assert!(at("SuspendActor") < at("DeleteActor"), "{calls:?}");
     assert!(r.fake.actor(TEAM, &a).is_none());
 }
 
