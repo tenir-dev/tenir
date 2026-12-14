@@ -14,7 +14,7 @@
 //! | `SessionRefused` | Warning | the agent's ConfigMap | a new session was refused because the agent has `sessions.max` |
 //! | `Saved` | Normal | the agent's ConfigMap | a synchronous suspend put a session's files in storage |
 //! | `Crashed` | Warning | the agent's ConfigMap | a suspend found the session crashed, with Substrate's message |
-//! | `Reverted` | Warning | the agent's ConfigMap | a session was reverted to its last durable save, with Substrate's crash message |
+//! | `Reverted` | Warning | the agent's ConfigMap | a session was reverted to its last durable save, with why: Substrate's crash message, or that its process answered nothing; one series for each session and cause |
 //! | `SessionRemoved` | Normal | the agent's ConfigMap | a session was deleted (an idle candidate, a half-made one) |
 //! | `LeaseTaken` | Normal | the Lease | this replica began to act, taking a free lease or one another replica no longer held |
 //! | `LeaseLost` | Warning | the Lease | this replica acts again after its own lease lapsed |
@@ -26,7 +26,16 @@
 //! has passed (at the next record, or at the next pass's
 //! [`Events::flush`]). So an agent with many sessions costs at most one
 //! write a reason, an object and a window, whatever it does. The message is
-//! the latest record's.
+//! the latest record's. A record may name a subject in its series
+//! ([`Events::record_of`]): a `Reverted` Event is one series for each
+//! session and cause (`<actor> for a crash`, `<actor> for a dead
+//! process`), so two reverts of two sessions, or of one session for two
+//! causes, are two Events with their own words, and a session that
+//! crash-loops is still one write a window. That costs at most one write a
+//! window for each session reverted, and the driver reverts one session at
+//! most three times in ten minutes; a series with a subject is forgotten
+//! once it is written and quiet for two windows, so memory holds only the
+//! sessions reverted lately.
 //!
 //! **Never in the way.** A record writes nothing itself: the write runs on a
 //! task of its own, and one that fails is counted ([`Events::failed`]) and
@@ -196,9 +205,12 @@ struct Series {
     writing: bool,
 }
 
+/// A series: its object, its reason, and its subject (empty for none).
+type Key = (Object, Reason, String);
+
 #[derive(Default)]
 struct State {
-    series: BTreeMap<(Object, Reason), Series>,
+    series: BTreeMap<Key, Series>,
     /// Each agent's ConfigMap, as the last pass served it.
     config_maps: BTreeMap<String, String>,
 }
@@ -283,6 +295,19 @@ impl Events {
     /// series has not been written within the window, else counted. Dropped
     /// when this replica does not act.
     pub fn record(&self, object: Object, reason: Reason, message: impl Into<String>) {
+        self.record_of(object, reason, "", message);
+    }
+
+    /// Records `reason` on `object` with `message` in the series of
+    /// `subject` (a session and a cause): its own Event, as [`Events::record`]
+    /// writes one series.
+    pub fn record_of(
+        &self,
+        object: Object,
+        reason: Reason,
+        subject: &str,
+        message: impl Into<String>,
+    ) {
         if !(self.0.acting)() {
             return;
         }
@@ -295,7 +320,7 @@ impl Events {
             }
             message.truncate(end);
         }
-        let key = (object, reason);
+        let key = (object, reason, subject.to_owned());
         let mut state = self.state();
         let series = state.series.entry(key.clone()).or_insert(Series {
             name: None,
@@ -323,7 +348,14 @@ impl Events {
             return;
         }
         let mut state = self.state();
-        let keys: Vec<(Object, Reason)> = state.series.keys().cloned().collect();
+        let window = self.0.window;
+        state.series.retain(|(_, _, subject), series| {
+            subject.is_empty()
+                || series.writing
+                || series.count > series.written
+                || series.sent.is_none_or(|t| t.elapsed() < window * 2)
+        });
+        let keys: Vec<Key> = state.series.keys().cloned().collect();
         for key in keys {
             if let Some(series) = state.series.get_mut(&key)
                 && self.due(series)
@@ -351,13 +383,13 @@ impl Events {
     }
 
     /// Sends one write of `series` on a task of its own.
-    fn write(&self, key: &(Object, Reason), series: &mut Series) {
+    fn write(&self, key: &Key, series: &mut Series) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
         series.writing = true;
         series.sent = Some(Instant::now());
-        let (object, reason) = key.clone();
+        let (object, reason, subject) = key.clone();
         let name = series.name.clone();
         let count = series.count;
         let first = series.first;
@@ -391,7 +423,7 @@ impl Events {
             };
             {
                 let mut state = events.state();
-                if let Some(series) = state.series.get_mut(&(object, reason)) {
+                if let Some(series) = state.series.get_mut(&(object, reason, subject)) {
                     series.writing = false;
                     match written {
                         Ok(name) => {

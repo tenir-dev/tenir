@@ -1101,11 +1101,21 @@ impl<L: Lease> Driver<L> {
     /// an Event: `said` is why it was reverted.
     fn reverted(&self, agent: &DriverFile, actor: &str, said: &str) {
         self.count_revert(actor, tokio::time::Instant::now());
-        self.note(
-            agent.agent.as_str(),
-            Reason::Reverted,
-            format!("reverted session {actor} to its last durable save: {said}"),
-        );
+        // One series for each session and cause: two sessions' reverts, or
+        // one session's for two causes, do not hide each other.
+        let cause = if said == DEAD_PROCESS_SAID {
+            "a dead process"
+        } else {
+            "a crash"
+        };
+        if let Some(events) = &self.events {
+            events.record_of(
+                events.agent(agent.agent.as_str()),
+                Reason::Reverted,
+                &format!("{actor} for {cause}"),
+                format!("reverted session {actor} to its last durable save: {said}"),
+            );
+        }
     }
 
     fn counts(&self) -> std::sync::MutexGuard<'_, Counts> {

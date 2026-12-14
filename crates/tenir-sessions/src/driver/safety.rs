@@ -1575,7 +1575,8 @@ async fn settled_rig() -> Rig {
 /// A dead process is reverted: a running session with a durable save, no
 /// cut of the driver's since its first request was let in, and a replica
 /// that has led past its settle time. The `Reverted` Event says why in
-/// plain words.
+/// plain words, and a crash of another session in the same window writes
+/// its own. Fails when one agent's reverts share one series.
 #[tokio::test]
 async fn a_dead_process_is_reverted_and_the_event_says_why() {
     let mut r = settled_rig().await;
@@ -1596,6 +1597,24 @@ async fn a_dead_process_is_reverted_and_the_event_says_why() {
     assert_eq!(written.reasons(), ["Reverted"]);
     let said = written.creates()[0].message.clone().unwrap();
     assert!(said.contains(DEAD_PROCESS_SAID), "{said}");
+    // A crash of another session of the agent, within the same window, is
+    // an Event of its own with Agent Substrate's crash message, which the
+    // first does not hide.
+    let other = saved_running(&r, &agent, "other").await;
+    r.fake.kill_sandbox(TEAM, &other);
+    let done = r
+        .driver
+        .revert(&agent, &other, RevertFor::Crash)
+        .await
+        .unwrap();
+    assert!(matches!(done, Reverted::Done(_)), "{done:?}");
+    events.settled().await;
+    assert_eq!(written.reasons(), ["Reverted", "Reverted"]);
+    let said = written.creates()[1].message.clone().unwrap();
+    assert!(
+        said.contains(&other) && said.contains("Agent Substrate's crash message"),
+        "{said}"
+    );
 }
 
 /// The guard's rule on the driver's own cuts: a suspend of the session
