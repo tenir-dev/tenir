@@ -115,18 +115,7 @@ async fn serve(door: Door<MemoryLease>, tls: Arc<Tls>) -> SocketAddr {
 }
 
 async fn rig_with(file: DriverFile) -> Rig {
-    rig_quiet(file, None).await
-}
-
-/// A rig whose driver's quiet time after a suspend is `quiet`, or
-/// [`crate::driver::SUSPEND_QUIET`].
-async fn rig_quiet(file: DriverFile, quiet: Option<Duration>) -> Rig {
-    rig_tuned(file, |driver| {
-        if let Some(quiet) = quiet {
-            driver.set_suspend_quiet(quiet);
-        }
-    })
-    .await
+    rig_tuned(file, |_| {}).await
 }
 
 /// A rig whose driver `tune` sets before the door takes it.

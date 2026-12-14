@@ -71,10 +71,10 @@
 //! suspends an idle session and saves one that runs long with
 //! [`Driver::suspend`], and ends a session on its caller's request or once
 //! it has expired with [`Driver::end_session`], suspends the sessions of a
-//! draining worker, and reverts a crashed session with [`Driver::revert`].
-//! Left to other slices: moves ([`Driver::move_to`]), and a revert for a
-//! dead process ([`RevertFor::ConnectionTermination`], which nothing asks
-//! yet).
+//! draining worker, and reverts with [`Driver::revert`] a crashed session
+//! and one whose process answered nothing to two requests in a row
+//! ([`RevertFor::DeadProcess`]). Left to other slices: moves
+//! ([`Driver::move_to`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -348,22 +348,33 @@ pub enum RevertFor {
     /// one it still reads `RUNNING` (a memory kill was reported 2.9 s late on
     /// a cluster) is looked at again by a later pass.
     Crash,
-    /// The door saw `503 … connection termination` from a session that
-    /// Substrate still reads `RUNNING`, which is what a process that exited
-    /// gives, at `seen`: when the door saw it, by the door's access
-    /// log, on this replica's clock. The same answer is what a request in
-    /// flight gets when a suspend cuts it, so the driver never takes it
-    /// as a dead process when a suspend of that session was under way at
-    /// `seen`, ended within [`SUSPEND_QUIET`] before it, or started since,
-    /// nor when this replica had acted for less than that at `seen`
-    /// ([`Driver::suspending_at`]).
+    /// The session's process answered nothing to two requests in a row,
+    /// while Agent Substrate went on reading the session `RUNNING`: the
+    /// door's access log showed Agent Substrate's router answering both
+    /// itself, `503 … connection termination` with no
+    /// `x-envoy-upstream-service-time`, which is what a process that exited
+    /// inside a sandbox that runs gives on a real Agent Substrate. The door
+    /// decides that ([`crate::door`], "A dead process"); `since` is when
+    /// this replica let in the first of the two requests, on its clock, and
+    /// `settle` the agent's answer limit and the time a log line takes.
     ///
-    /// Nothing in Tenir asks it yet: the door's server does not act on a
-    /// 503, since that body is no proof of a dead process (the module
-    /// [`crate::door`], "Not here", and the comment in its access log's
-    /// handler for what a later change needs before it asks).
-    ConnectionTermination { seen: tokio::time::Instant },
+    /// The same answer is what a request gets when the driver's own
+    /// suspend, revert or end cuts it, so the driver reverts nothing when
+    /// one of those, or the open of a session under the same name, was
+    /// under way at `since` or ended at or after it, nor when this replica
+    /// had acted for less than `settle` at `since` ([`Driver::cut_since`]).
+    /// It reverts only a session it reads `RUNNING`, and one with no durable
+    /// save, or past the bound on reverts, it leaves as it is
+    /// ([`Reverted::LeftRunning`]): Agent Substrate runs it.
+    DeadProcess {
+        since: tokio::time::Instant,
+        settle: Duration,
+    },
 }
+
+/// Why a session was reverted for a dead process, in the driver's
+/// `Reverted` Event.
+pub const DEAD_PROCESS_SAID: &str = "its process answered nothing to two requests in a row: Agent Substrate's router answered both itself, 503 connection termination, while Agent Substrate still read the session running";
 
 /// How many crashes of one session the driver reverts within
 /// [`CRASH_WINDOW`]: the next is left crashed. A revert
@@ -420,11 +431,24 @@ pub enum Reverted {
     /// `REVERTING`), or Substrate does not read it crashed yet for a revert
     /// asked for a crash: no failure to count, and a later pass looks again.
     Later { state: String },
-    /// Not reverted: this replica is suspending the session, or did within
-    /// [`SUSPEND_QUIET`], or took the lease within it (the other replica may
-    /// have been suspending it), so `503 … connection termination` is no
-    /// proof of a dead process. A revert would drop the save under way.
-    Suspending,
+    /// Not reverted, for a dead process: the driver's own suspend, revert
+    /// or end of the session, or the open of a session under its name, may
+    /// have cut the requests whose 503s were taken as the proof, or this
+    /// replica had acted for less than its settle time when the first was
+    /// let in ([`Driver::cut_since`]). A revert would drop a save under way, or
+    /// throw away a session that answers.
+    Explained,
+    /// Not reverted, for a dead process: Agent Substrate does not read the
+    /// session `RUNNING` (`state`). A crash is the list's to find, and
+    /// reverted for that; a suspended session is not reverted at all.
+    NotRunning { state: String },
+    /// Not reverted, for a dead process: Agent Substrate holds no durable
+    /// save of the session, or this replica has reverted it as often as it
+    /// may ([`CRASHES_MOST`], [`CRASHES_MOST_NEW_LEADER`]). Agent Substrate
+    /// reads it running, so it is left as it is: not marked crashed, not
+    /// refused, and it keeps its place. Its caller reads the router's 503,
+    /// and may end it. `why` is for the log.
+    LeftRunning { why: String },
     /// Not reverted: Agent Substrate holds no durable snapshot of the
     /// session (it crashed before its first save, or every save of it is
     /// still on its node), so a revert has nothing to go back to. No run on
@@ -445,61 +469,73 @@ pub enum Reverted {
     },
 }
 
-/// How long after a suspend of a session ends, and after this replica
-/// starts to act, the driver does not take `503 … connection termination`
-/// from that session as a dead process. The door reports
-/// a cut request within seconds; a minute leaves room for a slow report,
-/// and costs a session whose process did die in that minute one more
-/// failed request before it is reverted.
-pub const SUSPEND_QUIET: Duration = Duration::from_secs(60);
-
-/// The suspends this replica has under way, and when each session's last
-/// one ended: what [`Driver::suspending_at`] answers from.
-#[derive(Debug, Default)]
-struct Suspends {
-    /// The suspends under way, by actor.
-    under_way: BTreeMap<String, usize>,
-    /// When the last suspend of each actor ended, for twice the quiet time:
-    /// a report of a 503 seen up to the quiet time ago is compared with
-    /// suspends that ended up to the quiet time before it.
-    ended: BTreeMap<String, tokio::time::Instant>,
-}
-
-/// A suspend under way: marked when this is made, and ended when it is
-/// dropped, whatever became of the suspend, a future dropped half-way
-/// included.
-struct Suspending<'a> {
-    suspends: &'a std::sync::Mutex<Suspends>,
-    actor: String,
-    quiet: Duration,
-}
-
-impl<'a> Suspending<'a> {
-    fn start(suspends: &'a std::sync::Mutex<Suspends>, actor: &str, quiet: Duration) -> Self {
-        let mut s = suspends.lock().unwrap_or_else(|e| e.into_inner());
-        *s.under_way.entry(actor.to_owned()).or_default() += 1;
-        Self {
-            suspends,
-            actor: actor.to_owned(),
-            quiet,
+impl Reverted {
+    /// Why a session was not reverted, for the log, when this is one of the
+    /// answers for a dead process that leave it as it was.
+    #[must_use]
+    pub fn said(&self) -> String {
+        match self {
+            Self::Explained => "the driver's own suspend, revert, end or open of it, or a change of leader, may have cut the requests whose 503s were the proof".to_owned(),
+            Self::NotRunning { state } => format!("Agent Substrate reads it {state}, not running"),
+            Self::LeftRunning { why } => format!(
+                "it is left running, as Agent Substrate runs it, and keeps its place: {why}"
+            ),
+            other => format!("{other:?}"),
         }
     }
 }
 
-impl Drop for Suspending<'_> {
+/// How long the driver keeps when it last cut each session
+/// ([`Driver::cut_since`]): longer than the door counts any request in
+/// flight (its answer limit, 5 minutes at most, and the time its log line
+/// takes), so that no line of a request the cut may have reached is
+/// compared with a record already forgotten.
+pub const CUTS_KEPT: Duration = Duration::from_secs(10 * 60);
+
+/// What this replica did to a session that cuts the requests in flight to
+/// it, or makes a new session of its name: a suspend, a revert, an end (a
+/// delete), and the create of a session. Those under way, and when the last
+/// of each session ended: what [`Driver::cut_since`] answers from.
+#[derive(Debug, Default)]
+struct Cuts {
+    /// The cuts under way, by actor.
+    under_way: BTreeMap<String, usize>,
+    /// When the last cut of each actor ended, for [`CUTS_KEPT`].
+    ended: BTreeMap<String, tokio::time::Instant>,
+}
+
+/// A cut under way: marked when this is made, and ended when it is
+/// dropped, whatever became of the call, a future dropped half-way
+/// included.
+struct Cutting<'a> {
+    cuts: &'a std::sync::Mutex<Cuts>,
+    actor: String,
+}
+
+impl<'a> Cutting<'a> {
+    fn start(cuts: &'a std::sync::Mutex<Cuts>, actor: &str) -> Self {
+        let mut c = cuts.lock().unwrap_or_else(|e| e.into_inner());
+        *c.under_way.entry(actor.to_owned()).or_default() += 1;
+        Self {
+            cuts,
+            actor: actor.to_owned(),
+        }
+    }
+}
+
+impl Drop for Cutting<'_> {
     fn drop(&mut self) {
-        let mut s = self.suspends.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = s.under_way.get_mut(&self.actor) {
+        let mut c = self.cuts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = c.under_way.get_mut(&self.actor) {
             *n = n.saturating_sub(1);
             if *n == 0 {
-                s.under_way.remove(&self.actor);
+                c.under_way.remove(&self.actor);
             }
         }
         let now = tokio::time::Instant::now();
-        let kept = self.quiet * 2;
-        s.ended
-            .retain(|_, at| now.saturating_duration_since(*at) < kept);
-        s.ended.insert(self.actor.clone(), now);
+        c.ended
+            .retain(|_, at| now.saturating_duration_since(*at) < CUTS_KEPT);
+        c.ended.insert(self.actor.clone(), now);
     }
 }
 
@@ -594,10 +630,9 @@ pub struct Driver<L> {
     /// Each agent's sessions, serving and candidate, counted in memory, so
     /// that opening a session does not list the atespace.
     counts: std::sync::Mutex<Counts>,
-    /// The suspends under way and just ended.
-    suspends: std::sync::Mutex<Suspends>,
-    /// [`SUSPEND_QUIET`], or less in a test.
-    quiet: Duration,
+    /// The suspends, reverts, ends and opens under way, and when each
+    /// session's last one ended ([`Driver::cut_since`]).
+    cuts: std::sync::Mutex<Cuts>,
     /// One lock for each session a suspend or a revert is acting on: a
     /// suspend and a revert of one session never run at once.
     acts: std::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -608,7 +643,7 @@ pub struct Driver<L> {
     /// [`CRASH_WINDOW`]: each once its revert succeeded.
     crashes: std::sync::Mutex<BTreeMap<String, Vec<tokio::time::Instant>>>,
     /// The sessions whose revert this replica sent, after it read them
-    /// crashed (or running, for [`RevertFor::ConnectionTermination`]) with
+    /// crashed (or running, for [`RevertFor::DeadProcess`]) with
     /// their lock held, and whose answer was lost (a timeout, a dropped
     /// connection), with Agent Substrate's message of the crash: the next
     /// read that finds one suspended finds that revert's end
@@ -863,8 +898,7 @@ impl<L: Lease> Driver<L> {
             scenario: scenario_caller(team),
             opening: std::sync::Mutex::new(BTreeMap::new()),
             counts: std::sync::Mutex::new(Counts::default()),
-            suspends: std::sync::Mutex::new(Suspends::default()),
-            quiet: SUSPEND_QUIET,
+            cuts: std::sync::Mutex::new(Cuts::default()),
             acts: std::sync::Mutex::new(BTreeMap::new()),
             saves: std::sync::Mutex::new(BTreeMap::new()),
             crashes: std::sync::Mutex::new(BTreeMap::new()),
@@ -915,13 +949,6 @@ impl<L: Lease> Driver<L> {
         }
     }
 
-    /// The same driver with another quiet time than [`SUSPEND_QUIET`], for
-    /// the tests that run in real time.
-    #[cfg(test)]
-    pub(crate) fn set_suspend_quiet(&mut self, quiet: Duration) {
-        self.quiet = quiet;
-    }
-
     /// Another window than [`CRASH_WINDOW`], for the tests that run in
     /// real time.
     #[cfg(test)]
@@ -929,51 +956,33 @@ impl<L: Lease> Driver<L> {
         self.crash_window = window;
     }
 
-    /// The same driver with another quiet time than [`SUSPEND_QUIET`]: for
-    /// a harness that runs in real time, such as CI's job `door`.
-    #[must_use]
-    pub fn with_suspend_quiet(mut self, quiet: Duration) -> Self {
-        self.quiet = quiet;
-        self
-    }
-
-    /// Whether `503 … connection termination` from `actor` is no proof of
-    /// a dead process: this replica has a suspend of
-    /// it under way, or ended one within [`SUSPEND_QUIET`], or has acted in
-    /// its present term for less than that, so that a suspend the other
-    /// replica made before a handover is covered too.
-    pub fn suspending(&self, actor: &str) -> bool {
-        self.suspending_at(actor, tokio::time::Instant::now())
-    }
-
-    /// Whether `503 … connection termination` that the door saw from
-    /// `actor` at `seen`, on this replica's clock, is no proof of a dead
-    /// process: a suspend of the
-    /// session by this replica is under way now, or ended at
-    /// [`SUSPEND_QUIET`] before `seen` or later (a suspend that began and
-    /// ended after `seen` included); or this replica had acted for less than
-    /// that at `seen`, so that a suspend the other replica made before it
-    /// took the lease is covered too: the new leader cannot know the old
-    /// one's suspends, and takes no 503 the door saw within its first
-    /// [`SUSPEND_QUIET`] as a dead process. A report older than that is no
-    /// proof either: the driver keeps its suspends for twice the quiet
-    /// time, and acts on no report it cannot compare with them.
-    pub fn suspending_at(&self, actor: &str, seen: tokio::time::Instant) -> bool {
-        let now = tokio::time::Instant::now();
-        if now.saturating_duration_since(seen) >= self.quiet {
-            return true;
-        }
+    /// Whether the driver itself may have cut a request to `actor` that
+    /// this replica let in at `since`, on its clock, or made the session it
+    /// reached gone: a suspend, a revert or an end of the session (each cuts
+    /// the requests in flight, with the router's
+    /// `503 … connection termination`), or the open of a session under the
+    /// same name (a request let in before it reached the session before),
+    /// is under way now, or ended at or after `since`. True as well when
+    /// this replica does not act, or had acted in its present term for less
+    /// than `settle` at `since`: what the other replica did before this one
+    /// took the lease (a suspend, a revert, an end, or a late call of it)
+    /// may have cut a request let in then, which this one cannot know.
+    /// `settle` is the agent's answer limit and the time a log line takes,
+    /// as for the door's other rules after a change of leader.
+    ///
+    /// The door lets no request in while a suspend, a revert or an end of
+    /// its session is under way, so a request let in after the last one
+    /// ended cannot have been cut by it. The records are kept for
+    /// [`CUTS_KEPT`].
+    pub fn cut_since(&self, actor: &str, since: tokio::time::Instant, settle: Duration) -> bool {
         let Some(term) = self.leadership.term_since() else {
             return true;
         };
-        if seen < term + self.quiet {
+        if since < term + settle {
             return true;
         }
-        let s = self.suspends.lock().unwrap_or_else(|e| e.into_inner());
-        s.under_way.contains_key(actor)
-            || s.ended
-                .get(actor)
-                .is_some_and(|ended| *ended + self.quiet >= seen)
+        let c = self.cuts.lock().unwrap_or_else(|e| e.into_inner());
+        c.under_way.contains_key(actor) || c.ended.get(actor).is_some_and(|ended| *ended >= since)
     }
 
     /// The lock of the session `actor`'s suspends and reverts.
@@ -1623,10 +1632,14 @@ impl<L: Lease> Driver<L> {
         let template = self.ready(agent, &admitted.version).await?;
         self.leadership.require()?;
         let counting = Counting::start(&self.counts, term, agent.agent.as_str(), admitted.kind);
+        // A request let in before this create reached another session of
+        // the same name: its 503 is no proof against this one.
+        let cutting = Cutting::start(&self.cuts, &admitted.actor);
         let made = self
             .control
             .create_actor(&self.atespace, &admitted.actor, &template.name)
             .await;
+        drop(cutting);
         // The actor was not there when this looked, under the lock: a create
         // that answers, or a repeat that finds it, made one session more. An
         // answer that says neither leaves the count unknown.
@@ -1970,7 +1983,10 @@ impl<L: Lease> Driver<L> {
         let term = self.leadership.term();
         let counting = agent_of(actor.name())
             .map(|(agent, kind)| Counting::start(&self.counts, term, agent, kind));
+        // A delete cuts the requests in flight to the session.
+        let cutting = Cutting::start(&self.cuts, actor.name());
         let done = self.delete_whole(actor).await;
+        drop(cutting);
         if matches!(done, Ok(Deleted::Now | Deleted::Deleting)) {
             self.forget(actor.name());
         }
@@ -2054,9 +2070,8 @@ impl<L: Lease> Driver<L> {
     /// A request in flight is cut, so callers suspend a session only when
     /// none is, or, for a draining worker, after 2 minutes.
     ///
-    /// While the suspend is under way, and for [`SUSPEND_QUIET`] after,
-    /// [`Driver::suspending`] says so, and no revert for
-    /// `503 … connection termination` touches the session.
+    /// The suspend is a cut ([`Driver::cut_since`]): no 503 of a request
+    /// let in before it ended is taken as a dead process.
     ///
     /// The session is read first. A suspended one is done, with no call: the
     /// proto calls a suspend of a suspended actor a success, which no check
@@ -2073,8 +2088,8 @@ impl<L: Lease> Driver<L> {
         why: SuspendFor,
     ) -> Result<Suspended, Error> {
         self.leadership.require()?;
-        let _suspending = is_session_of(&agent.agent, actor)
-            .then(|| Suspending::start(&self.suspends, actor, self.quiet));
+        let _cutting =
+            is_session_of(&agent.agent, actor).then(|| Cutting::start(&self.cuts, actor));
         // After the mark, so that a revert that waits for this lock finds
         // the suspend and reverts nothing.
         let _acting = self.act_on(actor).await;
@@ -2140,8 +2155,8 @@ impl<L: Lease> Driver<L> {
         done
     }
 
-    /// Returns a crashed session to its last durable snapshot, suspended,
-    /// for `why`. It needs no version, so a session whose
+    /// Returns a session to its last durable snapshot, suspended, for
+    /// `why`: a crash, or a dead process. It needs no version, so a session whose
     /// template the file no longer names is reverted too. This is the one
     /// path in the driver that reverts.
     ///
@@ -2155,25 +2170,31 @@ impl<L: Lease> Driver<L> {
     /// for the last durable one. The driver reads the session, with the lock
     /// held, and decides:
     ///
-    /// - a crashed one is reverted, whatever `why`;
-    /// - a running one only for [`RevertFor::ConnectionTermination`], and
-    ///   only when no suspend of it explains the 503 at the time the door
-    ///   saw it ([`Driver::suspending_at`]), else [`Reverted::Suspending`];
-    ///   for [`RevertFor::Crash`] Substrate does not read it crashed (yet),
-    ///   and a later pass looks again;
+    /// - for [`RevertFor::Crash`], a crashed one is reverted; a running one
+    ///   is not (Substrate does not read it crashed yet, and a later pass
+    ///   looks again);
+    /// - for [`RevertFor::DeadProcess`], a running one only, and only when
+    ///   none of the driver's own cuts explains the 503s
+    ///   ([`Driver::cut_since`]), else [`Reverted::Explained`]; one in any
+    ///   other state is not ([`Reverted::NotRunning`]), whatever is asked
+    ///   after: a crash is the list's to find;
     /// - a suspended one is never reverted (a fresh session, a retry after a
     ///   lost answer, or one suspended since, whose node-local snapshot is
     ///   work to keep), and neither is one suspending, resuming or
-    ///   reverting: so a termination that came back as any of those is not
-    ///   reverted, however often it is asked;
-    /// - one with no durable snapshot is not reverted ([`Reverted::NoSave`]);
-    /// - one that crashed [`CRASHES_MOST`] times within [`CRASH_WINDOW`] is
-    ///   not reverted again ([`Reverted::GivenUp`]);
+    ///   reverting;
+    /// - one with no durable snapshot is not reverted: left crashed for a
+    ///   crash ([`Reverted::NoSave`]), left running for a dead process
+    ///   ([`Reverted::LeftRunning`]);
+    /// - one reverted [`CRASHES_MOST`] times within [`CRASH_WINDOW`], for
+    ///   either reason, is not reverted again: left crashed for a crash
+    ///   ([`Reverted::GivenUp`]), left running for a dead process;
     /// - one this replica reverted [`CRASHES_MOST_NEW_LEADER`] times before
     ///   it has known the team's driver alone for [`CRASH_WINDOW`] is
-    ///   reverted later ([`Reverted::NotYet`]).
+    ///   reverted later for a crash ([`Reverted::NotYet`]), and left
+    ///   running for a dead process.
     ///
-    /// Any other state is an error that names it. The guard is asked again
+    /// A revert is a cut ([`Driver::cut_since`]), whatever its reason. Any
+    /// other state is an error that names it. The guard is asked again
     /// right before the revert is sent.
     pub async fn revert(
         &self,
@@ -2182,12 +2203,12 @@ impl<L: Lease> Driver<L> {
         why: RevertFor,
     ) -> Result<Reverted, Error> {
         self.leadership.require()?;
-        let explained = |seen| self.suspending_at(actor, seen);
+        let explained = |since, settle| self.cut_since(actor, since, settle);
         // A report the guard already explains costs no read and no wait.
-        if let RevertFor::ConnectionTermination { seen } = why
-            && explained(seen)
+        if let RevertFor::DeadProcess { since, settle } = why
+            && explained(since, settle)
         {
-            return Ok(Reverted::Suspending);
+            return Ok(Reverted::Explained);
         }
         let _acting = self.act_on(actor).await;
         self.leadership.require()?;
@@ -2213,10 +2234,10 @@ impl<L: Lease> Driver<L> {
                 self.reverted(agent, actor, &lost.said);
                 return Ok(Reverted::Done(session));
             }
-            (ate::ActorState::Crashed, _) => {}
-            (ate::ActorState::Running, RevertFor::ConnectionTermination { seen }) => {
-                if explained(seen) {
-                    return Ok(Reverted::Suspending);
+            (ate::ActorState::Crashed, RevertFor::Crash) => {}
+            (ate::ActorState::Running, RevertFor::DeadProcess { since, settle }) => {
+                if explained(since, settle) {
+                    return Ok(Reverted::Explained);
                 }
             }
             (ate::ActorState::Running, RevertFor::Crash) => {
@@ -2225,6 +2246,13 @@ impl<L: Lease> Driver<L> {
                 });
             }
             (ate::ActorState::Suspended, _) => return Ok(Reverted::Nothing(session)),
+            // Only a session Agent Substrate runs is reverted for a dead
+            // process.
+            (state, RevertFor::DeadProcess { .. }) => {
+                return Ok(Reverted::NotRunning {
+                    state: state_text(state),
+                });
+            }
             (
                 state @ (ate::ActorState::Suspending
                 | ate::ActorState::Resuming
@@ -2249,6 +2277,12 @@ impl<L: Lease> Driver<L> {
                 || "Agent Substrate gave no crash message".to_owned(),
                 |m| format!("Agent Substrate's crash message: {m}"),
             );
+        let dead = matches!(why, RevertFor::DeadProcess { .. });
+        if dead && !has_durable_save(&session) {
+            return Ok(Reverted::LeftRunning {
+                why: "Agent Substrate holds no durable save of it to go back to".to_owned(),
+            });
+        }
         if !has_durable_save(&session) {
             self.note(
                 agent.agent.as_str(),
@@ -2262,6 +2296,22 @@ impl<L: Lease> Driver<L> {
         let now = tokio::time::Instant::now();
         match self.crashes_spent(actor, now) {
             Spent::May => {}
+            Spent::All(crashes) if dead => {
+                return Ok(Reverted::LeftRunning {
+                    why: format!(
+                        "it was reverted {crashes} times within {} minutes",
+                        self.crash_window.as_secs() / 60
+                    ),
+                });
+            }
+            Spent::NotYet { crashes, .. } if dead => {
+                return Ok(Reverted::LeftRunning {
+                    why: format!(
+                        "this replica reverted it {crashes} times and has not yet led alone for {} minutes, so it cannot know the reverts another made",
+                        self.crash_window.as_secs() / 60
+                    ),
+                });
+            }
             Spent::All(crashes) => {
                 self.note(
                     agent.agent.as_str(),
@@ -2287,21 +2337,21 @@ impl<L: Lease> Driver<L> {
             }
         }
         self.leadership.require()?;
-        if let (ate::ActorState::Running, RevertFor::ConnectionTermination { seen }) =
-            (session.state(), why)
-            && explained(seen)
+        if let RevertFor::DeadProcess { since, settle } = why
+            && explained(since, settle)
         {
-            return Ok(Reverted::Suspending);
+            return Ok(Reverted::Explained);
         }
         let said = match (why, session.crash_message()) {
+            (RevertFor::DeadProcess { .. }, _) => DEAD_PROCESS_SAID.to_owned(),
             (_, Some(message)) if !message.is_empty() => {
                 format!("Agent Substrate's crash message: {message}")
             }
-            (RevertFor::ConnectionTermination { .. }, _) => {
-                "its process was gone: the door saw 503 connection termination from it while Agent Substrate read it running, and no suspend of it explains that".to_owned()
-            }
             (RevertFor::Crash, _) => "Agent Substrate gave no crash message".to_owned(),
         };
+        // A revert cuts the requests in flight to the session, a dead
+        // process's included.
+        let _cutting = Cutting::start(&self.cuts, actor);
         match self.control.revert_actor(&self.atespace, actor).await {
             Ok(done) => {
                 self.reverted(agent, actor, &said);

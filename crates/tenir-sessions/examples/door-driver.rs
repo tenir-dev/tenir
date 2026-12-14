@@ -50,8 +50,6 @@
 //!   Substrate's router does; `suspending` and `running` set its state.
 //!   `drain <worker>` marks a worker `DRAINING`, as a worker pod's deletion
 //!   does.
-//! - `--suspend-quiet`: the driver's quiet time after a suspend, in
-//!   milliseconds, instead of a minute.
 //! - `--routed`: the record of the stand-in router of CI's job, one JSON
 //!   line for each request that reached it, written as the request arrives,
 //!   with its headers. The stand-in router answers by itself and resumes
@@ -216,11 +214,7 @@ async fn run() -> Result<(), String> {
                 .await;
         });
     }
-    let mut driver = Driver::new(control, &team, leadership.clone());
-    if let Some(ms) = args.get("suspend-quiet") {
-        let ms: u64 = ms.parse().map_err(|e| format!("--suspend-quiet: {e}"))?;
-        driver = driver.with_suspend_quiet(Duration::from_millis(ms));
-    }
+    let driver = Driver::new(control, &team, leadership.clone());
     let driver = Arc::new(driver);
     let file = Arc::new(file);
     let agents = Arc::new(Switched {
