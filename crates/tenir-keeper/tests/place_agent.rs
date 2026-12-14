@@ -3532,6 +3532,8 @@ struct Tries {
     refuse_start: std::sync::Mutex<Option<String>>,
     /// The declarations whose trial Jobs the keeper ended at once.
     ended: std::sync::Mutex<Vec<u64>>,
+    /// Whether a started Job's pod is held back, its container not started.
+    pending: std::sync::atomic::AtomicBool,
 }
 
 impl Trials for Tries {
@@ -3593,6 +3595,9 @@ impl Trials for Tries {
             let started = self.started.lock().unwrap().iter().any(|(_, t)| t == trial);
             Some(match (started, self.seen.lock().unwrap().clone()) {
                 (false, _) => AgentRun::NotStarted,
+                (true, None) if self.pending.load(std::sync::atomic::Ordering::SeqCst) => {
+                    AgentRun::Pending
+                }
                 (true, None) => AgentRun::Running,
                 (true, Some(seen)) => AgentRun::Ended(Ok(seen)),
             })
@@ -3719,6 +3724,7 @@ fn started_in(ms: u64) -> tenir_keeper::agent_trial::Seen {
         }],
         ended: Some(204),
         error: None,
+        cut: false,
     }
 }
 
@@ -3908,6 +3914,7 @@ async fn a_declared_agent_runs_once_before_its_card_and_a_slow_one_is_refused() 
         ],
         ended: Some(204),
         error: None,
+        cut: false,
     });
     let statuses = tick_until(&keeper, &door, 12, |k| {
         trial_entries(k).is_empty()
@@ -4066,6 +4073,7 @@ async fn with_no_room_for_the_one_session_the_card_says_not_tried_and_nothing_ru
         }],
         ended: Some(204),
         error: None,
+        cut: false,
     });
     tick_until(&keeper, &door, 8, |k| {
         card_of(k, &full).is_some() && trial_entries(k).is_empty()
@@ -4700,4 +4708,33 @@ async fn a_card_the_host_refuses_starts_no_new_trial_on_every_tick() {
     let card = card_of(&keeper, &helper).unwrap();
     assert!(card.contains("cold start 1.4 s"), "{card}");
     assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A Job whose pod never started its container, held back as by a full
+/// quota, has not run the image: past the bound, its card says not tried.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_pod_never_started_says_not_tried() {
+    let record = all_placed();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    tries
+        .pending
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut keeper = trial_keeper(&dir, &record, &door, &tries);
+    let helper = keeper
+        .host
+        .open_change_as(declared_agent("helper"), "alice")
+        .unwrap();
+    tick_until(&keeper, &door, 12, |_| {
+        !tries.started.lock().unwrap().is_empty()
+    })
+    .await;
+    keeper.trial_read_within = std::time::Duration::ZERO;
+    tick_until(&keeper, &door, 6, |k| card_of(k, &helper).is_some()).await;
+    let card = card_of(&keeper, &helper).unwrap();
+    assert!(
+        card.contains("not tried: the trial's Job did not start its container within 0 minutes"),
+        "{card}"
+    );
 }

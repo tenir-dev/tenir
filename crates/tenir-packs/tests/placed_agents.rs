@@ -302,13 +302,10 @@ fn a_placed_agent_s_objects_are_kubernetes_objects() {
         .collect();
     assert_eq!(
         granted,
-        [
-            (
-                vec!["jobs".to_owned()],
-                vec!["create".to_owned(), "delete".to_owned()]
-            ),
-            (vec!["pods/log".to_owned()], vec!["get".to_owned()]),
-        ]
+        [(
+            vec!["jobs".to_owned()],
+            vec!["create".to_owned(), "delete".to_owned()]
+        ),]
     );
     let binding: RoleBinding = typed(object(&in_right, "RoleBinding", "tenir-keeper-trial"));
     let subjects = binding.subjects.unwrap_or_default();

@@ -448,8 +448,9 @@ pub fn scenario(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
 }
 
 /// The keeper's right to start an agent's trial in the team's runs
-/// namespace: to create and delete Jobs and to read their pods' logs there
-/// alone, the rest it reads already. Kubernetes checks no account, image or
+/// namespace: to create and delete Jobs there alone. It reads the trial's
+/// line from its pod's status, the container's termination message, with
+/// the reading rights it already has. Kubernetes checks no account, image or
 /// label on a Job's create, so this right is rendered in a file of its own,
 /// applied after the guard on it ([`scenario`]): on a cluster that does not
 /// take the guard, the right is never applied.
@@ -462,7 +463,6 @@ pub fn trial_right(team: &Name, on: &On<'_>) -> Vec<Map<String, Value>> {
             "metadata": { "name": TRIAL_ROLE, "namespace": namespace, "labels": managed(team) },
             "rules": [
                 { "apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["create", "delete"] },
-                { "apiGroups": [""], "resources": ["pods/log"], "verbs": ["get"] },
             ],
         })),
         object(json!({

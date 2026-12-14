@@ -243,6 +243,9 @@ pub trait Trials: Send + Sync {
 pub enum AgentRun {
     /// No Job of this draft's.
     NotStarted,
+    /// Its Job is there, and its pod has started no container yet: the
+    /// image has not run.
+    Pending,
     Running,
     /// The Job ended: what it printed, when its line reads, or why nothing
     /// can be read of it.
@@ -1080,9 +1083,6 @@ impl ClusterTrials {
             return AgentRun::NotStarted;
         };
         let found = result_of(job);
-        if found.state == JobState::Running {
-            return AgentRun::Running;
-        }
         let name = job.metadata.name.clone().unwrap_or_default();
         let params = ListParams::default().labels(&format!("job-name={name}"));
         let pods = match self.reader.list_in::<Pod>(&namespace, &params).await {
@@ -1091,17 +1091,31 @@ impl ClusterTrials {
                 return AgentRun::Ended(Err(format!("Tenir could not read the trial's pod: {e}")));
             }
         };
-        let log_params = LogParams {
-            limit_bytes: Some(crate::agent_trial::LOG_BYTES_MAX),
-            ..LogParams::default()
+        let statuses = || {
+            pods.iter()
+                .filter_map(|p| p.status.as_ref())
+                .flat_map(|s| s.container_statuses.clone().unwrap_or_default())
         };
-        let mut log = String::new();
-        for pod in pods {
-            let pod = pod.metadata.name.unwrap_or_default();
-            if let Ok(text) = self.reader.logs(&namespace, &pod, &log_params).await {
-                log.push_str(&text);
-            }
+        if found.state == JobState::Running {
+            // A pod that started no container has not run the image.
+            let started = statuses().any(|c| {
+                c.state
+                    .as_ref()
+                    .is_some_and(|s| s.running.is_some() || s.terminated.is_some())
+            });
+            return if started {
+                AgentRun::Running
+            } else {
+                AgentRun::Pending
+            };
         }
+        // The Job's line, from its container's termination message, which
+        // the pod's status holds: the keeper reads pods already, and needs
+        // no right to read their logs.
+        let log: String = statuses()
+            .filter_map(|c| c.state.and_then(|s| s.terminated).and_then(|t| t.message))
+            .collect::<Vec<_>>()
+            .join("\n");
         match crate::agent_trial::read(&log) {
             Some(seen) => AgentRun::Ended(Ok(seen)),
             None => AgentRun::Ended(Err(match found.state {
@@ -1111,7 +1125,7 @@ impl ClusterTrials {
                     crate::draft::shown_within(&message, 200),
                     crate::agent_trial::JOB_DEADLINE_SECONDS
                 ),
-                _ => "The trial's Job ended, and its log holds no result Tenir can read.".into(),
+                _ => "The trial's Job ended, and its termination message holds no result Tenir can read.".into(),
             })),
         }
     }

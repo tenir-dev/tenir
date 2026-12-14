@@ -403,6 +403,19 @@ where
             self.trial_read_within.as_secs() / 60
         );
         match run {
+            // Its Job's pod started no container: the image has not run, and
+            // past the bound the trial says so.
+            AgentRun::Pending => {
+                if overdue() {
+                    trials.clean_agent_trial(declaration).await;
+                    return card(Outcome::NotTried(format!(
+                        "the trial's Job did not start its container within {} minutes of placing its draft version, and Tenir ended it",
+                        self.trial_read_within.as_secs() / 60
+                    )));
+                }
+                mark_tried();
+                Ok(Step::Waits)
+            }
             AgentRun::Running => {
                 if overdue() {
                     trials.clean_agent_trial(declaration).await;
@@ -516,15 +529,17 @@ where
                         closed.change.number
                     )));
                 }
-                // A draft version that is not placed in time is not
-                // tried: its change, if it is open, is closed.
-                let waited = self.trying.lock().ok().is_some_and(|mut t| {
-                    t.wanted_since
-                        .entry(key.clone())
-                        .or_insert_with(Instant::now)
-                        .elapsed()
-                        >= self.trial_read_within
-                });
+                // A draft version whose change does not merge in time is
+                // not tried: the change is closed. The time counts from when
+                // the keeper first sees the change open.
+                let waited = matches!(state, Branch::Open(_))
+                    && self.trying.lock().ok().is_some_and(|mut t| {
+                        t.wanted_since
+                            .entry(key.clone())
+                            .or_insert_with(Instant::now)
+                            .elapsed()
+                            >= self.trial_read_within
+                    });
                 if waited {
                     let minutes = self.trial_read_within.as_secs() / 60;
                     let why = match &state {

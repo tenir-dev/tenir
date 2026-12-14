@@ -38,6 +38,8 @@ use tenir_keeper::agent_trial::{ANSWERS_MAX, Answer, SAID_CHARS_MAX, SESSION, Se
 const SESSION_HEADER: &str = "tenir-session";
 /// The door's own refusals carry it (`tenir_packs::render::door::REFUSAL_HEADER`).
 const REFUSAL_HEADER: &str = tenir_packs::render::door::REFUSAL_HEADER;
+/// Where Kubernetes takes a container's termination message from.
+const TERMINATION_LOG: &str = "/dev/termination-log";
 /// The most bytes of an answer's body that the trial reads.
 const BODY_BYTES_MAX: usize = 4096;
 
@@ -67,7 +69,12 @@ pub fn run(args: &AgentTrial) -> anyhow::Result<ExitCode> {
         .build()
         .context("starting the async runtime")?;
     let seen = runtime.block_on(trial(args));
-    println!("{}", tenir_keeper::agent_trial::line(&seen));
+    let line = tenir_keeper::agent_trial::line_within(&seen);
+    // The keeper reads the line from the pod's status, where Kubernetes
+    // keeps the container's termination message: it needs no right to
+    // read the pod's log.
+    let _ = std::fs::write(TERMINATION_LOG, &line);
+    println!("{line}");
     Ok(ExitCode::SUCCESS)
 }
 

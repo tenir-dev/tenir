@@ -22,9 +22,11 @@
 //! session is still resuming, until another answer comes or
 //! [`START_WITHIN_SECONDS`] pass; then it ends the session with `DELETE` on
 //! its `_tenir/session` path, and prints what it saw as one line
-//! ([`RESULT_PREFIX`]). The keeper reads that line, and only that, from the
-//! Job's log: everything in it that came from the agent or the platform is
-//! bounded and shown escaped.
+//! ([`RESULT_PREFIX`]), to its output and to its container's termination
+//! message, cut to fit ([`line_within`]). The keeper reads that line, and
+//! only that, from the pod's status, where Kubernetes keeps the termination
+//! message: it needs no right to read the pod's log. Everything in it that
+//! came from the agent or the platform is bounded and shown escaped.
 //!
 //! What it measures, and from where:
 //!
@@ -112,9 +114,6 @@ pub const ANSWERS_MAX: usize = 20;
 /// The most characters the Job keeps of each answer's body.
 pub const SAID_CHARS_MAX: usize = 300;
 
-/// The most bytes of the Job's log the keeper reads.
-pub const LOG_BYTES_MAX: i64 = 256 << 10;
-
 /// The longest the trial's line may be, in characters: what does not fit is
 /// no line of the Job's.
 pub const LINE_CHARS_MAX: usize = 32 << 10;
@@ -148,6 +147,41 @@ pub struct Seen {
     /// What stopped the Job before it could ask, when something did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether the line was cut to fit the container's termination
+    /// message: what the answers said, never their status or time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+}
+
+/// The most bytes of a container's termination message that Kubernetes
+/// keeps, where the trial's Job writes its line for the keeper to read
+/// from the pod's status.
+pub const TERMINATION_BYTES_MAX: usize = 4096;
+
+/// The line the Job writes to its termination message: [`line`], within
+/// [`TERMINATION_BYTES_MAX`]. Where it would not fit, what each answer said
+/// is cut, to 100 characters and then to nothing, and the line says it was
+/// cut: every answer's status and time stay, and so does the start the
+/// keeper reads from them.
+pub fn line_within(seen: &Seen) -> String {
+    let mut seen = seen.clone();
+    if let Some(error) = &mut seen.error {
+        *error = error.chars().take(SAID_CHARS_MAX).collect();
+    }
+    for keep in [None, Some(100), Some(0)] {
+        if let Some(keep) = keep {
+            seen.cut = true;
+            for answer in &mut seen.answers {
+                answer.said = answer.said.chars().take(keep).collect();
+                answer.door = answer.door.take().map(|d| d.chars().take(40).collect());
+            }
+        }
+        let text = line(&seen);
+        if text.len() <= TERMINATION_BYTES_MAX {
+            return text;
+        }
+    }
+    line(&seen)
 }
 
 /// The line the Job prints.
@@ -158,7 +192,8 @@ pub fn line(seen: &Seen) -> String {
     )
 }
 
-/// The Job's last line that reads as its result, from its log.
+/// The Job's last line that reads as its result, from its container's
+/// termination message, or a log.
 pub fn read(log: &str) -> Option<Seen> {
     log.lines()
         .rev()
@@ -877,6 +912,7 @@ mod tests {
             ],
             ended: Some(204),
             error: None,
+            cut: false,
         };
         let verdict = judge(
             &seen,
@@ -915,6 +951,7 @@ mod tests {
             ],
             ended: Some(204),
             error: None,
+            cut: false,
         };
         let Verdict::Refused(why) =
             judge(&seen, "/healthz", &at("1"), &at("1"), &["8080/tcp".into()])
@@ -931,6 +968,7 @@ mod tests {
             answers: vec![answer(404, 1_000, "<a href=x>not found</a> <!-- x -->")],
             ended: Some(204),
             error: None,
+            cut: false,
         };
         let Verdict::Refused(why) = judge(&seen, "/healthz", &at("1"), &at("1"), &[]) else {
             panic!()
@@ -989,6 +1027,7 @@ mod tests {
             answers: vec![answer(200, 12_000, "ok")],
             ended: Some(204),
             error: None,
+            cut: false,
         };
         // 12 s at 1 CPU is 3 s at 4 CPU: it holds at the declared size.
         assert_eq!(
@@ -1107,12 +1146,42 @@ mod tests {
         assert!(not.contains("needs nothing a person must approve"), "{not}");
     }
 
+    /// The line fits the container's termination message: what the answers
+    /// said is cut, and the line says so, but every status and time stays,
+    /// and so does the start the keeper reads.
+    #[test]
+    fn the_line_fits_the_termination_message_and_says_when_it_is_cut() {
+        let mut answers: Vec<Answer> = (0..ANSWERS_MAX as u64 - 1)
+            .map(|i| answer(503, 9_000 * (i + 1), &"still resuming ".repeat(20)))
+            .collect();
+        answers.push(answer(200, 200_000, &"y".repeat(SAID_CHARS_MAX)));
+        let seen = Seen {
+            answers,
+            ended: Some(204),
+            error: None,
+            cut: false,
+        };
+        assert!(line(&seen).len() > TERMINATION_BYTES_MAX);
+        let fitted = line_within(&seen);
+        assert!(fitted.len() <= TERMINATION_BYTES_MAX, "{}", fitted.len());
+        let back = read(&fitted).unwrap();
+        assert!(back.cut);
+        assert_eq!(back.answers.len(), ANSWERS_MAX);
+        assert_eq!(measured_start(&back), Some(200_000));
+        let small = Seen {
+            answers: vec![answer(200, 1_400, "ok")],
+            ..Seen::default()
+        };
+        assert!(!read(&line_within(&small)).unwrap().cut);
+    }
+
     #[test]
     fn the_line_reads_back_bounded_and_nothing_else_reads_as_one() {
         let seen = Seen {
             answers: vec![answer(200, 10, &"x".repeat(SAID_CHARS_MAX + 50))],
             ended: Some(204),
             error: None,
+            cut: false,
         };
         let log = format!("noise\n{}\n{RESULT_PREFIX}not json\n", line(&seen));
         let read = read(&log).unwrap();
