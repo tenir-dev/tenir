@@ -114,6 +114,18 @@ pub(super) struct Life {
     /// suspend makes it: one place for one session, however many of its
     /// requests come at once. Kept across terms, as `busy` is.
     pub making: HashMap<String, String>,
+    /// The sessions reserved to make room, by the session each would make
+    /// room for: the session to suspend, and when it was reserved. A
+    /// reserved session is not being suspended: its requests are let in at
+    /// once, which takes the reservation away, its caller may end it, a
+    /// drain suspends it as any other, and no other session takes it to make
+    /// room. Only the suspend that makes the room, once the session it is
+    /// for has been found or opened, marks it busy. A reservation is kept
+    /// for the session it is for, not for one question, until that
+    /// session's place is looked at, its find or open fails, or
+    /// [`super::HOLD_FOR`] has passed (`Life::give_up_held`). Of this term,
+    /// as `running` is.
+    pub reserved: HashMap<String, (String, Instant)>,
     /// The places held for a session that has not come back for them yet,
     /// each with the moment it was held, which is also its `Run::changed`:
     /// the place a suspend made for it, or its own place kept through its
@@ -145,9 +157,12 @@ pub(super) struct Life {
     /// running ones. Brought back, it would count as one more place taken
     /// than Agent Substrate runs, and be chosen again to make room, with no
     /// place freed (CI's job `door`, run 49072530550). An entry stays until
-    /// the session is resumed for a request this server lets in, ended, or
-    /// the term ends, and not until a later list is applied: so the rule
-    /// holds whatever order the lists are applied in.
+    /// the session is let in for a request (resumed, or come back to a place
+    /// held for it), ended, or the term ends, or until a list read after the
+    /// suspend no longer names it, as for a session someone else deleted;
+    /// not merely until a later list is applied: so the rule holds whatever
+    /// order the lists are applied in, and the entries are bounded by the
+    /// team's sessions.
     pub stopped: HashMap<String, Instant>,
     /// The sessions whose last suspend failed or found them between two
     /// states: no suspend is asked of them before the time kept, and the
@@ -165,6 +180,7 @@ impl Life {
             self.listed_at = None;
             self.running.clear();
             self.held.clear();
+            self.reserved.clear();
             self.crashed.clear();
             self.listed.clear();
             self.left.clear();
@@ -174,6 +190,20 @@ impl Life {
             self.backoff.clear();
         }
         self
+    }
+
+    /// Whether `victim` is reserved to make room for a session other than
+    /// `actor`.
+    pub fn reserved_for_other(&self, victim: &str, actor: &str) -> bool {
+        self.reserved
+            .iter()
+            .any(|(waiting, (v, _))| v == victim && waiting != actor)
+    }
+
+    /// `victim` is no longer reserved to make room for anyone: a request of
+    /// its own was let in, or it was suspended, ended or crashed.
+    pub fn unreserve(&mut self, victim: &str) {
+        self.reserved.retain(|_, (v, _)| v != victim);
     }
 
     /// Whether a list of this term has been applied.
@@ -222,6 +252,14 @@ impl Life {
         self.held.insert(actor.to_owned(), now);
     }
 
+    /// A request for `actor` is let into the place held for it: the place is
+    /// taken, and a list read before its suspend no longer counts against it.
+    pub fn came_back(&mut self, actor: &str) {
+        if self.held.remove(actor).is_some() {
+            self.stopped.remove(actor);
+        }
+    }
+
     /// Whether a place is held for `actor` at `now`, less than `hold` ago,
     /// and nothing changed its memory since.
     pub fn held_for(&self, actor: &str, now: Instant, hold: std::time::Duration) -> bool {
@@ -234,8 +272,11 @@ impl Life {
     /// Gives up every place held `hold` ago or longer that its session did
     /// not come back for: the session is suspended, as Agent Substrate
     /// reads it, so its place is free with no call. A hold whose session's
-    /// memory changed since is dropped and frees nothing.
+    /// memory changed since is dropped and frees nothing. A reservation to
+    /// make room made `hold` ago or longer goes too.
     pub fn give_up_held(&mut self, now: Instant, hold: std::time::Duration) {
+        self.reserved
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < hold);
         let running = &mut self.running;
         self.held.retain(|actor, at| {
             if !running.get(actor).is_some_and(|r| r.changed == *at) {
@@ -279,6 +320,7 @@ impl Life {
 
     /// The server suspended `actor`, or found it suspended, at `now`.
     pub fn suspended(&mut self, actor: &str, now: Instant) {
+        self.unreserve(actor);
         self.backoff.remove(actor);
         self.running.remove(actor);
         self.stopped.insert(actor.to_owned(), now);
@@ -302,6 +344,7 @@ impl Life {
     /// Agent Substrate reads `actor` crashed: it runs no more, and holds no
     /// place of `atOnce`.
     pub fn crash(&mut self, actor: &str, now: Instant) {
+        self.unreserve(actor);
         self.backoff.remove(actor);
         self.running.remove(actor);
         self.draining.remove(actor);
@@ -310,6 +353,8 @@ impl Life {
 
     /// `actor` was ended or deleted.
     pub fn ended(&mut self, actor: &str, now: Instant) {
+        self.unreserve(actor);
+        self.reserved.remove(actor);
         self.backoff.remove(actor);
         self.running.remove(actor);
         self.crashed.remove(actor);
@@ -430,6 +475,12 @@ impl Life {
         let crashed = &life.crashed;
         life.left.retain(|actor, _| crashed.contains_key(actor));
         life.gone.retain(|_, at| !older(*at));
+        // A session a list read after its suspend no longer names is gone:
+        // its mark goes with it.
+        let named: std::collections::HashSet<&str> =
+            seen.iter().map(|s| s.actor.as_str()).collect();
+        life.stopped
+            .retain(|actor, at| named.contains(actor.as_str()) || !older(*at));
         life.listed = listed;
         life.listed_at = Some(life.listed_at.map_or(since, |at| at.max(since)));
         kept
@@ -487,6 +538,40 @@ mod tests {
             !life.running.contains_key(ONE),
             "a list read before the suspend brought it back"
         );
+    }
+
+    /// A session let into the place held for it after the server
+    /// suspended it loses the suspend's mark, as one resumed for a request
+    /// does. Fails when only a resume drops the mark.
+    #[test]
+    fn a_session_let_into_its_held_place_loses_the_suspend_s_mark() {
+        let mut life = Life::default();
+        let start = Instant::now();
+        life.listed(1, start, &[], nothing, nothing);
+        life.suspended(ONE, start + Duration::from_millis(10));
+        life.hold(ONE, start + Duration::from_millis(20));
+        life.came_back(ONE);
+        assert!(!life.held.contains_key(ONE));
+        assert!(!life.stopped.contains_key(ONE));
+    }
+
+    /// The mark of a session the server suspended goes once a list read
+    /// after the suspend no longer names it, as when someone else deleted
+    /// it; a list read before the suspend that lacks it changes nothing.
+    /// Fails when the marks of sessions gone stay for the term.
+    #[test]
+    fn the_mark_of_a_session_a_later_list_does_not_name_goes() {
+        let mut life = Life::default();
+        let start = Instant::now();
+        life.listed(1, start, &seen(ate::ActorState::Running), nothing, nothing);
+        life.suspended(ONE, start + Duration::from_millis(20));
+        life.listed(1, start + Duration::from_millis(10), &[], nothing, nothing);
+        assert!(
+            life.stopped.contains_key(ONE),
+            "a list read before the suspend"
+        );
+        life.listed(1, start + Duration::from_millis(30), &[], nothing, nothing);
+        assert!(!life.stopped.contains_key(ONE));
     }
 
     /// A session resumed for a request after the server suspended it is

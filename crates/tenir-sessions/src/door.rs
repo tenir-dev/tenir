@@ -145,6 +145,18 @@
 //!   other replica meanwhile. That is the safe side: a session counted busy
 //!   for a while longer is suspended later, never while a request is still
 //!   being answered.
+//! - **The marks of the sessions this server suspended**, by actor, with
+//!   when, so that a list read before a suspend does not bring the session
+//!   back as running: dropped when the session is let in for a request,
+//!   ended, or a list read after the suspend no longer names it, and all of
+//!   them at a new term. So they are bounded by the team's sessions that
+//!   exist, as the sessions found whole are.
+//! - **The reservations to make room**, one for each new session that
+//!   needs a place, with the session to suspend for it: dropped when that
+//!   session's place is looked at, when its find or open fails, after
+//!   [`HOLD_FOR`], or at a new term. So they are bounded by the new
+//!   sessions asked for within [`HOLD_FOR`], and each holds one session
+//!   that no other takes.
 //!
 //! # What a listed caller can cost
 //!
@@ -289,6 +301,9 @@ pub const RESTORED_HEADER: &str = "tenir-session-restored";
 /// The namespace of the door's metadata in which it notes, for its access
 /// log, what the router's own Envoy said of an answer.
 pub const ANSWER_METADATA: &str = "tenir.door.answer";
+/// The key, in [`ANSWER_METADATA`], of the router's
+/// `x-envoy-upstream-service-time`.
+pub const ANSWER_SERVICE_TIME: &str = "upstream_service_time";
 
 /// What `Tenir-Session-Restored` says for a save at `save`: the time in
 /// RFC 3339, UTC, to the second, rounded down, so never later than the save.
@@ -876,7 +891,7 @@ fn facts_of_503(entry: &envoy::HttpAccessLogEntry) -> Option<String> {
     let service_time = common
         .and_then(|c| c.metadata.as_ref())
         .and_then(|m| m.filter_metadata.get(ANSWER_METADATA))
-        .and_then(|s| s.fields.get("upstream_service_time"))
+        .and_then(|s| s.fields.get(ANSWER_SERVICE_TIME))
         .and_then(|v| match &v.kind {
             Some(prost_types::value::Kind::StringValue(text)) => Some(format!("{text:?}")),
             Some(prost_types::value::Kind::NumberValue(n)) => Some(n.to_string()),
@@ -1166,6 +1181,19 @@ struct Question<'a> {
     method: &'a str,
     headers: &'a HashMap<String, String>,
     request_id: &'a str,
+}
+
+/// The route's mark, as the door's route names it under [`ROUTE_CONTEXT`]:
+/// its team, its agent, and whether it is the candidate route
+/// (`<team>/<agent>` or `<team>/<agent>/_candidate`). `None` for any other
+/// shape.
+pub fn route_mark(mark: &str) -> Option<(&str, &str, bool)> {
+    let mut parts = mark.split('/');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(t), Some(a), None, None) => Some((t, a, false)),
+        (Some(t), Some(a), Some(CANDIDATE), None) => Some((t, a, true)),
+        _ => None,
+    }
 }
 
 /// The request's id: the one the door makes in `x-request-id`, else Envoy's
@@ -1464,18 +1492,12 @@ impl<L: Lease> Door<L> {
     ) -> Result<Question<'a>, Refused> {
         let team = self.driver().atespace();
         let mark = context.get(ROUTE_CONTEXT).map(String::as_str).unwrap_or("");
-        let mut parts = mark.split('/');
-        let (route_team, agent, candidate) =
-            match (parts.next(), parts.next(), parts.next(), parts.next()) {
-                (Some(t), Some(a), None, None) => (t, a, false),
-                (Some(t), Some(a), Some(CANDIDATE), None) => (t, a, true),
-                _ => {
-                    return Err(Refused::new(
-                        403,
-                        format!("the door named no route of {team}'s agents ({mark:?})"),
-                    ));
-                }
-            };
+        let Some((route_team, agent, candidate)) = route_mark(mark) else {
+            return Err(Refused::new(
+                403,
+                format!("the door named no route of {team}'s agents ({mark:?})"),
+            ));
+        };
         if route_team != team {
             return Err(Refused::new(
                 403,
@@ -1621,21 +1643,26 @@ impl<L: Lease> Door<L> {
         // What this server knows of the session's life, before any call: a
         // crashed session, one being suspended or ended, and an agent that
         // runs all it may with none to suspend are refused here.
-        let reserved = self.before_find(&file, &actor, deadline).await?;
+        self.before_find(&file, &actor, deadline).await?;
         let term = self.driver().leadership().term();
         if lock(&self.inner.known).holds(term, &actor) {
             bump(&self.inner.counters.from_memory);
-        } else {
-            self.find_or_open(&file, &caller, &question.route, &ask, &actor, term)
-                .await?;
+        } else if let Err(refused) = self
+            .find_or_open(&file, &caller, &question.route, &ask, &actor, term)
+            .await
+        {
+            // The session reserved to make its room is given back.
+            lock(&self.inner.flight).life.reserved.remove(&actor);
+            return Err(refused);
         }
         // Anything above may have waited: a replica that stopped acting
         // meanwhile refuses.
         if !self.acting() {
+            lock(&self.inner.flight).life.reserved.remove(&actor);
             return Err(not_acting());
         }
         // A place to run, and the request counted in flight, in one step.
-        self.place(&file, &actor, question.request_id, deadline, reserved)
+        self.place(&file, &actor, question.request_id, deadline)
             .await?;
         Ok(actor)
     }
