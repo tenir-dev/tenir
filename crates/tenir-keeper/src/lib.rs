@@ -2683,14 +2683,26 @@ where
         self.catch_up(None);
         // A pull request whose merge was held for the drivers merges only on
         // the main it was made on, and only while it is the plan's step:
-        // otherwise Tenir closes it, and this tick goes on as if it were not
-        // open, so that the step opens again from main as it is, under the
-        // same hold.
-        let first = match open.first() {
-            Some(change) if self.close_moved_hold(&record, change).await? => None,
-            first => first,
-        };
-        if let Some(change) = first {
+        // otherwise Tenir closes it here, and this tick goes on as if it were
+        // not open, so that the step opens again from main as it is, under
+        // the same hold. Each of Tenir's open pull requests on the platform
+        // is asked before anything of this tick can merge one, so no later
+        // merge of the tick asks again: a step opened again, a settings
+        // change, a way out beside a held pull request. A repair's pull
+        // request, which need not touch `platform.yaml`, asks in `repair`.
+        //
+        // One window is left: a person's merge between this read and a merge
+        // later in this tick. The host's merge names the pull request's head,
+        // not main's, so it cannot be told to refuse a main that moved; the
+        // window is the rest of one tick.
+        let mut kept = Vec::with_capacity(open.len());
+        for change in open {
+            if !self.close_moved_hold(&record, &change).await? {
+                kept.push(change);
+            }
+        }
+        let open = kept;
+        if let Some(change) = open.first() {
             // A step that restarts the pool's workers merges only while
             // every team's session driver leads. Its pull request stays
             // open meanwhile. Inside a change under way nothing else of the
@@ -2997,9 +3009,6 @@ where
             files,
         };
         match self.closed.branch(&self.host, &branch).await? {
-            // A pull request held for the drivers that main moved past, or
-            // that the plan left, is closed, and opened again below.
-            Branch::Open(found) if self.close_moved_hold(record, &found).await? => {}
             Branch::Open(found) if found.gate == Gate::Passed && self.own(record, &found) => {
                 let revision = self.host.merge(&found.change).await?;
                 return Ok(Some(Status::Merged {
@@ -3576,9 +3585,6 @@ where
         // A step, an end or an undo under way waits for its gate, and one a
         // person closed without a merge stays closed.
         match self.closed.branch(&self.host, &change.branch).await? {
-            // A pull request held for the drivers that main moved past, or
-            // that the plan left, is closed, and opened again below.
-            Branch::Open(found) if self.close_moved_hold(record, &found).await? => {}
             Branch::Open(found) => {
                 if found.gate == Gate::Passed && self.own(record, &found) {
                     let revision = self.host.merge(&found.change).await?;
@@ -4305,9 +4311,6 @@ where
             return Ok(status);
         };
         for other in others {
-            if self.close_moved_hold(record, other).await? {
-                continue;
-            }
             if other.gate == Gate::Passed
                 && self.restarts_on_merge(record, platform, other).is_none()
             {
