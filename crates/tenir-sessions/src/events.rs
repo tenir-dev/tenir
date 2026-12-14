@@ -15,7 +15,12 @@
 //! | `Saved` | Normal | the agent's ConfigMap | a synchronous suspend put a session's files in storage |
 //! | `Crashed` | Warning | the agent's ConfigMap | a suspend found the session crashed, with Substrate's message |
 //! | `Reverted` | Warning | the agent's ConfigMap | a session was reverted to its last durable save, with why: Substrate's crash message, or that its process answered nothing; one series for each session and cause, up to 16 open at once, then one series for the rest |
-//! | `SessionRemoved` | Normal | the agent's ConfigMap | a session was deleted (an idle candidate, a half-made one) |
+//! | `SessionRemoved` | Normal | the agent's ConfigMap | a session was deleted (an idle candidate, a half-made one, one of a retiring agent) |
+//! | `Moved` | Normal | the agent's ConfigMap | a suspended session was pointed at the template of the version marked "move everyone"; one series for each pair of versions |
+//! | `NotMoved` | Warning | the agent's ConfigMap | a session cannot move to the version marked "move everyone", since the two keep other directories: said once for each session and version |
+//! | `MoveFailed` | Warning | the agent's ConfigMap | a move failed: the session stays suspended on its version, and a later look tries again |
+//! | `TemplateDeleted` | Normal | the agent's ConfigMap | a template the agent's file no longer names, and no session is on, was deleted, or one of a retiring agent |
+//! | `Retired` | Normal | the agent's ConfigMap | a retiring agent has no session and no template left: its ConfigMap may go |
 //! | `LeaseTaken` | Normal | the Lease | this replica began to act, taking a free lease or one another replica no longer held |
 //! | `LeaseLost` | Warning | the Lease | this replica acts again after its own lease lapsed |
 //!
@@ -95,6 +100,11 @@ pub enum Reason {
     Crashed,
     Reverted,
     SessionRemoved,
+    Moved,
+    NotMoved,
+    MoveFailed,
+    TemplateDeleted,
+    Retired,
     LeaseTaken,
     LeaseLost,
 }
@@ -110,6 +120,11 @@ impl Reason {
             Reason::Crashed => "Crashed",
             Reason::Reverted => "Reverted",
             Reason::SessionRemoved => "SessionRemoved",
+            Reason::Moved => "Moved",
+            Reason::NotMoved => "NotMoved",
+            Reason::MoveFailed => "MoveFailed",
+            Reason::TemplateDeleted => "TemplateDeleted",
+            Reason::Retired => "Retired",
             Reason::LeaseTaken => "LeaseTaken",
             Reason::LeaseLost => "LeaseLost",
         }
@@ -123,10 +138,15 @@ impl Reason {
             | Reason::SessionRefused
             | Reason::Crashed
             | Reason::Reverted
+            | Reason::NotMoved
+            | Reason::MoveFailed
             | Reason::LeaseLost => "Warning",
             Reason::TemplateCreated
             | Reason::Saved
             | Reason::SessionRemoved
+            | Reason::Moved
+            | Reason::TemplateDeleted
+            | Reason::Retired
             | Reason::LeaseTaken => "Normal",
         }
     }

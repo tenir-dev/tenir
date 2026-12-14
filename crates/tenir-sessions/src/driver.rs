@@ -83,7 +83,7 @@ use std::time::{Duration, SystemTime};
 
 use prost::Message;
 use tenir_record::Name;
-use tenir_record::agent::template::{ActorTemplate, SESSION_DIR};
+use tenir_record::agent::template::{ActorTemplate, SESSION_DIR, TEMPLATE_HASH_DIGITS};
 use tenir_record::agent::{Caller, DriverFile, SessionVersion, VersionTemplate, scenario_caller};
 use tenir_record::parse::FieldError;
 use tenir_substrate::ControlError;
@@ -102,6 +102,56 @@ use crate::names::{Kind, Route, actor_name, agent_of, is_session_of, kind_of};
 /// take about 3 s of a 30 s pass, few enough that Substrate sees a bounded
 /// load from one team.
 pub const REACH_IN_FLIGHT: usize = 16;
+
+/// How many sessions of a retiring agent one pass ends at most, one at a
+/// time under the agent's lock: a pass of a retiring agent with many
+/// sessions stays short, and the next pass ends the next ones.
+pub const RETIRE_ENDS_A_PASS: usize = 16;
+
+/// How many templates of one agent one pass deletes at most.
+pub const TEMPLATE_DELETES_A_PASS: usize = 4;
+
+/// What a look at a suspended session for the version marked "move
+/// everyone" came to ([`Driver::move_everyone`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Move {
+    /// Pointed now at the marked version's template, from `from` (a
+    /// version, or the template of one the file no longer names).
+    Moved {
+        actor: ate::Actor,
+        from: String,
+        to: Name,
+    },
+    /// Nothing to do: no mark, a retiring agent, a candidate session, one
+    /// not suspended, or one on the marked version already.
+    Stays,
+    /// It keeps other directories than the marked version: it stays on its
+    /// version, said once for that session and version.
+    CannotMove,
+}
+
+/// What a pass did for a retiring agent ([`Driver::versions_pass`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Retiring {
+    /// The sessions this pass ended.
+    pub ended: Vec<String>,
+    /// The sessions left after them, that the next pass ends.
+    pub left: usize,
+    /// Nothing is left of the agent in Agent Substrate: no session, no
+    /// template.
+    pub done: bool,
+}
+
+/// What a pass did about an agent's versions ([`Driver::versions_pass`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VersionsPass {
+    /// The templates deleted: of versions the file no longer names that no
+    /// session is on, or all of a retiring agent's once its sessions are
+    /// gone.
+    pub deleted: Vec<String>,
+    /// What became of a retiring agent; `None` for one that is not.
+    pub retiring: Option<Retiring>,
+}
 
 /// Whether something was made now or was there already.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,6 +337,8 @@ pub enum EndFor {
     /// It had no request for `sessions.expireAfter`, or a candidate session
     /// for [`CANDIDATE_IDLE`].
     Expired,
+    /// Its agent is retiring: every session ends, running ones too.
+    Retiring,
 }
 
 /// What an end came to.
@@ -596,6 +648,9 @@ pub struct Seen {
     /// counts a session quiet for longer than this replica has acted (the
     /// floor in `door::acts`).
     pub changed: Option<SystemTime>,
+    /// The template the actor names; `None` when not known, as for a
+    /// session the door's server suspended before a list read it.
+    pub template: Option<String>,
 }
 
 impl Seen {
@@ -607,6 +662,7 @@ impl Seen {
             changed: meta
                 .and_then(|m| m.update_time.as_ref().or(m.create_time.as_ref()))
                 .and_then(time),
+            template: Some(actor.template().to_owned()),
         }
     }
 }
@@ -658,8 +714,23 @@ pub struct Driver<L> {
     refused_templates: std::sync::Mutex<BTreeMap<String, RefusedTemplate>>,
     /// [`TEMPLATE_RETRY_FIRST`], or less in a test.
     template_retry: Duration,
+    /// The sessions that cannot move to the version marked "move
+    /// everyone", by session and the marked version's template: said once,
+    /// and not tried again while the mark stays.
+    unmovable: std::sync::Mutex<BTreeSet<(String, String)>>,
+    /// What this replica ended and deleted of each retiring agent, and
+    /// whether it said the agent retired.
+    retired: std::sync::Mutex<BTreeMap<Name, RetireCount>>,
     /// What the door's server hears about the sessions ([`SessionNews`]).
     news: tokio::sync::broadcast::Sender<SessionNews>,
+}
+
+/// What this replica ended and deleted of a retiring agent.
+#[derive(Debug, Default)]
+struct RetireCount {
+    sessions: usize,
+    templates: usize,
+    said: bool,
 }
 
 /// A revert this replica sent whose answer it did not get.
@@ -909,6 +980,8 @@ impl<L: Lease> Driver<L> {
             events: None,
             refused_templates: std::sync::Mutex::new(BTreeMap::new()),
             template_retry: TEMPLATE_RETRY_FIRST,
+            unmovable: std::sync::Mutex::new(BTreeSet::new()),
+            retired: std::sync::Mutex::new(BTreeMap::new()),
             news: tokio::sync::broadcast::channel(NEWS).0,
         }
     }
@@ -1073,6 +1146,11 @@ impl<L: Lease> Driver<L> {
             .unwrap_or_else(|e| e.into_inner())
             .remove(actor);
         self.unanswered().remove(actor);
+        self.unmovable().retain(|(a, _)| a != actor);
+    }
+
+    fn unmovable(&self) -> std::sync::MutexGuard<'_, BTreeSet<(String, String)>> {
+        self.unmovable.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn unanswered(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Unanswered>> {
@@ -1870,6 +1948,12 @@ impl<L: Lease> Driver<L> {
                 actor: actor.to_owned(),
             });
         }
+        // A retiring agent's end waits for a suspend, revert or move of the
+        // session under way, so that it never deletes one in the middle.
+        let _acting = match why {
+            EndFor::Retiring => Some(self.act_on(actor).await),
+            EndFor::Caller | EndFor::Expired => None,
+        };
         let _held = self.lock(&agent.agent).await;
         self.leadership.require()?;
         let session = match self.control.get_actor(&self.atespace, actor).await {
@@ -1890,6 +1974,10 @@ impl<L: Lease> Driver<L> {
         }
         let said = match why {
             EndFor::Caller => format!("ended session {actor} at its caller's request"),
+            EndFor::Retiring => format!(
+                "ended session {actor}: its agent {} is retiring",
+                agent.agent
+            ),
             EndFor::Expired => format!(
                 "removed session {actor}: it had no request for {}, its {}",
                 if kind_of(&agent.agent, actor) == Some(Kind::Candidate) {
@@ -2116,7 +2204,9 @@ impl<L: Lease> Driver<L> {
                 }
                 return Ok(found);
             }
-            ate::ActorState::Suspended => return Ok(Suspended::Done(session)),
+            ate::ActorState::Suspended => {
+                return Ok(Suspended::Done(self.moved_or(agent, actor, session).await));
+            }
             ate::ActorState::Running => {}
             state => {
                 return Ok(Suspended::Later {
@@ -2161,7 +2251,15 @@ impl<L: Lease> Driver<L> {
             ),
             _ => {}
         }
-        done
+        // Suspended: moved in the same act to the version marked "move
+        // everyone", so that the request that waits for this suspend
+        // resumes it there.
+        match done {
+            Ok(Suspended::Done(now)) if now.state() == ate::ActorState::Suspended => {
+                Ok(Suspended::Done(self.moved_or(agent, actor, now).await))
+            }
+            done => done,
+        }
     }
 
     /// Returns a session to its last durable snapshot, suspended, for
@@ -2220,6 +2318,24 @@ impl<L: Lease> Driver<L> {
             return Ok(Reverted::Explained);
         }
         let _acting = self.act_on(actor).await;
+        // Back at a save, suspended: moved in the same act to the version
+        // marked "move everyone", as after a suspend.
+        match self.revert_acting(agent, actor, why).await {
+            Ok(Reverted::Done(session)) if session.state() == ate::ActorState::Suspended => Ok(
+                Reverted::Done(self.moved_or(agent, actor, session).await),
+            ),
+            done => done,
+        }
+    }
+
+    /// [`Driver::revert`], with the session's lock held.
+    async fn revert_acting(
+        &self,
+        agent: &DriverFile,
+        actor: &str,
+        why: RevertFor,
+    ) -> Result<Reverted, Error> {
+        let explained = |since, settle| self.cut_since(actor, since, settle);
         self.leadership.require()?;
         let session = self.session(agent, actor).await?;
         // A revert sent before whose answer was lost: what this read finds
@@ -2415,7 +2531,8 @@ impl<L: Lease> Driver<L> {
     /// the driver, before it asks and before it creates anything: it compares
     /// the template the session has in Substrate with the one the file holds
     /// for `version`, and only then makes sure Substrate holds the target
-    /// (a refused move leaves nothing behind).
+    /// (a refused move leaves nothing behind). It holds the session's lock,
+    /// as a suspend and a revert do.
     pub async fn move_to(
         &self,
         agent: &DriverFile,
@@ -2423,8 +2540,22 @@ impl<L: Lease> Driver<L> {
         version: &Name,
     ) -> Result<ate::Actor, Error> {
         self.leadership.require()?;
-        let target = self.usable(agent, version)?;
+        self.usable(agent, version)?;
+        let _acting = self.act_on(actor).await;
+        self.leadership.require()?;
         let session = self.session(agent, actor).await?;
+        self.point(agent, actor, session, version).await
+    }
+
+    /// [`Driver::move_to`] of `session`, read with its lock held.
+    async fn point(
+        &self,
+        agent: &DriverFile,
+        actor: &str,
+        session: ate::Actor,
+        version: &Name,
+    ) -> Result<ate::Actor, Error> {
+        let target = self.usable(agent, version)?;
         if session.template() == target.name {
             return Ok(session);
         }
@@ -2457,6 +2588,332 @@ impl<L: Lease> Driver<L> {
             .point_actor_at(&self.atespace, actor, &target.name)
             .await?)
     }
+
+    /// Whether the session `actor` of `agent`, whose actor names
+    /// `template`, is one to move to the version marked "move everyone": a
+    /// serving session of an agent that is not retiring, on another
+    /// template than the marked version's, and not one found unable to
+    /// move to it. From memory, with no call.
+    pub fn moves(&self, agent: &DriverFile, actor: &str, template: &str) -> bool {
+        move_target(agent, actor).is_some_and(|t| {
+            t.name != template
+                && !self
+                    .unmovable()
+                    .contains(&(actor.to_owned(), t.name.clone()))
+        })
+    }
+
+    /// Moves a suspended session of `agent` to the version its file marks
+    /// "move everyone", with the session's lock held, as a suspend holds
+    /// it: what a later look does for a session that was suspended already
+    /// when the mark came. A session that runs, or is between two states,
+    /// stays: it moves at its next suspend.
+    pub async fn move_everyone(&self, agent: &DriverFile, actor: &str) -> Result<Move, Error> {
+        self.leadership.require()?;
+        if move_target(agent, actor).is_none() {
+            return Ok(Move::Stays);
+        }
+        let _acting = self.act_on(actor).await;
+        self.leadership.require()?;
+        let session = self.session(agent, actor).await?;
+        self.move_held(agent, actor, session).await
+    }
+
+    /// `session`, moved to the version marked "move everyone" when it is
+    /// one to move, else as it is: what a suspend and a revert answer, with
+    /// the session's lock held. A move that fails leaves the session
+    /// suspended on its version, and is said; a later look tries again.
+    async fn moved_or(&self, agent: &DriverFile, actor: &str, session: ate::Actor) -> ate::Actor {
+        if !self.moves(agent, actor, session.template()) {
+            return session;
+        }
+        match self.move_held(agent, actor, session.clone()).await {
+            Ok(Move::Moved { actor, .. }) => actor,
+            Ok(Move::Stays | Move::CannotMove) | Err(_) => session,
+        }
+    }
+
+    /// Moves `session`, read with its lock held, to the version marked
+    /// "move everyone", and says what came of it: a move in an Event of
+    /// its pair of versions, a session that keeps other directories once,
+    /// and a move that failed.
+    async fn move_held(
+        &self,
+        agent: &DriverFile,
+        actor: &str,
+        session: ate::Actor,
+    ) -> Result<Move, Error> {
+        let Some(target) = move_target(agent, actor) else {
+            return Ok(Move::Stays);
+        };
+        if session.state() != ate::ActorState::Suspended || session.template() == target.name {
+            return Ok(Move::Stays);
+        }
+        let key = (actor.to_owned(), target.name.clone());
+        if self.unmovable().contains(&key) {
+            return Ok(Move::CannotMove);
+        }
+        let from = version_of(agent, &session).map_or_else(
+            || format!("template {}", session.template()),
+            |t| format!("version {}", t.version),
+        );
+        let to = target.version.clone();
+        let name = agent.agent.as_str();
+        match self.point(agent, actor, session, &to).await {
+            Ok(moved) => {
+                eprintln!("tenir session-driver: moved session {actor} from {from} to version {to}, which is marked to move everyone");
+                if let Some(events) = &self.events {
+                    events.record_of(
+                        events.agent(name),
+                        Reason::Moved,
+                        &format!("{from} to {to}"),
+                        format!("moved session {actor} from {from} to version {to}, which is marked to move everyone: it resumes there with the files it kept"),
+                    );
+                }
+                Ok(Move::Moved {
+                    actor: moved,
+                    from,
+                    to,
+                })
+            }
+            Err(Error::OtherFiles { .. }) => {
+                self.unmovable().insert(key);
+                let said = format!("session {actor} stays on {from}: version {to}, marked to move everyone, keeps other directories, and a session moves only between versions that keep the same ones");
+                eprintln!("tenir session-driver: {said}");
+                if let Some(events) = &self.events {
+                    events.record_of(
+                        events.agent(name),
+                        Reason::NotMoved,
+                        &format!("{actor} to {to}"),
+                        said,
+                    );
+                }
+                Ok(Move::CannotMove)
+            }
+            Err(e) => {
+                let said = format!("moving session {actor} from {from} to version {to} failed, and it stays suspended on {from} until a later look tries again: {e}");
+                eprintln!("tenir session-driver: {said}");
+                self.note(name, Reason::MoveFailed, said);
+                Err(e)
+            }
+        }
+    }
+
+    /// Every template of the team's atespace. A read, one for each pass.
+    pub async fn templates(&self) -> Result<Vec<ate::ActorTemplate>, Error> {
+        Ok(self.control.list_templates(&self.atespace).await?)
+    }
+
+    /// What a pass does about `agent`'s versions, from the team's `actors`
+    /// and `templates` as the pass listed them, for an agent whose file the
+    /// pass read (never one served from its last file):
+    ///
+    /// - **A version no session is left on.** A template of this agent
+    ///   ([`is_template_of`]) that no version of the file names and no actor
+    ///   of the team names, in any state, is deleted: at most
+    ///   [`TEMPLATE_DELETES_A_PASS`] a pass, each read first and deleted
+    ///   under the agent's lock after a fresh list of the actors finds none
+    ///   on it. Nothing is deleted while the file holds a template entry the
+    ///   driver cannot name (one for no version, or a version with more than
+    ///   one): the driver could not tell that the file does not hold it.
+    /// - **A retiring agent.** Every session ends, running ones too, its
+    ///   requests cut, at most [`RETIRE_ENDS_A_PASS`] a pass, each as an end
+    ///   ([`Driver::end_session`] for [`EndFor::Retiring`]). Once none is
+    ///   left, its templates are deleted, the ones the file names too. When
+    ///   nothing is left, a `Retired` Event says so, once.
+    ///
+    /// It keeps nothing but what it says: a new leader, or a pass after a
+    /// restart, goes on from what Agent Substrate holds.
+    pub async fn versions_pass(
+        &self,
+        agent: &DriverFile,
+        actors: &[ate::Actor],
+        templates: &[ate::ActorTemplate],
+    ) -> Result<VersionsPass, Error> {
+        self.leadership.require()?;
+        if !agent.retire {
+            self.retired().remove(&agent.agent);
+            return Ok(VersionsPass {
+                deleted: self.delete_unused(agent, actors, templates, false).await?,
+                retiring: None,
+            });
+        }
+        let sessions: Vec<&ate::Actor> = actors
+            .iter()
+            .filter(|a| is_session_of(&agent.agent, a.name()))
+            .collect();
+        let mut retiring = Retiring::default();
+        for session in sessions.iter().take(RETIRE_ENDS_A_PASS) {
+            match self
+                .end_session(agent, session.name(), EndFor::Retiring)
+                .await
+            {
+                Ok(Ended::Deleted(Deleted::Now | Deleted::Deleting)) => {
+                    retiring.ended.push(session.name().to_owned());
+                }
+                Ok(_) => {}
+                Err(e @ Error::NotLeader { .. }) => return Err(e),
+                Err(e) => eprintln!(
+                    "tenir session-driver: ending session {} of retiring agent {}: {e}",
+                    session.name(),
+                    agent.agent
+                ),
+            }
+        }
+        retiring.left = sessions.len() - retiring.ended.len();
+        self.retired()
+            .entry(agent.agent.clone())
+            .or_default()
+            .sessions += retiring.ended.len();
+        let mut deleted = Vec::new();
+        if sessions.is_empty() {
+            deleted = self.delete_unused(agent, actors, templates, true).await?;
+            let left = templates
+                .iter()
+                .filter(|t| self.ours(agent, t) && !deleted.iter().any(|d| d == template_name(t)))
+                .count();
+            retiring.done = left == 0;
+        }
+        let mut retired = self.retired();
+        let count = retired.entry(agent.agent.clone()).or_default();
+        count.templates += deleted.len();
+        if retiring.done && !count.said {
+            count.said = true;
+            let said = format!(
+                "agent {} is retired: no session and no template of it is left in Agent Substrate ({} session(s) and {} template(s) went by this replica's count); its ConfigMap may go",
+                agent.agent, count.sessions, count.templates
+            );
+            drop(retired);
+            eprintln!("tenir session-driver: {said}");
+            self.note(agent.agent.as_str(), Reason::Retired, said);
+        }
+        Ok(VersionsPass {
+            deleted,
+            retiring: Some(retiring),
+        })
+    }
+
+    fn retired(&self) -> std::sync::MutexGuard<'_, BTreeMap<Name, RetireCount>> {
+        self.retired.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `t` is a template of `agent` in the team's atespace.
+    fn ours(&self, agent: &DriverFile, t: &ate::ActorTemplate) -> bool {
+        t.metadata
+            .as_ref()
+            .is_some_and(|m| m.atespace == self.atespace && is_template_of(&agent.agent, &m.name))
+    }
+
+    /// Deletes the templates of `agent` that no actor names and, unless
+    /// `retiring`, that the file does not name: [`Driver::versions_pass`].
+    async fn delete_unused(
+        &self,
+        agent: &DriverFile,
+        actors: &[ate::Actor],
+        templates: &[ate::ActorTemplate],
+        retiring: bool,
+    ) -> Result<Vec<String>, Error> {
+        if !retiring && (!agent.stray.is_empty() || agent.versions.iter().any(|v| v.name.is_none()))
+        {
+            return Ok(Vec::new());
+        }
+        let held: BTreeSet<&str> = agent
+            .versions
+            .iter()
+            .filter_map(|v| v.name.as_deref())
+            .collect();
+        let unused: Vec<&str> = templates
+            .iter()
+            .filter(|t| self.ours(agent, t))
+            .map(template_name)
+            .filter(|name| retiring || !held.contains(name))
+            .filter(|name| !actors.iter().any(|a| a.template() == *name))
+            .take(TEMPLATE_DELETES_A_PASS)
+            .collect();
+        let mut deleted = Vec::new();
+        for name in unused {
+            if self.delete_unused_template(agent, name, retiring).await? {
+                deleted.push(name.to_owned());
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Deletes the template `name` of `agent` under the agent's lock, once
+    /// a fresh list finds no actor on it and a read finds it there. Whether
+    /// it was deleted now.
+    async fn delete_unused_template(
+        &self,
+        agent: &DriverFile,
+        name: &str,
+        retiring: bool,
+    ) -> Result<bool, Error> {
+        let _held = self.lock(&agent.agent).await;
+        self.leadership.require()?;
+        let actors = self.control.list_actors(&self.atespace).await?;
+        if actors.iter().any(|a| a.template() == name) {
+            return Ok(false);
+        }
+        match self.control.get_template(&self.atespace, name).await {
+            Ok(_) => {}
+            Err(ControlError::NotFound(_)) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        self.leadership.require()?;
+        match self.control.delete_template(&self.atespace, name).await {
+            Ok(_) => {
+                self.refused_templates().remove(name);
+                let said = if retiring {
+                    format!(
+                        "deleted template {name}: agent {} is retiring and no session is left",
+                        agent.agent
+                    )
+                } else {
+                    format!(
+                        "deleted template {name} of agent {}: its file names it no longer and no session is on it",
+                        agent.agent
+                    )
+                };
+                eprintln!("tenir session-driver: {said}");
+                self.note(agent.agent.as_str(), Reason::TemplateDeleted, said);
+                Ok(true)
+            }
+            // Gone already, or Agent Substrate holds an actor on it after
+            // all: kept, and a later pass looks again.
+            Err(ControlError::NotFound(_) | ControlError::FailedPrecondition(_)) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// The version a session `actor` of `agent` moves to: the one the file
+/// marks "move everyone", when it can be used, for a serving session of an
+/// agent that is not retiring. The mark holds for the version it names: a
+/// file that names another version for new sessions without the mark
+/// moves nobody. A candidate session is never moved.
+fn move_target<'a>(agent: &'a DriverFile, actor: &str) -> Option<&'a VersionTemplate> {
+    if agent.retire || kind_of(&agent.agent, actor) != Some(Kind::Serving) {
+        return None;
+    }
+    agent.usable(agent.settings.move_everyone.as_ref()?)
+}
+
+/// A template's name, as Agent Substrate holds it.
+fn template_name(t: &ate::ActorTemplate) -> &str {
+    t.metadata.as_ref().map_or("", |m| m.name.as_str())
+}
+
+/// Whether `name` is the name of a template of `agent`, as the renderer
+/// names one: exactly `<agent>-` and [`TEMPLATE_HASH_DIGITS`] lowercase hex
+/// digits. So an agent whose name starts with another's (`notes` and
+/// `notes-a`) never takes the other's templates.
+pub fn is_template_of(agent: &Name, name: &str) -> bool {
+    name.strip_prefix(agent.as_str())
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|hex| {
+            hex.len() == TEMPLATE_HASH_DIGITS
+                && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
 }
 
 /// Whether `agent`, holding `held`, may have one session more of `kind`:

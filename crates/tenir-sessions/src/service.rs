@@ -11,11 +11,21 @@
 //!
 //! The cost of a pass, for `V` versions and `N` sessions in all: one
 //! `GetActorTemplate` for each version (and a create for each one Substrate
-//! lacks), one `ListActors` for the team (one call for each page), and one
-//! `GetActorEgressPolicy` for each session. Only a session whose policy
-//! differs costs two calls more (a read and an `UpdateActorEgressPolicy`),
-//! and one whose policy is missing one more (`CreateActorEgressPolicy`). So
-//! `V + N + 1` calls when nothing changed. The sessions' reads run with at
+//! lacks), one `ListActors` and one `ListActorTemplates` for the team (one
+//! call for each page), and one `GetActorEgressPolicy` for each session.
+//! Only a session whose policy differs costs two calls more (a read and an
+//! `UpdateActorEgressPolicy`), and one whose policy is missing one more
+//! (`CreateActorEgressPolicy`). So `V + N + 2` calls when nothing changed.
+//!
+//! Then what the agent's file says about its versions
+//! ([`Driver::versions_pass`]), for an agent whose file this pass took: a
+//! template its file no longer names and no session is on is deleted, and a
+//! retiring agent's sessions are ended, then its templates deleted, each a
+//! bounded number a pass. A template that looks like an agent's and whose
+//! agent no ConfigMap names is left alone, and said: the keeper takes it.
+//! Sessions that were suspended when a version was marked "move everyone"
+//! are the door's server's to move ([`crate::door`]), a few a second, as it
+//! suspends. The sessions' reads run with at
 //! most [`crate::driver::REACH_IN_FLIGHT`] in flight: at 5,000 sessions and
 //! 10 ms a call, a pass takes about 3 s, where one read after another took
 //! about 50 s, past the half minute between passes.
@@ -69,12 +79,13 @@ use std::time::Duration;
 use futures::FutureExt;
 use tenir_record::Name;
 use tenir_record::agent::DriverFile;
+use tenir_record::agent::template::TEMPLATE_HASH_DIGITS;
 use tokio::time::Instant;
 
 use crate::Error;
 use crate::config::{AgentSource, Refused};
 use crate::door::{Missing, READ_FRESH};
-use crate::driver::{Driver, Made, Reach, TemplateOutcome};
+use crate::driver::{Driver, Made, Reach, TemplateOutcome, VersionsPass, is_template_of};
 use crate::events::Reason;
 use crate::leader::{Leadership, Lease};
 
@@ -111,6 +122,11 @@ pub struct AgentTick {
     /// What became of each session's egress policy, or why the sessions
     /// could not be listed.
     pub reach: Result<Vec<Reach>, String>,
+    /// What the pass did about the agent's versions
+    /// ([`Driver::versions_pass`]): nothing for an agent served from its
+    /// last file, or when the team's actors or templates could not be
+    /// listed.
+    pub versions: Option<Result<VersionsPass, String>>,
 }
 
 /// The last file an agent was served from, and its ConfigMap.
@@ -137,6 +153,9 @@ pub struct Service<S, L> {
     named: Mutex<Option<Named>>,
     /// One read of the ConfigMaps at a time for the door's questions.
     reading: tokio::sync::Mutex<()>,
+    /// The templates of agents no ConfigMap names that the last pass said
+    /// it leaves: said again only when they change.
+    left_said: Mutex<BTreeSet<String>>,
 }
 
 /// The agents a read of the ConfigMaps found named, and when it began.
@@ -155,6 +174,7 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
             read_once: AtomicBool::new(false),
             named: Mutex::new(None),
             reading: tokio::sync::Mutex::new(()),
+            left_said: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -378,6 +398,9 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
         if let Ok(actors) = &actors {
             self.driver.recount(stamp, actors);
         }
+        // One list of the team's templates, for what the pass does about
+        // versions no session is left on and retiring agents.
+        let held = self.driver.templates().await.map_err(|e| e.to_string());
         for (config_map, file, from_last_file) in served {
             // The lease may have run out during the pass.
             if !self.leadership().acting() {
@@ -410,6 +433,19 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                 Ok(actors) => Ok(self.driver.bring_reach(&file, actors).await),
                 Err(e) => Err(e.clone()),
             };
+            // Never for an agent whose file this pass could not take: the
+            // last file may name templates the ConfigMap no longer does, or
+            // a retire mark taken back.
+            let versions = match (&actors, &held) {
+                _ if from_last_file => None,
+                (Ok(actors), Ok(held)) => Some(
+                    self.driver
+                        .versions_pass(&file, actors, held)
+                        .await
+                        .map_err(|e| e.to_string()),
+                ),
+                (Err(e), _) | (_, Err(e)) => Some(Err(e.clone())),
+            };
             tick.agents.push(AgentTick {
                 agent: file.agent.clone(),
                 config_map,
@@ -417,16 +453,62 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                 from_last_file,
                 templates,
                 reach,
+                versions,
             });
         }
         // The lease may have run out during the last agent's reach.
         if !self.leadership().acting() {
             tick.leading = false;
         }
+        if let Ok(held) = &held {
+            self.say_left(held);
+        }
         if let Some(events) = self.driver.events() {
             events.flush();
         }
         Ok(tick)
+    }
+
+    /// Says the templates of agents that no ConfigMap names, which the
+    /// driver leaves alone: the keeper takes an agent's templates once its
+    /// file is gone. Said when they change, so at most once a pass.
+    fn say_left(&self, templates: &[tenir_substrate::control::ate::ActorTemplate]) {
+        let Some(known) = self
+            .named
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|n| n.agents.clone())
+        else {
+            return;
+        };
+        let atespace = self.driver.atespace();
+        let left: BTreeSet<String> = templates
+            .iter()
+            .filter_map(|t| t.metadata.as_ref())
+            .filter(|m| m.atespace == atespace)
+            .map(|m| m.name.clone())
+            .filter(|name| {
+                let agent = name
+                    .len()
+                    .checked_sub(TEMPLATE_HASH_DIGITS + 1)
+                    .and_then(|end| Name::new(&name[..end]).ok());
+                agent.is_some_and(|a| is_template_of(&a, name) && !known.contains(&a))
+            })
+            .collect();
+        let mut said = self.left_said.lock().unwrap_or_else(|e| e.into_inner());
+        if *said != left {
+            if !left.is_empty() {
+                let shown: Vec<&str> = left.iter().take(10).map(String::as_str).collect();
+                eprintln!(
+                    "tenir session-driver: {} template(s) of agents that no ConfigMap names are left as they are, for the keeper to take: {}{}",
+                    left.len(),
+                    shown.join(", "),
+                    if left.len() > shown.len() { ", …" } else { "" }
+                );
+            }
+            *said = left;
+        }
     }
 
     /// Writes an Event when this replica acts in a term it has not said:

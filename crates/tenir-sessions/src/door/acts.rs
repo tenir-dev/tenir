@@ -67,7 +67,9 @@ use super::LOG_SLACK;
 use super::life::{Busy, Left, Restored};
 use super::{DEAD_LINES_LATE, Door, Flight, Refused, SWEEP_IN_FLIGHT, Sentence, lock};
 use crate::ask::{Ask, OpenError, Route};
-use crate::driver::{Deleted, EndFor, Ended, RevertFor, Reverted, Seen, SuspendFor, Suspended};
+use crate::driver::{
+    Deleted, EndFor, Ended, Move, RevertFor, Reverted, Seen, SuspendFor, Suspended,
+};
 use crate::leader::Lease;
 use crate::names::{Kind, agent_of};
 
@@ -171,6 +173,8 @@ pub struct Swept {
     pub suspended: Vec<(String, SuspendFor)>,
     /// The sessions deleted for their expiry.
     pub expired: Vec<String>,
+    /// The suspended sessions moved to the version marked "move everyone".
+    pub moved: Vec<String>,
 }
 
 /// One piece of a sweep's work.
@@ -178,6 +182,7 @@ enum Work<L> {
     Suspend(Arc<DriverFile>, String, SuspendFor, Marked<L>),
     Expire(Arc<DriverFile>, String, Marked<L>),
     Revert(Arc<DriverFile>, String, Marked<L>),
+    Move(Arc<DriverFile>, String, Marked<L>),
 }
 
 impl<L: Lease> Door<L> {
@@ -278,6 +283,7 @@ impl<L: Lease> Door<L> {
         match flight.life.busy.get(actor) {
             Some(Busy::Suspending) => Some("its suspend"),
             Some(Busy::Reverting) => Some("its revert"),
+            Some(Busy::Moving) => Some("its move"),
             _ if flight.life.making.contains_key(actor) => Some("the suspend that makes it room"),
             _ if flight.life.draining.contains_key(actor) => {
                 Some("its suspend, since its worker is draining")
@@ -306,6 +312,9 @@ impl<L: Lease> Door<L> {
                     }
                     _ if life.busy.get(actor.as_str()) == Some(&Busy::Reverting) => {
                         "being reverted".to_owned()
+                    }
+                    _ if life.busy.get(actor.as_str()) == Some(&Busy::Moving) => {
+                        "being moved".to_owned()
                     }
                     _ if life.crashed.contains_key(actor.as_str()) => "crashed".to_owned(),
                     _ if life.held_for(actor, now, hold) => {
@@ -787,11 +796,16 @@ impl<L: Lease> Door<L> {
         // What came of the suspend, the place it frees given, and the marks
         // dropped, in one step: no question finds the place free between.
         let freed = match &done {
-            Ok(Suspended::Done(_)) => {
+            Ok(Suspended::Done(suspended)) => {
                 let saved = self.driver().last_save(actor);
                 let mut flight = lock(&self.inner.flight);
                 let now = Instant::now();
                 flight.life.suspended(actor, now);
+                // The template it is on now, a move in the same act
+                // included.
+                if let Some(seen) = flight.life.listed.get_mut(actor) {
+                    seen.template = Some(suspended.template().to_owned());
+                }
                 // Saved again since its revert: its answers say no more.
                 if let Some(restored) = flight.life.restored.get(actor)
                     && saved.is_some_and(|saved| saved >= restored.at)
@@ -851,6 +865,48 @@ impl<L: Lease> Door<L> {
         };
         drop(marked);
         freed
+    }
+
+    /// Moves `actor`, suspended and marked by `marked`, to the version its
+    /// agent's file marks "move everyone" ([`crate::driver::Driver::move_everyone`]),
+    /// and keeps what came of it. Whether it moved. A move that failed
+    /// leaves the session suspended on its version, and is asked again
+    /// after the wait a failed suspend waits.
+    pub(super) async fn move_marked(
+        &self,
+        file: &DriverFile,
+        actor: &str,
+        mut marked: Marked<L>,
+    ) -> bool {
+        let done = self.driver().move_everyone(file, actor).await;
+        let mut flight = lock(&self.inner.flight);
+        let moved = match &done {
+            Ok(Move::Moved { actor: now, .. }) => {
+                if let Some(seen) = flight.life.listed.get_mut(actor) {
+                    seen.template = Some(now.template().to_owned());
+                }
+                true
+            }
+            // Not known until the next list: no move is asked meanwhile.
+            Ok(Move::Stays | Move::CannotMove) => {
+                if let Some(seen) = flight.life.listed.get_mut(actor) {
+                    seen.template = None;
+                }
+                false
+            }
+            Err(_) => {
+                flight.life.suspend_failed(actor, Instant::now());
+                false
+            }
+        };
+        marked.release(&mut flight);
+        drop(flight);
+        if moved {
+            // Found anew at its next request, on its new template.
+            lock(&self.inner.known).sessions.remove(actor);
+        }
+        drop(marked);
+        moved
     }
 
     /// Marks `actor`, which Agent Substrate reads crashed, being reverted,
@@ -1179,6 +1235,7 @@ impl<L: Lease> Door<L> {
             .term_since()
             .map(|since| now.saturating_duration_since(since));
         let mut work = Vec::new();
+        let mut moves = 0;
         {
             let mut flight = lock(&self.inner.flight);
             if !flight.life.knows(self.driver().leadership().term()) {
@@ -1257,16 +1314,34 @@ impl<L: Lease> Door<L> {
                 if quiet >= limit {
                     let marked = self.mark(&mut flight, &actor, Busy::Ending);
                     work.push(Work::Expire(file, actor, marked));
+                } else if seen.state == ate::ActorState::Suspended
+                    && moves < super::MOVES_AT_ONCE
+                    && !flight.life.backing_off(&actor, now)
+                    && seen
+                        .template
+                        .as_deref()
+                        .is_some_and(|t| self.driver().moves(&file, &actor, t))
+                {
+                    // Suspended when the mark came: moved now, marked, so
+                    // that a request that comes meanwhile waits as during a
+                    // suspend.
+                    moves += 1;
+                    let marked = self.mark(&mut flight, &actor, Busy::Moving);
+                    work.push(Work::Move(file, actor, marked));
                 }
             }
         }
-        let done: Vec<Option<(String, Option<SuspendFor>)>> = futures::stream::iter(work)
+        let done: Vec<Option<(String, Option<Option<SuspendFor>>)>> = futures::stream::iter(work)
             .map(|w| async move {
                 match w {
                     Work::Suspend(file, actor, why, marked) => self
                         .suspend_marked(&file, &actor, why, marked)
                         .await
-                        .then_some((actor, Some(why))),
+                        .then_some((actor, Some(Some(why)))),
+                    Work::Move(file, actor, marked) => self
+                        .move_marked(&file, &actor, marked)
+                        .await
+                        .then_some((actor, Some(None))),
                     Work::Revert(file, actor, marked) => {
                         self.revert_marked(&file, &actor, marked, RevertFor::Crash)
                             .await;
@@ -1287,12 +1362,14 @@ impl<L: Lease> Door<L> {
         let mut swept = Swept::default();
         for (actor, why) in done.into_iter().flatten() {
             match why {
-                Some(why) => swept.suspended.push((actor, why)),
+                Some(Some(why)) => swept.suspended.push((actor, why)),
+                Some(None) => swept.moved.push(actor),
                 None => swept.expired.push(actor),
             }
         }
         swept.suspended.sort_by(|a, b| a.0.cmp(&b.0));
         swept.expired.sort();
+        swept.moved.sort();
         swept
     }
 

@@ -862,6 +862,12 @@ fn lines(tick: &Tick) -> impl Iterator<Item = String> + '_ {
                 a.agent
             )),
         }
+        if let Some(Err(e)) = &a.versions {
+            said.push(format!(
+                "{}: its templates no session is on, or its retiring, could not be seen to: {e}",
+                a.agent
+            ));
+        }
         said
     });
     refused.chain(agents)
@@ -1812,6 +1818,7 @@ mod tests {
                     warnings: Vec::new(),
                 }]),
                 reach: Ok(Vec::new()),
+                versions: None,
             }],
             refused: Vec::new(),
         };
