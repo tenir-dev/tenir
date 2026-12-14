@@ -38,6 +38,8 @@ tonic-prost-build.workspace = true
 [dev-dependencies]
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "ring", "pem"] }
+regex.workspace = true
+serde-saphyr.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tenir-packs.workspace = true

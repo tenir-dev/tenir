@@ -38,6 +38,11 @@ use rustls::{
 /// How often the certificate and the trust bundle are read again.
 pub const RELOAD_EVERY: Duration = Duration::from_secs(10);
 
+/// The door's identity: the URI name of its pod certificate, for the door's
+/// service account `door` in its namespace `tenir-door`, as Tenir renders
+/// the door and the driver's `--door-identity`.
+pub const DOOR_IDENTITY: &str = "spiffe://cluster.local/ns/tenir-door/sa/door";
+
 /// The files the server's TLS is made from, and who may call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsFiles {
