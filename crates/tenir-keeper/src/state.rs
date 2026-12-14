@@ -65,6 +65,20 @@ pub enum Status {
         step: String,
         why: String,
     },
+    /// A step that restarts the pool's workers does not start: a team's
+    /// session driver has no replica that leads. It starts by
+    /// itself once every team's driver does.
+    AwaitingDrivers {
+        /// The step, in words.
+        step: String,
+        /// The teams whose driver does not lead.
+        teams: Vec<String>,
+        /// When this keeper first saw the earliest of them without one.
+        since: String,
+        /// Whether the wait is past the time a rollout or a crash takes.
+        late: bool,
+        why: String,
+    },
     /// The change's pull request was closed without a merge, so it is not
     /// opened again until a person reopens it.
     Declined {
