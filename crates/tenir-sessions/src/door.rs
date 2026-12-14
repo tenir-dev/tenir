@@ -226,7 +226,7 @@
 //!   in from memory, so the first request after its crash reaches the
 //!   router and reads the router's own 503 with Agent Substrate's words; the
 //!   door's log line for that 503 makes the server read the session at
-//!   once ([`Door::look_again`], [`LOOK_AGAIN_EVERY`], [`LOOKS_AT_ONCE`]),
+//!   once (`Door::look_again`, [`LOOK_AGAIN_EVERY`], [`LOOKS_AT_ONCE`]),
 //!   and one read `CRASHED` is then reverted as a list's would be; with no
 //!   request, the pass's list finds the crash within half a minute. Its
 //!   allowed answers then carry
@@ -441,7 +441,7 @@ pub const LOG_SLACK: Duration = Duration::from_secs(5);
 pub const DEAD_LINES_LATE: Duration = Duration::from_secs(2);
 
 /// How long after the server read a session again, for the router's own
-/// 503 that was not its words for a process gone ([`Door::look_again`]),
+/// 503 that was not its words for a process gone (`Door::look_again`),
 /// it reads that session again for the same reason: 5 seconds. A caller
 /// that retries faster costs no more reads.
 pub const LOOK_AGAIN_EVERY: Duration = Duration::from_secs(5);
