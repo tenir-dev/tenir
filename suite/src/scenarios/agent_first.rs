@@ -1617,6 +1617,13 @@ where
         !platform.agents.iter().any(|a| a.trial.is_some()),
         "the platform file still holds a trial's entry once the card is posted"
     );
+    // Nothing is left, the draft version's template among it. The team's
+    // session driver deletes a template once its agent's file no longer
+    // names it, but it serves no file at all for an agent whose ConfigMap
+    // is gone, so a real run found notes-twin's template left 302 s after
+    // the card. That is the session driver's to fix, not the keeper's to
+    // work around: this check stays as it is, and passes once the driver
+    // deletes the templates of an agent whose file is gone.
     let api = Api::default();
     let gone = Instant::now();
     loop {
