@@ -4102,8 +4102,8 @@ async fn a_driver_lost_after_the_pause_holds_the_roll_and_says_the_schedules_are
         "{why}"
     );
     for words in [
-        "This change is under way, so nothing else of the platform moves while it waits, neither a release of Tenir nor a workload's coming-off.",
-        "If they do not lead within 60m, the pause step of agent-substrate fails, and the decision for a failed step asks ops what to do.",
+        "Nothing else of the platform moves meanwhile, neither a release of Tenir nor a workload's coming-off.",
+        "whatever time passes: a failed step here would leave the schedules paused with no answer of ops' that resumes them, so nothing fails and no decision opens, and no answer of ops' ends the wait.",
     ] {
         assert!(why.contains(words), "{words:?} in {why}");
     }
@@ -4197,163 +4197,252 @@ async fn a_driver_lost_after_the_pause_past_its_time_fails_the_step_and_the_undo
     );
 }
 
-/// A driver lost after Agent Substrate's pause, and not back within its
-/// time: the pause step fails with the drivers' check as its reason, and a
-/// decision asks ops. Nothing rolls by itself.
-#[tokio::test]
-async fn a_driver_lost_after_agent_substrate_s_pause_past_its_time_fails_the_step_and_asks_ops() {
-    let dir = TempDir::new().unwrap();
-    let checks = Checks::default();
-    let mut keeper = keeper_with(
-        &dir,
+/// A webhook for ops that takes every post, and its server.
+async fn ops_hook() -> wiremock::MockServer {
+    // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// A keeper of Agent Substrate's upgrade, from the previous release, that
+/// tells ops by the webhook at `url`.
+fn substrate_keeper_told_at(dir: &TempDir, checks: &Checks, url: String) -> Keeps {
+    keeper_with(
+        dir,
         &built_before(&["agent-substrate", "tenir-workers"]),
         Some(Running::default()),
         checks.clone(),
         Applies::default(),
-    );
-    keeper.drivers_within = std::time::Duration::ZERO;
-    tick_until(
-        &keeper,
-        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the pause step")),
     )
-    .await;
-    tick_until(&keeper, |s| matches!(s, Status::Merged { .. })).await;
-    checks.driver_down(
-        "growth",
-        "Deployment tenir-runs-growth/session-driver has 0 of 2 replicas ready",
-    );
-    let (opened, _) = tick_until(&keeper, |s| matches!(s, Status::Opened { .. })).await;
-    assert_eq!(opened.len(), 1, "{opened:#?}");
+    .with_notifier(Arc::new(tenir_keeper::notify::Notifier {
+        webhooks: Box::new(Hook(url)),
+        http: reqwest::Client::new(),
+        record_url: "https://github.com/acme/record".into(),
+    }))
+}
+
+/// The words of a wait with no end of its own, inside Agent Substrate's
+/// upgrade with the schedules paused.
+const NO_END: [&str; 4] = [
+    "This upgrade is under way with every task's schedule paused, and it waits until every team's driver leads, whatever time passes",
+    "nothing fails and no decision opens, and no answer of ops' ends the wait.",
+    "Nothing else of the platform moves meanwhile, neither a release of Tenir nor a workload's coming-off.",
+    "the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace: the keeper goes on by itself once the driver has led for a minute, and the schedules resume at the upgrade's end.",
+];
+
+/// No decision about Agent Substrate is open, and its changelog entry has
+/// no outcome: nothing failed.
+fn nothing_failed(record: &Snapshot) {
     assert!(
-        opened[0].ends_with("the pause step failed its checks"),
-        "{opened:#?}"
+        !record
+            .decisions
+            .values()
+            .any(|d| d.is_open() && d.cause.starts_with("check/agent-substrate/")),
+        "no decision opens"
     );
-    tick_until(&keeper, |s| matches!(s, Status::HeldBack { .. })).await;
-    let record = head(&keeper).await;
-    let decision = record
-        .decisions
-        .values()
-        .find(|d| d.is_open() && d.cause.starts_with("check/agent-substrate/"))
-        .expect("ops' decision");
+    let entry = record
+        .changelog
+        .iter()
+        .filter(|((_, id), _)| id.as_str().starts_with("upgrade-agent-substrate-"))
+        .map(|(_, entry)| entry)
+        .max_by_key(|entry| entry.opened_at.as_jiff())
+        .expect("the upgrade's entry");
+    assert_eq!(entry.outcome, None, "no step fails");
     assert!(
-        decision.options[0].cost.contains("It does not run the pause step again: the step's undo closed the upgrade's changelog entry, and the record does not accept a step added to a closed entry."),
-        "{:#?}",
-        decision.options
-    );
-    for words in [
-        "session-drivers: the session driver of growth",
-        "Every task's schedule stays paused while ops decide, and answering leave keeps them paused. Answering retry does not run the pause step again: its undo closed the upgrade's changelog entry",
-    ] {
-        assert!(
-            decision.question.contains(words),
-            "{words:?} in {}",
-            decision.question
-        );
-    }
-    assert!(
-        !open(&keeper)
-            .await
+        !entry
+            .steps
             .iter()
-            .any(|c| c.title.ends_with("the worker-pools step")),
-        "nothing rolled"
+            .any(|s| s.result == Some(tenir_record::changelog::StepResult::Failed)),
+        "no step fails"
     );
 }
 
-/// The roll's pull request open when a driver is lost, and the driver not
-/// back within its time: Tenir closes it, as one the record no longer leads
-/// to, and the step before it fails with the drivers' check as its reason.
+/// A driver lost after Agent Substrate's pause merged, and not back within
+/// the real hour on the keeper's clock: a failed pause would leave the
+/// schedules paused with no answer of ops' that resumes them, so the wait
+/// has no end of its own. No step fails, no decision opens, ops are told
+/// once, and nothing else moves; once the driver has led for its minute the
+/// upgrade goes on, and the schedules resume at its end.
 #[tokio::test]
-async fn an_open_roll_whose_driver_is_lost_past_its_time_is_closed_and_its_step_fails() {
+async fn a_driver_lost_after_agent_substrate_s_pause_waits_past_its_time_and_goes_on_once_it_leads()
+{
+    let server = ops_hook().await;
     let dir = TempDir::new().unwrap();
     let checks = Checks::default();
-    let mut keeper = keeper_with(
-        &dir,
-        &built_before(&["agent-substrate", "tenir-workers"]),
-        Some(Running::default()),
-        checks.clone(),
-        Applies::default(),
-    );
-    keeper.drivers_within = std::time::Duration::ZERO;
-    tick_until(
-        &keeper,
-        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the worker-pools step")),
-    )
-    .await;
-    let roll = open(&keeper)
-        .await
-        .into_iter()
-        .find(|c| c.title.ends_with("the worker-pools step"))
-        .expect("the roll's pull request");
-    checks.driver_down(
-        "growth",
-        "Deployment tenir-runs-growth/session-driver has 0 of 2 replicas ready",
-    );
-    match keeper.tick().await {
-        Status::AwaitingDrivers { late, why, .. } => {
-            assert!(late, "{why}");
-            assert!(
-                why.contains("so the pause step of agent-substrate fails"),
-                "{why}"
-            );
-        }
-        other => panic!("{other:?}"),
-    }
-    assert!(open(&keeper).await.is_empty(), "closed, not merged");
-    let said = keeper.host.comments(&roll.change).await.unwrap();
-    assert!(
-        said.last()
-            .unwrap()
-            .body
-            .starts_with("Tenir closes this pull request without a merge: it restarts the worker pool's workers, and a team's session driver has not led for over 0m inside a change under way."),
-        "{said:#?}"
-    );
-    let (opened, _) = tick_until(&keeper, |s| matches!(s, Status::Opened { .. })).await;
-    assert_eq!(opened.len(), 1, "{opened:#?}");
-    assert!(
-        opened[0].ends_with("the pause step failed its checks"),
-        "{opened:#?}"
-    );
-}
-
-/// Inside a change under way, Tenir's comment on a held pull request says
-/// what becomes of it there: it stays open while the wait lasts, and once
-/// the wait is overdue Tenir closes it and the step before it fails.
-#[tokio::test]
-async fn a_roll_held_inside_a_change_says_that_it_is_closed_once_the_wait_is_overdue() {
-    let dir = TempDir::new().unwrap();
-    let checks = Checks::default();
-    let keeper = keeper_with(
-        &dir,
-        &built_before(&["agent-substrate", "tenir-workers"]),
-        Some(Running::default()),
-        checks.clone(),
-        Applies::default(),
-    );
-    tick_until(
-        &keeper,
-        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the worker-pools step")),
-    )
-    .await;
-    let roll = open(&keeper)
-        .await
-        .into_iter()
-        .find(|c| c.title.ends_with("the worker-pools step"))
-        .expect("the roll's pull request");
-    checks.driver_down(
-        "growth",
-        "Deployment tenir-runs-growth/session-driver has 0 of 2 replicas ready",
-    );
+    let mut keeper = substrate_keeper_told_at(&dir, &checks, server.uri());
+    substrate_paused(&mut keeper).await;
+    checks.driver_down("growth", DOWN);
     match keeper.tick().await {
         Status::AwaitingDrivers { late, why, .. } => assert!(!late, "{why}"),
         other => panic!("{other:?}"),
     }
+    keeper.move_drivers_clock(std::time::Duration::from_secs(61 * 60));
+    for _ in 0..4 {
+        match keeper.tick().await {
+            Status::AwaitingDrivers {
+                step, late, why, ..
+            } => {
+                assert_eq!(step, "The worker-pools step of agent-substrate");
+                assert!(late, "{why}");
+                assert!(
+                    why.contains("This has lasted over 60m: ops were told at "),
+                    "{why}"
+                );
+                for words in NO_END {
+                    assert!(why.contains(words), "{words:?} in {why}");
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(open(&keeper).await.is_empty(), "nothing opens");
+    let record = head(&keeper).await;
+    nothing_failed(&record);
+    assert!(
+        record.platforms[&lab()].paused(),
+        "the schedules stay paused"
+    );
+    let posts = server.received_requests().await.unwrap();
+    assert_eq!(posts.len(), 1, "told once");
+    let body = String::from_utf8_lossy(&posts[0].body);
+    for words in [
+        "The worker-pools step of agent-substrate has waited since ",
+        "no answer of ops' ends the wait",
+    ] {
+        assert!(body.contains(words), "{words:?} in {body}");
+    }
+    checks.driver_leads("growth");
+    match keeper.tick().await {
+        Status::AwaitingDrivers { why, .. } => {
+            assert!(why.contains("its driver leads again since"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    keeper.move_drivers_clock(std::time::Duration::from_secs(61));
+    let (opened, _) = tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with(": done")),
+    )
+    .await;
+    assert!(opened[0].ends_with("the worker-pools step"), "{opened:#?}");
+    tick_until(&keeper, |s| matches!(s, Status::Merged { .. })).await;
+    assert!(
+        !head(&keeper).await.platforms[&lab()].paused(),
+        "the schedules resume at the upgrade's end"
+    );
+}
+
+/// The roll's pull request open when a driver is lost, and the driver not
+/// back within the real hour: the pull request stays open and held, with
+/// its approval, since a failed pause would leave the schedules paused for
+/// good. Nothing fails, and the roll merges once the driver has led for its
+/// minute.
+#[tokio::test]
+async fn an_open_roll_whose_driver_is_lost_past_its_time_stays_open_and_merges_once_it_leads() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let mut keeper = keeper_with(
+        &dir,
+        &built_before(&["agent-substrate", "tenir-workers"]),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    keeper.drivers_lead_for = tenir_keeper::DRIVERS_LEAD_FOR;
+    tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the worker-pools step")),
+    )
+    .await;
+    let roll = open(&keeper)
+        .await
+        .into_iter()
+        .find(|c| c.title.ends_with("the worker-pools step"))
+        .expect("the roll's pull request");
+    checks.driver_down("growth", DOWN);
+    match keeper.tick().await {
+        Status::AwaitingDrivers { late, why, .. } => assert!(!late, "{why}"),
+        other => panic!("{other:?}"),
+    }
+    keeper.move_drivers_clock(std::time::Duration::from_secs(61 * 60));
+    for _ in 0..3 {
+        match keeper.tick().await {
+            Status::AwaitingDrivers { late, why, .. } => {
+                assert!(late, "{why}");
+                for words in NO_END {
+                    assert!(why.contains(words), "{words:?} in {why}");
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        let still = open(&keeper).await;
+        assert_eq!(still.len(), 1, "{still:#?}");
+        assert_eq!(still[0].change.number, roll.change.number, "not closed");
+        assert_eq!(still[0].gate, Gate::Passed, "it keeps its approval");
+    }
+    nothing_failed(&head(&keeper).await);
     let said = keeper.host.comments(&roll.change).await.unwrap();
+    assert_eq!(said.len(), 1, "{said:#?}");
+    assert!(
+        said[0].body.contains("This upgrade is under way with every task's schedule paused. The pull request stays open, and keeps its approval, whatever time passes: Tenir merges it once every team's driver has led for a minute, and no answer of ops' ends the wait."),
+        "{}",
+        said[0].body
+    );
+    assert!(
+        !said[0].body.contains("Tenir closes it, the"),
+        "{}",
+        said[0].body
+    );
+    checks.driver_leads("growth");
+    keeper.tick().await;
+    keeper.move_drivers_clock(std::time::Duration::from_secs(61));
+    match keeper.tick().await {
+        Status::Merged { change, .. } => assert_eq!(change, roll.change.number),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Inside a paused settings change, Tenir's comment on its held pull
+/// request says what becomes of it there: it stays open while the wait
+/// lasts, and once the wait is overdue Tenir closes it and the pause step
+/// fails, whose undo lifts the pause.
+#[tokio::test]
+async fn a_pool_step_held_inside_a_change_says_that_it_is_closed_once_the_wait_is_overdue() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let keeper = keeper_with(
+        &dir,
+        &with_a_placed_agent(record(all, false, built_for_all)),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pool step"
+    );
+    let pool = titled(&keeper, "Change tenir-workers's settings: the pool step").await;
+    checks.driver_down("growth", DOWN);
+    match keeper.tick().await {
+        Status::AwaitingDrivers { late, why, .. } => assert!(!late, "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let said = keeper.host.comments(&pool.change).await.unwrap();
     assert_eq!(said.len(), 1, "{said:#?}");
     for words in [
         "This change is under way. The pull request stays open, and keeps its approval, while the wait lasts: Tenir merges it once every team's driver leads.",
-        "If they do not lead within 60m, Tenir closes it, the pause step of agent-substrate fails, and the decision for a failed step asks ops what to do.",
+        "If they do not lead within 60m, Tenir closes it, the pause step of tenir-workers's settings change fails, and the decision for a failed step asks ops what to do.",
         "It merges only on the main it was made on, and while it is the plan's step",
-        "Merged by hand, it restarts the workers while a team's session driver does not lead",
     ] {
         assert!(
             said[0].body.contains(words),
@@ -4361,13 +4450,6 @@ async fn a_roll_held_inside_a_change_says_that_it_is_closed_once_the_wait_is_ove
             said[0].body
         );
     }
-    assert!(
-        !said[0]
-            .body
-            .contains("Tenir merges it once every team's driver leads. It merges"),
-        "not the words for a change that has not started: {}",
-        said[0].body
-    );
 }
 
 /// The worker pool's own upgrade restarts every worker: with a team's
@@ -4927,29 +5009,6 @@ async fn a_driver_back_inside_a_change_holds_the_roll_for_its_minute() {
     .await;
 }
 
-/// Agent Substrate's upgrade with a driver lost after its pause, past the
-/// real hour on the keeper's clock: the pause step fails for the drivers,
-/// and the schedules stay paused while ops decide.
-async fn substrate_failed_for_the_drivers(keeper: &mut Keeps, checks: &Checks) {
-    substrate_paused(keeper).await;
-    checks.driver_down("growth", DOWN);
-    match keeper.tick().await {
-        Status::AwaitingDrivers { late, why, .. } => assert!(!late, "{why}"),
-        other => panic!("{other:?}"),
-    }
-    keeper.move_drivers_clock(std::time::Duration::from_secs(61 * 60));
-    let (opened, _) = tick_until(keeper, |s| matches!(s, Status::Opened { .. })).await;
-    assert!(
-        opened[0].ends_with("the pause step failed its checks"),
-        "{opened:#?}"
-    );
-    tick_until(keeper, |s| matches!(s, Status::HeldBack { .. })).await;
-    assert!(
-        head(keeper).await.platforms[&lab()].paused(),
-        "the schedules stay paused while ops decide"
-    );
-}
-
 /// A driver lost before Agent Substrate's pause, past the real hour on the
 /// keeper's clock: the step the upgrade is at, `node-agent`, fails for the
 /// drivers with nothing paused, and `retry` is the way on once the driver
@@ -5025,41 +5084,4 @@ async fn after_a_step_failed_for_the_drivers_retry_goes_on_once_the_driver_has_l
         |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the pause step")),
     )
     .await;
-}
-
-/// After Agent Substrate's pause step failed for the drivers, `leave` keeps
-/// the schedules paused, as after any failed step of that upgrade, and
-/// nothing rolls.
-#[tokio::test]
-async fn after_a_step_failed_for_the_drivers_leave_keeps_the_schedules_paused() {
-    let dir = TempDir::new().unwrap();
-    let checks = Checks::default();
-    let mut keeper = keeper_with(
-        &dir,
-        &built_before(&["agent-substrate", "tenir-workers"]),
-        Some(Running::default()),
-        checks.clone(),
-        Applies::default(),
-    );
-    substrate_failed_for_the_drivers(&mut keeper, &checks).await;
-    answer(&keeper, "pause", "leave").await;
-    let mut said = Vec::new();
-    for _ in 0..6 {
-        let status = keeper.tick().await;
-        if let Status::Opened { title, .. } = &status {
-            assert!(!title.ends_with("the worker-pools step"), "{said:#?}");
-        }
-        said.push(status);
-    }
-    assert!(
-        head(&keeper).await.platforms[&lab()].paused(),
-        "leave keeps the schedules paused: {said:#?}"
-    );
-    assert!(
-        !open(&keeper)
-            .await
-            .iter()
-            .any(|c| c.title.ends_with("the worker-pools step")),
-        "nothing rolls"
-    );
 }

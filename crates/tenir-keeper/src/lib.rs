@@ -1452,7 +1452,7 @@ where
                                 platform,
                                 &format!("The repair that reverts {reverted}"),
                                 "",
-                                None,
+                                Overdue::Told,
                             )
                             .await
                     {
@@ -2964,7 +2964,7 @@ where
                     platform,
                     &format!("The change of {}'s settings", settings.component.name),
                     "",
-                    None,
+                    Overdue::Told,
                 )
                 .await
         {
@@ -3672,7 +3672,7 @@ where
         // driver lost in the middle.
         if self.planned_restarts(planned)
             && let Some(held) = self
-                .drivers_wait(record, platform, &planned_words(planned), "", None)
+                .drivers_wait(record, platform, &planned_words(planned), "", Overdue::Told)
                 .await
         {
             return Ok(held);
@@ -3757,11 +3757,11 @@ where
                         ),
                         under_way: Some((
                             change.clone(),
-                            format!(
+                            Some(format!(
                                 "the {} step of {}'s settings change",
                                 plan::PAUSE_STEP,
                                 component.name
-                            ),
+                            )),
                         )),
                         paused: true,
                     });
@@ -3779,13 +3779,13 @@ where
                 && opens_a_roll(&steps, at + 1)
                 && branch == self.step_branch(&change.entry, following.id.as_str())
             {
-                // The step before it fails, the one the change is at.
+                // The step before it fails, the one the change is at, unless
+                // its failure would leave the schedules paused for good.
+                let fails = (!fails_paused(change, steps[at], &steps))
+                    .then(|| format!("the {} step of {}", change.step, component.name));
                 return Some(Restarts {
                     step: format!("The {} step of {}", following.id, component.name),
-                    under_way: Some((
-                        change.clone(),
-                        format!("the {} step of {}", change.step, component.name),
-                    )),
+                    under_way: Some((change.clone(), fails)),
                     paused: change.paused,
                 });
             }
@@ -3889,9 +3889,13 @@ where
             _ => String::new(),
         };
         let under_way = change.is_some();
-        let fails = change.as_ref().map(|(_, fails)| fails.as_str());
+        let overdue = match &change {
+            None => Overdue::Told,
+            Some((_, Some(fails))) => Overdue::Fails(fails),
+            Some((_, None)) => Overdue::Waits,
+        };
         let Some(held) = self
-            .drivers_wait(record, platform, &step, &extra, fails)
+            .drivers_wait(record, platform, &step, &extra, overdue)
             .await
         else {
             return Ok(MergeHold::Free);
@@ -3904,8 +3908,9 @@ where
         };
         // Inside a change under way, an overdue wait fails the step: its
         // pull request is closed, as one the record no longer leads to, so
-        // that the step fails at the next tick and its branch is free.
-        if under_way && late {
+        // that the step fails at the next tick and its branch is free. Not
+        // where that failure would leave the schedules paused for good.
+        if matches!(overdue, Overdue::Fails(_)) && late {
             let body = format!(
                 "{}: it restarts the worker pool's workers, and a team's session driver has not led for over {}m inside a change under way. {why}\n\nNobody declined it, so the record holds no decline.",
                 branch::CLOSED_BY_TENIR,
@@ -3927,12 +3932,13 @@ where
         if !said.iter().any(|c| c.body.contains(&key)) {
             // What becomes of it is not the same inside a change under way,
             // which fails its step once the wait is overdue.
-            let then = match fails {
-                Some(fails) => format!(
+            let then = match overdue {
+                Overdue::Fails(fails) => format!(
                     "This change is under way. The pull request stays open, and keeps its approval, while the wait lasts: Tenir merges it once every team's driver leads. If they do not lead within {}m, Tenir closes it, {fails} fails, and the decision for a failed step asks ops what to do.",
                     self.drivers_within.as_secs() / 60
                 ),
-                None => "The pull request stays open, and keeps its approval: Tenir merges it once every team's driver leads.".to_owned(),
+                Overdue::Waits => "This upgrade is under way with every task's schedule paused. The pull request stays open, and keeps its approval, whatever time passes: Tenir merges it once every team's driver has led for a minute, and no answer of ops' ends the wait.".to_owned(),
+                Overdue::Told => "The pull request stays open, and keeps its approval: Tenir merges it once every team's driver leads.".to_owned(),
             };
             let body = format!(
                 "{HELD_MERGE}: it restarts the worker pool's workers, and it must not be merged while a team's session driver does not lead. {key} {why}\n\n{then} {HELD_MOVED} {HELD_BY_HAND}"
@@ -3952,21 +3958,20 @@ where
     /// status names the teams whose driver does not lead and since when
     /// this keeper saw it, with what it read, and `extra` after it.
     ///
-    /// For a step that starts a change (`fails` none) the wait has no end
-    /// of its own: nothing of the change has begun, its ways out move, and
-    /// past `drivers_within` ops are told once. Inside a change under way,
-    /// `fails` names, in words, the step that fails once the wait is
-    /// overdue, which the callers fail (`drivers_seen`, `drivers_check`).
+    /// What happens once the wait is overdue is `overdue`'s.
     async fn drivers_wait(
         &self,
         record: &Snapshot,
         platform: &Platform,
         step: &str,
         extra: &str,
-        fails: Option<&str>,
+        overdue: Overdue<'_>,
     ) -> Option<Status> {
         let down = self.drivers_seen(platform).await?;
-        Some(self.drivers_status(record, &down, step, extra, fails).await)
+        Some(
+            self.drivers_status(record, &down, step, extra, overdue)
+                .await,
+        )
     }
 
     /// The teams with a placed agent whose session driver does not lead, as
@@ -4056,7 +4061,7 @@ where
         down: &DriversDown,
         step: &str,
         extra: &str,
-        fails: Option<&str>,
+        overdue: Overdue<'_>,
     ) -> Status {
         let minutes = self.drivers_within.as_secs() / 60;
         let mut why = format!(
@@ -4064,7 +4069,7 @@ where
             down.names.join(", "),
             down.said.join("; ")
         );
-        if let Some(fails) = fails {
+        if let Overdue::Fails(fails) = overdue {
             if down.late {
                 why.push_str(&format!(
                     " This has lasted over {minutes}m inside a change under way, so {fails} fails as a step that cannot go on, and the decision for a failed step asks ops what to do. Nothing rolls by itself."
@@ -4074,15 +4079,25 @@ where
                     " {DRIVERS_UNDER_WAY} If they do not lead within {minutes}m, {fails} fails, and the decision for a failed step asks ops what to do. Nothing rolls by itself."
                 ));
             }
-        } else if down.late {
-            let told = self
-                .drivers_overdue(record, step, &down.names, down.since, &down.said)
-                .await;
-            why.push_str(&format!(
-                " This has lasted over {minutes}m: {told} {DRIVERS_BEFORE} A restart of the keeper counts the time again."
-            ));
         } else {
-            why.push_str(&format!(" {DRIVERS_BEFORE}"));
+            // Before a change starts, and inside an upgrade whose failed
+            // step would leave the schedules paused for good, the wait has
+            // no end of its own: past its time, ops are told once.
+            let words = if matches!(overdue, Overdue::Waits) {
+                DRIVERS_NO_END
+            } else {
+                DRIVERS_BEFORE
+            };
+            if down.late {
+                let told = self
+                    .drivers_overdue(record, step, &down.names, down.since, &down.said, words)
+                    .await;
+                why.push_str(&format!(
+                    " This has lasted over {minutes}m: {told} {words} A restart of the keeper counts the time again."
+                ));
+            } else {
+                why.push_str(&format!(" {words}"));
+            }
         }
         if !extra.is_empty() {
             why.push(' ');
@@ -4133,6 +4148,7 @@ where
         teams: &[String],
         since: Timestamp,
         said: &[String],
+        words: &str,
     ) -> String {
         let key = format!("{} since {since}", teams.join(", "));
         let before = self
@@ -4157,7 +4173,7 @@ where
             return "ops are not told: the keeper has no notifier.".to_owned();
         };
         let line = format!(
-            "{step} has waited since {since} for the session driver of {} to lead ({}). {DRIVERS_BEFORE}",
+            "{step} has waited since {since} for the session driver of {} to lead ({}). {words}",
             teams.join(", "),
             said.join("; ")
         );
@@ -5167,7 +5183,7 @@ where
                         step.id, component.name
                     ),
                     &words,
-                    Some(&format!(
+                    Overdue::Fails(&format!(
                         "the {} step of {}'s settings change",
                         plan::PAUSE_STEP,
                         component.name
@@ -5900,37 +5916,43 @@ where
         // the status says so, and since when. Once that wait is overdue,
         // this step fails as a step that cannot go on, with the drivers'
         // check as its reason: a decision asks ops, who can have the change
-        // undone, and nothing rolls by itself.
+        // undone, and nothing rolls by itself. Where that failure would
+        // leave the schedules paused for good (`fails_paused`), the wait
+        // has no end of its own instead: ops are told once, and the keeper
+        // goes on once the drivers lead.
         if !failed
             && let Some(following) = steps.get(index + 1)
             && opens_a_roll(&steps, index + 1)
             && let Some(down) = self.drivers_seen(platform).await
         {
-            if !down.late {
+            let waits = fails_paused(&change, step, &steps);
+            if waits || !down.late {
                 let paused = if change.paused {
                     self.paused_words(record, &change).await
                 } else {
                     String::new()
                 };
+                let fails = format!("the {} step of {}", step.id, component.name);
                 return Ok(self
                     .drivers_status(
                         record,
                         &down,
                         &format!("The {} step of {}", following.id, component.name),
                         &paused,
-                        Some(&format!("the {} step of {}", step.id, component.name)),
+                        if waits {
+                            Overdue::Waits
+                        } else {
+                            Overdue::Fails(&fails)
+                        },
                     )
                     .await);
             }
-            // The schedules are paused only when this step is the pause.
-            // Its undo, a revert that does not take the upgrade back whole,
-            // closes the changelog entry and keeps the upgrade's marker, as
-            // for a pause that fails for any reason: the schedules stay
-            // paused whatever ops answer, and `retry` cannot add a try to
-            // the closed entry. A step before the pause undoes by restoring,
-            // and `retry` runs it again.
+            // A step that fails here undoes by restoring, and `retry` runs
+            // it again.
             let then = if change.paused {
-                DRIVERS_PAUSE_STAYS.to_owned()
+                format!(
+                    "Every task's schedule stays paused while ops decide, and answering leave keeps them paused. {DRIVERS_MEND}"
+                )
             } else {
                 format!("Nothing is paused. {DRIVERS_MEND}")
             };
@@ -6119,12 +6141,7 @@ where
         // only once it has led for `drivers_lead_for`, so a retry before
         // then fails at once: the decision says what to wait for.
         if drivers_failed && let Some(retry) = decision.options.first_mut() {
-            let words = if change.paused {
-                DRIVERS_RETRY_CLOSED
-            } else {
-                DRIVERS_RETRY
-            };
-            retry.cost = format!("{} {words}", retry.cost);
+            retry.cost = format!("{} {DRIVERS_RETRY}", retry.cost);
         }
         let decision_id = Id::new(execute::failed_decision_id(id, step.id.as_str(), tries))
             .map_err(|e| Error::Change(e.to_string()))?;
@@ -6299,19 +6316,45 @@ const DRIVERS_PAUSE_LIFTS: &str = "The pause step's undo lifts the pause, so eve
 /// again.
 const DRIVERS_MEND: &str = "An agent cannot be taken off yet, so the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace, and then answer retry";
 
-/// What becomes of the schedules when an upgrade's step fails for the
-/// drivers after its pause: they stay paused, as after any of its failed
-/// steps.
-const DRIVERS_PAUSE_STAYS: &str = "Every task's schedule stays paused while ops decide, and answering leave keeps them paused. Answering retry does not run the pause step again: its undo closed the upgrade's changelog entry, and the record does not accept a step added to a closed entry. An agent cannot be taken off yet: mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace all the same";
-
-/// What ops read of `retry` in a decision about an upgrade's pause step
-/// that failed for the drivers (`DRIVERS_PAUSE_STAYS`).
-const DRIVERS_RETRY_CLOSED: &str = "It does not run the pause step again: the step's undo closed the upgrade's changelog entry, and the record does not accept a step added to a closed entry.";
+/// What ops read of a wait for the drivers inside an upgrade whose step
+/// before the roll, the pause, would leave the schedules paused for good if
+/// it failed (`fails_paused`): the wait has no end of its own.
+const DRIVERS_NO_END: &str = "This upgrade is under way with every task's schedule paused, and it waits until every team's driver leads, whatever time passes: a failed step here would leave the schedules paused with no answer of ops' that resumes them, so nothing fails and no decision opens, and no answer of ops' ends the wait. Nothing else of the platform moves meanwhile, neither a release of Tenir nor a workload's coming-off. An agent cannot be taken off yet, so the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace: the keeper goes on by itself once the driver has led for a minute, and the schedules resume at the upgrade's end.";
 
 /// What ops read of `retry` in a decision about a step that failed for the
 /// drivers: a driver seen without a leader counts again only once it has
 /// led for a minute (`DRIVERS_LEAD_FOR`).
 const DRIVERS_RETRY: &str = "Answer retry only once every team's session driver has led again for a minute: the keeper counts a driver seen without a leader again only then, so a retry before then fails again as soon as the step's checks run.";
+
+/// What happens once a wait for the drivers is overdue.
+#[derive(Clone, Copy)]
+enum Overdue<'a> {
+    /// Before a change starts: ops are told once, and its ways out move.
+    Told,
+    /// Inside a change under way: the step these words name fails.
+    Fails(&'a str),
+    /// Inside an upgrade whose failed step would leave the schedules paused
+    /// for good: nothing fails, ops are told once, and nothing else moves.
+    Waits,
+}
+
+/// Whether a failure of `step`, the step that the upgrade `change` is at,
+/// would leave every task's schedule paused with no answer of ops' that
+/// resumes them. Such a step undoes by a revert that does not take the
+/// upgrade back whole: the revert closes the changelog entry and keeps the
+/// upgrade's marker, still paused, so `retry` cannot add a try to the closed
+/// entry and `leave` lifts nothing. So is the pause of Agent Substrate's
+/// upgrade.
+fn fails_paused(change: &InChange, step: &Step, steps: &[&Step]) -> bool {
+    change.paused
+        && change.phase == Phase::Upgrade
+        && !plan::is_settings(change.entry.as_str())
+        && !step.by_current
+        && step.undo == tenir_record::UndoKind::Revert
+        && !steps
+            .iter()
+            .all(|s| s.undo == tenir_record::UndoKind::Revert)
+}
 
 /// Whether the drivers' check is among `checks`, failed.
 fn drivers_failed(checks: &[CheckRecord]) -> bool {
@@ -6364,8 +6407,10 @@ struct Restarts {
     /// Its step, in words.
     step: String,
     /// The change under way it is a step of, with the step that fails, in
-    /// words, once its wait for the drivers is overdue.
-    under_way: Option<(InChange, String)>,
+    /// words, once its wait for the drivers is overdue: none where that
+    /// failure would leave the schedules paused for good, and the wait has
+    /// no end of its own (`fails_paused`).
+    under_way: Option<(InChange, Option<String>)>,
     /// Whether that change's schedules are paused.
     paused: bool,
 }
