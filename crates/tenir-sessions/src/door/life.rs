@@ -123,9 +123,11 @@ pub(super) struct Life {
     /// for has been found or opened, marks it busy. A reservation is kept
     /// for the session it is for, not for one question, until that
     /// session's place is looked at, its find or open fails, or
-    /// [`super::HOLD_FOR`] has passed (`Life::give_up_held`). Of this term,
-    /// as `running` is.
-    pub reserved: HashMap<String, (String, Instant)>,
+    /// [`super::HOLD_FOR`] has passed since that find and open ended
+    /// (`Life::give_up_held`): `None` while they run, which the task that
+    /// runs them sets back to the moment they end. Of this term, as
+    /// `running` is.
+    pub reserved: HashMap<String, (String, Option<Instant>)>,
     /// The places held for a session that has not come back for them yet,
     /// each with the moment it was held, which is also its `Run::changed`:
     /// the place a suspend made for it, or its own place kept through its
@@ -273,10 +275,12 @@ impl Life {
     /// not come back for: the session is suspended, as Agent Substrate
     /// reads it, so its place is free with no call. A hold whose session's
     /// memory changed since is dropped and frees nothing. A reservation to
-    /// make room made `hold` ago or longer goes too.
+    /// make room goes too once `hold` has passed since it was made, or
+    /// since the find and the open of its session ended; never while they
+    /// run.
     pub fn give_up_held(&mut self, now: Instant, hold: std::time::Duration) {
         self.reserved
-            .retain(|_, (_, at)| now.saturating_duration_since(*at) < hold);
+            .retain(|_, (_, at)| at.is_none_or(|at| now.saturating_duration_since(at) < hold));
         let running = &mut self.running;
         self.held.retain(|actor, at| {
             if !running.get(actor).is_some_and(|r| r.changed == *at) {
@@ -476,11 +480,23 @@ impl Life {
         life.left.retain(|actor, _| crashed.contains_key(actor));
         life.gone.retain(|_, at| !older(*at));
         // A session a list read after its suspend no longer names is gone:
-        // its mark goes with it.
+        // its mark goes with it, and it is put among the gone with this
+        // list's time, so that a list read before this one, applied after
+        // it, does not bring it back as the mark did not.
         let named: std::collections::HashSet<&str> =
             seen.iter().map(|s| s.actor.as_str()).collect();
-        life.stopped
-            .retain(|actor, at| named.contains(actor.as_str()) || !older(*at));
+        let mut unnamed = Vec::new();
+        life.stopped.retain(|actor, at| {
+            let keep = named.contains(actor.as_str()) || !older(*at);
+            if !keep {
+                unnamed.push(actor.clone());
+            }
+            keep
+        });
+        for actor in unnamed {
+            let at = life.gone.entry(actor).or_insert(since);
+            *at = (*at).max(since);
+        }
         life.listed = listed;
         life.listed_at = Some(life.listed_at.map_or(since, |at| at.max(since)));
         kept
@@ -572,6 +588,38 @@ mod tests {
         );
         life.listed(1, start + Duration::from_millis(30), &[], nothing, nothing);
         assert!(!life.stopped.contains_key(ONE));
+    }
+
+    /// The server suspends "one"; a list read after the suspend no longer
+    /// names it (someone else deleted it); then a list read before the
+    /// suspend, which reads it running, is applied last. It does not bring
+    /// "one" back among the running sessions. Fails when the mark goes with
+    /// no word that the session is gone.
+    #[test]
+    fn a_list_read_before_a_suspend_applied_after_one_that_lacks_the_session_does_not_bring_it_back()
+     {
+        let mut life = Life::default();
+        let start = Instant::now();
+        life.listed(1, start, &seen(ate::ActorState::Running), nothing, nothing);
+        let before = start + Duration::from_millis(10);
+        life.suspended(ONE, start + Duration::from_millis(20));
+        life.listed(1, start + Duration::from_millis(30), &[], nothing, nothing);
+        assert!(!life.stopped.contains_key(ONE));
+        life.listed(1, before, &seen(ate::ActorState::Running), nothing, nothing);
+        assert!(
+            !life.running.contains_key(ONE),
+            "a list read before the suspend brought back a session a later list lacked"
+        );
+        // A list read later than the one that lacked it, which names it
+        // running, is the server's to take: it runs again.
+        life.listed(
+            1,
+            start + Duration::from_millis(40),
+            &seen(ate::ActorState::Running),
+            nothing,
+            nothing,
+        );
+        assert!(life.running.contains_key(ONE));
     }
 
     /// A session resumed for a request after the server suspended it is

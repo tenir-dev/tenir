@@ -153,9 +153,11 @@
 //!   exist, as the sessions found whole are.
 //! - **The reservations to make room**, one for each new session that
 //!   needs a place, with the session to suspend for it: dropped when that
-//!   session's place is looked at, when its find or open fails, after
-//!   [`HOLD_FOR`], or at a new term. So they are bounded by the new
-//!   sessions asked for within [`HOLD_FOR`], and each holds one session
+//!   session's place is looked at, when its find or open fails,
+//!   [`HOLD_FOR`] after the find and the open ended (or after it was made,
+//!   when no find or open ran), or at a new term. So they are bounded by
+//!   the new sessions asked for within [`HOLD_FOR`] and those whose find
+//!   or open runs, at most one for each name, and each holds one session
 //!   that no other takes.
 //!
 //! # What a listed caller can cost
@@ -220,7 +222,14 @@
 //!   requests wait for that suspend meanwhile.
 //! - **A crash.** A session Agent Substrate reads crashed is reverted to
 //!   its last durable save ([`Driver::revert`]), by the sweep or by the
-//!   question that finds it; its allowed answers then carry
+//!   question that finds it. A session this server takes as running is let
+//!   in from memory, so the first request after its crash reaches the
+//!   router and reads the router's own 503 with Agent Substrate's words; the
+//!   door's log line for that 503 makes the server read the session at
+//!   once (`Door::look_again`, [`LOOK_AGAIN_EVERY`], [`LOOKS_AT_ONCE`]),
+//!   and one read `CRASHED` is then reverted as a list's would be; with no
+//!   request, the pass's list finds the crash within half a minute. Its
+//!   allowed answers then carry
 //!   `Tenir-Session-Restored` until it is saved again. One with no durable
 //!   save, or that crashed [`crate::driver::CRASHES_MOST`] times within
 //!   [`crate::driver::CRASH_WINDOW`], is refused with a fixed sentence,
@@ -230,20 +239,37 @@
 //!   may. Each signal is Agent
 //!   Substrate's own word: a list, a read, a suspend's answer.
 //!
-//! # Not here
+//! # A dead process
 //!
-//! **A dead process.** A session whose process exited inside a sandbox
-//! that runs stays `RUNNING` in Agent Substrate, and its requests get
-//! the router's `503 … connection termination`
-//! ([`envoy::CONNECTION_TERMINATION`]). This server does not act on a 503
-//! its access log shows, whatever its body: it reverts nothing, marks
-//! nothing crashed, refuses nothing and reads nothing of Agent Substrate
-//! for it. The caller reads the 503, and may end the session. A 503 of that
-//! body is no proof of a dead process: the door's own Envoy writes the same
-//! one when its connection to the router drops, and an agent can answer it
-//! itself. See `Door::logged` for what a revert on it will need.
+//! A session whose agent's process exited inside a sandbox that runs stays
+//! `RUNNING` in Agent Substrate, and its requests get the router's own
+//! `503 … connection termination` ([`envoy::CONNECTION_TERMINATION`]).
+//! Once the door's log shows that answer, written by the router itself and
+//! not by the agent, for two requests in a row, a second or more apart, the
+//! session is reverted to its last durable save, as after a crash. The
+//! request that completed the proof has had the router's 503, and so does
+//! one let in during the [`DEAD_LINES_LATE`] the server waits for a late
+//! line of an answer of the agent's own before it asks the revert: the
+//! session is not marked until then. A request that comes once the revert
+//! is under way waits for it, is let in once it is over, the router
+//! resumes the session, and its answers carry `Tenir-Session-Restored`.
+//! While a counted 503 is held for the session, until its process answers
+//! again, the line is forgotten or the revert is over, the session gets no
+//! save at `saveEvery` and no idle suspend: a save then would keep its
+//! files as the dying process may have left them in place of the last save
+//! taken at a quiet moment. What counts, and the guard that keeps a request
+//! the driver's own act cut from counting, are in the module `dead`. The
+//! revert counts in the same bound as a crash's; past
+//! it, or with no durable save, nothing is done: the session is not marked
+//! crashed, not refused, and keeps its place, and its caller reads the 503
+//! and may end it. A 503 of that body alone is no proof: the door's own
+//! Envoy writes the same one when its connection to the router drops (its
+//! line then has a flag, or details of its own), and an agent can answer it
+//! itself (its answer then carries the router's
+//! `x-envoy-upstream-service-time`).
 
 mod acts;
+mod dead;
 pub use acts::Swept;
 pub mod envoy;
 mod life;
@@ -405,6 +431,24 @@ pub const IN_FLIGHT_MOST: usize = 100_000;
 /// How long after a route's answer limit a request still counted in flight
 /// is given up: the time its log line takes to arrive.
 pub const LOG_SLACK: Duration = Duration::from_secs(5);
+
+/// How long the server waits, once two requests in a row of a session got
+/// the router's own 503, before it asks the revert: the door sends its log
+/// lines a second apart from each door pod, so a line of an answer the
+/// agent's own process sent between the two may come up to a second after
+/// the second 503's; one that comes in this time means the process lives,
+/// and nothing is reverted.
+pub const DEAD_LINES_LATE: Duration = Duration::from_secs(2);
+
+/// How long after the server read a session again, for the router's own
+/// 503 that was not its words for a process gone (`Door::look_again`),
+/// it reads that session again for the same reason: 5 seconds. A caller
+/// that retries faster costs no more reads.
+pub const LOOK_AGAIN_EVERY: Duration = Duration::from_secs(5);
+
+/// How many such reads run at once, across sessions: more are not made,
+/// and the pass's list finds a crash within half a minute.
+pub const LOOKS_AT_ONCE: usize = 4;
 
 /// How recent a read of the team's agent ConfigMaps must be for the driver
 /// to answer that an agent it does not serve does not exist: one
@@ -576,6 +620,43 @@ impl<L> Drop for Opening<L> {
             .is_some_and(|g| Arc::strong_count(g) == 1)
         {
             opening.remove(&self.actor);
+        }
+    }
+}
+
+/// The reservation to make room for a session, while the task of
+/// [`Door::find_or_open`] finds or opens it: kept with no time while the
+/// task runs, so that [`HOLD_FOR`] counts from the moment the find and the
+/// open end, however long they take; dropped by the task when they fail
+/// (or the task panics), and timed from then when they succeed. The
+/// question that started the task has no part in it: the door may have
+/// given that question up.
+struct Reserving<'a, L> {
+    door: &'a Door<L>,
+    actor: &'a str,
+    found: bool,
+}
+
+impl<'a, L> Reserving<'a, L> {
+    fn start(door: &'a Door<L>, actor: &'a str) -> Self {
+        if let Some((_, at)) = lock(&door.inner.flight).life.reserved.get_mut(actor) {
+            *at = None;
+        }
+        Self {
+            door,
+            actor,
+            found: false,
+        }
+    }
+}
+
+impl<L> Drop for Reserving<'_, L> {
+    fn drop(&mut self) {
+        let mut flight = lock(&self.door.inner.flight);
+        if !self.found {
+            flight.life.reserved.remove(self.actor);
+        } else if let Some((_, at)) = flight.life.reserved.get_mut(self.actor) {
+            *at = Some(Instant::now());
         }
     }
 }
@@ -801,6 +882,45 @@ fn line_age(common: Option<&envoy::AccessLogCommon>, wall: std::time::SystemTime
         .unwrap_or(Duration::ZERO)
 }
 
+/// What one log line comes to towards a dead process ([`Door::weigh`]).
+enum Weighed {
+    /// Neither the router's own answer nor the agent's.
+    Other,
+    /// An answer of the agent's own process: it lives.
+    Own,
+    /// The router's own 503 with other words: the session is read again
+    /// (`Door::look_again`).
+    Look,
+    /// The router's own answer, to a request the driver's own act may have
+    /// cut: it counts for nothing.
+    Cut,
+    /// The router's own answer, counted: the first of two.
+    Counted,
+    /// The second of two requests in a row: the session is asked for.
+    Proof(dead::Proof),
+}
+
+impl Weighed {
+    /// What the driver's log says of the line.
+    fn said(&self) -> String {
+        match self {
+            Self::Other => "not the router's answer to a process that closed the connection: no revert".to_owned(),
+            Self::Own => "an answer of the agent's own process: no revert".to_owned(),
+            Self::Look => "the router's own answer with other words: the driver reads the session again, and reverts it for a crash if Agent Substrate reads it crashed".to_owned(),
+            Self::Cut => "the router's own answer to a request the driver's own suspend, revert, end or open, or a change of leader, may have cut: counted for nothing".to_owned(),
+            Self::Counted => format!(
+                "the router's own answer: counted, and a second request in a row, let in {} s or more after it, reverts the session to its last durable save",
+                dead::DEAD_APART.as_secs()
+            ),
+            Self::Proof(proof) => format!(
+                "the router's own answer to a second request in a row (the first, {}, sent {} ms before): the session's process answers nothing, and the driver reverts it to its last durable save",
+                proof.first.request,
+                proof.second.sent.saturating_duration_since(proof.first.sent).as_millis()
+            ),
+        }
+    }
+}
+
 /// How many lines for a 503 the driver writes for each agent in a minute
 /// (`Said503`).
 pub const LINES_503_PER_MINUTE: usize = 10;
@@ -811,10 +931,9 @@ pub const LINES_503_PER_MINUTE: usize = 10;
 /// left out are counted, and the first line of the next minute says how
 /// many; with no such line, the sweep writes the count once the minute has
 /// ended ([`Said503::due`]), so an agent's count is written at most once a
-/// minute and none is kept for ever. The lines are there for the suite's `agent-fault-worker`, which
-/// records what the door's line carries when an agent's process dies, and
-/// for the later change that will tell a dead process apart from them;
-/// nothing acts on them. Without the bound, a caller or an agent that
+/// minute and none is kept for ever. Each line says what the 503 came to
+/// towards a dead process ([`dead`]); the bound is on the log alone, and
+/// every line is weighed. Without the bound, a caller or an agent that
 /// answers 503 sets the rate of the driver's log.
 #[derive(Debug, Default)]
 struct Said503 {
@@ -870,15 +989,14 @@ impl Said503 {
 }
 
 /// What the door's log line says of a 503 it answered for a request this
-/// server let in, for the driver's log: what a later change needs to tell a
-/// dead process from the door's own reply and from an agent's answer (the
-/// suite's `agent-fault-worker` records it on a real Agent Substrate). Its
-/// response flags, Envoy's details of the status (`via_upstream`: the
-/// router's answer, passed on), the body's length, whether the answer
-/// carried the router's `x-envoy-upstream-service-time` (in the door's
-/// metadata, `tenir.door.answer`), when the router's first byte came, and
-/// why the connection to the router failed. No header of the request, no
-/// body, no claim. `None` for another status.
+/// server let in, for the driver's log: its response flags, Envoy's details
+/// of the status (`via_upstream`: the router's answer, passed on), the
+/// body's length, whether the answer carried the router's
+/// `x-envoy-upstream-service-time` (in the door's metadata,
+/// `tenir.door.answer`), when the router's first byte came, and why the
+/// connection to the router failed. No header of the request, no body, no
+/// claim. `None` for another status. The suite's `agent-fault-worker` keeps
+/// these lines as what a real Agent Substrate gave.
 fn facts_of_503(entry: &envoy::HttpAccessLogEntry) -> Option<String> {
     let response = entry.response.as_ref()?;
     if response.response_code != Some(503) {
@@ -1142,6 +1260,13 @@ struct Inner<L> {
     /// How many lines for a 503 the driver wrote and left out, by agent, in
     /// the present minute ([`Said503`]).
     said_503: Mutex<Said503>,
+    /// The lines that count towards a dead process, by session
+    /// ([`dead::Dead`]).
+    dead: Mutex<dead::Dead>,
+    /// The reads of a session after the router's own 503 for it
+    /// ([`Door::look_again`]): when each session was last read so, and how
+    /// many reads are under way.
+    looks: Mutex<(HashMap<String, Instant>, usize)>,
     /// Woken each time a suspend or an end under way ends, for the
     /// questions that wait for one ([`WAIT_MOST`]).
     changed: tokio::sync::Notify,
@@ -1317,6 +1442,8 @@ impl<L: Lease> Door<L> {
             workers: Mutex::new(None),
             drain_wait: Mutex::new(DRAIN_WAIT),
             said_503: Mutex::new(Said503::default()),
+            dead: Mutex::new(dead::Dead::default()),
+            looks: Mutex::new((HashMap::new(), 0)),
             changed: tokio::sync::Notify::new(),
             counters: Counters::default(),
             news: Mutex::new(None),
@@ -1647,13 +1774,11 @@ impl<L: Lease> Door<L> {
         let term = self.driver().leadership().term();
         if lock(&self.inner.known).holds(term, &actor) {
             bump(&self.inner.counters.from_memory);
-        } else if let Err(refused) = self
-            .find_or_open(&file, &caller, &question.route, &ask, &actor, term)
-            .await
-        {
-            // The session reserved to make its room is given back.
-            lock(&self.inner.flight).life.reserved.remove(&actor);
-            return Err(refused);
+        } else {
+            // The session reserved to make its room is given back by the
+            // task when its find or open fails (`Reserving`).
+            self.find_or_open(&file, &caller, &question.route, &ask, &actor, term)
+                .await?;
         }
         // Anything above may have waited: a replica that stopped acting
         // meanwhile refuses.
@@ -1718,7 +1843,10 @@ impl<L: Lease> Door<L> {
                 session: session.as_deref(),
                 tenant: tenant.as_deref(),
             };
+            let mut reserving = Reserving::start(&door, &actor);
             let done = door.find_else_open(&file, &ask, &actor, term).await;
+            reserving.found = done.is_ok();
+            drop(reserving);
             drop(opening);
             done
         });
@@ -1824,107 +1952,133 @@ impl<L: Lease> Door<L> {
         }
     }
 
-    /// Takes one access-log message: each line ends its request in flight.
+    /// Takes one access-log message: each line ends its request in flight,
+    /// and a line of a request this replica let in may count towards a dead
+    /// process ([`dead`]).
     fn logged(&self, message: &envoy::StreamAccessLogsMessage) {
         let Some(logs) = &message.http_logs else {
             return;
         };
         let now = Instant::now();
         let wall = std::time::SystemTime::now();
+        let term = self.driver().leadership().term();
         let mut flight = lock(&self.inner.flight);
         let mut quiet = Vec::new();
         let mut said = Vec::new();
+        let mut lines = Vec::new();
         for entry in &logs.log_entry {
             bump(&self.inner.counters.log_lines);
             let id = entry.request.as_ref().map_or("", |r| r.request_id.as_str());
             let age = line_age(entry.common_properties.as_ref(), wall);
             if id.is_empty() {
                 flight.unmatched += 1;
-            } else if let Some(actor) = flight.open.get(id).map(|o| o.actor.clone()) {
+            } else if let Some((actor, since)) =
+                flight.open.get(id).map(|o| (o.actor.clone(), o.since))
+            {
                 flight.end(id, now, age);
-                // One line for each 503, within a bound for each agent
-                // (`Said503`): for the suite's check and a later change,
-                // never acted on.
-                if let Some(facts) = facts_of_503(entry) {
-                    let agent = crate::names::agent_of(&actor).map_or("", |(a, _)| a);
-                    if let Some(before) = lock(&self.inner.said_503).admit(agent, now) {
-                        let before = if before == 0 {
-                            String::new()
-                        } else {
-                            format!(
-                                " ({before} such lines of agent {agent} left out in the minute before)"
-                            )
-                        };
-                        said.push(format!(
-                            "tenir session-driver: the door answered 503 for session {actor}, request {id}, and the driver does nothing for it: {facts}{before}"
-                        ));
-                    }
-                }
+                // When the door sent the answer, by the line's own times,
+                // on this replica's clock: never before the request was let
+                // in.
+                let sent = now.checked_sub(age).map_or(since, |at| at.max(since));
+                lines.push((
+                    actor.clone(),
+                    dead::said_of(entry),
+                    dead::Counted {
+                        request: id.to_owned(),
+                        since,
+                        sent,
+                        term,
+                    },
+                    facts_of_503(entry),
+                ));
                 if flight.actors.get(&actor).is_some_and(|(n, _)| *n == 0) {
                     quiet.push(actor);
                 }
             } else {
                 flight.end(id, now, age);
             }
-            // No 503 is acted on here, whatever its body: a dead process
-            // is left to a later change, once a run on a real cluster has shown
-            // what the door's log line carries when an agent's process dies
-            // on a real Agent Substrate (the suite's `agent-fault-worker`
-            // records it). What a revert asked from here will need:
-            //
-            // - Which lines may ever be taken as a dead process.
-            //   The body's length is no
-            //   proof: the door's own Envoy writes the same
-            //   `503 … connection termination` when its connection to the
-            //   router drops (a router restart would then revert every
-            //   session with a request in flight), and an agent can answer
-            //   it itself, or pass on an upstream's. Only a line where the
-            //   door passed the router's own answer on
-            //   (`response_code_details` `via_upstream`, no `UC` flag), and
-            //   where a mark the agent cannot forge says the router made
-            //   that answer (its `x-envoy-upstream-service-time` is on an
-            //   actor's answers and not on its own replies), may count.
-            // - The three rules that
-            //   `Driver::suspending_at` and `Driver::revert` hold for
-            //   `RevertFor::ConnectionTermination`:
-            //   1. The report carries the time the door sent the 503 (the
-            //      line's start and its time to last byte, on this
-            //      replica's clock), and the guard compares that time, not
-            //      the time the revert is asked.
-            //   2. A suspend and a revert of one session are serialised
-            //      (`Driver::act_on`), no 503 seen while a suspend of the
-            //      session was under way or within the quiet time after one
-            //      is a dead process, and a new leader takes none seen in
-            //      its first quiet time as one.
-            //   3. The session is read again first, one that is not
-            //      `RUNNING` is never reverted for it, and one line is one
-            //      ask, never repeated, whatever it came to.
-            // - Rule 2 must also know the driver's own reverts and ends
-            //   (its own cuts count too): a revert or an end cuts the requests in flight
-            //   with the same 503, so a second line of the same death, or
-            //   the line of a request an end cut, must not revert the
-            //   session again, nor a new session opened under the same name
-            //   since (its actor has the same name). Record the end of
-            //   every revert and every end as a suspend's end is recorded,
-            //   or drop a line whose request was let in before the
-            //   session's last revert or end.
-            // - A revert asked for a 503 must never leave a `RUNNING`
-            //   session marked crashed (`Reverted::NoSave`,
-            //   `Reverted::GivenUp`), refused, or out of its place.
         }
-        // A session that runs past `saveEvery` is saved at its first moment
-        // with no request in flight: this one.
-        let due = self.due_saves(&mut flight, &quiet, now);
         drop(flight);
+        for (actor, what, line, facts) in lines {
+            let verdict = self.weigh(&actor, what, line.clone(), now);
+            // One line for each 503, within a bound for each agent
+            // (`Said503`).
+            if let Some(facts) = facts {
+                let agent = crate::names::agent_of(&actor).map_or("", |(a, _)| a);
+                if let Some(before) = lock(&self.inner.said_503).admit(agent, now) {
+                    let before = if before == 0 {
+                        String::new()
+                    } else {
+                        format!(
+                            " ({before} such lines of agent {agent} left out in the minute before)"
+                        )
+                    };
+                    said.push(format!(
+                        "tenir session-driver: the door answered 503 for session {actor}, request {}, {} ms after this replica let it in: {facts}; {}{before}",
+                        line.request,
+                        line.sent.saturating_duration_since(line.since).as_millis(),
+                        verdict.said()
+                    ));
+                }
+            }
+            if let Weighed::Proof(proof) = verdict {
+                let door = self.clone();
+                tokio::spawn(async move { door.revert_dead(proof).await });
+            }
+        }
         for line in said {
             eprintln!("{line}");
         }
+        // A session that runs past `saveEvery` is saved at its first moment
+        // with no request in flight: this one, once its lines are weighed,
+        // so that one whose 503 was just counted is not saved
+        // (`Door::due`).
+        let due = self.due_saves(&mut lock(&self.inner.flight), &quiet, now);
         for (file, actor, busy) in due {
             let door = self.clone();
             tokio::spawn(async move {
                 door.suspend_marked(&file, &actor, SuspendFor::Save, busy)
                     .await
             });
+        }
+    }
+
+    /// What one log line of `actor`'s, of a request this replica let in,
+    /// comes to towards a dead process ([`dead`]).
+    fn weigh(&self, actor: &str, what: dead::Said, line: dead::Counted, now: Instant) -> Weighed {
+        match what {
+            dead::Said::Other => Weighed::Other,
+            dead::Said::RouterOther => {
+                if self.look_again(actor, now) {
+                    Weighed::Look
+                } else {
+                    Weighed::Other
+                }
+            }
+            dead::Said::OwnAnswer => {
+                lock(&self.inner.dead).own_answer(actor, line.sent, now);
+                Weighed::Own
+            }
+            dead::Said::RouterTermination => {
+                let Some(file) = self.file_of(actor) else {
+                    return Weighed::Cut;
+                };
+                // A request let in before this replica had led for the
+                // agent's answer limit and the time a log line takes, or
+                // before the end of the driver's own last suspend, revert
+                // or end of the session, or the open of a session under its
+                // name, may have been cut by it: it counts for nothing.
+                if self
+                    .driver()
+                    .cut_since(actor, line.since, self.limit_of(&file))
+                {
+                    return Weighed::Cut;
+                }
+                match lock(&self.inner.dead).termination(actor, line, now) {
+                    Some(proof) => Weighed::Proof(proof),
+                    None => Weighed::Counted,
+                }
+            }
         }
     }
 

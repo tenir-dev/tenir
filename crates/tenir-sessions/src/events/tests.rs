@@ -119,6 +119,69 @@ async fn each_reason_on_each_object_is_its_own_event() {
     assert_eq!(names.len(), 4, "every Event has a name of its own");
 }
 
+/// A revert's Event is one series for each session and cause: two reverts
+/// of two sessions of one agent, and two reverts of one session for two
+/// causes, are four Events, each with its own words; a session that
+/// crash-loops is still one write a window. A series with a subject that is
+/// written and quiet for two windows is forgotten. Fails when the subject
+/// is not part of the series: the later words are lost in the first
+/// Event's count.
+#[tokio::test(start_paused = true)]
+async fn each_session_s_revert_for_each_cause_is_its_own_event() {
+    let (written, events) = events(Arc::new(AtomicBool::new(true)));
+    let revert = |actor: &str, cause: &str, said: &str| {
+        events.record_of(
+            notes(),
+            Reason::Reverted,
+            &format!("{actor} for {cause}"),
+            format!("reverted session {actor}: {said}"),
+        );
+    };
+    revert("a", "a dead process", "its process answered nothing");
+    revert(
+        "b",
+        "a crash",
+        "Agent Substrate's crash message: sandbox killed",
+    );
+    revert(
+        "a",
+        "a crash",
+        "Agent Substrate's crash message: out of memory",
+    );
+    revert("b", "a dead process", "its process answered nothing");
+    for _ in 0..10 {
+        revert("b", "a crash", "Agent Substrate's crash message: again");
+    }
+    events.settled().await;
+    let mut messages: Vec<String> = written
+        .creates()
+        .iter()
+        .map(|e| e.message.clone().unwrap_or_default())
+        .collect();
+    messages.sort();
+    assert_eq!(
+        messages,
+        [
+            "reverted session a: Agent Substrate's crash message: out of memory",
+            "reverted session a: its process answered nothing",
+            "reverted session b: Agent Substrate's crash message: sandbox killed",
+            "reverted session b: its process answered nothing",
+        ]
+    );
+    // The loop's ten are one patch after the window.
+    advance(WINDOW).await;
+    events.flush();
+    events.settled().await;
+    assert_eq!(written.patches().len(), 1);
+    assert_eq!(written.patches()[0].1, 11);
+    // Quiet for two windows: forgotten, and a new revert writes anew.
+    advance(WINDOW * 2).await;
+    events.flush();
+    revert("b", "a crash", "Agent Substrate's crash message: later");
+    events.settled().await;
+    assert_eq!(written.creates().len(), 5);
+}
+
 /// Only the leader writes: a record made while the replica does not act is
 /// dropped, and not counted.
 #[tokio::test(start_paused = true)]
