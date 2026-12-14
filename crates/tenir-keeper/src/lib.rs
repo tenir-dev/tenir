@@ -1476,7 +1476,7 @@ where
                     })
                     .map(|w| w.image.to_string())
                     .collect();
-                if carded.iter().any(|c| *c == image) {
+                if carded.contains(&image) {
                     None
                 } else if let Some(last) = carded.last() {
                     Some(format!(
