@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Pod;
 use tenir_keeper::checks::platform::{
-    ArgsRolled, Bindings, InitState, JobState, LiveObject, PlatformChecks, PodAddress, PolicyRead,
-    PoolState, Probe, PullWait, RollState, Workload,
+    ArgsRolled, Bindings, InitState, JobState, LeaseRead, LiveObject, PlatformChecks, PodAddress,
+    PolicyRead, PoolState, Probe, PullWait, RollState, Workload,
 };
 use tenir_keeper::checks::probe::waiting_to_pull;
 use tenir_keeper::execute::Checker;
@@ -70,6 +70,19 @@ fn built_with(packs: &Index, tree: &str, also: &[&str]) -> Snapshot {
 /// A cluster where everything the build makes is there and ready, with
 /// the images the packs pin, unless a test changes it.
 struct Fake {
+    /// The Leases there are, by namespace and name, and whether their
+    /// holder writes each again before every read: a holder that renews.
+    leases: BTreeMap<(String, String), (LeaseRead, bool)>,
+    /// How many times a Lease was read, which a renewing holder's version
+    /// follows.
+    lease_reads: std::sync::atomic::AtomicU64,
+    /// The Leases cannot be read, while everything else can.
+    leases_unreadable: bool,
+    /// The ready pods by namespace, where not `session-driver-0` alone.
+    ready_pods: BTreeMap<String, Vec<String>>,
+    /// Deployments with fewer ready replicas than wanted, by namespace and
+    /// name: how many are ready.
+    ready: BTreeMap<(String, String), i64>,
     images: BTreeMap<(String, String), Vec<String>>,
     missing: BTreeSet<(String, String)>,
     extra: Vec<(String, LiveObject)>,
@@ -188,6 +201,11 @@ impl Fake {
             images.insert((ns.to_owned(), name.to_owned()), vec![pinned(pack, image)]);
         }
         Fake {
+            leases: BTreeMap::new(),
+            lease_reads: std::sync::atomic::AtomicU64::new(0),
+            leases_unreadable: false,
+            ready_pods: BTreeMap::new(),
+            ready: BTreeMap::new(),
             images,
             missing: BTreeSet::new(),
             extra: Vec::new(),
@@ -295,7 +313,7 @@ impl Probe for Fake {
         }
         Ok(Some(Workload {
             wanted: 1,
-            ready: 1,
+            ready: self.ready.get(&key).copied().unwrap_or(1),
             images: self.images.get(&key).cloned().unwrap_or_default(),
             pre_stop_sleeps: if name == "tenir-workers" {
                 self.sleeps.clone()
@@ -303,6 +321,34 @@ impl Probe for Fake {
                 BTreeMap::new()
             },
         }))
+    }
+    async fn ready_pods(&self, namespace: &str, _: &str) -> Result<Vec<String>, String> {
+        if self.unreachable {
+            return Err("the API server did not answer".into());
+        }
+        Ok(self
+            .ready_pods
+            .get(namespace)
+            .cloned()
+            .unwrap_or_else(|| vec!["session-driver-0".into()]))
+    }
+    async fn lease(&self, namespace: &str, name: &str) -> Result<Option<LeaseRead>, String> {
+        if self.unreachable || self.leases_unreadable {
+            return Err("the API server did not answer".into());
+        }
+        let n = self
+            .lease_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(self
+            .leases
+            .get(&(namespace.to_owned(), name.to_owned()))
+            .map(|(read, renews)| {
+                let mut read = read.clone();
+                if *renews {
+                    read.version = format!("{}-{n}", read.version);
+                }
+                read
+            }))
     }
     async fn missing_crds(&self, _: &[String]) -> Result<Vec<String>, String> {
         Ok(Vec::new())
@@ -2692,4 +2738,162 @@ async fn a_session_driver_refused_by_the_registry_names_the_pull_secret() {
             "its team's session driver waits until its pods can pull Tenir's image: pod session-driver-0 (session-driver) in namespace tenir-runs-growth cannot pull ghcr.io/tenir-dev/tenir:0.3.0: failed to pull and unpack image \"ghcr.io/tenir-dev/tenir:0.3.0\": failed to resolve reference \"ghcr.io/tenir-dev/tenir:0.3.0\": failed to authorize: failed to fetch oauth token: unexpected status from GET request to https://ghcr.io/token?scope=…&service=…: 401 Unauthorized. The charter's registry.pullSecret names the Secret acme-registry-pull: if it is not in namespace tenir-runs-growth, the user makes it there (Tenir writes none); the pull is retried by itself"
         )
     );
+}
+
+/// A team's driver Lease, held by `holder`, lasting `seconds`, at version
+/// 100; `renews` writes it again before every read.
+fn driver_lease(holder: &str, seconds: i64, renews: bool) -> (LeaseRead, bool) {
+    (
+        LeaseRead {
+            holder: holder.into(),
+            version: "100".into(),
+            seconds: Some(seconds),
+        },
+        renews,
+    )
+}
+
+fn growth_lease() -> (String, String) {
+    (
+        "tenir-runs-growth".to_owned(),
+        "tenir-session-driver".to_owned(),
+    )
+}
+
+/// What the checker says of growth's driver: nothing when it leads.
+async fn growth_down(checker: &PlatformChecks<Fake>) -> Vec<String> {
+    checker
+        .drivers_down(&[Name::new("growth").unwrap()])
+        .await
+        .into_iter()
+        .map(|d| d.why)
+        .collect()
+}
+
+/// A team's driver leads while its Lease has a holder that this keeper sees
+/// renew it and a replica is ready; each other state says why it does not,
+/// and a cluster that cannot be read is no leader either.
+#[tokio::test]
+async fn a_team_s_driver_leads_only_with_a_renewed_lease_and_a_ready_replica() {
+    let packs = Index::builtin().unwrap();
+    let lease = growth_lease();
+    let driver = ("tenir-runs-growth".to_owned(), "session-driver".to_owned());
+
+    let mut fake = Fake::healthy(&packs);
+    fake.leases
+        .insert(lease.clone(), driver_lease("session-driver-0", 15, true));
+    assert!(
+        growth_down(&checks(fake)).await.is_empty(),
+        "a renewed lease and a ready replica lead"
+    );
+
+    let mut fake = Fake::healthy(&packs);
+    fake.leases
+        .insert(lease.clone(), driver_lease("", 15, true));
+    assert!(growth_down(&checks(fake)).await[0].contains("has no holder"));
+
+    let fake = Fake::healthy(&packs);
+    assert!(
+        growth_down(&checks(fake)).await[0]
+            .contains("Lease tenir-runs-growth/tenir-session-driver does not exist")
+    );
+
+    let mut fake = Fake::healthy(&packs);
+    fake.leases
+        .insert(lease.clone(), driver_lease("session-driver-0", 15, true));
+    fake.ready.insert(driver.clone(), 0);
+    assert!(growth_down(&checks(fake)).await[0].contains("0 of 1 replicas ready"));
+
+    let mut fake = Fake::healthy(&packs);
+    fake.missing.insert(driver);
+    assert!(
+        growth_down(&checks(fake)).await[0]
+            .contains("Deployment tenir-runs-growth/session-driver does not exist")
+    );
+
+    let mut fake = Fake::healthy(&packs);
+    fake.unreachable = true;
+    assert!(growth_down(&checks(fake)).await[0].contains("could not be read"));
+}
+
+/// A holder that is not a ready pod of the driver's Deployment leads no
+/// session, however fresh its lease: a pod that is gone, or does not serve.
+#[tokio::test]
+async fn a_lease_held_by_no_ready_pod_of_the_driver_does_not_lead() {
+    let packs = Index::builtin().unwrap();
+    let mut fake = Fake::healthy(&packs);
+    fake.leases.insert(
+        growth_lease(),
+        driver_lease("session-driver-gone", 15, true),
+    );
+    fake.ready_pods.insert(
+        "tenir-runs-growth".into(),
+        vec!["session-driver-0".into(), "session-driver-1".into()],
+    );
+    assert_eq!(
+        growth_down(&checks(fake)).await,
+        [
+            "Lease tenir-runs-growth/tenir-session-driver is held by session-driver-gone, which is not a ready pod of Deployment tenir-runs-growth/session-driver (ready: session-driver-0, session-driver-1)"
+        ]
+    );
+    let mut fake = Fake::healthy(&packs);
+    fake.leases
+        .insert(growth_lease(), driver_lease("session-driver-0", 15, true));
+    fake.ready_pods
+        .insert("tenir-runs-growth".into(), Vec::new());
+    assert!(growth_down(&checks(fake)).await[0].ends_with("(none is ready)"));
+}
+
+/// The Deployment reads and the Lease does not: the driver is no leader,
+/// and the words name the Lease's read.
+#[tokio::test]
+async fn a_driver_whose_lease_cannot_be_read_does_not_lead() {
+    let packs = Index::builtin().unwrap();
+    let mut fake = Fake::healthy(&packs);
+    fake.leases
+        .insert(growth_lease(), driver_lease("session-driver-0", 15, true));
+    fake.leases_unreadable = true;
+    let said = growth_down(&checks(fake)).await;
+    assert_eq!(
+        said,
+        [
+            "Lease tenir-runs-growth/tenir-session-driver could not be read: the API server did not answer"
+        ]
+    );
+}
+
+/// Whether a driver leads is judged by what this keeper sees change, on its
+/// own clock, and never by the time the holder wrote: the keeper reads no
+/// renewal time, so a holder whose clock is far ahead of the keeper's or
+/// far behind it leads while it renews and stops leading once it stops.
+/// A first look proves nothing: a lease that the keeper has not yet seen
+/// written, nor unchanged for its duration, does not lead yet.
+#[tokio::test]
+async fn a_driver_is_judged_by_the_keeper_s_own_clock_whatever_the_holder_s() {
+    let packs = Index::builtin().unwrap();
+    let mut fake = Fake::healthy(&packs);
+    fake.leases
+        .insert(growth_lease(), driver_lease("session-driver-0", 1, false));
+    let checker = checks(fake);
+    // First looks, all at one version: not yet seen renewed.
+    let said = growth_down(&checker).await;
+    assert_eq!(said.len(), 1);
+    assert!(
+        said[0].contains("held by session-driver-0, has not been seen renewed yet: this keeper has seen it at version 100 for 0 s of its 1 s, and looks again"),
+        "{said:?}"
+    );
+    // Unchanged for its whole duration on the keeper's clock: stale.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let said = growth_down(&checker).await;
+    assert!(
+        said[0].contains("has not changed in the 1 s this keeper has seen it at version 100, and lasts 1 s: its holder stopped renewing it"),
+        "{said:?}"
+    );
+    // The holder writes it again: it leads, from that look on.
+    let mut fake = Fake::healthy(&packs);
+    fake.leases
+        .insert(growth_lease(), driver_lease("session-driver-0", 1, true));
+    let checker = checks(fake);
+    assert!(growth_down(&checker).await.is_empty());
+    assert!(growth_down(&checker).await.is_empty());
 }

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use k8s_openapi::NamespaceResourceScope;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
 use k8s_openapi::api::batch::v1::{CronJob, Job};
+use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{
     ConfigMap, PersistentVolumeClaim, Pod, PodSpec, Service, ServiceAccount,
 };
@@ -29,8 +30,8 @@ use tenir_record::values::Timestamp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::platform::{
-    ArgsRolled, Bindings, InitState, JobState, LiveObject, NodeRoom, PodAddress, PolicyRead,
-    PoolState, Probe, PullWait, RollState, Room, Unscheduled, Workload,
+    ArgsRolled, Bindings, InitState, JobState, LeaseRead, LiveObject, NodeRoom, PodAddress,
+    PolicyRead, PoolState, Probe, PullWait, RollState, Room, Unscheduled, Workload,
 };
 
 /// The canary task: a command in AX's default task image.
@@ -862,6 +863,43 @@ impl KubeProbe {
 }
 
 impl Probe for KubeProbe {
+    async fn ready_pods(&self, namespace: &str, selector: &str) -> Result<Vec<String>, String> {
+        let pods = self
+            .reader
+            .list_in::<Pod>(namespace, &ListParams::default().labels(selector))
+            .await
+            .map_err(text)?;
+        Ok(pods
+            .items
+            .iter()
+            .filter(|p| p.metadata.deletion_timestamp.is_none() && !ended(p))
+            .filter(|p| {
+                p.status.as_ref().is_some_and(|s| {
+                    s.phase.as_deref() == Some("Running")
+                        && s.conditions
+                            .iter()
+                            .flatten()
+                            .any(|c| c.type_ == "Ready" && c.status == "True")
+                })
+            })
+            .filter_map(|p| p.metadata.name.clone())
+            .collect())
+    }
+    async fn lease(&self, namespace: &str, name: &str) -> Result<Option<LeaseRead>, String> {
+        Ok(self
+            .reader
+            .get_in::<Lease>(namespace, name)
+            .await
+            .map_err(text)?
+            .map(|l| {
+                let spec = l.spec.unwrap_or_default();
+                LeaseRead {
+                    holder: spec.holder_identity.unwrap_or_default(),
+                    version: l.metadata.resource_version.unwrap_or_default(),
+                    seconds: spec.lease_duration_seconds.map(i64::from),
+                }
+            }))
+    }
     async fn workload(
         &self,
         kind: WorkloadKind,
