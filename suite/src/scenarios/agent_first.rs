@@ -804,6 +804,22 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     crate::keeper::waited_for_ops(&|title| {
         common::a_build_step_for_ops(title) || title == "Place growth/notes on lab"
     })?;
+    // Only once alice accepted does the keeper propose the platform: its
+    // build first, then notes' placement, nothing before the build.
+    let placed_at = opened
+        .iter()
+        .position(|t| t == "Place growth/notes on lab")
+        .context("the keeper opened no change that places notes after alice's acceptance")?;
+    let built_at = opened
+        .iter()
+        .position(|t| common::a_build_step_for_ops(t))
+        .with_context(|| {
+            format!("the keeper placed notes with no build of the platform after alice's acceptance: {opened:?}")
+        })?;
+    ensure!(
+        built_at < placed_at,
+        "after alice's acceptance the keeper placed notes before it proposed the platform's build: {opened:?}"
+    );
     ensure!(
         opened.iter().any(|t| t == "Place growth/notes on lab"),
         "the keeper opened no change that places notes: {opened:?}"
@@ -2659,7 +2675,20 @@ where
     };
     trace.write("declare/card.md", &card);
     crate::keeper::waited_for_ops(&|_| false)?;
-    trial_left_nothing(cluster, trace, AGENT).await?;
+    // No trial ran: the keeper placed no draft version, and started no Job
+    // (growth's runs namespace does not exist yet).
+    let before = common::head_record(keeper.host.repository())?;
+    ensure!(
+        before
+            .platforms
+            .get(&lab())
+            .is_none_or(|p| p.agents.is_empty()
+                && !p.components.iter().any(|c| {
+                    matches!(c.pack.as_str(), "agent-substrate" | "worker-pool" | "door")
+                })),
+        "the keeper built or placed something for alice's declaration alone: {:?}",
+        before.platforms.get(&lab())
+    );
     trace.say(format!(
         "Tenir's card on #{} after {} s:\n{card}",
         change.number,
