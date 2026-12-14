@@ -1317,20 +1317,11 @@ where
         busy: bool,
     ) -> Result<Option<Status>, Error> {
         let prefix = format!("{}repair/", self.branch_prefix);
-        let platform_path = RecordPath::Platform {
-            cluster: self.cluster.clone(),
-        };
         for open in self.open_now().await? {
             if !open.change.branch.starts_with(&prefix) || !self.own(record, &open) {
                 continue;
             }
-            // A repair that writes `platform.yaml`, as one that reverts
-            // does, was asked at the tick's start: it is asked once a tick.
-            let asked = open
-                .paths
-                .iter()
-                .any(|p| tenir_githost::is_under(p, &platform_path));
-            if !asked && self.close_moved_hold(record, &open).await? {
+            if self.close_moved_hold(record, &open).await? {
                 continue;
             }
             if let MergeHold::Held { status, .. } = self.held_merge(record, &open).await? {
@@ -2700,9 +2691,8 @@ where
         // the same hold. Each of Tenir's open pull requests on the platform
         // is asked before anything of this tick can merge one, so no later
         // merge of the tick asks again: a step opened again, a settings
-        // change, a way out beside a held pull request, a repair that
-        // writes `platform.yaml`. A repair's pull request that does not
-        // touch it asks in `repair`.
+        // change, a way out beside a held pull request. A repair's pull
+        // request, which need not touch `platform.yaml`, asks in `repair`.
         //
         // One window is left: a person's merge between this read and a merge
         // later in this tick. The host's merge names the pull request's head,
