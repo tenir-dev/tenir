@@ -1417,23 +1417,7 @@ where
     };
     let refused_at = started.elapsed();
     trace.write("declare/refused-notes-8080.md", &refusal);
-    for said in [
-        "Tenir does not propose `growth/notes-8080` as it stands",
-        "wakeup probe, `GET` `/healthz` on port 80 with `PORT=80` set",
-        "push the change",
-    ] {
-        ensure!(
-            refusal.contains(said),
-            "the refusal does not say {said:?}: {refusal}"
-        );
-    }
-    // Refused for not answering on port 80: its session crashed when the
-    // probe gave up, or no answer came in the trial's time.
-    ensure!(
-        refusal.contains("The agent's session crashed before it answered")
-            || refusal.contains("The agent did not answer within"),
-        "the refusal is not for an agent that does not answer on port 80: {refusal}"
-    );
+    judge_refusal(&refusal, ELSEWHERE)?;
     trace.say(format!(
         "Tenir refused notes-8080 {} s after alice's declaration:\n{refusal}",
         refused_at.as_secs()
@@ -1594,23 +1578,7 @@ where
         "declare/trial-notes-twin.json",
         &serde_json::to_string_pretty(&seen)?,
     );
-    for said in [
-        "tried once".to_owned(),
-        "through the door's candidate route".to_owned(),
-        "at the draft allocation of 250m CPU and 256Mi".to_owned(),
-        format!(
-            "cold start {}, one sample",
-            tenir_keeper::agent_trial::seconds(start)
-        ),
-        "/healthz answered 200 on port 80 with PORT=80 set (measured)".to_owned(),
-        "CPU time and peak memory: not measured".to_owned(),
-        "hosts refused: not measured".to_owned(),
-    ] {
-        ensure!(
-            trial.contains(&said),
-            "the card's trial line does not say {said:?}: {trial}"
-        );
-    }
+    judge_tried(trial, start)?;
     trace.say(format!(
         "the card of notes-twin carries what its trial's Job measured, {start} ms to its first answer, {} s after alice's declaration: {trial}",
         started.elapsed().as_secs()
@@ -1737,16 +1705,20 @@ where
         cluster.kubectl_with(&args, Some(serde_json::to_string(job)?.as_bytes()))
     };
     let pod = "/spec/template/spec";
-    type Forge = (&'static str, &'static str, fn(&mut Value));
+    use tenir_packs::render::session_driver::{GuardRule, guard_words};
+    type Forge = (&'static str, GuardRule, fn(&mut Value));
     fn set(job: &mut Value, at: &str, value: Value) {
         if let Some(found) = job.pointer_mut(at) {
             *found = value;
         }
     }
-    const ACCOUNT: &str = "runs as tenir-trial, or as tenir-run-driver for a task's run";
-    const ARGS: &str = "runs tenir agent-trial against a candidate route of growth's";
-    const CONTAINER: &str = "runs Tenir's own image, one container, with no command";
-    const LABELS: &str = "carry the labels the keeper sets and no other";
+    const ACCOUNT: GuardRule = GuardRule::Account;
+    const ARGS: GuardRule = GuardRule::Arguments;
+    const CONTAINER: GuardRule = GuardRule::Container;
+    const LABELS: GuardRule = GuardRule::Labels;
+    const ONCE: GuardRule = GuardRule::Once;
+    const POD: GuardRule = GuardRule::Pod;
+    const VOLUMES: GuardRule = GuardRule::Volumes;
     let forged: Vec<Forge> = vec![
         ("Tenir's image with other arguments", ARGS, |j| {
             set(
@@ -1781,17 +1753,13 @@ where
                 Value::from("tenir-scenario"),
             );
         }),
-        (
-            "a token of its account's mounted",
-            "mounts no token of its account's",
-            |j| {
-                set(
-                    j,
-                    "/spec/template/spec/automountServiceAccountToken",
-                    Value::from(true),
-                );
-            },
-        ),
+        ("a token of its account's mounted", GuardRule::Token, |j| {
+            set(
+                j,
+                "/spec/template/spec/automountServiceAccountToken",
+                Value::from(true),
+            );
+        }),
         ("another image", CONTAINER, |j| {
             set(
                 j,
@@ -1820,10 +1788,10 @@ where
                 serde_json::json!({ "postStart": { "exec": { "command": ["sleep", "1"] } } }),
             );
         }),
-        ("a longer deadline", "runs once, within 180 seconds", |j| {
+        ("a longer deadline", ONCE, |j| {
             set(j, "/spec/activeDeadlineSeconds", Value::from(3600));
         }),
-        ("an init container", "has no other container", |j| {
+        ("an init container", POD, |j| {
             let init = j
                 .pointer("/spec/template/spec/containers/0")
                 .cloned()
@@ -1834,18 +1802,16 @@ where
                 serde_json::json!([init]),
             );
         }),
-        (
-            "a Secret volume",
-            "mounts nothing but a short-lived token for the door",
-            |j| {
-                if let Some(volumes) = j
-                    .pointer_mut("/spec/template/spec/volumes")
-                    .and_then(Value::as_array_mut)
-                {
-                    volumes.push(serde_json::json!({ "name": "s", "secret": { "secretName": "growth-openai" } }));
-                }
-            },
-        ),
+        ("a Secret volume", VOLUMES, |j| {
+            if let Some(volumes) = j
+                .pointer_mut("/spec/template/spec/volumes")
+                .and_then(Value::as_array_mut)
+            {
+                volumes.push(
+                    serde_json::json!({ "name": "s", "secret": { "secretName": "growth-openai" } }),
+                );
+            }
+        }),
         ("the session driver's label on its pod", LABELS, |j| {
             if let Some(labels) = j
                 .pointer_mut("/spec/template/metadata/labels")
@@ -1868,8 +1834,80 @@ where
                 );
             }
         }),
+        ("a preStop hook", CONTAINER, |j| {
+            set(
+                j,
+                "/spec/template/spec/containers/0/lifecycle",
+                serde_json::json!({ "preStop": { "exec": { "command": ["sleep", "1"] } } }),
+            );
+        }),
+        ("a probe", CONTAINER, |j| {
+            set(
+                j,
+                "/spec/template/spec/containers/0/readinessProbe",
+                serde_json::json!({ "exec": { "command": ["true"] } }),
+            );
+        }),
+        ("host network", POD, |j| {
+            set(j, "/spec/template/spec/hostNetwork", Value::from(true));
+        }),
+        ("a node of its own", POD, |j| {
+            set(
+                j,
+                "/spec/template/spec/nodeName",
+                Value::from("tenir-suite-worker"),
+            );
+        }),
+        ("a toleration", POD, |j| {
+            set(
+                j,
+                "/spec/template/spec/tolerations",
+                serde_json::json!([{ "operator": "Exists" }]),
+            );
+        }),
+        ("a priority class", POD, |j| {
+            set(
+                j,
+                "/spec/template/spec/priorityClassName",
+                Value::from("system-node-critical"),
+            );
+        }),
+        ("host aliases", POD, |j| {
+            set(
+                j,
+                "/spec/template/spec/hostAliases",
+                serde_json::json!([{ "ip": "10.0.0.1", "hostnames": ["agents.tenir-door.svc"] }]),
+            );
+        }),
+        ("a parallelism of two", ONCE, |j| {
+            set(j, "/spec/parallelism", Value::from(2));
+        }),
+        ("a selector of its own", ONCE, |j| {
+            set(j, "/spec/manualSelector", Value::from(true));
+            set(
+                j,
+                "/spec/selector",
+                serde_json::json!({ "matchLabels": { "tenir.dev/job": "agent-trial" } }),
+            );
+        }),
+        ("a token of two hours", VOLUMES, |j| {
+            set(
+                j,
+                "/spec/template/spec/volumes/0/projected/sources/0/serviceAccountToken/expirationSeconds",
+                Value::from(7200),
+            );
+        }),
+        ("a trust bundle of another signer", VOLUMES, |j| {
+            set(
+                j,
+                "/spec/template/spec/volumes/1/projected/sources/0/clusterTrustBundle/signerName",
+                Value::from("kubernetes.io/kube-apiserver-client"),
+            );
+        }),
     ];
-    for (what, words, forge) in forged {
+    let team = tenir_record::Name::new(TEAM).map_err(|e| anyhow::anyhow!(e))?;
+    for (what, rule, forge) in forged {
+        let words = guard_words(rule, &team);
         let mut job = own.clone();
         forge(&mut job);
         ensure!(job.pointer(pod).is_some(), "the trial's Job has no pod");
@@ -1880,7 +1918,7 @@ where
             Err(e) => {
                 let e = e.to_string();
                 ensure!(
-                    e.contains("tenir-keeper-trial-growth") && e.contains(words),
+                    e.contains("tenir-keeper-trial-growth") && e.contains(&words),
                     "a Job with {what} was refused, but not by the guard's rule {words:?}: {e}"
                 );
                 trace.say(format!(
@@ -1937,15 +1975,63 @@ where
             .with_context(|| format!("the guard admitted a task's run with {what}"))?
             .to_string();
         ensure!(
-            e.contains(
-                "a task's run in tenir-runs-growth and its pod carry no label of Agent Substrate's"
-            ),
+            e.contains(&guard_words(GuardRule::Run, &team)),
             "a task's run with {what} was refused, but not by the run's rule: {e}"
         );
         trace.say(format!(
             "as the keeper, a task's run with {what} is refused by the guard"
         ));
     }
+    // In a team with no task, the run driver's account does not exist: a
+    // Job the guard admits as a task's run there starts no pod.
+    create(&run, false)
+        .context("the keeper could not create a task's run in growth's namespace")?;
+    let mut pods = String::new();
+    for _ in 0..6 {
+        std::thread::sleep(Duration::from_secs(5));
+        pods = cluster.kubectl(&[
+            "-n",
+            RUNS,
+            "get",
+            "pods",
+            "-l",
+            "job-name=tenir-run-guard",
+            "-o",
+            "name",
+        ])?;
+        if !pods.trim().is_empty() {
+            break;
+        }
+    }
+    let events = cluster
+        .kubectl(&[
+            "-n",
+            RUNS,
+            "get",
+            "events",
+            "--field-selector",
+            "involvedObject.name=tenir-run-guard",
+            "-o",
+            "custom-columns=REASON:.reason,MESSAGE:.message",
+            "--no-headers",
+        ])
+        .unwrap_or_default();
+    let _ = cluster.kubectl(&[
+        "-n",
+        RUNS,
+        "delete",
+        "job",
+        "tenir-run-guard",
+        "--wait=false",
+    ]);
+    ensure!(
+        pods.trim().is_empty(),
+        "a Job as the run driver's account in a team with no task started a pod: {pods}"
+    );
+    trace.say(format!(
+        "a task's run in growth's namespace, which has no task, starts no pod in 30 s: its account is not there. Its events: {}",
+        events.trim()
+    ));
     // The keeper deletes a trial's Job alone: another Job of the namespace,
     // made here by the suite, is refused it.
     cluster.kubectl_with(
@@ -1985,7 +2071,7 @@ where
         .context("the guard let the keeper delete a Job that is not a trial's")?
         .to_string();
     ensure!(
-        e.contains("the keeper deletes a trial's Job alone"),
+        e.contains(&guard_words(GuardRule::Delete, &team)),
         "the keeper's delete of another Job was refused, but not by the guard's rule: {e}"
     );
     trace.say("as the keeper, the delete of a Job that is not a trial's is refused by the guard");
@@ -2022,9 +2108,12 @@ where
         .context("the trial's Job got no answer")?;
     ensure!(
         first.status == 403
-            && first
-                .said
-                .contains("the team's trial account calls a draft version on trial alone"),
+            && first.said.contains(
+                &tenir_sessions::ask::Refusal::TrialAccount {
+                    agent: AGENT.to_owned(),
+                }
+                .to_string(),
+            ),
         "the trial account reached notes, a serving agent, on its candidate route: {seen:?}"
     );
     trace.say(format!(
@@ -2765,21 +2854,9 @@ where
         card.contains("Read from image: it exposes port 80"),
         "the card does not say the image exposes port 80"
     );
-    // The trial's line on the card: not tried, and why.
-    let trial = card
-        .lines()
-        .find(|l| l.starts_with("Trial run:"))
-        .context("the card has no line of the trial run")?;
-    for said in [
-        "not tried: ",
-        "growth has no agent placed yet",
-        "needs nothing a person must approve",
-    ] {
-        ensure!(
-            trial.contains(said),
-            "the card's trial line does not say {said:?}: {trial}"
-        );
-    }
+    // The trial's line on the card: not tried, since the cluster has no
+    // platform for agents, the first condition the keeper reads.
+    let trial = judge_not_tried(&card, tenir_keeper::agent_trial::not_tried::NO_PLATFORM)?;
     ensure!(
         drafted.contains("with no trial run"),
         "the drafted file does not say it rests on no trial run"
@@ -2814,6 +2891,72 @@ where
     );
     crate::record::publish(keeper.host.repository(), cluster)?;
     Ok(staged)
+}
+
+/// The draft allocation of the scenario's charter, which a trial runs at.
+const DRAFT_CPU: &str = "250m";
+const DRAFT_MEMORY: &str = "256Mi";
+
+/// The card's trial line says the image was not tried, for `why`, in the
+/// keeper's own words. Gives the line.
+fn judge_not_tried(card: &str, why: &str) -> anyhow::Result<String> {
+    use tenir_keeper::agent_trial::{NOT_TRIED, NOT_TRIED_RULE};
+    let trial = card
+        .lines()
+        .find(|l| l.starts_with("Trial run:"))
+        .context("the card has no line of the trial run")?;
+    let said = format!("{NOT_TRIED}: {why}. {NOT_TRIED_RULE}");
+    ensure!(
+        trial.contains(&said),
+        "the card's trial line does not say {said:?}: {trial}"
+    );
+    Ok(trial.to_owned())
+}
+
+/// The card's trial line says the image was tried once, at the charter's
+/// draft allocation, through the candidate route, with the start its Job
+/// measured, `start_ms`.
+fn judge_tried(trial: &str, start_ms: u64) -> anyhow::Result<()> {
+    let seconds = tenir_keeper::agent_trial::seconds;
+    for said in [
+        "tried once, as one session of a draft version through the door's candidate route"
+            .to_owned(),
+        format!("at the draft allocation of {DRAFT_CPU} CPU and {DRAFT_MEMORY}"),
+        format!("cold start {}, one sample", seconds(start_ms)),
+        "/healthz answered 200 on port 80 with PORT=80 set (measured)".to_owned(),
+        "CPU time and peak memory: not measured".to_owned(),
+        "hosts refused: not measured".to_owned(),
+    ] {
+        ensure!(
+            trial.contains(&said),
+            "the card's trial line does not say {said:?}: {trial}"
+        );
+    }
+    Ok(())
+}
+
+/// The refusal on the declaration of `agent` says, in the keeper's words,
+/// that the image was not proposed because it did not answer on port 80:
+/// its session crashed when the probe gave up, or no answer came in time.
+fn judge_refusal(refusal: &str, agent: &str) -> anyhow::Result<()> {
+    let workload = tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{agent}"))
+        .map_err(|e| anyhow::anyhow!(e))?;
+    for said in [
+        tenir_keeper::agent_trial::refusal_head(&workload),
+        "wakeup probe, `GET` `/healthz` on port 80 with `PORT=80` set".to_owned(),
+        tenir_keeper::agent_trial::WHAT_NEXT.to_owned(),
+    ] {
+        ensure!(
+            refusal.contains(&said),
+            "the refusal does not say {said:?}: {refusal}"
+        );
+    }
+    ensure!(
+        refusal.contains("The agent's session crashed before it answered")
+            || refusal.contains("The agent did not answer within"),
+        "the refusal is not for an agent that does not answer on port 80: {refusal}"
+    );
+    Ok(())
 }
 
 /// The kind registry's address on the cluster's Docker network: what a pod
@@ -3609,6 +3752,103 @@ fn pull_secret(cluster: &Cluster, trace: &Trace, checks: &[String]) -> anyhow::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use tenir_keeper::agent_trial::{self as trial, Outcome, Size, not_tried};
+
+    fn size(cpu: &str, memory: &str) -> Size {
+        Size {
+            cpu: tenir_record::values::Quantity::parse(cpu).unwrap(),
+            memory: tenir_record::values::Quantity::parse(memory).unwrap(),
+        }
+    }
+
+    /// The card's trial line as the keeper writes it, for `outcome`, at the
+    /// scenario's draft allocation, the declared size the same.
+    fn card_of(outcome: Outcome) -> String {
+        let trialled = tenir_keeper::draft::Trialled {
+            outcome,
+            ran: size(DRAFT_CPU, DRAFT_MEMORY),
+            declared: size(DRAFT_CPU, DRAFT_MEMORY),
+            outside: Vec::new(),
+        };
+        let team = tenir_record::Name::new(TEAM).unwrap();
+        format!(
+            "```text\nnotes · proposed\nTrial run:       {}\n```\n",
+            trial::card_line(&trialled, &team, "/healthz")
+        )
+    }
+
+    /// The scenario judges each not-tried card by the keeper's own words:
+    /// for every condition a trial needs, the card the keeper writes passes
+    /// the scenario's judge of that condition, and no other's.
+    #[test]
+    fn the_scenario_judges_each_not_tried_card_in_the_keeper_s_words() {
+        let team = tenir_record::Name::new(TEAM).unwrap();
+        let reasons = [
+            not_tried::NO_PLATFORM.to_owned(),
+            not_tried::NO_AGENTS.to_owned(),
+            format!(
+                "{}: it waits for the door to be installed",
+                not_tried::PLATFORM_NOT_BUILT
+            ),
+            not_tried::team_has_no_agent(&team),
+            format!("{}: a change needs ops", not_tried::NOT_ALONE),
+            not_tried::NO_DRAFT_ALLOCATION.to_owned(),
+        ];
+        for (i, why) in reasons.iter().enumerate() {
+            let card = card_of(Outcome::NotTried(why.clone()));
+            judge_not_tried(&card, why).unwrap();
+            let other = &reasons[(i + 1) % reasons.len()];
+            assert!(
+                judge_not_tried(&card, other).is_err(),
+                "{why} read as {other}"
+            );
+        }
+    }
+
+    /// The scenario judges a tried card and a refusal by what the keeper
+    /// writes: the card of a start its Job measured, and the refusal of an
+    /// image that did not answer on port 80, crashed or silent.
+    #[test]
+    fn the_scenario_judges_a_tried_card_and_a_refusal_in_the_keeper_s_words() {
+        let card = card_of(Outcome::Passed { start_ms: 2_140 });
+        let line = card.lines().find(|l| l.starts_with("Trial run:")).unwrap();
+        judge_tried(line, 2_140).unwrap();
+        assert!(judge_tried(line, 3_000).is_err());
+        let ran = size(DRAFT_CPU, DRAFT_MEMORY);
+        let answer = |status: u16, after_ms: u64, said: &str| trial::Answer {
+            status,
+            after_ms,
+            said: said.into(),
+            door: None,
+        };
+        for answers in [
+            vec![answer(503, 31_000, "this session has crashed")],
+            vec![
+                answer(503, 9_000, "still resuming"),
+                answer(503, 45_000, "still resuming"),
+            ],
+        ] {
+            let seen = trial::Seen {
+                answers,
+                ended: Some(204),
+                error: None,
+                cut: false,
+            };
+            let trial::Verdict::Refused(why) = trial::judge(
+                &seen,
+                "/healthz",
+                &ran,
+                &ran,
+                &["80/tcp".into(), "8080/tcp".into()],
+            ) else {
+                panic!("not refused: {seen:?}")
+            };
+            let workload =
+                tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{ELSEWHERE}")).unwrap();
+            judge_refusal(&trial::refusal_text(&workload, &why), ELSEWHERE).unwrap();
+        }
+    }
 
     /// The check before the build finds this checkout's image by its
     /// repository, whatever tag or digest a pod names it by, and not the
