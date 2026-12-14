@@ -585,6 +585,23 @@ impl GitHost for GitHub {
     /// last are read too. Who merged a pull request, which the activity
     /// says at once, is nobody the gate judges by, so a merge whose pull
     /// request is not found yet is `None`.
+    async fn merged_changes(&self, revision: &Revision) -> Result<Vec<u64>, Error> {
+        // GitHub lists, for a commit, the pull requests it belongs to: the
+        // one squashed or merged as it, and one whose commits a rebase put
+        // on main. Only those merged into main count.
+        let base = self.base();
+        let pulls = self
+            .get(format!("{base}/commits/{}/pulls", revision.0))
+            .await?;
+        Ok(pulls
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| !p["merged_at"].is_null() && p["base"]["ref"].as_str() == Some(MAIN))
+            .filter_map(|p| p["number"].as_u64())
+            .collect())
+    }
+
     async fn brought(&self, revision: &Revision) -> Result<Option<Brought>, Error> {
         let base = self.base();
         let pulls = self

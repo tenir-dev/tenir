@@ -2011,3 +2011,37 @@ async fn accept_stops_when_main_moved_in_what_the_card_reads() {
         }
     }
 }
+
+/// Every merged pull request into main that GitHub lists for a commit is
+/// found: one squashed or merged as the commit, and one whose commits a
+/// rebase put on main, whose merge commit is another; a pull request not
+/// merged, or merged into another branch, is not.
+#[tokio::test]
+async fn every_merged_pull_request_of_a_commit_is_found_by_squash_merge_or_rebase() {
+    for (how, merge_commit) in [
+        ("squash", "cfdac0b"),
+        ("merge commit", "cfdac0b"),
+        ("rebase", "rebasedtip"),
+    ] {
+        let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+        let Some(host) = github(&server, &dir).await else {
+            return;
+        };
+        Mock::given(method("GET"))
+            .and(path(format!("{REPO}/commits/cfdac0b/pulls")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "number": 7, "merged_at": "2026-12-02T13:23:43Z",
+                  "merge_commit_sha": merge_commit, "base": { "ref": "main" } },
+                { "number": 8, "merged_at": null, "base": { "ref": "main" } },
+                { "number": 9, "merged_at": "2026-12-02T13:00:00Z",
+                  "merge_commit_sha": "other", "base": { "ref": "release" } },
+            ])))
+            .mount(&server)
+            .await;
+        let found = host
+            .merged_changes(&Revision("cfdac0b".into()))
+            .await
+            .unwrap();
+        assert_eq!(found, [7], "{how}");
+    }
+}
