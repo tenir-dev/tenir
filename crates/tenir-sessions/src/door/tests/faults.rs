@@ -999,8 +999,7 @@ async fn a_room_suspend_does_not_pick_a_session_of_a_draining_worker() {
 }
 
 /// What the driver logs of a 503 the door answered for a request it let in,
-/// for a later change that tells a dead process apart on a real Agent
-/// Substrate: the line's flags, Envoy's details, the body's length and the
+/// as evidence of what a real Agent Substrate gives: the line's flags, Envoy's details, the body's length and the
 /// router's `x-envoy-upstream-service-time` from the door's metadata, and
 /// nothing of another status.
 #[test]

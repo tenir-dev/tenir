@@ -259,8 +259,12 @@ mod tests {
         let first = counted("r1", t, t + Duration::from_millis(10));
         assert_eq!(dead.termination(S, first.clone(), t), None);
         // The same request's line again (a retry inside Envoy, a line sent
-        // twice): one request.
+        // twice): one request, even when it says it was let in later.
         assert_eq!(dead.termination(S, first.clone(), t), None);
+        let mut again = first.clone();
+        again.since = t + Duration::from_millis(1100);
+        again.sent = t + Duration::from_millis(1110);
+        assert_eq!(dead.termination(S, again, t), None);
         assert!(dead.holds(S));
         let second = counted(
             "r2",
