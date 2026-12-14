@@ -155,6 +155,7 @@ async fn a_session_whose_version_the_file_no_longer_names_goes_on_as_it_is() {
     r.driver.ensure_templates(&only_v2).await.unwrap();
     assert_eq!(pass(&r, &only_v2).await.deleted, Vec::<String>::new());
     assert!(r.fake.templates(TEAM).contains(&v1));
+    assert_eq!(r.fake.count("DeleteActorTemplate"), 0, "not even asked");
     assert_eq!(r.fake.count("UpdateActor"), 0);
 }
 
@@ -406,6 +407,7 @@ async fn a_template_a_candidate_session_is_on_is_kept() {
     r.driver.ensure_templates(&only_v1).await.unwrap();
     assert_eq!(pass(&r, &only_v1).await, VersionsPass::default());
     assert!(r.fake.templates(TEAM).contains(&template(&r, &c)));
+    assert_eq!(r.fake.count("DeleteActorTemplate"), 0, "not even asked");
 }
 
 /// A pass deletes only this agent's templates: never another agent's,
