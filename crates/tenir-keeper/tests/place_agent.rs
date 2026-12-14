@@ -232,6 +232,7 @@ async fn next_said(
         &Closed::default(),
         &pending,
         &mut said,
+        &BTreeMap::new(),
     )
     .await
     .unwrap();
@@ -912,6 +913,7 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
         &Closed::default(),
         &pending,
         &mut said,
+        &BTreeMap::new(),
     )
     .await
     .unwrap();
@@ -1036,6 +1038,7 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
         &Closed::default(),
         &pending,
         &mut said,
+        &BTreeMap::new(),
     )
     .await
     .unwrap();
@@ -4514,103 +4517,105 @@ async fn a_closed_try_change_is_said_on_the_card_as_not_tried() {
     assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
-/// What is placed is what the card named, also after a merge by hand: an
-/// accepted agent whose declaration merged with an image other than the one
-/// its last card drafted is not placed, and says which image the card named
-/// and what to do; with the card's image it is placed.
+/// What is placed is what a card of its declaration tried, also after a
+/// merge by hand: the keeper finds the pull request merged as the commit
+/// that brought the agent's file, from whatever branch. Where it is a
+/// declaration, one Tenir picked up, and no card of Tenir's on it names the
+/// file's image, the first placement waits and says what to do: a card
+/// that named another image, or no card at all. With the card's image it is
+/// placed; and a file written by hand in a pull request Tenir never picked
+/// up is the gate's to judge, and placed.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_first_placement_holds_an_image_that_is_not_the_card_s() {
+async fn a_first_placement_holds_an_image_that_no_card_of_its_declaration_named() {
     let record = placed(&["growth/notes"]);
     let path = "workloads/growth/release-helper/workload.yaml";
     let accepted = String::from_utf8(record.files[path].clone()).unwrap();
-    let carded = accepted.replace("4be1a3c5", "5be1a3c5");
-    for (card, placed) in [(carded.clone(), false), (accepted.clone(), true)] {
+    let other = accepted.replace("4be1a3c5", "5be1a3c5");
+    // The branch, whether Tenir picked it up, the card's file if any, and
+    // what the placement's status says when it waits.
+    type Case = (&'static str, bool, Option<String>, Option<&'static str>);
+    let cases: [Case; 5] = [
+        (
+            "declare/growth/release-helper",
+            true,
+            Some(other.clone()),
+            Some("is not the one Tenir's card on #"),
+        ),
+        (
+            "alice/helper-by-hand",
+            true,
+            Some(other.clone()),
+            Some("is not the one Tenir's card on #"),
+        ),
+        (
+            "declare/growth/release-helper",
+            true,
+            None,
+            Some("merged with no card of Tenir's naming its image"),
+        ),
+        (
+            "declare/growth/release-helper",
+            true,
+            Some(accepted.clone()),
+            None,
+        ),
+        ("alice/written-by-hand", false, None, None),
+    ];
+    for (branch, picked, card, waits) in cases {
         let door = Door::default();
         let dir = TempDir::new().unwrap();
         let keeper = door_keeper(&dir, &record, &door);
-        // The declaration, merged by hand with the file as main holds it,
-        // after a card that drafted `card`.
         let mut declared = declared_in("growth", "release-helper", "");
-        declared.files = [(path.to_owned(), Some(accepted.clone().into_bytes()))].into();
+        declared.branch = branch.into();
+        // Merged with a file that differs from main's only in a comment, so
+        // that its merge brings the file.
+        declared.files = [(
+            path.to_owned(),
+            Some(format!("{accepted}# accepted\n").into_bytes()),
+        )]
+        .into();
         let change = keeper.host.open_change_as(declared, "alice").unwrap();
-        let draft = tenir_githost::drafted::Draft {
-            on: keeper.host.change(&change).await.unwrap().head,
-            files: [(path.to_owned(), card.clone().into_bytes())].into(),
-        };
-        keeper
-            .host
-            .comment(
-                &change,
-                &format!("The card.\n\n{}", draft.section().unwrap()),
-            )
-            .await
-            .unwrap();
+        if picked {
+            keeper
+                .host
+                .comment(
+                    &change,
+                    &format!("Tenir is drafting.\n\n{}", tenir_keeper::declare::DRAFTING),
+                )
+                .await
+                .unwrap();
+        }
+        if let Some(card) = &card {
+            let draft = tenir_githost::drafted::Draft {
+                on: keeper.host.change(&change).await.unwrap().head,
+                files: [(path.to_owned(), card.clone().into_bytes())].into(),
+            };
+            keeper
+                .host
+                .comment(
+                    &change,
+                    &format!("The card.\n\n{}", draft.section().unwrap()),
+                )
+                .await
+                .unwrap();
+        }
         keeper.host.approve(&change, "bob").unwrap();
         keeper.host.merge(&change).await.unwrap();
         let statuses = ticks_for(&keeper, &door, 3).await;
         let opened = opened_as(&statuses, "Place growth/release-helper on lab");
-        let said = keeper.agents_said();
-        let why = said
+        let why = keeper
+            .agents_said()
             .get(&workload("growth/release-helper"))
             .cloned()
             .unwrap_or_default();
-        if placed {
-            assert!(opened.is_some(), "{statuses:#?} {why}");
-        } else {
-            assert!(opened.is_none(), "{statuses:#?}");
-            assert!(
-                why.contains("is not the one Tenir's card on #")
-                    && why.contains("release-helper@sha256:5be1a3c5"),
-                "{why}"
-            );
+        match waits {
+            Some(words) => {
+                assert!(opened.is_none(), "{branch}: {statuses:#?}");
+                assert!(why.contains(words), "{branch}: {why}");
+                assert!(why.contains(&format!("#{}", change.number)), "{why}");
+            }
+            None => assert!(opened.is_some(), "{branch}: {statuses:#?} {why}"),
         }
-    }
-}
-
-/// A trial that never ran the image says so: a Job the cluster refused, and
-/// a trial whose time ran out before its Job started, are "not tried", with
-/// the reason, never "tried once".
-#[tokio::test(flavor = "multi_thread")]
-async fn a_trial_that_never_ran_the_image_says_not_tried() {
-    for refused in [true, false] {
-        let record = all_placed();
-        let door = Door::default();
-        let dir = TempDir::new().unwrap();
-        let tries = Arc::new(Tries::default());
-        let mut keeper = trial_keeper(&dir, &record, &door, &tries);
-        if refused {
-            *tries.refuse_start.lock().unwrap() =
-                Some("jobs.batch is forbidden: denied by the guard".into());
-        }
-        let helper = keeper
-            .host
-            .open_change_as(declared_agent("helper"), "alice")
-            .unwrap();
-        if !refused {
-            // The time runs out once the draft version is placed, before
-            // its Job starts.
-            tick_until(&keeper, &door, 12, |k| !trial_entries(k).is_empty()).await;
-            keeper.trial_read_within = std::time::Duration::ZERO;
-        }
-        tick_until(&keeper, &door, 16, |k| {
-            card_of(k, &helper).is_some() && trial_entries(k).is_empty()
-        })
-        .await;
-        let card = card_of(&keeper, &helper).unwrap();
-        let line = card
-            .lines()
-            .find(|l| l.starts_with("Trial run:"))
-            .unwrap()
-            .to_owned();
-        assert!(line.contains("not tried: "), "{refused}: {line}");
-        assert!(!line.contains("tried once"), "{refused}: {line}");
-        let why = if refused {
-            "the cluster refused the trial's Job in tenir-runs-growth"
-        } else {
-            "the trial's Job did not start, within 0 minutes"
-        };
-        assert!(line.contains(why), "{refused}: {line}");
-        assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }
 

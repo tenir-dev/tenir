@@ -1386,6 +1386,120 @@ where
         changed
     }
 
+    /// The accepted agents not placed yet whose first placement waits, and
+    /// why: what is placed is what a card of its declaration tried. For
+    /// each, the keeper finds the commit that last changed its file on
+    /// main and the pull request merged as that commit. Where that pull
+    /// request is a declaration, one Tenir picked up, and no card of
+    /// Tenir's on it names the file's image, the placement waits, saying
+    /// what to do: so a declaration merged by hand with an image changed
+    /// after the card, or one merged with no card at all, places no image
+    /// a card did not try. A file that came by no declaration, written by
+    /// hand in a pull request Tenir never picked up, is the gate's to judge,
+    /// and is not held here; nor is one whose commit the host cannot place.
+    async fn first_placement_holds(
+        &self,
+        record: &Snapshot,
+        head: &tenir_githost::Revision,
+        platform: &tenir_record::platform::Platform,
+    ) -> BTreeMap<tenir_record::values::WorkloadRef, String> {
+        use tenir_githost::drafted;
+        let mut held = BTreeMap::new();
+        let Some(charter) = record.charters.get(&self.cluster) else {
+            return held;
+        };
+        let firsts: Vec<_> = record
+            .workloads
+            .iter()
+            .filter(|(w, dir)| {
+                materialise::accepts_agent(dir)
+                    && !platform
+                        .agents
+                        .iter()
+                        .any(|a| &a.workload == *w && a.trial.is_none())
+            })
+            .collect();
+        if firsts.is_empty() {
+            return held;
+        }
+        let Ok(repository) = self.source.history().await else {
+            return held;
+        };
+        for (w, dir) in firsts {
+            let path = format!("workloads/{}/{}/workload.yaml", w.team, w.name);
+            let Ok(commit) = tenir_githost::repo::run(
+                &repository,
+                &["log", "-1", "--first-parent", "--format=%H", &head.0, "--", &path],
+            ) else {
+                continue;
+            };
+            let commit = commit.trim().to_owned();
+            let image = dir.workload.image.to_string();
+            let key = (w.clone(), commit.clone(), image.clone());
+            if let Some(found) = self
+                .trying
+                .lock()
+                .ok()
+                .and_then(|t| t.placement_checked(&key))
+            {
+                if let Some(why) = found {
+                    held.insert(w.clone(), why);
+                }
+                continue;
+            }
+            let Ok(Some(number)) = self
+                .host
+                .brought(&tenir_githost::Revision(commit.clone()))
+                .await
+                .map(|b| b.and_then(|b| b.change))
+            else {
+                continue;
+            };
+            let change = tenir_githost::ChangeRef {
+                number,
+                branch: String::new(),
+            };
+            let Ok(comments) = self.host.comments(&change).await else {
+                continue;
+            };
+            let why = if declare::marked(&comments, charter, declare::DRAFTING) {
+                let bot = charter.bot.to_string();
+                let carded: Vec<String> = comments
+                    .iter()
+                    .filter(|c| c.author.eq_ignore_ascii_case(&bot) && drafted::is_card(&c.body))
+                    .filter_map(|c| drafted::Draft::read(&c.body))
+                    .filter_map(|d| d.files.get(&path).cloned())
+                    .filter_map(|bytes| String::from_utf8(bytes).ok())
+                    .filter_map(|text| {
+                        tenir_record::parse::from_yaml::<tenir_record::workload::Workload>(&text)
+                            .ok()
+                    })
+                    .map(|w| w.image.to_string())
+                    .collect();
+                if carded.iter().any(|c| *c == image) {
+                    None
+                } else if let Some(last) = carded.last() {
+                    Some(format!(
+                        "it is not placed: its image {image} is not the one Tenir's card on #{number}, the declaration that brought it, named, {last}, and what is placed is what a card tried. Declare the image again, so that Tenir tries it and posts its card, or change the file back to the card's image"
+                    ))
+                } else {
+                    Some(format!(
+                        "it is not placed: #{number}, the declaration that brought it, merged with no card of Tenir's naming its image {image}, and what is placed is what a card tried. Declare the image again, so that Tenir tries it and posts its card"
+                    ))
+                }
+            } else {
+                None
+            };
+            if let Ok(mut trying) = self.trying.lock() {
+                trying.checked_placement(key, why.clone());
+            }
+            if let Some(why) = why {
+                held.insert(w.clone(), why);
+            }
+        }
+        held
+    }
+
     async fn unchanged_since(
         &self,
         draft: &tenir_githost::drafted::Draft,
@@ -3073,6 +3187,7 @@ where
                             plan::plan(&record, &self.cluster, &self.packs, &self.inputs_now());
                         let pending = materialise::pending(&record, &self.cluster, &plan);
                         let mut said = BTreeMap::new();
+                        let held = self.first_placement_holds(&record, &head, &platform).await;
                         let placing = materialise::materialise(
                             &self.host,
                             trials.as_ref(),
@@ -3084,6 +3199,7 @@ where
                             &self.closed,
                             &pending,
                             &mut said,
+                            &held,
                         )
                         .await?;
                         // An accepted agent held behind its trial's draft

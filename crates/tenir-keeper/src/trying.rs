@@ -84,6 +84,9 @@ pub(crate) struct Trying {
     /// Whether main moved in what a card reads, by declaration, the main
     /// the card was made on and main now: read once for each.
     moved: BTreeMap<(u64, String, String), bool>,
+    /// What the check of a first placement found, by agent, the commit that
+    /// brought its file and its image: why it waits, if it does.
+    placements_checked: BTreeMap<(WorkloadRef, String, String), Option<String>>,
     /// What the trial of a head found whose card the Git host refused, by
     /// declaration: the card is posted again with it, and no new trial runs.
     cards_refused: BTreeMap<u64, (tenir_githost::Revision, Option<Box<Trialled>>)>,
@@ -117,6 +120,15 @@ impl Trying {
         trialled: Option<Box<Trialled>>,
     ) {
         self.cards_refused.insert(number, (head.clone(), trialled));
+    }
+
+    /// What the check of a first placement found, when it was made.
+    pub fn placement_checked(&self, key: &(WorkloadRef, String, String)) -> Option<Option<String>> {
+        self.placements_checked.get(key).cloned()
+    }
+
+    pub fn checked_placement(&mut self, key: (WorkloadRef, String, String), why: Option<String>) {
+        self.placements_checked.insert(key, why);
     }
 
     /// The card of `number` is posted.
