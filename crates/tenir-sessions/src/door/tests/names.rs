@@ -16,8 +16,8 @@ use tenir_record::agent::Caller;
 
 use super::super::tls::DOOR_IDENTITY;
 use super::super::{
-    ANSWER_METADATA, CANDIDATE, CLAIMS_NAMESPACE, RESERVED, RESTORED_HEADER, ROUTE_CONTEXT,
-    SESSION_HEADER, TARGET_HEADER, is_reserved,
+    ANSWER_METADATA, ANSWER_SERVICE_TIME, CANDIDATE, CLAIMS_NAMESPACE, RESERVED, RESTORED_HEADER,
+    ROUTE_CONTEXT, SESSION_HEADER, TARGET_HEADER, is_reserved, route_mark,
 };
 use crate::caller::Issuer;
 
@@ -103,12 +103,15 @@ fn the_names_the_driver_reads_and_writes_are_the_ones_the_door_renders() {
             c[ROUTE_CONTEXT].as_str().unwrap().to_owned()
         })
         .collect();
+    // Each mark, read by the driver's own reader, names the agent's team,
+    // the agent, and which of its routes.
+    let read: BTreeSet<(&str, &str, bool)> = marks
+        .iter()
+        .map(|m| route_mark(m).unwrap_or_else(|| panic!("the driver reads no route in {m:?}")))
+        .collect();
     assert_eq!(
-        marks,
-        BTreeSet::from([
-            "growth/notes".to_owned(),
-            format!("growth/notes/{CANDIDATE}")
-        ])
+        read,
+        BTreeSet::from([("growth", "notes", false), ("growth", "notes", true)])
     );
 
     // The paths, as the agent's routes take them in their order: the
@@ -169,19 +172,50 @@ fn the_names_the_driver_reads_and_writes_are_the_ones_the_door_renders() {
     // What the door notes of the router's answer, in the namespace the
     // driver reads it from; and the agent's restored header, which the door
     // drops so that the driver's alone reaches the caller.
-    assert!(
-        all.iter()
-            .any(|o| o.get("metadata_namespace").and_then(Value::as_str) == Some(ANSWER_METADATA)),
-        "no metadata under {ANSWER_METADATA}"
-    );
+    let noted: Vec<_> = all
+        .iter()
+        .filter(|o| o.get("metadata_namespace").and_then(Value::as_str) == Some(ANSWER_METADATA))
+        .collect();
+    assert!(!noted.is_empty(), "no metadata under {ANSWER_METADATA}");
+    for rule in noted {
+        assert_eq!(
+            rule.get("key").and_then(Value::as_str),
+            Some(ANSWER_SERVICE_TIME),
+            "{rule:?}"
+        );
+    }
     assert!(
         all.iter()
             .any(|o| o.get("remove").and_then(Value::as_str) == Some(RESTORED_HEADER)),
         "the door does not drop the agent's {RESTORED_HEADER}"
     );
 
-    // The door's identity, which the driver's port admits alone.
+    // The door's identity, which the driver's port admits alone: what the
+    // driver is told, and the pod certificate's name the door's own
+    // Deployment gets, from its namespace and its service account.
     let args = session_driver::args("ate-system", "ate-system");
     let at = args.iter().position(|a| a == "--door-identity").unwrap();
     assert_eq!(args[at + 1], DOOR_IDENTITY);
+    let template = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packs/door/templates/door.yaml"),
+    )
+    .unwrap();
+    let deployment = template
+        .split("\n---\n")
+        .find(|doc| doc.contains("\nkind: Deployment\n"))
+        .expect("the door's Deployment");
+    let field = |pattern: &str| {
+        regex::Regex::new(pattern)
+            .unwrap()
+            .captures(deployment)
+            .unwrap_or_else(|| panic!("{pattern} in the door's Deployment"))[1]
+            .to_owned()
+    };
+    let namespace = field(r"(?m)^  namespace: (\S+)$");
+    let account = field(r"(?m)^ +serviceAccountName: (\S+)$");
+    assert_eq!(
+        format!("spiffe://cluster.local/ns/{namespace}/sa/{account}"),
+        DOOR_IDENTITY
+    );
 }
