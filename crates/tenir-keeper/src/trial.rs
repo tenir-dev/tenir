@@ -947,6 +947,13 @@ impl Trials for ClusterTrials {
         })
     }
 
+    fn agent_trial_guard<'a>(
+        &'a self,
+        team: &'a tenir_record::Name,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(ClusterTrials::agent_trial_guard(self, team))
+    }
+
     fn clean_agent_trial<'a>(
         &'a self,
         declaration: &'a Declaration,
@@ -962,6 +969,50 @@ impl Trials for ClusterTrials {
 }
 
 impl ClusterTrials {
+    /// Whether the guard on the keeper's right in `team`'s runs namespace is
+    /// on the cluster, as Tenir renders it: the admission policy, failing
+    /// closed, and its binding, which denies. Without it the keeper's right
+    /// to create Jobs there is not used.
+    async fn agent_trial_guard(&self, team: &tenir_record::Name) -> Result<(), String> {
+        use k8s_openapi::api::admissionregistration::v1::{
+            ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,
+        };
+        let name = tenir_packs::render::session_driver::trial_guard(team);
+        let namespace = tenir_record::agent::runs_namespace(team);
+        let missing = |what: String| {
+            format!(
+                "the guard that lets the keeper start only the trial's own Job in {namespace} is not on the cluster: {what}"
+            )
+        };
+        let policy = self
+            .reader
+            .get::<ValidatingAdmissionPolicy>(&name)
+            .await
+            .map_err(|e| missing(format!("Tenir could not read its policy {name}: {e}")))?
+            .ok_or_else(|| missing(format!("no admission policy {name}")))?;
+        let spec = policy.spec.unwrap_or_default();
+        if spec.failure_policy.as_deref().is_some_and(|f| f != "Fail") {
+            return Err(missing(format!("its policy {name} does not fail closed")));
+        }
+        if spec.validations.unwrap_or_default().is_empty() {
+            return Err(missing(format!("its policy {name} holds no rule")));
+        }
+        let binding = self
+            .reader
+            .get::<ValidatingAdmissionPolicyBinding>(&name)
+            .await
+            .map_err(|e| missing(format!("Tenir could not read its binding {name}: {e}")))?
+            .ok_or_else(|| missing(format!("no binding {name} of its policy")))?;
+        let spec = binding.spec;
+        let denies = spec.validation_actions.iter().any(|a| a == "Deny");
+        if spec.policy_name != name || !denies {
+            return Err(missing(format!(
+                "its binding {name} does not deny what its policy refuses"
+            )));
+        }
+        Ok(())
+    }
+
     /// A declared agent's trial Jobs, in its team's runs namespace.
     async fn agent_jobs(&self, declaration: &Declaration) -> Result<Vec<Job>, String> {
         let namespace = tenir_record::agent::runs_namespace(&declaration.workload.team);

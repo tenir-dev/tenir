@@ -274,11 +274,18 @@ fn a_placed_agent_s_objects_are_kubernetes_objects() {
     );
     let _: Namespace = typed(object(&namespace, "Namespace", "tenir-runs-growth"));
     // The scenario account, and the keeper's right to start an agent's
-    // trial in the team's namespace: Jobs and their logs, nothing else.
+    // trial in the team's namespace, Jobs and their logs, nothing else, with
+    // the guard on it in the same file.
     let scenario_file = "platform/lab/system/tenir-runs-growth/scenario.yaml";
     assert_eq!(
         kinds(&tree, scenario_file),
-        ["ServiceAccount", "Role", "RoleBinding"]
+        [
+            "ServiceAccount",
+            "ValidatingAdmissionPolicy",
+            "ValidatingAdmissionPolicyBinding",
+            "Role",
+            "RoleBinding"
+        ]
     );
     let in_scenario = objects(&tree, scenario_file);
     let scenario: ServiceAccount = typed(object(&in_scenario, "ServiceAccount", "tenir-scenario"));
@@ -1028,4 +1035,92 @@ fn a_trial_s_entry_admits_the_team_s_scenario_account_alone() {
         "{:#?}",
         agent_paths(&tree)
     );
+}
+
+/// The keeper's right to create Jobs in a team's runs namespace comes with
+/// its guard, in the same file: an admission policy that fails closed, on
+/// that namespace's Jobs, for the keeper's account alone, which admits only
+/// the trial's own Job (the scenario account, no token of its own, Tenir's
+/// image, nothing mounted but the door's token and trust bundle, no label of
+/// Agent Substrate's) and lets the keeper delete only that Job; and its
+/// binding, which denies what the policy refuses.
+#[test]
+fn the_keeper_s_right_in_a_team_s_namespace_comes_with_its_guard() {
+    use k8s_openapi::api::admissionregistration::v1::{
+        ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,
+    };
+    let tree = rendered(&placed(&[RELEASE_HELPER]));
+    let in_scenario = objects(&tree, "platform/lab/system/tenir-runs-growth/scenario.yaml");
+    let policy: ValidatingAdmissionPolicy = typed(object(
+        &in_scenario,
+        "ValidatingAdmissionPolicy",
+        "tenir-keeper-trial-growth",
+    ));
+    let spec = policy.spec.unwrap();
+    assert_eq!(spec.failure_policy.as_deref(), Some("Fail"));
+    let constraints = spec.match_constraints.unwrap();
+    let selector = constraints
+        .namespace_selector
+        .unwrap()
+        .match_labels
+        .unwrap();
+    assert_eq!(selector["kubernetes.io/metadata.name"], "tenir-runs-growth");
+    let rules = constraints.resource_rules.unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(
+        rules[0].resources.as_deref(),
+        Some(&["jobs".to_owned()][..])
+    );
+    assert_eq!(
+        rules[0].operations.as_deref(),
+        Some(
+            &[
+                "CREATE".to_owned(),
+                "UPDATE".to_owned(),
+                "DELETE".to_owned()
+            ][..]
+        )
+    );
+    let conditions = spec.match_conditions.unwrap();
+    assert_eq!(
+        conditions[0].expression,
+        "request.userInfo.username == 'system:serviceaccount:tenir-system:tenir-keeper'"
+    );
+    let expressions: Vec<String> = spec
+        .validations
+        .unwrap()
+        .into_iter()
+        .map(|v| v.expression)
+        .collect();
+    let all = expressions.join("\n");
+    for needed in [
+        "serviceAccountName == 'tenir-scenario'",
+        "automountServiceAccountToken == false",
+        "size(object.spec.template.spec.containers) == 1",
+        "c.image == 'ghcr.io/tenir-dev/tenir:",
+        "!has(c.env) && !has(c.envFrom)",
+        "!has(s.secret)",
+        "s.serviceAccountToken.audience == 'https://agents.tenir-door.svc'",
+        "!k.contains('ate.dev')",
+        "oldObject.metadata.labels['tenir.dev/job'] == 'agent-trial'",
+    ] {
+        assert!(all.contains(needed), "{needed} in {all}");
+    }
+    // Every rule of a create holds for a delete, and the delete's own rule
+    // for a create, so each rule reads one of the two.
+    for expression in &expressions {
+        assert!(
+            expression.starts_with("request.operation == 'DELETE' || (")
+                || expression.starts_with("request.operation != 'DELETE' || ("),
+            "{expression}"
+        );
+    }
+    let binding: ValidatingAdmissionPolicyBinding = typed(object(
+        &in_scenario,
+        "ValidatingAdmissionPolicyBinding",
+        "tenir-keeper-trial-growth",
+    ));
+    let spec = binding.spec;
+    assert_eq!(spec.policy_name, "tenir-keeper-trial-growth");
+    assert_eq!(spec.validation_actions, ["Deny"]);
 }

@@ -11,6 +11,65 @@ metadata:
   name: tenir-scenario
   namespace: tenir-runs-growth
 ---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-wave: "100000"
+  labels:
+    app.kubernetes.io/managed-by: tenir
+    tenir.dev/team: growth
+  name: tenir-keeper-trial-growth
+spec:
+  failurePolicy: Fail
+  matchConditions:
+  - expression: request.userInfo.username == 'system:serviceaccount:tenir-system:tenir-keeper'
+    name: the-keeper
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: tenir-runs-growth
+    resourceRules:
+    - apiGroups:
+      - batch
+      apiVersions:
+      - "*"
+      operations:
+      - CREATE
+      - UPDATE
+      - DELETE
+      resources:
+      - jobs
+  validations:
+  - expression: request.operation == 'DELETE' || (object.spec.template.spec.serviceAccountName == 'tenir-scenario' && (!has(object.spec.template.spec.serviceAccount) || object.spec.template.spec.serviceAccount == 'tenir-scenario'))
+    message: the keeper's Job in tenir-runs-growth runs as tenir-scenario alone
+  - expression: request.operation == 'DELETE' || (has(object.spec.template.spec.automountServiceAccountToken) && object.spec.template.spec.automountServiceAccountToken == false)
+    message: the keeper's Job mounts no token of its account's
+  - expression: request.operation == 'DELETE' || (size(object.spec.template.spec.containers) == 1 && object.spec.template.spec.containers.all(c, c.image == 'ghcr.io/tenir-dev/tenir:0.8.2' && !has(c.env) && !has(c.envFrom) && (!has(c.securityContext) || ((!has(c.securityContext.privileged) || c.securityContext.privileged == false) && (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add))))))
+    message: the keeper's Job runs Tenir's own image, one container, with no environment and no privilege
+  - expression: request.operation == 'DELETE' || (!has(object.spec.template.spec.initContainers) && !has(object.spec.template.spec.ephemeralContainers) && (!has(object.spec.template.spec.hostNetwork) || object.spec.template.spec.hostNetwork == false) && (!has(object.spec.template.spec.hostPID) || object.spec.template.spec.hostPID == false) && (!has(object.spec.template.spec.hostIPC) || object.spec.template.spec.hostIPC == false))
+    message: the keeper's Job has no other container and no access to its node
+  - expression: request.operation == 'DELETE' || (!has(object.spec.template.spec.volumes) || object.spec.template.spec.volumes.all(v, has(v.projected) && v.projected.sources.all(s, !has(s.secret) && !has(s.configMap) && !has(s.downwardAPI) && ((has(s.serviceAccountToken) && s.serviceAccountToken.audience == 'https://agents.tenir-door.svc') || has(s.clusterTrustBundle)))))
+    message: the keeper's Job mounts nothing but a token for the door and the door's trust bundle
+  - expression: request.operation == 'DELETE' || ((!has(object.metadata.labels) || object.metadata.labels.all(k, !k.contains('ate.dev'))) && (!has(object.spec.template.metadata) || ((!has(object.spec.template.metadata.labels) || object.spec.template.metadata.labels.all(k, !k.contains('ate.dev'))) && (!has(object.spec.template.metadata.annotations) || object.spec.template.metadata.annotations.all(k, !k.contains('ate.dev'))))))
+    message: the keeper's Job carries no label of Agent Substrate's
+  - expression: request.operation != 'DELETE' || (has(oldObject.metadata.labels) && 'tenir.dev/job' in oldObject.metadata.labels && oldObject.metadata.labels['tenir.dev/job'] == 'agent-trial')
+    message: the keeper deletes a trial's Job alone
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-wave: "100000"
+  labels:
+    app.kubernetes.io/managed-by: tenir
+    tenir.dev/team: growth
+  name: tenir-keeper-trial-growth
+spec:
+  policyName: tenir-keeper-trial-growth
+  validationActions:
+  - Deny
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
