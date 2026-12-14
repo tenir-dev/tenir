@@ -522,14 +522,27 @@ async fn a_retiring_agent_s_sessions_end_then_its_templates_go_and_it_is_said_on
             .collect::<Vec<_>>(),
         [kept]
     );
-    let third = pass(&r, &retiring()).await;
-    assert!(third.retiring.unwrap().done);
     let retired = said(&r, &written, "Retired").await;
     assert_eq!(retired.len(), 1, "{retired:?}");
     assert!(
         retired[0].contains("3 session(s) and 2 template(s)"),
         "{retired:?}"
     );
+    // Said once: a later pass records nothing more, not even a count in the
+    // same Event.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let third = pass(&r, &retiring()).await;
+    assert!(third.retiring.unwrap().done);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let events = r.driver.events().unwrap();
+    events.flush();
+    events.settled().await;
+    let again: Vec<_> = written
+        .patches()
+        .into_iter()
+        .filter(|(_, _, m)| m.contains("is retired"))
+        .collect();
+    assert!(again.is_empty(), "{again:?}");
 }
 
 /// `n` sessions of `notes`, opened.
