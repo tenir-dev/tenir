@@ -747,9 +747,9 @@ pub struct Driver<L> {
     /// term that pass read it in: a move and the open of a new session are
     /// held to it.
     files_held: std::sync::Mutex<Served>,
-    /// What this replica ended and deleted of each retiring agent, and
-    /// whether it said the agent retired.
-    retired: std::sync::Mutex<BTreeMap<Name, RetireCount>>,
+    /// What this replica ended and deleted of each retiring agent in the
+    /// present term, and whether it said the agent retired.
+    retired: std::sync::Mutex<RetiredIn>,
     /// What the door's server hears about the sessions ([`SessionNews`]).
     news: tokio::sync::broadcast::Sender<SessionNews>,
 }
@@ -777,6 +777,16 @@ struct HeldFile {
     names: Option<BTreeSet<String>>,
     /// Whether it carries the retire mark.
     retire: bool,
+}
+
+/// What this replica ended and deleted of the retiring agents, in one term
+/// of the lease: a new term starts from nothing, since the other replica
+/// may have acted meanwhile (ended sessions, said an agent retired, or
+/// seen it come back and retire again).
+#[derive(Debug, Default)]
+struct RetiredIn {
+    term: u64,
+    agents: BTreeMap<Name, RetireCount>,
 }
 
 /// What this replica ended and deleted of a retiring agent.
@@ -1075,7 +1085,7 @@ impl<L: Lease> Driver<L> {
             retire_wait_after: RETIRE_WAIT_SAID_AFTER,
             unmovable: std::sync::Mutex::new(BTreeSet::new()),
             files_held: std::sync::Mutex::new(Served::default()),
-            retired: std::sync::Mutex::new(BTreeMap::new()),
+            retired: std::sync::Mutex::new(RetiredIn::default()),
             news: tokio::sync::broadcast::channel(NEWS).0,
         }
     }
@@ -3004,8 +3014,9 @@ impl<L: Lease> Driver<L> {
     ///   Substrate is deleting already is left to go. Once none is left, its
     ///   templates are deleted, the ones the file names too. When lists
     ///   taken under the agent's lock find nothing left, a `Retired` Event
-    ///   says so: once for each replica that leads then, so once more after
-    ///   a change of leader. A session that Agent Substrate keeps deleting
+    ///   says so: once in each term of the lease in which a replica finds
+    ///   it, so once more after a change of leader, or after this replica's
+    ///   lease lapsed and came back. A session that Agent Substrate keeps deleting
     ///   holds that back: once this replica's passes have seen one so for
     ///   [`RETIRE_WAIT_SAID_AFTER`], the driver says which sessions the
     ///   retire still waits for, in its log and in one `RetireWaits` Event
@@ -3023,7 +3034,7 @@ impl<L: Lease> Driver<L> {
         self.leadership.require()?;
         self.note_file(agent);
         if !agent.retire {
-            self.retired().remove(&agent.agent);
+            self.retired().agents.remove(&agent.agent);
             return Ok(VersionsPass {
                 deleted: self.delete_unused(agent, actors, templates, false).await?,
                 retiring: None,
@@ -3074,12 +3085,12 @@ impl<L: Lease> Driver<L> {
             retiring.done = self.nothing_left(agent).await?;
         }
         let mut retired = self.retired();
-        let count = retired.entry(agent.agent.clone()).or_default();
+        let count = retired.agents.entry(agent.agent.clone()).or_default();
         count.templates += deleted.len();
         if retiring.done && !count.said {
             count.said = true;
             let said = format!(
-                "agent {} is retired: no session and no template of it is left in Agent Substrate ({} session(s) and {} template(s) went by this replica's count); its ConfigMap may go",
+                "agent {} is retired: no session and no template of it is left in Agent Substrate ({} session(s) and {} template(s) went by this replica's count since it began to act this time); its ConfigMap may go",
                 agent.agent, count.sessions, count.templates
             );
             drop(retired);
@@ -3110,7 +3121,7 @@ impl<L: Lease> Driver<L> {
             .map(|s| s.name())
             .collect();
         let mut retired = self.retired();
-        let count = retired.entry(agent.agent.clone()).or_default();
+        let count = retired.agents.entry(agent.agent.clone()).or_default();
         count.sessions += ended;
         count
             .deleting
@@ -3161,8 +3172,18 @@ impl<L: Lease> Driver<L> {
         Ok(!templates.iter().any(|t| self.ours(agent, t)))
     }
 
-    fn retired(&self) -> std::sync::MutexGuard<'_, BTreeMap<Name, RetireCount>> {
-        self.retired.lock().unwrap_or_else(|e| e.into_inner())
+    /// What this replica ended and deleted of the retiring agents in the
+    /// present term: what was kept in an earlier term is dropped.
+    fn retired(&self) -> std::sync::MutexGuard<'_, RetiredIn> {
+        let term = self.leadership.term();
+        let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        if retired.term != term {
+            *retired = RetiredIn {
+                term,
+                agents: BTreeMap::new(),
+            };
+        }
+        retired
     }
 
     /// Whether `t` is a template of `agent` in the team's atespace.

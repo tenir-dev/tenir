@@ -989,6 +989,49 @@ async fn a_session_kept_deleting_past_the_bound_is_said() {
     assert!(pass(&r, &retiring()).await.retiring.unwrap().done);
 }
 
+/// What the driver keeps of a retiring agent is dropped when the term
+/// changes: a replica whose lease lapsed and came back counts a session
+/// kept deleting from its new term, not from the earlier one, and says the
+/// agent retired again, once, in the new term. Fails when what was kept
+/// outlives its term.
+#[tokio::test]
+async fn a_new_term_starts_what_is_kept_of_a_retire_afresh() {
+    let mut r = rig().await;
+    let written = add_events(&mut r.driver, Duration::from_millis(10));
+    r.driver.retire_wait_after = Duration::from_millis(50);
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    let a = open(&r, &notes(), "a").await;
+    r.fake.delete_slowly(Duration::from_secs(60));
+    pass(&r, &retiring()).await;
+    // Seen deleting from this pass on, then past the bound in this term.
+    pass(&r, &retiring()).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    r.driver.leadership().give_back().await.unwrap();
+    r.driver.leadership().renew().await.unwrap();
+    // Seen deleting for the first time in the new term: not said.
+    pass(&r, &retiring()).await;
+    assert!(said(&r, &written, "RetireWaits").await.is_empty());
+    assert_eq!(state(&r, &a), ate::ActorState::Deleting);
+    r.fake.advance(Duration::from_secs(61));
+    assert!(pass(&r, &retiring()).await.retiring.unwrap().done);
+    // Retired in this term, and once more in the next.
+    r.driver.leadership().give_back().await.unwrap();
+    r.driver.leadership().renew().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(pass(&r, &retiring()).await.retiring.unwrap().done);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let events = r.driver.events().unwrap();
+    events.flush();
+    events.settled().await;
+    let creates = said(&r, &written, "Retired").await.len();
+    let patches = written
+        .patches()
+        .into_iter()
+        .filter(|(_, _, m)| m.contains("is retired"))
+        .count();
+    assert_eq!(creates + patches, 2, "{:?}", written.patches());
+}
+
 /// `n` sessions of `notes`, opened.
 async fn sessions(r: &Rig, n: usize) {
     for i in 0..n {
