@@ -741,6 +741,9 @@ pub struct Driver<L> {
     /// everyone", by session and the marked version's template: said once,
     /// and not tried again while the mark stays.
     unmovable: std::sync::Mutex<BTreeSet<(String, String)>>,
+    /// The templates each agent's file holds, as a pass was served it last
+    /// (`None`: names the driver cannot tell). A move is held to it.
+    files_held: std::sync::Mutex<BTreeMap<Name, Option<BTreeSet<String>>>>,
     /// What this replica ended and deleted of each retiring agent, and
     /// whether it said the agent retired.
     retired: std::sync::Mutex<BTreeMap<Name, RetireCount>>,
@@ -1004,6 +1007,7 @@ impl<L: Lease> Driver<L> {
             refused_templates: std::sync::Mutex::new(BTreeMap::new()),
             template_retry: TEMPLATE_RETRY_FIRST,
             unmovable: std::sync::Mutex::new(BTreeSet::new()),
+            files_held: std::sync::Mutex::new(BTreeMap::new()),
             retired: std::sync::Mutex::new(BTreeMap::new()),
             news: tokio::sync::broadcast::channel(NEWS).0,
         }
@@ -1341,6 +1345,7 @@ impl<L: Lease> Driver<L> {
         agent: &DriverFile,
     ) -> Result<Vec<TemplateOutcome>, Error> {
         self.leadership.require()?;
+        self.note_file(agent);
         let mut done = Vec::new();
         if agent.retire {
             return Ok(done);
@@ -2604,12 +2609,57 @@ impl<L: Lease> Driver<L> {
                 template: target.name.clone(),
             });
         }
+        // The template is made sure of and the actor pointed at it under
+        // the agent's lock, taken after the session's, as a retire's end
+        // takes them: a pass's delete of a template, which holds the same
+        // lock, comes before (the template is made again, or the move is
+        // refused below) or after (its fresh list sees the actor on it).
+        let _held = self.lock(&agent.agent).await;
+        self.leadership.require()?;
+        // `agent` may be older than the file the driver was served last (a
+        // sweep or a request holds the file it took): a version that file
+        // no longer names is not moved to, so that no session is pointed at
+        // a template the agent's file does not hold.
+        if !self.file_holds(&agent.agent, &target.name) {
+            return Err(Error::UnknownVersion {
+                agent: agent.agent.as_str().to_owned(),
+                version: version.as_str().to_owned(),
+            });
+        }
         let target = self.ready(agent, version).await?;
         self.leadership.require()?;
         Ok(self
             .control
             .point_actor_at(&self.atespace, actor, &target.name)
             .await?)
+    }
+
+    /// Keeps which templates `agent`'s file holds, as a pass was served it:
+    /// what a move with an older file is held to ([`Driver::file_holds`]).
+    fn note_file(&self, agent: &DriverFile) {
+        let names = (agent.stray.is_empty() && agent.versions.iter().all(|v| v.name.is_some()))
+            .then(|| {
+                agent
+                    .versions
+                    .iter()
+                    .filter_map(|v| v.name.clone())
+                    .collect()
+            });
+        self.files_held().insert(agent.agent.clone(), names);
+    }
+
+    /// Whether the agent's file, as a pass was served it last, holds the
+    /// template `name`: true when no pass has been served a file of it yet,
+    /// or when the file holds a template entry the driver cannot name.
+    fn file_holds(&self, agent: &Name, name: &str) -> bool {
+        match self.files_held().get(agent) {
+            Some(Some(names)) => names.contains(name),
+            Some(None) | None => true,
+        }
+    }
+
+    fn files_held(&self) -> std::sync::MutexGuard<'_, BTreeMap<Name, Option<BTreeSet<String>>>> {
+        self.files_held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether the session `actor` of `agent`, whose actor names
@@ -2717,6 +2767,14 @@ impl<L: Lease> Driver<L> {
                 }
                 Ok(Move::CannotMove)
             }
+            // The agent's file, as the driver was served it last, no longer
+            // names the marked version: no move, and nothing to try again.
+            Err(Error::UnknownVersion { .. }) => {
+                eprintln!(
+                    "tenir session-driver: session {actor} stays on {from}: version {to}, marked to move everyone in the file this move began with, is no longer in the agent's file"
+                );
+                Ok(Move::Stays)
+            }
             Err(e) => {
                 let said = format!(
                     "moving session {actor} from {from} to version {to} failed, and it stays suspended on {from} until a later look tries again: {e}"
@@ -2760,6 +2818,7 @@ impl<L: Lease> Driver<L> {
         templates: &[ate::ActorTemplate],
     ) -> Result<VersionsPass, Error> {
         self.leadership.require()?;
+        self.note_file(agent);
         if !agent.retire {
             self.retired().remove(&agent.agent);
             return Ok(VersionsPass {

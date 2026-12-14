@@ -370,6 +370,74 @@ async fn a_candidate_session_is_never_moved() {
     assert_eq!(r.fake.count("UpdateActor"), 0);
 }
 
+/// A move parked between its two calls (the template made sure of, the
+/// actor not yet pointed at it) while a pass, served a file that no longer
+/// names the marked version, would delete that template: the delete waits
+/// for the move, its fresh list then finds the session on the template,
+/// and keeps it. Fails without the agent's lock around the move: the
+/// template goes in the middle, and the move fails or leaves the session on
+/// a template that is gone.
+#[tokio::test]
+async fn a_move_parked_before_it_points_the_session_keeps_the_template_from_a_pass_s_delete() {
+    let r = rig().await;
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    let a = open(&r, &notes(), "a").await;
+    let v2 = template_of(&marked(), "v2");
+    // The pass's lists, taken before the move: no actor on v2.
+    let actors = r.driver.actors().await.unwrap();
+    let templates = r.driver.templates().await.unwrap();
+    let only_v1 = read(&agent_file("notes", &[("v1", &["/data"])], "v1", 200));
+    r.fake.delay("UpdateActor", Duration::from_millis(300));
+    let file = marked();
+    let moving = r.driver.move_everyone(&file, &a);
+    let passing = async {
+        while r.fake.in_server("UpdateActor") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        r.driver
+            .versions_pass(&only_v1, &actors, &templates)
+            .await
+            .unwrap()
+    };
+    let (moved, passed) = tokio::join!(moving, passing);
+    let moved = moved.unwrap();
+    assert!(matches!(&moved, Move::Moved { .. }), "{moved:?}");
+    assert_eq!(passed, VersionsPass::default());
+    assert_eq!(template(&r, &a), v2);
+    assert!(r.fake.templates(TEAM).contains(&v2));
+    assert_eq!(r.fake.count("DeleteActorTemplate"), 0);
+}
+
+/// A move that holds a file older than the one the driver was served last,
+/// whose marked version that file no longer names, moves nothing: it does
+/// not make the template again, nor point the session at it, by a look or
+/// in a suspend's act. Fails when a move goes by its own file alone.
+#[tokio::test]
+async fn a_move_with_an_older_file_whose_marked_version_is_gone_moves_nothing() {
+    let r = rig().await;
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    let a = open(&r, &notes(), "a").await;
+    let v2 = template_of(&marked(), "v2");
+    let only_v1 = read(&agent_file("notes", &[("v1", &["/data"])], "v1", 200));
+    assert_eq!(pass(&r, &only_v1).await.deleted, std::slice::from_ref(&v2));
+    r.fake.forget_calls();
+    assert_eq!(
+        r.driver.move_everyone(&marked(), &a).await.unwrap(),
+        Move::Stays
+    );
+    resume(&r, &a);
+    let done = r
+        .driver
+        .suspend(&marked(), &a, SuspendFor::Idle)
+        .await
+        .unwrap();
+    assert!(matches!(&done, Suspended::Done(_)), "{done:?}");
+    assert_eq!(template(&r, &a), template_of(&notes(), "v1"));
+    assert!(!r.fake.templates(TEAM).contains(&v2));
+    assert_eq!(r.fake.count("CreateActorTemplate"), 0);
+    assert_eq!(r.fake.count("UpdateActor"), 0);
+}
+
 // A version no session is left on.
 
 /// A template the file no longer names is kept while a session is on it,
