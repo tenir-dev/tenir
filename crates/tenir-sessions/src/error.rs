@@ -23,6 +23,10 @@ pub enum Error {
         "this session driver acts from term {term}, and has not read the agents' files in that term yet"
     )]
     FilesNotRead { term: u64 },
+    /// No ConfigMap names the agent in the files a pass served last: the
+    /// driver makes no session of it and moves none.
+    #[error("{agent} is not served: no ConfigMap names it now")]
+    NotServed { agent: String },
     /// An agent's name leaves no room for what an actor's name adds to it.
     #[error(
         "{agent:?} is too long for a session driver's names: at most {max} characters, because every session's name adds -- and a hash to it"

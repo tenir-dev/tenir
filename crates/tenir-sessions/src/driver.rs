@@ -2737,6 +2737,18 @@ impl<L: Lease> Driver<L> {
     /// the read of the agents' ConfigMaps, not for the time between passes.
     ///
     /// **Not for an agent those files retire.**
+    ///
+    /// **Not for an agent those files do not name.** Once its ConfigMap
+    /// goes (the keeper takes a retired agent's), the next pass is served no
+    /// file of the agent; a request that took the file before the retire
+    /// mark, and reaches the agent's lock only after that pass, would make a
+    /// session that no pass ever ends, since no pass serves the agent any
+    /// more. It is refused as a passing condition: the caller's next
+    /// request finds no file of the agent, and is answered as the door
+    /// answers an agent it does not serve. This keeps nothing for an agent
+    /// that went, so a team that retires many agents costs nothing here, and
+    /// it holds too on a replica that never read the mark, when the mark
+    /// and the ConfigMap's delete both came between two of its passes.
     fn may_make(&self, agent: &Name) -> Result<(), Error> {
         let held = self.files_held();
         if held.by_passes {
@@ -2745,12 +2757,15 @@ impl<L: Lease> Driver<L> {
                 return Err(Error::FilesNotRead { term });
             }
         }
-        if held.files.get(agent).is_some_and(|f| f.retire) {
-            return Err(Error::Retiring {
+        match held.files.get(agent) {
+            Some(f) if f.retire => Err(Error::Retiring {
                 agent: agent.as_str().to_owned(),
-            });
+            }),
+            None if held.by_passes => Err(Error::NotServed {
+                agent: agent.as_str().to_owned(),
+            }),
+            Some(_) | None => Ok(()),
         }
-        Ok(())
     }
 
     /// Whether the agent's file, as a pass was served it last, holds the
@@ -2878,9 +2893,11 @@ impl<L: Lease> Driver<L> {
             // No pass of the present term has read the files yet: a later
             // look tries again, as after a lease lost.
             Err(e @ Error::FilesNotRead { .. }) => Err(e),
-            Err(Error::UnknownVersion { .. } | Error::Retiring { .. }) => {
+            Err(
+                Error::UnknownVersion { .. } | Error::Retiring { .. } | Error::NotServed { .. },
+            ) => {
                 eprintln!(
-                    "tenir session-driver: session {actor} stays on {from}: the agent's file no longer names version {to}, marked to move everyone in the file this move began with, or retires the agent"
+                    "tenir session-driver: session {actor} stays on {from}: the agent's file no longer names version {to}, marked to move everyone in the file this move began with, or retires the agent, or no ConfigMap names the agent any more"
                 );
                 Ok(Move::Stays)
             }

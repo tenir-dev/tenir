@@ -835,6 +835,57 @@ async fn a_replica_that_takes_the_lease_moves_nothing_before_a_pass_of_its_term(
     assert_eq!(template(&r, &a), template_of(&notes(), "v2"));
 }
 
+/// An open whose request took the agent's file before the retire mark, and
+/// that reaches the agent's lock only after the pass that follows the
+/// ConfigMap's delete, makes nothing: the pass that reads the mark finds
+/// nothing left and says the agent retired, the next is served no file of
+/// the agent, and the open is refused as a passing condition, with neither
+/// a template nor a session made.
+/// Fails when an agent that no served file names any more is served from
+/// the request's file.
+#[tokio::test]
+async fn a_request_that_spans_the_pass_after_the_config_map_s_delete_makes_nothing() {
+    let r = rig().await;
+    let term = r.driver.leadership().term();
+    r.driver.served([&notes()], Some(term));
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    r.fake.forget_calls();
+    // The request has its file, from before the mark, and is in its first
+    // call while the passes run.
+    r.fake.delay("GetActor", Duration::from_millis(300));
+    let before = notes();
+    let c = caller("support/nightly-triage");
+    let late = session(&c, "late");
+    let ask = late.ask();
+    let opening = r.driver.open_session(&before, &ask);
+    let passing = async {
+        while r.fake.in_server("GetActor") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        r.driver.served([&retiring()], Some(term));
+        let actors = r.driver.actors().await.unwrap();
+        let templates = r.driver.templates().await.unwrap();
+        let done = r
+            .driver
+            .versions_pass(&retiring(), &actors, &templates)
+            .await
+            .unwrap();
+        // The ConfigMap is gone: the next pass is served no file of it.
+        r.driver.served([], Some(term));
+        done
+    };
+    let (late, done) = tokio::join!(opening, passing);
+    assert!(done.retiring.unwrap().done);
+    let late = late.unwrap_err();
+    assert!(
+        matches!(late, OpenError::Later(Error::NotServed { .. })),
+        "{late:?}"
+    );
+    assert_eq!(r.fake.count("CreateActor"), 0);
+    assert_eq!(r.fake.count("CreateActorTemplate"), 0);
+    assert!(r.fake.actors(TEAM).is_empty() && r.fake.templates(TEAM).is_empty());
+}
+
 /// A session that Agent Substrate keeps `DELETING` after a retiring
 /// pass's end is ended once and counted once: the next pass leaves it to
 /// go, and the agent is said retired with it counted once. Fails when the
