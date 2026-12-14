@@ -1,75 +1,93 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! How the keeper moves a declared agent's trial on (design 4, steps 3 and
-//! 4; [`crate::agent_trial`] has what it measures and its rules).
+//! How the keeper moves a declared agent's trial on ([`crate::agent_trial`]
+//! has what it measures and its rules).
 //!
-//! For a team's first agent nothing of what the trial runs on is there yet,
-//! and each part comes with its own approval, as it would for the agent's
-//! placement, only earlier:
+//! A declaration alone never asks ops for anything: it installs no
+//! platform, sizes no pool and creates no object of a team. So Tenir tries a
+//! declared image before its card only where the trial needs nothing a
+//! person must approve:
 //!
-//! 1. The owner declares the agent. Tenir stages its image and inspects it,
-//!    alone.
-//! 2. The declaration gives the planner the team
-//!    ([`crate::plan::Inputs::agent_trials`]), so the plan wants Agent
-//!    Substrate with the team's atespace, the worker pool and the door. Ops
-//!    approve their install and settings, as the charter has them approve
-//!    any first install. The declaration says once what the trial waits
-//!    for.
-//! 3. Once the platform can serve the team's agents, Tenir places the trial's
-//!    entry, the draft version, in a change of its own. For a team's first
-//!    agent it is a change of the class `team`, since it brings the team's
-//!    session driver and scenario account: ops approve it as they would the
-//!    placement. For a team that has an agent it is Tenir's, like the
-//!    placement of what was accepted.
-//! 4. Once the door serves the draft version and the team's driver has read
-//!    its file, the keeper starts the trial's Job, reads its line once it
-//!    ends, and deletes it.
-//! 5. A draft that holds is posted on the card with what was measured, and
-//!    the owner accepts it or not, as before. The accepted agent is placed
-//!    over the trial's entry. An image the trial refuses is not proposed: the
-//!    owner reads why, and Tenir takes the entry off in a change of its own.
-//!    A trial that tells nothing of the image holds the draft, and is run
-//!    again.
+//! - the platform for agents is built: Agent Substrate, the worker pool and
+//!   the door are installed, and none of them waits for a change;
+//! - the team has its objects on the cluster: an agent of the team is
+//!   placed, with its session driver and scenario account;
+//! - the charter lets Tenir place the trial's draft version alone;
+//! - the worker pool, as it is, has room for the one session: the pool
+//!   keeps the charter's draft allocation for drafts, and the trial runs at
+//!   it;
+//! - the guard that lets the keeper start only the trial's own Job in the
+//!   team's runs namespace is on the cluster.
 //!
-//! A trial's entry goes when its declaration does: it is taken off once the
-//! declaration's pull request is no longer open and the record does not
-//! accept the agent.
+//! Where one of them does not hold, no trial runs, and the card says that
+//! the image was not tried and which of them was missing.
+//!
+//! Where they hold:
+//!
+//! 1. Tenir places the trial's entry, the draft version, in a change of its
+//!    own, which it merges alone.
+//! 2. Once the door serves the draft version and the team's driver has read
+//!    its file, the keeper starts the trial's Job, and reads its line once
+//!    it ends.
+//! 3. The card says what the trial found: tried and passed, tried and told
+//!    nothing of the image, or, when no worker had room, not tried. An image
+//!    the trial refuses gets no card: the owner reads why.
+//! 4. Once the result is read, whatever it is, Tenir takes the draft version
+//!    off again, in a change of its own: its entry, and with it its file, its
+//!    route at the door and its template, and the trial's Job. A trial whose
+//!    result cannot be read within [`crate::Keeper::trial_read_within`] of
+//!    its draft version's placement is ended the same way, and the card says
+//!    so. A declaration that is closed or accepted ends its trial at once.
+//!
+//! What the keeper knows of a trial is read again from the record and the
+//! pull requests on every tick: a keeper that restarts runs no head twice.
+//! A head with a card or a refusal is not tried again; a trial's entry that
+//! no open declaration is trying comes off.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
-use tenir_githost::{ChangeStatus, Comment, GitHost, NewChange, Revision};
+use tenir_githost::{ChangeRef, ChangeStatus, Comment, GitHost, NewChange};
 use tenir_record::charter::{Charter, WorkloadType};
 use tenir_record::platform::{PlacedAgent, Platform};
 use tenir_record::snapshot::WorkloadDir;
 use tenir_record::values::WorkloadRef;
 use tenir_record::{Name, Snapshot};
 
-use crate::agent_trial::{self, Verdict};
+use crate::agent_trial::{self, Outcome, Size, Verdict};
 use crate::branch::Branch;
 use crate::declare::{self, Declaration};
-use crate::draft::{self, AgentDraft, Found};
+use crate::draft::{self, AgentDraft, Found, Trialled};
 use crate::execute::Checker;
 use crate::trial::{AgentRun, Trials};
 use crate::{Error, Keeper, RecordSource, Status, execute, materialise};
 
-/// What the declared agents' trials need, as this tick's drafting found.
+/// What the declared agents' trials need, as the drafting found it.
 #[derive(Debug, Default)]
 pub(crate) struct Trying {
-    /// The open declarations of agents, by number.
+    /// The pull requests open on this tick.
     open: BTreeSet<u64>,
     /// The entries to place, by agent: the declaration and the entry.
     wants: BTreeMap<WorkloadRef, (u64, PlacedAgent)>,
-    /// The entries whose trial refused the image, to take off.
-    ended: BTreeSet<(WorkloadRef, String)>,
-    /// The heads whose trial refused the image, by declaration.
-    refused: BTreeMap<u64, Revision>,
+    /// The entries a declaration is trying on this tick: placed, and its
+    /// result not read yet.
+    tried: BTreeSet<(WorkloadRef, String)>,
+    /// What the last tick that drafted every declaration wanted and tried:
+    /// a trial's entry outside it comes off. `None` until one has.
+    kept: Option<BTreeSet<(WorkloadRef, String)>>,
+    /// The pull requests open on that tick.
+    kept_open: BTreeSet<u64>,
+    /// When this keeper first saw each trial's entry placed, by declaration
+    /// and entry.
+    placed_seen: BTreeMap<(u64, String), Instant>,
 }
 
 impl Trying {
     pub fn start_tick(&mut self) {
         self.open.clear();
         self.wants.clear();
+        self.tried.clear();
     }
 
     /// A pull request open on this tick, whatever it is.
@@ -77,15 +95,20 @@ impl Trying {
         self.open.insert(number);
     }
 
-    /// The end of the tick's drafting: a declaration no longer open is
-    /// counted no longer.
+    /// The end of a tick that drafted every declaration: what it wanted and
+    /// tried is what stays.
     pub fn end_tick(&mut self) {
+        let mut kept = self.tried.clone();
+        kept.extend(
+            self.wants
+                .iter()
+                .map(|(w, (_, entry))| (w.clone(), entry_hash(entry))),
+        );
+        self.kept = Some(kept);
+        self.kept_open.clone_from(&self.open);
         let open = self.open.clone();
-        self.refused.retain(|number, _| open.contains(number));
-    }
-
-    pub fn refused(&self, number: u64, head: &Revision) -> bool {
-        self.refused.get(&number) == Some(head)
+        self.placed_seen
+            .retain(|(number, _), _| open.contains(number));
     }
 }
 
@@ -93,8 +116,9 @@ impl Trying {
 pub(crate) enum Step {
     /// It goes on: nothing to post yet.
     Waits,
-    /// The card, with the measured start when the image ran.
-    Card(Option<u64>),
+    /// The card, with what the trial found; `None` where Tenir runs no
+    /// trial of it at all.
+    Card(Option<Box<Trialled>>),
     /// The trial refused the image, and said why on its pull request.
     Refused,
     /// The draft is held, for this reason.
@@ -149,7 +173,7 @@ pub(crate) fn no_trial_note(
 /// The mark of a comment Tenir makes about a declared agent's trial: the
 /// head, the kind and a hash of the words without their digits, so each
 /// head is told each reason once.
-fn trial_mark(head: &Revision, kind: &str, reason: &str) -> String {
+fn trial_mark(head: &tenir_githost::Revision, kind: &str, reason: &str) -> String {
     use sha2::{Digest, Sha256};
     let words: String = reason.chars().filter(|c| !c.is_ascii_digit()).collect();
     let hash: String = Sha256::digest(words.as_bytes())
@@ -158,6 +182,27 @@ fn trial_mark(head: &Revision, kind: &str, reason: &str) -> String {
         .map(|b| format!("{b:02x}"))
         .collect();
     format!("<!-- tenir:declaration {kind} {} {hash} -->", head.0)
+}
+
+/// Whether Tenir refused the image of `head` on this pull request: its
+/// refusal is the record of it, so a keeper that restarts tries that head
+/// no more.
+pub(crate) fn refused_on(
+    comments: &[Comment],
+    charter: &Charter,
+    head: &tenir_githost::Revision,
+) -> bool {
+    declare::marked(comments, charter, &trial_mark(head, "refused", ""))
+}
+
+/// The branch of the change that places a trial's entry.
+fn try_branch(prefix: &str, w: &WorkloadRef, hash: &str) -> String {
+    format!("{prefix}trial/{}/{}-{hash}", w.team, w.name)
+}
+
+/// The branch of the change that takes a trial's entry off.
+fn end_branch(prefix: &str, w: &WorkloadRef, hash: &str) -> String {
+    format!("{prefix}trial-end/{}/{}-{hash}", w.team, w.name)
 }
 
 /// The most comments Tenir makes on one head about a trial that waits.
@@ -195,15 +240,35 @@ where
         }) {
             return Ok(Step::Card(None));
         }
-        let entry = match agent_trial::entry(workload, &agent.completed, &dir.workload, number) {
-            Ok(entry) => entry,
-            Err(why) => {
-                return Ok(Step::Held(format!(
-                    "Tenir cannot make the draft version that its trial runs: {why}."
-                )));
-            }
+        let declared = agent.completed.allocation.as_ref();
+        let size_of = |ran: &Size| Size {
+            cpu: declared.map_or_else(|| ran.cpu.clone(), |a| a.cpu.clone()),
+            memory: declared.map_or_else(|| ran.memory.clone(), |a| a.memory.clone()),
         };
-        let hash = entry_hash(&entry);
+        let tried =
+            match agent_trial::entry(workload, &agent.completed, &dir.workload, number, charter) {
+                Ok(tried) => tried,
+                Err(why) => {
+                    let zero = || tenir_record::values::Quantity::parse("0").expect("a quantity");
+                    let ran = Size {
+                        cpu: zero(),
+                        memory: zero(),
+                    };
+                    return Ok(Step::Card(Some(Box::new(Trialled {
+                        declared: size_of(&ran),
+                        ran,
+                        outcome: Outcome::NotTried(why),
+                        outside: Vec::new(),
+                    }))));
+                }
+            };
+        let entry = &tried.entry;
+        let ran = Size {
+            cpu: entry.allocation.cpu.clone(),
+            memory: entry.allocation.memory.clone(),
+        };
+        let declared = size_of(&ran);
+        let hash = entry_hash(entry);
         let Some(run) = trials.agent_trial(declaration, &hash).await else {
             return Ok(Step::Card(None));
         };
@@ -212,52 +277,107 @@ where
                 "The draft names no ready path, and Tenir runs the image once only with one, the path that answers 200 once the agent can take requests: write serve.ready in the declaration.".into(),
             ));
         };
+        let card = |outcome: Outcome| {
+            Ok(Step::Card(Some(Box::new(Trialled {
+                outcome,
+                ran: ran.clone(),
+                declared: declared.clone(),
+                outside: tried.outside.clone(),
+            }))))
+        };
         let placed = platform.and_then(|p| {
             p.agents
                 .iter()
                 .find(|a| &a.workload == workload && a.trial.is_some())
         });
+        // Another open declaration of the same agent is being tried: this
+        // one waits for that trial to end, and replaces nothing of it.
+        let other = placed
+            .and_then(|p| p.trial)
+            .filter(|n| *n != number)
+            .or_else(|| {
+                self.trying.lock().ok().and_then(|t| {
+                    t.wants
+                        .get(workload)
+                        .map(|(n, _)| *n)
+                        .filter(|n| *n != number)
+                })
+            });
+        if let Some(other) = other {
+            self.say_trial(
+                status,
+                comments,
+                charter,
+                &format!("#{other} declares `{workload}` too, and its trial runs first: this one is tried once that trial is done."),
+            )
+            .await?;
+            return Ok(Step::Waits);
+        }
+        let key = (number, hash.clone());
+        let mark_tried = || {
+            if let Ok(mut trying) = self.trying.lock() {
+                trying.tried.insert((workload.clone(), hash.clone()));
+            }
+        };
+        let overdue = || {
+            self.trying.lock().ok().is_some_and(|t| {
+                t.placed_seen
+                    .get(&key)
+                    .is_some_and(|at| at.elapsed() >= self.trial_read_within)
+            })
+        };
+        let overdue_words = format!(
+            "Tenir could not read its result within {} minutes of placing its draft version, and ended it",
+            self.trial_read_within.as_secs() / 60
+        );
         match run {
-            AgentRun::Running => Ok(Step::Waits),
+            AgentRun::Running => {
+                if overdue() {
+                    trials.clean_agent_trial(declaration).await;
+                    return card(Outcome::Failed(overdue_words));
+                }
+                mark_tried();
+                Ok(Step::Waits)
+            }
             AgentRun::Ended(result) => {
                 trials.clean_agent_trial(declaration).await;
                 let seen = match result {
                     Ok(seen) => seen,
-                    Err(why) => return Ok(Step::Held(why)),
+                    Err(why) => return card(Outcome::Failed(why)),
                 };
                 let exposed = found
                     .inspection
                     .as_ref()
                     .map(|i| i.exposed_ports.clone())
                     .unwrap_or_default();
-                let verdict =
-                    agent_trial::judge(&seen, ready.as_str(), &entry.allocation.cpu, &exposed);
+                let verdict = agent_trial::judge(&seen, ready.as_str(), &ran, &declared, &exposed);
                 eprintln!(
                     "tenir keeper: #{number}, {workload}: the trial saw {} answers and ended its session with {:?}: {verdict:?}",
                     seen.answers.len(),
                     seen.ended
                 );
                 match verdict {
-                    Verdict::Holds { start_ms } => Ok(Step::Card(Some(start_ms))),
-                    Verdict::Failed(why) => Ok(Step::Held(why)),
+                    Verdict::Holds { start_ms } => card(Outcome::Passed { start_ms }),
+                    Verdict::Failed(why) => card(Outcome::Failed(why)),
+                    Verdict::NoRoom(why) => card(Outcome::NotTried(why)),
                     Verdict::Refused(why) => {
-                        self.refuse_trial(status, workload, comments, charter, &entry, &hash, &why)
+                        self.refuse_trial(status, workload, comments, charter, &why)
                             .await?;
                         Ok(Step::Refused)
                     }
                 }
             }
-            AgentRun::NotStarted => {
-                if placed != Some(&entry) {
-                    if let Ok(mut trying) = self.trying.lock() {
-                        trying
-                            .wants
-                            .insert(workload.clone(), (number, entry.clone()));
-                    }
-                    let why = self.trial_waits(main, platform, &workload.team);
-                    self.say_trial(status, comments, charter, &why).await?;
-                    return Ok(Step::Waits);
+            AgentRun::NotStarted if placed == Some(entry) => {
+                if let Ok(mut trying) = self.trying.lock() {
+                    trying
+                        .placed_seen
+                        .entry(key.clone())
+                        .or_insert_with(Instant::now);
                 }
+                if overdue() {
+                    return card(Outcome::Failed(overdue_words));
+                }
+                mark_tried();
                 if !self.seen_served(main, workload) {
                     self.say_trial(
                         status,
@@ -267,6 +387,11 @@ where
                     )
                     .await?;
                     return Ok(Step::Waits);
+                }
+                // The keeper starts the Job only while the guard on its
+                // right is there.
+                if let Err(why) = trials.agent_trial_guard(&workload.team).await {
+                    return card(Outcome::NotTried(why));
                 }
                 let version =
                     tenir_packs::render::version_name(&entry.image).map_err(Error::Change)?;
@@ -287,33 +412,126 @@ where
                         );
                         Ok(Step::Waits)
                     }
-                    Err(e) => Ok(Step::Held(format!(
-                        "Tenir could not start the trial's Job in {}: {e}.",
+                    Err(e) => card(Outcome::Failed(format!(
+                        "Tenir could not start the trial's Job in {}: {e}",
                         tenir_record::agent::runs_namespace(&workload.team)
                     ))),
                 }
             }
+            AgentRun::NotStarted => {
+                if let Some(why) = self
+                    .trial_missing(main, platform, workload, entry, charter, trials)
+                    .await
+                {
+                    return card(Outcome::NotTried(why));
+                }
+                let branch = try_branch(&self.branch_prefix, workload, &hash);
+                if let Branch::Closed(closed) = self.closed.branch(&self.host, &branch).await? {
+                    return card(Outcome::NotTried(format!(
+                        "a person closed #{}, the change that placed its draft version for the trial",
+                        closed.change.number
+                    )));
+                }
+                if let Ok(mut trying) = self.trying.lock() {
+                    trying
+                        .wants
+                        .insert(workload.clone(), (number, entry.clone()));
+                }
+                self.say_trial(
+                    status,
+                    comments,
+                    charter,
+                    &format!(
+                        "Tenir runs the image once before it proposes it, as one session of a draft version that serves nobody, at the draft allocation of {} CPU and {}. It places the draft version in a change of its own, and takes it off again once it has read the result.",
+                        ran.cpu, ran.memory
+                    ),
+                )
+                .await?;
+                Ok(Step::Waits)
+            }
         }
     }
 
-    /// What a trial whose entry is not placed waits for.
-    fn trial_waits(&self, main: &Snapshot, platform: Option<&Platform>, team: &Name) -> String {
-        let lead = "Tenir runs the image once, as one session of a draft version that serves nobody, before it proposes it.";
+    /// Which of a trial's conditions do not hold, in plain words: the trial
+    /// needs nothing a person must approve, or it does not run.
+    async fn trial_missing(
+        &self,
+        main: &Snapshot,
+        platform: Option<&Platform>,
+        workload: &WorkloadRef,
+        entry: &PlacedAgent,
+        charter: &Charter,
+        trials: &dyn Trials,
+    ) -> Option<String> {
+        let team = &workload.team;
         let Some(platform) = platform else {
-            return format!(
-                "{lead} The cluster has no platform yet: Tenir proposes its build, with Agent Substrate, the worker pool and the door, which ops approve. The trial runs once it is built."
+            return Some(
+                "the cluster has no platform for agents yet, and an open declaration asks ops for none"
+                    .into(),
             );
         };
+        if !charter
+            .may_run
+            .iter()
+            .any(|m| m.kind == WorkloadType::Agent)
+        {
+            return Some("the charter does not allow agents (mayRun has no type agent)".into());
+        }
+        let mut missing = Vec::new();
         let plan = crate::plan::plan(main, &self.cluster, &self.packs, &self.inputs_now());
         let pending = materialise::pending(main, &self.cluster, &plan);
-        match materialise::agent_waits(platform, &pending, team) {
-            Some(why) => format!(
-                "{lead} The platform cannot serve {team}'s agents yet: {why}. Ops approve each change of the platform it needs, and the trial runs once they are made."
-            ),
-            None => format!(
-                "{lead} Tenir places the draft version in a change of its own; for {team}'s first agent it brings the team's session driver, and ops approve it as they would the agent's placement."
-            ),
+        if let Some(why) = materialise::platform_waits(platform, &pending) {
+            missing.push(format!(
+                "the platform for agents is not built as it stands: {}",
+                why.trim_start_matches("it ")
+            ));
         }
+        let has_objects = platform
+            .agents
+            .iter()
+            .any(|a| &a.workload.team == team && a.trial.is_none())
+            && materialise::agent_waits(platform, &pending, team).is_none();
+        if !has_objects {
+            missing.push(format!(
+                "{team} has no agent placed yet, so its session driver and scenario account are not on the cluster, and a trial would bring them"
+            ));
+        }
+        if missing.is_empty() {
+            let mut next = platform.clone();
+            next.agents.push(entry.clone());
+            next.agents.sort_by(|a, b| a.workload.cmp(&b.workload));
+            match execute::platform_files(main, &self.cluster, &self.packs, &next) {
+                Ok(files) => {
+                    let mut all = main.files.clone();
+                    for (path, bytes) in files {
+                        match bytes {
+                            Some(bytes) => {
+                                all.insert(path, bytes);
+                            }
+                            None => {
+                                all.remove(&path);
+                            }
+                        }
+                    }
+                    let (with_trial, _) = Snapshot::from_files(all);
+                    let needs =
+                        draft::dry_run(main, &with_trial, charter.bot.as_str(), &self.packs);
+                    if !needs.is_empty() {
+                        missing.push(format!(
+                            "the charter does not let Tenir place its draft version alone: {}",
+                            needs.join("; ")
+                        ));
+                    }
+                }
+                Err(why) => missing.push(format!("its draft version cannot be rendered: {why}")),
+            }
+        }
+        if missing.is_empty()
+            && let Err(why) = trials.agent_trial_guard(team).await
+        {
+            missing.push(why);
+        }
+        (!missing.is_empty()).then(|| missing.join("; "))
     }
 
     /// Says on the declaration what its trial waits for: once for each head
@@ -354,26 +572,16 @@ where
         Ok(())
     }
 
-    /// Says once on the head why the trial refused the image, and has its
-    /// entry taken off.
-    #[allow(clippy::too_many_arguments)]
+    /// Says once on the head why the trial refused the image. Its entry
+    /// comes off, as every read trial's does.
     async fn refuse_trial(
         &self,
         status: &ChangeStatus,
         workload: &WorkloadRef,
         comments: &[Comment],
         charter: &Charter,
-        entry: &PlacedAgent,
-        hash: &str,
         why: &str,
     ) -> Result<(), Error> {
-        if let Ok(mut trying) = self.trying.lock() {
-            trying
-                .refused
-                .insert(status.change.number, status.head.clone());
-            trying.ended.insert((workload.clone(), hash.to_owned()));
-        }
-        let _ = entry;
         self.say_once(format!(
             "#{}, {workload}: not proposed: {}",
             status.change.number,
@@ -403,16 +611,16 @@ where
     }
 
     /// The change that places or takes off a trial's entry, when one is due:
-    /// an entry whose trial refused the image, or whose declaration is no
-    /// longer open, comes off; a declared agent's draft that waits is placed
-    /// once the platform can serve its team. One change at a time.
+    /// an entry that no open declaration is trying any more comes off, its
+    /// result read, its time up, or its declaration closed or accepted; a
+    /// declared agent's draft that is wanted is placed. One change at a time.
     pub(crate) async fn trial_changes(
         &self,
         record: &Snapshot,
         platform: &Platform,
     ) -> Result<Option<Status>, Error> {
-        let (open, wants, ended) = match self.trying.lock() {
-            Ok(t) => (t.open.clone(), t.wants.clone(), t.ended.clone()),
+        let (wants, kept, open) = match self.trying.lock() {
+            Ok(t) => (t.wants.clone(), t.kept.clone(), t.kept_open.clone()),
             Err(_) => return Ok(None),
         };
         let cluster = &self.cluster;
@@ -422,53 +630,54 @@ where
                 .get(w)
                 .is_some_and(materialise::accepts_agent)
         };
-        for entry in platform.agents.iter() {
-            let Some(number) = entry.trial else { continue };
-            let w = &entry.workload;
-            if accepted(w) {
-                continue;
+        // Nothing is taken off before a tick has drafted every declaration:
+        // until then, what a trial waits on is not known.
+        if let Some(kept) = &kept {
+            for entry in &platform.agents {
+                let Some(number) = entry.trial else { continue };
+                let w = &entry.workload;
+                let hash = entry_hash(entry);
+                if kept.contains(&(w.clone(), hash.clone())) && !accepted(w) {
+                    continue;
+                }
+                let branch = end_branch(&self.branch_prefix, w, &hash);
+                match self.closed.branch(&self.host, &branch).await? {
+                    Branch::Open(_) => continue,
+                    Branch::Closed(closed) => {
+                        self.say_end_closed(number, w, closed.change.number).await?;
+                        continue;
+                    }
+                    Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
+                }
+                let mut next = platform.clone();
+                next.agents.retain(|a| a != entry);
+                let files = execute::platform_files(record, cluster, &self.packs, &next)
+                    .map_err(Error::Change)?;
+                let why = if accepted(w) {
+                    "the agent is accepted, and is placed as it was accepted".to_owned()
+                } else if !open.contains(&number) {
+                    format!("its declaration, #{number}, is no longer open")
+                } else {
+                    format!("its trial is done: #{number} says what it found")
+                };
+                let title = format!("End the trial of {w} on {cluster}");
+                let change = crate::branch::open(
+                    &self.host,
+                    NewChange {
+                        branch,
+                        title: title.clone(),
+                        body: format!(
+                            "Tenir takes off the draft version of `{w}` that its trial ran, since {why}. Its file under `apps/` and the door's route go with it; the team's session driver deletes its template, which no session is left on. Nothing of the trial stays for ops to approve away."
+                        ),
+                        files,
+                    },
+                )
+                .await?;
+                return Ok(Some(Status::Opened {
+                    change: change.number,
+                    title,
+                }));
             }
-            let refused = ended.contains(&(w.clone(), entry_hash(entry)));
-            if open.contains(&number) && !refused {
-                continue;
-            }
-            let branch = format!(
-                "{}trial-end/{}/{}-{}",
-                self.branch_prefix,
-                w.team,
-                w.name,
-                entry_hash(entry)
-            );
-            match self.closed.branch(&self.host, &branch).await? {
-                Branch::Open(_) | Branch::Closed(_) => continue,
-                Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
-            }
-            let mut next = platform.clone();
-            next.agents.retain(|a| a != entry);
-            let files = execute::platform_files(record, cluster, &self.packs, &next)
-                .map_err(Error::Change)?;
-            let why = if refused {
-                format!("its trial refused the image, as #{number} says")
-            } else {
-                format!("its declaration, #{number}, is no longer open")
-            };
-            let title = format!("End the trial of {w} on {cluster}");
-            let change = crate::branch::open(
-                &self.host,
-                NewChange {
-                    branch,
-                    title: title.clone(),
-                    body: format!(
-                        "Tenir takes off the draft version of `{w}` that its trial ran, since {why}. Its file under `apps/` and the door's route go with it; the team's session driver deletes its template, which no session is left on. Nothing of it stays."
-                    ),
-                    files,
-                },
-            )
-            .await?;
-            return Ok(Some(Status::Opened {
-                change: change.number,
-                title,
-            }));
         }
         let charter = record.charters.get(cluster);
         let agents_allowed =
@@ -476,40 +685,18 @@ where
         if !agents_allowed {
             return Ok(None);
         }
-        let plan = crate::plan::plan(record, cluster, &self.packs, &self.inputs_now());
-        let pending = materialise::pending(record, cluster, &plan);
         for (w, (number, entry)) in &wants {
-            if platform.agents.contains(entry)
-                || platform
-                    .agents
-                    .iter()
-                    .any(|a| &a.workload == w && a.trial.is_none())
-                || accepted(w)
-            {
+            if platform.agents.iter().any(|a| &a.workload == w) || accepted(w) {
                 continue;
             }
-            if materialise::agent_waits(platform, &pending, &w.team).is_some() {
-                continue;
-            }
-            let branch = format!(
-                "{}trial/{}/{}-{}",
-                self.branch_prefix,
-                w.team,
-                w.name,
-                entry_hash(entry)
-            );
+            let branch = try_branch(&self.branch_prefix, w, &entry_hash(entry));
             match self.closed.branch(&self.host, &branch).await? {
                 Branch::Open(_) | Branch::Closed(_) => continue,
                 Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
             }
             let mut next = platform.clone();
-            match next.agents.iter_mut().find(|a| &a.workload == w) {
-                Some(was) => *was = entry.clone(),
-                None => {
-                    next.agents.push(entry.clone());
-                    next.agents.sort_by(|a, b| a.workload.cmp(&b.workload));
-                }
-            }
+            next.agents.push(entry.clone());
+            next.agents.sort_by(|a, b| a.workload.cmp(&b.workload));
             let files = match execute::platform_files(record, cluster, &self.packs, &next) {
                 Ok(files) => files,
                 Err(why) => {
@@ -526,8 +713,13 @@ where
                     branch,
                     title: title.clone(),
                     body: format!(
-                        "Tenir places a draft version of `{w}`, declared in #{number}, to run its image `{}` once before it proposes it (design 4, step 3). The draft version serves nobody: its one caller is {}'s scenario account, which reaches it on the door's candidate route alone, and the trial's Job runs as that account. It runs one session at most, under the workload's own limits of {} CPU and {}, with the hosts the declaration names and no model. Its file under `apps/`, the door's routes and, for a team's first agent, the team's session driver and scenario account under `system/` come with it. Tenir takes it off when the trial refuses the image or the declaration closes, and places the accepted agent over it.",
-                        entry.image, w.team, entry.allocation.cpu, entry.allocation.memory
+                        "Tenir places a draft version of `{w}`, declared in #{number}, to run its image `{}` once before it proposes it. No person approved it, so it runs small and closed: one session at most, at the charter's draft allocation of {} CPU and {} whatever the declaration asks, no model credential, only the declared hosts the charter already lets {} reach, and no repository or other agent. It serves nobody: its one caller is {}'s scenario account, which reaches it on the door's candidate route alone, and the trial's Job runs as that account. Its file under `apps/` and the door's routes come with it. Tenir takes it off again as soon as it has read the trial's result, or after {} minutes without one, or when the declaration closes.",
+                        entry.image,
+                        entry.allocation.cpu,
+                        entry.allocation.memory,
+                        w.team,
+                        w.team,
+                        self.trial_read_within.as_secs() / 60
                     ),
                     files,
                 },
@@ -539,5 +731,32 @@ where
             }));
         }
         Ok(None)
+    }
+
+    /// Says once on the declaration that a person closed the change that
+    /// takes its trial's draft version off: it stays on the platform until
+    /// a person takes it off or reopens that change.
+    async fn say_end_closed(&self, number: u64, w: &WorkloadRef, closed: u64) -> Result<(), Error> {
+        let declaration = ChangeRef {
+            number,
+            branch: String::new(),
+        };
+        let mark = format!("<!-- tenir:declaration trial-end-closed {closed} -->");
+        let comments = self.host.comments(&declaration).await?;
+        if comments.iter().any(|c| c.body.contains(&mark)) {
+            return Ok(());
+        }
+        self.say_once(format!(
+            "#{number}, {w}: #{closed}, which takes its trial's draft version off, was closed by a person"
+        ));
+        self.host
+            .comment(
+                &declaration,
+                &format!(
+                    "A person closed #{closed}, the change that takes off the draft version of `{w}` that its trial ran. It stays on the platform, serving nobody, until #{closed} is reopened and merged or a person takes it off: Tenir opens no other change for it.\n\n{mark}"
+                ),
+            )
+            .await?;
+        Ok(())
     }
 }

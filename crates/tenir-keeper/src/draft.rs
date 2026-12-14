@@ -579,40 +579,64 @@ pub struct AgentDraft {
     pub trial: Option<Trialled>,
 }
 
-/// What an agent's trial measured, for its card.
+/// What an agent's trial found, for its card: tried and passed, tried and
+/// told nothing, or not tried, with the size it ran at beside the declared
+/// one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trialled {
-    /// The cold start, from the first request's sending to its answer.
-    pub start_ms: u64,
+    pub outcome: crate::agent_trial::Outcome,
+    /// The size the trial ran at, or would have: the charter's draft
+    /// allocation.
+    pub ran: crate::agent_trial::Size,
+    /// The size the draft proposes.
+    pub declared: crate::agent_trial::Size,
+    /// The declared hosts the trial could not reach, since the charter does
+    /// not let the team reach them.
+    pub outside: Vec<tenir_record::values::Host>,
 }
 
-/// The draft of an agent with what its trial measured: `resumeWithin` is
-/// proposed from the measured start where its owner named none
+impl Trialled {
+    /// The start measured, when the image ran and held.
+    pub fn start_ms(&self) -> Option<u64> {
+        match self.outcome {
+            crate::agent_trial::Outcome::Passed { start_ms } => Some(start_ms),
+            _ => None,
+        }
+    }
+}
+
+/// The draft of an agent with what its trial found. Where the image ran and
+/// held, `resumeWithin` is proposed from the start the trial expects at the
+/// declared CPU where its owner named none
 /// ([`crate::agent_trial::proposed_resume`]), and a declared one that the
 /// start shows cannot hold is said under the card. Nothing acts on
 /// `resumeWithin` yet, and the card says so.
-pub fn with_trial(agent: &mut AgentDraft, declared: &Workload, start_ms: u64) {
-    let start = crate::agent_trial::seconds(start_ms);
-    let declared_resume = declared
-        .serve
-        .as_ref()
-        .and_then(|s| s.resume_within.clone());
-    let proposed = crate::agent_trial::proposed_resume(start_ms);
-    match declared_resume {
-        Some(resume) if u128::from(resume.seconds()) * 1000 < u128::from(start_ms) => {
-            agent.warnings.push(format!(
-                "Your resumeWithin of {resume} cannot hold: the trial's cold start took {start} at the agent's CPU limit, and every resume of a session is a cold start. Raise resumeWithin to {proposed}s or more, or raise allocation.cpu. Nothing acts on resumeWithin yet: Tenir does not time a resume against it."
-            ));
-        }
-        Some(_) => {}
-        None => {
-            if let Some(serve) = agent.completed.serve.as_mut() {
-                serve.resume_within = Duration::parse(&format!("{proposed}s")).ok();
+pub fn with_trial(agent: &mut AgentDraft, declared: &Workload, trialled: Trialled) {
+    if let Some(start_ms) = trialled.start_ms() {
+        let expected =
+            crate::agent_trial::expected_start(start_ms, &trialled.ran.cpu, &trialled.declared.cpu);
+        let start = crate::agent_trial::seconds(expected);
+        let declared_resume = declared
+            .serve
+            .as_ref()
+            .and_then(|s| s.resume_within.clone());
+        let proposed = crate::agent_trial::proposed_resume(expected);
+        match declared_resume {
+            Some(resume) if u128::from(resume.seconds()) * 1000 < u128::from(expected) => {
+                agent.warnings.push(format!(
+                    "Your resumeWithin of {resume} cannot hold: the trial's cold start comes to {start} at the agent's CPU limit, and every resume of a session is a cold start. Raise resumeWithin to {proposed}s or more, or raise allocation.cpu. Nothing acts on resumeWithin yet: Tenir does not time a resume against it."
+                ));
             }
-            agent.proposed.retain(|p| !p.starts_with("resumeWithin "));
+            Some(_) => {}
+            None => {
+                if let Some(serve) = agent.completed.serve.as_mut() {
+                    serve.resume_within = Duration::parse(&format!("{proposed}s")).ok();
+                }
+                agent.proposed.retain(|p| !p.starts_with("resumeWithin "));
+            }
         }
     }
-    agent.trial = Some(Trialled { start_ms });
+    agent.trial = Some(trialled);
 }
 
 /// How many sessions of `cpu` and `memory` fit in the team's allocation
@@ -968,7 +992,7 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
             a.cpu, a.memory, a.at_once, w.team
         );
     }
-    if let (Some(trial), Some(a)) = (&agent.trial, &w.allocation) {
+    if let Some(trial) = &agent.trial {
         let ready = serve
             .ready
             .as_ref()
@@ -976,9 +1000,11 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
         let _ = writeln!(
             out,
             "Trial run:       {}",
-            crate::agent_trial::measured_lines(trial.start_ms, &a.cpu, &a.memory, &ready)
+            crate::agent_trial::card_line(trial, &w.team, &ready)
         );
-        if let Some(resume) = &serve.resume_within {
+        if trial.start_ms().is_some()
+            && let Some(resume) = &serve.resume_within
+        {
             let _ = writeln!(
                 out,
                 "                 resumeWithin {resume} from that start; nothing acts on resumeWithin yet: Tenir does not time a resume against it"
@@ -1019,7 +1045,7 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
     } else {
         format!("your {} scenarios: none is run yet", card.scenarios.len())
     };
-    if agent.trial.is_some() {
+    if agent.trial.as_ref().and_then(Trialled::start_ms).is_some() {
         let _ = writeln!(
             out,
             "Still to prove:  {scenarios} · a resume of a suspended session{resume}: the trial timed a cold start, which every resume is, and no resume"

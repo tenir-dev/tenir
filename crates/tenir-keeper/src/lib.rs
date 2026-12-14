@@ -231,6 +231,10 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// ConfigMap has held its file, with the driver ready, for two of these
     /// ([`served::DRIVER_WAIT`]).
     pub driver_pass: std::time::Duration,
+    /// How long a declared agent's trial may go without its result read,
+    /// from when the keeper first sees its draft version placed: then it is
+    /// ended, and its card says so ([`agent_trial::TRIAL_READ_WITHIN`]).
+    pub trial_read_within: std::time::Duration,
     /// What the build under way said of the room, by its entry, while the
     /// cluster seemed to lack it: kept until that entry closes, or until
     /// neither the record nor an open change holds it
@@ -382,6 +386,7 @@ impl<H, S> Keeper<H, S> {
             router_since: Mutex::new(BTreeMap::new()),
             pull_waited: Mutex::new(BTreeMap::new()),
             driver_pass: served::DRIVER_PASS,
+            trial_read_within: agent_trial::TRIAL_READ_WITHIN,
             room_said: Mutex::new(None),
             serving: Mutex::new(served::Serving::default()),
             checker: NoChecks,
@@ -453,6 +458,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             router_since: self.router_since,
             pull_waited: self.pull_waited,
             driver_pass: self.driver_pass,
+            trial_read_within: self.trial_read_within,
             room_said: self.room_said,
             serving: self.serving,
             checker,
@@ -797,13 +803,9 @@ where
             if dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared {
                 continue;
             }
-            // A head whose trial refused the image is not tried again.
-            if self
-                .trying
-                .lock()
-                .ok()
-                .is_some_and(|t| t.refused(status.change.number, &status.head))
-            {
+            // A head whose trial refused the image is not tried again: the
+            // refusal on its pull request says so, after a restart too.
+            if trying::refused_on(&comments, charter, &status.head) {
                 continue;
             }
             // Nothing is drafted over what a person changed since the card.
@@ -889,9 +891,9 @@ where
                                 continue;
                             }
                             (trying::Step::Held(why), _) => Err(why),
-                            (trying::Step::Card(start), Ok(mut agent)) => {
-                                if let Some(start) = start {
-                                    draft::with_trial(&mut agent, &dir.workload, start);
+                            (trying::Step::Card(trialled), Ok(mut agent)) => {
+                                if let Some(trialled) = trialled {
+                                    draft::with_trial(&mut agent, &dir.workload, *trialled);
                                 } else if let Some(note) =
                                     trying::no_trial_note(main, &self.cluster, &workload)
                                 {
@@ -1111,7 +1113,15 @@ where
                 "workloads/{}/{}/workload.yaml",
                 workload.team, workload.name
             ),
-            draft::agent_file_from(&agent.completed, agent.trial.is_some()).into_bytes(),
+            draft::agent_file_from(
+                &agent.completed,
+                agent
+                    .trial
+                    .as_ref()
+                    .and_then(draft::Trialled::start_ms)
+                    .is_some(),
+            )
+            .into_bytes(),
         );
         // The declaration's own files over main as it is: main moves while
         // an agent is drafted, by its trial and the platform's build, and

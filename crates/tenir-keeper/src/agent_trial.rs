@@ -67,9 +67,10 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use tenir_record::Name;
 use tenir_record::agent::RESUME_LIMIT_SECONDS;
+use tenir_record::charter::Charter;
 use tenir_record::platform::PlacedAgent;
-use tenir_record::values::{Duration, Quantity, WorkloadRef};
-use tenir_record::workload::{Sessions, Workload};
+use tenir_record::values::{Duration, Host, Quantity, WorkloadRef};
+use tenir_record::workload::{Sessions, Workload, WorkloadAllocation, WorkloadReach};
 
 use crate::draft::{shown, shown_within};
 
@@ -86,6 +87,14 @@ pub const SESSION: &str = "tenir-trial";
 /// actor (C1), one wait of the router's 9 seconds, and room for the Job's
 /// own start.
 pub const START_WITHIN_SECONDS: u64 = 45;
+
+/// How long a trial's result may take to be read, from when the keeper
+/// first sees its draft version placed: the door's routes, two passes of
+/// the team's driver, the Job's own [`JOB_DEADLINE_SECONDS`]
+/// and the pull of Tenir's image fit in it many times over. A keeper that
+/// restarts counts again from its first sight, so a trial lasts at most
+/// twice this.
+pub const TRIAL_READ_WITHIN: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// How long a trial's Job may run in all: its requests, the end of its
 /// session, and the pull of Tenir's image.
@@ -186,13 +195,16 @@ fn crashed(said: &str) -> bool {
 /// What the trial found.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
-    /// The agent can be proposed: it started in `start_ms` at its CPU limit
-    /// and its ready path answered 200.
+    /// The agent can be proposed: it started in `start_ms` at the size the
+    /// trial ran at, and its ready path answered 200.
     Holds { start_ms: u64 },
     /// The agent is not proposed as it stands: why, with the measurement.
     Refused(String),
     /// The trial tells nothing of the image: why, for the owner or ops.
     Failed(String),
+    /// No worker of the pool had room for the trial's one session: why. The
+    /// image was not tried.
+    NoRoom(String),
 }
 
 /// The CPU limit, in millicores, at which a start measured at `start_ms`
@@ -251,10 +263,22 @@ fn said(answer: &Answer) -> String {
     }
 }
 
+/// The start a start measured at `ran_cpu` is expected to take at
+/// `declared_cpu`: its CPU-seconds over the declared CPU, rounded up to a
+/// millisecond. A start is the image's own work throttled by the limit.
+pub fn expected_start(start_ms: u64, ran_cpu: &Quantity, declared_cpu: &Quantity) -> u64 {
+    let declared = declared_cpu.millis().max(1);
+    let work = u128::from(start_ms) * ran_cpu.millis();
+    u64::try_from(work.div_ceil(declared)).unwrap_or(u64::MAX)
+}
+
 /// What the trial found, from what the Job saw. `ready` is the ready path,
-/// `cpu` the CPU limit the session ran under, and `exposed` the ports the
-/// image declares, which a refusal names.
-pub fn judge(seen: &Seen, ready: &str, cpu: &Quantity, exposed: &[String]) -> Verdict {
+/// `ran` the size the session ran at, the charter's draft allocation,
+/// `declared` the size the draft proposes, and `exposed` the ports the
+/// image declares, which a refusal names. Where the trial ran with less CPU
+/// or memory than declared, a crash or a start that never came tells
+/// nothing of the image at the declared size, and is no refusal.
+pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[String]) -> Verdict {
     if let Some(error) = &seen.error {
         return Verdict::Failed(format!(
             "The trial's Job could not ask the door: {}.",
@@ -265,6 +289,7 @@ pub fn judge(seen: &Seen, ready: &str, cpu: &Quantity, exposed: &[String]) -> Ve
         return Verdict::Failed("The trial's Job got no answer from the door.".into());
     };
     let ready = shown(ready);
+    let smaller = ran.cpu < declared.cpu || ran.memory < declared.memory;
     let started = seen
         .answers
         .iter()
@@ -272,8 +297,22 @@ pub fn judge(seen: &Seen, ready: &str, cpu: &Quantity, exposed: &[String]) -> Ve
     let Some(answer) = started else {
         let last = seen.answers.last().unwrap_or(first);
         if seen.answers.iter().all(|a| no_room(&a.said)) {
+            return Verdict::NoRoom(format!(
+                "no worker of the pool had room for its one session at the draft allocation of {} CPU and {} for {}: Agent Substrate answered {}",
+                ran.cpu,
+                ran.memory,
+                seconds(last.after_ms),
+                said(last)
+            ));
+        }
+        if smaller {
             return Verdict::Failed(format!(
-                "No worker of the pool had room for the trial's session for {}: Agent Substrate answered {}. Ops can give the worker pool more room, or end sessions that run.",
+                "The agent did not answer within {} at the draft allocation of {} CPU and {}, less than the {} CPU and {} you declared: after {} the router still answered {}. The trial tells nothing of its start at your size.",
+                seconds(START_WITHIN_SECONDS * 1000),
+                ran.cpu,
+                ran.memory,
+                declared.cpu,
+                declared.memory,
                 seconds(last.after_ms),
                 said(last)
             ));
@@ -288,12 +327,23 @@ pub fn judge(seen: &Seen, ready: &str, cpu: &Quantity, exposed: &[String]) -> Ve
     };
     if let Some(door) = &answer.door {
         return Verdict::Failed(format!(
-            "The door refused the trial's request ({}): {}. The trial tells nothing of the image; Tenir tries again.",
+            "The door refused the trial's request ({}): {}. The trial tells nothing of the image.",
             shown_within(door, 40),
             said(answer)
         ));
     }
     if crashed(&answer.said) {
+        if smaller {
+            return Verdict::Failed(format!(
+                "The agent's session crashed before it answered, {} after the first request, at the draft allocation of {} CPU and {}, less than the {} CPU and {} you declared: {}. An agent that needs more than that crashes there, so the trial tells nothing of the image at your size.",
+                seconds(answer.after_ms),
+                ran.cpu,
+                ran.memory,
+                declared.cpu,
+                declared.memory,
+                said(answer)
+            ));
+        }
         return Verdict::Refused(format!(
             "The agent's session crashed before it answered, {} after the first request: {}. Agent Substrate's wakeup probe, `GET` {ready} on port 80 with `PORT=80` set, got no answer within its 30 seconds: the agent does not listen on port 80, its ready path does not answer, or it takes longer than that to start.{}",
             seconds(answer.after_ms),
@@ -306,7 +356,7 @@ pub fn judge(seen: &Seen, ready: &str, cpu: &Quantity, exposed: &[String]) -> Ve
         // reads the same through the door and is told apart by its words.
         if driver_refused(&answer.said) {
             return Verdict::Failed(format!(
-                "The session driver refused the trial's session: {}. The trial tells nothing of the image; Tenir tries again.",
+                "The session driver refused the trial's session: {}. The trial tells nothing of the image.",
                 said(answer)
             ));
         }
@@ -318,13 +368,29 @@ pub fn judge(seen: &Seen, ready: &str, cpu: &Quantity, exposed: &[String]) -> Ve
         ));
     }
     let start = answer.after_ms;
-    if start > RESUME_LIMIT_SECONDS * 1000 {
-        let needed = cpu_for_limit(start, cpu);
+    let expected = expected_start(start, &ran.cpu, &declared.cpu);
+    if expected > RESUME_LIMIT_SECONDS * 1000 {
+        let needed = cpu_for_limit(start, &ran.cpu);
+        let took = if ran.cpu == declared.cpu {
+            format!(
+                "Its cold start took {} at its CPU limit of {}",
+                seconds(start),
+                ran.cpu
+            )
+        } else {
+            format!(
+                "Its cold start took {} at the draft allocation's {} CPU, the size a trial runs at before anyone approves it, and the trial expects about {} at the {} CPU you declared",
+                seconds(start),
+                ran.cpu,
+                seconds(expected),
+                declared.cpu
+            )
+        };
         return Verdict::Refused(format!(
-            "Its cold start took {} at its CPU limit of {cpu}, and an agent must answer within {RESUME_LIMIT_SECONDS} s of a cold start: Agent Substrate's router gives up on a resume at 9 s, and every resume of a session is a cold start. At {} CPU the trial expects it to start within {RESUME_LIMIT_SECONDS} s (its start's CPU-seconds, {} at {cpu}, over {RESUME_LIMIT_SECONDS} s, rounded up to a tenth of a CPU).",
-            seconds(start),
+            "{took}, and an agent must answer within {RESUME_LIMIT_SECONDS} s of a cold start: Agent Substrate's router gives up on a resume at 9 s, and every resume of a session is a cold start. At {} CPU the trial expects it to start within {RESUME_LIMIT_SECONDS} s (its start's CPU-seconds, {} at {}, over {RESUME_LIMIT_SECONDS} s, rounded up to a tenth of a CPU). This is one sample, and the worker may have pulled the image for it, which a later start does not do: Tenir cannot tell the pull apart from the start yet.",
             cpu_words(needed),
-            seconds(start)
+            seconds(start),
+            ran.cpu
         ));
     }
     Verdict::Holds { start_ms: start }
@@ -362,20 +428,55 @@ fn exposed_words(exposed: &[String]) -> String {
 /// What an owner does with a refused draft, said under the reason.
 pub const WHAT_NEXT: &str = "Change the image so that it listens on `$PORT`, which Agent Substrate sets to 80, answers 200 on its ready path once it can take requests, and starts within 8 seconds at its CPU limit; or raise `allocation.cpu` in the declaration. Then push the change to this pull request: Tenir stages the image again, runs it once more, and drafts it when it holds. Nothing of this trial is left on the platform.";
 
+/// The size a trial runs at: the charter's draft allocation, whatever the
+/// declaration asks, since no person approved it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Size {
+    pub cpu: Quantity,
+    pub memory: Quantity,
+}
+
+/// A trial's entry, with what the declaration names that the trial leaves
+/// out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tried {
+    pub entry: PlacedAgent,
+    /// The declared hosts outside what the charter lets the team reach: not
+    /// reachable in the trial.
+    pub outside: Vec<Host>,
+}
+
 /// The entry of a trial for the draft of `workload` on the declaration
-/// `number`: the draft's image, ready path, kept directories, limits and
-/// times, the hosts its owner named and no model, no caller, one session at
-/// most and one at once. `declared` is the owner's own file, whose reach
-/// alone the trial gets.
+/// `number`. No person approved it, so it runs small and closed: one session
+/// at most and one at once, at the charter's draft allocation whatever the
+/// declaration asks for CPU, memory or `atOnce`; no model credential; no
+/// caller, so nothing reaches it but the candidate route; of the hosts its
+/// owner named, only those the charter already lets the team reach; no
+/// repository and no other agent. It keeps the draft's image, ready path,
+/// kept directories and times. `declared` is the owner's own file, whose
+/// hosts alone the trial may get.
 pub fn entry(
     workload: &WorkloadRef,
     draft: &Workload,
     declared: &Workload,
     number: u64,
-) -> Result<PlacedAgent, String> {
+    charter: &Charter,
+) -> Result<Tried, String> {
+    let size = charter.draft_allocation().ok_or(
+        "the charter has no draft allocation, the size a trial that no person approved runs at",
+    )?;
+    let allowed = charter.reach.get(&workload.team);
+    let (hosts, outside): (Vec<Host>, Vec<Host>) = declared
+        .reach
+        .hosts
+        .iter()
+        .cloned()
+        .partition(|h| allowed.is_some_and(|r| r.hosts.contains(h)));
     let mut form = draft.clone();
-    form.reach = declared.reach.clone();
-    form.reach.model = None;
+    form.reach = WorkloadReach {
+        hosts,
+        ..WorkloadReach::default()
+    };
     if let Some(serve) = form.serve.as_mut() {
         serve.callers = Vec::new();
         serve.tenants_from = Vec::new();
@@ -386,9 +487,11 @@ pub fn entry(
             expire_after: expire,
         });
     }
-    if let Some(allocation) = form.allocation.as_mut() {
-        allocation.at_once = 1;
-    }
+    form.allocation = Some(WorkloadAllocation {
+        cpu: size.cpu.clone(),
+        memory: size.memory.clone(),
+        at_once: 1,
+    });
     // The gate takes a resume time of at most 8 s; the trial measures it.
     if let Some(serve) = form.serve.as_mut()
         && serve.resume_within.is_none()
@@ -397,7 +500,7 @@ pub fn entry(
     }
     let mut entry = PlacedAgent::of(workload, &form, None)?;
     entry.trial = Some(number);
-    Ok(entry)
+    Ok(Tried { entry, outside })
 }
 
 /// The path of the draft version's candidate route on the door, without
@@ -411,15 +514,79 @@ pub fn candidate_path(workload: &WorkloadRef, version: &Name) -> String {
     )
 }
 
-/// What the card says the trial measured, one line for each.
-pub fn measured_lines(start_ms: u64, cpu: &Quantity, memory: &Quantity, ready: &str) -> String {
-    let mut out = String::new();
-    let _ = write!(
-        out,
-        "one session of the draft version, through the door's candidate route, at {cpu} CPU and {memory}: cold start {} (measured: the first request, sent to answered) · {} answered 200 on port 80 with PORT=80 set (measured) · CPU time and peak memory: not measured, Agent Substrate reports none Tenir reads · hosts refused: not measured",
-        seconds(start_ms),
-        ready
+/// What a trial came to, as its card says it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// It ran and held: the cold start measured at the size it ran at.
+    Passed { start_ms: u64 },
+    /// It ran, or began to, and tells nothing of the image: why.
+    Failed(String),
+    /// It did not run: why, in plain words.
+    NotTried(String),
+}
+
+/// The words before every reason a trial was not run.
+pub const NOT_TRIED: &str = "not tried";
+
+/// What the card says of the trial, on its `Trial run:` line.
+pub fn card_line(trial: &crate::draft::Trialled, team: &Name, ready: &str) -> String {
+    let (ran, declared) = (&trial.ran, &trial.declared);
+    let at = format!(
+        "at the draft allocation of {} CPU and {}, the size a trial runs at before anyone approves it",
+        ran.cpu, ran.memory
     );
+    let mut out = match &trial.outcome {
+        Outcome::NotTried(why) => {
+            return format!(
+                "{NOT_TRIED}: {why}. Tenir tries an image before its card only where the trial needs nothing a person must approve: the platform for agents built, the team's objects on the cluster, the charter letting Tenir place the trial alone, and room for one session in the worker pool as it is"
+            );
+        }
+        Outcome::Failed(why) => format!(
+            "tried once, {at}, and it tells nothing of the image: {}",
+            why.trim_end_matches('.')
+        ),
+        Outcome::Passed { start_ms } => {
+            let mut out = format!(
+                "tried once, as one session of a draft version through the door's candidate route, {at} (you declared {} CPU and {}): cold start {}, one sample (measured: the first request, sent to answered) · {ready} answered 200 on port 80 with PORT=80 set (measured)",
+                declared.cpu,
+                declared.memory,
+                seconds(*start_ms)
+            );
+            let expected = expected_start(*start_ms, &ran.cpu, &declared.cpu);
+            if declared.cpu > ran.cpu {
+                let _ = write!(
+                    out,
+                    " · at your {} CPU the start should take less, about {}, by its CPU-seconds",
+                    declared.cpu,
+                    seconds(expected)
+                );
+            } else if declared.cpu < ran.cpu {
+                let _ = write!(
+                    out,
+                    " · at your {} CPU the start should take longer, about {}, by its CPU-seconds",
+                    declared.cpu,
+                    seconds(expected)
+                );
+            }
+            if declared.memory < ran.memory {
+                let _ = write!(
+                    out,
+                    " · it ran with {} of memory, more than your {}: whether it starts within {} is not shown",
+                    ran.memory, declared.memory, declared.memory
+                );
+            }
+            out.push_str(" · the worker may have pulled the image for this start, which a later start does not do: Tenir does not tell the two apart yet · CPU time and peak memory: not measured, Agent Substrate reports none Tenir reads · hosts refused: not measured");
+            out
+        }
+    };
+    if !trial.outside.is_empty() {
+        let hosts: Vec<String> = trial.outside.iter().map(|h| shown(h.as_str())).collect();
+        let _ = write!(
+            out,
+            " · {}: declared, but outside what the charter lets {team} reach, so not reachable in the trial",
+            crate::build::and_list(&hosts)
+        );
+    }
     out
 }
 
@@ -566,6 +733,14 @@ mod tests {
         Quantity::parse(text).unwrap()
     }
 
+    /// A size of `cpu` and 2Gi.
+    fn at(text: &str) -> Size {
+        Size {
+            cpu: cpu(text),
+            memory: cpu("2Gi"),
+        }
+    }
+
     #[test]
     fn the_cpu_for_eight_seconds_is_the_start_s_cpu_seconds_over_eight_rounded_up() {
         // C1's sample: 8.4 s at 250m is 2.1 CPU-seconds, 263m for 8 s.
@@ -599,7 +774,13 @@ mod tests {
             ended: Some(204),
             error: None,
         };
-        let verdict = judge(&seen, "/healthz", &cpu("250m"), &["80/tcp".into()]);
+        let verdict = judge(
+            &seen,
+            "/healthz",
+            &at("250m"),
+            &at("250m"),
+            &["80/tcp".into()],
+        );
         let Verdict::Refused(why) = verdict else {
             panic!("{verdict:?}")
         };
@@ -610,7 +791,7 @@ mod tests {
             ..seen
         };
         assert_eq!(
-            judge(&quick, "/healthz", &cpu("1"), &[]),
+            judge(&quick, "/healthz", &at("1"), &at("1"), &[]),
             Verdict::Holds { start_ms: 2_100 }
         );
     }
@@ -631,7 +812,8 @@ mod tests {
             ended: Some(204),
             error: None,
         };
-        let Verdict::Refused(why) = judge(&seen, "/healthz", &cpu("1"), &["8080/tcp".into()])
+        let Verdict::Refused(why) =
+            judge(&seen, "/healthz", &at("1"), &at("1"), &["8080/tcp".into()])
         else {
             panic!()
         };
@@ -646,7 +828,7 @@ mod tests {
             ended: Some(204),
             error: None,
         };
-        let Verdict::Refused(why) = judge(&seen, "/healthz", &cpu("1"), &[]) else {
+        let Verdict::Refused(why) = judge(&seen, "/healthz", &at("1"), &at("1"), &[]) else {
             panic!()
         };
         assert!(why.contains("answered 404"), "{why}");
@@ -664,7 +846,7 @@ mod tests {
             ..Seen::default()
         };
         assert!(matches!(
-            judge(&door, "/r", &cpu("1"), &[]),
+            judge(&door, "/r", &at("1"), &at("1"), &[]),
             Verdict::Failed(_)
         ));
         let driver = Seen {
@@ -676,11 +858,11 @@ mod tests {
             ..Seen::default()
         };
         assert!(matches!(
-            judge(&driver, "/r", &cpu("1"), &[]),
+            judge(&driver, "/r", &at("1"), &at("1"), &[]),
             Verdict::Failed(_)
         ));
         assert!(matches!(
-            judge(&Seen::default(), "/r", &cpu("1"), &[]),
+            judge(&Seen::default(), "/r", &at("1"), &at("1"), &[]),
             Verdict::Failed(_)
         ));
         let full = Seen {
@@ -688,9 +870,137 @@ mod tests {
             ..Seen::default()
         };
         assert!(matches!(
-            judge(&full, "/r", &cpu("1"), &[]),
-            Verdict::Failed(_)
+            judge(&full, "/r", &at("1"), &at("1"), &[]),
+            Verdict::NoRoom(_)
         ));
+    }
+
+    /// A trial runs at the draft allocation: a start measured there is
+    /// judged at the declared CPU by its CPU-seconds, and a crash or a start
+    /// that never came at less than the declared size tells nothing of the
+    /// image at that size.
+    #[test]
+    fn a_start_at_the_draft_allocation_is_judged_at_the_declared_cpu() {
+        let slow = Seen {
+            answers: vec![answer(200, 12_000, "ok")],
+            ended: Some(204),
+            error: None,
+        };
+        // 12 s at 1 CPU is 3 s at 4 CPU: it holds at the declared size.
+        assert_eq!(
+            judge(&slow, "/r", &at("1"), &at("4"), &[]),
+            Verdict::Holds { start_ms: 12_000 }
+        );
+        assert_eq!(expected_start(12_000, &cpu("1"), &cpu("4")), 3_000);
+        // 6 s at 1 CPU is 12 s at 500m: refused, with the measurement and
+        // what it comes to at the declared CPU.
+        let quick = Seen {
+            answers: vec![answer(200, 6_000, "ok")],
+            ..slow.clone()
+        };
+        let Verdict::Refused(why) = judge(&quick, "/r", &at("1"), &at("500m"), &[]) else {
+            panic!()
+        };
+        assert!(
+            why.contains("took 6.0 s at the draft allocation's 1 CPU"),
+            "{why}"
+        );
+        assert!(
+            why.contains("about 12.0 s at the 500m CPU you declared"),
+            "{why}"
+        );
+        assert!(why.contains("one sample"), "{why}");
+        let crash = Seen {
+            answers: vec![answer(503, 31_000, "this session has crashed")],
+            ..slow.clone()
+        };
+        let small = Size {
+            cpu: cpu("1"),
+            memory: cpu("1Gi"),
+        };
+        let Verdict::Failed(why) = judge(&crash, "/r", &small, &at("1"), &[]) else {
+            panic!()
+        };
+        assert!(
+            why.contains("tells nothing of the image at your size"),
+            "{why}"
+        );
+        assert!(matches!(
+            judge(&crash, "/r", &at("1"), &at("1"), &[]),
+            Verdict::Refused(_)
+        ));
+    }
+
+    fn trialled(outcome: Outcome, ran: &str, declared: &str) -> crate::draft::Trialled {
+        crate::draft::Trialled {
+            outcome,
+            ran: at(ran),
+            declared: at(declared),
+            outside: vec![Host::parse("api.example.com").unwrap()],
+        }
+    }
+
+    /// The card's words for each case: tried and passed, tried and failed,
+    /// and not tried.
+    #[test]
+    fn the_card_says_the_size_the_trial_ran_at_beside_the_declared_one() {
+        let team = Name::new("growth").unwrap();
+        let passed = card_line(
+            &trialled(Outcome::Passed { start_ms: 2_000 }, "1", "4"),
+            &team,
+            "/healthz",
+        );
+        assert!(passed.starts_with("tried once"), "{passed}");
+        assert!(
+            passed.contains("at the draft allocation of 1 CPU and 2Gi"),
+            "{passed}"
+        );
+        assert!(passed.contains("you declared 4 CPU and 2Gi"), "{passed}");
+        assert!(passed.contains("cold start 2.0 s, one sample"), "{passed}");
+        assert!(passed.contains("should take less, about 0.5 s"), "{passed}");
+        assert!(passed.contains("may have pulled the image"), "{passed}");
+        assert!(
+            passed.contains(
+                "`api.example.com`: declared, but outside what the charter lets growth reach"
+            ),
+            "{passed}"
+        );
+        let slower = card_line(
+            &trialled(Outcome::Passed { start_ms: 2_000 }, "1", "500m"),
+            &team,
+            "/healthz",
+        );
+        assert!(
+            slower.contains("should take longer, about 4.0 s"),
+            "{slower}"
+        );
+        let failed = card_line(
+            &trialled(Outcome::Failed("the door refused it".into()), "1", "1"),
+            &team,
+            "/healthz",
+        );
+        assert!(
+            failed.starts_with("tried once, at the draft allocation of 1 CPU and 2Gi"),
+            "{failed}"
+        );
+        assert!(
+            failed.contains("it tells nothing of the image: the door refused it"),
+            "{failed}"
+        );
+        let not = card_line(
+            &trialled(
+                Outcome::NotTried("growth has no agent placed yet".into()),
+                "1",
+                "1",
+            ),
+            &team,
+            "/healthz",
+        );
+        assert!(
+            not.starts_with("not tried: growth has no agent placed yet."),
+            "{not}"
+        );
+        assert!(not.contains("needs nothing a person must approve"), "{not}");
     }
 
     #[test]

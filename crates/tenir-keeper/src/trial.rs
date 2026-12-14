@@ -208,6 +208,17 @@ pub trait Trials: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async { Err("these trials run no agent's trial".to_owned()) })
     }
+    /// Whether the guard on the keeper's right to start a trial's Job in
+    /// `team`'s runs namespace is on the cluster: the policy that admits
+    /// from the keeper only the trial's own Job there, and its binding. The
+    /// keeper starts no trial without it, and the error says, in plain
+    /// words, what is missing.
+    fn agent_trial_guard<'a>(
+        &'a self,
+        _team: &'a tenir_record::Name,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Err("these trials start no agent's trial".to_owned()) })
+    }
     /// Deletes a declared agent's trial Jobs, with their pods.
     fn clean_agent_trial<'a>(
         &'a self,
