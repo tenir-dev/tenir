@@ -271,7 +271,13 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
     /// needs no lease, and keeps the last ones, so that a handover is not a
     /// restart for a file that cannot be read. It reports nothing.
     pub async fn tick(&self) -> Result<Tick, Error> {
+        // The term the read below begins in, when this replica acts: its
+        // files are what a new session and a move are held to in that term
+        // ([`Driver::served`]). Read before `acting`, so a term that began
+        // in between is newer than the one kept, and waits for the next pass.
+        let term = self.leadership().term();
         let acting = self.leadership().acting();
+        let read_in = acting.then_some(term);
         let began = Instant::now();
         let loaded = self.source.agents().await?;
         let mut refused = loaded.refused;
@@ -345,7 +351,8 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
             }
             // What moves and opens are held to, on every replica, before
             // this pass or any later one acts.
-            self.driver.served(next.values().map(|l| l.file.as_ref()));
+            self.driver
+                .served(next.values().map(|l| l.file.as_ref()), read_in);
             *files = next;
             self.note_named(began, naming.into_keys().collect());
         }
@@ -559,6 +566,12 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
     /// first look at the lease. `on_tick` hears every pass, and
     /// `on_lease_error` every renewal that failed.
     ///
+    /// **A pass runs as soon as a term begins**, without waiting for the
+    /// rest of `every`: until a pass whose read began in the present term
+    /// has served the files, the driver makes no new session and moves none
+    /// ([`Driver::served`]), so a change of leader holds those back for one
+    /// read of the agents' ConfigMaps.
+    ///
     /// **A stop is seen at once**, not only between passes: a
     /// pass in flight, a read that hangs included, is given up, which drops
     /// its calls. In this order: the replica stops acting, so readiness falls
@@ -593,6 +606,7 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                     biased;
                     () = &mut stop => {}
                     () = self.leadership().first_look() => loop {
+                        let term = self.leadership().term();
                         tokio::select! {
                             biased;
                             () = &mut stop => break,
@@ -602,6 +616,7 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                             biased;
                             () = &mut stop => break,
                             () = tokio::time::sleep(every) => {}
+                            () = self.leadership().term_after(term) => {}
                         }
                     },
                 }

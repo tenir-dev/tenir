@@ -734,6 +734,107 @@ async fn an_open_or_a_move_with_a_file_from_before_the_retire_mark_makes_nothing
     assert!(r.fake.actors(TEAM).is_empty() && r.fake.templates(TEAM).is_empty());
 }
 
+/// A replica that takes the lease makes nothing from files it read before
+/// its term. The leader reads the retire mark, finds nothing left, says the
+/// agent retired and hands the lease back; the standby, which read the file
+/// before the mark, leads at once. Its open of a new session with that file
+/// is refused as a passing condition, and makes neither a template nor a
+/// session, until a pass of its own term has read the files; then it is
+/// refused as a retiring agent's. A session that exists, of another agent,
+/// is found through the change of leader as before. Fails when a replica
+/// makes a session from files it read before its term.
+#[tokio::test]
+async fn a_replica_that_takes_the_lease_makes_nothing_from_files_read_before_its_term() {
+    let mut r = rig().await;
+    let written = add_events(&mut r.driver, Duration::from_millis(10));
+    let other = read(&agent_file("todos", &[("v1", &["/data"])], "v1", 10));
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    let term = r.driver.leadership().term();
+    // Both replicas read the file before the mark.
+    r.driver.served([&notes(), &other], Some(term));
+    standby.served([&notes(), &other], None);
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    r.driver.ensure_templates(&other).await.unwrap();
+    let kept = open(&r, &other, "kept").await;
+    // The leader reads the mark: nothing is left, and it says so.
+    r.driver.served([&retiring(), &other], Some(term));
+    assert!(pass(&r, &retiring()).await.retiring.unwrap().done);
+    assert_eq!(said(&r, &written, "Retired").await.len(), 1);
+    r.driver.leadership().give_back().await.unwrap();
+    standby.leadership().renew().await.unwrap();
+    assert!(standby.leadership().acting());
+
+    r.fake.forget_calls();
+    let c = caller("support/nightly-triage");
+    let late = standby
+        .open_session(&notes(), &session(&c, "late").ask())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(late, OpenError::Later(Error::FilesNotRead { .. })),
+        "{late:?}"
+    );
+    let found = standby
+        .open_session(&other, &session(&c, "kept").ask())
+        .await
+        .unwrap();
+    assert_eq!((found.actor.name(), found.created), (kept.as_str(), false));
+    assert!(
+        standby
+            .find_session(&other, &session(&c, "kept").ask())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // A pass of the standby's own term reads the mark.
+    standby.served([&retiring(), &other], Some(standby.leadership().term()));
+    let late = standby
+        .open_session(&notes(), &session(&c, "late").ask())
+        .await
+        .unwrap_err();
+    assert!(matches!(late, OpenError::Retiring { .. }), "{late:?}");
+    assert_eq!(r.fake.count("CreateActor"), 0);
+    assert_eq!(r.fake.count("CreateActorTemplate"), 0);
+    assert_eq!(
+        r.fake
+            .actors(TEAM)
+            .iter()
+            .map(|a| a.name().to_owned())
+            .collect::<Vec<_>>(),
+        [kept]
+    );
+    assert_eq!(r.fake.templates(TEAM), [template_of(&other, "v1")]);
+}
+
+/// A replica that takes the lease moves no session before a pass of its
+/// own term has read the files: the move is refused as a passing
+/// condition, and changes nothing; once such a pass has served the files,
+/// it moves. Fails when a move goes by files read before the term.
+#[tokio::test]
+async fn a_replica_that_takes_the_lease_moves_nothing_before_a_pass_of_its_term() {
+    let r = rig().await;
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    r.driver
+        .served([&notes()], Some(r.driver.leadership().term()));
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    let a = open(&r, &notes(), "a").await;
+    standby.served([&marked()], None);
+    r.driver.leadership().give_back().await.unwrap();
+    standby.leadership().renew().await.unwrap();
+    r.fake.forget_calls();
+    let early = standby.move_everyone(&marked(), &a).await;
+    assert!(
+        matches!(early, Err(Error::FilesNotRead { .. })),
+        "{early:?}"
+    );
+    assert_eq!(r.fake.count("UpdateActor"), 0);
+    assert_eq!(template(&r, &a), template_of(&notes(), "v1"));
+    standby.served([&marked()], Some(standby.leadership().term()));
+    let moved = standby.move_everyone(&marked(), &a).await.unwrap();
+    assert!(matches!(moved, Move::Moved { .. }), "{moved:?}");
+    assert_eq!(template(&r, &a), template_of(&notes(), "v2"));
+}
+
 /// A session that Agent Substrate keeps `DELETING` after a retiring
 /// pass's end is ended once and counted once: the next pass leaves it to
 /// go, and the agent is said retired with it counted once. Fails when the

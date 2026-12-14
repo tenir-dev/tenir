@@ -474,6 +474,50 @@ async fn the_loop_makes_the_templates_and_gives_the_lease_back_when_stopped() {
     );
 }
 
+/// A replica that takes the lease runs a pass at once, not at the end of
+/// the time between passes: until a pass of its term has read the files it
+/// makes no new session, so that pass comes within a look at the lease and
+/// a read. Fails when the loop waits out `every` after a change of leader.
+#[tokio::test]
+async fn a_pass_runs_as_soon_as_a_term_begins() {
+    let r = rig().await;
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    let b = service(standby, Fixed::of(&["notes"]));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let passes = Arc::new(Mutex::new(Vec::new()));
+    let seen = passes.clone();
+    let running = tokio::spawn(async move {
+        b.run(
+            Duration::from_secs(600),
+            async {
+                let _ = stopped.await;
+            },
+            move |tick| seen.lock().unwrap().push(tick.unwrap().leading),
+            |_| {},
+        )
+        .await;
+    });
+    let waited = |n: usize| {
+        let passes = passes.clone();
+        async move {
+            for _ in 0..1000 {
+                if passes.lock().unwrap().len() >= n {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        }
+    };
+    assert!(waited(1).await, "the first pass");
+    assert_eq!(*passes.lock().unwrap(), [false]);
+    r.driver.leadership().give_back().await.unwrap();
+    assert!(waited(2).await, "a pass once the standby leads");
+    assert_eq!(*passes.lock().unwrap(), [false, true]);
+    stop.send(()).unwrap();
+    running.await.unwrap();
+}
+
 #[tokio::test]
 async fn a_standby_keeps_the_last_file_for_a_handover() {
     let r = rig().await;
@@ -989,11 +1033,11 @@ fn serve(source: &Fixed, file: DriverFile) {
 }
 
 /// A replica that led, lost the lease while the agent's file dropped a
-/// version, and leads again holds a move to the file it read as a standby,
-/// not to the file of its earlier lead: a move with its old file, which
-/// marks the dropped version, makes that version's template nowhere again
-/// and points no session at it. Fails when the file a move is held to is
-/// written only where a leader makes sure of the templates.
+/// version, and leads again holds a move to no file of its earlier lead: a
+/// move with its old file, which marks the dropped version, waits for a
+/// pass of the new term and then moves nothing; it makes that version's
+/// template nowhere again and points no session at it. Fails when a move
+/// goes ahead before a pass of the term.
 #[tokio::test]
 async fn a_replica_that_leads_again_holds_a_move_to_the_file_it_read_as_a_standby() {
     use tenir_substrate::control::ActorExt;
@@ -1043,6 +1087,13 @@ async fn a_replica_that_leads_again_holds_a_move_to_the_file_it_read_as_a_standb
     b.leadership().give_back().await.unwrap();
     a.leadership().renew().await.unwrap();
 
+    fake.forget_calls();
+    let early = a.driver().move_everyone(&marked, &session_a).await;
+    assert!(
+        matches!(early, Err(Error::FilesNotRead { .. })),
+        "{early:?}"
+    );
+    assert!(a.tick().await.unwrap().leading);
     fake.forget_calls();
     assert_eq!(
         a.driver().move_everyone(&marked, &session_a).await.unwrap(),

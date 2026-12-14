@@ -741,14 +741,30 @@ pub struct Driver<L> {
     /// everyone", by session and the marked version's template: said once,
     /// and not tried again while the mark stays.
     unmovable: std::sync::Mutex<BTreeSet<(String, String)>>,
-    /// What each agent's file says, as a pass was served it last: a move
-    /// and the open of a new session are held to it.
-    files_held: std::sync::Mutex<BTreeMap<Name, HeldFile>>,
+    /// What each agent's file says, as a pass was served it last, and the
+    /// term that pass read it in: a move and the open of a new session are
+    /// held to it.
+    files_held: std::sync::Mutex<Served>,
     /// What this replica ended and deleted of each retiring agent, and
     /// whether it said the agent retired.
     retired: std::sync::Mutex<BTreeMap<Name, RetireCount>>,
     /// What the door's server hears about the sessions ([`SessionNews`]).
     news: tokio::sync::broadcast::Sender<SessionNews>,
+}
+
+/// The agents' files as a pass was served them last, and when that pass
+/// read them.
+#[derive(Debug, Default)]
+struct Served {
+    /// Whether a pass serves this driver its files ([`Driver::served`]).
+    /// A driver that no pass serves (the door's harness) holds a new session
+    /// and a move only to the file each is handed and to what
+    /// [`Driver::note_file`] kept.
+    by_passes: bool,
+    /// The term of the lease the read of these files began in, when this
+    /// replica acted as it began; `None` when it did not act.
+    read_in: Option<u64>,
+    files: BTreeMap<Name, HeldFile>,
 }
 
 /// What the driver keeps of an agent's file as a pass was served it last.
@@ -1033,7 +1049,7 @@ impl<L: Lease> Driver<L> {
             refused_templates: std::sync::Mutex::new(BTreeMap::new()),
             template_retry: TEMPLATE_RETRY_FIRST,
             unmovable: std::sync::Mutex::new(BTreeSet::new()),
-            files_held: std::sync::Mutex::new(BTreeMap::new()),
+            files_held: std::sync::Mutex::new(Served::default()),
             retired: std::sync::Mutex::new(BTreeMap::new()),
             news: tokio::sync::broadcast::channel(NEWS).0,
         }
@@ -1762,19 +1778,21 @@ impl<L: Lease> Driver<L> {
         agent: &DriverFile,
         admitted: &Admitted,
     ) -> Result<(ate::Actor, bool), OpenError> {
-        // The request's file may be older than the one the driver was
-        // served last: once that one retires the agent, no new session is
-        // made, so that nothing is left behind an agent said retired.
-        if agent.retire || self.retiring_now(&agent.agent) {
+        if agent.retire {
             return Err(OpenError::Retiring {
                 agent: agent.agent.as_str().to_owned(),
             });
         }
+        // The request's file may be older than the one the driver was
+        // served last, or than the present term.
+        self.may_make(&agent.agent)?;
         let term = self.leadership.term();
         let held = self.held(&agent.agent).await?;
         bounds(agent, admitted.kind, held)?;
         let template = self.ready(agent, &admitted.version).await?;
         self.leadership.require()?;
+        // Once more, after the calls above: the term may have changed.
+        self.may_make(&agent.agent)?;
         let counting = Counting::start(&self.counts, term, agent.agent.as_str(), admitted.kind);
         // A request let in before this create reached another session of
         // the same name: its 503 is no proof against this one.
@@ -2650,11 +2668,7 @@ impl<L: Lease> Driver<L> {
         // that file retires, and none to a version that file no longer
         // names, so that no session is pointed at a template the agent's
         // file does not hold, or that a retire has deleted.
-        if self.retiring_now(&agent.agent) {
-            return Err(Error::Retiring {
-                agent: agent.agent.as_str().to_owned(),
-            });
-        }
+        self.may_make(&agent.agent)?;
         if !self.file_holds(&agent.agent, &target.name) {
             return Err(Error::UnknownVersion {
                 agent: agent.agent.as_str().to_owned(),
@@ -2663,6 +2677,8 @@ impl<L: Lease> Driver<L> {
         }
         let target = self.ready(agent, version).await?;
         self.leadership.require()?;
+        // Once more, after the calls above: the term may have changed.
+        self.may_make(&agent.agent)?;
         Ok(self
             .control
             .point_actor_at(&self.atespace, actor, &target.name)
@@ -2673,6 +2689,7 @@ impl<L: Lease> Driver<L> {
     /// what a move with an older file is held to ([`Driver::file_holds`]).
     fn note_file(&self, agent: &DriverFile) {
         self.files_held()
+            .files
             .insert(agent.agent.clone(), HeldFile::of(agent));
     }
 
@@ -2680,30 +2697,73 @@ impl<L: Lease> Driver<L> {
     /// what moves and opens are held to from now on. A pass calls it where
     /// it takes the files, on every replica and before it acts, so that a
     /// replica that leads again holds no file of its earlier lead.
-    pub fn served<'a>(&self, files: impl IntoIterator<Item = &'a DriverFile>) {
-        *self.files_held() = files
+    /// `read_in` is the term of the lease the pass's read of the files
+    /// began in, when this replica acted as it began, and `None` when it did
+    /// not: from then on, a new session and a move wait for files read in
+    /// the present term ([`Driver::may_make`]).
+    pub fn served<'a>(
+        &self,
+        files: impl IntoIterator<Item = &'a DriverFile>,
+        read_in: Option<u64>,
+    ) {
+        let files = files
             .into_iter()
             .map(|f| (f.agent.clone(), HeldFile::of(f)))
             .collect();
+        *self.files_held() = Served {
+            by_passes: true,
+            read_in,
+            files,
+        };
     }
 
-    /// Whether the agent's file, as a pass was served it last, carries the
-    /// retire mark.
-    fn retiring_now(&self, agent: &Name) -> bool {
-        self.files_held().get(agent).is_some_and(|f| f.retire)
+    /// Whether this replica may make a new session of `agent`, or point a
+    /// session of it at a template, by the files a pass served it last; with
+    /// the agent's lock held.
+    ///
+    /// **Only from files read in the present term.** A replica that takes
+    /// the lease may hold files it read before, as a standby or in an
+    /// earlier term: the other replica may have read a retire mark since,
+    /// ended the agent's sessions, deleted its templates and said it
+    /// retired, and then handed the lease back. A session made from the
+    /// older file would be left behind an agent said retired, and nothing
+    /// would end it once its ConfigMap is gone. So until a pass whose read
+    /// began in the present term has served the files, a new session and a
+    /// move are refused as a passing condition, as when no replica leads,
+    /// and the caller tries again. A session that exists, and needs nothing
+    /// made, is not held back: the open finds it, and a request reaches it,
+    /// as before. The pass that ends this wait runs as soon as a term
+    /// begins ([`crate::service::Service::run`]), so it is held back for
+    /// the read of the agents' ConfigMaps, not for the time between passes.
+    ///
+    /// **Not for an agent those files retire.**
+    fn may_make(&self, agent: &Name) -> Result<(), Error> {
+        let held = self.files_held();
+        if held.by_passes {
+            let term = self.leadership.term();
+            if held.read_in != Some(term) {
+                return Err(Error::FilesNotRead { term });
+            }
+        }
+        if held.files.get(agent).is_some_and(|f| f.retire) {
+            return Err(Error::Retiring {
+                agent: agent.as_str().to_owned(),
+            });
+        }
+        Ok(())
     }
 
     /// Whether the agent's file, as a pass was served it last, holds the
     /// template `name`: true when no pass has been served a file of it yet,
     /// or when the file holds a template entry the driver cannot name.
     fn file_holds(&self, agent: &Name, name: &str) -> bool {
-        match self.files_held().get(agent).map(|f| &f.names) {
+        match self.files_held().files.get(agent).map(|f| &f.names) {
             Some(Some(names)) => names.contains(name),
             Some(None) | None => true,
         }
     }
 
-    fn files_held(&self) -> std::sync::MutexGuard<'_, BTreeMap<Name, HeldFile>> {
+    fn files_held(&self) -> std::sync::MutexGuard<'_, Served> {
         self.files_held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -2815,6 +2875,9 @@ impl<L: Lease> Driver<L> {
             // The agent's file, as the driver was served it last, no longer
             // names the marked version, or retires the agent: no move, and
             // nothing to try again.
+            // No pass of the present term has read the files yet: a later
+            // look tries again, as after a lease lost.
+            Err(e @ Error::FilesNotRead { .. }) => Err(e),
             Err(Error::UnknownVersion { .. } | Error::Retiring { .. }) => {
                 eprintln!(
                     "tenir session-driver: session {actor} stays on {from}: the agent's file no longer names version {to}, marked to move everyone in the file this move began with, or retires the agent"

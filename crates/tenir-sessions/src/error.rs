@@ -16,6 +16,13 @@ pub enum Error {
     /// This replica does not hold the lease, so it does not act.
     #[error("this session driver does not hold the lease{}", held_by(.holder))]
     NotLeader { holder: Option<String> },
+    /// This replica acts, and no pass whose read of the agents' files began
+    /// in its present term has served them yet: it makes no session and
+    /// moves none until one has.
+    #[error(
+        "this session driver acts from term {term}, and has not read the agents' files in that term yet"
+    )]
+    FilesNotRead { term: u64 },
     /// An agent's name leaves no room for what an actor's name adds to it.
     #[error(
         "{agent:?} is too long for a session driver's names: at most {max} characters, because every session's name adds -- and a hash to it"
