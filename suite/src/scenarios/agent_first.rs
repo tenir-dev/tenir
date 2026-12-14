@@ -1269,16 +1269,36 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     .await?;
     // The keeper's right in growth's runs namespace starts the trial's own
     // Job and nothing else, and that Job reaches no serving agent.
-    keeper_guard(cluster, trace, &keeper)?;
+    // From here each step is judged, and a step that fails does not stop
+    // the ones after it: the scenario fails at its end, naming each step
+    // that failed, so that one run shows all of them.
+    let mut failed = Vec::new();
+    let mut judged = |step: &str, outcome: anyhow::Result<()>| {
+        if let Err(e) = outcome {
+            trace.say(format!("FAILED, {step}: {e:#}"));
+            failed.push(format!("{step}: {e:#}"));
+        }
+    };
+    judged("the guard step", keeper_guard(cluster, trace, &keeper));
     // An image that cannot hold the promise is not proposed, and nothing of
     // its trial is left.
-    refused_early(cluster, trace, &keeper, &local, &notes).await?;
+    judged(
+        "the refusal of notes-8080",
+        refused_early(cluster, trace, &keeper, &local, &notes).await,
+    );
     // An image that holds it: the card says what its trial's Job measured,
     // and nothing of the trial is left once the card is posted.
-    tried_once(cluster, trace, &keeper, &local, &notes).await?;
+    judged(
+        "the trial of notes-twin",
+        tried_once(cluster, trace, &keeper, &local, &notes).await,
+    );
     // agent-sessions, which runs next on this platform, needs a short
     // expiry; agent-first's own sessions kept the fixture's long one.
-    short_expiry(cluster, trace, &keeper).await?;
+    judged(
+        "notes' short expiry",
+        short_expiry(cluster, trace, &keeper).await,
+    );
+    ensure!(failed.is_empty(), "{}", failed.join("; "));
     Ok(())
 }
 
@@ -1949,239 +1969,271 @@ where
     use tenir_packs::render::session_driver::{GuardRule, guard_words};
     let forged = forged_jobs();
     let team = tenir_record::Name::new(TEAM).map_err(|e| anyhow::anyhow!(e))?;
-    // Every forged Job is tried, and every outcome said, before the step
-    // fails: one run shows the whole guard.
-    let mut wrong = Vec::new();
-    for (what, rule, forge) in forged {
-        let words = guard_words(rule, &team);
-        let mut job = own.clone();
-        forge(&mut job);
-        ensure!(job.pointer(pod).is_some(), "the trial's Job has no pod");
-        ensure!(
-            job != own,
-            "the forged Job with {what} is the trial's own Job: the forgery changed nothing"
-        );
-        match create(&job, true) {
-            Ok(said) => {
-                trace.say(format!(
-                    "as the keeper, a Job with {what} is ADMITTED by the guard: {}",
-                    said.trim()
-                ));
-                wrong.push(format!("{what}: admitted"));
-            }
-            Err(e) => {
-                let e = e.to_string();
-                let said = e.lines().last().unwrap_or_default().to_owned();
-                if e.contains("tenir-keeper-trial-growth") && e.contains(&words) {
+    let forged_part = (|| -> anyhow::Result<()> {
+        // Every forged Job is tried, and every outcome said, before the step
+        // fails: one run shows the whole guard.
+        let mut wrong = Vec::new();
+        for (what, rule, forge) in forged {
+            let words = guard_words(rule, &team);
+            let mut job = own.clone();
+            forge(&mut job);
+            ensure!(job.pointer(pod).is_some(), "the trial's Job has no pod");
+            ensure!(
+                job != own,
+                "the forged Job with {what} is the trial's own Job: the forgery changed nothing"
+            );
+            match create(&job, true) {
+                Ok(said) => {
                     trace.say(format!(
+                        "as the keeper, a Job with {what} is ADMITTED by the guard: {}",
+                        said.trim()
+                    ));
+                    wrong.push(format!("{what}: admitted"));
+                }
+                Err(e) => {
+                    let e = e.to_string();
+                    let said = e.lines().last().unwrap_or_default().to_owned();
+                    if e.contains("tenir-keeper-trial-growth") && e.contains(&words) {
+                        trace.say(format!(
                         "as the keeper, a Job with {what} is refused by the guard's rule, as it should be: {said}"
                     ));
-                } else {
-                    trace.say(format!(
+                    } else {
+                        trace.say(format!(
                         "as the keeper, a Job with {what} is refused, but not by the rule {words:?}: {said}"
                     ));
-                    wrong.push(format!("{what}: refused, not by its rule: {said}"));
+                        wrong.push(format!("{what}: refused, not by its rule: {said}"));
+                    }
                 }
             }
         }
-    }
-    ensure!(
-        wrong.is_empty(),
-        "the guard did not refuse each forged Job by its own rule: {}",
-        wrong.join("; ")
-    );
-    // A task's run, the Job the keeper makes from a task's CronJob, is held
-    // to its own rule: admitted as Tenir renders it, refused with a label of
-    // Agent Substrate's or the session driver's.
-    let task = TASK_CRONJOB
-        .split("\n---\n")
-        .find(|d| d.contains("kind: CronJob"))
-        .context("the fixture's task has no CronJob")?;
-    let cronjob: k8s_openapi::api::batch::v1::CronJob =
-        serde_json::from_str(&cluster.kubectl_with(
-            &["create", "--dry-run=client", "-o", "json", "-f", "-"],
-            Some(task.as_bytes()),
-        )?)?;
-    let mut run = serde_json::to_value(
-        tenir_keeper::runs::job_from(&cronjob).map_err(|e| anyhow::anyhow!(e))?,
-    )?;
-    if let Some(metadata) = run["metadata"].as_object_mut() {
-        metadata.remove("generateName");
-        metadata.remove("ownerReferences");
-        metadata.insert("name".into(), Value::from("tenir-run-guard"));
-        metadata.insert("namespace".into(), Value::from(RUNS));
-    }
-    create(&run, true).context("the guard refused a task's run as Tenir makes it")?;
-    trace.say("as the keeper, a task's run as Tenir makes it from its CronJob is admitted in growth's runs namespace");
-    for (what, key, value) in [
-        (
-            "Agent Substrate's access label",
-            "ate.dev/api-access",
-            "true",
-        ),
-        (
-            "the session driver's label",
-            "app.kubernetes.io/name",
-            "session-driver",
-        ),
-    ] {
-        let mut labelled = run.clone();
-        if let Some(labels) = labelled
-            .pointer_mut("/spec/template/metadata/labels")
-            .and_then(Value::as_object_mut)
-        {
-            labels.insert(key.into(), Value::from(value));
-        }
-        let e = create(&labelled, true)
-            .err()
-            .with_context(|| format!("the guard admitted a task's run with {what}"))?
-            .to_string();
         ensure!(
-            e.contains(&guard_words(GuardRule::Run, &team)),
-            "a task's run with {what} was refused, but not by the run's rule: {e}"
+            wrong.is_empty(),
+            "the guard did not refuse each forged Job by its own rule: {}",
+            wrong.join("; ")
+        );
+        Ok(())
+    })();
+    let run_part = (|| -> anyhow::Result<()> {
+        // A task's run, the Job the keeper makes from a task's CronJob, is held
+        // to its own rule: admitted as Tenir renders it, refused with a label of
+        // Agent Substrate's or the session driver's.
+        let task = TASK_CRONJOB
+            .split("\n---\n")
+            .find(|d| d.contains("kind: CronJob"))
+            .context("the fixture's task has no CronJob")?;
+        let cronjob: k8s_openapi::api::batch::v1::CronJob =
+            serde_json::from_str(&cluster.kubectl_with(
+                &["create", "--dry-run=client", "-o", "json", "-f", "-"],
+                Some(task.as_bytes()),
+            )?)?;
+        let mut run = serde_json::to_value(
+            tenir_keeper::runs::job_from(&cronjob).map_err(|e| anyhow::anyhow!(e))?,
+        )?;
+        if let Some(metadata) = run["metadata"].as_object_mut() {
+            metadata.remove("generateName");
+            metadata.remove("ownerReferences");
+            metadata.insert("name".into(), Value::from("tenir-run-guard"));
+            metadata.insert("namespace".into(), Value::from(RUNS));
+        }
+        create(&run, true).context("the guard refused a task's run as Tenir makes it")?;
+        trace.say("as the keeper, a task's run as Tenir makes it from its CronJob is admitted in growth's runs namespace");
+        for (what, key, value) in [
+            (
+                "Agent Substrate's access label",
+                "ate.dev/api-access",
+                "true",
+            ),
+            (
+                "the session driver's label",
+                "app.kubernetes.io/name",
+                "session-driver",
+            ),
+        ] {
+            let mut labelled = run.clone();
+            if let Some(labels) = labelled
+                .pointer_mut("/spec/template/metadata/labels")
+                .and_then(Value::as_object_mut)
+            {
+                labels.insert(key.into(), Value::from(value));
+            }
+            let e = create(&labelled, true)
+                .err()
+                .with_context(|| format!("the guard admitted a task's run with {what}"))?
+                .to_string();
+            ensure!(
+                e.contains(&guard_words(GuardRule::Run, &team)),
+                "a task's run with {what} was refused, but not by the run's rule: {e}"
+            );
+            trace.say(format!(
+                "as the keeper, a task's run with {what} is refused by the guard"
+            ));
+        }
+        // In a team with no task, the run driver's account does not exist: a
+        // Job the guard admits as a task's run there starts no pod.
+        create(&run, false)
+            .context("the keeper could not create a task's run in growth's namespace")?;
+        let mut pods = String::new();
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_secs(5));
+            pods = cluster.kubectl(&[
+                "-n",
+                RUNS,
+                "get",
+                "pods",
+                "-l",
+                "job-name=tenir-run-guard",
+                "-o",
+                "name",
+            ])?;
+            if !pods.trim().is_empty() {
+                break;
+            }
+        }
+        let events = cluster
+            .kubectl(&[
+                "-n",
+                RUNS,
+                "get",
+                "events",
+                "--field-selector",
+                "involvedObject.name=tenir-run-guard",
+                "-o",
+                "custom-columns=REASON:.reason,MESSAGE:.message",
+                "--no-headers",
+            ])
+            .unwrap_or_default();
+        let _ = cluster.kubectl(&[
+            "-n",
+            RUNS,
+            "delete",
+            "job",
+            "tenir-run-guard",
+            "--wait=false",
+        ]);
+        ensure!(
+            pods.trim().is_empty(),
+            "a Job as the run driver's account in a team with no task started a pod: {pods}"
         );
         trace.say(format!(
-            "as the keeper, a task's run with {what} is refused by the guard"
-        ));
-    }
-    // In a team with no task, the run driver's account does not exist: a
-    // Job the guard admits as a task's run there starts no pod.
-    create(&run, false)
-        .context("the keeper could not create a task's run in growth's namespace")?;
-    let mut pods = String::new();
-    for _ in 0..6 {
-        std::thread::sleep(Duration::from_secs(5));
-        pods = cluster.kubectl(&[
-            "-n",
-            RUNS,
-            "get",
-            "pods",
-            "-l",
-            "job-name=tenir-run-guard",
-            "-o",
-            "name",
-        ])?;
-        if !pods.trim().is_empty() {
-            break;
-        }
-    }
-    let events = cluster
-        .kubectl(&[
-            "-n",
-            RUNS,
-            "get",
-            "events",
-            "--field-selector",
-            "involvedObject.name=tenir-run-guard",
-            "-o",
-            "custom-columns=REASON:.reason,MESSAGE:.message",
-            "--no-headers",
-        ])
-        .unwrap_or_default();
-    let _ = cluster.kubectl(&[
-        "-n",
-        RUNS,
-        "delete",
-        "job",
-        "tenir-run-guard",
-        "--wait=false",
-    ]);
-    ensure!(
-        pods.trim().is_empty(),
-        "a Job as the run driver's account in a team with no task started a pod: {pods}"
-    );
-    trace.say(format!(
         "a task's run in growth's namespace, which has no task, starts no pod in 30 s: its account is not there. Its events: {}",
         events.trim()
     ));
-    // The keeper deletes a trial's Job alone: another Job of the namespace,
-    // made here by the suite, is refused it.
-    cluster.kubectl_with(
-        &["-n", RUNS, "create", "-f", "-"],
-        Some(
-            serde_json::to_string(&serde_json::json!({
-                "apiVersion": "batch/v1", "kind": "Job",
-                "metadata": { "name": "tenir-not-a-trial", "namespace": RUNS },
-                "spec": { "suspend": true, "template": { "spec": {
-                    "restartPolicy": "Never",
-                    "containers": [{ "name": "c", "image": "registry.k8s.io/pause:3.10" }],
-                } } },
-            }))?
-            .as_bytes(),
-        ),
-    )?;
-    let deleted = cluster.kubectl(&[
-        "-n",
-        RUNS,
-        "delete",
-        "job",
-        "tenir-not-a-trial",
-        "--as",
-        KEEPER_USER,
-        "--dry-run=server",
-    ]);
-    let _ = cluster.kubectl(&[
-        "-n",
-        RUNS,
-        "delete",
-        "job",
-        "tenir-not-a-trial",
-        "--wait=false",
-    ]);
-    let e = deleted
-        .err()
-        .context("the guard let the keeper delete a Job that is not a trial's")?
-        .to_string();
-    ensure!(
-        e.contains(&guard_words(GuardRule::Delete, &team)),
-        "the keeper's delete of another Job was refused, but not by the guard's rule: {e}"
-    );
-    trace.say("as the keeper, the delete of a Job that is not a trial's is refused by the guard");
-    // The trial's own Job is admitted, and run against notes' candidate
-    // route: the driver refuses the trial account there.
-    create(&own, true).context("the guard refused the trial's own Job")?;
-    create(&own, false).context("the keeper could not start the trial's own Job")?;
-    let waited = cluster.kubectl(&[
-        "-n",
-        RUNS,
-        "wait",
-        "--for=condition=complete",
-        "job/tenir-trial-guard",
-        "--timeout=240s",
-    ]);
-    let log = cluster
-        .kubectl(&["-n", RUNS, "logs", "job/tenir-trial-guard"])
-        .unwrap_or_default();
-    let _ = cluster.kubectl(&[
-        "-n",
-        RUNS,
-        "delete",
-        "job",
-        "tenir-trial-guard",
-        "--cascade=foreground",
-        "--wait=false",
-    ]);
-    waited.context("the trial's own Job against notes did not complete")?;
-    trace.write("trial-guard/against-notes.log", &log);
-    let seen = tenir_keeper::agent_trial::read(&log).context("the trial's Job printed no line")?;
-    let first = seen
-        .answers
-        .first()
-        .context("the trial's Job got no answer")?;
-    ensure!(
-        first.status == 403
-            && first.said.contains(
-                &tenir_sessions::ask::Refusal::TrialAccount {
-                    agent: AGENT.to_owned(),
-                }
-                .to_string(),
+        Ok(())
+    })();
+    let delete_part = (|| -> anyhow::Result<()> {
+        // The keeper deletes a trial's Job alone: another Job of the namespace,
+        // made here by the suite, is refused it.
+        cluster.kubectl_with(
+            &["-n", RUNS, "create", "-f", "-"],
+            Some(
+                serde_json::to_string(&serde_json::json!({
+                    "apiVersion": "batch/v1", "kind": "Job",
+                    "metadata": { "name": "tenir-not-a-trial", "namespace": RUNS },
+                    "spec": { "suspend": true, "template": { "spec": {
+                        "restartPolicy": "Never",
+                        "containers": [{ "name": "c", "image": "registry.k8s.io/pause:3.10" }],
+                    } } },
+                }))?
+                .as_bytes(),
             ),
-        "the trial account reached notes, a serving agent, on its candidate route: {seen:?}"
-    );
-    trace.say(format!(
+        )?;
+        let deleted = cluster.kubectl(&[
+            "-n",
+            RUNS,
+            "delete",
+            "job",
+            "tenir-not-a-trial",
+            "--as",
+            KEEPER_USER,
+            "--dry-run=server",
+        ]);
+        let _ = cluster.kubectl(&[
+            "-n",
+            RUNS,
+            "delete",
+            "job",
+            "tenir-not-a-trial",
+            "--wait=false",
+        ]);
+        let e = deleted
+            .err()
+            .context("the guard let the keeper delete a Job that is not a trial's")?
+            .to_string();
+        ensure!(
+            e.contains(&guard_words(GuardRule::Delete, &team)),
+            "the keeper's delete of another Job was refused, but not by the guard's rule: {e}"
+        );
+        trace.say(
+            "as the keeper, the delete of a Job that is not a trial's is refused by the guard",
+        );
+        Ok(())
+    })();
+    let own_part = (|| -> anyhow::Result<()> {
+        // The trial's own Job is admitted, and run against notes' candidate
+        // route: the driver refuses the trial account there.
+        create(&own, true).context("the guard refused the trial's own Job")?;
+        create(&own, false).context("the keeper could not start the trial's own Job")?;
+        let waited = cluster.kubectl(&[
+            "-n",
+            RUNS,
+            "wait",
+            "--for=condition=complete",
+            "job/tenir-trial-guard",
+            "--timeout=240s",
+        ]);
+        let log = cluster
+            .kubectl(&["-n", RUNS, "logs", "job/tenir-trial-guard"])
+            .unwrap_or_default();
+        let _ = cluster.kubectl(&[
+            "-n",
+            RUNS,
+            "delete",
+            "job",
+            "tenir-trial-guard",
+            "--cascade=foreground",
+            "--wait=false",
+        ]);
+        waited.context("the trial's own Job against notes did not complete")?;
+        trace.write("trial-guard/against-notes.log", &log);
+        let seen =
+            tenir_keeper::agent_trial::read(&log).context("the trial's Job printed no line")?;
+        let first = seen
+            .answers
+            .first()
+            .context("the trial's Job got no answer")?;
+        ensure!(
+            first.status == 403
+                && first.said.contains(
+                    &tenir_sessions::ask::Refusal::TrialAccount {
+                        agent: AGENT.to_owned(),
+                    }
+                    .to_string(),
+                ),
+            "the trial account reached notes, a serving agent, on its candidate route: {seen:?}"
+        );
+        trace.say(format!(
         "the trial's own Job is admitted from the keeper, and as the trial account notes' candidate route answers {}: {}",
         first.status, first.said.trim()
     ));
+        Ok(())
+    })();
+    // Every part is tried and said; the step fails at its end, naming each
+    // part that failed, so that one run shows the whole guard.
+    let failed: Vec<String> = [
+        ("the forged Jobs", forged_part),
+        ("a task's run", run_part),
+        ("the delete of a Job that is not a trial's", delete_part),
+        ("the trial's own Job", own_part),
+    ]
+    .into_iter()
+    .filter_map(|(part, outcome)| {
+        outcome.err().map(|e| {
+            trace.say(format!("FAILED in the guard step, {part}: {e:#}"));
+            format!("{part}: {e:#}")
+        })
+    })
+    .collect();
+    ensure!(failed.is_empty(), "the guard step: {}", failed.join("; "));
     Ok(())
 }
 
