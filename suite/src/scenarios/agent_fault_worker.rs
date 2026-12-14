@@ -69,8 +69,9 @@
 //! 5. A dead process, put back to its last save. Caller-a ends `fault-1`,
 //!    writes a note in session `fault-2`, waits until the driver's idle
 //!    suspend has saved it (`suspendAfter`), and writes a second note. The
-//!    agent answers two requests in a row with a 503 of its own (the notes
-//!    image agent-first builds has the path [`ANSWER_503_PATH`]): the
+//!    agent answers two requests in a row with a 503 of its own, in the
+//!    router's very 95 bytes (the notes image agent-first builds has the
+//!    path [`ANSWER_503_PATH`]): the
 //!    driver reverts nothing, its lines call both the agent's own, and the
 //!    session reads `RUNNING`. Then caller-a asks the process to end
 //!    ([`EXIT_PATH`], which ends it at once inside its sandbox, with no
@@ -153,6 +154,11 @@ const CRASH_NOTE: &str = "a note saved before its sandbox is killed";
 /// The note caller-a writes in `fault-4` after its last save: lost with the
 /// revert.
 const CRASH_NOTE_LOST: &str = "a note written after the save, lost when its sandbox is killed";
+
+/// The length of the words Agent Substrate's router writes when an actor's
+/// process closes the connection without an answer, which the suite's
+/// build of the notes sample answers its own 503 with.
+const ROUTER_WORDS_BYTES: usize = 95;
 
 /// How long after the first request that read the router's 503 for a
 /// crashed session the driver must have reverted it: its read of the
@@ -991,7 +997,9 @@ async fn dead_process(
     )];
     let said = format!("the door answered 503 for session {actor},");
 
-    // The agent's own 503, twice in a row: no revert.
+    // The agent's own 503, twice in a row, with the router's very words:
+    // no revert.
+    let mut own_bytes = Vec::new();
     for n in 1..=2 {
         let (own, _) = patiently(
             calls,
@@ -1014,6 +1022,7 @@ async fn dead_process(
             own.seconds,
             own.body.len()
         ));
+        own_bytes.push(own.body.len());
         tokio::time::sleep(Duration::from_millis(1500)).await;
     }
     // Past the door's batch of lines and the driver's wait for late ones.
@@ -1028,7 +1037,8 @@ async fn dead_process(
     block.push(format!(
         "after the agent's own 503 twice: Agent Substrate reads {state:?}; the driver's reverts of it: {early:?}"
     ));
-    let own_judged = early.is_empty()
+    let own_judged = own_bytes.iter().all(|b| *b == ROUTER_WORDS_BYTES)
+        && early.is_empty()
         && matches!(state, Some((ate::ActorState::Running, _)))
         && own_lines.len() >= 2
         && own_lines
@@ -1147,7 +1157,7 @@ async fn dead_process(
     super::sessions::notice("agent-fault-worker, a dead process", &block.join(" / "));
     ensure!(
         own_judged,
-        "the agent's own 503 twice in a row: the driver reverted the session, or it does not read running, or the driver's lines do not call both the agent's own (see dead-process.txt)"
+        "the agent's own 503 twice in a row: its body is not the router's {ROUTER_WORDS_BYTES} bytes ({own_bytes:?}), or the driver reverted the session, or it does not read running, or the driver's lines do not call both the agent's own (see dead-process.txt)"
     );
     ensure!(
         second.status == 503 && super::sessions::retry_after(&second.headers).is_none(),
