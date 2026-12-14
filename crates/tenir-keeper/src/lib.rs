@@ -2772,6 +2772,11 @@ where
                     .continue_change(&record, &head, &platform, component)
                     .await;
             }
+            // While ops decide about a failed step, the keeper keeps looking
+            // at the session drivers, so that a driver mended meanwhile has
+            // led for its minute when ops answer `retry`, as the decision
+            // asks. A platform with no placed agent is asked nothing.
+            let _ = self.drivers_seen(&platform).await;
             if let Some(stale) = self.catching_up() {
                 return Ok(self.waiting(stale).await);
             }
