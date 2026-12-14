@@ -232,7 +232,6 @@ async fn next_said(
         &Closed::default(),
         &pending,
         &mut said,
-        &BTreeMap::new(),
     )
     .await
     .unwrap();
@@ -913,7 +912,6 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
         &Closed::default(),
         &pending,
         &mut said,
-        &BTreeMap::new(),
     )
     .await
     .unwrap();
@@ -1038,7 +1036,6 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
         &Closed::default(),
         &pending,
         &mut said,
-        &BTreeMap::new(),
     )
     .await
     .unwrap();
@@ -4525,108 +4522,6 @@ async fn a_closed_try_change_is_said_on_the_card_as_not_tried() {
     assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
-/// What is placed is what a card of its declaration tried, also after a
-/// merge by hand: the keeper finds the pull request merged as the commit
-/// that brought the agent's file, from whatever branch. Where it is a
-/// declaration, one Tenir picked up, and no card of Tenir's on it names the
-/// file's image, the first placement waits and says what to do: a card
-/// that named another image, or no card at all. With the card's image it is
-/// placed; and a file written by hand in a pull request Tenir never picked
-/// up is the gate's to judge, and placed.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_first_placement_holds_an_image_that_no_card_of_its_declaration_named() {
-    let record = placed(&["growth/notes"]);
-    let path = "workloads/growth/release-helper/workload.yaml";
-    let accepted = String::from_utf8(record.files[path].clone()).unwrap();
-    let other = accepted.replace("4be1a3c5", "5be1a3c5");
-    // The branch, whether Tenir picked it up, the card's file if any, and
-    // what the placement's status says when it waits.
-    type Case = (&'static str, bool, Option<String>, Option<&'static str>);
-    let cases: [Case; 5] = [
-        (
-            "declare/growth/release-helper",
-            true,
-            Some(other.clone()),
-            Some("is not the one Tenir's card on #"),
-        ),
-        (
-            "alice/helper-by-hand",
-            true,
-            Some(other.clone()),
-            Some("is not the one Tenir's card on #"),
-        ),
-        (
-            "declare/growth/release-helper",
-            true,
-            None,
-            Some("merged with no card of Tenir's naming its image"),
-        ),
-        (
-            "declare/growth/release-helper",
-            true,
-            Some(accepted.clone()),
-            None,
-        ),
-        ("alice/written-by-hand", false, None, None),
-    ];
-    for (branch, picked, card, waits) in cases {
-        let door = Door::default();
-        let dir = TempDir::new().unwrap();
-        let keeper = door_keeper(&dir, &record, &door);
-        let mut declared = declared_in("growth", "release-helper", "");
-        declared.branch = branch.into();
-        // Merged with a file that differs from main's only in a comment, so
-        // that its merge brings the file.
-        declared.files = [(
-            path.to_owned(),
-            Some(format!("{accepted}# accepted\n").into_bytes()),
-        )]
-        .into();
-        let change = keeper.host.open_change_as(declared, "alice").unwrap();
-        if picked {
-            keeper
-                .host
-                .comment(
-                    &change,
-                    &format!("Tenir is drafting.\n\n{}", tenir_keeper::declare::DRAFTING),
-                )
-                .await
-                .unwrap();
-        }
-        if let Some(card) = &card {
-            let draft = tenir_githost::drafted::Draft {
-                on: keeper.host.change(&change).await.unwrap().head,
-                files: [(path.to_owned(), card.clone().into_bytes())].into(),
-            };
-            keeper
-                .host
-                .comment(
-                    &change,
-                    &format!("The card.\n\n{}", draft.section().unwrap()),
-                )
-                .await
-                .unwrap();
-        }
-        keeper.host.approve(&change, "bob").unwrap();
-        keeper.host.merge(&change).await.unwrap();
-        let statuses = ticks_for(&keeper, &door, 3).await;
-        let opened = opened_as(&statuses, "Place growth/release-helper on lab");
-        let why = keeper
-            .agents_said()
-            .get(&workload("growth/release-helper"))
-            .cloned()
-            .unwrap_or_default();
-        match waits {
-            Some(words) => {
-                assert!(opened.is_none(), "{branch}: {statuses:#?}");
-                assert!(why.contains(words), "{branch}: {why}");
-                assert!(why.contains(&format!("#{}", change.number)), "{why}");
-            }
-            None => assert!(opened.is_some(), "{branch}: {statuses:#?} {why}"),
-        }
-    }
-}
-
 /// A Try change that never merges has a bound: past it, Tenir closes the
 /// change and the card says the image was not tried, and why.
 #[tokio::test(flavor = "multi_thread")]
@@ -4736,152 +4631,5 @@ async fn a_job_whose_pod_never_started_says_not_tried() {
     assert!(
         card.contains("not tried: the trial's Job did not start its container within 0 minutes"),
         "{card}"
-    );
-}
-
-/// A declaration of release-helper merged with `card` posted on it, as
-/// Tenir's card, and Tenir's picking-up mark; `refused` adds a refusal of
-/// its image. Its file differs from main's in a comment alone, so its merge
-/// brings the file.
-async fn merged_declaration(
-    keeper: &DoorKeeper,
-    card: Option<&str>,
-    refused: bool,
-) -> tenir_githost::ChangeRef {
-    let path = "workloads/growth/release-helper/workload.yaml";
-    let accepted = String::from_utf8(main_now(keeper).files[path].clone()).unwrap();
-    let mut declared = declared_in("growth", "release-helper", "");
-    declared.files = [(
-        path.to_owned(),
-        Some(format!("{accepted}# accepted\n").into_bytes()),
-    )]
-    .into();
-    let change = keeper.host.open_change_as(declared, "alice").unwrap();
-    keeper
-        .host
-        .comment(
-            &change,
-            &format!("Tenir is drafting.\n\n{}", tenir_keeper::declare::DRAFTING),
-        )
-        .await
-        .unwrap();
-    if refused {
-        keeper
-            .host
-            .comment(
-                &change,
-                "Tenir does not propose it.\n\n<!-- tenir:declaration refused abc 000000 -->",
-            )
-            .await
-            .unwrap();
-    }
-    if let Some(card) = card {
-        post_card(keeper, &change, card).await;
-    }
-    keeper.host.approve(&change, "bob").unwrap();
-    keeper.host.merge(&change).await.unwrap();
-    change
-}
-
-/// Posts Tenir's card on `change`, drafting release-helper's file as `card`.
-async fn post_card(keeper: &DoorKeeper, change: &tenir_githost::ChangeRef, card: &str) {
-    let path = "workloads/growth/release-helper/workload.yaml";
-    let draft = tenir_githost::drafted::Draft {
-        on: keeper.host.change(change).await.unwrap().head,
-        files: [(path.to_owned(), card.as_bytes().to_vec())].into(),
-    };
-    keeper
-        .host
-        .comment(
-            change,
-            &format!("The card.\n\n{}", draft.section().unwrap()),
-        )
-        .await
-        .unwrap();
-}
-
-fn helper_why(keeper: &DoorKeeper) -> String {
-    keeper
-        .agents_said()
-        .get(&workload("growth/release-helper"))
-        .cloned()
-        .unwrap_or_default()
-}
-
-/// A check that cannot read holds and never places: with the declaration's
-/// comments unreadable, the first placement waits and says what could not
-/// be read; the next pass, with the read working, places by the card.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_first_placement_whose_check_cannot_read_waits_and_is_read_again() {
-    let record = placed(&["growth/notes"]);
-    let accepted =
-        String::from_utf8(record.files["workloads/growth/release-helper/workload.yaml"].clone())
-            .unwrap();
-    let door = Door::default();
-    let dir = TempDir::new().unwrap();
-    let keeper = door_keeper(&dir, &record, &door);
-    let change = merged_declaration(&keeper, Some(&accepted), false).await;
-    keeper.host.fail_comment_reads(&change, true);
-    let statuses = ticks_for(&keeper, &door, 3).await;
-    assert!(
-        opened_as(&statuses, "Place growth/release-helper on lab").is_none(),
-        "{statuses:#?}"
-    );
-    let why = helper_why(&keeper);
-    assert!(
-        why.contains(&format!(
-            "Tenir could not read the comments of #{}",
-            change.number
-        )) && why.contains("it tries again at its next pass"),
-        "{why}"
-    );
-    keeper.host.fail_comment_reads(&change, false);
-    let statuses = ticks_for(&keeper, &door, 3).await;
-    assert!(
-        opened_as(&statuses, "Place growth/release-helper on lab").is_some(),
-        "{statuses:#?} {}",
-        helper_why(&keeper)
-    );
-}
-
-/// A hold has a way out: a declaration merged with no card naming its
-/// image waits, and a card that lands later lifts the hold at the next read;
-/// one whose image its trial refused says to declare another image or take
-/// the file away.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_held_first_placement_is_lifted_by_a_later_card_and_says_what_to_do() {
-    let record = placed(&["growth/notes"]);
-    let accepted =
-        String::from_utf8(record.files["workloads/growth/release-helper/workload.yaml"].clone())
-            .unwrap();
-    let door = Door::default();
-    let dir = TempDir::new().unwrap();
-    let mut keeper = door_keeper(&dir, &record, &door);
-    keeper.placement_read_again = std::time::Duration::ZERO;
-    let change = merged_declaration(&keeper, None, false).await;
-    let statuses = ticks_for(&keeper, &door, 3).await;
-    assert!(opened_as(&statuses, "Place growth/release-helper on lab").is_none());
-    let why = helper_why(&keeper);
-    assert!(
-        why.contains("merged with no card of Tenir's naming its image")
-            && why.contains("Declare the image again, so that Tenir posts a card that names it"),
-        "{why}"
-    );
-    post_card(&keeper, &change, &accepted).await;
-    let statuses = ticks_for(&keeper, &door, 3).await;
-    assert!(
-        opened_as(&statuses, "Place growth/release-helper on lab").is_some(),
-        "{statuses:#?} {}",
-        helper_why(&keeper)
-    );
-    // Refused: another image, or the file away.
-    let dir = TempDir::new().unwrap();
-    let keeper = door_keeper(&dir, &record, &door);
-    merged_declaration(&keeper, None, true).await;
-    ticks_for(&keeper, &door, 3).await;
-    let why = helper_why(&keeper);
-    assert!(
-        why.contains("its trial refused the image. Declare another image, or take the file away"),
-        "{why}"
     );
 }

@@ -229,26 +229,6 @@ pub trait GitHost {
         let _ = revision;
         async { Ok(None) }
     }
-    /// Every merged pull request into the main branch that holds
-    /// `revision`, a commit of the main branch: the one merged as it, by a
-    /// merge commit or a squash, and one whose commits a rebase put on main.
-    /// By default, the pull request [`Self::brought`] names.
-    fn merged_changes(
-        &self,
-        revision: &Revision,
-    ) -> impl Future<Output = Result<Vec<u64>, Error>> + Send
-    where
-        Self: Sync,
-    {
-        async move {
-            Ok(self
-                .brought(revision)
-                .await?
-                .and_then(|b| b.change)
-                .into_iter()
-                .collect())
-        }
-    }
 }
 
 /// Whether `path` lies under the record path `under`: a file itself, or

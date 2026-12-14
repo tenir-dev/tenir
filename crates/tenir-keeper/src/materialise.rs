@@ -392,7 +392,6 @@ pub async fn materialise<H: GitHost + Sync>(
     closed: &crate::branch::Closed,
     pending: &BTreeMap<String, String>,
     said: &mut BTreeMap<WorkloadRef, String>,
-    held: &BTreeMap<WorkloadRef, String>,
 ) -> Result<Option<Status>, Error> {
     let accepted: Vec<(&WorkloadRef, &Workload)> = record
         .workloads
@@ -505,19 +504,6 @@ pub async fn materialise<H: GitHost + Sync>(
                 failed.get_or_insert(Status::Materialising {
                     workload: workload.to_string(),
                     why,
-                });
-                continue;
-            }
-            // What is placed is what a card of its declaration tried: the
-            // keeper holds a first placement whose image no card named
-            // (`Keeper::first_placement_holds`).
-            if again.is_none()
-                && let Some(why) = held.get(*workload)
-            {
-                said.insert((*workload).clone(), why.clone());
-                failed.get_or_insert(Status::Materialising {
-                    workload: workload.to_string(),
-                    why: why.clone(),
                 });
                 continue;
             }

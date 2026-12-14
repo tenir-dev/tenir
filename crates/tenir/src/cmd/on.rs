@@ -37,7 +37,7 @@ pub struct On {
 }
 
 enum Host {
-    Local(Box<LocalHost>),
+    Local(LocalHost),
     GitHub(GitHub),
 }
 
@@ -58,7 +58,7 @@ impl On {
             let host = super::declare::local_host(root, login.as_str())?;
             return Ok(Session {
                 login,
-                host: Host::Local(Box::new(host)),
+                host: Host::Local(host),
                 runtime,
             });
         }
