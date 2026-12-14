@@ -387,14 +387,12 @@ where
             // ask the door, ran out of time, or its result was not read in
             // time, or a measurement that tells nothing) gets no mark: the
             // next card of the declaration tries again.
-            let run = matches!(outcome, Outcome::Passed { .. }).then(|| {
-                draft::TrialRun {
-                    hash: carry.clone(),
-                    at: jiff::Timestamp::now()
-                        .strftime("%Y-%m-%dT%H:%M:%SZ")
-                        .to_string(),
-                    carried: false,
-                }
+            let run = matches!(outcome, Outcome::Passed { .. }).then(|| draft::TrialRun {
+                hash: carry.clone(),
+                at: jiff::Timestamp::now()
+                    .strftime("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string(),
+                carried: false,
             });
             Ok(Step::Card(Some(Box::new(Trialled {
                 outcome,
