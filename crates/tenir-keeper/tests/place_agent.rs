@@ -4166,3 +4166,33 @@ async fn an_unread_trial_is_ended_in_time_a_closed_declaration_ends_its_trial_an
         "{statuses:#?}"
     );
 }
+
+/// While a trial runs, the status views say its draft version is on trial
+/// for its declaration, and never show it as a retired workload.
+#[test]
+fn the_status_views_say_a_draft_version_on_trial_and_never_a_retired_workload() {
+    let mut record = all_placed();
+    let notes = workload("growth/notes");
+    let mut entry = PlacedAgent::of(
+        &workload("growth/helper"),
+        &record.workloads[&notes].workload,
+        None,
+    )
+    .unwrap();
+    entry.trial = Some(7);
+    let platform = record.platforms.get_mut(&lab()).unwrap();
+    platform.agents.push(entry);
+    platform.agents.sort_by(|a, b| a.workload.cmp(&b.workload));
+    let views = tenir_keeper::state::workload_views(&record, &lab(), &[], &[]);
+    let helper = views
+        .iter()
+        .find(|v| v.workload == "growth/helper")
+        .expect("a view of the draft version");
+    assert_eq!(
+        helper.state,
+        tenir_keeper::state::WorkloadState::Proposed,
+        "{helper:#?}"
+    );
+    assert!(helper.because.contains("on trial for #7"), "{helper:#?}");
+    assert_eq!(helper.change, Some(7));
+}
