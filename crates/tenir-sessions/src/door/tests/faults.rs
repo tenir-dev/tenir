@@ -448,18 +448,28 @@ async fn a_session_on_a_draining_worker_is_suspended_once_its_request_ends_and_r
 /// The worker of a session reserved to make room starts to drain while
 /// the new session's actor is opened: the drain suspends the session at
 /// once, as any other on that worker, one suspend in one slot, and the new
-/// session takes the place it frees with no other suspend. Fails when the
-/// reservation reads as a suspend under way, which the drain skips.
+/// session takes the place it frees with no other suspend. The worker runs
+/// the reserved session and [`DRAIN_AT_ONCE`] less one others, so the
+/// drain's slots are full with the reserved session in one of them: a
+/// second suspend of it, for the room, would run beside the drain's and go
+/// past the slots. Fails when the reservation reads as a suspend under
+/// way, which the drain skips, or when the session is suspended twice.
 #[tokio::test]
 async fn a_drain_suspends_a_reserved_session_during_the_open_in_one_slot() {
     let r = two_workers(quick(|f| {
         f.settings.suspend_after = every("1h");
-        f.settings.at_once = 1;
+        f.settings.at_once = u32::try_from(DRAIN_AT_ONCE).unwrap();
     }))
     .await;
-    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
-    r.door.logged(&line(&id, 200));
-    assert_eq!(worker_of(&r, &one).as_deref(), Some("w1"));
+    let mut sessions = Vec::new();
+    for n in 0..DRAIN_AT_ONCE {
+        let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), &format!("s{n}")).await;
+        r.door.logged(&line(&id, 200));
+        assert_eq!(worker_of(&r, &actor).as_deref(), Some("w1"));
+        sessions.push(actor);
+    }
+    // The quietest: its answer ended first.
+    let one = sessions[0].clone();
     r.fake.delay("CreateActor", Duration::from_secs(2));
     let door = r.door.clone();
     let for_new = tokio::spawn(async move {
@@ -471,6 +481,7 @@ async fn a_drain_suspends_a_reserved_session_during_the_open_in_one_slot() {
             == 1)
         .await
     );
+    r.fake.delay("SuspendActor", Duration::from_millis(300));
     r.fake.drain_worker("w1");
     r.door.sweep().await;
     assert!(
@@ -480,10 +491,23 @@ async fn a_drain_suspends_a_reserved_session_during_the_open_in_one_slot() {
         "the drain did not suspend the reserved session during the open"
     );
     assert_eq!(r.fake.in_server("CreateActor"), 1, "the open still runs");
+    let all = || {
+        sessions
+            .iter()
+            .all(|s| state(&r, s) == ActorState::Suspended)
+    };
+    assert!(
+        until(Duration::from_secs(2), all).await,
+        "every session suspended"
+    );
     let for_new = for_new.await.unwrap();
     assert!(matches!(for_new, Decision::Allowed { .. }), "{for_new:?}");
-    assert_eq!(r.fake.count("SuspendActor"), 1);
-    assert_eq!(r.fake.most_at_once("SuspendActor"), 1);
+    assert_eq!(
+        r.fake.count("SuspendActor"),
+        DRAIN_AT_ONCE,
+        "one suspend each"
+    );
+    assert_eq!(r.fake.most_at_once("SuspendActor"), DRAIN_AT_ONCE);
 }
 
 /// A session whose request outlasts the wait after its
