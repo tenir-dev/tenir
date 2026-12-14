@@ -2742,6 +2742,14 @@ impl<L: Lease> Driver<L> {
         };
     }
 
+    /// Whether a pass whose read of the agents' files began in the present
+    /// term has served them: until one has, this replica makes no new
+    /// session and moves none ([`crate::service::Service::run`] tries such a
+    /// pass again after [`crate::service::PASS_RETRY`]).
+    pub fn files_of_term(&self) -> bool {
+        self.files_held().read_in == Some(self.leadership.term())
+    }
+
     /// Whether this replica may make a new session of `agent`, or point a
     /// session of it at a template, by the files a pass served it last; with
     /// the agent's lock held.
@@ -2758,8 +2766,11 @@ impl<L: Lease> Driver<L> {
     /// and the caller tries again. A session that exists, and needs nothing
     /// made, is not held back: the open finds it, and a request reaches it,
     /// as before. The pass that ends this wait runs as soon as a term
-    /// begins ([`crate::service::Service::run`]), so it is held back for
-    /// the read of the agents' ConfigMaps, not for the time between passes.
+    /// begins, and while its read fails it is tried again every
+    /// [`crate::service::PASS_RETRY`] ([`crate::service::Service::run`]):
+    /// the wait lasts until a read of the agents' ConfigMaps in the present
+    /// term succeeds, and a caller of a new session is answered 503 with
+    /// `Retry-After` meanwhile.
     ///
     /// **Not for an agent those files retire.**
     ///

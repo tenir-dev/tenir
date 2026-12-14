@@ -1163,3 +1163,179 @@ async fn a_pass_carries_the_retire_mark_before_its_own_calls() {
         fake.actors("growth")
     );
 }
+
+/// Agents given as [`Fixed`] gives them, whose next read, once
+/// [`Gated::hold_next`] is called, waits until it is let go.
+struct Gated {
+    fixed: Fixed,
+    hold: std::sync::atomic::AtomicBool,
+    open: tokio::sync::Notify,
+}
+
+impl Gated {
+    fn of(agents: &[&str]) -> Self {
+        Self {
+            fixed: Fixed::of(agents),
+            hold: std::sync::atomic::AtomicBool::new(false),
+            open: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn hold_next(&self) {
+        self.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl AgentSource for Gated {
+    async fn agents(&self) -> Result<Loaded, Error> {
+        if self.hold.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.open.notified().await;
+        }
+        self.fixed.agents().await
+    }
+}
+
+/// Whether each pass led, or the error of one that failed, in order.
+type Passes = Arc<Mutex<Vec<Result<bool, String>>>>;
+
+/// Runs `service`'s loop, with `every` between passes, and keeps its
+/// [`Passes`]; with the sender that stops it, and its task.
+fn run_kept<S: AgentSource + Send + Sync + 'static>(
+    service: Arc<Service<S, MemoryLease>>,
+    every: Duration,
+) -> (
+    Passes,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let passes = Arc::new(Mutex::new(Vec::new()));
+    let seen = passes.clone();
+    let running = tokio::spawn(async move {
+        service
+            .run(
+                every,
+                async {
+                    let _ = stopped.await;
+                },
+                move |tick| {
+                    seen.lock()
+                        .unwrap()
+                        .push(tick.map(|t| t.leading).map_err(|e| e.to_string()))
+                },
+                |_| {},
+            )
+            .await;
+    });
+    (passes, stop, running)
+}
+
+/// Waits until `passes` holds a pass that `done` takes, for at most
+/// `within`, and says whether it came.
+async fn came(
+    passes: &Mutex<Vec<Result<bool, String>>>,
+    within: Duration,
+    done: impl Fn(&Result<bool, String>) -> bool,
+) -> bool {
+    let until = Instant::now() + within;
+    while Instant::now() < until {
+        if passes.lock().unwrap().iter().any(&done) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+/// A new leader whose first read of the ConfigMaps fails tries it again
+/// after [`PASS_RETRY`], not after the time between passes: meanwhile a
+/// new session is answered "try again later" and a session that exists is
+/// found; once a read succeeds, new sessions open. Fails when a failed
+/// first read of a term waits for the next pass.
+#[tokio::test]
+async fn a_failed_first_read_of_a_term_is_tried_again_after_a_short_pause() {
+    use tenir_substrate::control::ActorExt;
+
+    let r = rig().await;
+    let notes = file("notes", &[("v1", &["/data"])], "v1", 10);
+    let c = tenir_record::agent::Caller::parse("support/nightly-triage").unwrap();
+    // A session that exists, made by the leader.
+    let a = service(r.driver, Fixed::of(&["notes"]));
+    assert!(a.tick().await.unwrap().leading);
+    let kept = a
+        .driver()
+        .open_session(&notes, &session(&c, "kept").ask())
+        .await
+        .unwrap()
+        .actor
+        .name()
+        .to_owned();
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    let b = Arc::new(service(standby, Fixed::of(&["notes"])));
+    let (passes, stop, running) = run_kept(b.clone(), Duration::from_secs(600));
+    assert!(came(&passes, Duration::from_secs(5), |p| *p == Ok(false)).await);
+    // B's first read as the leader fails.
+    b.source.fail_next();
+    a.leadership().give_back().await.unwrap();
+    assert!(came(&passes, Duration::from_secs(5), Result::is_err).await);
+    let failed_at = Instant::now();
+    let early = b
+        .driver()
+        .open_session(&notes, &session(&c, "new").ask())
+        .await;
+    if !b.driver().files_of_term() {
+        assert!(
+            matches!(
+                &early,
+                Err(crate::ask::OpenError::Later(Error::FilesNotRead { .. }))
+            ),
+            "{early:?}"
+        );
+    }
+    let found = b
+        .driver()
+        .open_session(&notes, &session(&c, "kept").ask())
+        .await
+        .unwrap();
+    assert_eq!((found.actor.name(), found.created), (kept.as_str(), false));
+    assert!(
+        came(&passes, PASS_RETRY * 3, |p| *p == Ok(true)).await,
+        "{:?}",
+        passes.lock().unwrap()
+    );
+    assert!(failed_at.elapsed() < PASS_RETRY * 3);
+    let opened = b
+        .driver()
+        .open_session(&notes, &session(&c, "later").ask())
+        .await
+        .unwrap();
+    assert!(opened.created);
+    stop.send(()).unwrap();
+    running.await.unwrap();
+}
+
+/// A pass under way when a term begins, whose read began before it, does
+/// not hold the term's own pass back: it is given up, and the term's pass
+/// runs at once. Fails when the loop waits for the pass under way.
+#[tokio::test]
+async fn a_pass_under_way_when_a_term_begins_gives_way_to_the_term_s_pass() {
+    let r = rig().await;
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    let source = Gated::of(&["notes"]);
+    // B's first read, as a standby, hangs.
+    source.hold_next();
+    let b = Arc::new(Service::new(Arc::new(standby), source));
+    let (passes, stop, running) = run_kept(b.clone(), Duration::from_secs(600));
+    while b.source.hold.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    r.driver.leadership().give_back().await.unwrap();
+    assert!(
+        came(&passes, Duration::from_secs(5), |p| *p == Ok(true)).await,
+        "{:?}",
+        passes.lock().unwrap()
+    );
+    assert!(b.driver().files_of_term());
+    stop.send(()).unwrap();
+    running.await.unwrap();
+}

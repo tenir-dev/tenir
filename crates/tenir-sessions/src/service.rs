@@ -89,6 +89,13 @@ use crate::driver::{Driver, Made, Reach, TemplateOutcome, VersionsPass, is_templ
 use crate::events::Reason;
 use crate::leader::{Leadership, Lease};
 
+/// How long the loop waits before it tries a pass again while the files
+/// it holds were not read in the present term (the first pass of a term
+/// failed, or was given up): the `Retry-After` the door answers a new
+/// session with meanwhile ([`crate::door::RETRY_AFTER_SECONDS`]), not the
+/// time between passes.
+pub const PASS_RETRY: Duration = Duration::from_secs(crate::door::RETRY_AFTER_SECONDS);
+
 /// What one pass found and did.
 #[derive(Debug, Default)]
 pub struct Tick {
@@ -567,10 +574,14 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
     /// `on_lease_error` every renewal that failed.
     ///
     /// **A pass runs as soon as a term begins**, without waiting for the
-    /// rest of `every`: until a pass whose read began in the present term
-    /// has served the files, the driver makes no new session and moves none
-    /// ([`Driver::served`]), so a change of leader holds those back for one
-    /// read of the agents' ConfigMaps.
+    /// rest of `every`, and a pass under way then, whose read began before
+    /// the term, is given up for it. Until a pass whose read began in the
+    /// present term has served the files, the driver makes no new session
+    /// and moves none ([`Driver::served`]); while such a pass fails (the
+    /// ConfigMaps cannot be read), it is tried again every [`PASS_RETRY`],
+    /// not every `every`. So a change of leader holds new sessions and moves
+    /// back until a read in the new term succeeds: one read when the API
+    /// server answers. Sessions that exist answer throughout.
     ///
     /// **A stop is seen at once**, not only between passes: a
     /// pass in flight, a read that hangs included, is given up, which drops
@@ -611,11 +622,19 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                             biased;
                             () = &mut stop => break,
                             tick = self.tick() => on_tick(tick),
+                            // A pass under way read nothing of a term that
+                            // begins now: the term's own pass begins at once.
+                            () = self.leadership().term_after(term) => continue,
                         }
+                        let wait = if self.leadership().acting() && !self.driver.files_of_term() {
+                            PASS_RETRY
+                        } else {
+                            every
+                        };
                         tokio::select! {
                             biased;
                             () = &mut stop => break,
-                            () = tokio::time::sleep(every) => {}
+                            () = tokio::time::sleep(wait) => {}
                             () = self.leadership().term_after(term) => {}
                         }
                     },
