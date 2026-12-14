@@ -66,36 +66,40 @@
 //!    not a drain under a leader that has not settled. It adds about a
 //!    minute and a half.
 //!
-//! 5. A dead process, recorded and judged by nothing. Caller-a ends
-//!    `fault-1`, writes a note in session `fault-2`, asks the agent for a
-//!    503 of its own, then asks its process to end: the notes image
-//!    agent-first builds has the path [`ANSWER_503_PATH`], which the agent
-//!    answers 503 itself, and the path [`EXIT_PATH`], which ends the
-//!    process at once inside its sandbox, with no answer (the image's
-//!    `EXIT_PATH` build argument; the sample built without it has no such
-//!    path, nor the other). The scenario records what the caller reads, what
-//!    the session driver's log says the door's access-log line carried for
-//!    the agent's own 503 and for each 503 after the exit
-//!    (status, response flags, Envoy's details, the body's length, the
-//!    router's `x-envoy-upstream-service-time`, when the router's first
-//!    byte came), what the caller reads on its next request, and what Agent
-//!    Substrate reads of the session over 30 s (`RUNNING` or `CRASHED`);
-//!    then caller-a ends the session. All of it goes into the traces
-//!    (`dead-process.txt`) and into the job's log, as one block. A refusal
-//!    of the door or the driver ("try later", 503 with `Retry-After`) never
-//!    reached the process, so the exit request is asked again, up to five
-//!    times. It fails only when it cannot observe: no session to end, no
-//!    answer from the door, a refusal of the exit request each time (said
-//!    as `NOT OBSERVED`), no line of the driver's for a 503, a path
-//!    missing from the image. The driver writes a line for a 503 alone, so
-//!    an agent's 200 is not recorded. An end of `fault-2` that fails is said in the
-//!    block and then fails the scenario: it is the suite's only end of a
-//!    session whose process died. A later change reads these facts to tell a dead process from
-//!    the door's own reply and from an agent's answer.
+//! 5. A dead process, put back to its last save. Caller-a ends `fault-1`,
+//!    writes a note in session `fault-2`, waits until the driver's idle
+//!    suspend has saved it (`suspendAfter`), and writes a second note. The
+//!    agent answers two requests in a row with a 503 of its own (the notes
+//!    image agent-first builds has the path [`ANSWER_503_PATH`]): the
+//!    driver reverts nothing, its lines call both the agent's own, and the
+//!    session reads `RUNNING`. Then caller-a asks the process to end
+//!    ([`EXIT_PATH`], which ends it at once inside its sandbox, with no
+//!    answer): that request and the next, two seconds later, read the
+//!    router's own 503. The driver reverts the session for a dead process,
+//!    and for that alone; Agent Substrate reads it `RUNNING` until then; the
+//!    `Reverted` Event says the process answered nothing to two requests in
+//!    a row; and the next request reads the first note and not the second,
+//!    with `Tenir-Session-Restored`. Each 503's line of the driver's (what
+//!    the door's access log carried: flags, Envoy's details, the body's
+//!    length, the router's `x-envoy-upstream-service-time`) and Agent
+//!    Substrate's reads with their times go into `dead-process.txt` and the
+//!    job's log. Caller-a ends the session.
+//! 6. A crash, for real. Caller-a writes a note in `fault-4`, waits for the
+//!    idle suspend's save, writes a second note, and the session's sandbox
+//!    is killed: on the kind node of its worker pod, `kill -9` of that
+//!    pod's `runsc` processes. When the node cannot be reached so, or no
+//!    such process is found, the worker pod is deleted with no grace period
+//!    instead, a pod killed without warning, and the block says which and
+//!    why. Agent Substrate reads the session `CRASHED`; the driver reverts
+//!    it for the crash, once; its `Reverted` Event carries Agent Substrate's
+//!    crash message; the next request reads the first note and not the
+//!    second, with `Tenir-Session-Restored`. All of it goes into `crash.txt`
+//!    and the job's log. Caller-a ends the session.
 //!
 //! It prints the times: from the deletion to `SUSPENDED`, to the answer,
 //! and how long the old pod had left. It adds about four minutes to the
-//! job (the wait for the leader to settle and step 4's included), up to
+//! job (the wait for the leader to settle and step 4's included), and
+//! about two minutes more for the saves of steps 5 and 6, up to
 //! `expireAfter` more when agent-sessions left every place taken.
 
 use std::time::{Duration, Instant};
@@ -132,8 +136,19 @@ const NOTE: &str = "a note kept across the end of its worker";
 /// worker after a drain under a new leader.
 const NEW_LEADER_NOTE: &str = "a note kept across a drain under a new leader";
 
-/// The note caller-a writes in `fault-2` before its process ends.
-const DEAD_NOTE: &str = "a note before its process ends";
+/// The note caller-a writes in `fault-2` before its last save.
+const DEAD_NOTE: &str = "a note saved before its process ends";
+
+/// The note caller-a writes in `fault-2` after its last save: lost with the
+/// revert.
+const DEAD_NOTE_LOST: &str = "a note written after the save, lost when its process ends";
+
+/// The note caller-a writes in `fault-4` before its last save.
+const CRASH_NOTE: &str = "a note saved before its sandbox is killed";
+
+/// The note caller-a writes in `fault-4` after its last save: lost with the
+/// revert.
+const CRASH_NOTE_LOST: &str = "a note written after the save, lost when its sandbox is killed";
 
 /// How long after the worker pod's deletion the session must read
 /// `SUSPENDED`.
@@ -385,8 +400,11 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     )
     .await?;
 
-    // 5. A dead process, recorded.
-    dead_process(cluster, trace, &api, &mut calls, &a, &base).await?;
+    // 5. A dead process, put back to its last save.
+    dead_process(cluster, trace, &api, &mut calls, &a, &base, suspend_after).await?;
+
+    // 6. A crash, for real.
+    crash(cluster, trace, &api, &mut calls, &a, &base, suspend_after).await?;
     trace.say(format!(
         "agent-fault-worker took {:.0} s",
         began.elapsed().as_secs_f64()
@@ -802,8 +820,132 @@ async fn lines_said(cluster: &Cluster, said: &str, seen: &[String]) -> anyhow::R
     }
 }
 
-/// Step 5: what a dead process gives on this Agent Substrate, recorded.
-/// Fails only when it cannot observe.
+/// The session `name`'s actor: the newest running session of notes.
+async fn newest_running(cluster: &Cluster, api: &Api, name: &str) -> anyhow::Result<String> {
+    let control = api.control(cluster).await?;
+    Ok(control
+        .list_actors(TEAM)
+        .await?
+        .into_iter()
+        .filter(|x| x.name().starts_with(&format!("{AGENT}--")))
+        .filter(|x| x.state() == ate::ActorState::Running)
+        .max_by_key(|x| {
+            x.metadata
+                .as_ref()
+                .and_then(|m| m.create_time.as_ref())
+                .map_or(0, |t| t.seconds)
+        })
+        .with_context(|| format!("no running session of notes after the note in {name}"))?
+        .name()
+        .to_owned())
+}
+
+/// Caller-a writes `note` in session `name`: 201, or the step fails.
+fn write_note(
+    calls: &mut Calls<'_>,
+    a: &Caller<'_>,
+    base: &str,
+    name: &str,
+    note: &str,
+) -> anyhow::Result<()> {
+    let (wrote, _) = patiently(
+        calls,
+        name,
+        &format!("caller-a writes a note in session {name}"),
+        a,
+        "POST",
+        &format!("{base}/notes"),
+        Some(note),
+    )?;
+    ensure!(
+        wrote.status == 201,
+        "caller-a's note in {name} got {} {}",
+        wrote.status,
+        wrote.body
+    );
+    Ok(())
+}
+
+/// Waits until Agent Substrate reads `actor` suspended by the driver's idle
+/// suspend, which saves it synchronously, since notes keeps its notes in a
+/// kept directory: its last durable save. `suspendAfter` and 45 s at most.
+async fn saved_by_idle(
+    cluster: &Cluster,
+    trace: &Trace,
+    api: &Api,
+    actor: &str,
+    suspend_after: Duration,
+) -> anyhow::Result<()> {
+    let waited = Instant::now();
+    loop {
+        let now = session(cluster, api, actor).await?;
+        if matches!(now, Some((ate::ActorState::Suspended, _))) {
+            trace.say(format!(
+                "SAVED: {actor} read SUSPENDED {:.1} s after the note, by the driver's idle suspend (suspendAfter {} s): its last durable save",
+                waited.elapsed().as_secs_f64(),
+                suspend_after.as_secs()
+            ));
+            return Ok(());
+        }
+        ensure!(
+            waited.elapsed() < suspend_after + Duration::from_secs(45),
+            "{actor} was not suspended within suspendAfter and 45 s of its note: {now:?}"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// The value of the header `name` in `headers`, if one is there.
+fn header<'h>(headers: &'h str, name: &str) -> Option<&'h str> {
+    headers.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then_some(value.trim())
+    })
+}
+
+/// The message of the agent's last `Reverted` Event, once it names `actor`,
+/// within 15 s: the driver keeps one series for each agent and reason.
+async fn reverted_event(cluster: &Cluster, actor: &str) -> anyhow::Result<Option<String>> {
+    let waited = Instant::now();
+    loop {
+        let events: serde_json::Value =
+            serde_json::from_str(&cluster.kubectl(&["-n", RUNS, "get", "events", "-o", "json"])?)?;
+        let found = events["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|e| e["reason"] == "Reverted")
+            .filter_map(|e| e["message"].as_str())
+            .find(|m| m.contains(actor))
+            .map(str::to_owned);
+        if found.is_some() || waited.elapsed() >= Duration::from_secs(15) {
+            return Ok(found);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// The lines of the driver's log that say it reverted `actor`, and why.
+fn reverts_of(log: &str, actor: &str) -> Vec<String> {
+    let said = format!("reverted session {actor} for ");
+    log.lines()
+        .filter(|l| l.contains(&said))
+        .map(|l| l.trim().to_owned())
+        .collect()
+}
+
+/// Step 5: a dead process, put back to its last save. Caller-a writes a
+/// note in `fault-2`, the driver's idle suspend saves it, caller-a writes a
+/// second note; the agent answers two requests in a row with a 503 of its
+/// own, which reverts nothing; then the process exits, the next request
+/// also reads the router's 503, and the driver reverts the session, for that
+/// reason and no other, while Agent Substrate reads it `RUNNING` until the
+/// revert; the next request reads the first note and not the second, with
+/// `Tenir-Session-Restored`. What the door's log carried for each 503, as the
+/// driver's log says it, is kept: it is the evidence.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn dead_process(
     cluster: &Cluster,
     trace: &Trace,
@@ -811,6 +953,7 @@ async fn dead_process(
     calls: &mut Calls<'_>,
     a: &Caller<'_>,
     base: &str,
+    suspend_after: Duration,
 ) -> anyhow::Result<()> {
     // Its place: fault-1 is ended first.
     let (ended, _) = patiently(
@@ -824,90 +967,64 @@ async fn dead_process(
     )?;
     ensure!(
         matches!(ended.status, 204 | 404),
-        "cannot observe a dead process: caller-a's end of fault-1 got {} {}",
+        "caller-a's end of fault-1 got {} {}",
         ended.status,
         ended.body
     );
-    let (wrote, _) = patiently(
-        calls,
-        "fault-2",
-        "caller-a writes a note in session fault-2",
-        a,
-        "POST",
-        &format!("{base}/notes"),
-        Some(DEAD_NOTE),
-    )?;
-    ensure!(
-        wrote.status == 201,
-        "cannot observe a dead process: caller-a's note in fault-2 got {} {}",
-        wrote.status,
-        wrote.body
-    );
-    let control = api.control(cluster).await?;
-    let actor = control
-        .list_actors(TEAM)
-        .await?
-        .into_iter()
-        .filter(|x| x.name().starts_with(&format!("{AGENT}--")))
-        .filter(|x| x.state() == ate::ActorState::Running)
-        .max_by_key(|x| {
-            x.metadata
-                .as_ref()
-                .and_then(|m| m.create_time.as_ref())
-                .map_or(0, |t| t.seconds)
-        })
-        .context(
-            "cannot observe a dead process: no running session of notes after the note in fault-2",
-        )?
-        .name()
-        .to_owned();
+    write_note(calls, a, base, "fault-2", DEAD_NOTE)?;
+    let actor = newest_running(cluster, api, "fault-2").await?;
+    saved_by_idle(cluster, trace, api, &actor, suspend_after).await?;
+    write_note(calls, a, base, "fault-2", DEAD_NOTE_LOST)?;
     let mut block = vec![format!(
-        "DEAD PROCESS, as this Agent Substrate gives it (session fault-2, actor {actor}; recorded, judged by nothing)"
+        "DEAD PROCESS (session fault-2, actor {actor}): saved with the note {DEAD_NOTE:?}, then the note {DEAD_NOTE_LOST:?} written"
     )];
-    let before = session(cluster, api, &actor).await?;
-    block.push(format!("before: Agent Substrate reads {before:?}"));
     let said = format!("the door answered 503 for session {actor},");
-    // Before its process ends, the agent answers a 503 itself: what the
-    // door's line carries for it, beside what it carries below for the 503
-    // of a process that is gone.
-    let (own, _) = patiently(
-        calls,
-        "fault-2",
-        "caller-a asks the notes agent of fault-2 for a 503 of its own",
-        a,
-        "GET",
-        &format!("{base}{ANSWER_503_PATH}"),
-        None,
-    )?;
-    ensure!(
-        own.status == 503 && super::sessions::retry_after(&own.headers).is_none(),
-        "cannot observe the agent's own 503: GET {ANSWER_503_PATH} got {} {}: the notes image has no such path (agent-first builds it with ANSWER_503_PATH), or the door or the driver refused it",
-        own.status,
-        own.body
-    );
+
+    // The agent's own 503, twice in a row: no revert.
+    for n in 1..=2 {
+        let (own, _) = patiently(
+            calls,
+            "fault-2",
+            &format!("caller-a asks the notes agent of fault-2 for a 503 of its own ({n})"),
+            a,
+            "GET",
+            &format!("{base}{ANSWER_503_PATH}"),
+            None,
+        )?;
+        ensure!(
+            own.status == 503 && super::sessions::retry_after(&own.headers).is_none(),
+            "the agent's own 503: GET {ANSWER_503_PATH} got {} {}: the notes image has no such path (agent-first builds it with ANSWER_503_PATH), or the door or the driver refused it",
+            own.status,
+            own.body
+        );
+        block.push(format!(
+            "the agent's own 503 ({n}): the caller read {} in {:.3} s, a body of {} bytes",
+            own.status,
+            own.seconds,
+            own.body.len()
+        ));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
+    // Past the door's batch of lines and the driver's wait for late ones.
+    tokio::time::sleep(Duration::from_secs(5)).await;
     let own_lines = lines_said(cluster, &said, &[]).await?;
+    for line in &own_lines {
+        block.push(format!("  driver: {line}"));
+    }
+    let log = driver_log(cluster)?;
+    let early = reverts_of(&log, &actor);
+    let state = session(cluster, api, &actor).await?;
     block.push(format!(
-        "the agent's own 503, before its process ends: the caller read {} in {:.3} s, a body of {} bytes: {:?}; the driver's log of the door's line for it ({}): {}",
-        own.status,
-        own.seconds,
-        own.body.len(),
-        own.body.trim(),
-        own_lines.len(),
-        if own_lines.is_empty() {
-            "none".to_owned()
-        } else {
-            own_lines.join("\n    ")
-        }
+        "after the agent's own 503 twice: Agent Substrate reads {state:?}; the driver's reverts of it: {early:?}"
     ));
-    ensure!(
-        !own_lines.is_empty(),
-        "cannot observe what the door's log carried for the agent's own 503: the driver's log has no line for it within 15 s"
-    );
-    let asked = Instant::now();
-    // A refusal of the door or the driver ("try later": 503 with
-    // `Retry-After`) never reached the process, so it is asked again, up to
-    // five times; the router's 503 has no `Retry-After`, and is the answer
-    // to record.
+    let own_judged = early.is_empty()
+        && matches!(state, Some((ate::ActorState::Running, _)))
+        && own_lines.len() >= 2
+        && own_lines
+            .iter()
+            .all(|l| l.contains("an answer of the agent's own process"));
+
+    // The process exits; the exit request and the next read the router's 503.
     let (exit, _) = patiently(
         calls,
         "fault-2",
@@ -917,70 +1034,85 @@ async fn dead_process(
         &format!("{base}{EXIT_PATH}"),
         None,
     )?;
-    let refused = exit.status == 503 && super::sessions::retry_after(&exit.headers).is_some();
-    ensure!(
-        exit.status != 404 && exit.status != 0,
-        "cannot observe a dead process: GET {EXIT_PATH} got {} {}: the notes image has no such path (agent-first builds it with EXIT_PATH)",
-        exit.status,
-        exit.body
-    );
+    let asked = Instant::now();
     block.push(format!(
-        "the exit request: the caller read {} in {:.3} s, a body of {} bytes: {:?}; its headers: {}",
+        "the exit request: the caller read {} in {:.3} s, a body of {} bytes: {:?}",
         exit.status,
         exit.seconds,
         exit.body.len(),
-        exit.body.trim(),
-        exit.headers.trim().replace('\n', " | ")
+        exit.body.trim()
     ));
+    ensure!(
+        exit.status == 503 && super::sessions::retry_after(&exit.headers).is_none(),
+        "the exit request: GET {EXIT_PATH} got {} {}, not the router's 503: the notes image has no such path (agent-first builds it with EXIT_PATH), or the door or the driver refused it each time",
+        exit.status,
+        exit.body.trim()
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (second, _) = calls.make_in(
+        "fault-2",
+        "caller-a reads its notes in fault-2 after its process ended",
+        a,
+        "GET",
+        &format!("{base}/notes"),
+        None,
+        true,
+    )?;
+    block.push(format!(
+        "the next request, GET /notes at +{:.1} s: the caller read {} in {:.3} s, a body of {} bytes: {:?}",
+        asked.elapsed().as_secs_f64(),
+        second.status,
+        second.seconds,
+        second.body.len(),
+        second.body.trim()
+    ));
+    // What Agent Substrate reads until the driver says it reverted.
     let mut states = Vec::new();
-    let mut next = None;
-    for at in [0u64, 2, 5, 10, 20, 30] {
-        let due = asked + Duration::from_secs(at);
-        if let Some(wait) = due.checked_duration_since(Instant::now()) {
-            tokio::time::sleep(wait).await;
-        }
+    let mut reverts = Vec::new();
+    let mut running_until_revert = true;
+    while asked.elapsed() < Duration::from_secs(40) {
         let now = session(cluster, api, &actor).await?;
+        reverts = reverts_of(&driver_log(cluster)?, &actor);
         states.push(format!(
             "+{:.1} s {}",
             asked.elapsed().as_secs_f64(),
             now.as_ref()
                 .map_or_else(|| "gone".to_owned(), |(s, p)| format!("{s:?} on {p}"))
         ));
-        if at == 2 {
-            let (read, _) = calls.make_in(
-                "fault-2",
-                "caller-a reads its notes in fault-2 after its process ended",
-                a,
-                "GET",
-                &format!("{base}/notes"),
-                None,
-                true,
-            )?;
-            next = Some(format!(
-                "the next request, GET /notes at +{:.1} s: the caller read {} in {:.3} s, a body of {} bytes: {:?}",
-                asked.elapsed().as_secs_f64(),
-                read.status,
-                read.seconds,
-                read.body.len(),
-                read.body.trim()
-            ));
+        if !reverts.is_empty() {
+            break;
         }
+        if !matches!(now, Some((ate::ActorState::Running, _))) {
+            running_until_revert = false;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    block.extend(next);
     block.push(format!(
         "Agent Substrate reads the session: {}",
         states.join("; ")
     ));
+    block.push(format!("the driver's reverts of it: {reverts:?}"));
     let lines = lines_said(cluster, &said, &own_lines).await?;
-    let exit_said = refused || exit.status != 503 || !lines.is_empty();
+    for line in &lines {
+        block.push(format!("  driver: {line}"));
+    }
+    let event = reverted_event(cluster, &actor).await?;
+    block.push(format!("the Reverted Event: {event:?}"));
+    let (next, _) = patiently(
+        calls,
+        "fault-2",
+        "caller-a reads its notes in fault-2 after the revert",
+        a,
+        "GET",
+        &format!("{base}/notes"),
+        None,
+    )?;
+    let restored = header(&next.headers, "tenir-session-restored").map(str::to_owned);
     block.push(format!(
-        "the driver's log of the door's lines for its 503s ({}): {}",
-        lines.len(),
-        if lines.is_empty() {
-            "none".to_owned()
-        } else {
-            lines.join("\n    ")
-        }
+        "after the revert, GET /notes: {} in {:.3} s, Tenir-Session-Restored {restored:?}, body {:?}",
+        next.status,
+        next.seconds,
+        next.body.trim()
     ));
     let (ended, _) = patiently(
         calls,
@@ -991,42 +1123,271 @@ async fn dead_process(
         &format!("{base}/_tenir/session"),
         None,
     )?;
-    let end_failed = ended.status != 204;
     block.push(format!(
-        "caller-a ends the session: {} {}{}",
+        "caller-a ends the session: {} {}",
         ended.status,
-        ended.body.trim(),
-        if end_failed { " (the end failed)" } else { "" }
+        ended.body.trim()
     ));
-    if refused {
-        block.push(format!(
-            "NOT OBSERVED: the door or the session driver refused the exit request each time, {} {:?}, so the process was never asked to end",
-            exit.status,
-            exit.body.trim()
-        ));
-    }
     let text = block.join("\n  ") + "\n";
     trace.write("dead-process.txt", &text);
     for line in &block {
         trace.say(line.clone());
     }
-    super::sessions::notice(
-        "agent-fault-worker, a dead process",
-        &block[1..].join(" / "),
+    super::sessions::notice("agent-fault-worker, a dead process", &block.join(" / "));
+    ensure!(
+        own_judged,
+        "the agent's own 503 twice in a row: the driver reverted the session, or it does not read running, or the driver's lines do not call both the agent's own (see dead-process.txt)"
     );
     ensure!(
-        !refused,
-        "cannot observe a dead process: the door or the session driver refused the exit request each time ({} {:?})",
-        exit.status,
-        exit.body.trim()
+        second.status == 503 && super::sessions::retry_after(&second.headers).is_none(),
+        "the request after the exit read {} {:?}, not the router's 503",
+        second.status,
+        second.body.trim()
     );
     ensure!(
-        exit_said,
-        "cannot observe what the door's log carried: the caller read 503 and the driver's log has no line for it within 15 s"
+        reverts.len() == 1 && reverts[0].contains("for a dead process"),
+        "the driver did not revert {actor} for a dead process, and for that alone, within 40 s of the exit: {reverts:?}"
     );
     ensure!(
-        !end_failed,
-        "caller-a's end of session fault-2, whose process ended, failed: {} {}",
+        running_until_revert,
+        "Agent Substrate read {actor} other than running before the revert: {states:?}"
+    );
+    ensure!(
+        event
+            .as_deref()
+            .is_some_and(|m| m.contains(tenir_sessions::driver::DEAD_PROCESS_SAID)),
+        "the Reverted Event does not say the process answered nothing: {event:?}"
+    );
+    ensure!(
+        next.status == 200
+            && next.body.contains(DEAD_NOTE)
+            && !next.body.contains(DEAD_NOTE_LOST)
+            && restored.is_some(),
+        "after the revert, caller-a read {} {:?} with Tenir-Session-Restored {restored:?}, not the note of the last save alone with the header",
+        next.status,
+        next.body.trim()
+    );
+    ensure!(
+        ended.status == 204,
+        "caller-a's end of fault-2 failed: {} {}",
+        ended.status,
+        ended.body.trim()
+    );
+    Ok(())
+}
+
+/// The script a kind node runs to kill a worker pod's sandboxes: every
+/// `runsc` process in the cgroup of the pod whose uid is `$1`, with
+/// `kill -9`, as the cluster checks killed a sandbox. It prints each process
+/// it killed, and how many.
+const KILL_SANDBOX: &str = r#"uid="$1"; u2=$(echo "$uid" | tr - _); n=0
+for d in /proc/[0-9]*; do
+  p=${d#/proc/}
+  cmd=$(tr '\0' ' ' <"$d/cmdline" 2>/dev/null) || continue
+  case "$cmd" in *runsc*) ;; *) continue ;; esac
+  if grep -q -e "$uid" -e "$u2" "$d/cgroup" 2>/dev/null; then
+    kill -9 "$p" 2>/dev/null && { echo "killed $p: $cmd" | cut -c1-160; n=$((n+1)); }
+  fi
+done
+echo "killed $n""#;
+
+/// Kills the sandbox of the session on the worker pod `pod`: on the kind
+/// node that runs it, the pod's `runsc` processes, with `kill -9`. When no
+/// node can be reached that way (no `docker`, or the node is not a
+/// container) or nothing was killed, the worker pod is deleted with no
+/// grace period, as a pod killed without warning, which Agent Substrate
+/// also reads as a crash of its sessions. Returns what was done, as said.
+fn kill_sandbox(cluster: &Cluster, pod: &str) -> anyhow::Result<String> {
+    let node = cluster.kubectl(&[
+        "-n",
+        WORKERS,
+        "get",
+        "pod",
+        pod,
+        "-o",
+        "jsonpath={.spec.nodeName}",
+    ])?;
+    let uid = cluster.kubectl(&[
+        "-n",
+        WORKERS,
+        "get",
+        "pod",
+        pod,
+        "-o",
+        "jsonpath={.metadata.uid}",
+    ])?;
+    let (node, uid) = (node.trim(), uid.trim());
+    let tried = std::process::Command::new("docker")
+        .args(["exec", node, "sh", "-c", KILL_SANDBOX, "sh", uid])
+        .output();
+    let said = match &tried {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !text.ends_with("killed 0") {
+                return Ok(format!(
+                    "killed the sandbox: on node {node}, kill -9 of the runsc processes of worker pod {pod} (uid {uid}): {}",
+                    text.replace('\n', " | ")
+                ));
+            }
+            format!("docker exec {node} found no runsc process of pod {pod}: {text}")
+        }
+        Ok(out) => format!(
+            "docker exec {node} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) => format!("docker exec {node} could not run: {e}"),
+    };
+    cluster.kubectl(&[
+        "-n",
+        WORKERS,
+        "delete",
+        "pod",
+        pod,
+        "--grace-period=0",
+        "--force",
+        "--wait=false",
+    ])?;
+    Ok(format!(
+        "{said}; so the worker pod {pod} was deleted with no grace period instead, as a pod killed without warning"
+    ))
+}
+
+/// Step 6: a crash, for real. Caller-a writes a note in `fault-4`, the
+/// driver's idle suspend saves it, caller-a writes a second note, and the
+/// session's sandbox is killed ([`kill_sandbox`]). Agent Substrate reads it
+/// `CRASHED`; the driver reverts it for the crash, its `Reverted` Event
+/// carries Agent Substrate's crash message, and the next request reads the
+/// first note and not the second, with `Tenir-Session-Restored`.
+#[allow(clippy::too_many_lines)]
+async fn crash(
+    cluster: &Cluster,
+    trace: &Trace,
+    api: &Api,
+    calls: &mut Calls<'_>,
+    a: &Caller<'_>,
+    base: &str,
+    suspend_after: Duration,
+) -> anyhow::Result<()> {
+    write_note(calls, a, base, "fault-4", CRASH_NOTE)?;
+    let actor = newest_running(cluster, api, "fault-4").await?;
+    saved_by_idle(cluster, trace, api, &actor, suspend_after).await?;
+    write_note(calls, a, base, "fault-4", CRASH_NOTE_LOST)?;
+    let (_, pod) = session(cluster, api, &actor)
+        .await?
+        .with_context(|| format!("{actor} is not listed after its second note"))?;
+    let control = api.control(cluster).await?;
+    let beside: Vec<String> = control
+        .list_actors(TEAM)
+        .await?
+        .iter()
+        .filter(|x| x.name() != actor && x.state() == ate::ActorState::Running)
+        .filter(|x| {
+            x.status
+                .as_ref()
+                .and_then(|s| s.worker_assignment.as_ref())
+                .is_some_and(|w| w.worker_pod == pod)
+        })
+        .map(|x| x.name().to_owned())
+        .collect();
+    let mut block = vec![format!(
+        "CRASH (session fault-4, actor {actor} on worker pod {pod}, other running sessions there: {beside:?}): saved with the note {CRASH_NOTE:?}, then the note {CRASH_NOTE_LOST:?} written"
+    )];
+    let killed = Instant::now();
+    let how = kill_sandbox(cluster, &pod)?;
+    block.push(how);
+    let mut states = Vec::new();
+    let mut crashed = false;
+    let mut reverts = Vec::new();
+    while killed.elapsed() < Duration::from_secs(40) {
+        let now = session(cluster, api, &actor).await?;
+        crashed |= matches!(now, Some((ate::ActorState::Crashed, _)));
+        reverts = reverts_of(&driver_log(cluster)?, &actor);
+        states.push(format!(
+            "+{:.1} s {}",
+            killed.elapsed().as_secs_f64(),
+            now.as_ref()
+                .map_or_else(|| "gone".to_owned(), |(s, p)| format!("{s:?} on {p}"))
+        ));
+        if crashed || !reverts.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    block.push(format!(
+        "Agent Substrate reads the session: {}",
+        states.join("; ")
+    ));
+    // The next request: the door reverts a crashed session before it lets
+    // the request in, if the driver's pass has not yet.
+    let (next, _) = patiently(
+        calls,
+        "fault-4",
+        "caller-a reads its notes in fault-4 after the crash",
+        a,
+        "GET",
+        &format!("{base}/notes"),
+        None,
+    )?;
+    let restored = header(&next.headers, "tenir-session-restored").map(str::to_owned);
+    block.push(format!(
+        "after the crash, GET /notes at +{:.1} s: {} in {:.3} s, Tenir-Session-Restored {restored:?}, body {:?}",
+        killed.elapsed().as_secs_f64(),
+        next.status,
+        next.seconds,
+        next.body.trim()
+    ));
+    if reverts.is_empty() {
+        reverts = reverts_of(&driver_log(cluster)?, &actor);
+    }
+    block.push(format!("the driver's reverts of it: {reverts:?}"));
+    let event = reverted_event(cluster, &actor).await?;
+    block.push(format!("the Reverted Event: {event:?}"));
+    let (ended, _) = patiently(
+        calls,
+        "fault-4",
+        "caller-a ends session fault-4",
+        a,
+        "DELETE",
+        &format!("{base}/_tenir/session"),
+        None,
+    )?;
+    block.push(format!(
+        "caller-a ends the session: {} {}",
+        ended.status,
+        ended.body.trim()
+    ));
+    let text = block.join("\n  ") + "\n";
+    trace.write("crash.txt", &text);
+    for line in &block {
+        trace.say(line.clone());
+    }
+    super::sessions::notice("agent-fault-worker, a crash", &block.join(" / "));
+    ensure!(
+        crashed || reverts.iter().any(|r| r.contains("for a crash")),
+        "Agent Substrate never read {actor} CRASHED, and the driver reverted no crash of it: {states:?}"
+    );
+    ensure!(
+        reverts.len() == 1 && reverts[0].contains("for a crash"),
+        "the driver did not revert {actor} for a crash, and once: {reverts:?}"
+    );
+    ensure!(
+        event
+            .as_deref()
+            .is_some_and(|m| m.contains("Agent Substrate's crash message")),
+        "the Reverted Event does not carry Agent Substrate's crash message: {event:?}"
+    );
+    ensure!(
+        next.status == 200
+            && next.body.contains(CRASH_NOTE)
+            && !next.body.contains(CRASH_NOTE_LOST)
+            && restored.is_some(),
+        "after the crash, caller-a read {} {:?} with Tenir-Session-Restored {restored:?}, not the note of the last save alone with the header",
+        next.status,
+        next.body.trim()
+    );
+    ensure!(
+        ended.status == 204,
+        "caller-a's end of fault-4 failed: {} {}",
         ended.status,
         ended.body.trim()
     );
@@ -1043,10 +1404,17 @@ mod tests {
     /// "a body with a quote" before its first note).
     #[test]
     fn what_the_scenario_sends_passes_the_caller_s_helper() {
-        for body in [NOTE, NEW_LEADER_NOTE, DEAD_NOTE] {
+        for body in [
+            NOTE,
+            NEW_LEADER_NOTE,
+            DEAD_NOTE,
+            DEAD_NOTE_LOST,
+            CRASH_NOTE,
+            CRASH_NOTE_LOST,
+        ] {
             assert!(!body.contains('\''), "{body}");
         }
-        for session in ["fault-1", "fault-2", "fault-3"] {
+        for session in ["fault-1", "fault-2", "fault-3", "fault-4"] {
             assert!(
                 session
                     .bytes()
