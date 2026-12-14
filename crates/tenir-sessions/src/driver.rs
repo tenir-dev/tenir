@@ -741,14 +741,24 @@ pub struct Driver<L> {
     /// everyone", by session and the marked version's template: said once,
     /// and not tried again while the mark stays.
     unmovable: std::sync::Mutex<BTreeSet<(String, String)>>,
-    /// The templates each agent's file holds, as a pass was served it last
-    /// (`None`: names the driver cannot tell). A move is held to it.
-    files_held: std::sync::Mutex<BTreeMap<Name, Option<BTreeSet<String>>>>,
+    /// What each agent's file says, as a pass was served it last: a move
+    /// and the open of a new session are held to it.
+    files_held: std::sync::Mutex<BTreeMap<Name, HeldFile>>,
     /// What this replica ended and deleted of each retiring agent, and
     /// whether it said the agent retired.
     retired: std::sync::Mutex<BTreeMap<Name, RetireCount>>,
     /// What the door's server hears about the sessions ([`SessionNews`]).
     news: tokio::sync::broadcast::Sender<SessionNews>,
+}
+
+/// What the driver keeps of an agent's file as a pass was served it last.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeldFile {
+    /// The templates it holds; `None` when it holds a template entry the
+    /// driver cannot name.
+    names: Option<BTreeSet<String>>,
+    /// Whether it carries the retire mark.
+    retire: bool,
 }
 
 /// What this replica ended and deleted of a retiring agent.
@@ -982,6 +992,22 @@ impl Counts {
     /// change of its sessions was marked since, and none is under way.
     fn listed_holds(&self, agent: &str, changes: u64) -> bool {
         !self.pending.contains_key(agent) && self.marked.get(agent).is_none_or(|m| *m <= changes)
+    }
+}
+
+impl HeldFile {
+    fn of(agent: &DriverFile) -> Self {
+        Self {
+            names: (agent.stray.is_empty() && agent.versions.iter().all(|v| v.name.is_some()))
+                .then(|| {
+                    agent
+                        .versions
+                        .iter()
+                        .filter_map(|v| v.name.clone())
+                        .collect()
+                }),
+            retire: agent.retire,
+        }
     }
 }
 
@@ -1736,7 +1762,10 @@ impl<L: Lease> Driver<L> {
         agent: &DriverFile,
         admitted: &Admitted,
     ) -> Result<(ate::Actor, bool), OpenError> {
-        if agent.retire {
+        // The request's file may be older than the one the driver was
+        // served last: once that one retires the agent, no new session is
+        // made, so that nothing is left behind an agent said retired.
+        if agent.retire || self.retiring_now(&agent.agent) {
             return Err(OpenError::Retiring {
                 agent: agent.agent.as_str().to_owned(),
             });
@@ -2617,9 +2646,15 @@ impl<L: Lease> Driver<L> {
         let _held = self.lock(&agent.agent).await;
         self.leadership.require()?;
         // `agent` may be older than the file the driver was served last (a
-        // sweep or a request holds the file it took): a version that file
-        // no longer names is not moved to, so that no session is pointed at
-        // a template the agent's file does not hold.
+        // sweep or a request holds the file it took): no move for an agent
+        // that file retires, and none to a version that file no longer
+        // names, so that no session is pointed at a template the agent's
+        // file does not hold, or that a retire has deleted.
+        if self.retiring_now(&agent.agent) {
+            return Err(Error::Retiring {
+                agent: agent.agent.as_str().to_owned(),
+            });
+        }
         if !self.file_holds(&agent.agent, &target.name) {
             return Err(Error::UnknownVersion {
                 agent: agent.agent.as_str().to_owned(),
@@ -2637,28 +2672,27 @@ impl<L: Lease> Driver<L> {
     /// Keeps which templates `agent`'s file holds, as a pass was served it:
     /// what a move with an older file is held to ([`Driver::file_holds`]).
     fn note_file(&self, agent: &DriverFile) {
-        let names = (agent.stray.is_empty() && agent.versions.iter().all(|v| v.name.is_some()))
-            .then(|| {
-                agent
-                    .versions
-                    .iter()
-                    .filter_map(|v| v.name.clone())
-                    .collect()
-            });
-        self.files_held().insert(agent.agent.clone(), names);
+        self.files_held()
+            .insert(agent.agent.clone(), HeldFile::of(agent));
+    }
+
+    /// Whether the agent's file, as a pass was served it last, carries the
+    /// retire mark.
+    fn retiring_now(&self, agent: &Name) -> bool {
+        self.files_held().get(agent).is_some_and(|f| f.retire)
     }
 
     /// Whether the agent's file, as a pass was served it last, holds the
     /// template `name`: true when no pass has been served a file of it yet,
     /// or when the file holds a template entry the driver cannot name.
     fn file_holds(&self, agent: &Name, name: &str) -> bool {
-        match self.files_held().get(agent) {
+        match self.files_held().get(agent).map(|f| &f.names) {
             Some(Some(names)) => names.contains(name),
             Some(None) | None => true,
         }
     }
 
-    fn files_held(&self) -> std::sync::MutexGuard<'_, BTreeMap<Name, Option<BTreeSet<String>>>> {
+    fn files_held(&self) -> std::sync::MutexGuard<'_, BTreeMap<Name, HeldFile>> {
         self.files_held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -2768,10 +2802,11 @@ impl<L: Lease> Driver<L> {
                 Ok(Move::CannotMove)
             }
             // The agent's file, as the driver was served it last, no longer
-            // names the marked version: no move, and nothing to try again.
-            Err(Error::UnknownVersion { .. }) => {
+            // names the marked version, or retires the agent: no move, and
+            // nothing to try again.
+            Err(Error::UnknownVersion { .. } | Error::Retiring { .. }) => {
                 eprintln!(
-                    "tenir session-driver: session {actor} stays on {from}: version {to}, marked to move everyone in the file this move began with, is no longer in the agent's file"
+                    "tenir session-driver: session {actor} stays on {from}: the agent's file no longer names version {to}, marked to move everyone in the file this move began with, or retires the agent"
                 );
                 Ok(Move::Stays)
             }

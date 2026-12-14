@@ -15,6 +15,7 @@ use tonic::Code;
 
 use super::tests::{Rig, add_events, caller, driver_of, notes, notes_file, rig, template_of, v};
 use super::*;
+use crate::ask::OpenError;
 use crate::testing::{TEAM, agent_file, read, session};
 
 /// Opens the session `name` of `support/nightly-triage` with `agent`, and
@@ -659,36 +660,37 @@ async fn a_retiring_agent_s_sessions_end_then_its_templates_go_and_it_is_said_on
     assert!(again.is_empty(), "{again:?}");
 }
 
-/// An open that took the file before the retire mark, and waited for the
-/// agent's lock while a pass deleted the agent's templates, makes its
-/// template and its session after the delete: that pass does not say the
-/// agent retired; the next ends the session, and the one after deletes the
-/// template and says it, once. Fails when `Retired` is said from the pass's
-/// lists less what it deleted.
+/// An open already making its session, under the agent's lock, when a
+/// retiring pass begins: the pass's lists, taken before, hold neither its
+/// template nor its session. That pass does not say the agent retired; the
+/// next ends the session, and the one after deletes the template and says
+/// it, once. Fails when `Retired` is said from the pass's lists less what
+/// it deleted.
 #[tokio::test]
-async fn an_open_that_slips_in_after_the_delete_puts_retired_off_until_it_is_ended() {
+async fn an_open_under_way_when_the_retire_pass_begins_puts_retired_off_until_it_is_ended() {
     let mut r = rig().await;
     let written = add_events(&mut r.driver, Duration::from_millis(10));
-    r.driver.ensure_templates(&notes()).await.unwrap();
+    // The pass's lists, taken before the open: nothing of notes.
     let actors = r.driver.actors().await.unwrap();
     let templates = r.driver.templates().await.unwrap();
-    r.fake
-        .delay("DeleteActorTemplate", Duration::from_millis(200));
+    r.fake.delay("CreateActor", Duration::from_millis(200));
+    let before = notes();
+    let opening = open(&r, &before, "late");
     let marked = retiring();
-    let passing = r.driver.versions_pass(&marked, &actors, &templates);
-    let opening = async {
-        while r.fake.in_server("DeleteActorTemplate") == 0 {
+    let passing = async {
+        while r.fake.in_server("CreateActor") == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        // The file it took before the mark: not retiring.
-        open(&r, &notes(), "late").await
+        r.driver
+            .versions_pass(&marked, &actors, &templates)
+            .await
+            .unwrap()
     };
-    let (first, late) = tokio::join!(passing, opening);
-    let first = first.unwrap().retiring.unwrap();
+    let (late, first) = tokio::join!(opening, passing);
+    let first = first.retiring.unwrap();
     assert!(!first.done, "the open's session and template are left");
     assert!(r.fake.actor(TEAM, &late).is_some());
     assert!(said(&r, &written, "Retired").await.is_empty());
-    r.fake.delay("DeleteActorTemplate", Duration::ZERO);
     let second = pass(&r, &retiring()).await.retiring.unwrap();
     assert_eq!(second.ended, std::slice::from_ref(&late));
     assert!(said(&r, &written, "Retired").await.is_empty());
@@ -696,6 +698,40 @@ async fn an_open_that_slips_in_after_the_delete_puts_retired_off_until_it_is_end
     assert!(third.retiring.unwrap().done);
     assert!(r.fake.templates(TEAM).is_empty() && r.fake.actors(TEAM).is_empty());
     assert_eq!(said(&r, &written, "Retired").await.len(), 1);
+}
+
+/// Once the file the driver was served carries the retire mark, an open of
+/// a new session whose request took the file before the mark is refused
+/// as a retiring agent's caller is, and makes nothing, after `Retired`
+/// too; a move whose file took the mark before is refused as well. Fails
+/// when an open or a move goes by its own file alone.
+#[tokio::test]
+async fn an_open_or_a_move_with_a_file_from_before_the_retire_mark_makes_nothing() {
+    let r = rig().await;
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    let a = open(&r, &notes(), "a").await;
+    // The pass that brings the mark records it before it acts.
+    r.driver.ensure_templates(&retiring()).await.unwrap();
+    r.fake.forget_calls();
+    assert_eq!(
+        r.driver.move_everyone(&marked(), &a).await.unwrap(),
+        Move::Stays
+    );
+    assert_eq!(r.fake.count("UpdateActor"), 0);
+    // The sessions end, then the templates go, and the agent is retired.
+    pass(&r, &retiring()).await;
+    assert!(pass(&r, &retiring()).await.retiring.unwrap().done);
+    r.fake.forget_calls();
+    let c = caller("support/nightly-triage");
+    let late = r
+        .driver
+        .open_session(&notes(), &session(&c, "late").ask())
+        .await
+        .unwrap_err();
+    assert!(matches!(late, OpenError::Retiring { .. }), "{late:?}");
+    assert_eq!(r.fake.count("CreateActor"), 0);
+    assert_eq!(r.fake.count("CreateActorTemplate"), 0);
+    assert!(r.fake.actors(TEAM).is_empty() && r.fake.templates(TEAM).is_empty());
 }
 
 /// `n` sessions of `notes`, opened.
