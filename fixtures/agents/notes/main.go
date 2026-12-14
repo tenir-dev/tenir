@@ -43,15 +43,16 @@ const (
 var exitPath string
 
 // answer503Path is a path whose request the agent answers 503 itself, with
-// a body of its own: set only by a build that asks for it
-// (`-X main.answer503Path=…`, the Dockerfile's ANSWER_503_PATH), so that a
-// test can record what the door's log carries for an agent's own 503 beside
-// what it carries for one its process could not give. Empty, as every other
-// build leaves it, there is no such path.
+// the very words Agent Substrate's router writes when an actor's process
+// closes the connection without an answer: set only by a build that asks
+// for it (`-X main.answer503Path=…`, the Dockerfile's ANSWER_503_PATH), so
+// that a test can show an agent's own 503 of the router's shape counting
+// for nothing. Empty, as every other build leaves it, there is no such path.
 var answer503Path string
 
-// answer503Body is what the agent answers on answer503Path.
-const answer503Body = "notes answers 503 itself, as this path asks\n"
+// answer503Body is what the agent answers on answer503Path: Envoy's words
+// for a connection reset before the answer's headers, 95 bytes.
+const answer503Body = "upstream connect error or disconnect/reset before headers. reset reason: connection termination"
 
 // exit ends the process: os.Exit, or a test's stand-in.
 var exit = os.Exit
