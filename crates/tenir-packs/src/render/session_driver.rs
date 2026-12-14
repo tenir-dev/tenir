@@ -228,6 +228,10 @@ const TRIAL_LABELS: [&str; 8] = [
 /// longer one. The keeper's Job asks for this.
 pub const TRIAL_DEADLINE_SECONDS: u64 = 180;
 
+/// The signer of the door's serving certificate, whose trust bundle the
+/// trial's pod mounts: the only bundle the guard lets it mount.
+pub const TRIAL_CA_SIGNER: &str = "servicedns.podcert.ate.dev/identity";
+
 /// How long the door's token in a trial's pod may live, at most.
 pub const TRIAL_TOKEN_SECONDS: u64 = 3600;
 
@@ -328,9 +332,9 @@ pub fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
         ),
         (
             trial(format!(
-                "size({spec}.containers) == 1 && {spec}.containers.all(c, c.image == '{image}' && !has(c.command) && !has(c.workingDir) && !has(c.env) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.livenessProbe) && !has(c.readinessProbe) && !has(c.startupProbe) && (!has(c.securityContext) || ((!has(c.securityContext.privileged) || c.securityContext.privileged == false) && (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add)))))"
+                "size({spec}.containers) == 1 && {spec}.containers.all(c, c.image == '{image}' && !has(c.command) && !has(c.workingDir) && !has(c.env) && !has(c.envFrom) && !has(c.lifecycle) && !has(c.livenessProbe) && !has(c.readinessProbe) && !has(c.startupProbe) && !has(c.ports) && (!has(c.securityContext) || ((!has(c.securityContext.privileged) || c.securityContext.privileged == false) && (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add)))))"
             )),
-            "the trial's Job runs Tenir's own image, one container, with no command, working directory, hook or probe of its own, no environment and no privilege".into(),
+            "the trial's Job runs Tenir's own image, one container, with no command, working directory, hook, probe or port of its own, no environment and no privilege".into(),
         ),
         (
             trial(format!(
@@ -341,22 +345,22 @@ pub fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
         ),
         (
             trial(format!(
-                "{spec}.restartPolicy == 'Never' && has(object.spec.backoffLimit) && object.spec.backoffLimit == 0 && has(object.spec.activeDeadlineSeconds) && object.spec.activeDeadlineSeconds <= {TRIAL_DEADLINE_SECONDS} && (!has(object.spec.parallelism) || object.spec.parallelism == 1) && (!has(object.spec.completions) || object.spec.completions == 1) && (!has(object.spec.manualSelector) || object.spec.manualSelector == false)"
+                "{spec}.restartPolicy == 'Never' && has(object.spec.backoffLimit) && object.spec.backoffLimit == 0 && has(object.spec.activeDeadlineSeconds) && object.spec.activeDeadlineSeconds <= {TRIAL_DEADLINE_SECONDS} && (!has(object.spec.parallelism) || object.spec.parallelism == 1) && (!has(object.spec.completions) || object.spec.completions == 1) && (!has(object.spec.manualSelector) || object.spec.manualSelector == false) && !has(object.spec.managedBy) && (!has(object.spec.suspend) || object.spec.suspend == false) && !has(object.spec.podFailurePolicy)"
             )),
-            format!("the trial's Job runs once, within {TRIAL_DEADLINE_SECONDS} seconds, with no selector of its own"),
+            format!("the trial's Job runs once, within {TRIAL_DEADLINE_SECONDS} seconds, with no selector, manager, suspension or failure policy of its own"),
         ),
         (
             trial(format!(
-                "!has({spec}.initContainers) && !has({spec}.ephemeralContainers) && (!has({spec}.hostNetwork) || {spec}.hostNetwork == false) && (!has({spec}.hostPID) || {spec}.hostPID == false) && (!has({spec}.hostIPC) || {spec}.hostIPC == false) && !has({spec}.nodeName) && !has({spec}.tolerations) && !has({spec}.priorityClassName) && !has({spec}.runtimeClassName)"
+                "!has({spec}.initContainers) && !has({spec}.ephemeralContainers) && (!has({spec}.hostNetwork) || {spec}.hostNetwork == false) && (!has({spec}.hostPID) || {spec}.hostPID == false) && (!has({spec}.hostIPC) || {spec}.hostIPC == false) && !has({spec}.nodeName) && !has({spec}.tolerations) && !has({spec}.priorityClassName) && !has({spec}.runtimeClassName) && !has({spec}.hostAliases) && !has({spec}.dnsConfig) && (!has({spec}.dnsPolicy) || {spec}.dnsPolicy == 'ClusterFirst') && !has({spec}.nodeSelector) && !has({spec}.affinity) && !has({spec}.hostUsers) && has({spec}.securityContext) && {spec}.securityContext.runAsNonRoot == true && {spec}.securityContext.runAsUser == 10001 && {spec}.securityContext.runAsGroup == 10001 && {spec}.securityContext.seccompProfile.type == 'RuntimeDefault' && !has({spec}.securityContext.fsGroup) && !has({spec}.securityContext.fsGroupChangePolicy) && !has({spec}.securityContext.supplementalGroups) && !has({spec}.securityContext.sysctls) && !has({spec}.securityContext.seLinuxOptions) && !has({spec}.securityContext.windowsOptions) && !has({spec}.securityContext.appArmorProfile)"
             )),
-            "the trial's Job has no other container, no access to its node, and no node, toleration, priority or runtime class of its own".into(),
+            "the trial's Job has no other container, no access to its node, and no node, node selector, affinity, toleration, priority or runtime class, host alias, DNS or user namespace of its own, and runs as the keeper sets it, as user 10001 with the runtime's default seccomp profile".into(),
         ),
         (
             trial(format!(
-                "!has({spec}.volumes) || {spec}.volumes.all(v, has(v.projected) && v.projected.sources.all(s, !has(s.secret) && !has(s.configMap) && !has(s.downwardAPI) && ((has(s.serviceAccountToken) && s.serviceAccountToken.audience == '{}' && (!has(s.serviceAccountToken.expirationSeconds) || s.serviceAccountToken.expirationSeconds <= {TRIAL_TOKEN_SECONDS})) || has(s.clusterTrustBundle))))",
+                "!has({spec}.volumes) || {spec}.volumes.all(v, has(v.projected) && v.projected.sources.all(s, !has(s.secret) && !has(s.configMap) && !has(s.downwardAPI) && ((has(s.serviceAccountToken) && s.serviceAccountToken.audience == '{}' && (!has(s.serviceAccountToken.expirationSeconds) || s.serviceAccountToken.expirationSeconds <= {TRIAL_TOKEN_SECONDS})) || (has(s.clusterTrustBundle) && s.clusterTrustBundle.signerName == '{TRIAL_CA_SIGNER}' && !has(s.clusterTrustBundle.name)))))",
                 door::AUDIENCE
             )),
-            "the trial's Job mounts nothing but a short-lived token for the door and the door's trust bundle".into(),
+            "the trial's Job mounts nothing but a short-lived token for the door and the trust bundle of the door's signer".into(),
         ),
         (
             trial(format!(

@@ -661,7 +661,7 @@ pub fn job_args(url: &str, ready: &str) -> Vec<String> {
 const DOOR_DIR: &str = "/var/run/secrets/tenir-door";
 const CA_DIR: &str = "/run/tenir-door-ca";
 /// The signer of the door's serving certificate (as the session driver's).
-const SERVICEDNS_SIGNER: &str = "servicedns.podcert.ate.dev/identity";
+const SERVICEDNS_SIGNER: &str = tenir_packs::render::session_driver::TRIAL_CA_SIGNER;
 
 /// What a trial's Job is made from.
 pub struct TrialJob<'a> {
@@ -827,9 +827,35 @@ mod tests {
             "tolerations",
             "priorityClassName",
             "runtimeClassName",
+            "hostAliases",
+            "dnsConfig",
+            "dnsPolicy",
+            "nodeSelector",
+            "affinity",
+            "hostUsers",
         ] {
             assert!(pod.get(absent).is_none(), "{absent}");
         }
+        for absent in ["managedBy", "suspend", "podFailurePolicy"] {
+            assert!(spec.get(absent).is_none(), "{absent}");
+        }
+        // The pod's security context is the one the guard asks for, and
+        // nothing beside it.
+        let mut security: Vec<&String> =
+            pod["securityContext"].as_object().unwrap().keys().collect();
+        security.sort();
+        assert_eq!(
+            security,
+            ["runAsGroup", "runAsNonRoot", "runAsUser", "seccompProfile"]
+        );
+        assert_eq!(pod["securityContext"]["runAsUser"], 10001);
+        assert_eq!(
+            pod["securityContext"]["seccompProfile"]["type"],
+            "RuntimeDefault"
+        );
+        let bundle = &pod["volumes"][1]["projected"]["sources"][0]["clusterTrustBundle"];
+        assert_eq!(bundle["signerName"], sd::TRIAL_CA_SIGNER);
+        assert!(bundle.get("name").is_none());
         let containers = pod["containers"].as_array().unwrap();
         assert_eq!(containers.len(), 1);
         let c = &containers[0];
@@ -842,6 +868,7 @@ mod tests {
             "livenessProbe",
             "readinessProbe",
             "startupProbe",
+            "ports",
         ] {
             assert!(c.get(absent).is_none(), "{absent}");
         }
