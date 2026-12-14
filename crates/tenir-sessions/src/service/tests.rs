@@ -1107,3 +1107,59 @@ async fn a_replica_that_leads_again_holds_a_move_to_the_file_it_read_as_a_standb
         v2.as_str()
     );
 }
+
+/// The retire mark holds from the pass that reads it, before that pass's
+/// own calls to Agent Substrate: while the pass waits for its list of the
+/// team's actors, an open whose request took the agent's file before the
+/// mark is refused as a retiring agent's, and makes nothing. Fails when the
+/// pass no longer records the files it serves.
+#[tokio::test]
+async fn a_pass_carries_the_retire_mark_before_its_own_calls() {
+    use tenir_substrate::control::ActorExt;
+
+    let r = rig().await;
+    let fake = r.fake.clone();
+    let before = file("notes", &[("v1", &["/data"])], "v1", 10);
+    let mut marked = crate::testing::agent_file("notes", &[("v1", &["/data"])], "v1", 10);
+    marked.retire = true;
+    let marked = crate::testing::read(&marked);
+    let a = service(r.driver, Fixed::of(&[]));
+    serve(&a.source, before.clone());
+    assert!(a.tick().await.unwrap().leading);
+    let c = tenir_record::agent::Caller::parse("support/nightly-triage").unwrap();
+    // A session made in this term: the agent's count is known, and an open
+    // lists nothing.
+    let made = a
+        .driver()
+        .open_session(&before, &session(&c, "s").ask())
+        .await
+        .unwrap()
+        .actor
+        .name()
+        .to_owned();
+    serve(&a.source, marked);
+    fake.forget_calls();
+    fake.delay("ListActors", Duration::from_millis(300));
+    let opening = async {
+        while fake.in_server("ListActors") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        a.driver()
+            .open_session(&before, &session(&c, "late").ask())
+            .await
+    };
+    let (tick, late) = tokio::join!(a.tick(), opening);
+    assert!(tick.unwrap().leading);
+    let late = late.unwrap_err();
+    assert!(
+        matches!(late, crate::ask::OpenError::Retiring { .. }),
+        "{late:?}"
+    );
+    assert_eq!(fake.count("CreateActor"), 0);
+    // The pass ends the session made before; no other was made.
+    assert!(
+        fake.actors("growth").iter().all(|a| a.name() == made),
+        "{:?}",
+        fake.actors("growth")
+    );
+}
