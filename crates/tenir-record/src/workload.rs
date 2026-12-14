@@ -203,12 +203,13 @@ impl Run {
 /// draining, and reverts a session to its last durable save when Agent
 /// Substrate reads it crashed. Tenir drafts a declared agent from its image,
 /// which it copies into the charter's registry by its digest and inspects,
-/// and runs it once before it proposes it: one session of a draft version
-/// that serves nobody, under the agent's own limits, through the door's
-/// candidate route. The trial times the cold start at the agent's CPU limit
-/// and reads the ready path; an image that does not answer 200 there on port
-/// 80, or that takes more than 8 seconds to start, is not proposed, and the
-/// draft proposes `resumeWithin` from the measured start. It does not yet
+/// and, where the trial needs nothing a person must approve, runs it once
+/// before it proposes it: one session of a draft version that serves
+/// nobody, at the charter's draft allocation, through the door's candidate
+/// route. The trial times the cold start and reads the ready path; an image
+/// that does not answer 200 there on port 80, or whose start comes to more
+/// than 8 seconds at its declared CPU, is not proposed, and the draft
+/// proposes `resumeWithin` from the start. It does not yet
 /// run an agent's scenarios, place a new version over a placed agent, take
 /// one off, or measure a resume. So `resumeWithin` and `moveEveryone` are
 /// accepted and not acted on yet. A change of a placed

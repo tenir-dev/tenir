@@ -226,10 +226,11 @@ impl Caller {
     }
 }
 
-/// The service account that a team's trial, scenario and `tenir call` Jobs
-/// run under, in the team's runs namespace: the team's scenario account. The session driver admits
-/// it on the candidate route of the team's agents and nowhere else,
-/// and the Jobs that call the door run as it. Its one name is here.
+/// The service account that a team's scenario and `tenir call` Jobs run
+/// under, in the team's runs namespace: the team's scenario account. The
+/// session driver admits it on the candidate route of the team's agents and
+/// nowhere else. A trial's Job runs as [`TRIAL_ACCOUNT`] instead. Its one
+/// name is here.
 pub const SCENARIO_ACCOUNT: &str = "tenir-scenario";
 
 /// The service account that a declared agent's trial Job runs under, in the

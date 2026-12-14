@@ -11,7 +11,9 @@
 //!   and a network policy.
 //! - `session-driver-workers.yaml`: a Role and RoleBinding in the worker
 //!   pool's namespace, with which the driver lists the worker pods.
-//! - `scenario.yaml`: the team's scenario account.
+//! - `scenario.yaml`: the team's scenario and trial accounts, and the
+//!   guard on the keeper's right to start a trial's Job there.
+//! - `keeper-trial.yaml`: that right, applied after its guard.
 //! - `namespace.yaml`: the team's runs namespace, for a team that has no task
 //!   and so no `runs.yaml`.
 //!
