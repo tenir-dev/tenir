@@ -1411,7 +1411,19 @@ impl<L: Lease> Driver<L> {
         &self,
         agent: &DriverFile,
     ) -> Result<Vec<TemplateOutcome>, Error> {
-        self.leadership.require()?;
+        self.ensure_templates_in(agent, self.leadership.term())
+            .await
+    }
+
+    /// [`Driver::ensure_templates`] from a file read in `term`: no template
+    /// is written once the term is another, since the other replica may
+    /// have acted on a newer file in between.
+    pub async fn ensure_templates_in(
+        &self,
+        agent: &DriverFile,
+        term: u64,
+    ) -> Result<Vec<TemplateOutcome>, Error> {
+        self.require_in(term)?;
         self.note_file(agent);
         let mut done = Vec::new();
         if agent.retire {
@@ -1421,7 +1433,7 @@ impl<L: Lease> Driver<L> {
             let (made, warnings) = match &v.template {
                 Err(errors) => (Err(Unusable::InFile(errors.clone())), Vec::new()),
                 Ok(t) => {
-                    let made = self.ensure_template(t, None).await?;
+                    let made = self.ensure_template(t, None, term).await?;
                     let settings = agent.settings.versions.iter().find(|s| s.name == v.version);
                     (
                         made,
@@ -1448,10 +1460,14 @@ impl<L: Lease> Driver<L> {
     /// A template Substrate refused is not sent again with the same content
     /// before its wait has passed ([`TEMPLATE_RETRY_FIRST`]): until then the
     /// same verdict is given with no create.
+    ///
+    /// The create is sent only in `term`, the term in which the caller read
+    /// or checked the file `t` comes from ([`Driver::require_in`]).
     async fn ensure_template(
         &self,
         t: &VersionTemplate,
         retiring: Option<&Name>,
+        term: u64,
     ) -> Result<Result<Made, Unusable>, Error> {
         let atespace = &t.template.metadata.atespace;
         if *atespace != self.atespace {
@@ -1488,7 +1504,7 @@ impl<L: Lease> Driver<L> {
                 message: r.message.clone(),
             }));
         }
-        self.leadership.require()?;
+        self.require_in(term)?;
         let created = self.control.create_template(&want).await;
         match &created {
             Err(ControlError::Invalid(message) | ControlError::FailedPrecondition(message)) => {
@@ -1556,9 +1572,10 @@ impl<L: Lease> Driver<L> {
         &self,
         agent: &'a DriverFile,
         version: &Name,
+        term: u64,
     ) -> Result<&'a VersionTemplate, Error> {
         let t = self.usable(agent, version)?;
-        self.ensure_template(t, agent.retire.then_some(&agent.agent))
+        self.ensure_template(t, agent.retire.then_some(&agent.agent), term)
             .await?
             .map_err(|why| Error::VersionUnusable {
                 agent: agent.agent.as_str().to_owned(),
@@ -1814,7 +1831,7 @@ impl<L: Lease> Driver<L> {
         let term = self.leadership.term();
         let held = self.held(&agent.agent).await?;
         bounds(agent, admitted.kind, held)?;
-        let template = self.ready(agent, &admitted.version).await?;
+        let template = self.ready(agent, &admitted.version, term).await?;
         self.leadership.require()?;
         // Once more, after the calls above: the term may have changed.
         self.may_make(&agent.agent)?;
@@ -2694,13 +2711,14 @@ impl<L: Lease> Driver<L> {
         // names, so that no session is pointed at a template the agent's
         // file does not hold, or that a retire has deleted.
         self.may_make(&agent.agent)?;
+        let term = self.leadership.term();
         if !self.file_holds(&agent.agent, &target.name) {
             return Err(Error::UnknownVersion {
                 agent: agent.agent.as_str().to_owned(),
                 version: version.as_str().to_owned(),
             });
         }
-        let target = self.ready(agent, version).await?;
+        let target = self.ready(agent, version, term).await?;
         self.leadership.require()?;
         // Once more, after the calls above: the term may have changed.
         self.may_make(&agent.agent)?;
@@ -2740,6 +2758,21 @@ impl<L: Lease> Driver<L> {
             read_in,
             files,
         };
+    }
+
+    /// That this replica acts, and in `term`: what was read or checked in
+    /// one term is not written in a later one. Between the two the lease
+    /// lapsed, and the other replica may have acted meanwhile (read a
+    /// retire mark, deleted the agent's templates and said it retired). A
+    /// write already in flight when acting ends is given up by the client's
+    /// guard, and a term changes only after acting has ended, so a check
+    /// right before a write holds it to one term.
+    fn require_in(&self, term: u64) -> Result<(), Error> {
+        self.leadership.require()?;
+        if self.leadership.term() != term {
+            return Err(Error::NotLeader { holder: None });
+        }
+        Ok(())
     }
 
     /// Whether a pass whose read of the agents' files began in the present

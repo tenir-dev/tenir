@@ -1165,7 +1165,7 @@ async fn a_pass_carries_the_retire_mark_before_its_own_calls() {
 }
 
 /// Agents given as [`Fixed`] gives them, whose next read, once
-/// [`Gated::hold_next`] is called, waits until it is let go.
+/// [`Gated::hold_next`] is called, waits until [`Gated::release`].
 struct Gated {
     fixed: Fixed,
     hold: std::sync::atomic::AtomicBool,
@@ -1183,6 +1183,18 @@ impl Gated {
 
     fn hold_next(&self) {
         self.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Lets the held read go on.
+    fn release(&self) {
+        self.open.notify_one();
+    }
+
+    /// Waits until the held read has begun.
+    async fn held(&self) {
+        while self.hold.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 }
 
@@ -1338,4 +1350,59 @@ async fn a_pass_under_way_when_a_term_begins_gives_way_to_the_term_s_pass() {
     assert!(b.driver().files_of_term());
     stop.send(()).unwrap();
     running.await.unwrap();
+}
+
+/// A pass whose read began in one term makes nothing in the next, in this
+/// order: A's read hangs; A's lease lapses; B takes it, reads the retire
+/// mark, finds nothing left, says `Retired` and hands the lease back once
+/// the keeper has deleted the ConfigMap; A leads again in a new term, and
+/// its read comes back with the file from before the mark. That pass makes
+/// no template, and an open with that file makes none either. Fails when a
+/// pass goes on with its agents in a term its read did not begin in.
+#[tokio::test]
+async fn a_pass_that_runs_on_into_a_new_term_makes_nothing_from_its_read() {
+    let r = rig().await;
+    let fake = r.fake.clone();
+    let before = file("notes", &[("v1", &["/data"])], "v1", 10);
+    let mut marked = crate::testing::agent_file("notes", &[("v1", &["/data"])], "v1", 10);
+    marked.retire = true;
+    let marked = crate::testing::read(&marked);
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    let a = Arc::new(Service::new(Arc::new(r.driver), Gated::of(&[])));
+    serve(&a.source.fixed, before.clone());
+    assert!(a.tick().await.unwrap().leading);
+    assert_eq!(fake.templates("growth").len(), 1);
+    let b = service(standby, Fixed::of(&[]));
+    serve(&b.source, marked);
+
+    a.source.hold_next();
+    let passing = {
+        let a = a.clone();
+        tokio::spawn(async move { a.tick().await })
+    };
+    a.source.held().await;
+    // A's lease lapses, and B retires the agent.
+    a.leadership().give_back().await.unwrap();
+    b.leadership().renew().await.unwrap();
+    assert!(b.tick().await.unwrap().leading);
+    assert!(fake.templates("growth").is_empty());
+    // The keeper deletes the ConfigMap, B hands the lease back, and A leads
+    // again.
+    b.source.0.lock().unwrap().agents.clear();
+    assert!(b.tick().await.unwrap().leading);
+    b.leadership().give_back().await.unwrap();
+    a.leadership().renew().await.unwrap();
+    fake.forget_calls();
+    a.source.release();
+    let tick = passing.await.unwrap().unwrap();
+    assert!(!tick.leading, "{tick:?}");
+    let c = tenir_record::agent::Caller::parse("support/nightly-triage").unwrap();
+    let late = a
+        .driver()
+        .open_session(&before, &session(&c, "late").ask())
+        .await
+        .unwrap_err();
+    assert!(matches!(late, crate::ask::OpenError::Later(_)), "{late:?}");
+    assert_eq!(fake.count("CreateActorTemplate"), 0);
+    assert!(fake.templates("growth").is_empty() && fake.actors("growth").is_empty());
 }

@@ -419,12 +419,14 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
         // versions no session is left on and retiring agents.
         let held = self.driver.templates().await.map_err(|e| e.to_string());
         for (config_map, file, from_last_file) in served {
-            // The lease may have run out during the pass.
-            if !self.leadership().acting() {
+            // The lease may have run out during the pass, and come back in a
+            // new term: the files were read in the term the pass began in,
+            // and the other replica may have acted on newer ones meanwhile.
+            if !self.leadership().acting() || self.leadership().term() != term {
                 tick.leading = false;
                 break;
             }
-            let templates = self.driver.ensure_templates(&file).await;
+            let templates = self.driver.ensure_templates_in(&file, term).await;
             if let (Some(events), Ok(done)) = (self.driver.events(), &templates) {
                 for t in done {
                     let template = t.template.as_deref().unwrap_or("with no name");
@@ -474,7 +476,7 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
             });
         }
         // The lease may have run out during the last agent's reach.
-        if !self.leadership().acting() {
+        if !self.leadership().acting() || self.leadership().term() != term {
             tick.leading = false;
         }
         if let Ok(held) = &held {

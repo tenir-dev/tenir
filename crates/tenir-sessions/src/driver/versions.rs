@@ -886,6 +886,41 @@ async fn a_request_that_spans_the_pass_after_the_config_map_s_delete_makes_nothi
     assert!(r.fake.actors(TEAM).is_empty() && r.fake.templates(TEAM).is_empty());
 }
 
+/// An open that passed its checks in one term writes no template in the
+/// next: its read of the template, before the create, outlasts a lapse of
+/// the lease, a term of the other replica and a new term of its own, and
+/// the open is refused as when the lease is lost. Fails when the template
+/// write is held only to the lease, not to the term.
+#[tokio::test]
+async fn an_open_checked_in_one_term_writes_no_template_in_the_next() {
+    let r = rig().await;
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    let file = notes();
+    r.driver.served([&file], Some(r.driver.leadership().term()));
+    r.fake.delay("GetActorTemplate", Duration::from_millis(300));
+    let c = caller("support/nightly-triage");
+    let late = session(&c, "late");
+    let ask = late.ask();
+    let opening = r.driver.open_session(&file, &ask);
+    let lapse = async {
+        while r.fake.in_server("GetActorTemplate") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        r.driver.leadership().give_back().await.unwrap();
+        standby.leadership().renew().await.unwrap();
+        standby.leadership().give_back().await.unwrap();
+        r.driver.leadership().renew().await.unwrap();
+    };
+    let (late, ()) = tokio::join!(opening, lapse);
+    let late = late.unwrap_err();
+    assert!(
+        matches!(late, OpenError::Later(Error::NotLeader { .. })),
+        "{late:?}"
+    );
+    assert_eq!(r.fake.count("CreateActorTemplate"), 0);
+    assert!(r.fake.templates(TEAM).is_empty() && r.fake.actors(TEAM).is_empty());
+}
+
 /// A session that Agent Substrate keeps `DELETING` after a retiring
 /// pass's end is ended once and counted once: the next pass leaves it to
 /// go, and the agent is said retired with it counted once. Fails when the
