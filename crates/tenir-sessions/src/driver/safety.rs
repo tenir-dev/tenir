@@ -1537,12 +1537,12 @@ async fn a_session_on_a_draining_worker_is_suspended_synchronously_without_kept_
     assert_eq!(r.fake.suspend_modes(), [ate::DurabilityMode::Synchronous]);
 }
 
-// ---- `503 … connection termination` is no proof of a dead process ----
+// ---- A dead process: the guard of a revert for one ----
 
 /// A running session of `agent` with a durable save: opened, resumed,
 /// saved synchronously and resumed again, as the session on a real cluster was
 /// before its process was made to exit. The save is Substrate's own call, not the
-/// driver's, so the driver's guard knows no suspend of it.
+/// driver's, so the driver's guard knows no cut of it.
 async fn saved_running(r: &Rig, agent: &DriverFile, name: &str) -> String {
     let actor = running(r, agent, name).await;
     r.control
@@ -1553,60 +1553,119 @@ async fn saved_running(r: &Rig, agent: &DriverFile, name: &str) -> String {
     actor
 }
 
-/// The door saw a 503 now.
-fn seen_now() -> RevertFor {
-    RevertFor::ConnectionTermination {
-        seen: tokio::time::Instant::now(),
+/// A settle time of the tests' replicas: what a new leader waits before a
+/// request it let in may count.
+const SETTLE: Duration = Duration::from_millis(300);
+
+/// A revert for a dead process whose first request was let in at `since`.
+fn dead_since(since: tokio::time::Instant) -> RevertFor {
+    RevertFor::DeadProcess {
+        since,
+        settle: SETTLE,
     }
 }
 
-/// A revert for `503 … connection termination` reverts a running
-/// session whose process exited, when the driver is not suspending
-/// it; while a suspend of it is under way, and for the quiet time after,
-/// it reverts nothing, since a request the suspend cut gets the same answer.
-/// A crash Substrate reports is reverted whatever the driver does.
-/// In real time, with a quiet time of 300 ms.
+/// A rig whose replica has led for longer than [`SETTLE`].
+async fn settled_rig() -> Rig {
+    let r = rig().await;
+    tokio::time::sleep(SETTLE + Duration::from_millis(20)).await;
+    r
+}
+
+/// A dead process is reverted: a running session with a durable save, no
+/// cut of the driver's since its first request was let in, and a replica
+/// that has led past its settle time. The `Reverted` Event says why in
+/// plain words, and a crash of another session in the same window writes
+/// its own. Fails when one agent's reverts share one series.
 #[tokio::test]
-async fn no_revert_for_a_connection_termination_while_the_driver_suspends_or_just_has() {
-    let mut r = rig().await;
-    let quiet = Duration::from_millis(300);
-    r.driver.set_suspend_quiet(quiet);
-    // Past a new leader's first crash window, which allows one revert.
-    r.driver.set_crash_window(quiet);
+async fn a_dead_process_is_reverted_and_the_event_says_why() {
+    let mut r = settled_rig().await;
+    let written = super::tests::add_events(&mut r.driver, Duration::from_secs(60));
+    let events = r.driver.events().unwrap().clone();
     let agent = notes();
-    tokio::time::sleep(quiet).await;
-
-    // A process that exited, and no suspend: reverted.
     let dead = saved_running(&r, &agent, "dead").await;
+    let since = tokio::time::Instant::now();
     r.fake.kill_process(TEAM, &dead);
-    assert!(!r.driver.suspending(&dead));
-    let done = r.driver.revert(&agent, &dead, seen_now()).await.unwrap();
+    let done = r
+        .driver
+        .revert(&agent, &dead, dead_since(since))
+        .await
+        .unwrap();
     assert!(matches!(done, Reverted::Done(_)), "{done:?}");
-    assert_eq!(r.fake.count("RevertActor"), 1);
+    assert_eq!(state(&r, &dead), ate::ActorState::Suspended);
+    events.settled().await;
+    assert_eq!(written.reasons(), ["Reverted"]);
+    let said = written.creates()[0].message.clone().unwrap();
+    assert!(said.contains(DEAD_PROCESS_SAID), "{said}");
+    // A crash of another session of the agent, within the same window, is
+    // an Event of its own with Agent Substrate's crash message, which the
+    // first does not hide.
+    let other = saved_running(&r, &agent, "other").await;
+    r.fake.kill_sandbox(TEAM, &other);
+    let done = r
+        .driver
+        .revert(&agent, &other, RevertFor::Crash)
+        .await
+        .unwrap();
+    assert!(matches!(done, Reverted::Done(_)), "{done:?}");
+    events.settled().await;
+    assert_eq!(written.reasons(), ["Reverted", "Reverted"]);
+    let said = written.creates()[1].message.clone().unwrap();
+    assert!(
+        said.contains(&other) && said.contains("Agent Substrate's crash message"),
+        "{said}"
+    );
+}
 
-    // A suspend under way: the 503 is the cut of a request in flight.
+/// The guard's rule on the driver's own cuts: a suspend of the session
+/// under way when the first request was let in, or one that ended at or
+/// after it, explains the 503s, and the driver reverts nothing, at once,
+/// with no read. A request let in after the suspend ended is not explained
+/// by it. Fails when the suspend's end is not compared with when the
+/// request was let in.
+#[tokio::test]
+async fn a_suspend_that_ended_after_the_first_request_was_let_in_explains_its_503() {
+    let r = settled_rig().await;
+    let agent = notes();
     let live = saved_running(&r, &agent, "live").await;
-    r.fake.delay("SuspendActor", Duration::from_millis(200));
-    let (suspended, during) =
-        tokio::join!(r.driver.suspend(&agent, &live, SuspendFor::Idle), async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            assert!(r.driver.suspending(&live));
-            r.driver.revert(&agent, &live, seen_now()).await
-        });
-    assert!(matches!(suspended.unwrap(), Suspended::Done(_)));
-    assert_eq!(during.unwrap(), Reverted::Suspending);
-    assert_eq!(r.fake.count("RevertActor"), 1, "nothing more was reverted");
-
-    // Just suspended: the router resumes it for the next request, and a
-    // late report of the cut request reverts nothing either.
+    let before = tokio::time::Instant::now();
+    let suspended = r
+        .driver
+        .suspend(&agent, &live, SuspendFor::Idle)
+        .await
+        .unwrap();
+    assert!(matches!(suspended, Suspended::Done(_)));
     r.control.resume_actor(TEAM, &live).await.unwrap();
-    let after = r.driver.revert(&agent, &live, seen_now()).await.unwrap();
-    assert_eq!(after, Reverted::Suspending);
-    assert_eq!(r.fake.count("RevertActor"), 1);
-    // Another session is not covered by that suspend.
-    assert!(!r.driver.suspending(&dead));
+    r.fake.kill_process(TEAM, &live);
+    r.fake.forget_calls();
+    assert_eq!(
+        r.driver
+            .revert(&agent, &live, dead_since(before))
+            .await
+            .unwrap(),
+        Reverted::Explained
+    );
+    assert_eq!(r.fake.count("GetActor"), 0, "no read for a cut");
+    let after = tokio::time::Instant::now();
+    let done = r
+        .driver
+        .revert(&agent, &live, dead_since(after))
+        .await
+        .unwrap();
+    assert!(matches!(done, Reverted::Done(_)), "{done:?}");
+}
 
-    // A crash that Substrate reports is reverted, suspend or not.
+/// The same rule for the driver's own revert, end and open: a request let
+/// in before a revert of the session ended, before its end, or before a
+/// session of the same name was opened, explains nothing about the session
+/// there now. Fails when only suspends are known to the guard.
+#[tokio::test]
+async fn a_revert_an_end_or_an_open_after_the_first_request_explains_its_503() {
+    let r = settled_rig().await;
+    let agent = notes();
+    // A revert: the 503 of a request it cut, reported late.
+    let live = saved_running(&r, &agent, "reverted").await;
+    let before = tokio::time::Instant::now();
     r.fake.kill_sandbox(TEAM, &live);
     let crashed = r
         .driver
@@ -1614,136 +1673,90 @@ async fn no_revert_for_a_connection_termination_while_the_driver_suspends_or_jus
         .await
         .unwrap();
     assert!(matches!(crashed, Reverted::Done(_)), "{crashed:?}");
-
-    // Once the quiet time has passed, the answer is taken again.
-    r.control.resume_actor(TEAM, &live).await.unwrap();
-    tokio::time::sleep(quiet + Duration::from_millis(50)).await;
-    assert!(!r.driver.suspending(&live));
-    r.fake.kill_process(TEAM, &live);
-    let done = r.driver.revert(&agent, &live, seen_now()).await.unwrap();
-    assert!(matches!(done, Reverted::Done(_)), "{done:?}");
-}
-
-/// The guard's first rule: **the time compared is the door's.**
-/// A 503 the door saw within the quiet time after a suspend of the session
-/// ended is the suspend's, however late the revert is asked: here, asked
-/// once the quiet time since the suspend's end has passed, when a guard
-/// that looked at the time of the ask would have reverted. The order held:
-/// the suspend ends; the door sees the 503 (`seen`); the quiet time passes
-/// since the suspend's end; the revert is asked with `seen`, and reverts
-/// nothing. The same 503 seen after the quiet time is a dead process.
-#[tokio::test]
-async fn a_revert_compares_the_time_the_door_saw_the_503_not_the_time_it_is_asked() {
-    let mut r = rig().await;
-    let quiet = Duration::from_millis(400);
-    r.driver.set_suspend_quiet(quiet);
-    let agent = notes();
-    tokio::time::sleep(quiet).await;
-    let live = saved_running(&r, &agent, "live").await;
-    let suspended = r
-        .driver
-        .suspend(&agent, &live, SuspendFor::Idle)
-        .await
-        .unwrap();
-    assert!(matches!(suspended, Suspended::Done(_)));
-    let ended = tokio::time::Instant::now();
     r.control.resume_actor(TEAM, &live).await.unwrap();
     r.fake.kill_process(TEAM, &live);
-    // The door sees the 503 a quarter of the quiet time after the end.
-    tokio::time::sleep(quiet / 4).await;
-    let seen = tokio::time::Instant::now();
-    // Asked once the quiet time since the suspend's end has passed.
-    tokio::time::sleep_until(ended + quiet + Duration::from_millis(50)).await;
-    assert!(
-        !r.driver.suspending(&live),
-        "by the time of the ask, no suspend explains a 503"
-    );
-    assert!(r.driver.suspending_at(&live, seen));
-    let late = r
-        .driver
-        .revert(&agent, &live, RevertFor::ConnectionTermination { seen })
-        .await
-        .unwrap();
-    assert_eq!(late, Reverted::Suspending);
-    assert_eq!(r.fake.count("RevertActor"), 0);
-    // A 503 the door saw after the quiet time is taken.
-    let done = r.driver.revert(&agent, &live, seen_now()).await.unwrap();
-    assert!(matches!(done, Reverted::Done(_)), "{done:?}");
-}
-
-/// The guard's second rule: **a suspend and a revert of one
-/// session are serialised.** A revert for a 503 asked while a suspend of
-/// the session is under way reverts nothing, at once: the suspend is marked
-/// before anything else. A revert for a crash, which no suspend explains,
-/// asked during the suspend waits for it, reads the session again, finds it
-/// suspended and reverts nothing. The order held: the suspend is marked and
-/// holds the session's lock; the revert for a crash is asked and waits; the
-/// suspend ends; the revert reads `SUSPENDED` and answers `Nothing`, with no
-/// `RevertActor` sent.
-#[tokio::test]
-async fn a_revert_asked_during_a_suspend_of_the_session_waits_for_it_and_reverts_nothing() {
-    let mut r = rig().await;
-    let quiet = Duration::from_millis(300);
-    r.driver.set_suspend_quiet(quiet);
-    let agent = notes();
-    tokio::time::sleep(quiet).await;
-    let live = saved_running(&r, &agent, "live").await;
-    r.fake.delay("SuspendActor", Duration::from_millis(200));
-    let order = std::sync::Mutex::new(Vec::new());
-    let (suspended, (terminated, crashed)) = tokio::join!(
-        async {
-            let s = r.driver.suspend(&agent, &live, SuspendFor::Save).await;
-            order.lock().unwrap().push("suspend ended");
-            s
-        },
-        async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            let terminated = r.driver.revert(&agent, &live, seen_now()).await;
-            order.lock().unwrap().push("revert for a 503 answered");
-            order.lock().unwrap().push("revert for a crash asked");
-            let crashed = r.driver.revert(&agent, &live, RevertFor::Crash).await;
-            order.lock().unwrap().push("revert for a crash answered");
-            (terminated, crashed)
-        }
-    );
-    assert!(matches!(suspended.unwrap(), Suspended::Done(_)));
-    assert_eq!(terminated.unwrap(), Reverted::Suspending);
-    let crashed = crashed.unwrap();
-    assert!(matches!(crashed, Reverted::Nothing(_)), "{crashed:?}");
-    assert_eq!(r.fake.count("RevertActor"), 0);
     assert_eq!(
-        *order.lock().unwrap(),
-        [
-            "revert for a 503 answered",
-            "revert for a crash asked",
-            "suspend ended",
-            "revert for a crash answered"
-        ]
+        r.driver
+            .revert(&agent, &live, dead_since(before))
+            .await
+            .unwrap(),
+        Reverted::Explained,
+        "a request the revert cut"
     );
+    // An end, and a new session opened under the same name.
+    let old = saved_running(&r, &agent, "again").await;
+    let before = tokio::time::Instant::now();
+    let ended = r
+        .driver
+        .end_session(&agent, &old, EndFor::Caller)
+        .await
+        .unwrap();
+    assert!(matches!(ended, Ended::Deleted(_)), "{ended:?}");
+    let new = saved_running(&r, &agent, "again").await;
+    assert_eq!(new, old, "the same name, the same actor");
+    r.fake.kill_process(TEAM, &new);
+    assert_eq!(
+        r.driver
+            .revert(&agent, &new, dead_since(before))
+            .await
+            .unwrap(),
+        Reverted::Explained,
+        "a request let in before the end and the open"
+    );
+    assert_eq!(r.fake.count("RevertActor"), 1);
 }
 
-/// The guard's third rule: **a termination that came back as
-/// suspending, suspended or later is never reverted.** The driver reads
-/// the session again before a revert, and reverts only one Agent Substrate
-/// reads `RUNNING` (or `CRASHED`). The order held: the door sees a 503;
-/// the session reads `SUSPENDING` (Later), then `SUSPENDED` (Nothing), then
-/// `RUNNING` again after a resume, each time with no `RevertActor`; by then
-/// the report is older than the quiet time, and a repeat of it reverts
-/// nothing either.
+/// The guard's rule after a change of leader: a request let in before the
+/// replica had led for its settle time (the agent's answer limit and the
+/// time a log line takes) counts for nothing, even once that time has
+/// passed; one let in after it does. Fails when the settle time is not
+/// compared with when the request was let in.
 #[tokio::test]
-async fn a_termination_that_came_back_suspending_or_suspended_is_never_reverted() {
-    let mut r = rig().await;
-    let quiet = Duration::from_millis(400);
-    r.driver.set_suspend_quiet(quiet);
+async fn a_request_let_in_in_a_new_leader_s_settle_time_counts_for_nothing() {
+    let r = rig().await;
     let agent = notes();
-    tokio::time::sleep(quiet).await;
+    let dead = saved_running(&r, &agent, "dead").await;
+    r.fake.kill_process(TEAM, &dead);
+    let early = tokio::time::Instant::now();
+    let term = r.driver.leadership().term_since().unwrap();
+    assert!(
+        early < term + SETTLE,
+        "the test's first steps took the settle time"
+    );
+    tokio::time::sleep_until(term + SETTLE + Duration::from_millis(20)).await;
+    assert_eq!(
+        r.driver
+            .revert(&agent, &dead, dead_since(early))
+            .await
+            .unwrap(),
+        Reverted::Explained
+    );
+    assert_eq!(r.fake.count("RevertActor"), 0);
+    let done = r
+        .driver
+        .revert(&agent, &dead, dead_since(tokio::time::Instant::now()))
+        .await
+        .unwrap();
+    assert!(matches!(done, Reverted::Done(_)), "{done:?}");
+}
+
+/// The guard's rule on the session's state: the driver reads the session
+/// first, and reverts for a dead process only one Agent Substrate reads
+/// `RUNNING`. A crashed one is the list's to find and revert for the crash;
+/// one between two states is not reverted; a suspended one is not either.
+/// None of them is asked again. Fails when the state is not read, or a
+/// crashed session is reverted for a dead process.
+#[tokio::test]
+async fn a_session_not_read_running_is_not_reverted_for_a_dead_process() {
+    let r = settled_rig().await;
+    let agent = notes();
     let live = saved_running(&r, &agent, "live").await;
-    let seen = tokio::time::Instant::now();
-    let why = RevertFor::ConnectionTermination { seen };
+    let since = tokio::time::Instant::now();
+    let why = dead_since(since);
     r.fake.set_state(TEAM, &live, ate::ActorState::Suspending);
     assert_eq!(
         r.driver.revert(&agent, &live, why).await.unwrap(),
-        Reverted::Later {
+        Reverted::NotRunning {
             state: "suspending".into()
         }
     );
@@ -1751,41 +1764,105 @@ async fn a_termination_that_came_back_suspending_or_suspended_is_never_reverted(
     let nothing = r.driver.revert(&agent, &live, why).await.unwrap();
     assert!(matches!(nothing, Reverted::Nothing(_)), "{nothing:?}");
     r.control.resume_actor(TEAM, &live).await.unwrap();
-    tokio::time::sleep_until(seen + quiet).await;
+    r.fake.kill_sandbox(TEAM, &live);
     assert_eq!(
         r.driver.revert(&agent, &live, why).await.unwrap(),
-        Reverted::Suspending,
-        "a report older than the quiet time is no proof"
+        Reverted::NotRunning {
+            state: "crashed".into()
+        }
     );
     assert_eq!(r.fake.count("RevertActor"), 0);
+    assert_eq!(state(&r, &live), ate::ActorState::Crashed);
 }
 
-/// The guard's second rule after a change of leader:
-/// a replica that has just started to act takes no
-/// `503 … connection termination` the door saw in its first quiet time as
-/// a dead process, even once that time has passed: the other replica may
-/// have been suspending the session before the handover, and the new
-/// leader cannot know.
+/// The guard's rule that a suspend and a revert of one session are
+/// serialised: a revert for a dead process asked while a suspend of the
+/// session is under way reverts nothing, at once, since the suspend is
+/// marked first; a revert for a crash asked meanwhile waits for the suspend,
+/// reads the session suspended and reverts nothing. The order held: the
+/// suspend is marked and holds the session's lock; the revert for a dead
+/// process is answered; the revert for a crash is asked and waits; the
+/// suspend ends; the revert for a crash reads `SUSPENDED`.
 #[tokio::test]
-async fn a_replica_that_just_took_the_lease_reverts_nothing_on_a_connection_termination() {
-    let mut r = rig().await;
-    let quiet = Duration::from_millis(400);
-    r.driver.set_suspend_quiet(quiet);
+async fn a_revert_asked_during_a_suspend_of_the_session_waits_for_it_and_reverts_nothing() {
+    let r = settled_rig().await;
+    let agent = notes();
+    let live = saved_running(&r, &agent, "live").await;
+    let since = tokio::time::Instant::now();
+    r.fake.delay("SuspendActor", Duration::from_millis(200));
+    let order = std::sync::Mutex::new(Vec::new());
+    let (suspended, (dead, crashed)) = tokio::join!(
+        async {
+            let s = r.driver.suspend(&agent, &live, SuspendFor::Save).await;
+            order.lock().unwrap().push("suspend ended");
+            s
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let dead = r.driver.revert(&agent, &live, dead_since(since)).await;
+            order
+                .lock()
+                .unwrap()
+                .push("revert for a dead process answered");
+            order.lock().unwrap().push("revert for a crash asked");
+            let crashed = r.driver.revert(&agent, &live, RevertFor::Crash).await;
+            order.lock().unwrap().push("revert for a crash answered");
+            (dead, crashed)
+        }
+    );
+    assert!(matches!(suspended.unwrap(), Suspended::Done(_)));
+    assert_eq!(dead.unwrap(), Reverted::Explained);
+    let crashed = crashed.unwrap();
+    assert!(matches!(crashed, Reverted::Nothing(_)), "{crashed:?}");
+    assert_eq!(r.fake.count("RevertActor"), 0);
+    assert_eq!(
+        *order.lock().unwrap(),
+        [
+            "revert for a dead process answered",
+            "revert for a crash asked",
+            "suspend ended",
+            "revert for a crash answered"
+        ]
+    );
+}
+
+/// Past the bound on reverts, a dead process is left running: a replica
+/// that has not led alone for the crash window reverts a session once, and
+/// the next dead process of it is neither reverted nor left crashed; one
+/// with no durable save is left running too. Agent Substrate runs both.
+/// Fails when the bound gives up a running session as a crash's does.
+#[tokio::test]
+async fn past_the_bound_or_with_no_save_a_dead_process_is_left_running() {
+    let r = settled_rig().await;
     let agent = notes();
     let dead = saved_running(&r, &agent, "dead").await;
     r.fake.kill_process(TEAM, &dead);
-    assert!(r.driver.suspending(&dead));
-    let seen = tokio::time::Instant::now();
-    let why = RevertFor::ConnectionTermination { seen };
-    assert_eq!(
-        r.driver.revert(&agent, &dead, why).await.unwrap(),
-        Reverted::Suspending
-    );
-    // The term's quiet time is over: a 503 seen in it is still explained.
-    let term = r.driver.leadership().term_since().unwrap();
-    tokio::time::sleep_until(term + quiet + Duration::from_millis(20)).await;
-    assert!(r.driver.suspending_at(&dead, seen));
-    assert_eq!(r.fake.count("RevertActor"), 0);
+    let done = r
+        .driver
+        .revert(&agent, &dead, dead_since(tokio::time::Instant::now()))
+        .await
+        .unwrap();
+    assert!(matches!(done, Reverted::Done(_)), "{done:?}");
+    r.control.resume_actor(TEAM, &dead).await.unwrap();
+    r.fake.kill_process(TEAM, &dead);
+    let left = r
+        .driver
+        .revert(&agent, &dead, dead_since(tokio::time::Instant::now()))
+        .await
+        .unwrap();
+    assert!(matches!(left, Reverted::LeftRunning { .. }), "{left:?}");
+    assert_eq!(state(&r, &dead), ate::ActorState::Running);
+    // No durable save.
+    let bare = running(&r, &agent, "bare").await;
+    r.fake.kill_process(TEAM, &bare);
+    let left = r
+        .driver
+        .revert(&agent, &bare, dead_since(tokio::time::Instant::now()))
+        .await
+        .unwrap();
+    assert!(matches!(left, Reverted::LeftRunning { .. }), "{left:?}");
+    assert_eq!(state(&r, &bare), ate::ActorState::Running);
+    assert_eq!(r.fake.count("RevertActor"), 1);
 }
 
 /// A session with no durable snapshot (opened, run, and
@@ -2228,27 +2305,37 @@ async fn a_crash_reported_late_is_reverted_once_substrate_reports_it() {
 
 /// A resume that fails took 31 s and ten 503s on a cluster, the
 /// session `RESUMING` meanwhile. A revert asked then, for a crash or for a
-/// connection termination, reverts nothing and is no failure: a later pass
-/// looks again, and finds it `CRASHED` once the resume has failed.
+/// dead process, reverts nothing and is no failure: a later pass looks
+/// again for the crash, and finds it `CRASHED` once the resume has failed.
 #[tokio::test]
 async fn a_revert_during_a_slow_failed_resume_waits_for_a_later_pass() {
-    let mut r = rig().await;
-    let quiet = Duration::from_millis(200);
-    r.driver.set_suspend_quiet(quiet);
-    tokio::time::sleep(quiet).await;
+    let r = settled_rig().await;
     let agent = notes();
     let live = saved_running(&r, &agent, "live").await;
+    let since = tokio::time::Instant::now();
     r.fake.set_state(TEAM, &live, ate::ActorState::Resuming);
-    for why in [RevertFor::Crash, seen_now()] {
-        let later = r.driver.revert(&agent, &live, why).await.unwrap();
-        assert_eq!(
-            later,
-            Reverted::Later {
-                state: "resuming".into()
-            },
-            "{why:?}"
-        );
-    }
+    let later = r
+        .driver
+        .revert(&agent, &live, RevertFor::Crash)
+        .await
+        .unwrap();
+    assert_eq!(
+        later,
+        Reverted::Later {
+            state: "resuming".into()
+        }
+    );
+    let dead = r
+        .driver
+        .revert(&agent, &live, dead_since(since))
+        .await
+        .unwrap();
+    assert_eq!(
+        dead,
+        Reverted::NotRunning {
+            state: "resuming".into()
+        }
+    );
     assert_eq!(r.fake.count("RevertActor"), 0);
     r.fake.set_state(TEAM, &live, ate::ActorState::Crashed);
     let done = r

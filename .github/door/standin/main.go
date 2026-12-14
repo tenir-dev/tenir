@@ -84,7 +84,17 @@
 // A request with the header `x-test-dead-process` gets from the router
 // what Agent Substrate's router answers for an actor whose process exited:
 // 503, `text/plain`, and Envoy's words for a connection reset before the
-// answer's headers, `… reset reason: connection termination`, as seen on a real Agent Substrate.
+// answer's headers, `… reset reason: connection termination`, as seen on a
+// real Agent Substrate, with no `x-envoy-upstream-service-time`: the
+// router wrote it itself. With the value `agent`, the same answer comes
+// from the agent's own process, which the router marks as it marks every
+// answer an actor sends: with `x-envoy-upstream-service-time`.
+//
+// A request with the header `x-test-router-refuses` gets from the router
+// its own 503 for a session Agent Substrate reads crashed, in Agent
+// Substrate's words, with no `x-envoy-upstream-service-time`: the router
+// wrote it. With the value `agent`, the agent's own process sends the same
+// answer, which the router marks with that header.
 //
 // A request with the header `x-test-restored` gets from the router an
 // answer on which the agent says `Tenir-Session-Restored:
@@ -295,7 +305,19 @@ func router(out string) http.Handler {
 		// Envoy, answers with its own reply for a reset upstream, as the
 		// caller read it at the door on a real Agent Substrate, and as a request
 		// that a suspend cut reads it.
-		if r.Header.Get("x-test-dead-process") != "" {
+		if refuses := r.Header.Get("x-test-router-refuses"); refuses != "" {
+			if refuses == "agent" {
+				w.Header().Set("x-envoy-upstream-service-time", "4")
+			}
+			w.Header().Set("content-type", "text/plain")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, "actor "+r.Header.Get("ate-target-actor")+" unavailable: AssignWorker prerequisite not met for Actor: "+r.Header.Get("ate-target-actor")+" (got: ACTOR_STATE_CRASHED, want ACTOR_STATE_SUSPENDED)")
+			return
+		}
+		if dead := r.Header.Get("x-test-dead-process"); dead != "" {
+			if dead == "agent" {
+				w.Header().Set("x-envoy-upstream-service-time", "4")
+			}
 			w.Header().Set("content-type", "text/plain")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = io.WriteString(w, connectionTermination)

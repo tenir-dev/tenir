@@ -115,18 +115,7 @@ async fn serve(door: Door<MemoryLease>, tls: Arc<Tls>) -> SocketAddr {
 }
 
 async fn rig_with(file: DriverFile) -> Rig {
-    rig_quiet(file, None).await
-}
-
-/// A rig whose driver's quiet time after a suspend is `quiet`, or
-/// [`crate::driver::SUSPEND_QUIET`].
-async fn rig_quiet(file: DriverFile, quiet: Option<Duration>) -> Rig {
-    rig_tuned(file, |driver| {
-        if let Some(quiet) = quiet {
-            driver.set_suspend_quiet(quiet);
-        }
-    })
-    .await
+    rig_tuned(file, |_| {}).await
 }
 
 /// A rig whose driver `tune` sets before the door takes it.
@@ -2863,6 +2852,107 @@ async fn a_reservation_outlives_the_question_envoy_gives_up_and_the_retry_finds_
         made,
         "the retry opened nothing"
     );
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+}
+
+/// A new session's open takes longer than a reservation is kept, and the
+/// door gives up its question during the open: the session reserved to
+/// make its room stays reserved while the open runs and for the hold time
+/// after it ends, so a third new session is refused meanwhile before
+/// anything is opened for it, and the first one's retry gets in. Fails when
+/// the hold time counts from the first question: the third takes the
+/// reserved session once the hold has passed, during the open.
+#[tokio::test]
+async fn an_open_slower_than_the_hold_time_keeps_its_reservation_and_the_retry_gets_in() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 1;
+    }))
+    .await;
+    r.door.set_hold(Duration::from_millis(500));
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.delay("CreateActor", Duration::from_millis(1500));
+    let door = r.door.clone();
+    let first = tokio::spawn(async move {
+        door.decide(&serving("x", Claims::Pod(LISTED_POD), Some("new")))
+            .await
+    });
+    under_way(&r, "CreateActor").await;
+    first.abort();
+    let _ = first.await;
+    let made = r.fake.count("CreateActor");
+    // Past the hold time, with the open still running.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(r.fake.in_server("CreateActor"), 1, "the open still runs");
+    let third = r
+        .door
+        .decide(&serving("x", Claims::Pod(LISTED_POD), Some("third")))
+        .await;
+    assert!(is_at_once(&third), "{third:?}");
+    assert_eq!(
+        r.fake.count("CreateActor"),
+        made,
+        "nothing opened for third"
+    );
+    for _ in 0..200 {
+        if r.fake.in_server("CreateActor") == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let again = r
+        .door
+        .decide(&serving("x", Claims::Pod(LISTED_POD), Some("new")))
+        .await;
+    assert!(matches!(again, Decision::Allowed { .. }), "{again:?}");
+    assert_eq!(
+        r.fake.count("CreateActor"),
+        made,
+        "the retry opened nothing"
+    );
+    assert_eq!(state(&r, &one), ActorState::Suspended);
+}
+
+/// A reservation whose new session's caller never comes back goes once the
+/// hold time has passed since the open ended: until then a third new
+/// session is refused, and after it the third makes its room with the
+/// session that was reserved. Fails when reservations are never given up:
+/// the third is refused for the whole term.
+#[tokio::test]
+async fn a_reservation_nobody_comes_back_for_is_given_up_after_the_hold_time() {
+    let r = settled_rig(quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.at_once = 1;
+    }))
+    .await;
+    r.door.set_hold(Duration::from_millis(500));
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.delay("CreateActor", Duration::from_millis(300));
+    let door = r.door.clone();
+    let first = tokio::spawn(async move {
+        door.decide(&serving("x", Claims::Pod(LISTED_POD), Some("new")))
+            .await
+    });
+    under_way(&r, "CreateActor").await;
+    first.abort();
+    let _ = first.await;
+    for _ in 0..200 {
+        if r.fake.in_server("CreateActor") == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    r.fake.delay("CreateActor", Duration::ZERO);
+    let third = r
+        .door
+        .decide(&serving("x", Claims::Pod(LISTED_POD), Some("third")))
+        .await;
+    assert!(is_at_once(&third), "still reserved: {third:?}");
+    assert_eq!(state(&r, &one), ActorState::Running);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let (_third, _) = let_in(&r, Claims::Pod(LISTED_POD), "third").await;
     assert_eq!(state(&r, &one), ActorState::Suspended);
 }
 

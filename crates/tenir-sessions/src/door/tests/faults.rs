@@ -2,20 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! What goes wrong in a session's life: a crash, which
-//! is reverted to its last durable save; a 503 the door's access log shows,
-//! which nothing acts on; a draining worker, whose sessions are suspended.
-//! In real time, with the driver's quiet time after a suspend cut short.
+//! is reverted to its last durable save; a process that answers nothing to
+//! two requests in a row, which is reverted too, and any other 503 the
+//! door's access log shows, which nothing acts on; a draining worker, whose
+//! sessions are suspended. In real time.
 
 use super::*;
-use crate::driver::{SuspendFor, Suspended};
+use crate::driver::{RevertFor, SuspendFor, Suspended};
 
-/// The quiet time of these tests' drivers.
-const QUIET: Duration = Duration::from_millis(600);
-
-/// A rig whose driver's quiet time is [`QUIET`], and whose replica has led
-/// for longer than that and than the answer limit, 1 s.
+/// A rig whose replica has led for longer than the answer limit, 1 s.
 async fn settled(file: DriverFile) -> Rig {
-    let r = rig_quiet(file, Some(QUIET)).await;
+    let r = rig_with(file).await;
     r.door.set_slack(Duration::ZERO);
     tokio::time::sleep(Duration::from_millis(1100)).await;
     r
@@ -28,8 +25,8 @@ fn kept() -> DriverFile {
 
 /// A session `name` that runs, saved once by the driver synchronously, and
 /// resumed again by a request still in flight: its actor, the request's id
-/// and when the save began. The save ended the quiet time before this
-/// returns, so no suspend explains a 503 from now on.
+/// and when the save began. The request was let in after the save ended,
+/// so the save explains no 503 of it.
 async fn saved(r: &Rig, file: &DriverFile, name: &str) -> (String, String, std::time::SystemTime) {
     let (actor, id) = let_in(r, Claims::Pod(LISTED_POD), name).await;
     r.door.logged(&line(&id, 200));
@@ -40,15 +37,15 @@ async fn saved(r: &Rig, file: &DriverFile, name: &str) -> (String, String, std::
         .unwrap();
     assert!(matches!(done, Suspended::Done(_)), "{done:?}");
     let save = r.driver.last_save(&actor).unwrap();
-    tokio::time::sleep(QUIET + Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
     let (again, id) = let_in(r, Claims::Pod(LISTED_POD), name).await;
     assert_eq!(again, actor);
     (actor, id, save)
 }
 
 /// The access-log line of `request_id` answered with Agent Substrate's
-/// router's `503 … connection termination`, which the door sent
-/// `ended_ago` before now.
+/// router's own `503 … connection termination`, which the door passed on
+/// (`via_upstream`, no flag, no service-time header) `ended_ago` before now.
 fn terminated_line(request_id: &str, ended_ago: Duration) -> StreamAccessLogsMessage {
     let mut message = timed_line(request_id, ended_ago);
     let response = message.http_logs.as_mut().unwrap().log_entry[0]
@@ -57,7 +54,115 @@ fn terminated_line(request_id: &str, ended_ago: Duration) -> StreamAccessLogsMes
         .unwrap();
     response.response_code = Some(503);
     response.response_body_bytes = CONNECTION_TERMINATION.len() as u64;
+    response.response_code_details = "via_upstream".into();
     message
+}
+
+/// The same line with the router's `x-envoy-upstream-service-time`, as the
+/// door's metadata carries it: an answer the agent's own process sent, here
+/// with the router's very words.
+fn own_line(request_id: &str) -> StreamAccessLogsMessage {
+    let mut message = terminated_line(request_id, Duration::ZERO);
+    message.http_logs.as_mut().unwrap().log_entry[0]
+        .common_properties
+        .get_or_insert_default()
+        .metadata = Some(Metadata {
+        filter_metadata: [(
+            ANSWER_METADATA.to_owned(),
+            Struct {
+                fields: [(
+                    ANSWER_SERVICE_TIME.to_owned(),
+                    Value {
+                        kind: Some(ValueKind::StringValue("4".into())),
+                    },
+                )]
+                .into(),
+            },
+        )]
+        .into(),
+    });
+    message
+}
+
+/// The line of `request_id` of a 200 the agent's own process sent: the
+/// router's service-time header in the door's metadata.
+fn own_answer_line(request_id: &str) -> StreamAccessLogsMessage {
+    let mut message = own_line(request_id);
+    message.http_logs.as_mut().unwrap().log_entry[0]
+        .response
+        .as_mut()
+        .unwrap()
+        .response_code = Some(200);
+    message
+}
+
+/// The line of `request_id` of the 503 the door's own Envoy wrote when its
+/// connection to the router dropped, with the router's very body and no
+/// service-time header: with the flag `UC` (`flagged`), or with Envoy's
+/// details of its own reset in place of `via_upstream`.
+fn door_own_line(request_id: &str, flagged: bool) -> StreamAccessLogsMessage {
+    let mut message = terminated_line(request_id, Duration::ZERO);
+    let entry = &mut message.http_logs.as_mut().unwrap().log_entry[0];
+    if flagged {
+        entry
+            .common_properties
+            .get_or_insert_default()
+            .response_flags = Some(ResponseFlags {
+            upstream_connection_termination: true,
+            ..Default::default()
+        });
+    } else {
+        entry.response.as_mut().unwrap().response_code_details =
+            "upstream_reset_before_response_started{connection_termination}".into();
+    }
+    message
+}
+
+/// The line of `request_id` of a 503 Agent Substrate's router wrote itself
+/// with other words than its words for a process gone, `bytes` long, such
+/// as its refusal of a session it reads crashed: passed on (`via_upstream`),
+/// no flag, no service-time header.
+fn router_refusal_line(request_id: &str, bytes: u64) -> StreamAccessLogsMessage {
+    let mut message = terminated_line(request_id, Duration::ZERO);
+    message.http_logs.as_mut().unwrap().log_entry[0]
+        .response
+        .as_mut()
+        .unwrap()
+        .response_body_bytes = bytes;
+    message
+}
+
+/// One request of session `name`, let in, answered as the stand-in router
+/// answers it, and its line sent to the door's log: the router's own 503
+/// for a process that is gone ([`terminated_line`]), else a line of the
+/// status. Returns the actor and the status.
+async fn routed(r: &Rig, name: &str) -> (String, u16) {
+    let q = serving("x", Claims::Pod(LISTED_POD), Some(name));
+    let id = request_id(&q);
+    let answer = r.ask(q).await;
+    let actor = target(&answer)
+        .unwrap_or_else(|| panic!("{name}: {answer:?}"))
+        .strip_prefix("growth/")
+        .unwrap()
+        .to_owned();
+    let got = r.fake.request("growth", &actor);
+    if got.status == 503 && got.message == CONNECTION_TERMINATION {
+        r.door.logged(&terminated_line(&id, Duration::ZERO));
+    } else {
+        r.door.logged(&line(&id, u32::from(got.status)));
+    }
+    (actor, got.status)
+}
+
+/// Past [`DEAD_APART`] since the last line, and for the next request to be
+/// the second in a row.
+async fn apart() {
+    tokio::time::sleep(super::super::dead::DEAD_APART + Duration::from_millis(100)).await;
+}
+
+/// Past [`DEAD_LINES_LATE`]: a revert asked would be under way or done.
+async fn past_the_wait() {
+    tokio::time::sleep(DEAD_LINES_LATE + Duration::from_millis(500)).await;
 }
 
 /// What `Tenir-Session-Restored` an allowed answer carries.
@@ -241,35 +346,516 @@ async fn a_lost_revert_answer_then_a_resume_is_counted_and_said_after_a_list() {
     .await;
 }
 
-/// A 503 the
-/// door's log shows is acted on by nothing, whatever its body. A session
-/// whose process is dead while Agent Substrate reads it running is left as
-/// it is: no revert, no read of Agent Substrate, no refusal; its next
-/// request is let in and reads the router's 503 again, and its caller can
-/// end it. Another 503, from a session Agent Substrate reads crashed, costs
-/// no read either: the sweep's list finds the crash.
+/// A process that answers nothing to two requests in a row, a second
+/// apart, while Agent Substrate reads its session running, is reverted to
+/// its last durable save: the second request has had the router's 503, the
+/// next is let in once the revert is over, finds the session at its save,
+/// and its answers carry `Tenir-Session-Restored`. Nothing is asked before
+/// the wait for late lines has passed.
 #[tokio::test]
-async fn a_503_the_door_reports_is_acted_on_by_nothing() {
+async fn a_process_that_answers_nothing_to_two_requests_in_a_row_is_reverted() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let (one, id, save) = saved(&r, &file, "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.kill_process("growth", &one);
+    assert_eq!(routed(&r, "one").await.1, 503);
+    apart().await;
+    assert_eq!(routed(&r, "one").await.1, 503);
+    assert_eq!(r.fake.count("RevertActor"), 0, "not before the wait");
+    assert!(
+        until(DEAD_LINES_LATE + Duration::from_secs(2), || r
+            .fake
+            .count("RevertActor")
+            == 1)
+        .await,
+        "no revert"
+    );
+    assert!(
+        until(Duration::from_secs(1), || state(&r, &one)
+            == ActorState::Suspended)
+        .await
+    );
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    assert_eq!(restored_of(&r.ask(q).await), Some(restored_value(save)));
+    assert_eq!(
+        r.fake.request("growth", &one).status,
+        200,
+        "back at its save"
+    );
+}
+
+/// An agent's own 503, with the router's very words but the router's
+/// service-time header, twice in a row: no revert, no read of Agent
+/// Substrate. Fails when the header is not looked at.
+#[tokio::test]
+async fn an_agent_s_own_503_twice_in_a_row_reverts_nothing() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let (one, id, _) = saved(&r, &file, "one").await;
+    r.door.logged(&own_line(&id));
+    apart().await;
+    let (_, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.fake.forget_calls();
+    r.door.logged(&own_line(&id));
+    past_the_wait().await;
+    assert_eq!(r.fake.count("RevertActor"), 0);
+    assert_eq!(r.fake.count("GetActor"), 0, "{:?}", r.fake.calls());
+    assert_eq!(state(&r, &one), ActorState::Running);
+}
+
+/// One request that got the router's 503 is no proof: nothing is reverted,
+/// and the session keeps its place, its next request let in. Two lines of
+/// one request are one. Fails when one line makes the proof.
+#[tokio::test]
+async fn one_request_s_503_reverts_nothing_and_its_line_twice_is_one() {
     let file = kept();
     let r = settled(file.clone()).await;
     let (one, id, _) = saved(&r, &file, "one").await;
     r.fake.kill_process("growth", &one);
-    r.fake.forget_calls();
     r.door.logged(&terminated_line(&id, Duration::ZERO));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    apart().await;
+    r.door.logged(&terminated_line(&id, Duration::ZERO));
+    past_the_wait().await;
     assert_eq!(r.fake.count("RevertActor"), 0);
-    assert_eq!(r.fake.count("GetActor"), 0, "{:?}", r.fake.calls());
     assert_eq!(state(&r, &one), ActorState::Running);
-    // Its next request is let in, and gets the router's 503 again.
     let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
-    let id = request_id(&q);
     assert_eq!(
         target(&r.ask(q).await).as_deref(),
         Some(&*format!("growth/{one}"))
     );
-    assert_eq!(r.fake.request("growth", &one).status, 503);
+}
+
+/// A request in flight when the driver's own suspend ran got the router's
+/// 503 from the cut: its line counts for nothing, and with a second
+/// request's 503 after it, nothing is reverted. Fails when the guard does
+/// not know the driver's suspends.
+#[tokio::test]
+async fn a_503_of_a_request_the_driver_s_suspend_cut_counts_for_nothing() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let (one, id, _) = saved(&r, &file, "one").await;
+    let done = r
+        .driver
+        .suspend(&file, &one, SuspendFor::Save)
+        .await
+        .unwrap();
+    assert!(matches!(done, Suspended::Done(_)), "{done:?}");
     r.door.logged(&terminated_line(&id, Duration::ZERO));
-    // Another 503, its body not the router's words.
+    apart().await;
+    // The next request resumes it; its process is gone after that.
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let id = request_id(&q);
+    assert!(target(&r.ask(q).await).is_some());
+    assert_eq!(r.fake.request("growth", &one).status, 200);
+    r.fake.kill_process("growth", &one);
+    r.door.logged(&terminated_line(&id, Duration::ZERO));
+    past_the_wait().await;
+    assert_eq!(r.fake.count("RevertActor"), 0);
+    assert_eq!(state(&r, &one), ActorState::Running);
+}
+
+/// A request let in before its caller ended the session, and a new session
+/// opened under the same name: the first request's 503 counts for nothing
+/// against the new session, whose process then fails one request. Fails
+/// when the guard does not know the driver's ends and opens.
+#[tokio::test]
+async fn a_503_of_a_request_let_in_before_an_end_and_a_new_open_counts_for_nothing() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let (old, id, _) = saved(&r, &file, "one").await;
+    let ended = r.ask(end_of(Claims::Pod(LISTED_POD), "one")).await;
+    assert_eq!(refusal(&ended).0, 204);
+    let (new, _, _) = saved(&r, &file, "one").await;
+    assert_eq!(new, old, "the same name, the same actor");
+    r.door.logged(&terminated_line(&id, Duration::ZERO));
+    apart().await;
+    r.fake.kill_process("growth", &new);
+    assert_eq!(routed(&r, "one").await.1, 503);
+    past_the_wait().await;
+    assert_eq!(r.fake.count("RevertActor"), 0);
+    assert_eq!(state(&r, &new), ActorState::Running);
+}
+
+/// A replica that has just taken the lease counts no 503 of a request it
+/// let in before it had led for the agent's answer limit (3 s here) and the
+/// time a log line takes: with a second request's 503 after that time,
+/// nothing is reverted. Fails without the settle time.
+#[tokio::test]
+async fn a_503_of_a_request_let_in_in_a_new_leader_s_settle_time_counts_for_nothing() {
+    let file = quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.answer_within = every("3s");
+    });
+    let r = rig_with(file.clone()).await;
+    r.door.set_slack(Duration::ZERO);
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    let term = r.driver.leadership().term_since().unwrap();
+    assert!(
+        term.elapsed() < Duration::from_secs(2),
+        "the rig took {:?}",
+        term.elapsed()
+    );
+    r.door.logged(&line(&id, 200));
+    // A save, so that a revert would have something to go back to.
+    let done = r
+        .driver
+        .suspend(&file, &one, SuspendFor::Save)
+        .await
+        .unwrap();
+    assert!(matches!(done, Suspended::Done(_)), "{done:?}");
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let id = request_id(&q);
+    assert!(target(&r.ask(q).await).is_some());
+    assert_eq!(r.fake.request("growth", &one).status, 200);
+    r.fake.kill_process("growth", &one);
+    r.door.logged(&terminated_line(&id, Duration::ZERO));
+    tokio::time::sleep_until(term + Duration::from_millis(3100)).await;
+    assert_eq!(routed(&r, "one").await.1, 503);
+    past_the_wait().await;
+    assert_eq!(r.fake.count("RevertActor"), 0);
+    assert_eq!(state(&r, &one), ActorState::Running);
+}
+
+/// A session whose process answers nothing to two requests in a row and
+/// that Agent Substrate holds no durable save of is left as it is: not
+/// reverted, not marked crashed, not refused, and it keeps its place; its
+/// next request is let in and reads the router's 503, and its caller can
+/// end it. The same holds past the bound on reverts (the driver's tests).
+/// Fails when such a session is given up as a crashed one is.
+#[tokio::test]
+async fn a_dead_process_with_no_save_is_left_running_in_its_place() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.kill_process("growth", &one);
+    assert_eq!(routed(&r, "one").await.1, 503);
+    apart().await;
+    assert_eq!(routed(&r, "one").await.1, 503);
+    past_the_wait().await;
+    assert_eq!(r.fake.count("RevertActor"), 0);
+    assert_eq!(state(&r, &one), ActorState::Running);
+    assert_eq!(r.door.running(), std::slice::from_ref(&one), "its place");
+    assert_eq!(
+        routed(&r, "one").await.1,
+        503,
+        "let in, and the router's 503"
+    );
+    let ended = r.ask(end_of(Claims::Pod(LISTED_POD), "one")).await;
+    assert_eq!(refusal(&ended).0, 204);
+}
+
+/// The door's own Envoy answers the router's very 503 when its connection
+/// to the router drops, as when the router restarts: a volley of such
+/// lines, two requests in a row for each of four saved sessions, flagged
+/// `UC` for two of them and with Envoy's details of its own reset for the
+/// other two, reverts none and reads nothing of Agent Substrate. Fails
+/// when either mark is not looked at.
+#[tokio::test]
+async fn a_volley_of_the_door_s_own_503s_reverts_no_session() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let mut sessions = Vec::new();
+    for n in 0..4 {
+        let (actor, id, _) = saved(&r, &file, &format!("s{n}")).await;
+        sessions.push((actor, id, n < 2));
+    }
+    r.fake.forget_calls();
+    for (_, id, flagged) in &sessions {
+        r.door.logged(&door_own_line(id, *flagged));
+    }
+    apart().await;
+    for (n, (_, _, flagged)) in sessions.iter().enumerate() {
+        let (_, id) = let_in(&r, Claims::Pod(LISTED_POD), &format!("s{n}")).await;
+        r.door.logged(&door_own_line(&id, *flagged));
+    }
+    past_the_wait().await;
+    assert_eq!(r.fake.count("RevertActor"), 0);
+    assert_eq!(r.fake.count("GetActor"), 0, "{:?}", r.fake.calls());
+    for (actor, _, _) in &sessions {
+        assert_eq!(state(&r, actor), ActorState::Running);
+    }
+}
+
+/// The other door pod's line of an answer the session's own process sent
+/// after the first counted 503 comes after the second one's, within the
+/// wait for late lines: the driver reads it once the wait is over, and
+/// asks no revert. Fails without that second look.
+#[tokio::test]
+async fn an_answer_of_the_process_whose_line_comes_late_stops_the_revert() {
+    // An answer limit of 5 s: the request whose answer comes late is still
+    // counted in flight when its line comes.
+    let file = quick(|f| {
+        f.settings.suspend_after = every("1h");
+        f.settings.answer_within = every("5s");
+    });
+    let r = settled_rig_for(file.clone(), 5).await;
+    let (one, first, _) = saved(&r, &file, "one").await;
+    // A request in flight beside the first, answered by the process later.
+    let (_, late) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&terminated_line(&first, Duration::ZERO));
+    apart().await;
+    let (_, second) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&terminated_line(&second, Duration::ZERO));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    r.door.logged(&own_answer_line(&late));
+    past_the_wait().await;
+    assert_eq!(r.fake.count("RevertActor"), 0);
+    assert_eq!(state(&r, &one), ActorState::Running);
+}
+
+/// A session past `saveEvery` whose router's 503 was just counted is not
+/// saved: neither when that line ends its last request in flight nor at a
+/// sweep. Once its own process answers again it is saved. Fails when a
+/// counted 503 does not hold the save.
+#[tokio::test]
+async fn a_session_with_a_counted_503_is_not_saved_until_its_process_answers() {
+    let r = settled_rig_for(
+        quick(|f| {
+            f.settings.suspend_after = every("1h");
+            f.settings.save_every = Some(every("1s"));
+        }),
+        1,
+    )
+    .await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    r.door.logged(&terminated_line(&id, Duration::ZERO));
+    assert_eq!(r.door.sweep().await, Swept::default());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(r.fake.count("SuspendActor"), 0, "saved with a 503 held");
+    assert_eq!(state(&r, &one), ActorState::Running);
+    let (_, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&own_answer_line(&id));
+    assert!(
+        until(Duration::from_secs(2), || state(&r, &one)
+            == ActorState::Suspended)
+        .await,
+        "not saved once its process answered"
+    );
+    assert_eq!(r.fake.suspend_modes(), [DurabilityMode::Synchronous]);
+}
+
+/// A session idle past `suspendAfter` whose router's 503 was counted gets
+/// no idle suspend; once its own process answers again, and has been idle
+/// that long since, it does. Fails when a counted 503 does not hold the
+/// idle suspend.
+#[tokio::test]
+async fn a_session_with_a_counted_503_gets_no_idle_suspend_until_its_process_answers() {
+    let r = settled(quick(|_| {})).await;
+    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&terminated_line(&id, Duration::ZERO));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(r.door.sweep().await, Swept::default());
+    assert_eq!(state(&r, &one), ActorState::Running);
+    let (_, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+    r.door.logged(&own_answer_line(&id));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        r.door.sweep().await.suspended,
+        [(one.clone(), SuspendFor::Idle)]
+    );
+}
+
+/// A session's sandbox dies; the door lets the next request in from
+/// memory, and the router refuses it itself, with Agent Substrate's words
+/// for a session it reads crashed. That line makes the driver read the
+/// session at once, with no pass and no sweep: read `CRASHED`, it is
+/// reverted for the crash, and the next request gets it as of its last
+/// save, with `Tenir-Session-Restored`. Fails when the line reads nothing.
+#[tokio::test]
+async fn the_router_s_own_refusal_of_a_crashed_session_reverts_it_at_once() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let (one, id, save) = saved(&r, &file, "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.kill_sandbox("growth", &one);
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let id = request_id(&q);
+    assert!(target(&r.ask(q).await).is_some(), "let in from memory");
+    let refused = r.fake.request("growth", &one);
+    assert_eq!(refused.status, 503);
+    r.door
+        .logged(&router_refusal_line(&id, refused.message.len() as u64));
+    assert!(
+        until(Duration::from_secs(2), || r.fake.count("RevertActor") == 1).await,
+        "no revert after the router's refusal"
+    );
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    assert_eq!(restored_of(&r.ask(q).await), Some(restored_value(save)));
+    assert_eq!(r.fake.request("growth", &one).status, 200);
+}
+
+/// The router's own refusal of a session Agent Substrate reads running
+/// makes one read of it and changes nothing.
+#[tokio::test]
+async fn the_router_s_own_refusal_of_a_running_session_changes_nothing() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let (one, id, _) = saved(&r, &file, "one").await;
+    r.fake.forget_calls();
+    r.door.logged(&router_refusal_line(&id, 120));
+    assert!(until(Duration::from_secs(1), || r.fake.count("GetActor") == 1).await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(r.fake.count("RevertActor"), 0);
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+    assert_eq!(state(&r, &one), ActorState::Running);
+}
+
+/// An agent's own 503 in other words than the router's, even Agent
+/// Substrate's words for a crashed session, reads nothing: its answer
+/// carries the router's service-time header. Fails when an agent can make
+/// the driver read its session.
+#[tokio::test]
+async fn an_agent_s_own_503_in_other_words_reads_nothing() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let (one, id, _) = saved(&r, &file, "one").await;
+    r.fake.forget_calls();
+    let mut agents = own_line(&id);
+    agents.http_logs.as_mut().unwrap().log_entry[0]
+        .response
+        .as_mut()
+        .unwrap()
+        .response_body_bytes = 188;
+    r.door.logged(&agents);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(r.fake.count("GetActor"), 0, "{:?}", r.fake.calls());
+    assert_eq!(state(&r, &one), ActorState::Running);
+}
+
+/// The router's refusals of one session make one read of it within
+/// [`LOOK_AGAIN_EVERY`], and a refusal after that time makes another.
+/// Fails without the rule for one session.
+#[tokio::test]
+async fn the_router_s_refusals_read_one_session_once_every_five_seconds() {
+    let r = settled_rig_for(
+        quick(|f| {
+            f.settings.suspend_after = every("1h");
+            f.settings.answer_within = every("10s");
+        }),
+        1,
+    )
+    .await;
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let (_, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
+        ids.push(id);
+    }
+    r.fake.forget_calls();
+    for id in &ids[..3] {
+        r.door.logged(&router_refusal_line(id, 120));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(r.fake.count("GetActor"), 1, "{:?}", r.fake.calls());
+    tokio::time::sleep(LOOK_AGAIN_EVERY).await;
+    r.door.logged(&router_refusal_line(&ids[3], 120));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(r.fake.count("GetActor"), 2, "a read again past the 5 s");
+}
+
+/// A read that fails gives its slot back: after [`LOOKS_AT_ONCE`] reads
+/// that Agent Substrate refuses, the router's refusal of another session
+/// is still read. Fails when a failed read keeps its slot.
+#[tokio::test]
+async fn a_read_that_fails_gives_its_slot_back() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let mut ids = Vec::new();
+    for n in 0..=LOOKS_AT_ONCE {
+        let (_, id) = let_in(&r, Claims::Pod(LISTED_POD), &format!("s{n}")).await;
+        ids.push(id);
+    }
+    r.fake.forget_calls();
+    r.fake.fail(
+        "GetActor",
+        Code::Internal,
+        "the read fails",
+        u32::try_from(LOOKS_AT_ONCE).unwrap(),
+    );
+    for id in &ids[..LOOKS_AT_ONCE] {
+        r.door.logged(&router_refusal_line(id, 120));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(r.fake.count("GetActor"), LOOKS_AT_ONCE);
+    r.door
+        .logged(&router_refusal_line(&ids[LOOKS_AT_ONCE], 120));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        r.fake.count("GetActor"),
+        LOOKS_AT_ONCE + 1,
+        "its slot was given back"
+    );
+}
+
+/// A read of a crashed session that began before one of the driver's own
+/// acts on the session ended (here a revert whose call failed, which
+/// leaves the session crashed) is not acted on: the session is not marked
+/// crashed from it and no revert starts from it. Fails when the read is
+/// acted on whatever ended since it began.
+#[tokio::test]
+async fn a_read_that_began_before_the_driver_s_own_act_ended_is_not_acted_on() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let (one, id, _) = saved(&r, &file, "one").await;
+    r.fake.kill_sandbox("growth", &one);
+    r.fake.delay("GetActor", Duration::from_millis(600));
+    r.door.logged(&router_refusal_line(&id, 120));
+    under_way(&r, "GetActor").await;
+    r.fake.delay("GetActor", Duration::ZERO);
+    r.fake
+        .fail("RevertActor", Code::Internal, "the revert fails", 1);
+    let reverted = r.driver.revert(&file, &one, RevertFor::Crash).await;
+    assert!(reverted.is_err(), "{reverted:?}");
+    assert_eq!(r.fake.count("RevertActor"), 1);
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(
+        r.fake.count("RevertActor"),
+        1,
+        "a revert from the stale read"
+    );
+    assert!(!lock(&r.door.inner.flight).life.crashed.contains_key(&one));
+}
+
+/// A volley of the router's own refusals reads each session once within
+/// [`LOOK_AGAIN_EVERY`], and at most [`LOOKS_AT_ONCE`] sessions at once;
+/// the rest are left to the pass.
+#[tokio::test]
+async fn a_volley_of_the_router_s_refusals_reads_each_session_once_and_few_at_once() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let mut ids = Vec::new();
+    for n in 0..LOOKS_AT_ONCE + 2 {
+        let q = serving("x", Claims::Pod(LISTED_POD), Some(&format!("s{n}")));
+        let first = request_id(&q);
+        assert!(target(&r.ask(q).await).is_some());
+        let (_, second) = let_in(&r, Claims::Pod(LISTED_POD), &format!("s{n}")).await;
+        ids.push((first, second));
+    }
+    r.fake.forget_calls();
+    r.fake.delay("GetActor", Duration::from_millis(400));
+    for (first, second) in &ids {
+        r.door.logged(&router_refusal_line(first, 120));
+        r.door.logged(&router_refusal_line(second, 120));
+    }
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(
+        r.fake.count("GetActor"),
+        LOOKS_AT_ONCE,
+        "{:?}",
+        r.fake.calls()
+    );
+    assert_eq!(r.fake.most_at_once("GetActor"), LOOKS_AT_ONCE);
+}
+
+/// Another 503, its body not the router's words, from a session Agent
+/// Substrate reads crashed, is acted on by nothing and costs no read: the
+/// sweep's list finds the crash.
+#[tokio::test]
+async fn another_503_is_acted_on_by_nothing() {
+    let file = kept();
+    let r = settled(file.clone()).await;
     let (two, id) = let_in(&r, Claims::Pod(LISTED_POD), "two").await;
     r.fake.kill_sandbox("growth", &two);
     r.fake.forget_calls();
@@ -283,9 +869,6 @@ async fn a_503_the_door_reports_is_acted_on_by_nothing() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(r.fake.count("RevertActor"), 0);
     assert_eq!(r.fake.count("GetActor"), 0, "{:?}", r.fake.calls());
-    // The caller ends the dead one; the name opens a new session.
-    let ended = r.ask(end_of(Claims::Pod(LISTED_POD), "one")).await;
-    assert_eq!(refusal(&ended).0, 204);
 }
 
 /// A session that
@@ -299,7 +882,6 @@ async fn a_session_a_new_leader_will_not_revert_yet_is_reverted_once_it_may() {
     let file = quick(|_| {});
     let window = Duration::from_secs(6);
     let r = rig_tuned(file.clone(), |d| {
-        d.set_suspend_quiet(QUIET);
         d.set_crash_window(window);
     })
     .await;
@@ -448,18 +1030,28 @@ async fn a_session_on_a_draining_worker_is_suspended_once_its_request_ends_and_r
 /// The worker of a session reserved to make room starts to drain while
 /// the new session's actor is opened: the drain suspends the session at
 /// once, as any other on that worker, one suspend in one slot, and the new
-/// session takes the place it frees with no other suspend. Fails when the
-/// reservation reads as a suspend under way, which the drain skips.
+/// session takes the place it frees with no other suspend. The worker runs
+/// the reserved session and [`DRAIN_AT_ONCE`] less one others, so the
+/// drain's slots are full with the reserved session in one of them: a
+/// second suspend of it, for the room, would run beside the drain's and go
+/// past the slots. Fails when the reservation reads as a suspend under
+/// way, which the drain skips, or when the session is suspended twice.
 #[tokio::test]
 async fn a_drain_suspends_a_reserved_session_during_the_open_in_one_slot() {
     let r = two_workers(quick(|f| {
         f.settings.suspend_after = every("1h");
-        f.settings.at_once = 1;
+        f.settings.at_once = u32::try_from(DRAIN_AT_ONCE).unwrap();
     }))
     .await;
-    let (one, id) = let_in(&r, Claims::Pod(LISTED_POD), "one").await;
-    r.door.logged(&line(&id, 200));
-    assert_eq!(worker_of(&r, &one).as_deref(), Some("w1"));
+    let mut sessions = Vec::new();
+    for n in 0..DRAIN_AT_ONCE {
+        let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), &format!("s{n}")).await;
+        r.door.logged(&line(&id, 200));
+        assert_eq!(worker_of(&r, &actor).as_deref(), Some("w1"));
+        sessions.push(actor);
+    }
+    // The quietest: its answer ended first.
+    let one = sessions[0].clone();
     r.fake.delay("CreateActor", Duration::from_secs(2));
     let door = r.door.clone();
     let for_new = tokio::spawn(async move {
@@ -471,6 +1063,7 @@ async fn a_drain_suspends_a_reserved_session_during_the_open_in_one_slot() {
             == 1)
         .await
     );
+    r.fake.delay("SuspendActor", Duration::from_millis(300));
     r.fake.drain_worker("w1");
     r.door.sweep().await;
     assert!(
@@ -480,10 +1073,23 @@ async fn a_drain_suspends_a_reserved_session_during_the_open_in_one_slot() {
         "the drain did not suspend the reserved session during the open"
     );
     assert_eq!(r.fake.in_server("CreateActor"), 1, "the open still runs");
+    let all = || {
+        sessions
+            .iter()
+            .all(|s| state(&r, s) == ActorState::Suspended)
+    };
+    assert!(
+        until(Duration::from_secs(2), all).await,
+        "every session suspended"
+    );
     let for_new = for_new.await.unwrap();
     assert!(matches!(for_new, Decision::Allowed { .. }), "{for_new:?}");
-    assert_eq!(r.fake.count("SuspendActor"), 1);
-    assert_eq!(r.fake.most_at_once("SuspendActor"), 1);
+    assert_eq!(
+        r.fake.count("SuspendActor"),
+        DRAIN_AT_ONCE,
+        "one suspend each"
+    );
+    assert_eq!(r.fake.most_at_once("SuspendActor"), DRAIN_AT_ONCE);
 }
 
 /// A session whose request outlasts the wait after its
@@ -744,8 +1350,7 @@ async fn a_room_suspend_does_not_pick_a_session_of_a_draining_worker() {
 }
 
 /// What the driver logs of a 503 the door answered for a request it let in,
-/// for a later change that tells a dead process apart on a real Agent
-/// Substrate: the line's flags, Envoy's details, the body's length and the
+/// as evidence of what a real Agent Substrate gives: the line's flags, Envoy's details, the body's length and the
 /// router's `x-envoy-upstream-service-time` from the door's metadata, and
 /// nothing of another status.
 #[test]
