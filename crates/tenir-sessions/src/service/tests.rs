@@ -11,7 +11,7 @@ use tonic::Code;
 
 use super::*;
 use crate::config::{Found, Loaded};
-use crate::driver::tests::{control_config, driver_of, rig};
+use crate::driver::tests::{add_events, control_config, driver_of, rig};
 use crate::driver::{Made, Unusable};
 use crate::leader::Timing;
 use crate::leader::memory::{Memory, MemoryLease};
@@ -999,14 +999,31 @@ async fn an_agent_served_from_its_last_file_has_nothing_ended_or_deleted() {
     assert_eq!(fake.actors("growth").len(), 1);
 }
 
-/// The templates of an agent no ConfigMap names are left alone: the
-/// keeper takes them. Fails when a pass deletes them.
+/// The templates of an agent that no ConfigMap names any more go once two
+/// passes in a row of the term, whose reads succeeded, find no actor on
+/// them: not after one pass, not across a pass that could not read, not
+/// across a change of term. A template whose name has not a template's
+/// shape stays, and so does the template of an agent still served. Each
+/// delete is said on the driver's Lease. Fails when any one of these is
+/// not waited for, or when a name of another shape is taken for a
+/// template's.
 #[tokio::test]
-async fn templates_of_an_agent_no_config_map_names_are_left_alone() {
-    let r = rig().await;
+async fn a_template_of_an_agent_no_config_map_names_goes_after_two_passes_in_a_row() {
+    let mut r = rig().await;
+    let written = add_events(&mut r.driver, Duration::from_millis(10));
     let fake = r.fake.clone();
     let service = service(r.driver, Fixed::of(&["notes", "todos"]));
-    service.tick().await.unwrap();
+    assert!(service.tick().await.unwrap().leading);
+    let todos = fake
+        .templates("growth")
+        .into_iter()
+        .find(|t| t.starts_with("todos-"))
+        .unwrap();
+    // Another object of the team's atespace, whose name has not the shape
+    // of a template's.
+    let mut other = fake.template("growth", &todos).unwrap();
+    other.metadata.as_mut().unwrap().name = "todos-notahash".to_owned();
+    r.control.create_template(&other).await.unwrap();
     service
         .source
         .0
@@ -1014,13 +1031,108 @@ async fn templates_of_an_agent_no_config_map_names_are_left_alone() {
         .unwrap()
         .agents
         .retain(|a| a.config_map != "todos");
-    for _ in 0..2 {
-        let tick = service.tick().await.unwrap();
-        assert_eq!(tick.agents.len(), 1);
+    let left = |name: &str| fake.templates("growth").iter().any(|t| t == name);
+
+    assert!(service.tick().await.unwrap().leading);
+    assert!(left(&todos), "after one pass");
+    service.source.fail_next();
+    assert!(service.tick().await.is_err());
+    assert!(service.tick().await.unwrap().leading);
+    assert!(left(&todos), "a pass that could not read came in between");
+    service.leadership().give_back().await.unwrap();
+    service.leadership().renew().await.unwrap();
+    assert!(service.tick().await.unwrap().leading);
+    assert!(left(&todos), "a change of term came in between");
+    assert!(service.tick().await.unwrap().leading);
+    assert!(!left(&todos), "two passes in a row");
+    assert!(left("todos-notahash"), "not a template's name");
+    assert_eq!(fake.templates("growth").len(), 2, "notes' stays");
+
+    service.driver().events().unwrap().settled().await;
+    let said: Vec<_> = written
+        .creates()
+        .into_iter()
+        .filter(|e| e.reason.as_deref() == Some("TemplateDeleted"))
+        .collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0].involved_object.kind.as_deref(), Some("Lease"));
+    assert!(
+        said[0]
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains(&todos),
+        "{said:?}"
+    );
+}
+
+/// A template a session is on stays when its agent's file is gone: the
+/// session left behind is not ended, and keeps its template. Fails when a
+/// pass deletes a template an actor is on.
+#[tokio::test]
+async fn a_template_a_session_is_on_stays_when_its_agent_s_file_is_gone() {
+    let r = rig().await;
+    let fake = r.fake.clone();
+    let service = service(r.driver, Fixed::of(&["notes", "todos"]));
+    assert!(service.tick().await.unwrap().leading);
+    let file = service.agent(&Name::new("todos").unwrap()).unwrap();
+    let c = tenir_record::agent::Caller::parse("support/nightly-triage").unwrap();
+    service
+        .driver()
+        .open_session(&file, &session(&c, "s").ask())
+        .await
+        .unwrap();
+    service
+        .source
+        .0
+        .lock()
+        .unwrap()
+        .agents
+        .retain(|a| a.config_map != "todos");
+    fake.forget_calls();
+    for _ in 0..3 {
+        assert!(service.tick().await.unwrap().leading);
     }
+    assert_eq!(fake.count("DeleteActorTemplate"), 0);
     assert_eq!(fake.templates("growth").len(), 2);
+    assert_eq!(fake.actors("growth").len(), 1);
+}
+
+/// An agent whose ConfigMap cannot be read keeps its templates: served from
+/// its last file, or named by the ConfigMap's label alone, with no file of
+/// it ever served. Fails when a pass deletes a template of an agent that a
+/// ConfigMap it read still names.
+#[tokio::test]
+async fn an_agent_whose_config_map_cannot_be_read_keeps_its_templates() {
+    let r = rig().await;
+    let fake = r.fake.clone();
+    let service = service(r.driver, Fixed::of(&["notes", "todos"]));
+    assert!(service.tick().await.unwrap().leading);
+    // The templates of drafts, whose ConfigMap no pass could read.
+    let drafts = file("drafts", &[("v1", &["/data"])], "v1", 10);
+    service.driver().ensure_templates(&drafts).await.unwrap();
+    assert_eq!(fake.templates("growth").len(), 3);
+    unreadable(&service.source);
+    {
+        let mut loaded = service.source.0.lock().unwrap();
+        loaded.refused.push(Refused {
+            config_map: "drafts".into(),
+            agent: Some("drafts".into()),
+            reason: "settings.atOnce: at least 1".into(),
+        });
+        loaded.agents.retain(|a| a.config_map != "todos");
+        loaded.refused.push(Refused {
+            config_map: "todos-renamed".into(),
+            agent: Some("todos".into()),
+            reason: "settings.atOnce: at least 1".into(),
+        });
+    }
+    fake.forget_calls();
+    for _ in 0..3 {
+        assert!(service.tick().await.unwrap().leading);
+    }
+    assert_eq!(fake.templates("growth").len(), 3);
     assert!(version_writes(&fake).is_empty(), "{:?}", fake.calls());
-    assert_eq!(service.left_said.lock().unwrap().len(), 1);
 }
 
 /// Serves `file` as the only agent of `source`'s next reads.

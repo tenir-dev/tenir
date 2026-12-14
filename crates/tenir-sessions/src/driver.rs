@@ -3284,6 +3284,76 @@ impl<L: Lease> Driver<L> {
     }
 }
 
+impl<L: Lease> Driver<L> {
+    /// Deletes the template `name` of `agent`, an agent that no ConfigMap
+    /// names any more (a trial's draft version, or an agent whose file was
+    /// taken away), in `term`, the term of the pass that found it so: under
+    /// the agent's lock, once the files a pass served last still name no
+    /// such agent, a fresh list finds no actor on it, and a read finds it
+    /// there. Whether it was deleted now.
+    ///
+    /// Nothing can be put on it meanwhile: an open of a new session and a
+    /// move of a session of `agent` take the same lock, and under it each is
+    /// refused while no file served names the agent. A session left on the
+    /// template keeps it; this ends no session.
+    ///
+    /// The agent's ConfigMap is gone, so the delete is said in the log and
+    /// in a `TemplateDeleted` Event on the driver's Lease, one series for
+    /// each template; a delete Agent Substrate refuses is a `TemplateKept`
+    /// Event there, and a later pass looks again.
+    pub async fn delete_left_template(
+        &self,
+        agent: &Name,
+        name: &str,
+        term: u64,
+    ) -> Result<bool, Error> {
+        let _held = self.lock(agent).await;
+        self.require_in(term)?;
+        if self.files_held().files.contains_key(agent) {
+            return Ok(false);
+        }
+        let actors = self.control.list_actors(&self.atespace).await?;
+        if actors.iter().any(|a| a.template() == name) {
+            return Ok(false);
+        }
+        match self.control.get_template(&self.atespace, name).await {
+            Ok(_) => {}
+            Err(ControlError::NotFound(_)) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        self.require_in(term)?;
+        let said = |reason: Reason, said: String| {
+            eprintln!("tenir session-driver: {said}");
+            if let Some(events) = &self.events {
+                events.record_of(events.lease(), reason, name, said);
+            }
+        };
+        match self.control.delete_template(&self.atespace, name).await {
+            Ok(_) => {
+                self.refused_templates().remove(name);
+                said(
+                    Reason::TemplateDeleted,
+                    format!(
+                        "deleted template {name} of agent {agent}: no ConfigMap names the agent any more, and no session is on the template"
+                    ),
+                );
+                Ok(true)
+            }
+            Err(ControlError::NotFound(_)) => Ok(false),
+            Err(ControlError::FailedPrecondition(message)) => {
+                said(
+                    Reason::TemplateKept,
+                    format!(
+                        "kept template {name} of agent {agent}, which no ConfigMap names any more: Agent Substrate refused its delete ({message}); a later pass looks again"
+                    ),
+                );
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
 /// The version a session `actor` of `agent` moves to: the one the file
 /// marks "move everyone", when it can be used, for a serving session of an
 /// agent that is not retiring. The mark holds for the version it names: a
