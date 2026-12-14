@@ -5150,3 +5150,142 @@ async fn a_held_pause_says_that_a_merge_by_hand_pauses_the_schedules_and_the_rol
         said[0].body
     );
 }
+
+/// Tenir's closes on the pull requests from `branch`, and how many of them
+/// were opened: each counted once.
+async fn closes_and_opens(keeper: &Keeps, branch: &str, numbers: &[u64]) -> (usize, usize) {
+    let mut closes = 0;
+    for number in numbers {
+        let said = keeper
+            .host
+            .comments(&tenir_githost::ChangeRef {
+                number: *number,
+                branch: branch.to_owned(),
+            })
+            .await
+            .unwrap();
+        closes += said
+            .iter()
+            .filter(|c| c.body.starts_with(tenir_keeper::branch::CLOSED_BY_TENIR))
+            .count();
+    }
+    (closes, numbers.len())
+}
+
+/// Ticks `ticks` times, and gives the numbers of the pull requests opened
+/// from `branch`.
+async fn opened_from(keeper: &Keeps, branch: &str, ticks: usize) -> Vec<u64> {
+    let mut opened = Vec::new();
+    for _ in 0..ticks {
+        match keeper.tick().await {
+            Status::Opened { change, .. } => {
+                let found = keeper.host.find_change(branch).await.unwrap();
+                if found.is_some_and(|f| f.change.number == change) {
+                    opened.push(change);
+                }
+            }
+            Status::Failed { error } => panic!("{error}"),
+            _ => {}
+        }
+    }
+    opened
+}
+
+/// A person's own merge beside a pull request held before its change
+/// starts: Tenir closes the held one with its own mark, and opens the step
+/// again only once the driver leads. With main standing still after that,
+/// one close and one open, no more.
+#[tokio::test]
+async fn a_person_s_merge_beside_a_held_first_pull_request_closes_it_once_and_opens_it_once() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let keeper = keeper_with(
+        &dir,
+        &with_a_placed_agent(record(all, false, built_for_all)),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    let held = titled(&keeper, "Change tenir-workers's settings: the pause step").await;
+    let branch = held.change.branch.clone();
+    checks.driver_down("growth", DOWN);
+    assert!(matches!(
+        keeper.tick().await,
+        Status::AwaitingDrivers { .. }
+    ));
+    move_main_by_a_note(&keeper).await;
+    let opened = opened_from(&keeper, &branch, 4).await;
+    assert!(opened.is_empty(), "nothing opens while the driver is down");
+    closed_by_tenir(&keeper, &held).await;
+    checks.driver_leads("growth");
+    let opened = opened_from(&keeper, &branch, 1).await;
+    assert_eq!(opened.len(), 1, "opened again once the driver leads");
+    // Held again, with main standing still: no close, no open.
+    checks.driver_down("growth", DOWN);
+    let more = opened_from(&keeper, &branch, 6).await;
+    assert!(more.is_empty(), "{more:?}");
+    let mut numbers = vec![held.change.number];
+    numbers.extend(&opened);
+    assert_eq!(closes_and_opens(&keeper, &branch, &numbers).await, (1, 2));
+    assert_eq!(
+        open(&keeper)
+            .await
+            .iter()
+            .filter(|c| c.change.branch == branch)
+            .count(),
+        1,
+        "the step opened again is open and held"
+    );
+}
+
+/// A person's own merge beside the roll's pull request held inside Agent
+/// Substrate's upgrade, the only way main moves beside it there: Tenir
+/// closes it with its own mark, and opens the step again only once the
+/// driver leads. With main standing still after that, one close and one
+/// open, no more.
+#[tokio::test]
+async fn a_person_s_merge_beside_a_held_roll_inside_a_change_closes_it_once_and_opens_it_once() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let keeper = keeper_with(
+        &dir,
+        &built_before(&["agent-substrate", "tenir-workers"]),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the worker-pools step")),
+    )
+    .await;
+    let held = open(&keeper)
+        .await
+        .into_iter()
+        .find(|c| c.title.ends_with("the worker-pools step"))
+        .expect("the roll's pull request");
+    let branch = held.change.branch.clone();
+    checks.driver_down("growth", DOWN);
+    assert!(matches!(
+        keeper.tick().await,
+        Status::AwaitingDrivers { .. }
+    ));
+    move_main_by_a_note(&keeper).await;
+    let opened = opened_from(&keeper, &branch, 4).await;
+    assert!(opened.is_empty(), "nothing opens while the driver is down");
+    closed_by_tenir(&keeper, &held).await;
+    assert!(head(&keeper).await.platforms[&lab()].paused());
+    checks.driver_leads("growth");
+    let opened = opened_from(&keeper, &branch, 2).await;
+    assert_eq!(opened.len(), 1, "opened again once the driver leads");
+    checks.driver_down("growth", DOWN);
+    let more = opened_from(&keeper, &branch, 6).await;
+    assert!(more.is_empty(), "{more:?}");
+    let mut numbers = vec![held.change.number];
+    numbers.extend(&opened);
+    assert_eq!(closes_and_opens(&keeper, &branch, &numbers).await, (1, 2));
+}
