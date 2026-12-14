@@ -259,3 +259,30 @@ async fn a_sweep_moves_a_bounded_number_of_sessions() {
     assert_eq!(r.door.sweep().await.moved.len(), 2);
     assert_eq!(r.fake.count("UpdateActor"), n);
 }
+
+/// After a revert that also moved its session, the server's list holds the
+/// template the session is on now: the next sweep reads nothing and moves
+/// nothing. Fails when the list keeps the old template: that sweep reads
+/// the session again for a move it no longer needs.
+#[tokio::test]
+async fn after_a_revert_that_moved_its_session_the_next_sweep_reads_nothing() {
+    let (r, agents) = swapping().await;
+    let (actor, id) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    r.door.logged(&line(&id, 200));
+    r.driver
+        .suspend(&quick(|_| {}), &actor, SuspendFor::Save)
+        .await
+        .unwrap();
+    assert_eq!(r.fake.request("growth", &actor).status, 200);
+    pass(&r).await;
+    agents.set(marked());
+    r.fake.set_state("growth", &actor, ActorState::Crashed);
+    pass(&r).await;
+    r.door.sweep().await;
+    assert_eq!(state(&r, &actor), ActorState::Suspended);
+    assert_eq!(template(&r, &actor), template_of(&marked(), "v2"));
+    r.fake.forget_calls();
+    assert!(r.door.sweep().await.moved.is_empty());
+    assert_eq!(r.fake.count("GetActor"), 0, "{:?}", r.fake.calls());
+    assert_eq!(r.fake.count("UpdateActor"), 0);
+}

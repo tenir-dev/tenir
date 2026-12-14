@@ -734,6 +734,34 @@ async fn an_open_or_a_move_with_a_file_from_before_the_retire_mark_makes_nothing
     assert!(r.fake.actors(TEAM).is_empty() && r.fake.templates(TEAM).is_empty());
 }
 
+/// A session that Agent Substrate keeps `DELETING` after a retiring
+/// pass's end is ended once and counted once: the next pass leaves it to
+/// go, and the agent is said retired with it counted once. Fails when the
+/// next pass ends it again.
+#[tokio::test]
+async fn a_session_kept_deleting_is_ended_once_and_counted_once() {
+    let mut r = rig().await;
+    let written = add_events(&mut r.driver, Duration::from_millis(10));
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    let a = open(&r, &notes(), "a").await;
+    r.fake.delete_slowly(Duration::from_secs(60));
+    let first = pass(&r, &retiring()).await.retiring.unwrap();
+    assert_eq!(first.ended, std::slice::from_ref(&a));
+    assert_eq!(state(&r, &a), ate::ActorState::Deleting);
+    let second = pass(&r, &retiring()).await.retiring.unwrap();
+    assert!(second.ended.is_empty(), "{second:?}");
+    assert_eq!((second.left, second.done), (1, false));
+    r.fake.advance(Duration::from_secs(61));
+    assert!(r.fake.actor(TEAM, &a).is_none());
+    assert!(pass(&r, &retiring()).await.retiring.unwrap().done);
+    let retired = said(&r, &written, "Retired").await;
+    assert_eq!(retired.len(), 1, "{retired:?}");
+    assert!(
+        retired[0].contains("1 session(s) and 2 template(s)"),
+        "{retired:?}"
+    );
+}
+
 /// `n` sessions of `notes`, opened.
 async fn sessions(r: &Rig, n: usize) {
     for i in 0..n {
