@@ -17,11 +17,11 @@
 //! | `Reverted` | Warning | the agent's ConfigMap | a session was reverted to its last durable save, with why: Substrate's crash message, or that its process answered nothing; one series for each session and cause, up to 16 open at once, then one series for the rest |
 //! | `SessionRemoved` | Normal | the agent's ConfigMap | a session was deleted (an idle candidate, a half-made one, one of a retiring agent) |
 //! | `Moved` | Normal | the agent's ConfigMap | a suspended session was pointed at the template of the version marked "move everyone"; one series for each pair of versions |
-//! | `NotMoved` | Warning | the agent's ConfigMap | a session cannot move to the version marked "move everyone", since the two keep other directories: said once for each session and version |
+//! | `NotMoved` | Warning | the agent's ConfigMap | a session cannot move to the version marked "move everyone", since the two keep other directories: recorded once for each session and version, in a series of its own for the first 16 sessions open at once, and past them counted in one series for the agent, with the latest words |
 //! | `MoveFailed` | Warning | the agent's ConfigMap | a move failed: the session stays suspended on its version, and a later look tries again |
 //! | `TemplateDeleted` | Normal | the agent's ConfigMap | a template the agent's file no longer names, and no session is on, was deleted, or one of a retiring agent |
 //! | `TemplateKept` | Warning | the agent's ConfigMap | Agent Substrate refused the delete of such a template, with its message: kept, and a later pass looks again |
-//! | `Retired` | Normal | the agent's ConfigMap | a retiring agent has no session and no template left: its ConfigMap may go |
+//! | `Retired` | Normal | the agent's ConfigMap | a retiring agent has no session and no template left, as lists under the agent's lock read it: its ConfigMap may go. Said once by each replica that leads when it finds that, so once more after a change of leader |
 //! | `LeaseTaken` | Normal | the Lease | this replica began to act, taking a free lease or one another replica no longer held |
 //! | `LeaseLost` | Warning | the Lease | this replica acts again after its own lease lapsed |
 //!
