@@ -3304,7 +3304,7 @@ async fn an_approved_pull_request_that_restarts_workers_keeps_its_approval_throu
     );
     for words in [
         "The pull request stays open, and keeps its approval: Tenir merges it once every team's driver leads.",
-        "It merges only on the main it was made on, and while it is the plan's step: if main moves past it meanwhile, as a release of Tenir or a workload's coming-off can move it, or the plan changes under it, Tenir closes it and opens the step again from main as it is, and the approval given to it does not carry over.",
+        "It merges only on the main it was made on, and while it is the plan's step: if main moves past it meanwhile, as a release of Tenir or a workload's coming-off can move it, Tenir closes it and opens the step again from main as it is, and if the plan no longer leads to it, Tenir closes it and opens it again only if the record leads to it again. The approval given to it does not carry over.",
         "A person can still merge it by hand: it keeps its approval and its gate passed, since the gate does not read the cluster. Merged by hand, it pauses every task's schedule while the pull request that brings the new settings is still held until every team's driver has led for a minute; if they do not lead within an hour, the pause step fails and its undo lifts the pause.",
     ] {
         assert!(
@@ -4793,6 +4793,14 @@ async fn a_held_first_step_that_a_release_planned_away_never_merges() {
         "{said:#?}"
     );
     closed_by_tenir(&keeper, &held).await;
+    let said = keeper.host.comments(&held.change).await.unwrap();
+    let last = &said.last().unwrap().body;
+    assert!(
+        last.contains("the record no longer leads to it")
+            && last.contains("this step opens again only if the record leads to it again")
+            && !last.contains("Tenir opens the step again"),
+        "no promise that it opens again: {last}"
+    );
     checks.driver_leads("growth");
     let (opened, _) = tick_until(&keeper, |s| matches!(s, Status::Opened { .. })).await;
     assert!(opened[0].ends_with("the certificates step"), "{opened:#?}");

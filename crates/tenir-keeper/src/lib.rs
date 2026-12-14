@@ -4360,15 +4360,17 @@ where
             .platforms
             .get(&self.cluster)
             .is_some_and(|platform| self.restarts_on_merge(record, platform, found).is_some());
+        // Only a step the record still leads to opens again: after a pin,
+        // or a plan that changed, nothing may.
         let why = if !step {
-            "the plan changed while its merge was held for the session drivers, and it is no longer the step the record leads to: a release of Tenir, for one, can bring another version of a component."
+            "the plan changed while its merge was held for the session drivers, and the record no longer leads to it: a release of Tenir, for one, can bring another version of a component, and a pin can hold a component back. Tenir opens what the record leads to now, if anything, from main as it is; this step opens again only if the record leads to it again."
         } else if self.host.behind(&found.head).await? {
-            "main moved past it while its merge was held for the session drivers, by a change beside it such as a release of Tenir or a workload's coming-off, so it was made for a main that is gone."
+            "main moved past it while its merge was held for the session drivers, by a change beside it such as a release of Tenir, a workload's coming-off or a person's merge, so it was made for a main that is gone. Tenir opens the step again, from main as it is now, once every team's session driver leads."
         } else {
             return Ok(false);
         };
         let body = format!(
-            "{}: {why} Tenir opens the step the record leads to again, from main as it is now, once every team's session driver leads.\n\nThe approval given to this pull request does not carry over: it was given to other content, and the new pull request needs its own. Nobody declined it, so the record holds no decline.",
+            "{}: {why}\n\nThe approval given to this pull request does not carry over: it was given to other content, and the new pull request needs its own. Nobody declined it, so the record holds no decline.",
             branch::CLOSED_BY_TENIR
         );
         self.host.comment(&found.change, &body).await?;
@@ -6358,7 +6360,7 @@ const HELD_MERGE: &str = "Tenir holds the merge of this pull request";
 
 /// What becomes of a pull request held for the drivers when main moves
 /// past it, or the plan changes under it (`close_moved_hold`).
-const HELD_MOVED: &str = "It merges only on the main it was made on, and while it is the plan's step: if main moves past it meanwhile, as a release of Tenir or a workload's coming-off can move it, or the plan changes under it, Tenir closes it and opens the step again from main as it is, and the approval given to it does not carry over.";
+const HELD_MOVED: &str = "It merges only on the main it was made on, and while it is the plan's step: if main moves past it meanwhile, as a release of Tenir or a workload's coming-off can move it, Tenir closes it and opens the step again from main as it is, and if the plan no longer leads to it, Tenir closes it and opens it again only if the record leads to it again. The approval given to it does not carry over.";
 
 /// What a merge by hand of a pull request held for the drivers does, as
 /// Tenir says it on that pull request. The gate does not read the cluster.
