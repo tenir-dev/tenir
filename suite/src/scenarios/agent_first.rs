@@ -1761,10 +1761,13 @@ fn forged_jobs() -> Vec<Forge> {
             set(j, "/spec/activeDeadlineSeconds", Value::from(3600));
         }),
         ("an init container", POD, |j| {
-            let init = j
+            let mut init = j
                 .pointer("/spec/template/spec/containers/0")
                 .cloned()
                 .unwrap_or_default();
+            // A name of its own: one the container has would be refused by
+            // Kubernetes' own validation before the guard is asked.
+            init["name"] = Value::from("forged-init");
             set(
                 j,
                 "/spec/template/spec/initContainers",
@@ -3859,6 +3862,22 @@ mod tests {
             let mut job = own.clone();
             forge(&mut job);
             assert_ne!(job, own, "the forgery of {what} changes nothing");
+            // Kubernetes' own validation refuses a pod whose containers share
+            // a name, before the guard is asked: no forgery does that.
+            let pod = &job["spec"]["template"]["spec"];
+            let mut names: Vec<&str> = ["initContainers", "containers"]
+                .iter()
+                .flat_map(|list| pod[*list].as_array().into_iter().flatten())
+                .filter_map(|c| c["name"].as_str())
+                .collect();
+            let all = names.len();
+            names.sort_unstable();
+            names.dedup();
+            assert_eq!(
+                names.len(),
+                all,
+                "the forgery of {what} repeats a container's name"
+            );
         }
     }
 
