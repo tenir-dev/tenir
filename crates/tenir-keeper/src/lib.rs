@@ -247,6 +247,10 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// keeper tries to tell them of, by the teams and since when the
     /// earliest was seen without a leader, with what came of it.
     drivers_told: Mutex<Option<(String, Told)>>,
+    /// How far ahead of the wall clock this keeper times its waits for the
+    /// session drivers: nothing, but in tests, which move it on
+    /// (`move_drivers_clock`) to pass a wait's time without waiting it.
+    drivers_ahead: Mutex<std::time::Duration>,
     /// When this keeper last saw a step's pod wait to pull Tenir's image for
     /// a cause a pull Secret answers, by the step's changelog entry and id:
     /// the step's time to apply runs from then at the earliest, so the time
@@ -412,6 +416,7 @@ impl<H, S> Keeper<H, S> {
             drivers_lead_for: DRIVERS_LEAD_FOR,
             drivers_since: Mutex::new(BTreeMap::new()),
             drivers_told: Mutex::new(None),
+            drivers_ahead: Mutex::new(std::time::Duration::ZERO),
             pull_waited: Mutex::new(BTreeMap::new()),
             driver_pass: served::DRIVER_PASS,
             room_said: Mutex::new(None),
@@ -468,6 +473,34 @@ impl<H, S> Keeper<H, S> {
 }
 
 impl<H, S, G, C> Keeper<H, S, G, C> {
+    /// Moves the clock that times the waits for the session drivers `by`
+    /// ahead: for tests, which pass the minute a driver must lead or the
+    /// hour a step waits without waiting them. Only those waits read it.
+    pub fn move_drivers_clock(&self, by: std::time::Duration) {
+        let mut ahead = self
+            .drivers_ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *ahead += by;
+    }
+
+    /// Now, as the waits for the session drivers count it.
+    fn drivers_now(&self) -> Timestamp {
+        let ahead = *self
+            .drivers_ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = now();
+        if ahead.is_zero() {
+            return at;
+        }
+        jiff::SignedDuration::try_from(ahead)
+            .ok()
+            .and_then(|ahead| at.as_jiff().checked_add(ahead).ok())
+            .and_then(|later| Timestamp::parse(&later.to_string()).ok())
+            .unwrap_or(at)
+    }
+
     /// The same keeper with a GitOps engine, a checker and the planner's inputs.
     pub fn with<G2, C2>(self, gitops: G2, checker: C2, inputs: Inputs) -> Keeper<H, S, G2, C2> {
         Keeper {
@@ -486,6 +519,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             drivers_lead_for: self.drivers_lead_for,
             drivers_since: self.drivers_since,
             drivers_told: self.drivers_told,
+            drivers_ahead: self.drivers_ahead,
             pull_waited: self.pull_waited,
             driver_pass: self.driver_pass,
             room_said: self.room_said,
@@ -3949,7 +3983,7 @@ where
         }
         let teams: Vec<Name> = teams.into_values().collect();
         let down = self.checker.drivers_down(&teams).await;
-        let at = now();
+        let at = self.drivers_now();
         let (earliest, names, said) = {
             // A lock that a panic poisoned still holds what was seen: the
             // step waits, never goes on for want of it.

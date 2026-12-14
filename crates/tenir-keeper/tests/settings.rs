@@ -4818,3 +4818,248 @@ async fn closing_a_held_first_pull_request_declines_the_change() {
         "{said:#?}"
     );
 }
+
+/// Agent Substrate's upgrade, through its pause, on a keeper that waits for
+/// the drivers with the real lead of a minute and the real hour, timed on
+/// its own clock, which the tests move on.
+async fn substrate_paused(keeper: &mut Keeps) {
+    keeper.drivers_lead_for = tenir_keeper::DRIVERS_LEAD_FOR;
+    keeper.drivers_within = tenir_keeper::DRIVERS_WITHIN;
+    tick_until(
+        keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the pause step")),
+    )
+    .await;
+    tick_until(keeper, |s| matches!(s, Status::Merged { .. })).await;
+    assert!(head(keeper).await.platforms[&lab()].paused());
+}
+
+const DOWN: &str = "Deployment tenir-runs-growth/session-driver has 0 of 2 replicas ready";
+
+/// Inside Agent Substrate's upgrade, with the schedules paused and a driver
+/// down, nothing else of the platform moves while the roll waits: neither
+/// Tenir's release nor a task that the record no longer accepts.
+#[tokio::test]
+async fn inside_a_change_neither_tenir_s_release_nor_a_coming_off_moves_while_the_drivers_wait() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let files = with_tenir(
+        built_before_keeping(
+            |kind| kind == WorkloadType::Agent,
+            &["agent-substrate", "tenir-workers"],
+        ),
+        &previous_release(),
+    );
+    let (mut keeper, _) = keeper_with_a_release(&dir, &files, checks.clone());
+    substrate_paused(&mut keeper).await;
+    checks.driver_down("growth", DOWN);
+    for _ in 0..6 {
+        match keeper.tick().await {
+            Status::AwaitingDrivers {
+                step, late, why, ..
+            } => {
+                assert_eq!(step, "The worker-pools step of agent-substrate");
+                assert!(!late, "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let record = head(&keeper).await;
+    let platform = &record.platforms[&lab()];
+    assert!(
+        platform.component("tenir").unwrap().change.is_none(),
+        "Tenir's release did not move"
+    );
+    let release_notes = WorkloadRef::parse("growth/release-notes").unwrap();
+    assert!(
+        platform
+            .workloads
+            .iter()
+            .any(|w| w.workload == release_notes),
+        "the task did not come off"
+    );
+    assert!(
+        !open(&keeper)
+            .await
+            .iter()
+            .any(|c| c.title.starts_with("Move tenir") || c.title.starts_with("Take ")),
+        "{:#?}",
+        open(&keeper).await
+    );
+}
+
+/// A driver that leads again inside a change holds the roll for the real
+/// minute, on the keeper's clock, and the roll opens once it has led that
+/// long.
+#[tokio::test]
+async fn a_driver_back_inside_a_change_holds_the_roll_for_its_minute() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let mut keeper = keeper_with(
+        &dir,
+        &built_before(&["agent-substrate", "tenir-workers"]),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    substrate_paused(&mut keeper).await;
+    checks.driver_down("growth", DOWN);
+    tick_until(&keeper, |s| matches!(s, Status::AwaitingDrivers { .. })).await;
+    checks.driver_leads("growth");
+    for _ in 0..3 {
+        match keeper.tick().await {
+            Status::AwaitingDrivers { why, late, .. } => {
+                assert!(!late, "{why}");
+                assert!(
+                    why.contains("its driver leads again since")
+                        && why.contains("counts once it has led for 60s"),
+                    "{why}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    keeper.move_drivers_clock(std::time::Duration::from_secs(61));
+    tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the worker-pools step")),
+    )
+    .await;
+}
+
+/// Agent Substrate's upgrade with a driver lost after its pause, past the
+/// real hour on the keeper's clock: the pause step fails for the drivers,
+/// and the schedules stay paused while ops decide.
+async fn substrate_failed_for_the_drivers(keeper: &mut Keeps, checks: &Checks) {
+    substrate_paused(keeper).await;
+    checks.driver_down("growth", DOWN);
+    match keeper.tick().await {
+        Status::AwaitingDrivers { late, why, .. } => assert!(!late, "{why}"),
+        other => panic!("{other:?}"),
+    }
+    keeper.move_drivers_clock(std::time::Duration::from_secs(61 * 60));
+    let (opened, _) = tick_until(keeper, |s| matches!(s, Status::Opened { .. })).await;
+    assert!(
+        opened[0].ends_with("the pause step failed its checks"),
+        "{opened:#?}"
+    );
+    tick_until(keeper, |s| matches!(s, Status::HeldBack { .. })).await;
+    assert!(
+        head(keeper).await.platforms[&lab()].paused(),
+        "the schedules stay paused while ops decide"
+    );
+}
+
+/// A driver lost before Agent Substrate's pause, past the real hour on the
+/// keeper's clock: the step the upgrade is at, `node-agent`, fails for the
+/// drivers with nothing paused, and `retry` is the way on once the driver
+/// has led again for its minute. A retry before then fails again at once,
+/// and one after it goes on to the pause.
+#[tokio::test]
+async fn after_a_step_failed_for_the_drivers_retry_goes_on_once_the_driver_has_led_a_minute() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let mut keeper = keeper_with(
+        &dir,
+        &built_before(&["agent-substrate", "tenir-workers"]),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    keeper.drivers_lead_for = tenir_keeper::DRIVERS_LEAD_FOR;
+    keeper.drivers_within = tenir_keeper::DRIVERS_WITHIN;
+    tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the node-agent step")),
+    )
+    .await;
+    checks.driver_down("growth", DOWN);
+    tick_until(&keeper, |s| matches!(s, Status::AwaitingDrivers { .. })).await;
+    keeper.move_drivers_clock(std::time::Duration::from_secs(61 * 60));
+    let (opened, _) = tick_until(&keeper, |s| matches!(s, Status::Opened { .. })).await;
+    assert!(
+        opened[0].ends_with("the node-agent step failed its checks"),
+        "{opened:#?}"
+    );
+    tick_until(&keeper, |s| matches!(s, Status::HeldBack { .. })).await;
+    let record = head(&keeper).await;
+    assert!(!record.platforms[&lab()].paused(), "nothing paused");
+    let decision = record
+        .decisions
+        .values()
+        .find(|d| d.is_open() && d.cause.starts_with("check/agent-substrate/"))
+        .expect("ops' decision");
+    for words in [
+        "Nothing is paused.",
+        "the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace, and then answer retry",
+    ] {
+        assert!(
+            decision.question.contains(words),
+            "{words:?} in {}",
+            decision.question
+        );
+    }
+    assert!(
+        decision.options[0].cost.contains(
+            "Answer retry only once every team's session driver has led again for a minute"
+        ),
+        "{:#?}",
+        decision.options
+    );
+    checks.driver_leads("growth");
+    answer(&keeper, "node-agent", "retry").await;
+    let (opened, _) = tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("failed its checks")),
+    )
+    .await;
+    assert!(
+        !opened.iter().any(|t| t.ends_with("the pause step")),
+        "a retry before the minute fails again: {opened:#?}"
+    );
+    tick_until(&keeper, |s| matches!(s, Status::HeldBack { .. })).await;
+    keeper.move_drivers_clock(std::time::Duration::from_secs(61));
+    answer(&keeper, "node-agent", "retry").await;
+    tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the pause step")),
+    )
+    .await;
+}
+
+/// After Agent Substrate's pause step failed for the drivers, `leave` keeps
+/// the schedules paused, as after any failed step of that upgrade, and
+/// nothing rolls.
+#[tokio::test]
+async fn after_a_step_failed_for_the_drivers_leave_keeps_the_schedules_paused() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let mut keeper = keeper_with(
+        &dir,
+        &built_before(&["agent-substrate", "tenir-workers"]),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    substrate_failed_for_the_drivers(&mut keeper, &checks).await;
+    answer(&keeper, "pause", "leave").await;
+    let mut said = Vec::new();
+    for _ in 0..6 {
+        let status = keeper.tick().await;
+        if let Status::Opened { title, .. } = &status {
+            assert!(!title.ends_with("the worker-pools step"), "{said:#?}");
+        }
+        said.push(status);
+    }
+    assert!(
+        head(&keeper).await.platforms[&lab()].paused(),
+        "leave keeps the schedules paused: {said:#?}"
+    );
+    assert!(
+        !open(&keeper)
+            .await
+            .iter()
+            .any(|c| c.title.ends_with("the worker-pools step")),
+        "nothing rolls"
+    );
+}
