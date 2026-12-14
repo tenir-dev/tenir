@@ -75,23 +75,6 @@ pub struct Inputs {
     /// Whether the keeper reads the registry with its read Secret and never
     /// without it.
     pub registry_read: bool,
-    /// The declared agents, open on their pull requests (design 4, step 3):
-    /// an agent runs once before it is proposed, so the platform that serves
-    /// agents comes with the team's first declared agent, each part with its
-    /// own approval. The keeper gives them from the declarations it drafts;
-    /// the record does not hold a declaration.
-    pub agent_trials: Vec<AgentTrial>,
-}
-
-/// A declared agent, as the planner counts it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentTrial {
-    /// Its team, which gets an atespace and a session driver.
-    pub team: String,
-    /// The allocation its owner declared, if any: the worker pool is sized
-    /// for it from the start, so that its acceptance as declared brings no
-    /// change of the pool's size.
-    pub allocation: Option<WorkloadAllocation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -303,13 +286,6 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         BTreeSet::new()
     };
     agent_teams.extend(placed_agents.iter().map(|a| a.workload.team.to_string()));
-    let mut allocations = allocations;
-    if may_run(WorkloadType::Agent) {
-        for trial in &inputs.agent_trials {
-            agent_teams.insert(trial.team.clone());
-            allocations.extend(trial.allocation.clone());
-        }
-    }
     let agents = !agent_teams.is_empty();
     if !tasks && !agents {
         // No workload is left, so the planner wants no Agent Substrate and

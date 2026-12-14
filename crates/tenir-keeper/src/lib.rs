@@ -395,7 +395,6 @@ impl<H, S> Keeper<H, S> {
                 also: Vec::new(),
                 registry_endpoints: Vec::new(),
                 registry_read: false,
-                agent_trials: Vec::new(),
             },
             ax: None,
             ax_synced: Mutex::new(None),
@@ -535,11 +534,6 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
     /// that pins run out on time.
     fn inputs_now(&self) -> plan::Inputs {
         let mut inputs = self.inputs.clone();
-        if let Ok(trying) = self.trying.lock() {
-            inputs
-                .agent_trials
-                .extend(trying.declared.values().cloned());
-        }
         if inputs.today.is_some() {
             inputs.today = Some(jiff::Timestamp::now().strftime("%Y-%m-%d").to_string());
         }
@@ -802,13 +796,6 @@ where
             };
             if dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared {
                 continue;
-            }
-            // A declared agent's team needs the platform for its trial
-            // (design 4, step 3), whatever its trial's state.
-            if dir.workload.is_agent()
-                && let Ok(mut trying) = self.trying.lock()
-            {
-                trying.declared(&workload, status.change.number, &dir.workload);
             }
             // A head whose trial refused the image is not tried again.
             if self

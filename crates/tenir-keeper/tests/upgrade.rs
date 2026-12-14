@@ -420,7 +420,6 @@ fn keeper_with<G, C>(
         also: Vec::new(),
         registry_endpoints: Vec::new(),
         registry_read: false,
-        agent_trials: Vec::new(),
     };
     keeper
         .with(argo, checks, inputs)
@@ -886,7 +885,6 @@ fn planned_with(files: Files, component: &str, packs: &Index) -> tenir_keeper::p
         also: Vec::new(),
         registry_endpoints: Vec::new(),
         registry_read: false,
-        agent_trials: Vec::new(),
     };
     tenir_keeper::plan::plan(&record, &Name::new("lab").unwrap(), packs, &inputs)
         .components

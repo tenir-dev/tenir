@@ -223,7 +223,6 @@ fn keeper(host: LocalHost, packs: Index, image: &str, image_fails: bool) -> Movi
         also: vec!["tenir".into()],
         registry_endpoints: Vec::new(),
         registry_read: false,
-        agent_trials: Vec::new(),
     };
     Keeper::new(Name::new("lab").unwrap(), host, source, packs)
         .with(

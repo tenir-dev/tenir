@@ -56,9 +56,6 @@ use crate::{Error, Keeper, RecordSource, Status, execute, materialise};
 /// What the declared agents' trials need, as this tick's drafting found.
 #[derive(Debug, Default)]
 pub(crate) struct Trying {
-    /// The open declarations of agents, as the planner counts them, by
-    /// declaration.
-    pub declared: BTreeMap<u64, crate::plan::AgentTrial>,
     /// The open declarations of agents, by number.
     open: BTreeSet<u64>,
     /// The entries to place, by agent: the declaration and the entry.
@@ -80,28 +77,10 @@ impl Trying {
         self.open.insert(number);
     }
 
-    /// A declared agent, as its declaration's head holds it. It is kept
-    /// while its pull request is open, its card posted or not.
-    pub fn declared(
-        &mut self,
-        workload: &WorkloadRef,
-        number: u64,
-        declared: &tenir_record::workload::Workload,
-    ) {
-        self.declared.insert(
-            number,
-            crate::plan::AgentTrial {
-                team: workload.team.to_string(),
-                allocation: declared.allocation.clone(),
-            },
-        );
-    }
-
     /// The end of the tick's drafting: a declaration no longer open is
     /// counted no longer.
     pub fn end_tick(&mut self) {
         let open = self.open.clone();
-        self.declared.retain(|number, _| open.contains(number));
         self.refused.retain(|number, _| open.contains(number));
     }
 

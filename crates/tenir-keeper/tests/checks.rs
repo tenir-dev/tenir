@@ -54,7 +54,6 @@ fn built_with(packs: &Index, tree: &str, also: &[&str]) -> Snapshot {
         also: also.iter().map(|a| (*a).to_owned()).collect(),
         registry_endpoints: Vec::new(),
         registry_read: false,
-        agent_trials: Vec::new(),
     };
     let planned = plan(&record, &lab(), packs, &inputs);
     let platform = record.platforms.get_mut(&lab()).unwrap();

@@ -32,7 +32,6 @@ fn inputs(gitops_present: bool) -> Inputs {
         also: Vec::new(),
         registry_endpoints: Vec::new(),
         registry_read: false,
-        agent_trials: Vec::new(),
     }
 }
 
@@ -1990,31 +1989,31 @@ fn grants_come_last_and_the_hook_goes_after_the_door() {
     ));
 }
 
-/// A declared agent runs once before it is proposed (design 4, step 3), so
-/// the platform that serves it comes with its declaration: Agent Substrate
-/// with its team's atespace, the worker pool sized for the allocation its
-/// owner declared, and the door.
+/// An open declaration sizes no pool and installs no platform: the planner
+/// reads the record, which holds no declaration, and a trial's entry on the
+/// platform runs its one session in the room the pool keeps for drafts,
+/// whatever its allocation says. So a trial's entry of 32 CPU and 500
+/// sessions at once leaves the plan as it is without it.
 #[test]
-fn a_declared_agent_s_trial_brings_the_platform_for_its_team() {
+fn a_trial_s_entry_changes_nothing_of_the_plan() {
     let packs = Index::builtin().unwrap();
-    let mut record = agents_only();
-    let accepted = record.workloads.values().next().unwrap().workload.clone();
-    record.workloads.clear();
-    let declared = Inputs {
-        agent_trials: vec![tenir_keeper::plan::AgentTrial {
-            team: "growth".into(),
-            allocation: accepted.allocation.clone(),
-        }],
-        ..inputs(true)
+    let record = agents_only();
+    let without = plan(&record, &lab(), &packs, &inputs(true));
+    let mut tried = record.clone();
+    let (accepted, dir) = record.workloads.iter().next().unwrap();
+    let huge = tenir_record::values::WorkloadRef {
+        name: tenir_record::Name::new("huge").unwrap(),
+        ..accepted.clone()
     };
-    let nothing = plan(&record, &lab(), &packs, &inputs(true));
-    assert!(installs(&nothing).is_empty(), "{:?}", installs(&nothing));
-    let for_trial = plan(&record, &lab(), &packs, &declared);
-    let as_accepted = plan(&agents_only(), &lab(), &packs, &inputs(true));
-    assert_eq!(installs(&for_trial), installs(&as_accepted));
-    let substrate = &for_trial.components[0].component.parameters;
-    assert_eq!(substrate["agentTeams"], text("growth"));
-    // The pool is the one the accepted agent gets: no change of its size
-    // when the owner accepts what was declared.
-    assert_eq!(pool(&for_trial), pool(&as_accepted));
+    let mut entry = tenir_record::platform::PlacedAgent::of(&huge, &dir.workload, None).unwrap();
+    let platform = tried.platforms.get_mut(&lab()).unwrap();
+    entry.allocation.cpu = tenir_record::values::Quantity::parse("32").unwrap();
+    entry.allocation.memory = tenir_record::values::Quantity::parse("128Gi").unwrap();
+    entry.allocation.at_once = 500;
+    entry.trial = Some(7);
+    platform.agents.push(entry);
+    let with = plan(&tried, &lab(), &packs, &inputs(true));
+    assert_eq!(installs(&with), installs(&without));
+    assert_eq!(pool(&with), pool(&without));
+    assert_eq!(with.settings, without.settings);
 }
