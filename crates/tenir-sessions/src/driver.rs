@@ -667,6 +667,8 @@ pub struct Driver<L> {
 struct Unanswered {
     /// Why it was reverted, for the Event that says it.
     said: String,
+    /// For a crash or for a dead process: the Event's series.
+    dead: bool,
     /// Whether the read before it found the session crashed. Agent Substrate
     /// leaves a crashed actor crashed until a revert, so any later read
     /// that is not `CRASHED` is that revert's end: a session read running
@@ -1098,16 +1100,13 @@ impl<L: Lease> Driver<L> {
     }
 
     /// Counts a revert of `actor` that Agent Substrate made, and says it in
-    /// an Event: `said` is why it was reverted.
-    fn reverted(&self, agent: &DriverFile, actor: &str, said: &str) {
+    /// an Event: `dead` is whether it was for a dead process (else for a
+    /// crash), `said` why it was reverted.
+    fn reverted(&self, agent: &DriverFile, actor: &str, dead: bool, said: &str) {
         self.count_revert(actor, tokio::time::Instant::now());
         // One series for each session and cause: two sessions' reverts, or
         // one session's for two causes, do not hide each other.
-        let cause = if said == DEAD_PROCESS_SAID {
-            "a dead process"
-        } else {
-            "a crash"
-        };
+        let cause = if dead { "a dead process" } else { "a crash" };
         if let Some(events) = &self.events {
             events.record_of(
                 events.agent(agent.agent.as_str()),
@@ -2233,7 +2232,7 @@ impl<L: Lease> Driver<L> {
         };
         match (session.state(), why) {
             (ate::ActorState::Suspended, _) if let Some(lost) = &unanswered => {
-                self.reverted(agent, actor, &lost.said);
+                self.reverted(agent, actor, lost.dead, &lost.said);
                 return Ok(Reverted::Done(session));
             }
             // Reverted, then resumed for a request let in before the crash
@@ -2241,7 +2240,7 @@ impl<L: Lease> Driver<L> {
             (ate::ActorState::Running, _)
                 if let Some(lost) = unanswered.as_ref().filter(|u| u.from_crash) =>
             {
-                self.reverted(agent, actor, &lost.said);
+                self.reverted(agent, actor, lost.dead, &lost.said);
                 return Ok(Reverted::Done(session));
             }
             (ate::ActorState::Crashed, RevertFor::Crash) => {}
@@ -2352,6 +2351,7 @@ impl<L: Lease> Driver<L> {
         {
             return Ok(Reverted::Explained);
         }
+        let dead = matches!(why, RevertFor::DeadProcess { .. });
         let said = match (why, session.crash_message()) {
             (RevertFor::DeadProcess { .. }, _) => DEAD_PROCESS_SAID.to_owned(),
             (_, Some(message)) if !message.is_empty() => {
@@ -2364,7 +2364,7 @@ impl<L: Lease> Driver<L> {
         let _cutting = Cutting::start(&self.cuts, actor);
         match self.control.revert_actor(&self.atespace, actor).await {
             Ok(done) => {
-                self.reverted(agent, actor, &said);
+                self.reverted(agent, actor, dead, &said);
                 Ok(Reverted::Done(done))
             }
             // The revert failed, or it was made and its answer lost (a
@@ -2380,11 +2380,12 @@ impl<L: Lease> Driver<L> {
                 let from_crash = session.state() == ate::ActorState::Crashed;
                 let lost = || Unanswered {
                     said: said.clone(),
+                    dead,
                     from_crash,
                 };
                 match self.control.get_actor(&self.atespace, actor).await {
                     Ok(now) if now.state() == ate::ActorState::Suspended => {
-                        self.reverted(agent, actor, &said);
+                        self.reverted(agent, actor, dead, &said);
                         Ok(Reverted::Done(now))
                     }
                     Ok(now) if now.state() == ate::ActorState::Crashed => Err(e.into()),
