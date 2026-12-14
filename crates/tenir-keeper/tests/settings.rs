@@ -4244,7 +4244,7 @@ fn pause_failed_for_the_drivers(record: &Snapshot) {
     assert_eq!(ids, ["retry", "leave"]);
     assert!(
         decision.options[0].cost.contains(
-            "Answer retry only once every team's session driver has led again for a minute"
+            "A retry waits, opening nothing and pausing nothing, until every team's session driver has led again for a minute; mend the driver first."
         ),
         "{:#?}",
         decision.options
@@ -4313,6 +4313,113 @@ async fn a_driver_lost_after_agent_substrate_s_pause_past_its_time_fails_the_pau
         !head(&keeper).await.platforms[&lab()].paused(),
         "the schedules resume at the upgrade's end"
     );
+}
+
+/// A `retry` of Agent Substrate's failed pause, answered while a team's
+/// driver does not lead, and then before it has led for its minute: the
+/// try opens nothing and pauses nothing, and the status says what waits
+/// and why. Once the driver has led for its minute the try opens; held
+/// again while a driver is lost, it does not merge, and Tenir says why on
+/// it. It merges once the driver leads again, and the upgrade goes on.
+#[tokio::test]
+async fn a_retry_of_agent_substrate_s_pause_waits_for_the_drivers_like_the_first_pause() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let mut keeper = keeper_with(
+        &dir,
+        &built_before(&["agent-substrate", "tenir-workers"]),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    substrate_paused(&mut keeper).await;
+    checks.driver_down("growth", DOWN);
+    keeper.tick().await;
+    keeper.move_drivers_clock(std::time::Duration::from_secs(61 * 60));
+    tick_until(&keeper, |s| matches!(s, Status::HeldBack { .. })).await;
+    pause_failed_for_the_drivers(&head(&keeper).await);
+    answer(&keeper, "pause", "retry").await;
+    let waits = |why: &str| {
+        for words in [
+            "The try of the pause step of agent-substrate that ops asked for waits: the session driver of growth does not lead",
+            "Ops answered retry, so the step's try waits until every team's driver has led for a minute, whatever time passes: nothing of it opens or merges before, and nothing else of the platform moves.",
+            "Nothing is paused.",
+        ] {
+            assert!(why.contains(words), "{words:?} in {why}");
+        }
+    };
+    for _ in 0..3 {
+        match keeper.tick().await {
+            Status::AwaitingDrivers { why, .. } => waits(&why),
+            other => panic!("nothing opens while the driver is down: {other:?}"),
+        }
+    }
+    checks.driver_leads("growth");
+    for _ in 0..2 {
+        match keeper.tick().await {
+            Status::AwaitingDrivers { why, .. } => {
+                waits(&why);
+                assert!(why.contains("counts once it has led for 60s"), "{why}");
+            }
+            other => panic!("nothing opens before the minute: {other:?}"),
+        }
+    }
+    assert!(open(&keeper).await.is_empty(), "nothing opened");
+    assert!(
+        !head(&keeper).await.platforms[&lab()].paused(),
+        "nothing paused"
+    );
+    keeper.move_drivers_clock(std::time::Duration::from_secs(61));
+    match keeper.tick().await {
+        Status::Opened { title, .. } => {
+            assert_eq!(title, "Move agent-substrate v1.0.1: the pause step, try 2");
+        }
+        other => panic!("{other:?}"),
+    }
+    let try_2 = titled(
+        &keeper,
+        "Move agent-substrate v1.0.1: the pause step, try 2",
+    )
+    .await;
+    checks.driver_down("growth", DOWN);
+    for _ in 0..3 {
+        match keeper.tick().await {
+            Status::AwaitingDrivers { step, .. } => assert_eq!(
+                step,
+                "The try of the pause step of agent-substrate that ops asked for"
+            ),
+            other => panic!("the try does not merge: {other:?}"),
+        }
+    }
+    assert!(
+        !head(&keeper).await.platforms[&lab()].paused(),
+        "nothing paused"
+    );
+    let said = keeper.host.comments(&try_2.change).await.unwrap();
+    assert_eq!(said.len(), 1, "{said:#?}");
+    for words in [
+        "Tenir holds the merge of this pull request: it pauses every task's schedule for the upgrade's roll of the worker pool's workers, which follows it,",
+        "Ops answered retry to this step. The pull request stays open, and keeps its approval, whatever time passes: Tenir merges it once every team's driver has led for a minute.",
+    ] {
+        assert!(
+            said[0].body.contains(words),
+            "{words:?} in {}",
+            said[0].body
+        );
+    }
+    checks.driver_leads("growth");
+    keeper.tick().await;
+    keeper.move_drivers_clock(std::time::Duration::from_secs(61));
+    match keeper.tick().await {
+        Status::Merged { change, .. } => assert_eq!(change, try_2.change.number),
+        other => panic!("{other:?}"),
+    }
+    assert!(head(&keeper).await.platforms[&lab()].paused());
+    tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the worker-pools step")),
+    )
+    .await;
 }
 
 /// The roll's pull request open when a driver is lost, and the driver not

@@ -3782,11 +3782,11 @@ where
                         ),
                         under_way: Some((
                             change.clone(),
-                            format!(
+                            Some(format!(
                                 "the {} step of {}'s settings change",
                                 plan::PAUSE_STEP,
                                 component.name
-                            ),
+                            )),
                         )),
                         paused: true,
                         merge: Merge::Restarts,
@@ -3801,6 +3801,24 @@ where
             let Some(at) = steps.iter().position(|s| s.id == change.step) else {
                 continue;
             };
+            // A try of the step the change is at, which ops asked for with
+            // `retry`, of a step that pauses for a roll or rolls: its pull
+            // requests are on branches of their own.
+            if opens_a_roll(&steps, at) && self.try_of(change, branch) {
+                return Some(Restarts {
+                    step: format!(
+                        "The try of the {} step of {} that ops asked for",
+                        change.step, component.name
+                    ),
+                    under_way: Some((change.clone(), None)),
+                    paused: change.paused,
+                    merge: if steps[at].action == Some(Action::RollPools) {
+                        Merge::Restarts
+                    } else {
+                        Merge::PausesUpgrade
+                    },
+                });
+            }
             if let Some(following) = steps.get(at + 1)
                 && opens_a_roll(&steps, at + 1)
                 && branch == self.step_branch(&change.entry, following.id.as_str())
@@ -3809,7 +3827,7 @@ where
                 let fails = format!("the {} step of {}", change.step, component.name);
                 return Some(Restarts {
                     step: format!("The {} step of {}", following.id, component.name),
-                    under_way: Some((change.clone(), fails)),
+                    under_way: Some((change.clone(), Some(fails))),
                     paused: change.paused,
                     merge: if following.action == Some(Action::RollPools) {
                         Merge::Restarts
@@ -3951,7 +3969,8 @@ where
         let under_way = change.is_some();
         let overdue = match &change {
             None => Overdue::Told,
-            Some((_, fails)) => Overdue::Fails(fails),
+            Some((_, Some(fails))) => Overdue::Fails(fails),
+            Some((_, None)) => Overdue::Retried,
         };
         let Some(held) = self
             .drivers_wait(record, platform, &step, &extra, overdue)
@@ -3997,6 +4016,7 @@ where
                     self.drivers_within.as_secs() / 60
                 ),
                 Overdue::Told => "The pull request stays open, and keeps its approval: Tenir merges it once every team's driver leads.".to_owned(),
+                Overdue::Retried => "Ops answered retry to this step. The pull request stays open, and keeps its approval, whatever time passes: Tenir merges it once every team's driver has led for a minute.".to_owned(),
             };
             // Inside a change only a person's merge moves main.
             let moved = if under_way {
@@ -4146,9 +4166,13 @@ where
                 ));
             }
         } else {
-            // Before a change starts the wait has no end of its own: past
-            // its time, ops are told once.
-            let words = DRIVERS_BEFORE;
+            // Before a change starts, and for a try that ops asked for, the
+            // wait has no end of its own: past its time, ops are told once.
+            let words = if matches!(overdue, Overdue::Retried) {
+                DRIVERS_RETRIED
+            } else {
+                DRIVERS_BEFORE
+            };
             if down.late {
                 let told = self
                     .drivers_overdue(record, step, &down.names, down.since, &down.said, words)
@@ -5585,6 +5609,24 @@ where
         format!("{}{entry}-{step}", self.branch_prefix)
     }
 
+    /// Whether `branch` is one of the pull requests of a try that ops asked
+    /// for of the step `change` is at: the one that takes its Jobs out
+    /// first, or the one that starts the try.
+    fn try_of(&self, change: &InChange, branch: &str) -> bool {
+        let numbered = |prefix: String| {
+            branch
+                .strip_prefix(&prefix)
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        };
+        numbered(format!(
+            "{}-try-",
+            self.step_branch(&change.entry, change.step.as_str())
+        )) || numbered(format!(
+            "{}{}-{}-rerun-",
+            self.branch_prefix, change.entry, change.step
+        ))
+    }
+
     /// The branch of try `n` of a change's step: the step's own for the
     /// first, and for a later one, the pull request that brings its Jobs
     /// back.
@@ -5744,14 +5786,40 @@ where
         let pack = self.packs.get(component.pack.as_str()).ok_or_else(|| {
             Error::Change(format!("this release carries no {} pack", component.pack))
         })?;
-        let Some(pack_step) = execute::phase_steps(pack, change.phase, &component.version)
-            .into_iter()
-            .find(|s| s.id.as_str() == step)
-        else {
+        let steps = execute::phase_steps(pack, change.phase, &component.version);
+        let Some(index) = steps.iter().position(|s| s.id.as_str() == step) else {
             return Err(Error::Change(format!(
                 "{step} is not one of the pack's steps"
             )));
         };
+        let pack_step = steps[index];
+        // A try of a step that pauses for a roll, or rolls, waits for every
+        // team's session driver as the step's first pull request did:
+        // nothing of it opens before, and its pull request merges only
+        // while they lead (`restarts_on_merge`). Ops already answered, so
+        // the wait has no end of its own.
+        if opens_a_roll(&steps, index) {
+            let paused = if change.paused {
+                self.paused_words(record, change).await
+            } else {
+                "Nothing is paused.".to_owned()
+            };
+            if let Some(status) = self
+                .drivers_wait(
+                    record,
+                    platform,
+                    &format!(
+                        "The try of the {step} step of {} that ops asked for",
+                        component.name
+                    ),
+                    &paused,
+                    Overdue::Retried,
+                )
+                .await
+            {
+                return Ok(Some(status));
+            }
+        }
         let mut next = platform.clone();
         let Some(slot) = next
             .components
@@ -6400,8 +6468,15 @@ where
         // The keeper counts a driver that was seen without a leader again
         // only once it has led for `drivers_lead_for`, so a retry before
         // then fails at once: the decision says what to wait for.
+        // A try of a step that pauses for a roll, or rolls, waits for the
+        // drivers instead (`run_again`).
         if drivers_failed && let Some(retry) = decision.options.first_mut() {
-            retry.cost = format!("{} {DRIVERS_RETRY}", retry.cost);
+            let words = if opens_a_roll(&steps, index) {
+                DRIVERS_RETRY_WAITS
+            } else {
+                DRIVERS_RETRY
+            };
+            retry.cost = format!("{} {words}", retry.cost);
         }
         let decision_id = Id::new(execute::failed_decision_id(id, step.id.as_str(), tries))
             .map_err(|e| Error::Change(e.to_string()))?;
@@ -6606,6 +6681,14 @@ const DRIVERS_MEND: &str = "An agent cannot be taken off yet, so the way on is t
 /// step while ops decide.
 const DRIVERS_UPGRADE_PAUSE_LIFTS: &str = "The pause step's undo lifts the pause, so every task's schedule goes on while ops decide, and nothing of the pools has rolled.";
 
+/// What ops read of a wait for the drivers before a try that they asked
+/// for with `retry`, of a step that pauses for a roll or rolls.
+const DRIVERS_RETRIED: &str = "Ops answered retry, so the step's try waits until every team's driver has led for a minute, whatever time passes: nothing of it opens or merges before, and nothing else of the platform moves. An agent cannot be taken off yet, so the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace: the keeper then goes on by itself.";
+
+/// What ops read of `retry` in a decision about a step that pauses for a
+/// roll or rolls: its try waits for the drivers (`DRIVERS_RETRIED`).
+const DRIVERS_RETRY_WAITS: &str = "A retry waits, opening nothing and pausing nothing, until every team's session driver has led again for a minute; mend the driver first.";
+
 /// What ops read of `retry` in a decision about a step that failed for the
 /// drivers: a driver seen without a leader counts again only once it has
 /// led for a minute (`DRIVERS_LEAD_FOR`).
@@ -6618,6 +6701,9 @@ enum Overdue<'a> {
     Told,
     /// Inside a change under way: the step these words name fails.
     Fails(&'a str),
+    /// A try that ops asked for with `retry`: nothing fails, since the step
+    /// already did, and ops are told once.
+    Retried,
 }
 
 /// Whether a failure of `step`, the step that the upgrade `change` is at,
@@ -6695,8 +6781,9 @@ struct Restarts {
     /// Its step, in words.
     step: String,
     /// The change under way it is a step of, with the step that fails, in
-    /// words, once its wait for the drivers is overdue.
-    under_way: Option<(InChange, String)>,
+    /// words, once its wait for the drivers is overdue: none for a try that
+    /// ops asked for with `retry`, whose wait has no end of its own.
+    under_way: Option<(InChange, Option<String>)>,
     /// Whether that change's schedules are paused.
     paused: bool,
     /// What its merge does.
