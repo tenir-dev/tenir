@@ -106,15 +106,16 @@ pub struct PlacedAgent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placed_at: Option<Timestamp>,
     /// Set on a trial's entry: the number of the declaration's pull request
-    /// whose draft this entry runs once, before it is proposed (design 4,
-    /// "How it is declared", step 3). Such an entry is no accepted agent. It
-    /// renders as one with a single difference: its file lists the team's
-    /// scenario account alone as its caller, which the session driver refuses
-    /// on the serving route, so that nothing reaches the draft version but
-    /// the candidate route ([`crate::agent::SCENARIO_ACCOUNT`], design 19.10).
-    /// Its entry names no caller, one session at most and one at once. Tenir
-    /// takes it off once the trial's result is read, or places the accepted
-    /// agent over it.
+    /// whose draft this entry runs once, before it is proposed. Such an entry
+    /// is no accepted agent. It renders as one with a single difference: its
+    /// file lists the team's scenario account alone as its caller, which the
+    /// session driver refuses on the serving route, so that nothing reaches
+    /// the draft version but the candidate route
+    /// ([`crate::agent::SCENARIO_ACCOUNT`]). No person approves it, so its
+    /// entry names no caller and no model, runs one session at the charter's
+    /// draft allocation, reaches only hosts the charter already lets the team
+    /// reach, and is placed only for a team with an agent placed. Tenir takes
+    /// it off as soon as the trial's result is read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<u64>,
 }

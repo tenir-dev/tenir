@@ -309,7 +309,7 @@ pub fn placed_agent_file(
     let mut form = placed.form();
     // A trial's entry serves nobody: its one caller is the team's scenario
     // account, which the session driver refuses on the serving route
-    // (design 19.10), so its draft version is reached on the candidate route
+    // so its draft version is reached on the candidate route
     // alone, by the trial's Job.
     if placed.trial.is_some()
         && let Some(serve) = form.serve.as_mut()

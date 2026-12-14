@@ -1,21 +1,20 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The trial of a declared agent (design 4, "How it is declared", steps 3
-//! and 4): its image runs once, as one fresh session of a draft version that
-//! serves no caller, before Tenir proposes it.
+//! The trial of a declared agent: its image runs once, as one fresh session
+//! of a draft version that serves no caller, before Tenir proposes it.
 //!
 //! The draft version is a trial's entry in the platform file
 //! ([`tenir_record::platform::PlacedAgent::trial`]): it renders as a placed
 //! agent does, its file in the team's runs namespace, its routes in the door
 //! and its team's session driver, and its one caller is the team's scenario
 //! account, which the driver refuses on the serving route. So nothing reaches
-//! it but the door's candidate route (design 19.10), which a Job of the
-//! keeper's calls under that account (design 5, "Who holds what", and 6.7).
-//! The entry holds the workload's own CPU and memory limits, one session at
-//! most and one at once, the hosts the owner named, and no model: as a
-//! task's trial, it runs without the team's credential, which comes with the
-//! accepted workload.
+//! it but the door's candidate route, which a Job of the keeper's calls
+//! under that account.
+//! No person approves the entry, so it runs small and closed ([`entry`]):
+//! one session at the charter's draft allocation, whatever the declaration
+//! asks, no model credential, only the declared hosts the charter already
+//! lets the team reach, and no repository or other agent.
 //!
 //! The Job sends `GET` of the ready path on the candidate route with a new
 //! session's name, and again while Agent Substrate's router answers that the
@@ -31,36 +30,41 @@
 //! - **The cold start** at the workload's CPU limit: from the first
 //!   request's sending to the first answer that is not the router's "still
 //!   resuming", through the door, the driver's creation of the actor and the
-//!   router's resume (a new session's first request is a resume, cluster
-//!   check C11). A resume of a suspended session restarts the image the same
-//!   way at `VOLUMES` fidelity (C1), so this is the time `resumeWithin`
+//!   router's resume (a new session's first request is a resume, as a real
+//!   Agent Substrate showed). A resume of a suspended session restarts the
+//!   image the same way at `VOLUMES` fidelity, so this is the time `resumeWithin`
 //!   promises.
 //! - **Port 80 and the ready path.** The router sends a request only once
 //!   Agent Substrate's wakeup probe, `GET` of the ready path on port 80 with
-//!   `PORT=80` set, has answered (design 5's template). The trial then reads
+//!   `PORT=80` set, has answered (the agent's template). The trial then reads
 //!   the ready path's own answer through the door, and it must be 200. An
 //!   agent that never answers the probe ends crashed after the probe's 30
-//!   seconds (C1), and the driver answers that its session has crashed.
+//!   seconds, and the driver answers that its session has crashed.
 //! - **CPU time and peak memory: not measured.** Agent Substrate's API holds
-//!   no usage records at Tenir's pin, and no cluster check read a worker's
-//!   usage records for an agent's actor.
-//! - **Refused hosts: not measured.** No check saw the egress gateway report
-//!   a refused host where Tenir can read it.
+//!   no usage records at Tenir's pin, and Tenir reads no worker's usage
+//!   records for an agent's actor.
+//! - **Refused hosts: not measured.** Tenir reads no report of the egress
+//!   gateway's of a refused host.
 //!
-//! The rules ([`judge`]):
+//! The rules ([`judge`]), at the size the trial ran at beside the size the
+//! draft proposes:
 //!
 //! - an agent whose session crashed before it answered, or that did not
 //!   answer within [`START_WITHIN_SECONDS`], is not proposed: it does not
 //!   listen on port 80, its ready path does not answer, or it starts in more
-//!   than the probe's 30 seconds;
+//!   than the probe's 30 seconds. Where the trial ran with less CPU or memory
+//!   than declared, that tells nothing of the image at its size, and is no
+//!   refusal;
 //! - an agent whose ready path answers anything but 200 is not proposed;
-//! - an agent whose cold start takes longer than
+//! - an agent whose cold start, taken to the declared CPU by its CPU-seconds
+//!   ([`expected_start`]), is longer than
 //!   [`tenir_record::agent::RESUME_LIMIT_SECONDS`] is not proposed, and the
 //!   owner reads the CPU limit at which the trial expects it to hold
 //!   ([`cpu_for_limit`]);
 //! - a trial the door or the driver refused, one whose Job failed or ran
 //!   out of time, and one whose line cannot be read, tell nothing of the
-//!   image: the draft is held with the reason, and Tenir tries again.
+//!   image; one that found no worker with room did not try it. The card says
+//!   so, and the trial is not run again for that head.
 
 use std::fmt::Write as _;
 
@@ -78,13 +82,13 @@ use crate::draft::{shown, shown_within};
 pub const RESULT_PREFIX: &str = "tenir-agent-trial: ";
 
 /// The session the trial opens, under the team's scenario account. A
-/// candidate session's actor hashes the version in its name (design 19.10),
+/// candidate session's actor hashes the version in its name,
 /// so one name serves every trial of every agent.
 pub const SESSION: &str = "tenir-trial";
 
 /// How long the trial's requests go on before it ends without a start: the
 /// wakeup probe's 30 seconds after which Agent Substrate gives up on an
-/// actor (C1), one wait of the router's 9 seconds, and room for the Job's
+/// actor, one wait of the router's 9 seconds, and room for the Job's
 /// own start.
 pub const START_WITHIN_SECONDS: u64 = 45;
 
@@ -183,20 +187,20 @@ pub fn goes_on(status: u16, said: &str, door: Option<&str>) -> bool {
 }
 
 /// Agent Substrate's router answers this while the session's start goes on
-/// past its wait of 9 seconds (C1).
+/// past its wait of 9 seconds.
 fn resuming(said: &str) -> bool {
     said.contains("still resuming")
 }
 
 /// The router answers this when no worker has room for the session after 5
-/// seconds (C10).
+/// seconds.
 fn no_room(said: &str) -> bool {
     said.contains("no worker has room")
 }
 
 /// The session crashed before it answered: the driver's words for a
 /// crashed session, or the router's when Agent Substrate reads it crashed
-/// (C4).
+/// as a real Agent Substrate says it.
 fn crashed(said: &str) -> bool {
     said.contains("has crashed") || said.contains("ACTOR_STATE_CRASHED")
 }
@@ -220,7 +224,7 @@ pub enum Verdict {
 /// under `cpu` is expected to take [`RESUME_LIMIT_SECONDS`]: the start's
 /// CPU-seconds, its time times the limit it ran under, over that many
 /// seconds, rounded up to a tenth of a CPU. A start is the image's own work
-/// throttled by the limit (C1: 8.4 s at 250m, 4.2 s at 500m, 2.1 s at one
+/// throttled by the limit (on a real Agent Substrate: 8.4 s at 250m, 4.2 s at 500m, 2.1 s at one
 /// CPU). The sandbox's restore of 0.15 to 0.3 seconds does not shrink with
 /// more CPU and is counted as if it did, so the rule asks a little more than
 /// it needs, never less.
@@ -236,7 +240,7 @@ pub fn cpu_for_limit(start_ms: u64, cpu: &Quantity) -> u64 {
 /// again as the start, in whole seconds, at least one and at most
 /// [`RESUME_LIMIT_SECONDS`]. The half is for a start that runs slower than
 /// the trial's: the same image moved by up to a factor of two between runs
-/// on the same runner (C1).
+/// on the same runner.
 pub fn proposed_resume(start_ms: u64) -> u64 {
     (start_ms.saturating_mul(3) / 2)
         .div_ceil(1000)
@@ -636,7 +640,7 @@ pub struct TrialJob<'a> {
 
 /// The trial's Job: in the team's runs namespace, under the team's scenario
 /// account, which holds no right in Kubernetes and calls the door as a
-/// caller (design 5, "Who holds what"). Its pod mounts nothing but a token
+/// caller. Its pod mounts nothing but a token
 /// for the door's audience, with the default life the door takes, and the
 /// trust bundle of the door's certificate. It is never tried again: a
 /// failed trial is the keeper's to say.
@@ -752,7 +756,8 @@ mod tests {
 
     #[test]
     fn the_cpu_for_eight_seconds_is_the_start_s_cpu_seconds_over_eight_rounded_up() {
-        // C1's sample: 8.4 s at 250m is 2.1 CPU-seconds, 263m for 8 s.
+        // A start seen on a real cluster: 8.4 s at 250m is 2.1 CPU-seconds,
+        // 263m for 8 s.
         assert_eq!(cpu_for_limit(8_430, &cpu("250m")), 300);
         // 12 s at one CPU: 1.5 CPU.
         assert_eq!(cpu_for_limit(12_000, &cpu("1")), 1500);

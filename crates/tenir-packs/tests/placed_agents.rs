@@ -994,8 +994,7 @@ fn a_team_with_an_agent_may_reach_agent_substrate_s_api_and_a_task_team_may_not(
 /// A trial's entry renders as a placed agent does, its file, its routes and
 /// its team's driver, except that its one caller is the team's scenario
 /// account, which the session driver refuses on the serving route: nothing
-/// reaches the draft version but the door's candidate route (design 4, step
-/// 3; 19.10). Its draft version's template is the one the accepted agent's
+/// reaches the draft version but the door's candidate route. Its draft version's template is the one the accepted agent's
 /// would be with the same image, limits, ready path and files.
 #[test]
 fn a_trial_s_entry_admits_the_team_s_scenario_account_alone() {

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `tenir agent-trial`: the trial of a declared agent, run by the keeper's
-//! Job in the team's runs namespace under the team's scenario account
-//! (design 4, step 3; 5, "Who holds what"; 6.7). It calls the door as any
+//! Job in the team's runs namespace under the team's scenario account,
+//! which holds no right in Kubernetes. It calls the door as any
 //! caller does, on the draft version's candidate route, with the pod's
 //! projected token for the door's audience, and the door's certificate is
 //! checked against the cluster's trust bundle:
@@ -13,7 +13,7 @@
 //!    Substrate's router answers that the session is still resuming or that
 //!    no worker has room, until another answer comes or `--within` passes;
 //! 2. `DELETE <candidate route>/_tenir/session` with the same session, so
-//!    that the trial leaves no session behind (design 19.10);
+//!    that the trial leaves no session behind;
 //! 3. one line on its output, [`tenir_keeper::agent_trial::line`], with
 //!    every answer's status, its time from the first request and the start
 //!    of its body. The keeper judges it.
@@ -34,7 +34,7 @@ use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use tenir_keeper::agent_trial::{ANSWERS_MAX, Answer, SAID_CHARS_MAX, SESSION, Seen, goes_on};
 
-/// The header that names the caller's session (design 6.3).
+/// The header that names the caller's session.
 const SESSION_HEADER: &str = "tenir-session";
 /// The door's own refusals carry it (`tenir_packs::render::door::REFUSAL_HEADER`).
 const REFUSAL_HEADER: &str = tenir_packs::render::door::REFUSAL_HEADER;
