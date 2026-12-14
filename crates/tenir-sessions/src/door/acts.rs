@@ -1001,8 +1001,11 @@ impl<L: Lease> Door<L> {
     /// most [`super::LOOKS_AT_ONCE`] at once across sessions, and never in
     /// a question's path. A session read `CRASHED` is marked crashed, as a
     /// list that read it would mark it, and its revert for the crash starts:
-    /// Agent Substrate's own word is the only thing acted on. Any other
-    /// state changes nothing. Whether a read was started.
+    /// Agent Substrate's own word is the only thing acted on. A read that
+    /// began before one of the driver's own suspends, reverts, ends or opens
+    /// of the session ended is not acted on: the pass's list reads the
+    /// session again. Any other state changes nothing. Whether a read was
+    /// started.
     pub(super) fn look_again(&self, actor: &str, now: Instant) -> bool {
         if !self.acting() {
             return false;
@@ -1023,6 +1026,7 @@ impl<L: Lease> Door<L> {
         let door = self.clone();
         let actor = actor.to_owned();
         tokio::spawn(async move {
+            let started = Instant::now();
             let read = door.driver().read_session(&file, &actor).await;
             lock(&door.inner.looks).1 -= 1;
             let state = match &read {
@@ -1036,9 +1040,12 @@ impl<L: Lease> Door<L> {
             };
             let reverting = state == ate::ActorState::Crashed && {
                 let mut flight = lock(&door.inner.flight);
+                // A read answered before one of the driver's own acts on
+                // the session ended is no word on it after that act.
                 let free = !flight.life.busy.contains_key(&actor)
                     && !flight.life.crashed.contains_key(&actor)
-                    && door.acting();
+                    && door.acting()
+                    && !door.driver().cut_since(&actor, started, Duration::ZERO);
                 if free {
                     flight.life.crash(&actor, Instant::now());
                     door.start_revert(&mut flight, &file, &actor);

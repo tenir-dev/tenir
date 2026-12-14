@@ -8,7 +8,7 @@
 //! sessions are suspended. In real time.
 
 use super::*;
-use crate::driver::{SuspendFor, Suspended};
+use crate::driver::{RevertFor, SuspendFor, Suspended};
 
 /// A rig whose replica has led for longer than the answer limit, 1 s.
 async fn settled(file: DriverFile) -> Rig {
@@ -787,6 +787,35 @@ async fn a_read_that_fails_gives_its_slot_back() {
         LOOKS_AT_ONCE + 1,
         "its slot was given back"
     );
+}
+
+/// A read of a crashed session that began before one of the driver's own
+/// acts on the session ended (here a revert whose call failed, which
+/// leaves the session crashed) is not acted on: the session is not marked
+/// crashed from it and no revert starts from it. Fails when the read is
+/// acted on whatever ended since it began.
+#[tokio::test]
+async fn a_read_that_began_before_the_driver_s_own_act_ended_is_not_acted_on() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let (one, id, _) = saved(&r, &file, "one").await;
+    r.fake.kill_sandbox("growth", &one);
+    r.fake.delay("GetActor", Duration::from_millis(600));
+    r.door.logged(&router_refusal_line(&id, 120));
+    under_way(&r, "GetActor").await;
+    r.fake.delay("GetActor", Duration::ZERO);
+    r.fake
+        .fail("RevertActor", Code::Internal, "the revert fails", 1);
+    let reverted = r.driver.revert(&file, &one, RevertFor::Crash).await;
+    assert!(reverted.is_err(), "{reverted:?}");
+    assert_eq!(r.fake.count("RevertActor"), 1);
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(
+        r.fake.count("RevertActor"),
+        1,
+        "a revert from the stale read"
+    );
+    assert!(!lock(&r.door.inner.flight).life.crashed.contains_key(&one));
 }
 
 /// A volley of the router's own refusals reads each session once within
