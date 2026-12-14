@@ -1650,76 +1650,45 @@ const TASK_CRONJOB: &str = include_str!(concat!(
     "/../fixtures/records/trees/materialised/platform/lab/apps/growth/triage.yaml"
 ));
 
-/// The keeper's own account, as the suite impersonates it.
-const KEEPER_USER: &str = "system:serviceaccount:tenir-system:tenir-keeper";
+/// A forged Job: what differs from the trial's own, the rule that must
+/// refuse it, and the change.
+type Forge = (
+    &'static str,
+    tenir_packs::render::session_driver::GuardRule,
+    fn(&mut Value),
+);
 
-/// The keeper's right in growth's runs namespace starts the trial's own
-/// Job and nothing else, on a real cluster. As the keeper's own account,
-/// the suite asks the API server to create, without keeping it, a Job of
-/// Tenir's image with other arguments, one as the scenario account, one
-/// with the session driver's label and one of another image: the guard
-/// refuses each, and its words are read back. The trial's own Job is
-/// admitted, and it is run once against notes, a serving agent, through its
-/// candidate route: as the trial account it is refused by the session
-/// driver, and its line says so.
-fn keeper_guard<G, C>(
-    cluster: &Cluster,
-    trace: &Trace,
-    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
-) -> anyhow::Result<()>
-where
-    G: tenir_cluster::gitops::GitOpsEngine + Sync,
-    C: tenir_keeper::execute::Checker + Sync,
-{
-    let head = common::head_record(keeper.host.repository())?;
-    let platform = head.platforms.get(&lab()).context("no platform")?;
-    let notes = platform
-        .agents
-        .iter()
-        .find(|a| a.workload.name.as_str() == AGENT && a.trial.is_none())
-        .context("notes is not placed")?;
-    let image = tenir_packs::render::door::tenir_image(
-        platform,
-        &tenir_packs::Index::builtin().map_err(|e| anyhow::anyhow!("{e:?}"))?,
-    );
-    let version =
-        tenir_packs::render::version_name(&notes.image).map_err(|e| anyhow::anyhow!(e))?;
-    let job = tenir_keeper::agent_trial::job(&tenir_keeper::agent_trial::TrialJob {
-        workload: &notes.workload,
-        number: 1,
-        tenir_image: &image,
-        version: &version,
-        ready: "/healthz",
-    });
-    let mut own = serde_json::to_value(&job)?;
-    own["metadata"]
-        .as_object_mut()
-        .context("a Job's metadata")?
-        .remove("generateName");
-    own["metadata"]["name"] = Value::from("tenir-trial-guard");
-    let create = |job: &Value, dry: bool| {
-        let mut args = vec!["create", "--as", KEEPER_USER, "-f", "-"];
-        if dry {
-            args.push("--dry-run=server");
-        }
-        cluster.kubectl_with(&args, Some(serde_json::to_string(job)?.as_bytes()))
-    };
-    let pod = "/spec/template/spec";
-    use tenir_packs::render::session_driver::{GuardRule, guard_words};
-    type Forge = (&'static str, GuardRule, fn(&mut Value));
-    fn set(job: &mut Value, at: &str, value: Value) {
-        if let Some(found) = job.pointer_mut(at) {
-            *found = value;
+/// Sets the field at `at` in `job`, adding it where the Job has none:
+/// a forged Job differs from the trial's own in that one field.
+fn set(job: &mut Value, at: &str, value: Value) {
+    let (parent, key) = at.rsplit_once('/').unwrap_or(("", at));
+    if let Some(parent) = job.pointer_mut(parent) {
+        match parent {
+            Value::Object(map) => {
+                map.insert(key.to_owned(), value);
+            }
+            Value::Array(list) => {
+                if let Some(slot) = key.parse::<usize>().ok().and_then(|i| list.get_mut(i)) {
+                    *slot = value;
+                }
+            }
+            _ => {}
         }
     }
-    const ACCOUNT: GuardRule = GuardRule::Account;
-    const ARGS: GuardRule = GuardRule::Arguments;
-    const CONTAINER: GuardRule = GuardRule::Container;
-    const LABELS: GuardRule = GuardRule::Labels;
-    const ONCE: GuardRule = GuardRule::Once;
-    const POD: GuardRule = GuardRule::Pod;
-    const VOLUMES: GuardRule = GuardRule::Volumes;
-    let forged: Vec<Forge> = vec![
+}
+use tenir_packs::render::session_driver::GuardRule;
+const ACCOUNT: GuardRule = GuardRule::Account;
+const ARGS: GuardRule = GuardRule::Arguments;
+const CONTAINER: GuardRule = GuardRule::Container;
+const LABELS: GuardRule = GuardRule::Labels;
+const ONCE: GuardRule = GuardRule::Once;
+const POD: GuardRule = GuardRule::Pod;
+const VOLUMES: GuardRule = GuardRule::Volumes;
+
+/// The forged Jobs of the guard step, each differing from the trial's own
+/// Job in one field, with the rule that must refuse it.
+fn forged_jobs() -> Vec<Forge> {
+    vec![
         ("Tenir's image with other arguments", ARGS, |j| {
             set(
                 j,
@@ -1916,30 +1885,108 @@ where
                 Value::from("kubernetes.io/kube-apiserver-client"),
             );
         }),
-    ];
+    ]
+}
+
+/// The keeper's own account, as the suite impersonates it.
+const KEEPER_USER: &str = "system:serviceaccount:tenir-system:tenir-keeper";
+
+/// The keeper's right in growth's runs namespace starts the trial's own
+/// Job and nothing else, on a real cluster. As the keeper's own account,
+/// the suite asks the API server to create, without keeping it, a Job of
+/// Tenir's image with other arguments, one as the scenario account, one
+/// with the session driver's label and one of another image: the guard
+/// refuses each, and its words are read back. The trial's own Job is
+/// admitted, and it is run once against notes, a serving agent, through its
+/// candidate route: as the trial account it is refused by the session
+/// driver, and its line says so.
+fn keeper_guard<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+) -> anyhow::Result<()>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    let head = common::head_record(keeper.host.repository())?;
+    let platform = head.platforms.get(&lab()).context("no platform")?;
+    let notes = platform
+        .agents
+        .iter()
+        .find(|a| a.workload.name.as_str() == AGENT && a.trial.is_none())
+        .context("notes is not placed")?;
+    let image = tenir_packs::render::door::tenir_image(
+        platform,
+        &tenir_packs::Index::builtin().map_err(|e| anyhow::anyhow!("{e:?}"))?,
+    );
+    let version =
+        tenir_packs::render::version_name(&notes.image).map_err(|e| anyhow::anyhow!(e))?;
+    let job = tenir_keeper::agent_trial::job(&tenir_keeper::agent_trial::TrialJob {
+        workload: &notes.workload,
+        number: 1,
+        tenir_image: &image,
+        version: &version,
+        ready: "/healthz",
+    });
+    let mut own = serde_json::to_value(&job)?;
+    own["metadata"]
+        .as_object_mut()
+        .context("a Job's metadata")?
+        .remove("generateName");
+    own["metadata"]["name"] = Value::from("tenir-trial-guard");
+    let create = |job: &Value, dry: bool| {
+        let mut args = vec!["create", "--as", KEEPER_USER, "-f", "-"];
+        if dry {
+            args.push("--dry-run=server");
+        }
+        cluster.kubectl_with(&args, Some(serde_json::to_string(job)?.as_bytes()))
+    };
+    let pod = "/spec/template/spec";
+    use tenir_packs::render::session_driver::{GuardRule, guard_words};
+    let forged = forged_jobs();
     let team = tenir_record::Name::new(TEAM).map_err(|e| anyhow::anyhow!(e))?;
+    // Every forged Job is tried, and every outcome said, before the step
+    // fails: one run shows the whole guard.
+    let mut wrong = Vec::new();
     for (what, rule, forge) in forged {
         let words = guard_words(rule, &team);
         let mut job = own.clone();
         forge(&mut job);
         ensure!(job.pointer(pod).is_some(), "the trial's Job has no pod");
+        ensure!(
+            job != own,
+            "the forged Job with {what} is the trial's own Job: the forgery changed nothing"
+        );
         match create(&job, true) {
             Ok(said) => {
-                anyhow::bail!("the guard admitted from the keeper a Job with {what}: {said}")
+                trace.say(format!(
+                    "as the keeper, a Job with {what} is ADMITTED by the guard: {}",
+                    said.trim()
+                ));
+                wrong.push(format!("{what}: admitted"));
             }
             Err(e) => {
                 let e = e.to_string();
-                ensure!(
-                    e.contains("tenir-keeper-trial-growth") && e.contains(&words),
-                    "a Job with {what} was refused, but not by the guard's rule {words:?}: {e}"
-                );
-                trace.say(format!(
-                    "as the keeper, a Job with {what} is refused by the guard: {}",
-                    e.lines().last().unwrap_or_default()
-                ));
+                let said = e.lines().last().unwrap_or_default().to_owned();
+                if e.contains("tenir-keeper-trial-growth") && e.contains(&words) {
+                    trace.say(format!(
+                        "as the keeper, a Job with {what} is refused by the guard's rule, as it should be: {said}"
+                    ));
+                } else {
+                    trace.say(format!(
+                        "as the keeper, a Job with {what} is refused, but not by the rule {words:?}: {said}"
+                    ));
+                    wrong.push(format!("{what}: refused, not by its rule: {said}"));
+                }
             }
         }
     }
+    ensure!(
+        wrong.is_empty(),
+        "the guard did not refuse each forged Job by its own rule: {}",
+        wrong.join("; ")
+    );
     // A task's run, the Job the keeper makes from a task's CronJob, is held
     // to its own rule: admitted as Tenir renders it, refused with a label of
     // Agent Substrate's or the session driver's.
@@ -3788,6 +3835,31 @@ mod tests {
             "```text\nnotes · proposed\nTrial run:       {}\n```\n",
             trial::card_line(&trialled, &team, "/healthz")
         )
+    }
+
+    /// Every forged Job of the guard step differs from the trial's own Job,
+    /// as the keeper makes it, in what it names: a forgery that changes
+    /// nothing, as one that set a field the Job did not have once did, would
+    /// be admitted and read as a hole in the guard.
+    #[test]
+    fn every_forged_job_differs_from_the_trial_s_own() {
+        let notes = tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{AGENT}")).unwrap();
+        let version = tenir_record::Name::new("v4be1a3c5").unwrap();
+        let own = serde_json::to_value(trial::job(&trial::TrialJob {
+            workload: &notes,
+            number: 1,
+            tenir_image: "ghcr.io/tenir-dev/tenir:0.8.2",
+            version: &version,
+            ready: "/healthz",
+        }))
+        .unwrap();
+        let forged = forged_jobs();
+        assert!(forged.len() >= 20, "{}", forged.len());
+        for (what, _, forge) in forged {
+            let mut job = own.clone();
+            forge(&mut job);
+            assert_ne!(job, own, "the forgery of {what} changes nothing");
+        }
     }
 
     /// The scenario judges each not-tried card by the keeper's own words:
