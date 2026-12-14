@@ -2957,6 +2957,41 @@ else
   expect 204 "real driver: dead process, helpdesk, DELETE _tenir/session of dead" -X DELETE \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: dead" "${door}/growth/release-helper/_tenir/session"
 
+  echo "-- real driver: the router's own 503 in other words makes the driver read the session again; the agent's own does not"
+  # Agent Substrate's router refuses a request for a session it reads
+  # crashed itself, with its own words and no x-envoy-upstream-service-time.
+  # The driver reads such a session again at once, and reverts it for the
+  # crash if Agent Substrate reads it crashed (the crate's tests show the
+  # revert). Here the session runs: the read changes nothing. The agent's
+  # own 503 in the same words, which the router marks as an actor's, reads
+  # nothing. Fails when the door's log does not tell the two apart.
+  running_session looked "router's refusal"
+  looked=${opened}
+  expect 503 "real driver: router's refusal, helpdesk, session looked, the agent's own" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: looked" -H "x-test-router-refuses: agent" \
+    "${door}/growth/release-helper/whoami"
+  sleep 3
+  if grep -F "read session ${looked} again" "${real}/driver.log"; then
+    fail "real driver: router's refusal: the agent's own 503 made the driver read the session"
+  fi
+  reverts=$(real_state '.revert_actor')
+  expect 503 "real driver: router's refusal, helpdesk, session looked, the router's own" \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: looked" -H "x-test-router-refuses: 1" \
+    "${door}/growth/release-helper/whoami"
+  grep -qF 'ACTOR_STATE_CRASHED' "${work}/body" || fail "real driver: router's refusal: the 503 is not the router's words"
+  for _ in $(seq 50); do
+    grep -qF "read session ${looked} again after the router's own 503 for it" "${real}/driver.log" && break
+    sleep 0.1
+  done
+  grep -F "read session ${looked} again after the router's own 503 for it" "${real}/driver.log" ||
+    fail "real driver: router's refusal: the driver did not read the session again"
+  grep -F "read session ${looked} again after the router's own 503 for it" "${real}/driver.log" | grep -qF 'reads it running' ||
+    fail "real driver: router's refusal: the read did not find the session running"
+  [[ "$(real_state '.revert_actor')" == "${reverts}" ]] ||
+    fail "real driver: router's refusal: a session read running was reverted"
+  expect 204 "real driver: router's refusal, helpdesk, DELETE _tenir/session of looked" -X DELETE \
+    -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: looked" "${door}/growth/release-helper/_tenir/session"
+
   echo "-- real driver: a draining worker's sessions are suspended, and the next request resumes them on the other worker"
   # Every session so far runs on w1, the stand-in's first worker with room.
   # Marked draining, as a worker pod's deletion marks it, w1's

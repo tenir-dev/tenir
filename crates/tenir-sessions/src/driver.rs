@@ -2723,7 +2723,7 @@ pub fn keeps_files(t: &ActorTemplate) -> bool {
     t.durable_paths() != [SESSION_DIR]
 }
 
-fn state_text(state: ate::ActorState) -> String {
+pub(crate) fn state_text(state: ate::ActorState) -> String {
     state
         .as_str_name()
         .trim_start_matches("ACTOR_STATE_")

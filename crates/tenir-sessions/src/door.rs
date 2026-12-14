@@ -433,6 +433,16 @@ pub const LOG_SLACK: Duration = Duration::from_secs(5);
 /// and nothing is reverted.
 pub const DEAD_LINES_LATE: Duration = Duration::from_secs(2);
 
+/// How long after the server read a session again, for the router's own
+/// 503 that was not its words for a process gone ([`Door::look_again`]),
+/// it reads that session again for the same reason: 5 seconds. A caller
+/// that retries faster costs no more reads.
+pub const LOOK_AGAIN_EVERY: Duration = Duration::from_secs(5);
+
+/// How many such reads run at once, across sessions: more are not made,
+/// and the pass's list finds a crash within half a minute.
+pub const LOOKS_AT_ONCE: usize = 4;
+
 /// How recent a read of the team's agent ConfigMaps must be for the driver
 /// to answer that an agent it does not serve does not exist: one
 /// that began at most this long before the question arrived. An older read
@@ -871,6 +881,9 @@ enum Weighed {
     Other,
     /// An answer of the agent's own process: it lives.
     Own,
+    /// The router's own 503 with other words: the session is read again
+    /// (`Door::look_again`).
+    Look,
     /// The router's own answer, to a request the driver's own act may have
     /// cut: it counts for nothing.
     Cut,
@@ -886,6 +899,7 @@ impl Weighed {
         match self {
             Self::Other => "not the router's answer to a process that closed the connection: no revert".to_owned(),
             Self::Own => "an answer of the agent's own process: no revert".to_owned(),
+            Self::Look => "the router's own answer with other words: the driver reads the session again, and reverts it for a crash if Agent Substrate reads it crashed".to_owned(),
             Self::Cut => "the router's own answer to a request the driver's own suspend, revert, end or open, or a change of leader, may have cut: counted for nothing".to_owned(),
             Self::Counted => format!(
                 "the router's own answer: counted, and a second request in a row, let in {} s or more after it, reverts the session to its last durable save",
@@ -1242,6 +1256,10 @@ struct Inner<L> {
     /// The lines that count towards a dead process, by session
     /// ([`dead::Dead`]).
     dead: Mutex<dead::Dead>,
+    /// The reads of a session after the router's own 503 for it
+    /// ([`Door::look_again`]): when each session was last read so, and how
+    /// many reads are under way.
+    looks: Mutex<(HashMap<String, Instant>, usize)>,
     /// Woken each time a suspend or an end under way ends, for the
     /// questions that wait for one ([`WAIT_MOST`]).
     changed: tokio::sync::Notify,
@@ -1418,6 +1436,7 @@ impl<L: Lease> Door<L> {
             drain_wait: Mutex::new(DRAIN_WAIT),
             said_503: Mutex::new(Said503::default()),
             dead: Mutex::new(dead::Dead::default()),
+            looks: Mutex::new((HashMap::new(), 0)),
             changed: tokio::sync::Notify::new(),
             counters: Counters::default(),
             news: Mutex::new(None),
@@ -2022,6 +2041,13 @@ impl<L: Lease> Door<L> {
     fn weigh(&self, actor: &str, what: dead::Said, line: dead::Counted, now: Instant) -> Weighed {
         match what {
             dead::Said::Other => Weighed::Other,
+            dead::Said::RouterOther => {
+                if self.look_again(actor, now) {
+                    Weighed::Look
+                } else {
+                    Weighed::Other
+                }
+            }
             dead::Said::OwnAnswer => {
                 lock(&self.inner.dead).own_answer(actor, line.sent, now);
                 Weighed::Own

@@ -118,6 +118,20 @@ fn door_own_line(request_id: &str, flagged: bool) -> StreamAccessLogsMessage {
     message
 }
 
+/// The line of `request_id` of a 503 Agent Substrate's router wrote itself
+/// with other words than its words for a process gone, `bytes` long, such
+/// as its refusal of a session it reads crashed: passed on (`via_upstream`),
+/// no flag, no service-time header.
+fn router_refusal_line(request_id: &str, bytes: u64) -> StreamAccessLogsMessage {
+    let mut message = terminated_line(request_id, Duration::ZERO);
+    message.http_logs.as_mut().unwrap().log_entry[0]
+        .response
+        .as_mut()
+        .unwrap()
+        .response_body_bytes = bytes;
+    message
+}
+
 /// One request of session `name`, let in, answered as the stand-in router
 /// answers it, and its line sent to the door's log: the router's own 503
 /// for a process that is gone ([`terminated_line`]), else a line of the
@@ -642,6 +656,104 @@ async fn a_session_with_a_counted_503_gets_no_idle_suspend_until_its_process_ans
         r.door.sweep().await.suspended,
         [(one.clone(), SuspendFor::Idle)]
     );
+}
+
+/// A session's sandbox dies; the door lets the next request in from
+/// memory, and the router refuses it itself, with Agent Substrate's words
+/// for a session it reads crashed. That line makes the driver read the
+/// session at once, with no pass and no sweep: read `CRASHED`, it is
+/// reverted for the crash, and the next request gets it as of its last
+/// save, with `Tenir-Session-Restored`. Fails when the line reads nothing.
+#[tokio::test]
+async fn the_router_s_own_refusal_of_a_crashed_session_reverts_it_at_once() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let (one, id, save) = saved(&r, &file, "one").await;
+    r.door.logged(&line(&id, 200));
+    r.fake.kill_sandbox("growth", &one);
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    let id = request_id(&q);
+    assert!(target(&r.ask(q).await).is_some(), "let in from memory");
+    let refused = r.fake.request("growth", &one);
+    assert_eq!(refused.status, 503);
+    r.door
+        .logged(&router_refusal_line(&id, refused.message.len() as u64));
+    assert!(
+        until(Duration::from_secs(2), || r.fake.count("RevertActor") == 1).await,
+        "no revert after the router's refusal"
+    );
+    let q = serving("x", Claims::Pod(LISTED_POD), Some("one"));
+    assert_eq!(restored_of(&r.ask(q).await), Some(restored_value(save)));
+    assert_eq!(r.fake.request("growth", &one).status, 200);
+}
+
+/// The router's own refusal of a session Agent Substrate reads running
+/// makes one read of it and changes nothing.
+#[tokio::test]
+async fn the_router_s_own_refusal_of_a_running_session_changes_nothing() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let (one, id, _) = saved(&r, &file, "one").await;
+    r.fake.forget_calls();
+    r.door.logged(&router_refusal_line(&id, 120));
+    assert!(until(Duration::from_secs(1), || r.fake.count("GetActor") == 1).await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(r.fake.count("RevertActor"), 0);
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+    assert_eq!(state(&r, &one), ActorState::Running);
+}
+
+/// An agent's own 503 in other words than the router's, even Agent
+/// Substrate's words for a crashed session, reads nothing: its answer
+/// carries the router's service-time header. Fails when an agent can make
+/// the driver read its session.
+#[tokio::test]
+async fn an_agent_s_own_503_in_other_words_reads_nothing() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let (one, id, _) = saved(&r, &file, "one").await;
+    r.fake.forget_calls();
+    let mut agents = own_line(&id);
+    agents.http_logs.as_mut().unwrap().log_entry[0]
+        .response
+        .as_mut()
+        .unwrap()
+        .response_body_bytes = 188;
+    r.door.logged(&agents);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(r.fake.count("GetActor"), 0, "{:?}", r.fake.calls());
+    assert_eq!(state(&r, &one), ActorState::Running);
+}
+
+/// A volley of the router's own refusals reads each session once within
+/// [`LOOK_AGAIN_EVERY`], and at most [`LOOKS_AT_ONCE`] sessions at once;
+/// the rest are left to the pass.
+#[tokio::test]
+async fn a_volley_of_the_router_s_refusals_reads_each_session_once_and_few_at_once() {
+    let file = kept();
+    let r = settled(file.clone()).await;
+    let mut ids = Vec::new();
+    for n in 0..LOOKS_AT_ONCE + 2 {
+        let q = serving("x", Claims::Pod(LISTED_POD), Some(&format!("s{n}")));
+        let first = request_id(&q);
+        assert!(target(&r.ask(q).await).is_some());
+        let (_, second) = let_in(&r, Claims::Pod(LISTED_POD), &format!("s{n}")).await;
+        ids.push((first, second));
+    }
+    r.fake.forget_calls();
+    r.fake.delay("GetActor", Duration::from_millis(400));
+    for (first, second) in &ids {
+        r.door.logged(&router_refusal_line(first, 120));
+        r.door.logged(&router_refusal_line(second, 120));
+    }
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(
+        r.fake.count("GetActor"),
+        LOOKS_AT_ONCE,
+        "{:?}",
+        r.fake.calls()
+    );
+    assert_eq!(r.fake.most_at_once("GetActor"), LOOKS_AT_ONCE);
 }
 
 /// Another 503, its body not the router's words, from a session Agent

@@ -81,6 +81,10 @@ pub enum Said {
     RouterTermination,
     /// The agent's own process answered (the router's service-time header).
     OwnAnswer,
+    /// Agent Substrate's router answered a 503 itself with other words, such
+    /// as its refusal of a session it reads crashed: no proof of anything,
+    /// and a reason to read the session again (`Door::look_again`).
+    RouterOther,
     /// Neither: the door's own reply, a refusal, a line with flags.
     Other,
 }
@@ -111,14 +115,15 @@ pub fn said_of(entry: &envoy::HttpAccessLogEntry) -> Said {
     let flagged = common
         .and_then(|c| c.response_flags.as_ref())
         .is_some_and(|f| f.codes() != "-");
-    if response.response_code == Some(503)
-        && response.response_code_details == "via_upstream"
-        && !flagged
-        && response.response_body_bytes == CONNECTION_TERMINATION.len() as u64
+    if response.response_code != Some(503)
+        || response.response_code_details != "via_upstream"
+        || flagged
     {
+        Said::Other
+    } else if response.response_body_bytes == CONNECTION_TERMINATION.len() as u64 {
         Said::RouterTermination
     } else {
-        Said::Other
+        Said::RouterOther
     }
 }
 
@@ -404,6 +409,20 @@ mod tests {
         assert_eq!(
             said_of(&entry(None, "via_upstream", false)),
             Said::RouterTermination
+        );
+        let mut refusal = entry(None, "via_upstream", false);
+        refusal.response.as_mut().unwrap().response_body_bytes = 188;
+        assert_eq!(
+            said_of(&refusal),
+            Said::RouterOther,
+            "the router's other words"
+        );
+        let mut own = entry(None, "via_upstream", true);
+        own.response.as_mut().unwrap().response_body_bytes = 188;
+        assert_eq!(
+            said_of(&own),
+            Said::OwnAnswer,
+            "an agent's 503 of other words"
         );
     }
 

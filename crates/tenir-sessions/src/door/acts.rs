@@ -994,6 +994,73 @@ impl<L: Lease> Door<L> {
         done.ok()
     }
 
+    /// Reads `actor` again, in a task of its own, after the door passed on a
+    /// 503 Agent Substrate's router wrote itself that is not its words for
+    /// a process gone, such as its refusal of a session it reads crashed:
+    /// at most once for a session every [`super::LOOK_AGAIN_EVERY`], at
+    /// most [`super::LOOKS_AT_ONCE`] at once across sessions, and never in
+    /// a question's path. A session read `CRASHED` is marked crashed, as a
+    /// list that read it would mark it, and its revert for the crash starts:
+    /// Agent Substrate's own word is the only thing acted on. Any other
+    /// state changes nothing. Whether a read was started.
+    pub(super) fn look_again(&self, actor: &str, now: Instant) -> bool {
+        if !self.acting() {
+            return false;
+        }
+        let Some(file) = self.file_of(actor) else {
+            return false;
+        };
+        {
+            let mut looks = lock(&self.inner.looks);
+            let (last, under_way) = &mut *looks;
+            last.retain(|_, at| now.saturating_duration_since(*at) < super::LOOK_AGAIN_EVERY);
+            if last.contains_key(actor) || *under_way >= super::LOOKS_AT_ONCE {
+                return false;
+            }
+            last.insert(actor.to_owned(), now);
+            *under_way += 1;
+        }
+        let door = self.clone();
+        let actor = actor.to_owned();
+        tokio::spawn(async move {
+            let read = door.driver().read_session(&file, &actor).await;
+            lock(&door.inner.looks).1 -= 1;
+            let state = match &read {
+                Ok(session) => session.state(),
+                Err(e) => {
+                    eprintln!(
+                        "tenir session-driver: reading session {actor} again after the router's own 503 for it: {e}"
+                    );
+                    return;
+                }
+            };
+            let reverting = state == ate::ActorState::Crashed && {
+                let mut flight = lock(&door.inner.flight);
+                let free = !flight.life.busy.contains_key(&actor)
+                    && !flight.life.crashed.contains_key(&actor)
+                    && door.acting();
+                if free {
+                    flight.life.crash(&actor, Instant::now());
+                    door.start_revert(&mut flight, &file, &actor);
+                }
+                free
+            };
+            if reverting {
+                lock(&door.inner.known).sessions.remove(&actor);
+            }
+            eprintln!(
+                "tenir session-driver: read session {actor} again after the router's own 503 for it: Agent Substrate reads it {}{}",
+                crate::driver::state_text(state),
+                if reverting {
+                    "; reverting it for the crash"
+                } else {
+                    ""
+                }
+            );
+        });
+        true
+    }
+
     /// Reverts the session of `proof`, whose process answered nothing to two
     /// requests in a row ([`super::dead`]), once [`DEAD_LINES_LATE`] has
     /// passed with no line of an answer of its own process sent at or after
