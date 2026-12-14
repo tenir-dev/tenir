@@ -1032,6 +1032,94 @@ async fn a_new_term_starts_what_is_kept_of_a_retire_afresh() {
     assert_eq!(creates + patches, 2, "{:?}", written.patches());
 }
 
+/// `todos`, with one version, as the driver reads it.
+fn todos() -> DriverFile {
+    read(&agent_file("todos", &[("v1", &["/data"])], "v1", 10))
+}
+
+/// A rig whose driver made `todos`' template, and whose last pass served
+/// no file of `todos`: its ConfigMap went. With the template's name.
+async fn todos_gone(r: &Rig) -> String {
+    let term = r.driver.leadership().term();
+    r.driver.served([&todos()], Some(term));
+    r.driver.ensure_templates(&todos()).await.unwrap();
+    r.driver.served([], Some(term));
+    template_of(&todos(), "v1")
+}
+
+/// The delete of a template of an agent no ConfigMap names keeps it when a
+/// fresh list, under the agent's lock, finds an actor on it that the
+/// pass's own list did not hold. Fails when the delete goes by the pass's
+/// list alone.
+#[tokio::test]
+async fn a_left_template_an_actor_was_put_on_after_the_pass_s_list_stays() {
+    let r = rig().await;
+    let name = todos_gone(&r).await;
+    r.control
+        .create_actor(TEAM, "todos--late", &name)
+        .await
+        .unwrap();
+    r.fake.forget_calls();
+    let term = r.driver.leadership().term();
+    let todos = v("todos");
+    assert!(
+        !r.driver
+            .delete_left_template(&todos, &name, term)
+            .await
+            .unwrap()
+    );
+    assert_eq!(r.fake.count("DeleteActorTemplate"), 0);
+    assert!(r.fake.templates(TEAM).contains(&name));
+}
+
+/// The delete keeps the template when the agent is served again by the
+/// time it holds the agent's lock. Fails when the delete does not look at
+/// the files served now.
+#[tokio::test]
+async fn a_left_template_whose_agent_is_served_again_stays() {
+    let r = rig().await;
+    let name = todos_gone(&r).await;
+    let term = r.driver.leadership().term();
+    r.driver.served([&todos()], Some(term));
+    r.fake.forget_calls();
+    assert!(
+        !r.driver
+            .delete_left_template(&v("todos"), &name, term)
+            .await
+            .unwrap()
+    );
+    assert_eq!(r.fake.count("DeleteActorTemplate"), 0);
+    assert!(r.fake.templates(TEAM).contains(&name));
+}
+
+/// A change of term while the delete reads the template stops it, as a
+/// lost lease does. Fails when the delete is held to the lease alone after
+/// its reads.
+#[tokio::test]
+async fn a_left_template_s_delete_stops_at_a_change_of_term() {
+    let r = rig().await;
+    let name = todos_gone(&r).await;
+    let term = r.driver.leadership().term();
+    r.fake.delay("GetActorTemplate", Duration::from_millis(300));
+    r.fake.forget_calls();
+    let todos = v("todos");
+    let deleting = r.driver.delete_left_template(&todos, &name, term);
+    let lapse = async {
+        while r.fake.in_server("GetActorTemplate") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        r.driver.leadership().give_back().await.unwrap();
+        r.driver.leadership().renew().await.unwrap();
+    };
+    let (deleted, ()) = tokio::join!(deleting, lapse);
+    assert!(
+        matches!(deleted, Err(Error::NotLeader { .. })),
+        "{deleted:?}"
+    );
+    assert_eq!(r.fake.count("DeleteActorTemplate"), 0);
+    assert!(r.fake.templates(TEAM).contains(&name));
+}
+
 /// `n` sessions of `notes`, opened.
 async fn sessions(r: &Rig, n: usize) {
     for i in 0..n {
