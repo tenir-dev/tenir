@@ -127,7 +127,7 @@ When a step fails its checks, the keeper opens a pull request titled `Move <comp
 Until ops answer, Tenir makes no further change to that component, and installs nothing built on one it has not installed: every other component is built on Argo CD, and AX and the worker pool on Agent Substrate. While its change is still under way, as after a failed `restore` step, Tenir makes no change to the platform at all; it still runs proofs and repairs that change no platform file. Answer with [`tenir decide`](../reference/cli.md#tenir-decide):
 
 ```bash
-tenir decide upgrade-ax-28c414720e32-prove-check leave
+tenir decide upgrade-ax-28c414720e32-pause-check leave
 ```
 
 When the change stays at the failed step, as after a failed `restore` step, `retry` runs that step again. Argo CD runs a Job only when it creates it, and a Job whose manifest stays the same is never created again, so the keeper does it in two pull requests:
@@ -143,6 +143,8 @@ After a failed `pause`, `retry` opens `Move <component> <version>: the pause ste
 - **Agent Substrate**: the `certificates` and `node-agent` steps have run. The certificates and the node agent stay at the new version, as their Jobs left them, and every other part, the worker pools included, stays at the old one. Those steps undo by restoring, which Tenir does not do by itself, so no answer takes them back, and the decision offers none. The entry ends `failed`. The platform's check reads Agent Substrate as it is: its check `agent-substrate/versions` fails with `platform.yaml has <old version>, and the pack pins <new version>`, as it does for any upgrade that ops left.
 
 A decision is answered once: a `leave` holds until a release pins another version.
+
+After a failed step later than the pause, such as AX's `prove`, `leave` does not end the upgrade in this release: the change stays at that step with every task's schedule paused, and the keeper checks the step again on every tick. It goes on with the upgrade if the step passes, and otherwise opens a pull request that the gate refuses, since the decision was already answered.
 
 When the change was undone, `leave` keeps the component where it is: Tenir does not plan the move to that version again, and a later release that pins another version plans a new move. Tenir's own move is the exception: once the decision is answered, either way, the keeper tries the move again. To stop it, [pin `tenir`](#pin-a-component).
 
