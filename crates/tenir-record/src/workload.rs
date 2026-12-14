@@ -75,7 +75,10 @@ pub struct Workload {
     /// `workloads/<team>/<name>/`.
     pub team: Name,
     /// The image. A declaration may name a tag; an accepted workload is
-    /// pinned by digest.
+    /// pinned by digest. Where the charter names a registry, an accepted
+    /// agent's image is under it: Tenir copies a declared image there by its
+    /// digest, and the gate refuses an agent's file that names an image
+    /// outside it.
     pub image: ImageRef,
     /// How a task runs. An agent has `serve` instead.
     #[serde(default, skip_serializing_if = "Run::is_empty")]

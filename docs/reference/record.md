@@ -301,7 +301,7 @@ One of: `task` or `agent`.
 | --- | --- | --- | --- |
 | `allocation` | `WorkloadAllocation` | no | What one run of a task, or one running session of an agent, may use, out of the team's allocation. |
 | `askFirst` | list of `AskFirst` | no | What Tenir must ask the owner before changing. Without it, a task asks about its image, model, tools, hosts and repositories, and an agent about its image, model, tools, hosts, agents and callers. |
-| `image` | `ImageRef` | yes | The image. A declaration may name a tag; an accepted workload is pinned by digest. |
+| `image` | `ImageRef` | yes | The image. A declaration may name a tag; an accepted workload is pinned by digest. Where the charter names a registry, an accepted agent's image is under it: Tenir copies a declared image there by its digest, and the gate refuses an agent's file that names an image outside it. |
 | `keep` | `Keep` | no | What each session of an agent keeps. Only an agent has it. |
 | `kind` | `WorkloadKind` | yes |  |
 | `pass` | `PassRule` | no | How many runs of each scenario must pass, out of how many. |

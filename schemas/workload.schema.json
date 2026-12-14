@@ -22,7 +22,7 @@
       }
     },
     "image": {
-      "description": "The image. A declaration may name a tag; an accepted workload is\npinned by digest.",
+      "description": "The image. A declaration may name a tag; an accepted workload is\npinned by digest. Where the charter names a registry, an accepted\nagent's image is under it: Tenir copies a declared image there by its\ndigest, and the gate refuses an agent's file that names an image\noutside it.",
       "$ref": "#/$defs/ImageRef"
     },
     "keep": {
