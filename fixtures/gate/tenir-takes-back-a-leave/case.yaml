@@ -1,0 +1,8 @@
+# Tenir removes a decision answered leave, with the crew's approval: it never does.
+base: lab-answered
+remove: [decisions/20261121-growth-left.yaml]
+author: tenir[bot]
+approvals: [alice]
+passes: false
+expect:
+  - { change: decision 20261121-growth-left removed, outcome: refused, why: "Tenir does not take an answer back" }

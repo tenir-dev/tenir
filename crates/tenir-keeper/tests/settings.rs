@@ -1740,6 +1740,121 @@ async fn a_left_pause_holds_its_values_and_says_so_until_the_record_asks_others(
     );
 }
 
+/// Ops take `leave` back by removing the decision's file, which the gate
+/// lets them do and Tenir not. The keeper acts as if the question had never
+/// been answered: it pauses again for the same values, the pause fails
+/// again, it asks again, and ops' `retry` pauses once more.
+#[tokio::test]
+async fn a_left_pause_taken_back_is_planned_and_asked_again() {
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper_with(
+        &dir,
+        &record(all, false, built_for_tasks),
+        None,
+        Checks::default(),
+        Applies::default(),
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step failed its checks"
+    );
+    let mut held = false;
+    for _ in 0..4 {
+        if let Status::HeldBack { .. } = keeper.tick().await {
+            held = true;
+            break;
+        }
+    }
+    assert!(held, "ops' decision is on main");
+    answer(&keeper, "pause", "leave").await;
+    opens_nothing(&keeper, 4, "ops left the pool's change").await;
+    let before = head(&keeper).await;
+    let left = pool_asked(&before).stem();
+    assert!(tenir_keeper::execute::left_settings(&before, &lab(), &left).is_some());
+    let (id, _) = before
+        .decisions
+        .iter()
+        .find(|(_, d)| {
+            d.answer
+                .as_ref()
+                .is_some_and(|a| a.option.as_str() == "leave")
+        })
+        .expect("the decision ops answered leave");
+    let path = format!("decisions/{id}.yaml");
+    let removal = keeper
+        .host
+        .open_change_as(
+            NewChange {
+                branch: "avery/take-back".into(),
+                title: "Take the leave back".into(),
+                body: String::new(),
+                files: BTreeMap::from([(path, None)]),
+            },
+            "avery",
+        )
+        .unwrap();
+    keeper.host.merge(&removal).await.unwrap();
+    let after = head(&keeper).await;
+    // The gate lets ops take the leave back and not Tenir.
+    for (actor, passes) in [("avery", true), ("tenir[bot]", false)] {
+        let pushers = [actor.to_owned()];
+        let report = tenir_charter::verdict(
+            tenir_charter::Revision {
+                snapshot: &before,
+                errors: &[],
+            },
+            tenir_charter::Revision {
+                snapshot: &after,
+                errors: &[],
+            },
+            tenir_charter::Request {
+                actor,
+                pushers: Some(&pushers),
+                approvals: &[],
+                rendered: true,
+                now: now(),
+            },
+            &Index::builtin().unwrap(),
+        );
+        assert_eq!(report.passed, passes, "{actor}: {}", report.to_text());
+    }
+    assert!(tenir_keeper::execute::left_settings(&after, &lab(), &left).is_none());
+    // The values are planned again, and the failed pause asks again.
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step failed its checks"
+    );
+    let mut asked = false;
+    for _ in 0..4 {
+        if let Status::HeldBack { .. } = keeper.tick().await {
+            asked = true;
+            break;
+        }
+    }
+    assert!(asked, "ops are asked again");
+    assert!(
+        head(&keeper)
+            .await
+            .decisions
+            .values()
+            .any(|d| d.is_open() && d.cause.starts_with("check/tenir-workers/")),
+        "a decision is open again"
+    );
+    answer(&keeper, "pause", "retry").await;
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+}
+
 /// A workload accepted during the pause's wait moves the values that the
 /// pool step brings. Ops close that pull request: the record declines what
 /// it brought, not what the pause was opened for, so the next ticks hold

@@ -1,0 +1,8 @@
+# Ops are not the crew that owns the decision: they cannot remove it alone.
+base: lab-answered
+remove: [decisions/20261121-growth-left.yaml]
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: decision 20261121-growth-left removed, outcome: needs, from: [team growth], why: "a leave is taken back by the crew that owns the decision" }

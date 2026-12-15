@@ -1,0 +1,8 @@
+# Ops take a decline back by removing its changelog entry.
+base: lab-answered
+remove: [changelog/lab/20261121t080000-release-notes.yaml]
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: changelog lab/20261121t080000-release-notes removed, outcome: allowed }

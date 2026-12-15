@@ -1,0 +1,8 @@
+# Removing an entry whose outcome is not declined is refused, even by ops.
+base: lab-answered
+remove: [changelog/lab/20261120t070003-build.yaml]
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: changelog lab/20261120t070003-build removed, outcome: refused, why: "only a declined entry is removed" }

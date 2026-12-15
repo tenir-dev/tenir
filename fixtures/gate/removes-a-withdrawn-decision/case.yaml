@@ -1,0 +1,8 @@
+# Removing a decision Tenir withdrew is refused.
+base: lab-answered
+remove: [decisions/20261121-growth-withdrawn.yaml]
+author: alice
+approvals: [avery]
+passes: false
+expect:
+  - { change: decision 20261121-growth-withdrawn removed, outcome: refused, why: "only a decision answered leave is removed" }
