@@ -826,7 +826,13 @@ const MARK_AGENT_FILTER: &str = "mark_agent_answer";
 /// value comes out empty, so an answer that carried no such time gets no
 /// mark. Its name begins with [`DOOR_PREFIX`], which the door
 /// drops from every agent's and driver's answer before it adds this, so no
-/// agent or driver can write it. A trial's Job reads an answer as the
+/// agent or driver can write it. A driver can cause it: the mark is worked
+/// out after a driver's headers are on the answer, so a driver that put the
+/// router's `x-envoy-upstream-service-time` on its refusal, or on the
+/// router's own reply through its allow, has that answer marked. A team's
+/// driver already names the actor that answers, so this gives it nothing
+/// new, and Tenir's driver sets no such header; the trial reads the door's
+/// own refusal header before the mark. A trial's Job reads an answer as the
 /// agent's own by it alone. The serving routes do not carry it: what a
 /// caller of an agent reads is as it was.
 pub const AGENT_ANSWER_HEADER: &str = "tenir-door-agent";

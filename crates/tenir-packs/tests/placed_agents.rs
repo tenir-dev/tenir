@@ -1043,7 +1043,7 @@ fn a_trial_s_entry_admits_the_team_s_scenario_account_alone() {
 /// The keeper's right to create Jobs in a team's runs namespace comes with
 /// its guard, in the same file: an admission policy that fails closed, on
 /// that namespace's Jobs, for the keeper's account alone, which admits only
-/// the trial's own Job (the scenario account, no token of its own, Tenir's
+/// the trial's own Job (the trial account, no token of its own, Tenir's
 /// image, nothing mounted but the door's token and trust bundle, no label of
 /// Agent Substrate's) and lets the keeper delete only that Job; and its
 /// binding, which denies what the policy refuses.

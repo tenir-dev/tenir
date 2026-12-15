@@ -3775,7 +3775,7 @@ fn futures_lite_block<T>(f: impl Future<Output = Result<T, tenir_githost::Error>
 /// A declared agent runs once before it is proposed where the trial needs
 /// nothing a person must approve: Tenir places its draft version alone,
 /// for a team that has an agent, at the charter's draft allocation; once
-/// the door serves it, the trial's Job runs as the team's scenario account
+/// the door serves it, the trial's Job runs as the team's trial account
 /// against the draft version's candidate route; the card carries the
 /// measured start beside the size it ran at, and proposes `resumeWithin`
 /// from it. Once the result is read, the draft version comes off again, and
