@@ -821,15 +821,15 @@ const MARK_AGENT_FILTER: &str = "mark_agent_answer";
 /// agent's own process sent: one that carried Agent Substrate's router's
 /// `x-envoy-upstream-service-time`, which the router adds to every answer an
 /// actor sends, after the actor sent it, and to none of its own replies.
-/// Its value is [`AGENT_ANSWER_VALUE`]: its presence is what counts, and it
-/// carries no time. Its name begins with [`DOOR_PREFIX`], which the door
+/// Its value is the router's own `x-envoy-upstream-service-time`, in
+/// milliseconds: its presence is what counts. Envoy adds no header whose
+/// value comes out empty, so an answer that carried no such time gets no
+/// mark. Its name begins with [`DOOR_PREFIX`], which the door
 /// drops from every agent's and driver's answer before it adds this, so no
 /// agent or driver can write it. A trial's Job reads an answer as the
 /// agent's own by it alone. The serving routes do not carry it: what a
 /// caller of an agent reads is as it was.
 pub const AGENT_ANSWER_HEADER: &str = "tenir-door-agent";
-/// [`AGENT_ANSWER_HEADER`]'s value.
-pub const AGENT_ANSWER_VALUE: &str = "own";
 const MARK_FOREIGN_FILTER: &str = "mark_foreign_answers";
 /// The filter of each team's cluster towards the router that drops every
 /// [`DOOR_PREFIX`] header and [`RESTORED_HEADER`] from the agent's answer.
@@ -1839,24 +1839,35 @@ fn mark_foreign_filter() -> Value {
     )
 }
 
-/// The filter that adds [`AGENT_ANSWER_HEADER`] to an answer that carried
-/// Agent Substrate's router's `x-envoy-upstream-service-time`, and skips
-/// every other answer. Off by default; a candidate route turns it on
-/// ([`candidate_route_filters`]).
+/// The filter that marks an agent's own answer on a candidate route: off
+/// by default, with nothing of its own; a candidate route turns it on with
+/// its mutation ([`candidate_route_filters`]).
 fn mark_agent_filter() -> Value {
-    let mut filter = answer_mutation_unless(
-        MARK_AGENT_FILTER,
-        json!([{ "append": {
-            "header": { "key": AGENT_ANSWER_HEADER, "value": AGENT_ANSWER_VALUE },
+    json!({
+        "name": MARK_AGENT_FILTER,
+        "disabled": true,
+        "typed_config": {
+            "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation"),
+        },
+    })
+}
+
+/// What [`mark_agent_filter`] adds on a candidate route:
+/// [`AGENT_ANSWER_HEADER`] with the router's
+/// `x-envoy-upstream-service-time`, which Envoy leaves out where it comes
+/// out empty, as it does on an answer that carried none.
+fn agent_answer_mark() -> Value {
+    json!({
+        "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_mutation.v3.HeaderMutationPerRoute"),
+        "mutations": { "response_mutations": [{ "append": {
+            "header": {
+                "key": AGENT_ANSWER_HEADER,
+                "value": "%RESP(x-envoy-upstream-service-time)%",
+            },
             "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
-        } }]),
-        json!({ "not_matcher": { "single_predicate": {
-            "input": answer_header("x-envoy-upstream-service-time"),
-            "value_match": { "safe_regex": { "google_re2": {}, "regex": ".*" } },
-        } } }),
-    );
-    filter["disabled"] = json!(true);
-    filter
+            "keep_empty_value": false,
+        } }] },
+    })
 }
 
 /// The filter that removes every [`DOOR_PREFIX`] header from an answer that
@@ -2437,10 +2448,7 @@ fn agent_route_filters(team: &Name, mark: &str) -> Value {
 /// mark of the agent's own answer ([`mark_agent_filter`]).
 fn candidate_route_filters(team: &Name, mark: &str) -> Value {
     let mut filters = agent_route_filters(team, mark);
-    filters[MARK_AGENT_FILTER] = json!({
-        "@type": format!("{TYPE_URL}/envoy.config.route.v3.FilterConfig"),
-        "disabled": false,
-    });
+    filters[MARK_AGENT_FILTER] = agent_answer_mark();
     filters
 }
 
@@ -3119,7 +3127,14 @@ mod tests {
             !rds.contains("key: ate-target-actor"),
             "no route sets the target"
         );
-        assert!(!rds.contains("x-envoy"), "{rds}");
+        // The routes write no x-envoy-* header; the candidate route's mark
+        // of an agent's own answer reads the router's service time, and that
+        // alone.
+        assert!(
+            !rds.replace("%RESP(x-envoy-upstream-service-time)%", "")
+                .contains("x-envoy"),
+            "{rds}"
+        );
         let lds = &config.files["lds.yaml"];
         assert!(!lds.contains("x-envoy-original-path"), "{lds}");
         assert!(
@@ -3932,24 +3947,22 @@ mod tests {
         assert_eq!(filters[2]["name"], MARK_AGENT_FILTER);
         assert_eq!(filters[3]["name"], DROP_FOREIGN_FILTER);
         assert_eq!(filters[2]["disabled"], true);
-        let mark = &filters[2]["typed_config"];
-        assert_eq!(
-            mark["extension_config"]["typed_config"]["mutations"]["response_mutations"],
-            serde_json::json!([{ "append": {
-                "header": { "key": "tenir-door-agent", "value": "own" },
-                "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
-            } }])
-        );
-        assert_eq!(
-            mark["xds_matcher"]["matcher_list"]["matchers"][0]["predicate"]["not_matcher"]["single_predicate"]
-                ["input"]["typed_config"]["header_name"],
-            "x-envoy-upstream-service-time"
-        );
+        assert!(filters[2]["typed_config"].get("mutations").is_none());
         assert!(AGENT_ANSWER_HEADER.starts_with(DOOR_PREFIX));
         let on = |route: &Value| {
             route["typed_per_filter_config"]
                 .get(MARK_AGENT_FILTER)
-                .is_some_and(|c| c["disabled"] == false)
+                .is_some_and(|c| {
+                    c["mutations"]["response_mutations"]
+                        == serde_json::json!([{ "append": {
+                            "header": {
+                                "key": "tenir-door-agent",
+                                "value": "%RESP(x-envoy-upstream-service-time)%",
+                            },
+                            "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+                            "keep_empty_value": false,
+                        } }])
+                })
         };
         let routes = all_routes(&config);
         let marked: Vec<&Value> = routes.iter().filter(|r| on(r)).collect();

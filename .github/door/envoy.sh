@@ -856,18 +856,24 @@ expect 404 "a candidate path that names no version" "${auth[@]}" \
   "${door}/growth/release-helper/_candidate/V1/whoami"
 
 echo "== the door marks an agent's own answer, on a candidate route alone"
-# On a candidate route the door adds tenir-door-agent: own to an answer that
-# carried the router's x-envoy-upstream-service-time, which the router adds
-# to every answer an actor sends and to none of its own replies: a trial's
-# Job reads an answer as the agent's own by that mark alone. The door
-# drops a mark that the agent or a driver set, and on a serving route sets
-# none (`expect` fails on one there).
+# On a candidate route the door adds tenir-door-agent, with the router's
+# time, to an answer that carried the router's
+# x-envoy-upstream-service-time, which the router adds to every answer an
+# actor sends and to none of its own replies: a trial's Job reads an answer
+# as the agent's own by that mark alone. The door drops a mark that the
+# agent or a driver set, and on a serving route sets none (`expect` fails
+# on one there). `marked what own` wants the door's mark, the stand-in
+# router's time (7, or 4 on its own 503s), and `marked what ""` none.
 candidate="${door}/growth/release-helper/_candidate/v1a2b3c4d/healthz"
 marked() {
-  local what="$1" want="$2"
-  echo "${what}: tenir-door-agent '$(got_header tenir-door-agent)'"
-  [[ "$(got_header tenir-door-agent)" == "${want}" ]] ||
-    fail "${what}: tenir-door-agent is '$(got_header tenir-door-agent)', not '${want}'"
+  local what="$1" want="$2" got
+  got=$(got_header tenir-door-agent)
+  echo "${what}: tenir-door-agent '${got}'"
+  if [[ "${want}" == own ]]; then
+    [[ "${got}" =~ ^[0-9]+$ ]] || fail "${what}: tenir-door-agent is '${got}', not the router's time"
+  else
+    [[ -z "${got}" ]] || fail "${what}: tenir-door-agent is '${got}', and the answer is not the agent's"
+  fi
 }
 expect 200 "mark: the agent's own 200" "${auth[@]}" -H "x-test-answer: own" "${candidate}"
 marked "mark: the agent's own 200" own

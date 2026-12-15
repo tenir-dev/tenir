@@ -47,10 +47,8 @@ use tenir_keeper::agent_trial::{
 const SESSION_HEADER: &str = "tenir-session";
 /// The door's own refusals carry it (`tenir_packs::render::door::REFUSAL_HEADER`).
 const REFUSAL_HEADER: &str = tenir_packs::render::door::REFUSAL_HEADER;
-/// The door's mark of an agent's own answer on a candidate route, and its
-/// value.
+/// The door's mark of an agent's own answer on a candidate route.
 const AGENT_ANSWER_HEADER: &str = tenir_packs::render::door::AGENT_ANSWER_HEADER;
-const AGENT_ANSWER_VALUE: &str = tenir_packs::render::door::AGENT_ANSWER_VALUE;
 /// Where Kubernetes takes a container's termination message from.
 const TERMINATION_LOG: &str = "/dev/termination-log";
 /// The most bytes of an answer's body that the trial reads.
@@ -128,11 +126,11 @@ async fn trial(args: &AgentTrial) -> Seen {
                         .and_then(|v| v.to_str().ok())
                         .map(|v| v.chars().take(40).collect::<String>());
                     // The door's mark of the agent's own answer, which no
-                    // agent or driver can write.
-                    let own = answer
-                        .headers()
-                        .get(AGENT_ANSWER_HEADER)
-                        .is_some_and(|v| v.as_bytes() == AGENT_ANSWER_VALUE.as_bytes());
+                    // agent or driver can write: present, with the router's
+                    // time in milliseconds.
+                    let own = answer.headers().get(AGENT_ANSWER_HEADER).is_some_and(|v| {
+                        !v.is_empty() && v.as_bytes().iter().all(u8::is_ascii_digit)
+                    });
                     Asked::Answer {
                         status,
                         said: body(answer).await,
