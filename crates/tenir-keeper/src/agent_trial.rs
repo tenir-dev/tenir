@@ -798,7 +798,8 @@ mod tests {
             sent_ms: 0,
             said: said.into(),
             door: None,
-            class: classify(status, said, None),
+            // A 200 here is the agent's own, as the door marks it.
+            class: classify(status, said, None, status == 200),
         }
     }
 

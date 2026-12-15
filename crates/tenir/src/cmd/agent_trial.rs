@@ -47,6 +47,10 @@ use tenir_keeper::agent_trial::{
 const SESSION_HEADER: &str = "tenir-session";
 /// The door's own refusals carry it (`tenir_packs::render::door::REFUSAL_HEADER`).
 const REFUSAL_HEADER: &str = tenir_packs::render::door::REFUSAL_HEADER;
+/// The door's mark of an agent's own answer on a candidate route, and its
+/// value.
+const AGENT_ANSWER_HEADER: &str = tenir_packs::render::door::AGENT_ANSWER_HEADER;
+const AGENT_ANSWER_VALUE: &str = tenir_packs::render::door::AGENT_ANSWER_VALUE;
 /// Where Kubernetes takes a container's termination message from.
 const TERMINATION_LOG: &str = "/dev/termination-log";
 /// The most bytes of an answer's body that the trial reads.
@@ -123,10 +127,17 @@ async fn trial(args: &AgentTrial) -> Seen {
                         .get(REFUSAL_HEADER)
                         .and_then(|v| v.to_str().ok())
                         .map(|v| v.chars().take(40).collect::<String>());
+                    // The door's mark of the agent's own answer, which no
+                    // agent or driver can write.
+                    let own = answer
+                        .headers()
+                        .get(AGENT_ANSWER_HEADER)
+                        .is_some_and(|v| v.as_bytes() == AGENT_ANSWER_VALUE.as_bytes());
                     Asked::Answer {
                         status,
                         said: body(answer).await,
                         door,
+                        own,
                         at,
                     }
                 }
@@ -157,6 +168,8 @@ enum Asked {
         status: u16,
         said: String,
         door: Option<String>,
+        /// Whether the door marked it as the agent's own.
+        own: bool,
         /// When its headers came.
         at: tokio::time::Instant,
     },
@@ -212,9 +225,10 @@ where
                 status,
                 said,
                 door,
+                own,
                 at,
             } => {
-                let class = classify(status, &said, door.as_deref());
+                let class = classify(status, &said, door.as_deref(), own);
                 (ms(at), status, said, door, class)
             }
             Asked::TimedOut => (ms(Instant::now()), 0, String::new(), None, Class::TimedOut),
@@ -602,7 +616,7 @@ mod tests {
         }
         for (status, said) in &answers {
             assert_eq!(
-                classify(*status, said, None),
+                classify(*status, said, None, false),
                 Class::Driver,
                 "{status} {said}"
             );
@@ -617,7 +631,7 @@ mod tests {
         ] {
             kinds.insert(sentence_kind(crashed));
             let said = crashed.sentence("growth", "");
-            assert_eq!(classify(503, &said, None), Class::Crashed, "{said}");
+            assert_eq!(classify(503, &said, None, false), Class::Crashed, "{said}");
         }
         // Every kind has an example: 13 refusals, 3 bad requests, 4
         // failures of their own and 10 fixed sentences.
@@ -649,11 +663,16 @@ mod tests {
                 // Its headers come when the step ends.
                 match asked {
                     super::Asked::Answer {
-                        status, said, door, ..
+                        status,
+                        said,
+                        door,
+                        own,
+                        ..
                     } => super::Asked::Answer {
                         status,
                         said,
                         door,
+                        own,
                         at: tokio::time::Instant::now(),
                     },
                     other => other,
@@ -662,11 +681,25 @@ mod tests {
         }
     }
 
+    /// An answer the door did not mark as the agent's own: the door's, the
+    /// driver's or the router's.
     fn says(status: u16, said: &str) -> super::Asked {
         super::Asked::Answer {
             status,
             said: said.into(),
             door: None,
+            own: false,
+            at: tokio::time::Instant::now(),
+        }
+    }
+
+    /// The agent's own answer, which the door marks so.
+    fn agent(status: u16, said: &str) -> super::Asked {
+        super::Asked::Answer {
+            status,
+            said: said.into(),
+            door: None,
+            own: true,
             at: tokio::time::Instant::now(),
         }
     }
@@ -725,7 +758,7 @@ mod tests {
                 (5, says(404, NO_SUCH_AGENT)),
                 (10, says(503, NOT_READ)),
                 (2_000, says(503, RESUMING)),
-                (1_300, says(200, "ok")),
+                (1_300, agent(200, "ok")),
             ],
             "1",
         )
@@ -747,7 +780,7 @@ mod tests {
     async fn no_room_before_the_start_does_not_count_in_it() {
         use tenir_keeper::agent_trial::{Class::*, Verdict};
         let (seen, verdict) = run(
-            vec![(5_000, says(503, NO_ROOM)), (4_000, says(200, "ok"))],
+            vec![(5_000, says(503, NO_ROOM)), (4_000, agent(200, "ok"))],
             "1",
         )
         .await;
@@ -760,7 +793,7 @@ mod tests {
             vec![
                 (5_000, says(503, NO_ROOM)),
                 (9_000, says(503, RESUMING)),
-                (1_000, says(200, "ok")),
+                (1_000, agent(200, "ok")),
             ],
             "4",
         )
@@ -782,6 +815,7 @@ mod tests {
             status: 503,
             said: "this team's agents hold as many requests as the door lets one team hold; try again later\n".into(),
             door: Some("team-full".into()),
+            own: false,
             at: tokio::time::Instant::now(),
         };
         for between in [team_full, says(503, NOT_READ), says(503, NO_ROOM)] {
@@ -789,7 +823,7 @@ mod tests {
                 vec![
                     (9_000, says(503, RESUMING)),
                     (2, between),
-                    (800, says(200, "ok")),
+                    (800, agent(200, "ok")),
                 ],
                 "1",
             )
@@ -816,7 +850,7 @@ mod tests {
             vec![
                 (40, says(503, CONNECTION_TERMINATION)),
                 (9_000, says(503, RESUMING)),
-                (1_000, says(200, "ok")),
+                (1_000, agent(200, "ok")),
             ],
             "4",
         )
@@ -840,7 +874,7 @@ mod tests {
                 (9_000, says(503, RESUMING)),
                 (40, says(503, CONNECTION_TERMINATION)),
                 (30, says(503, CONNECTION_TERMINATION)),
-                (5, says(200, "ok")),
+                (5, agent(200, "ok")),
             ],
             "1",
         )
@@ -922,7 +956,7 @@ mod tests {
         };
         assert!(why.starts_with(NO_ANSWER), "{why}");
         let (seen, _) = run(
-            vec![(5, says(404, NO_SUCH_AGENT)), (30_000, says(200, "ok"))],
+            vec![(5, says(404, NO_SUCH_AGENT)), (30_000, agent(200, "ok"))],
             "4",
         )
         .await;
@@ -937,7 +971,7 @@ mod tests {
     async fn the_agent_s_own_answer_or_the_transport_s_error_ends_the_asking() {
         use tenir_keeper::agent_trial::Class::*;
         let (seen, _) = run(
-            vec![(40, says(500, "internal error")), (5, says(200, "ok"))],
+            vec![(40, agent(500, "internal error")), (5, agent(200, "ok"))],
             "1",
         )
         .await;
@@ -954,6 +988,26 @@ mod tests {
         ));
     }
 
+    /// An answer is the agent's own only when the door marked it so: a 200
+    /// with no mark, as an older door gives every answer, ends the asking
+    /// and tells nothing, never a pass; with the mark, it passes.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_the_door_did_not_mark_is_not_the_agent_s() {
+        use tenir_keeper::agent_trial::{Class::*, Start, Verdict};
+        let (seen, verdict) = run(vec![(1_300, says(200, "ok"))], "1").await;
+        assert_eq!(classes(&seen), [Unknown]);
+        let Verdict::TellsNothing { why, tried: true } = verdict else {
+            panic!("{verdict:?}")
+        };
+        assert!(
+            why.contains("does not say which answers are an agent's"),
+            "{why}"
+        );
+        let (seen, verdict) = run(vec![(1_300, agent(200, "ok"))], "1").await;
+        assert_eq!(classes(&seen), [Agent]);
+        assert_eq!(verdict, Verdict::Answered(Start::Measured(1_300)));
+    }
+
     /// An answer's time is when its headers came: a body that trickles in
     /// adds nothing to the start.
     #[tokio::test(start_paused = true)]
@@ -967,6 +1021,7 @@ mod tests {
                     status: 200,
                     said: "ok".into(),
                     door: None,
+                    own: true,
                     at,
                 }
             })

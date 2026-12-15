@@ -96,6 +96,17 @@
 // wrote it. With the value `agent`, the agent's own process sends the same
 // answer, which the router marks with that header.
 //
+// A request with the header `x-test-router-says` gets from the router one
+// of its own replies, with no `x-envoy-upstream-service-time`, as Agent
+// Substrate's router writes them itself: `resuming`, 503 that the session
+// is still resuming; `no-room`, 503 that no worker has room; `failed`, 500
+// that the resume failed.
+//
+// A request with the header `x-test-forge-mark` gets the agent's own answer
+// on which the agent sets the door's mark of an agent's own answer,
+// `tenir-door-agent: forged`, with the marker `x-test-mark-sent-by-agent`:
+// the door drops the agent's, and adds its own on a candidate route alone.
+//
 // A request with the header `x-test-restored` gets from the router an
 // answer on which the agent says `Tenir-Session-Restored:
 // 1999-01-01T00:00:00Z` itself, with the marker
@@ -314,6 +325,22 @@ func router(out string) http.Handler {
 			_, _ = io.WriteString(w, "actor "+r.Header.Get("ate-target-actor")+" unavailable: AssignWorker prerequisite not met for Actor: "+r.Header.Get("ate-target-actor")+" (got: ACTOR_STATE_CRASHED, want ACTOR_STATE_SUSPENDED)")
 			return
 		}
+		if says := r.Header.Get("x-test-router-says"); says != "" {
+			actor := r.Header.Get("ate-target-actor")
+			w.Header().Set("content-type", "text/plain")
+			switch says {
+			case "resuming":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, "actor "+actor+" is still resuming, retry")
+			case "no-room":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, "actor "+actor+" unavailable: no worker has room for the actor")
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, "error resuming actor "+actor)
+			}
+			return
+		}
 		if dead := r.Header.Get("x-test-dead-process"); dead != "" {
 			if dead == "agent" {
 				w.Header().Set("x-envoy-upstream-service-time", "4")
@@ -329,6 +356,10 @@ func router(out string) http.Handler {
 		w.Header().Set("x-envoy-upstream-service-time", "7")
 		w.Header().Set("x-test-envoy-sent-by-agent", "1")
 		w.Header().Set("content-type", "application/json")
+		if r.Header.Get("x-test-forge-mark") != "" {
+			w.Header().Set("tenir-door-agent", "forged")
+			w.Header().Set("x-test-mark-sent-by-agent", "1")
+		}
 		if r.Header.Get("x-test-restored") != "" {
 			w.Header().Set("tenir-session-restored", "1999-01-01T00:00:00Z")
 			w.Header().Set("x-test-restored-sent-by-agent", "1")

@@ -301,9 +301,13 @@ replica driver-claims-wrong 127.0.0.9 claims driver-wrong SERVING
 replica driver-claims-late 127.0.0.8 claims driver-claims NOT_SERVING
 replica driver-growth 127.0.0.3 growth driver-growth SERVING
 mkdir -p "${out}/router"
-"${work}/standin" router --listen 127.0.0.4:443 --cert "${pki}/router.pem" --key "${pki}/router.key" \
-  --ca "${pki}/ca.pem" --out "${out}/router" >"${out}/router/standin.log" 2>&1 &
-pids+=($!)
+start_router() {
+  "${work}/standin" router --listen 127.0.0.4:443 --cert "${pki}/router.pem" --key "${pki}/router.key" \
+    --ca "${pki}/ca.pem" --out "${out}/router" >>"${out}/router/standin.log" 2>&1 &
+  router_pid=$!
+  pids+=("${router_pid}")
+}
+start_router
 "${work}/standin" issuer --listen 127.0.0.5:443 --cert "${pki}/issuer.pem" --key "${pki}/issuer.key" \
   --jwks "${work}/actor-jwks.json" >"${out}/issuer.log" 2>&1 &
 pids+=($!)
@@ -444,6 +448,11 @@ expect() {
   echo "${what}: ${got} $(head -c 300 "${work}/body" | tr '\n' ' ')"
   [[ "${got}" == "${want}" ]] || fail "${what}: wanted ${want}, got ${got}"
   no_envoy_header "${what}"
+  # The door's mark of an agent's own answer is on a candidate route alone:
+  # what a caller of an agent reads elsewhere is as it was.
+  if [[ "$*" != *"/_candidate/"* ]] && grep -qi '^tenir-door-agent:' "${work}/head"; then
+    fail "${what}: an answer off a candidate route carried tenir-door-agent: $(got_header tenir-door-agent)"
+  fi
 }
 # The last answer carried no header of Envoy's; count the markers it carried.
 no_envoy_header() {
@@ -845,6 +854,72 @@ clean "the candidate route" growth/release-helper--s1 growth/release-helper/_can
 [[ "$(echoed .path)" == '"/whoami"' ]] || fail "the candidate route did not strip its prefix: $(echoed .path)"
 expect 404 "a candidate path that names no version" "${auth[@]}" \
   "${door}/growth/release-helper/_candidate/V1/whoami"
+
+echo "== the door marks an agent's own answer, on a candidate route alone"
+# On a candidate route the door adds tenir-door-agent: own to an answer that
+# carried the router's x-envoy-upstream-service-time, which the router adds
+# to every answer an actor sends and to none of its own replies: a trial's
+# Job reads an answer as the agent's own by that mark alone. The door
+# drops a mark that the agent or a driver set, and on a serving route sets
+# none (`expect` fails on one there).
+candidate="${door}/growth/release-helper/_candidate/v1a2b3c4d/healthz"
+marked() {
+  local what="$1" want="$2"
+  echo "${what}: tenir-door-agent '$(got_header tenir-door-agent)'"
+  [[ "$(got_header tenir-door-agent)" == "${want}" ]] ||
+    fail "${what}: tenir-door-agent is '$(got_header tenir-door-agent)', not '${want}'"
+}
+expect 200 "mark: the agent's own 200" "${auth[@]}" -H "x-test-answer: own" "${candidate}"
+marked "mark: the agent's own 200" own
+expect 503 "mark: the agent's own 503" "${auth[@]}" -H "x-test-answer: own" -H "x-test-router-refuses: agent" \
+  "${candidate}"
+marked "mark: the agent's own 503" own
+expect 503 "mark: the agent's own 503 in the router's words for a dead process" "${auth[@]}" \
+  -H "x-test-answer: own" -H "x-test-dead-process: agent" "${candidate}"
+marked "mark: the agent's own 503 in the router's words for a dead process" own
+for says in resuming no-room; do
+  expect 503 "mark: the router's own ${says}" "${auth[@]}" -H "x-test-answer: own" \
+    -H "x-test-router-says: ${says}" "${candidate}"
+  marked "mark: the router's own ${says}" ""
+done
+expect 500 "mark: the router's own failed resume" "${auth[@]}" -H "x-test-answer: own" \
+  -H "x-test-router-says: failed" "${candidate}"
+grep -q '^error resuming actor ' "${work}/body" || fail "mark: the router's failed resume: $(head -c 200 "${work}/body")"
+marked "mark: the router's own failed resume" ""
+expect 503 "mark: the router's own 503 for a crashed session" "${auth[@]}" -H "x-test-answer: own" \
+  -H "x-test-router-refuses: 1" "${candidate}"
+marked "mark: the router's own 503 for a crashed session" ""
+expect 503 "mark: the router's own 503 for a connection terminated" "${auth[@]}" -H "x-test-answer: own" \
+  -H "x-test-dead-process: 1" "${candidate}"
+marked "mark: the router's own 503 for a connection terminated" ""
+expect 403 "mark: the driver's refusal" "${auth[@]}" -H "x-test-answer: deny" "${candidate}"
+marked "mark: the driver's refusal" ""
+expect 200 "mark: the agent writes the mark itself, on the candidate route" "${auth[@]}" -H "x-test-answer: own" \
+  -H "x-test-forge-mark: 1" "${candidate}"
+[[ -n "$(got_header x-test-mark-sent-by-agent)" ]] || fail "mark: the agent's forged mark was not sent"
+marked "mark: the agent writes the mark itself, on the candidate route" own
+expect 200 "mark: the agent writes the mark itself, on a serving route" "${auth[@]}" -H "x-test-answer: own" \
+  -H "x-test-forge-mark: 1" "${door}/growth/release-helper/healthz"
+[[ -n "$(got_header x-test-mark-sent-by-agent)" ]] || fail "mark: the agent's forged mark was not sent"
+marked "mark: the agent writes the mark itself, on a serving route" ""
+expect 200 "mark: the agent's own 200 on a serving route" "${auth[@]}" -H "x-test-answer: own" \
+  "${door}/growth/release-helper/healthz"
+marked "mark: the agent's own 200 on a serving route" ""
+# The door's own reply when it reaches no router: Envoy's words, with no
+# mark. The stand-in router stops, and starts again after.
+kill "${router_pid}" 2>/dev/null
+wait "${router_pid}" 2>/dev/null
+expect 503 "mark: the door reaches no router" "${auth[@]}" -H "x-test-answer: own" "${candidate}"
+grep -q '^upstream connect error\|^no healthy upstream' "${work}/body" ||
+  fail "mark: the door reaches no router: not Envoy's own reply: $(head -c 200 "${work}/body")"
+marked "mark: the door reaches no router" ""
+start_router
+for _ in $(seq 1 50); do
+  (exec 3<>/dev/tcp/127.0.0.4/443) 2>/dev/null && break
+  sleep 0.1
+done
+expect 200 "mark: the router is back" "${auth[@]}" -H "x-test-answer: own" "${candidate}"
+marked "mark: the router is back" own
 
 echo "== paths under _tenir never reach the agent, whatever the driver answers"
 for spelled in "_tenir/session" "_tenir" "%5Ftenir/session" "%5ftenir/session" "_%74enir/session" \
@@ -2082,6 +2157,11 @@ sent=$(($(lines "${work}/run-none") + 1))
 echo "none serves: the authorisation filter's errors, http.door.ext_authz.error, went from ${errors:-0} to ${errors_after:-0} for ${sent} request(s)"
 [[ $((${errors_after:-0} - ${errors:-0})) -eq "${sent}" ]] ||
   fail "none serves: the refusals are not the authorisation filter's error, the refusal when no driver answers"
+expect_no_driver "door's answer without the driver, on a candidate route: no mark" "${auth[@]}" \
+  -H "x-test-answer: own" "${door}/claims/triage-helper/_candidate/v1a2b3c4d/none"
+[[ -z "$(got_header tenir-door-agent)" ]] ||
+  fail "none serves: the door's own 503 on a candidate route carried tenir-door-agent"
+nothing_routed "${before}" "none serves, on a candidate route"
 
 echo "-- the one that serves stops answering at all"
 answer driver-claims-b SERVING

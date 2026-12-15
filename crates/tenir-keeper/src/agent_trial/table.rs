@@ -55,7 +55,8 @@ use crate::draft::{shown, shown_within};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Class {
-    /// The agent's own answer to its ready path.
+    /// The agent's own answer to its ready path: one the door marked so, and
+    /// no other ([`classify`]).
     Agent,
     /// The door's own, certain: its refusal header, or its own answers for a
     /// route it does not hold.
@@ -86,17 +87,32 @@ pub enum Class {
     /// The request could not be sent, or no answer came: the transport's
     /// error.
     Transport,
-    /// A class this release does not read: the line tells nothing.
+    /// An answer the door did not mark as the agent's own and that is none
+    /// the trial knows, or a class this release does not read: the line
+    /// tells nothing.
     #[default]
     #[serde(other)]
     Unknown,
 }
 
 /// The class of an answer of `status` that said `said`, with the door's
-/// refusal header `door` when it carried one. The Job calls it once, as the
-/// answer comes; nothing reads the words again.
-pub fn classify(status: u16, said: &str, door: Option<&str>) -> Class {
+/// refusal header `door` when it carried one, and `own` when it carried the
+/// door's mark of an agent's own answer
+/// ([`tenir_packs::render::door::AGENT_ANSWER_HEADER`]). The Job calls it
+/// once, as the answer comes; nothing reads the words again.
+///
+/// **An answer is the agent's own only when the door marked it so**, here
+/// and nowhere else: the door marks, on a candidate route, an answer that
+/// carried Agent Substrate's router's `x-envoy-upstream-service-time`,
+/// which the router adds to every answer an actor sends and to none of its
+/// own replies. An answer with no mark is the door's, the driver's or the
+/// router's by the door's header and their known words, for the sentences a
+/// person reads, or unknown: never the agent's.
+pub fn classify(status: u16, said: &str, door: Option<&str>, own: bool) -> Class {
     use tenir_packs::render::door as d;
+    if own {
+        return Class::Agent;
+    }
     let text = said.trim();
     if door.is_some() {
         return Class::Door;
@@ -112,7 +128,7 @@ pub fn classify(status: u16, said: &str, door: Option<&str>) -> Class {
     if status == 503 && text == CONNECTION_TERMINATION {
         return Class::Terminated;
     }
-    if status == 503 && ENVOY_DOOR.iter().any(|w| text.starts_with(w)) {
+    if ENVOY_DOOR.iter().any(|w| text.starts_with(w)) {
         return Class::Envoy;
     }
     if status == 504 && text == "upstream request timeout" {
@@ -135,7 +151,7 @@ pub fn classify(status: u16, said: &str, door: Option<&str>) -> Class {
     if driver_status && DRIVER_WORDS.iter().any(|w| text.contains(w)) {
         return Class::Driver;
     }
-    Class::Agent
+    Class::Unknown
 }
 
 /// What the Job does after an answer of `class`.
@@ -176,9 +192,10 @@ pub fn reaches(class: Class) -> bool {
 /// not to press on them, short against a pass of the driver's.
 pub const ASK_AGAIN_AFTER_SECONDS: u64 = 3;
 
-/// Envoy's own answers that the door makes: no endpoint of the router's
-/// Service, or none that took the connection, and its overload manager's
-/// answer while it sheds load, which no local reply of the door's marks.
+/// Envoy's own answers, at any status: no endpoint of the router's Service,
+/// none that took the connection or a fault towards it (502 among them),
+/// and its overload manager's answer while it sheds load, which no local
+/// reply of the door's marks.
 const ENVOY_DOOR: [&str; 3] = [
     "no healthy upstream",
     "upstream connect error or disconnect/reset before headers",
@@ -427,7 +444,7 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
             None => "The trial's Job got no answer from the door.".into(),
         }),
         Reading::Unreadable(answer) => nothing(format!(
-            "The trial's line holds an answer, {}, of a kind this release does not read, so the trial tells nothing of the image, and a later trial may run.",
+            "An answer came, {}, that the door did not mark as the agent's own and that is none the trial knows as the door's, the driver's or the router's: this cluster's door does not say which answers are an agent's (one rendered before this release does not), or the answer is not the agent's. The trial tells nothing of the image, and the next card of this declaration runs it again.",
             said(answer)
         )),
         Reading::Transport(answer) => nothing(format!(
@@ -671,9 +688,13 @@ mod tests {
                 vec![a(Envoy, 503, "envoy overloaded", 0, 3)], one(), one(), Expect::TellsNothing("did not reach the agent", false)),
             ("the transport's error",
                 vec![a(Transport, 0, "asking the door: connection refused", 0, 3)], one(), one(), Expect::TellsNothing("could not ask the door", true)),
-            ("an answer of a class this release does not read",
-                vec![a(Unknown, 200, "ok", 0, 1_000)], one(), one(), Expect::TellsNothing("does not read", true)),
-        ];
+            ("an answer the door did not mark as the agent's own: an older door says nothing of whose an answer is, so a 200 is no pass",
+                vec![a(Unknown, 200, "ok", 0, 1_000)], one(), one(), Expect::TellsNothing("does not say which answers are an agent's", true)),
+            ("an empty-body 404 with no mark, as Envoy's when it finds no route, is no refusal",
+                vec![a(Unknown, 404, "", 0, 20)], one(), one(), Expect::TellsNothing("did not mark as the agent's own", true)),
+            ("Envoy's 502 for a fault towards the router is the door's, never the agent's: not tried",
+                vec![a(Envoy, 502, "upstream connect error or disconnect/reset before headers. reset reason: protocol error", 0, 20)], one(), one(), Expect::TellsNothing("did not reach the agent", false)),
+];
         for (why, answers, ran, declared, expect) in rows {
             let seen = Seen {
                 answers,
@@ -770,32 +791,49 @@ mod tests {
     #[test]
     fn each_answer_is_classified_once_by_whose_it_is() {
         use Class::*;
+        let terminated = CONNECTION_TERMINATION;
+        let protocol = "upstream connect error or disconnect/reset before headers. reset reason: protocol error";
+        // Status, words, the door's header, the door's mark, and the class.
         #[rustfmt::skip]
-        let rows: [(u16, &str, Option<&str>, Class); 20] = [
-            (404, "no such agent\n", None, Door),
-            (404, "no such version\n", None, Door),
-            (503, "the door could not reach growth's session driver", Some("no-driver"), Door),
-            (503, "no healthy upstream", None, Envoy),
-            (503, "upstream connect error or disconnect/reset before headers. reset reason: connection failure", None, Envoy),
-            (503, "envoy overloaded", None, Envoy),
-            (200, "it has crashed, but here I am", None, Agent),
-            (503, CONNECTION_TERMINATION, None, Terminated),
-            (504, "upstream request timeout", None, TimedOut),
-            (504, "gateway timeout from my backend", None, Agent),
-            (503, RESUMING, None, Resuming),
-            (503, NO_ROOM, None, NoRoom),
-            (500, FAILED, None, ResumeFailed),
-            (500, "internal error", None, Agent),
-            (503, CRASHED, None, Crashed),
-            (503, "actor growth/notes--p1 is in ACTOR_STATE_CRASHED", None, Crashed),
-            (503, NOT_READ, None, Driver),
-            (403, "the team's trial account calls a draft version on trial alone, on its candidate route, and notes is not one there", None, Driver),
-            (200, "growth's session driver", None, Agent),
-            (404, "not found", None, Agent),
+        let rows: [(u16, &str, Option<&str>, bool, Class); 27] = [
+            // The agent's own: the door's mark, whatever the words.
+            (200, "ok", None, true, Agent),
+            (404, "not found", None, true, Agent),
+            (404, "", None, true, Agent),
+            (500, "internal error", None, true, Agent),
+            (503, RESUMING, None, true, Agent),
+            (503, terminated, None, true, Agent),
+            (200, "it has crashed, but here I am", None, true, Agent),
+            // No mark: never the agent's.
+            (200, "ok", None, false, Unknown),
+            (404, "not found", None, false, Unknown),
+            (404, "", None, false, Unknown),
+            (500, "internal error", None, false, Unknown),
+            (504, "gateway timeout from my backend", None, false, Unknown),
+            (200, "growth's session driver", None, false, Unknown),
+            (404, "no such agent\n", None, false, Door),
+            (404, "no such version\n", None, false, Door),
+            (503, "the door could not reach growth's session driver", Some("no-driver"), false, Door),
+            (503, "no healthy upstream", None, false, Envoy),
+            (503, "upstream connect error or disconnect/reset before headers. reset reason: connection failure", None, false, Envoy),
+            (502, protocol, None, false, Envoy),
+            (503, "envoy overloaded", None, false, Envoy),
+            (503, terminated, None, false, Terminated),
+            (504, "upstream request timeout", None, false, TimedOut),
+            (503, NO_ROOM, None, false, NoRoom),
+            (500, FAILED, None, false, ResumeFailed),
+            (503, CRASHED, None, false, Crashed),
+            (503, NOT_READ, None, false, Driver),
+            (403, "the team's trial account calls a draft version on trial alone, on its candidate route, and notes is not one there", None, false, Driver),
         ];
-        for (status, said, door, class) in rows {
-            assert_eq!(classify(status, said, door), class, "{status} {said}");
+        for (status, said, door, own, class) in rows {
+            assert_eq!(
+                classify(status, said, door, own),
+                class,
+                "{status} {said} {own}"
+            );
         }
+        assert_eq!(classify(503, RESUMING, None, false), Resuming);
     }
 
     /// What the Job does after each class: the agent's, a failed resume, a

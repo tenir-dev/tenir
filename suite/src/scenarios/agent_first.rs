@@ -4005,7 +4005,8 @@ mod tests {
         assert!(judge_tried(line, 3_000).is_err());
         let ran = size(DRAFT_CPU, DRAFT_MEMORY);
         let answer = |status: u16, after_ms: u64, said: &str| trial::Answer {
-            class: trial::classify(status, said, None),
+            // The agent's own answers here are none: the router's alone.
+            class: trial::classify(status, said, None, false),
             status,
             after_ms,
             sent_ms: 0,
