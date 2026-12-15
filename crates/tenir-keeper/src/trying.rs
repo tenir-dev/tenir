@@ -30,9 +30,11 @@
 //! 2. Once the door serves the draft version and the team's driver has read
 //!    its file, the keeper starts the trial's Job, and reads its line once
 //!    it ends.
-//! 3. The card says what the trial found: tried and passed, tried and told
-//!    nothing of the image, or, when no worker had room, not tried. An image
-//!    the trial refuses gets no card: the owner reads why.
+//! 3. The card says what the trial found: the image answered, with its
+//!    start or without, or the trial told nothing, or it did not reach the
+//!    agent or found no worker with room. An image the trial refuses, for
+//!    its ready path's own answer other than 200 or a session that never
+//!    came up, gets no card: the owner reads why.
 //! 4. Once the result is read, whatever it is, Tenir takes the draft version
 //!    off again, in a change of its own: its entry, and with it its file, its
 //!    route at the door and its template, and the trial's Job. A trial whose
@@ -43,9 +45,9 @@
 //! What the keeper knows of a trial is read again from the record and the
 //! pull requests on every tick: a keeper that restarts runs no head twice.
 //! A head with a card or a refusal is not tried again; a card made again,
-//! when main moved in what it reads, carries the trial that ran for an
-//! earlier card of the same entry and runs none; a trial's entry that no
-//! open declaration is trying comes off.
+//! when main moved in what it reads, carries a pass with a measured start of
+//! an earlier card of the same entry and runs none, and runs the trial again
+//! otherwise; a trial's entry that no open declaration is trying comes off.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -358,10 +360,9 @@ where
                 "The draft names no ready path, and Tenir runs the image once only with one, the path that answers 200 once the agent can take requests: write serve.ready in the declaration.".into(),
             ));
         };
-        // A card or refusal carries the run of the trial whose verdict came
-        // from the agent's own answers, a pass or a refusal, in its mark;
-        // one with no mark, as for a trial that failed for a passing reason,
-        // leaves the next card of the declaration to try again.
+        // A card carries, in its mark, the run of a pass with a start
+        // measured on a clean line, and nothing else: a card with no mark
+        // leaves the next card of the declaration to run the trial again.
         let card = |outcome: Outcome, run: Option<draft::TrialRun>| {
             Ok(Step::Card(Some(Box::new(Trialled {
                 outcome,
@@ -481,8 +482,8 @@ where
                     trying.read.drain(..over);
                 }
                 let verdict = agent_trial::judge(&seen, ready.as_str(), &ran, &declared, &exposed);
-                // The run of a trial whose verdict came from the agent's own
-                // answers, for the mark of its card or refusal.
+                // The run of a pass with a measured start, for its card's
+                // mark.
                 let run = || draft::TrialRun {
                     hash: carry.clone(),
                     at: jiff::Timestamp::now()

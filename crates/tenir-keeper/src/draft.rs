@@ -610,8 +610,8 @@ pub struct TrialRun {
     pub at: String,
     /// Whether it ran for an earlier card.
     pub carried: bool,
-    /// What its Job saw: the measurement each card or refusal that carries
-    /// it is judged from again.
+    /// What its Job saw: the measurement each card that carries it says
+    /// again against the declaration as it stands.
     pub seen: crate::agent_trial::Seen,
 }
 

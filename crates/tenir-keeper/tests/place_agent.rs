@@ -3987,7 +3987,10 @@ async fn a_declared_agent_runs_once_before_its_card_and_a_slow_one_is_proposed()
         .find(|b| b.contains("does not propose"))
         .unwrap();
     assert!(refusal.contains("answered 404 `not found`"), "{refusal}");
-    assert!(refusal.contains("push the change"), "{refusal}");
+    assert!(
+        refusal.contains(tenir_keeper::agent_trial::WHAT_NEXT),
+        "{refusal}"
+    );
     assert!(
         card_of(&keeper, &broken).is_none(),
         "a refused image gets no card"
@@ -4908,7 +4911,7 @@ async fn a_carried_pass_is_judged_again_only_for_what_the_card_says_of_its_start
     assert!(third.contains("cold start 6.0 s"), "{third}");
     assert!(
         third.contains(&format!(
-            "12.0 s at your 500m CPU: {}",
+            "about 12.0 s at your 500m CPU, by its CPU-seconds, which counts any pull as start: {}",
             tenir_keeper::agent_trial::over_the_limit()
         )),
         "{third}"

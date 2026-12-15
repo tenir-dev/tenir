@@ -239,11 +239,12 @@ pub const PROBE_SECONDS: u64 = tenir_packs::render::agent::WAKEUP_SECONDS as u64
 /// The first words of a refusal of an agent whose session never came up:
 /// the router said its resume failed.
 pub const NEVER_CAME_UP: &str = "The agent's session never came up";
-/// The first words of a refusal of an agent that did not answer in time.
+/// The first words of what a trial says, telling nothing, of an agent that
+/// did not answer in the time its start had.
 pub const NO_ANSWER: &str = "The agent did not answer within";
 
 /// What Agent Substrate asks of an agent before it sends a session a
-/// request, as each refusal for a start that never came says it.
+/// request, as the refusal of a session that never came up says it.
 pub fn probe_words(ready: &str) -> String {
     format!(
         "Agent Substrate asks `GET` {} on port 80, with `PORT=80` set, before it sends the session a request",
@@ -272,8 +273,9 @@ pub enum Verdict {
 /// seconds, rounded up to a tenth of a CPU. A start is the image's own work
 /// throttled by the limit (on a real Agent Substrate: 8.4 s at 250m, 4.2 s at 500m, 2.1 s at one
 /// CPU). The sandbox's restore of 0.15 to 0.3 seconds does not shrink with
-/// more CPU and is counted as if it did, so the rule asks a little more than
-/// it needs, never less.
+/// more CPU and is counted as if it did, and so is any pull of the image the
+/// start included, which no CPU shortens: what the card advises is an
+/// estimate, a little more than the image needs, never less.
 pub fn cpu_for_limit(start_ms: u64, cpu: &Quantity) -> u64 {
     let work = u128::from(start_ms) * cpu.millis();
     let limit = u128::from(RESUME_LIMIT_SECONDS) * 1000;
@@ -329,7 +331,7 @@ pub(crate) fn exposed_words(exposed: &[String]) -> String {
 }
 
 /// What an owner does with a refused draft, said under the reason.
-pub const WHAT_NEXT: &str = "Change the image so that it listens on `$PORT`, which Agent Substrate sets to 80, answers 200 on its ready path once it can take requests, and starts within 8 seconds at its CPU limit; or raise `allocation.cpu` in the declaration. Then push the change to this pull request: Tenir stages the image again, runs a changed image once more or judges what this trial measured again against a declaration you changed, and drafts it when it holds. Nothing of this trial is left on the platform.";
+pub const WHAT_NEXT: &str = "Change the image so that it listens on `$PORT`, which Agent Substrate sets to 80, and answers 200 on its ready path once it can take requests, within the wakeup probe's 30 seconds of starting. Then push to this pull request: Tenir stages the image again, runs the trial again, and drafts it when it holds. Nothing of this trial is left on the platform.";
 
 /// The size a trial runs at: the charter's draft allocation, whatever the
 /// declaration asks, since no person approved it.
@@ -539,8 +541,8 @@ pub fn run_mark(run: &crate::draft::TrialRun) -> String {
     )
 }
 
-/// What the Job of the run `key` saw, and when it ran, from a card's or a
-/// refusal's mark of it ([`run_mark`]).
+/// What the Job of the run `key` saw, and when it ran, from a card's mark
+/// of it ([`run_mark`]).
 pub fn earlier_run(body: &str, key: &str) -> Option<(Seen, String)> {
     body.lines().find_map(|line| {
         let rest = line.trim().strip_prefix(RUN_MARK)?.strip_suffix(" -->")?;
@@ -585,6 +587,10 @@ pub fn start_words(start_ms: u64) -> String {
 pub const PULL_WORDS: &str =
     "it may include the image's pull on that worker: Tenir cannot tell the two apart";
 
+/// What the card says of a trial that gave no measured start: no mark is
+/// carried, and the next card runs the trial again.
+pub const RUN_AGAIN: &str = "the next card of this declaration runs the trial again";
+
 /// What the card says of a start that comes to more than a resume may take
 /// at the declared CPU.
 pub fn over_the_limit() -> String {
@@ -605,14 +611,14 @@ pub fn card_line(trial: &crate::draft::Trialled, team: &Name, ready: &str) -> St
             );
         }
         Outcome::NotReached(why) => {
-            return format!("{NOT_TRIED}: {why}; a later trial may run");
+            return format!("{NOT_TRIED}: {why}; {RUN_AGAIN}");
         }
         Outcome::TellsNothing(why) => format!(
-            "tried once, {at}, and it tells nothing of the image: {}",
+            "tried once, {at}, and it tells nothing of the image: {}; {RUN_AGAIN}",
             why.trim_end_matches('.')
         ),
         Outcome::Passed(Start::NotMeasured(why)) => format!(
-            "tried once, as one session of a draft version through the door's candidate route, {at} (you declared {} CPU and {}): {} · cold start: not measured, since {} · CPU time and peak memory: not measured, Agent Substrate reports none Tenir reads · hosts refused: not measured",
+            "tried once, as one session of a draft version through the door's candidate route, {at} (you declared {} CPU and {}): {} · cold start: not measured, since {}; {RUN_AGAIN} · CPU time and peak memory: not measured, Agent Substrate reports none Tenir reads · hosts refused: not measured",
             declared.cpu,
             declared.memory,
             answered_words(ready),
@@ -632,7 +638,7 @@ pub fn card_line(trial: &crate::draft::Trialled, team: &Name, ready: &str) -> St
                 // the start may include the pull.
                 let _ = write!(
                     out,
-                    " · {} at your {} CPU: {}; raise allocation.cpu to {} or more, or make the image start sooner. Tenir proposes it all the same",
+                    " · about {} at your {} CPU, by its CPU-seconds, which counts any pull as start: {}; raise allocation.cpu to {} or more, or make the image start sooner. Tenir proposes it all the same",
                     seconds(expected),
                     declared.cpu,
                     over_the_limit(),

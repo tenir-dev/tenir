@@ -290,10 +290,12 @@ pub enum Reading<'a> {
     /// No request reached the agent; the last answer was this one.
     NotReached(&'a Answer),
     /// After the reaching request came an answer that was not the router's
-    /// "still resuming" (`theirs`), and the agent's 200 never came.
+    /// "still resuming" (`theirs`), and then the agent's own answer other
+    /// than 200, or the router's failed resume (`then`), or nothing more.
     Inside {
         reaching: &'a Answer,
         theirs: &'a Answer,
+        then: Option<&'a Answer>,
     },
     /// A request reached the agent, nothing else came between, and no
     /// answer of the agent's came in the time the start had.
@@ -376,7 +378,11 @@ pub fn reading(seen: &Seen) -> Reading<'_> {
                     return Reading::Answered { answer, start };
                 }
                 if let Some(theirs) = theirs {
-                    return Reading::Inside { reaching, theirs };
+                    return Reading::Inside {
+                        reaching,
+                        theirs,
+                        then: Some(answer),
+                    };
                 }
                 return match answer.class {
                     Class::Agent => Reading::OwnAnswer { start_ms, answer },
@@ -387,7 +393,11 @@ pub fn reading(seen: &Seen) -> Reading<'_> {
     }
     let last = answers.last().unwrap_or_else(|| unreachable!("answers"));
     match (reaching, theirs) {
-        (Some(reaching), Some(theirs)) => Reading::Inside { reaching, theirs },
+        (Some(reaching), Some(theirs)) => Reading::Inside {
+            reaching,
+            theirs,
+            then: None,
+        },
         (Some(reaching), None) => Reading::NoAnswer {
             start_ms: last.after_ms.saturating_sub(reaching.sent_ms),
             last,
@@ -454,25 +464,25 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
             None => "The trial's Job got no answer from the door.".into(),
         }),
         Reading::Unreadable(answer) => nothing(format!(
-            "An answer came, {}, that the door did not mark as the agent's own and that is none the trial knows as the door's, the driver's or the router's: this cluster's door does not say which answers are an agent's (one rendered before this release does not), or the answer is not the agent's. The trial tells nothing of the image, and the next card of this declaration runs it again.",
+            "An answer came, {}, that the door did not mark as the agent's own and that is none the trial knows as the door's, the driver's or the router's: this cluster's door does not say which answers are an agent's (one rendered before this release does not), or the answer is not the agent's. The trial tells nothing of the image.",
             said(answer)
         )),
         Reading::Transport(answer) => nothing(format!(
-            "The trial's Job could not ask the door: {}. The trial tells nothing of the image, and a later trial may run.",
+            "The trial's Job could not ask the door: {}. The trial tells nothing of the image.",
             said(answer)
         )),
         Reading::Crashed(answer) => nothing(format!(
-            "The agent's session was said to have crashed, {} after the first request: {}. The trial cannot tell a crash of the image from a fault of the worker's, so it tells nothing of the image, and a later trial may run.",
+            "The agent's session was said to have crashed, {} after the first request: {}. The trial cannot tell a crash of the image from a fault of the worker's, so it tells nothing of the image.",
             seconds(answer.after_ms),
             said(answer)
         )),
         Reading::OnlyTerminations(last) => nothing(format!(
-            "Every answer, the last {} after the first request, was {}, Envoy's words for a connection closed before any answer, and no request was seen to reach the agent: the door says so when it reaches no router, and Agent Substrate's router when an agent's process exits right after it came up. The image may exit right after it comes up, but the trial cannot tell, so it tells nothing of the image, and a later trial may run.",
+            "Every answer, the last {} after the first request, was {}, Envoy's words for a connection closed before any answer, and no request was seen to reach the agent: the door says so when it reaches no router, and Agent Substrate's router when an agent's process exits right after it came up. The image may exit right after it comes up, but the trial cannot tell, so it tells nothing of the image.",
             seconds(last.after_ms),
             said(last)
         )),
         Reading::HeldOnly(held) => nothing(format!(
-            "No answer decided anything, and a request was held past its time ({}, {} after the first request): a request held so was one Agent Substrate's router held, so the image ran, but no answer of the agent's came to tell of it. The trial tells nothing of the image, and the next card of this declaration runs it again.",
+            "No answer decided anything, and a request was held past its time ({}, {} after the first request): a request held so was one Agent Substrate's router held, so the image ran, but no answer of the agent's came to tell of it. The trial tells nothing of the image.",
             said(held),
             seconds(held.after_ms)
         )),
@@ -496,32 +506,41 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
             ),
             tried: false,
         },
-        Reading::Inside { reaching, theirs } => nothing(format!(
-            "Its line tells nothing: a request reached the agent {} after the first, and before the agent's own answer came one that was {}, {}. The trial tells nothing of the image, and a later trial may run.",
-            seconds(reaching.sent_ms),
-            whose(theirs),
-            said(theirs)
-        )),
+        Reading::Inside {
+            reaching,
+            theirs,
+            then,
+        } => nothing(match then {
+            Some(then) => format!(
+                "Its line tells nothing: a request reached the agent {} after the first, and before the answer it ended on ({}) came one that was {}, {}. The trial tells nothing of the image.",
+                seconds(reaching.sent_ms),
+                said(then),
+                whose(theirs),
+                said(theirs)
+            ),
+            None => format!(
+                "Its line tells nothing: a request reached the agent {} after the first, then came an answer that was {}, {}, and the agent's own answer never came. The trial tells nothing of the image.",
+                seconds(reaching.sent_ms),
+                whose(theirs),
+                said(theirs)
+            ),
+        }),
         Reading::NoAnswer { start_ms, last } => nothing(format!(
-            "{} the {} its start had: {}. Nothing of the agent's answered, which the trial cannot tell from a router that does not answer, so it tells nothing of the image, and a later trial may run.",
+            "{} the {} its start had: the router still answered {} at its end. Nothing of the agent's answered, which the trial cannot tell from a router that does not answer, so it tells nothing of the image.",
             super::NO_ANSWER,
             seconds(start_ms),
-            if last.class == Class::TimedOut && last.status == 0 {
-                "nothing answered its last request".to_owned()
-            } else {
-                format!("the router still answered {} at its end", said(last))
-            }
+            said(last)
         )),
         Reading::ResumeFailed { start_ms, answer } => {
             if start_ms < PROBE_SECONDS * 1000 {
                 nothing(format!(
-                    "Agent Substrate's router answered {} {} after the first request that reached the agent, its own words that the session's resume failed, sooner than its wakeup probe's {PROBE_SECONDS} seconds: something other than the image may have failed the resume, such as a worker that could not pull the staged image, so the trial tells nothing of the image, and a later trial may run.",
+                    "Agent Substrate's router answered {} {} after the first request that reached the agent, its own words that the session's resume failed, sooner than its wakeup probe's {PROBE_SECONDS} seconds: something other than the image may have failed the resume, such as a worker that could not pull the staged image, so the trial tells nothing of the image.",
                     said(answer),
                     seconds(start_ms)
                 ))
             } else if smaller {
                 nothing(format!(
-                    "{NEVER_CAME_UP}: after {}, Agent Substrate's router answered {}, at the draft allocation of {} CPU and {}, less than the {} CPU and {} you declared: an agent that needs more than that may not come up there, so the trial tells nothing of the image at your size, and a later trial may run.",
+                    "{NEVER_CAME_UP}: after {}, Agent Substrate's router answered {}, at the draft allocation of {} CPU and {}, less than the {} CPU and {} you declared: an agent that needs more than that may not come up there, so the trial tells nothing of the image at your size.",
                     seconds(start_ms),
                     said(answer),
                     ran.cpu,
@@ -709,6 +728,12 @@ mod tests {
                 vec![a(Door, 404, "no such agent\n", 0, 31), a(TimedOut, 0, "", 3_031, 23_031)], one(), one(), Expect::TellsNothing("so the image ran", true)),
             ("the transport's error",
                 vec![a(Transport, 0, "asking the door: connection refused", 0, 3)], one(), one(), Expect::TellsNothing("could not ask the door", true)),
+            ("Envoy's answer inside the start, then the agent's own 500: tells nothing, and says the answer it ended on",
+                vec![a(Resuming, 503, RESUMING, 0, 9_000), a(Envoy, 503, "envoy overloaded", 9_000, 9_002), a(Agent, 500, "internal error", 12_002, 12_100)], one(), one(), Expect::TellsNothing("before the answer it ended on (500 `internal error`)", true)),
+            ("a termination before the reaching request, then the agent's own 404: refused, as the line after the reaching request is clean",
+                vec![term(0, 40), a(Agent, 404, "not found", 3_040, 3_300)], one(), one(), Expect::Refused("answered 404")),
+            ("the door's answer inside the start, and the agent's own answer never came",
+                vec![a(Resuming, 503, RESUMING, 0, 9_000), door_full.clone(), a(Resuming, 503, RESUMING, 12_002, 21_002)], one(), one(), Expect::TellsNothing("and the agent's own answer never came", true)),
             ("an answer the door did not mark as the agent's own: an older door says nothing of whose an answer is, so a 200 is no pass",
                 vec![a(Unknown, 200, "ok", 0, 1_000)], one(), one(), Expect::TellsNothing("does not say which answers are an agent's", true)),
             ("an empty-body 404 with no mark, as Envoy's when it finds no route, is no refusal",
@@ -756,6 +781,14 @@ mod tests {
             Verdict::TellsNothing { tried: true, .. }
         ));
         assert!(NO_ANSWER.starts_with("The agent did not answer"));
+        // What an owner does after a refusal says the probe's own time, and
+        // nothing of a start's 8 seconds.
+        assert!(
+            crate::agent_trial::WHAT_NEXT.contains(&format!("{PROBE_SECONDS} seconds")),
+            "{}",
+            crate::agent_trial::WHAT_NEXT
+        );
+        assert!(!crate::agent_trial::WHAT_NEXT.contains("8 seconds"));
     }
 
     /// The card for a slow start: the start, that it may include the pull,
@@ -780,7 +813,7 @@ mod tests {
             crate::agent_trial::start_words(6_000),
             crate::agent_trial::PULL_WORDS.to_owned(),
             format!(
-                "12.0 s at your 500m CPU: {}",
+                "about 12.0 s at your 500m CPU, by its CPU-seconds, which counts any pull as start: {}",
                 crate::agent_trial::over_the_limit()
             ),
             "raise allocation.cpu to 800m or more, or make the image start sooner".to_owned(),
@@ -805,6 +838,18 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains(crate::agent_trial::PULL_WORDS), "{line}");
+        assert!(line.contains(crate::agent_trial::RUN_AGAIN), "{line}");
+        // So does a trial that tells nothing.
+        let nothing = crate::draft::Trialled {
+            outcome: Outcome::TellsNothing("a crash".into()),
+            ..unmeasured
+        };
+        let line = card_line(
+            &nothing,
+            &tenir_record::Name::new("growth").unwrap(),
+            "/healthz",
+        );
+        assert!(line.ends_with(crate::agent_trial::RUN_AGAIN), "{line}");
     }
 
     /// What the Job writes for each answer: whose it is, from its status,
@@ -897,7 +942,7 @@ mod tests {
         );
         assert_eq!(
             line,
-            "not tried: the trial's Job did not reach the agent; a later trial may run"
+            "not tried: the trial's Job did not reach the agent; the next card of this declaration runs the trial again"
         );
     }
 }
