@@ -750,6 +750,8 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                 .take(GONE_NAMES)
                 .collect();
             if names.is_empty() {
+                // Nothing of it is kept, so neither is its lock.
+                self.driver.forget_lock(agent);
                 continue;
             }
             gone.seq += 1;
@@ -766,6 +768,7 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                 break;
             };
             gone.agents.remove(&first);
+            self.driver.forget_lock(&first);
         }
     }
 
