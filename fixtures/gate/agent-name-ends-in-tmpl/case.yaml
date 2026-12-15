@@ -1,0 +1,7 @@
+# An agent whose name ends in -tmpl is refused for its name before it is drafted: AX names a task's template that way in the atespace the team's agents share, and the session driver would take it for the agent's.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: workload growth/echo-d0d8-tmpl declared, outcome: refused, why: "may not end in" }

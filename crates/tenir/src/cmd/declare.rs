@@ -58,6 +58,28 @@ pub fn local_host(root: &std::path::Path, login: &str) -> anyhow::Result<LocalHo
     .with_context(|| format!("opening the local record at {}", root.display()))
 }
 
+/// What an agent's name may not be, before anything is opened: too long, or
+/// ending in `-tmpl`, which is how a task's template is named in the same
+/// atespace.
+fn check_agent_name(name: &Name) -> anyhow::Result<()> {
+    if name.as_str().len() > tenir_record::agent::AGENT_NAME_MAX {
+        bail!(
+            "--name: an agent's name is at most {} characters",
+            tenir_record::agent::AGENT_NAME_MAX
+        );
+    }
+    if name
+        .as_str()
+        .ends_with(tenir_record::agent::TASK_TEMPLATE_END)
+    {
+        bail!(
+            "--name: an agent's name does not end in '{}': a task's template in the same atespace is named that way",
+            tenir_record::agent::TASK_TEMPLATE_END
+        );
+    }
+    Ok(())
+}
+
 /// The workload's name from the image's: its last path segment, without the
 /// tag or digest, as a name.
 pub fn name_of(image: &str) -> anyhow::Result<Name> {
@@ -90,11 +112,8 @@ pub fn run(args: &Declare) -> anyhow::Result<ExitCode> {
         .iter()
         .map(|c| tenir_record::agent::Caller::parse(c).map_err(|e| anyhow!("--caller: {e}")))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    if args.agent && name.as_str().len() > tenir_record::agent::AGENT_NAME_MAX {
-        bail!(
-            "--name: an agent's name is at most {} characters",
-            tenir_record::agent::AGENT_NAME_MAX
-        );
+    if args.agent {
+        check_agent_name(&name)?;
     }
     let change = if args.agent {
         tenir_api::actions::agent_declaration(&args.image, &team, &name, &callers)?
@@ -202,5 +221,17 @@ mod tests {
         assert_eq!(serve.callers, callers);
         assert!(serve.ready.is_none() && serve.resume_within.is_none());
         assert!(workload.allocation.is_none() && workload.keep.is_none());
+    }
+
+    #[test]
+    fn an_agent_cannot_be_declared_under_a_name_ending_in_tmpl() {
+        let name = |n: &str| Name::new(n).unwrap();
+        let error = check_agent_name(&name("echo-s91f434-d0d8-tmpl"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("does not end in '-tmpl'"), "{error}");
+        for ok in ["tmpl", "notes-tmpls", "tmpl-notes"] {
+            assert!(check_agent_name(&name(ok)).is_ok(), "{ok}");
+        }
     }
 }
