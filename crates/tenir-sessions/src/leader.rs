@@ -497,6 +497,19 @@ impl<L: Lease> Leadership<L> {
         self.state().term
     }
 
+    /// Ends once this replica acts in a term after `term`: at once if it
+    /// does already.
+    pub async fn term_after(&self, term: u64) {
+        // Subscribed before the term is read: a term that begins after the
+        // read changes `until` after it, and wakes this.
+        let mut until = self.until.subscribe();
+        while self.term() <= term {
+            if until.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
     /// When the present term began, on the monotonic clock: `None` before
     /// this replica first acted.
     pub fn term_since(&self) -> Option<Instant> {

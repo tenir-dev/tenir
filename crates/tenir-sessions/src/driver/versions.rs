@@ -734,6 +734,193 @@ async fn an_open_or_a_move_with_a_file_from_before_the_retire_mark_makes_nothing
     assert!(r.fake.actors(TEAM).is_empty() && r.fake.templates(TEAM).is_empty());
 }
 
+/// A replica that takes the lease makes nothing from files it read before
+/// its term. The leader reads the retire mark, finds nothing left, says the
+/// agent retired and hands the lease back; the standby, which read the file
+/// before the mark, leads at once. Its open of a new session with that file
+/// is refused as a passing condition, and makes neither a template nor a
+/// session, until a pass of its own term has read the files; then it is
+/// refused as a retiring agent's. A session that exists, of another agent,
+/// is found through the change of leader as before. Fails when a replica
+/// makes a session from files it read before its term.
+#[tokio::test]
+async fn a_replica_that_takes_the_lease_makes_nothing_from_files_read_before_its_term() {
+    let mut r = rig().await;
+    let written = add_events(&mut r.driver, Duration::from_millis(10));
+    let other = read(&agent_file("todos", &[("v1", &["/data"])], "v1", 10));
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    let term = r.driver.leadership().term();
+    // Both replicas read the file before the mark.
+    r.driver.served([&notes(), &other], Some(term));
+    standby.served([&notes(), &other], None);
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    r.driver.ensure_templates(&other).await.unwrap();
+    let kept = open(&r, &other, "kept").await;
+    // The leader reads the mark: nothing is left, and it says so.
+    r.driver.served([&retiring(), &other], Some(term));
+    assert!(pass(&r, &retiring()).await.retiring.unwrap().done);
+    assert_eq!(said(&r, &written, "Retired").await.len(), 1);
+    r.driver.leadership().give_back().await.unwrap();
+    standby.leadership().renew().await.unwrap();
+    assert!(standby.leadership().acting());
+
+    r.fake.forget_calls();
+    let c = caller("support/nightly-triage");
+    let late = standby
+        .open_session(&notes(), &session(&c, "late").ask())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(late, OpenError::Later(Error::FilesNotRead { .. })),
+        "{late:?}"
+    );
+    let found = standby
+        .open_session(&other, &session(&c, "kept").ask())
+        .await
+        .unwrap();
+    assert_eq!((found.actor.name(), found.created), (kept.as_str(), false));
+    assert!(
+        standby
+            .find_session(&other, &session(&c, "kept").ask())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // A pass of the standby's own term reads the mark.
+    standby.served([&retiring(), &other], Some(standby.leadership().term()));
+    let late = standby
+        .open_session(&notes(), &session(&c, "late").ask())
+        .await
+        .unwrap_err();
+    assert!(matches!(late, OpenError::Retiring { .. }), "{late:?}");
+    assert_eq!(r.fake.count("CreateActor"), 0);
+    assert_eq!(r.fake.count("CreateActorTemplate"), 0);
+    assert_eq!(
+        r.fake
+            .actors(TEAM)
+            .iter()
+            .map(|a| a.name().to_owned())
+            .collect::<Vec<_>>(),
+        [kept]
+    );
+    assert_eq!(r.fake.templates(TEAM), [template_of(&other, "v1")]);
+}
+
+/// A replica that takes the lease moves no session before a pass of its
+/// own term has read the files: the move is refused as a passing
+/// condition, and changes nothing; once such a pass has served the files,
+/// it moves. Fails when a move goes by files read before the term.
+#[tokio::test]
+async fn a_replica_that_takes_the_lease_moves_nothing_before_a_pass_of_its_term() {
+    let r = rig().await;
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    r.driver
+        .served([&notes()], Some(r.driver.leadership().term()));
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    let a = open(&r, &notes(), "a").await;
+    standby.served([&marked()], None);
+    r.driver.leadership().give_back().await.unwrap();
+    standby.leadership().renew().await.unwrap();
+    r.fake.forget_calls();
+    let early = standby.move_everyone(&marked(), &a).await;
+    assert!(
+        matches!(early, Err(Error::FilesNotRead { .. })),
+        "{early:?}"
+    );
+    assert_eq!(r.fake.count("UpdateActor"), 0);
+    assert_eq!(template(&r, &a), template_of(&notes(), "v1"));
+    standby.served([&marked()], Some(standby.leadership().term()));
+    let moved = standby.move_everyone(&marked(), &a).await.unwrap();
+    assert!(matches!(moved, Move::Moved { .. }), "{moved:?}");
+    assert_eq!(template(&r, &a), template_of(&notes(), "v2"));
+}
+
+/// An open whose request took the agent's file before the retire mark, and
+/// that reaches the agent's lock only after the pass that follows the
+/// ConfigMap's delete, makes nothing: the pass that reads the mark finds
+/// nothing left and says the agent retired, the next is served no file of
+/// the agent, and the open is refused as a passing condition, with neither
+/// a template nor a session made.
+/// Fails when an agent that no served file names any more is served from
+/// the request's file.
+#[tokio::test]
+async fn a_request_that_spans_the_pass_after_the_config_map_s_delete_makes_nothing() {
+    let r = rig().await;
+    let term = r.driver.leadership().term();
+    r.driver.served([&notes()], Some(term));
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    r.fake.forget_calls();
+    // The request has its file, from before the mark, and is in its first
+    // call while the passes run.
+    r.fake.delay("GetActor", Duration::from_millis(300));
+    let before = notes();
+    let c = caller("support/nightly-triage");
+    let late = session(&c, "late");
+    let ask = late.ask();
+    let opening = r.driver.open_session(&before, &ask);
+    let passing = async {
+        while r.fake.in_server("GetActor") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        r.driver.served([&retiring()], Some(term));
+        let actors = r.driver.actors().await.unwrap();
+        let templates = r.driver.templates().await.unwrap();
+        let done = r
+            .driver
+            .versions_pass(&retiring(), &actors, &templates)
+            .await
+            .unwrap();
+        // The ConfigMap is gone: the next pass is served no file of it.
+        r.driver.served([], Some(term));
+        done
+    };
+    let (late, done) = tokio::join!(opening, passing);
+    assert!(done.retiring.unwrap().done);
+    let late = late.unwrap_err();
+    assert!(
+        matches!(late, OpenError::Later(Error::NotServed { .. })),
+        "{late:?}"
+    );
+    assert_eq!(r.fake.count("CreateActor"), 0);
+    assert_eq!(r.fake.count("CreateActorTemplate"), 0);
+    assert!(r.fake.actors(TEAM).is_empty() && r.fake.templates(TEAM).is_empty());
+}
+
+/// An open that passed its checks in one term writes no template in the
+/// next: its read of the template, before the create, outlasts a lapse of
+/// the lease, a term of the other replica and a new term of its own, and
+/// the open is refused as when the lease is lost. Fails when the template
+/// write is held only to the lease, not to the term.
+#[tokio::test]
+async fn an_open_checked_in_one_term_writes_no_template_in_the_next() {
+    let r = rig().await;
+    let standby = driver_of(&r.control, &r.lease, "driver-b").await;
+    let file = notes();
+    r.driver.served([&file], Some(r.driver.leadership().term()));
+    r.fake.delay("GetActorTemplate", Duration::from_millis(300));
+    let c = caller("support/nightly-triage");
+    let late = session(&c, "late");
+    let ask = late.ask();
+    let opening = r.driver.open_session(&file, &ask);
+    let lapse = async {
+        while r.fake.in_server("GetActorTemplate") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        r.driver.leadership().give_back().await.unwrap();
+        standby.leadership().renew().await.unwrap();
+        standby.leadership().give_back().await.unwrap();
+        r.driver.leadership().renew().await.unwrap();
+    };
+    let (late, ()) = tokio::join!(opening, lapse);
+    let late = late.unwrap_err();
+    assert!(
+        matches!(late, OpenError::Later(Error::NotLeader { .. })),
+        "{late:?}"
+    );
+    assert_eq!(r.fake.count("CreateActorTemplate"), 0);
+    assert!(r.fake.templates(TEAM).is_empty() && r.fake.actors(TEAM).is_empty());
+}
+
 /// A session that Agent Substrate keeps `DELETING` after a retiring
 /// pass's end is ended once and counted once: the next pass leaves it to
 /// go, and the agent is said retired with it counted once. Fails when the
@@ -760,6 +947,238 @@ async fn a_session_kept_deleting_is_ended_once_and_counted_once() {
         retired[0].contains("1 session(s) and 2 template(s)"),
         "{retired:?}"
     );
+}
+
+/// A session that Agent Substrate keeps `DELETING` is said once this
+/// replica's passes have seen it so for the bound: which sessions the
+/// retire still waits for, in one `RetireWaits` Event, not again at the
+/// next pass. Fails when such a session holds `Retired` back unsaid.
+#[tokio::test]
+async fn a_session_kept_deleting_past_the_bound_is_said() {
+    let mut r = rig().await;
+    let written = add_events(&mut r.driver, Duration::from_millis(10));
+    r.driver.retire_wait_after = Duration::from_millis(50);
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    let a = open(&r, &notes(), "a").await;
+    r.fake.delete_slowly(Duration::from_secs(60));
+    pass(&r, &retiring()).await;
+    assert_eq!(state(&r, &a), ate::ActorState::Deleting);
+    // Seen deleting from this pass on: not said yet.
+    assert!(!pass(&r, &retiring()).await.retiring.unwrap().done);
+    assert!(said(&r, &written, "RetireWaits").await.is_empty());
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    pass(&r, &retiring()).await;
+    pass(&r, &retiring()).await;
+    let waits = said(&r, &written, "RetireWaits").await;
+    assert_eq!(waits.len(), 1, "{waits:?}");
+    assert!(
+        waits[0].contains(&a) && waits[0].contains("1 of its session(s)"),
+        "{waits:?}"
+    );
+    // Past the Events' window: a second record would be written now.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    r.driver.events().unwrap().flush();
+    r.driver.events().unwrap().settled().await;
+    let again: Vec<_> = written
+        .patches()
+        .into_iter()
+        .filter(|(_, _, m)| m.contains("is not retired yet"))
+        .collect();
+    assert!(again.is_empty(), "said once: {again:?}");
+    r.fake.advance(Duration::from_secs(61));
+    assert!(pass(&r, &retiring()).await.retiring.unwrap().done);
+}
+
+/// What the driver keeps of a retiring agent is dropped when the term
+/// changes: a replica whose lease lapsed and came back counts a session
+/// kept deleting from its new term, not from the earlier one, and says the
+/// agent retired again, once, in the new term. Fails when what was kept
+/// outlives its term.
+#[tokio::test]
+async fn a_new_term_starts_what_is_kept_of_a_retire_afresh() {
+    let mut r = rig().await;
+    let written = add_events(&mut r.driver, Duration::from_millis(10));
+    r.driver.retire_wait_after = Duration::from_millis(50);
+    r.driver.ensure_templates(&notes()).await.unwrap();
+    let a = open(&r, &notes(), "a").await;
+    r.fake.delete_slowly(Duration::from_secs(60));
+    pass(&r, &retiring()).await;
+    // Seen deleting from this pass on, then past the bound in this term.
+    pass(&r, &retiring()).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    r.driver.leadership().give_back().await.unwrap();
+    r.driver.leadership().renew().await.unwrap();
+    // Seen deleting for the first time in the new term: not said.
+    pass(&r, &retiring()).await;
+    assert!(said(&r, &written, "RetireWaits").await.is_empty());
+    assert_eq!(state(&r, &a), ate::ActorState::Deleting);
+    r.fake.advance(Duration::from_secs(61));
+    assert!(pass(&r, &retiring()).await.retiring.unwrap().done);
+    // Retired in this term, and once more in the next.
+    r.driver.leadership().give_back().await.unwrap();
+    r.driver.leadership().renew().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(pass(&r, &retiring()).await.retiring.unwrap().done);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let events = r.driver.events().unwrap();
+    events.flush();
+    events.settled().await;
+    let creates = said(&r, &written, "Retired").await.len();
+    let patches = written
+        .patches()
+        .into_iter()
+        .filter(|(_, _, m)| m.contains("is retired"))
+        .count();
+    assert_eq!(creates + patches, 2, "{:?}", written.patches());
+}
+
+/// `todos`, with one version, as the driver reads it.
+fn todos() -> DriverFile {
+    read(&agent_file("todos", &[("v1", &["/data"])], "v1", 10))
+}
+
+/// A rig whose driver made `todos`' template, and whose last pass served
+/// no file of `todos`: its ConfigMap went. With the template's name.
+async fn todos_gone(r: &Rig) -> String {
+    let term = r.driver.leadership().term();
+    r.driver.served([&todos()], Some(term));
+    r.driver.ensure_templates(&todos()).await.unwrap();
+    r.driver.served([], Some(term));
+    template_of(&todos(), "v1")
+}
+
+/// The delete of a template of an agent no ConfigMap names keeps it when a
+/// fresh list, under the agent's lock, finds an actor on it that the
+/// pass's own list did not hold. Fails when the delete goes by the pass's
+/// list alone.
+#[tokio::test]
+async fn a_left_template_an_actor_was_put_on_after_the_pass_s_list_stays() {
+    let r = rig().await;
+    let name = todos_gone(&r).await;
+    r.control
+        .create_actor(TEAM, "todos--late", &name)
+        .await
+        .unwrap();
+    r.fake.forget_calls();
+    let term = r.driver.leadership().term();
+    let todos = v("todos");
+    assert!(
+        !r.driver
+            .delete_left_template(&todos, &name, term)
+            .await
+            .unwrap()
+    );
+    assert_eq!(r.fake.count("DeleteActorTemplate"), 0);
+    assert!(r.fake.templates(TEAM).contains(&name));
+}
+
+/// The delete keeps the template when the agent is served again by the
+/// time it holds the agent's lock. Fails when the delete does not look at
+/// the files served now.
+#[tokio::test]
+async fn a_left_template_whose_agent_is_served_again_stays() {
+    let r = rig().await;
+    let name = todos_gone(&r).await;
+    let term = r.driver.leadership().term();
+    r.driver.served([&todos()], Some(term));
+    r.fake.forget_calls();
+    assert!(
+        !r.driver
+            .delete_left_template(&v("todos"), &name, term)
+            .await
+            .unwrap()
+    );
+    assert_eq!(r.fake.count("DeleteActorTemplate"), 0);
+    assert!(r.fake.templates(TEAM).contains(&name));
+}
+
+/// A change of term while the delete reads the template stops it, as a
+/// lost lease does. Fails when the delete is held to the lease alone after
+/// its reads.
+#[tokio::test]
+async fn a_left_template_s_delete_stops_at_a_change_of_term() {
+    let r = rig().await;
+    let name = todos_gone(&r).await;
+    let term = r.driver.leadership().term();
+    r.fake.delay("GetActorTemplate", Duration::from_millis(300));
+    r.fake.forget_calls();
+    let todos = v("todos");
+    let deleting = r.driver.delete_left_template(&todos, &name, term);
+    let lapse = async {
+        while r.fake.in_server("GetActorTemplate") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        r.driver.leadership().give_back().await.unwrap();
+        r.driver.leadership().renew().await.unwrap();
+    };
+    let (deleted, ()) = tokio::join!(deleting, lapse);
+    assert!(
+        matches!(deleted, Err(Error::NotLeader { .. })),
+        "{deleted:?}"
+    );
+    assert_eq!(r.fake.count("DeleteActorTemplate"), 0);
+    assert!(r.fake.templates(TEAM).contains(&name));
+}
+
+/// An open with a file older than the one served now, whose version the
+/// present file no longer names, makes neither a template nor a session:
+/// the caller is told to try again, and the next request, with the present
+/// file, opens on the present version. Fails when an open goes by the
+/// request's file alone.
+#[tokio::test]
+async fn an_open_with_a_file_whose_version_is_gone_makes_nothing() {
+    let r = rig().await;
+    let before = notes();
+    let now = notes_with(|f| {
+        f.settings.new_sessions = v("v2");
+        f.settings.versions.retain(|s| s.name != v("v1"));
+        f.templates.retain(|t| t.version != v("v1"));
+    });
+    assert!(now.usable(&v("v1")).is_none());
+    r.driver.served([&now], Some(r.driver.leadership().term()));
+    r.fake.forget_calls();
+    let c = caller("support/nightly-triage");
+    let late = r
+        .driver
+        .open_session(&before, &session(&c, "late").ask())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(late, OpenError::Later(Error::FileChanged { .. })),
+        "{late:?}"
+    );
+    assert_eq!(r.fake.count("CreateActorTemplate"), 0);
+    assert_eq!(r.fake.count("CreateActor"), 0);
+    let a = open(&r, &now, "late").await;
+    assert_eq!(template(&r, &a), template_of(&now, "v2"));
+}
+
+/// A pass's call to make sure of an agent's templates, with a file read in
+/// an earlier term, does nothing: it neither reads nor writes a template,
+/// nor keeps that file over the one served in the present term. Fails when
+/// the call checks the term only before each write: the older file, which
+/// lacks the retire mark, would then be what opens are held to.
+#[tokio::test]
+async fn templates_made_sure_of_with_a_file_of_an_earlier_term_do_nothing() {
+    let r = rig().await;
+    let earlier = r.driver.leadership().term();
+    r.driver.leadership().give_back().await.unwrap();
+    r.driver.leadership().renew().await.unwrap();
+    let term = r.driver.leadership().term();
+    assert_ne!(term, earlier);
+    r.driver.served([&retiring()], Some(term));
+    r.fake.forget_calls();
+    let done = r.driver.ensure_templates_in(&notes(), earlier).await;
+    assert!(matches!(done, Err(Error::NotLeader { .. })), "{done:?}");
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+    let c = caller("support/nightly-triage");
+    let late = r
+        .driver
+        .open_session(&notes(), &session(&c, "late").ask())
+        .await
+        .unwrap_err();
+    assert!(matches!(late, OpenError::Retiring { .. }), "{late:?}");
+    assert!(r.fake.templates(TEAM).is_empty() && r.fake.actors(TEAM).is_empty());
 }
 
 /// `n` sessions of `notes`, opened.
