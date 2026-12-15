@@ -229,7 +229,9 @@ impl Trace {
     /// Everything the cluster and the record hold that the artifact keeps:
     /// called on success and on failure alike.
     fn collect(&self, cluster: &Cluster) {
-        for namespace in [DOOR, RUNS, "tenir-system", "ate-system"] {
+        // Agent Substrate's install runs in tenir-install: a failed build
+        // says why only in the logs of its Job's pods, each try a pod.
+        for namespace in [DOOR, RUNS, "tenir-system", "ate-system", "tenir-install"] {
             let pods = cluster
                 .kubectl(&[
                     "-n",
@@ -274,7 +276,12 @@ impl Trace {
                 }
             }
         }
-        for namespace in [RUNS, DOOR, CALLERS] {
+        self.kubectl(
+            cluster,
+            "cluster/tenir-install-jobs.txt",
+            &["-n", "tenir-install", "describe", "jobs"],
+        );
+        for namespace in [RUNS, DOOR, CALLERS, "tenir-install"] {
             self.kubectl(
                 cluster,
                 &format!("events/{namespace}.yaml"),

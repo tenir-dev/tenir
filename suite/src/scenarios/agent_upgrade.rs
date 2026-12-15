@@ -160,7 +160,7 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         "cluster/tenir-workers-pods.yaml",
         &["-n", "tenir-workers", "get", "pods", "-o", "yaml"],
     );
-    for namespace in ["tenir-workers", "ate-system", "tenir-install"] {
+    for namespace in ["tenir-workers", "ate-system"] {
         trace.kubectl(
             cluster,
             &format!("events/{namespace}.yaml"),
