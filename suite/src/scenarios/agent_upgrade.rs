@@ -67,7 +67,10 @@
 //! sandbox configuration moves; the session A stands for that.
 //!
 //! Its traces go under `agent-upgrade/` in the suite's work directory, as
-//! agent-first's do, with `session-b-c.txt`, every try of B and C.
+//! agent-first's do, with `session-b-c.txt`, every try of B and C with the
+//! step then running, and `session-b-c-live.txt`, each try written as it is
+//! made. Each exec into a caller's pod is stopped after [`EXEC_WITHIN`], so
+//! no hung exec holds the scenario up.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -105,6 +108,9 @@ const CALL_WITHIN: Duration = Duration::from_secs(120);
 /// The steps during which a request may be cut: the roll of the pool's
 /// workers, and the move of the router and the egress gateway.
 const CUT_STEPS: [&str; 2] = ["worker-pools", "network"];
+/// How long one exec into a caller's pod may take: curl in it gives up
+/// after 70 s, and the exec itself takes a second or two.
+const EXEC_WITHIN: Duration = Duration::from_secs(90);
 /// Envoy's words in the router's 503 for a connection to the actor that was
 /// reset before the answer's headers.
 const RESET: &str = "upstream connect error or disconnect/reset before headers";
@@ -212,9 +218,25 @@ struct Watch {
     context: String,
     at_once: u32,
     every_b: Duration,
+    /// Where each try is written as it is made, so that what was seen is
+    /// kept whatever stops the scenario.
+    live: PathBuf,
 }
 
 impl Watch {
+    /// Appends `line` to the live file of tries.
+    fn write_live(&self, line: &str) {
+        use std::io::Write as _;
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.live)
+            .and_then(|mut f| f.write_all(line.as_bytes()));
+        if let Err(e) = written {
+            println!("  could not keep a try in {}: {e}", self.live.display());
+        }
+    }
+
     fn run(self, stop: &AtomicBool) -> (Vec<Try>, Vec<String>) {
         let cluster = Cluster {
             work: self.work.clone(),
@@ -283,6 +305,7 @@ impl Watch {
         loop {
             let holder = cluster
                 .kubectl(&[
+                    "--request-timeout=10s",
                     "-n",
                     RUNS,
                     "get",
@@ -293,7 +316,14 @@ impl Watch {
                 ])
                 .unwrap_or_else(|e| format!("not read: {e:#}"));
             let at = jiff::Timestamp::now();
-            let (rc, answer) = match caller.exchange(&name, method, path, body, true) {
+            let (rc, answer) = match caller.exchange_within(
+                &name,
+                method,
+                path,
+                body,
+                true,
+                Some(EXEC_WITHIN),
+            ) {
                 Ok(got) => got,
                 Err(e) => (
                     -1,
@@ -320,6 +350,12 @@ impl Watch {
                 );
             }
             let wait = wait_after(&answer);
+            self.write_live(&format!(
+                "{at} session {session} call {call}: curl {rc} status {} in {:.3} s, lease held by {holder}; {kind:?}; body {:?}\n",
+                answer.status,
+                answer.seconds,
+                answer.body.trim().chars().take(300).collect::<String>()
+            ));
             tries.push(Try {
                 session,
                 call,
@@ -705,6 +741,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         context: cluster.context.clone(),
         at_once,
         every_b: suspend_after / 2,
+        live: trace.dir.join("session-b-c-live.txt"),
     };
     let stopping = Arc::clone(&stop);
     let watching = std::thread::spawn(move || watch.run(&stopping));

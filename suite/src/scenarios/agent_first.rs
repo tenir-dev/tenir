@@ -461,7 +461,12 @@ struct Caller<'a> {
 impl Caller<'_> {
     /// Runs a script in the pod and gives what it printed.
     fn sh(&self, script: &str) -> anyhow::Result<String> {
-        self.cluster.kubectl(&[
+        self.sh_within(script, None)
+    }
+
+    /// [`Caller::sh`], stopped once `limit` has passed, when there is one.
+    fn sh_within(&self, script: &str, limit: Option<Duration>) -> anyhow::Result<String> {
+        let args = [
             "-n",
             self.namespace,
             "exec",
@@ -472,7 +477,11 @@ impl Caller<'_> {
             "sh",
             "-c",
             script,
-        ])
+        ];
+        match limit {
+            Some(limit) => self.cluster.kubectl_within(&args, limit),
+            None => self.cluster.kubectl(&args),
+        }
     }
 
     /// One request to the door in the session `session`, as the pod's own
@@ -510,6 +519,20 @@ impl Caller<'_> {
         body: Option<&str>,
         token: bool,
     ) -> anyhow::Result<(i32, Answer)> {
+        self.exchange_within(session, method, path, body, token, None)
+    }
+
+    /// [`Caller::exchange`], its exec into the pod stopped once `limit` has
+    /// passed, when there is one.
+    fn exchange_within(
+        &self,
+        session: &str,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        token: bool,
+        limit: Option<Duration>,
+    ) -> anyhow::Result<(i32, Answer)> {
         let mut script = String::from(
             "d=$(mktemp -d); set -- --silent --show-error --max-time 70 --cacert /run/door/ca.pem -o \"$d/body\" -D \"$d/head\" -w '%{http_code} %{time_total}'",
         );
@@ -532,7 +555,7 @@ impl Caller<'_> {
         script.push_str(&format!(
             "; out=$(curl \"$@\" '{DOOR_URL}{path}'); rc=$?; echo \"CURL $rc $out\"; echo HEAD; cat \"$d/head\" 2>/dev/null; echo BODY; cat \"$d/body\" 2>/dev/null"
         ));
-        let out = self.sh(&script)?;
+        let out = self.sh_within(&script, limit)?;
         let (first, rest) = out.split_once('\n').unwrap_or((&out, ""));
         let mut words = first.split_whitespace();
         ensure!(words.next() == Some("CURL"), "not curl's line: {first}");
