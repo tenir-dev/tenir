@@ -783,6 +783,13 @@ fn signed(mut body: Value, signature: Option<&Value>) -> Value {
     body
 }
 
+/// Whether a comment of GitHub's REST API was edited after it was posted.
+/// REST names no editor, so where it is read, as by `tenir accept` with
+/// the person's own sign-in, any edit counts.
+fn edited(comment: &Value) -> bool {
+    comment["updated_at"] != comment["created_at"]
+}
+
 /// The GraphQL query for a page of a pull request's comments, oldest
 /// first, with who wrote each and who last edited it.
 const COMMENTS: &str = "query($owner: String!, $repo: String!, $number: Int!, $after: String) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) { comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { body lastEditedAt author { __typename login } editor { __typename login } } } } } }";
@@ -814,11 +821,13 @@ fn comments_page(data: &Value, number: u64) -> Result<CommentsPage, Error> {
         })
         .collect();
     let next = if connection["pageInfo"]["hasNextPage"].as_bool() == Some(true) {
-        let cursor = connection["pageInfo"]["endCursor"].as_str().ok_or_else(|| {
-            Error::Host(format!(
-                "GitHub named no next page of the comments of pull request #{number}"
-            ))
-        })?;
+        let cursor = connection["pageInfo"]["endCursor"]
+            .as_str()
+            .ok_or_else(|| {
+                Error::Host(format!(
+                    "GitHub named no next page of the comments of pull request #{number}"
+                ))
+            })?;
         Some(cursor.to_owned())
     } else {
         None
@@ -1422,7 +1431,8 @@ async fn prepare(
     };
     // What the card says was made on main as it was then: where main moved
     // since in what the card reads, Tenir posts a new card, and the person
-    // accepts that one.
+    // accepts that one. A card edited after Tenir posted it carries no
+    // mark of Tenir's, as it gives nothing to commit.
     let mut comments: Vec<Value> = Vec::new();
     for page in 1.. {
         let found: Value = client
@@ -1448,6 +1458,7 @@ async fn prepare(
                 .is_some_and(|l| l.eq_ignore_ascii_case(acceptance.bot))
                 && c["body"].as_str().is_some_and(crate::drafted::is_card)
         })
+        .filter(|c| !edited(c))
         .and_then(|c| crate::drafted::card_main(c["body"].as_str().unwrap_or_default()));
     if let Some(card_main) = card_main
         && !main.is_empty()
@@ -1644,7 +1655,7 @@ async fn commit_draft(
             "Tenir's card on pull request #{number} holds files outside {dir}/: nothing is committed"
         )));
     }
-    let edited = card["updated_at"] != card["created_at"];
+    let edited = edited(card);
     let mut lacking = Vec::new();
     for (path, bytes) in &draft.files {
         let now = read_at(client, base, path, head).await?;

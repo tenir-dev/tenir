@@ -1245,7 +1245,9 @@ async fn comments_are_read_a_page_of_a_hundred_at_a_time() {
     };
     Mock::given(method("POST"))
         .and(path("/graphql"))
-        .and(body_partial_json(json!({ "variables": { "after": "first" } })))
+        .and(body_partial_json(
+            json!({ "variables": { "after": "first" } }),
+        ))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(comments_answer(page(100, 100), Some("second"))),
@@ -1256,7 +1258,9 @@ async fn comments_are_read_a_page_of_a_hundred_at_a_time() {
         .await;
     Mock::given(method("POST"))
         .and(path("/graphql"))
-        .and(body_partial_json(json!({ "variables": { "after": "second" } })))
+        .and(body_partial_json(
+            json!({ "variables": { "after": "second" } }),
+        ))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(comments_answer(page(200, 50), None)),
         )
@@ -1267,8 +1271,7 @@ async fn comments_are_read_a_page_of_a_hundred_at_a_time() {
     Mock::given(method("POST"))
         .and(path("/graphql"))
         .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(comments_answer(page(0, 100), Some("first"))),
+            ResponseTemplate::new(200).set_body_json(comments_answer(page(0, 100), Some("first"))),
         )
         .with_priority(2)
         .expect(1)
@@ -2076,13 +2079,16 @@ async fn accept_tells_a_conflict_from_a_fork_that_allows_no_edits() {
 /// platform file, does not stop it.
 #[tokio::test]
 async fn accept_stops_when_main_moved_in_what_the_card_reads() {
-    for (moved, stops) in [
-        ("charter/lab.yaml", true),
-        ("workloads/growth/helper/workload.yaml", true),
-        ("platform/lab/platform.yaml", false),
+    for (moved, stops, edited) in [
+        ("charter/lab.yaml", true, false),
+        ("workloads/growth/helper/workload.yaml", true, false),
+        ("platform/lab/platform.yaml", false, false),
         // More files than GitHub lists of a comparison: what moved cannot
         // be read whole, so it stops, and says so.
-        ("many", true),
+        ("many", true, false),
+        // A card edited after Tenir posted it carries no mark of Tenir's:
+        // what it says of main is not read, and nothing is compared.
+        ("charter/lab.yaml", false, true),
     ] {
         let server = MockServer::start().await;
         declarations(
@@ -2097,7 +2103,9 @@ async fn accept_stops_when_main_moved_in_what_the_card_reads() {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
                 { "user": { "login": "tenir-dev[bot]" }, "body": format!(
                     "the card\n\n{}\n\n{}\n", tenir_githost::drafted::main_mark(&card_main),
-                    tenir_githost::drafted::MARK) },
+                    tenir_githost::drafted::MARK),
+                  "created_at": "2026-12-15T09:00:00Z",
+                  "updated_at": if edited { "2026-12-15T09:05:00Z" } else { "2026-12-15T09:00:00Z" } },
             ])))
             .with_priority(1)
             .mount(&server)
@@ -2117,6 +2125,7 @@ async fn accept_stops_when_main_moved_in_what_the_card_reads() {
                     json!({ "files": [{ "filename": moved }] })
                 }),
             )
+            .expect(if edited { 0..=0 } else { 1..=u64::MAX })
             .mount(&server)
             .await;
         Mock::given(method("POST"))
