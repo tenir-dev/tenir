@@ -608,8 +608,11 @@ pub struct TrialRun {
     pub hash: String,
     /// When the keeper read its result, to the second, in UTC.
     pub at: String,
-    /// Whether it ran for an earlier card.
+    /// Whether it ran for an earlier card or refusal.
     pub carried: bool,
+    /// What its Job saw: the measurement each card or refusal that carries
+    /// it is judged from again.
+    pub seen: crate::agent_trial::Seen,
 }
 
 impl Trialled {
@@ -1095,7 +1098,12 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
         let _ = writeln!(out, "\n{}", unmarked(&tenir_secrets::filter(note).text));
     }
     // What the trial found, for a card made again with no new trial.
-    if let Some(mark) = agent.trial.as_ref().and_then(crate::agent_trial::run_mark) {
+    if let Some(mark) = agent
+        .trial
+        .as_ref()
+        .and_then(|t| t.run.as_ref())
+        .map(crate::agent_trial::run_mark)
+    {
         let _ = writeln!(out, "\n{mark}");
     }
     tail(&mut out, card);

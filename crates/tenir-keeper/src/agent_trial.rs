@@ -187,6 +187,11 @@ pub const TERMINATION_BYTES_MAX: usize = 4096;
 /// cut: every answer's status and time stay, and so does the start the
 /// keeper reads from them.
 pub fn line_within(seen: &Seen) -> String {
+    line(&fitted(seen))
+}
+
+/// What the Job saw, cut as [`line_within`] cuts it to fit.
+fn fitted(seen: &Seen) -> Seen {
     let mut seen = seen.clone();
     if let Some(error) = &mut seen.error {
         *error = error.chars().take(SAID_CHARS_MAX).collect();
@@ -199,12 +204,11 @@ pub fn line_within(seen: &Seen) -> String {
                 answer.door = answer.door.take().map(|d| d.chars().take(40).collect());
             }
         }
-        let text = line(&seen);
-        if text.len() <= TERMINATION_BYTES_MAX {
-            return text;
+        if line(&seen).len() <= TERMINATION_BYTES_MAX {
+            return seen;
         }
     }
-    line(&seen)
+    seen
 }
 
 /// The line the Job prints.
@@ -791,7 +795,7 @@ fn exposed_words(exposed: &[String]) -> String {
 }
 
 /// What an owner does with a refused draft, said under the reason.
-pub const WHAT_NEXT: &str = "Change the image so that it listens on `$PORT`, which Agent Substrate sets to 80, answers 200 on its ready path once it can take requests, and starts within 8 seconds at its CPU limit; or raise `allocation.cpu` in the declaration. Then push the change to this pull request: Tenir stages the image again, runs it once more, and drafts it when it holds. Nothing of this trial is left on the platform.";
+pub const WHAT_NEXT: &str = "Change the image so that it listens on `$PORT`, which Agent Substrate sets to 80, answers 200 on its ready path once it can take requests, and starts within 8 seconds at its CPU limit; or raise `allocation.cpu` in the declaration. Then push the change to this pull request: Tenir stages the image again, runs a changed image once more or judges what this trial measured again against a declaration you changed, and drafts it when it holds. Nothing of this trial is left on the platform.";
 
 /// The size a trial runs at: the charter's draft allocation, whatever the
 /// declaration asks, since no person approved it.
@@ -943,61 +947,67 @@ pub fn refusal_text(workload: &WorkloadRef, why: &str) -> String {
 /// The start of the mark a card carries of the trial that ran for it.
 const RUN_MARK: &str = "<!-- tenir:trial-run ";
 
-/// What the mark of a trial that ran says, besides its entry's hash.
+/// What the mark of a trial that ran says, besides its run's key.
 #[derive(Serialize, Deserialize)]
 struct RunMark {
     at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    passed: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    failed: Option<String>,
+    seen: Seen,
 }
 
-/// The line a card carries of the trial that ran for it, passed or told
-/// nothing: its entry's hash, when it ran and what it found. A card made
-/// again for another reason, main having moved in what it reads, carries
-/// it, and no new trial runs while the hash is the same ([`earlier_run`]).
-/// Nothing for a trial that did not run.
-pub fn run_mark(trial: &crate::draft::Trialled) -> Option<String> {
-    let run = trial.run.as_ref()?;
-    let (passed, failed) = match &trial.outcome {
-        Outcome::Passed { start_ms } => (Some(*start_ms), None),
-        Outcome::Failed(why) => (None, Some(why.clone())),
-        Outcome::NotTried(_) => return None,
-    };
+/// The line a card or a refusal carries of the trial that ran for it: its
+/// run's key, when it ran, and what its Job saw, the measurement, never
+/// the verdict. A later card or refusal of the same run's key carries it,
+/// runs no new trial, and judges what the Job saw again against the
+/// declaration as it stands ([`earlier_run`]). What the agent said passes
+/// Tenir's secret filter and is cut as the Job's own line is.
+pub fn run_mark(run: &crate::draft::TrialRun) -> String {
+    let mut seen = run.seen.clone();
+    for answer in &mut seen.answers {
+        answer.said = tenir_secrets::filter(&answer.said).text;
+    }
+    if let Some(error) = &mut seen.error {
+        *error = tenir_secrets::filter(error).text;
+    }
     let json = serde_json::to_string(&RunMark {
         at: run.at.clone(),
-        passed,
-        failed,
+        seen: fitted(&seen),
     })
-    .ok()?;
+    .unwrap_or_else(|e| unreachable!("a mark is JSON: {e}"));
     // No `-` in the mark's JSON, written as JSON's own escape, so that
     // nothing in it closes the comment.
-    Some(format!(
+    format!(
         "{RUN_MARK}{} {} -->",
         run.hash,
         json.replace('-', "\\u002d")
-    ))
+    )
 }
 
-/// What the trial of the entry `hash` found, and when it ran, from a card's
-/// mark of it ([`run_mark`]).
-pub fn earlier_run(body: &str, hash: &str) -> Option<(Outcome, String)> {
+/// What the Job of the run `key` saw, and when it ran, from a card's or a
+/// refusal's mark of it ([`run_mark`]).
+pub fn earlier_run(body: &str, key: &str) -> Option<(Seen, String)> {
     body.lines().find_map(|line| {
         let rest = line.trim().strip_prefix(RUN_MARK)?.strip_suffix(" -->")?;
         let (marked, json) = rest.split_once(' ')?;
-        if marked != hash {
+        if marked != key {
             return None;
         }
         let mark: RunMark = serde_json::from_str(json).ok()?;
         mark.at.parse::<jiff::Timestamp>().ok()?;
-        let outcome = match (mark.passed, mark.failed) {
-            (Some(start_ms), None) => Outcome::Passed { start_ms },
-            (None, Some(why)) => Outcome::Failed(why),
-            _ => return None,
-        };
-        Some((outcome, mark.at))
+        Some((mark.seen, mark.at))
     })
+}
+
+/// Whether a comment carries the mark of a trial that ran.
+pub fn has_run_mark(body: &str) -> bool {
+    body.lines().any(|l| l.trim().starts_with(RUN_MARK))
+}
+
+/// What a card or refusal that carries a trial says of it: when it ran,
+/// and that what it measured is judged again.
+pub fn carried_words(at: &str) -> String {
+    format!(
+        "this trial ran at {at}, for an earlier card or refusal of this pull request, and is not run again: the image, its ready path and what the trial runs with are the same, and what it measured is judged again against the declaration as it stands"
+    )
 }
 
 /// What the card says of the trial, on its `Trial run:` line.
@@ -1052,11 +1062,7 @@ pub fn card_line(trial: &crate::draft::Trialled, team: &Name, ready: &str) -> St
         }
     };
     if let Some(run) = trial.run.as_ref().filter(|r| r.carried) {
-        let _ = write!(
-            out,
-            " · this trial ran at {}, for an earlier card, and is not run again: the image, its ready path and what the trial runs with are the same",
-            run.at
-        );
+        let _ = write!(out, " · {}", carried_words(&run.at));
     }
     if !trial.outside.is_empty() {
         let hosts: Vec<String> = trial.outside.iter().map(|h| shown(h.as_str())).collect();
@@ -1577,50 +1583,55 @@ mod tests {
     /// a card made again reads back for the same entry alone.
     #[test]
     fn the_card_s_mark_of_its_trial_reads_back_for_the_same_entry() {
-        let mut trial = crate::draft::Trialled {
-            run: Some(crate::draft::TrialRun {
-                hash: "a1b2c3d4e5f6".into(),
-                at: "2026-12-14T20:35:43Z".into(),
-                carried: false,
-            }),
-            ..trialled(Outcome::Passed { start_ms: 1_303 }, "1", "1")
+        let run = |said: &str, carried: bool| crate::draft::TrialRun {
+            hash: "a1b2c3d4e5f6".into(),
+            at: "2026-12-14T20:35:43Z".into(),
+            carried,
+            seen: Seen {
+                answers: vec![answer(200, 1_303, said)],
+                ended: Some(204),
+                reached_ms: Some(0),
+                error: None,
+                cut: false,
+            },
         };
-        let mark = run_mark(&trial).unwrap();
+        let mark = run_mark(&run("ok", false));
         // The comment's own two dashes, at its start and its end, alone.
         assert_eq!(mark.matches("--").count(), 2, "{mark}");
         let body = format!("card\n{mark}\nmore");
+        assert!(has_run_mark(&body));
         assert_eq!(
             earlier_run(&body, "a1b2c3d4e5f6"),
-            Some((
-                Outcome::Passed { start_ms: 1_303 },
-                "2026-12-14T20:35:43Z".into()
-            ))
+            Some((run("ok", false).seen, "2026-12-14T20:35:43Z".into()))
         );
         assert_eq!(earlier_run(&body, "a1b2c3d4e5f7"), None);
-        trial.outcome = Outcome::Failed("it said --> and\nmore".into());
-        let mark = run_mark(&trial).unwrap();
+        // What the agent said cannot close the comment, nor publish a
+        // secret.
+        let mark = run_mark(&run(
+            "it said --> and\nmore ANTHROPIC_API_KEY=sk-ant-api03-Kx9mP2nQ8rT4vW7yZ3cF6hJ1lN5sA9bD2eG5kM8pR1tX4zB7",
+            false,
+        ));
         assert_eq!(mark.matches("-->").count(), 1, "{mark}");
-        assert_eq!(
-            earlier_run(&mark, "a1b2c3d4e5f6").map(|(o, _)| o),
-            Some(Outcome::Failed("it said --> and\nmore".into()))
+        assert!(!mark.contains("Kx9mP2nQ8rT4"), "{mark}");
+        let (seen, _) = earlier_run(&mark, "a1b2c3d4e5f6").unwrap();
+        assert!(
+            seen.answers[0].said.starts_with("it said --> and\nmore"),
+            "{seen:?}"
         );
-        trial.outcome = Outcome::NotTried("no room".into());
-        assert_eq!(run_mark(&trial), None);
-        // The card made again says when the trial it carries ran.
+        // The card made again says when the trial it carries ran, and that
+        // what it measured is judged again.
         let carried = crate::draft::Trialled {
-            run: Some(crate::draft::TrialRun {
-                hash: "a1b2c3d4e5f6".into(),
-                at: "2026-12-14T20:35:43Z".into(),
-                carried: true,
-            }),
+            run: Some(run("ok", true)),
             ..trialled(Outcome::Passed { start_ms: 1_303 }, "1", "1")
         };
         let line = card_line(&carried, &Name::new("growth").unwrap(), "/healthz");
         assert!(line.contains("cold start 1.3 s"), "{line}");
         assert!(
-            line.contains(
-                "this trial ran at 2026-12-14T20:35:43Z, for an earlier card, and is not run again"
-            ),
+            line.contains(&carried_words("2026-12-14T20:35:43Z")),
+            "{line}"
+        );
+        assert!(
+            line.contains("judged again against the declaration as it stands"),
             "{line}"
         );
     }

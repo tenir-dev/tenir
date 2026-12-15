@@ -274,6 +274,14 @@ pub(crate) fn refused_on(
     declare::marked(comments, charter, &trial_mark(head, "refused", ""))
 }
 
+/// `text` with its first letter capitalised.
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
 /// The branch of the change that places a trial's entry.
 fn try_branch(prefix: &str, w: &WorkloadRef, hash: &str) -> String {
     format!("{prefix}trial/{}/{}-{hash}", w.team, w.name)
@@ -350,28 +358,6 @@ where
         let declared = size_of(&ran);
         let hash = entry_hash(entry);
         let carry = run_key(entry, &dir.workload.image.to_string());
-        // A card made again for another reason, main having moved in what
-        // it reads, carries the trial that ran for an earlier card of the
-        // same entry and image: the image, its ready path and what the
-        // trial runs with are the same, so the trial is not run again.
-        if let Some((outcome, at)) = comments
-            .iter()
-            .rev()
-            .filter(|c| charter.bot.matches(&c.author) && c.body.contains(draft::DRAFTED))
-            .find_map(|c| agent_trial::earlier_run(&c.body, &carry))
-        {
-            return Ok(Step::Card(Some(Box::new(Trialled {
-                outcome,
-                ran,
-                declared,
-                outside: tried.outside.clone(),
-                run: Some(draft::TrialRun {
-                    hash: carry,
-                    at,
-                    carried: true,
-                }),
-            }))));
-        }
         let Some(run) = trials.agent_trial(declaration, &hash).await else {
             return Ok(Step::Card(None));
         };
@@ -380,20 +366,11 @@ where
                 "The draft names no ready path, and Tenir runs the image once only with one, the path that answers 200 once the agent can take requests: write serve.ready in the declaration.".into(),
             ));
         };
-        let card = |outcome: Outcome| {
-            // A trial whose verdict came from the agent's own answers says
-            // when it ran, on the card's mark, and the next card carries
-            // it. One that failed for a passing reason (the Job could not
-            // ask the door, ran out of time, or its result was not read in
-            // time, or a measurement that tells nothing) gets no mark: the
-            // next card of the declaration tries again.
-            let run = matches!(outcome, Outcome::Passed { .. }).then(|| draft::TrialRun {
-                hash: carry.clone(),
-                at: jiff::Timestamp::now()
-                    .strftime("%Y-%m-%dT%H:%M:%SZ")
-                    .to_string(),
-                carried: false,
-            });
+        // A card or refusal carries the run of the trial whose verdict came
+        // from the agent's own answers, a pass or a refusal, in its mark;
+        // one with no mark, as for a trial that failed for a passing reason,
+        // leaves the next card of the declaration to try again.
+        let card = |outcome: Outcome, run: Option<draft::TrialRun>| {
             Ok(Step::Card(Some(Box::new(Trialled {
                 outcome,
                 ran: ran.clone(),
@@ -402,6 +379,45 @@ where
                 run,
             }))))
         };
+        let exposed = found
+            .inspection
+            .as_ref()
+            .map(|i| i.exposed_ports.clone())
+            .unwrap_or_default();
+        // A trial that ran for an earlier card or refusal of the same run's
+        // key, the image, its ready path and what the trial runs with, is
+        // not run again. What its Job saw is a measurement, never a
+        // verdict: it is judged again against the declaration as it stands.
+        if let Some((seen, at)) = comments
+            .iter()
+            .rev()
+            .filter(|c| charter.bot.matches(&c.author) && agent_trial::has_run_mark(&c.body))
+            .find_map(|c| agent_trial::earlier_run(&c.body, &carry))
+        {
+            let verdict = agent_trial::judge(&seen, ready.as_str(), &ran, &declared, &exposed);
+            let run = draft::TrialRun {
+                hash: carry,
+                at,
+                carried: true,
+                seen,
+            };
+            return match verdict {
+                Verdict::Holds { start_ms } => card(Outcome::Passed { start_ms }, Some(run)),
+                Verdict::Failed(why) => card(Outcome::Failed(why), Some(run)),
+                Verdict::NoRoom(why) | Verdict::NotReached(why) => {
+                    card(Outcome::NotTried(why), Some(run))
+                }
+                Verdict::Refused(why) => {
+                    let why = format!(
+                        "{why}\n\n{}.",
+                        capitalised(&agent_trial::carried_words(&run.at))
+                    );
+                    self.refuse_trial(status, workload, comments, charter, &why, Some(&run))
+                        .await?;
+                    Ok(Step::Refused)
+                }
+            };
+        }
         let placed = platform.and_then(|p| {
             p.agents
                 .iter()
@@ -453,10 +469,13 @@ where
             AgentRun::Pending => {
                 if overdue() {
                     trials.clean_agent_trial(declaration).await;
-                    return card(Outcome::NotTried(format!(
-                        "the trial's Job did not start its container within {} minutes of placing its draft version, and Tenir ended it",
-                        self.trial_read_within.as_secs() / 60
-                    )));
+                    return card(
+                        Outcome::NotTried(format!(
+                            "the trial's Job did not start its container within {} minutes of placing its draft version, and Tenir ended it",
+                            self.trial_read_within.as_secs() / 60
+                        )),
+                        None,
+                    );
                 }
                 mark_tried();
                 Ok(Step::Waits)
@@ -464,7 +483,7 @@ where
             AgentRun::Running => {
                 if overdue() {
                     trials.clean_agent_trial(declaration).await;
-                    return card(Outcome::Failed(overdue_words));
+                    return card(Outcome::Failed(overdue_words), None);
                 }
                 mark_tried();
                 Ok(Step::Waits)
@@ -473,30 +492,37 @@ where
                 trials.clean_agent_trial(declaration).await;
                 let seen = match result {
                     Ok(seen) => seen,
-                    Err(why) => return card(Outcome::Failed(why)),
+                    Err(why) => return card(Outcome::Failed(why), None),
                 };
                 if let Ok(mut trying) = self.trying.lock() {
                     trying.read.push((number, seen.clone()));
                     let over = trying.read.len().saturating_sub(READ_KEPT);
                     trying.read.drain(..over);
                 }
-                let exposed = found
-                    .inspection
-                    .as_ref()
-                    .map(|i| i.exposed_ports.clone())
-                    .unwrap_or_default();
                 let verdict = agent_trial::judge(&seen, ready.as_str(), &ran, &declared, &exposed);
+                // The run of a trial whose verdict came from the agent's own
+                // answers, for the mark of its card or refusal.
+                let run = || draft::TrialRun {
+                    hash: carry.clone(),
+                    at: jiff::Timestamp::now()
+                        .strftime("%Y-%m-%dT%H:%M:%SZ")
+                        .to_string(),
+                    carried: false,
+                    seen: seen.clone(),
+                };
                 eprintln!(
                     "tenir keeper: #{number}, {workload}: the trial saw {} answers and ended its session with {:?}: {verdict:?}",
                     seen.answers.len(),
                     seen.ended
                 );
                 match verdict {
-                    Verdict::Holds { start_ms } => card(Outcome::Passed { start_ms }),
-                    Verdict::Failed(why) => card(Outcome::Failed(why)),
-                    Verdict::NoRoom(why) | Verdict::NotReached(why) => card(Outcome::NotTried(why)),
+                    Verdict::Holds { start_ms } => card(Outcome::Passed { start_ms }, Some(run())),
+                    Verdict::Failed(why) => card(Outcome::Failed(why), None),
+                    Verdict::NoRoom(why) | Verdict::NotReached(why) => {
+                        card(Outcome::NotTried(why), None)
+                    }
                     Verdict::Refused(why) => {
-                        self.refuse_trial(status, workload, comments, charter, &why)
+                        self.refuse_trial(status, workload, comments, charter, &why, Some(&run()))
                             .await?;
                         Ok(Step::Refused)
                     }
@@ -511,10 +537,13 @@ where
                 }
                 // Its Job never started: the image did not run.
                 if overdue() {
-                    return card(Outcome::NotTried(format!(
-                        "its draft version was placed, and the door did not serve it, or the trial's Job did not start, within {} minutes, so Tenir took it off",
-                        self.trial_read_within.as_secs() / 60
-                    )));
+                    return card(
+                        Outcome::NotTried(format!(
+                            "its draft version was placed, and the door did not serve it, or the trial's Job did not start, within {} minutes, so Tenir took it off",
+                            self.trial_read_within.as_secs() / 60
+                        )),
+                        None,
+                    );
                 }
                 mark_tried();
                 if !self.seen_served(main, workload) {
@@ -530,7 +559,7 @@ where
                 // The keeper starts the Job only while the guard on its
                 // right is there.
                 if let Err(why) = trials.agent_trial_guard(&workload.team).await {
-                    return card(Outcome::NotTried(why));
+                    return card(Outcome::NotTried(why), None);
                 }
                 let version =
                     tenir_packs::render::version_name(&entry.image).map_err(Error::Change)?;
@@ -552,11 +581,14 @@ where
                         Ok(Step::Waits)
                     }
                     // The cluster refused the Job: the image did not run.
-                    Err(e) => card(Outcome::NotTried(format!(
-                        "the cluster refused the trial's Job in {}: {}",
-                        tenir_record::agent::runs_namespace(&workload.team),
-                        crate::draft::shown_within(&e, 300)
-                    ))),
+                    Err(e) => card(
+                        Outcome::NotTried(format!(
+                            "the cluster refused the trial's Job in {}: {}",
+                            tenir_record::agent::runs_namespace(&workload.team),
+                            crate::draft::shown_within(&e, 300)
+                        )),
+                        None,
+                    ),
                 }
             }
             AgentRun::NotStarted => {
@@ -564,15 +596,18 @@ where
                     .trial_missing(main, platform, workload, entry, charter, trials)
                     .await
                 {
-                    return card(Outcome::NotTried(why));
+                    return card(Outcome::NotTried(why), None);
                 }
                 let branch = try_branch(&self.branch_prefix, workload, &hash);
                 let state = self.closed.branch(&self.host, &branch).await?;
                 if let Branch::Closed(closed) = &state {
-                    return card(Outcome::NotTried(format!(
-                        "a person closed #{}, the change that placed its draft version for the trial",
-                        closed.change.number
-                    )));
+                    return card(
+                        Outcome::NotTried(format!(
+                            "a person closed #{}, the change that placed its draft version for the trial",
+                            closed.change.number
+                        )),
+                        None,
+                    );
                 }
                 // A draft version whose change does not merge in time is
                 // not tried: the change is closed. The time counts from when
@@ -606,7 +641,7 @@ where
                         }
                         _ => format!("its draft version was not placed within {minutes} minutes"),
                     };
-                    return card(Outcome::NotTried(why));
+                    return card(Outcome::NotTried(why), None);
                 }
                 if let Ok(mut trying) = self.trying.lock() {
                     trying
@@ -754,6 +789,7 @@ where
         comments: &[Comment],
         charter: &Charter,
         why: &str,
+        run: Option<&draft::TrialRun>,
     ) -> Result<(), Error> {
         self.say_once(format!(
             "#{}, {workload}: not proposed: {}",
@@ -765,10 +801,16 @@ where
             return Ok(());
         }
         let why = draft::held_reason(&tenir_secrets::filter(why).text);
+        // The trial's run, which a later head of the same run's key carries
+        // and judges again, without a new trial.
+        let ran = run.map_or_else(String::new, |r| format!("{}\n", agent_trial::run_mark(r)));
         self.host
             .comment(
                 &status.change,
-                &format!("{}\n\n{mark}", agent_trial::refusal_text(workload, &why)),
+                &format!(
+                    "{}\n\n{ran}{mark}",
+                    agent_trial::refusal_text(workload, &why)
+                ),
             )
             .await?;
         Ok(())

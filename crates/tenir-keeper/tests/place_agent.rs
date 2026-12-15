@@ -4381,7 +4381,8 @@ async fn a_card_is_made_again_when_main_moves_in_what_it_reads() {
     assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(second.contains("cold start 1.4 s"), "{second}");
     assert!(
-        second.contains("for an earlier card, and is not run again"),
+        second
+            .contains("for an earlier card or refusal of this pull request, and is not run again"),
         "{second}"
     );
     // Main moves again: the third card carries the same trial still.
@@ -4616,6 +4617,165 @@ async fn an_image_changed_after_the_card_gets_a_new_card_and_a_new_trial() {
     let second = cards(&keeper).pop().unwrap();
     assert!(second.contains("cold start 2.1 s"), "{second}");
     assert!(second.contains("ghcr.io/acme/helper:2.0"), "{second}");
+}
+
+/// The files of alice's declaration of `helper` with `image` and `more`
+/// lines, for a push to its pull request.
+fn helper_files(image: &str, more: &str) -> tenir_githost::Files {
+    let mut files = declared_in("growth", "helper", more).files;
+    let file = files.values_mut().next().unwrap().as_mut().unwrap();
+    *file = String::from_utf8(file.clone())
+        .unwrap()
+        .replace("helper:1.0", image)
+        .into_bytes();
+    files
+}
+
+/// A carried trial is a measurement, never a verdict: what its Job saw is
+/// judged again against the declaration as it stands. An image that
+/// started in 6 s at the draft allocation's 1 CPU holds while 1 CPU is
+/// declared; declared again after another image, at 500m, the same image
+/// carries that trial, runs none, and is refused, as the judge refuses
+/// 12 s at 500m.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_carried_trial_is_judged_again_and_a_lowered_declaration_refuses_it() {
+    let record = all_placed();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let helper = keeper
+        .host
+        .open_change_as(declared_agent("helper"), "alice")
+        .unwrap();
+    let cards = |k: &DoorKeeper| {
+        bodies(k, &helper)
+            .into_iter()
+            .filter(|b| b.contains(tenir_keeper::draft::DRAFTED))
+            .collect::<Vec<_>>()
+    };
+    *tries.seen.lock().unwrap() = Some(started_in(6_000));
+    tick_until(&keeper, &door, 16, |k| {
+        cards(k).len() == 1 && trial_entries(k).is_empty()
+    })
+    .await;
+    assert!(cards(&keeper)[0].contains("cold start 6.0 s"));
+    // Another image, tried on its own.
+    keeper
+        .host
+        .push_to_change_as(&helper, helper_files("helper:2.0", ""), "alice")
+        .unwrap();
+    *tries.seen.lock().unwrap() = Some(started_in(1_400));
+    tick_until(&keeper, &door, 20, |k| {
+        cards(k).len() == 2 && trial_entries(k).is_empty()
+    })
+    .await;
+    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // The first image again, at 500m.
+    keeper
+        .host
+        .push_to_change_as(
+            &helper,
+            helper_files(
+                "helper:1.0",
+                "allocation: { cpu: 500m, memory: 2Gi, atOnce: 1 }\n",
+            ),
+            "alice",
+        )
+        .unwrap();
+    let statuses = tick_until(&keeper, &door, 20, |k| {
+        bodies(k, &helper)
+            .iter()
+            .any(|b| b.contains("does not propose"))
+    })
+    .await;
+    assert!(
+        !statuses
+            .iter()
+            .any(|s| matches!(s, Status::Opened { title, .. } if title.starts_with("Try "))),
+        "{statuses:#?}"
+    );
+    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let refusal = bodies(&keeper, &helper)
+        .into_iter()
+        .find(|b| b.contains("does not propose"))
+        .unwrap();
+    assert!(
+        refusal.contains("about 12.0 s at the 500m CPU you declared"),
+        "{refusal}"
+    );
+    assert!(refusal.contains("is not run again"), "{refusal}");
+    assert_eq!(cards(&keeper).len(), 2, "no card passes it");
+}
+
+/// The reverse: a refusal for size carries what its trial measured, and a
+/// declaration raised on the pull request is judged again from it, with
+/// no new trial: 6 s at 1 CPU is refused at 500m declared and holds at 1
+/// CPU.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_for_size_that_a_raised_declaration_lifts_passes_with_no_new_trial() {
+    let record = all_placed();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let helper = keeper
+        .host
+        .open_change_as(
+            declared_in(
+                "growth",
+                "helper",
+                "allocation: { cpu: 500m, memory: 2Gi, atOnce: 1 }\n",
+            ),
+            "alice",
+        )
+        .unwrap();
+    *tries.seen.lock().unwrap() = Some(started_in(6_000));
+    tick_until(&keeper, &door, 16, |k| {
+        trial_entries(k).is_empty()
+            && bodies(k, &helper)
+                .iter()
+                .any(|b| b.contains("does not propose"))
+    })
+    .await;
+    let refusal = bodies(&keeper, &helper)
+        .into_iter()
+        .find(|b| b.contains("does not propose"))
+        .unwrap();
+    assert!(
+        refusal.contains("about 12.0 s at the 500m CPU you declared"),
+        "{refusal}"
+    );
+    assert!(refusal.contains("tenir:trial-run"), "{refusal}");
+    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // alice raises the declaration to 1 CPU.
+    *tries.seen.lock().unwrap() = None;
+    keeper
+        .host
+        .push_to_change_as(
+            &helper,
+            helper_files(
+                "helper:1.0",
+                "allocation: { cpu: \"1\", memory: 2Gi, atOnce: 1 }\n",
+            ),
+            "alice",
+        )
+        .unwrap();
+    let statuses = tick_until(&keeper, &door, 20, |k| card_of(k, &helper).is_some()).await;
+    assert!(
+        !statuses
+            .iter()
+            .any(|s| matches!(s, Status::Opened { title, .. } if title.starts_with("Try "))),
+        "{statuses:#?}"
+    );
+    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let card = card_of(&keeper, &helper).unwrap();
+    assert!(card.contains("Trial run:       tried once"), "{card}");
+    assert!(card.contains("cold start 6.0 s"), "{card}");
+    assert!(
+        card.contains("judged again against the declaration as it stands"),
+        "{card}"
+    );
 }
 
 /// The number of the change the keeper opened with `title` among
