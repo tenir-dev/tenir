@@ -1238,6 +1238,103 @@ async fn what_a_replica_keeps_of_agents_gone_is_bounded() {
     assert!(service.gone().agents.is_empty());
 }
 
+/// The memory of agents that dropped out keeps the names of versions whose
+/// template read from the file: the driver made those. A version whose
+/// entry failed to read never had a template made, so its name is not kept,
+/// whatever Agent Substrate holds under it. Fails when the name of a version
+/// whose template did not read is kept.
+#[tokio::test]
+async fn the_memory_of_agents_gone_keeps_only_templates_the_driver_made() {
+    let r = rig().await;
+    let service = service(r.driver, Fixed::of(&[]));
+    let mut f = file(
+        "notes",
+        &[("v1", &["/a"]), ("v2", &["/b"]), ("v3", &["/c"])],
+        "v1",
+        10,
+    );
+    let read = f.versions[0].name.clone().unwrap();
+    let broken = f.versions[1].name.clone().unwrap();
+    f.versions[1].template = Err(vec![tenir_record::FieldError::new(
+        "templates[1]",
+        "cannot be read",
+    )]);
+    f.versions[2].template = Err(vec![tenir_record::FieldError::new(
+        "templates[2]",
+        "cannot be read",
+    )]);
+    let notes = Name::new("notes").unwrap();
+    let before: BTreeMap<Name, Last> = [(
+        notes.clone(),
+        Last {
+            config_map: "notes".to_owned(),
+            file: Arc::new(f),
+        },
+    )]
+    .into_iter()
+    .collect();
+    service.note_gone(&before, &BTreeMap::new(), &BTreeMap::new());
+    let kept = service.gone().agents[&notes].1.clone();
+    assert_eq!(kept.into_iter().collect::<Vec<_>>(), [read]);
+    assert!(
+        !service.gone().agents[&notes].1.contains(&broken),
+        "the name of a version that did not read is kept"
+    );
+}
+
+/// The lock of an agent that is gone does not stay: not when the memory's
+/// bound pushes the agent out, and not when it dropped out with no version
+/// to name. Fails when either lock stays.
+#[tokio::test]
+async fn the_lock_of_an_agent_pushed_out_of_the_memory_or_with_no_name_is_forgotten() {
+    let r = rig().await;
+    let service = service(r.driver, Fixed::of(&[]));
+    let last = |agent: &str| {
+        (
+            Name::new(agent).unwrap(),
+            Last {
+                config_map: agent.to_owned(),
+                file: Arc::new(file(agent, &[("v1", &["/a"])], "v1", 10)),
+            },
+        )
+    };
+    let none: BTreeMap<Name, Last> = BTreeMap::new();
+    let nobody: BTreeMap<Name, BTreeSet<String>> = BTreeMap::new();
+    let lock = |agent: &Name| {
+        let driver = service.driver();
+        let agent = agent.clone();
+        async move { drop(driver.hold_lock(&agent).await) }
+    };
+    // Pushed out by the bound: the first to drop out goes, with its lock.
+    let first = Name::new("first").unwrap();
+    lock(&first).await;
+    service.note_gone(&[last("first")].into_iter().collect(), &none, &nobody);
+    assert!(service.driver().has_lock(&first));
+    let others: BTreeMap<Name, Last> = (0..GONE_AGENTS)
+        .map(|i| last(&format!("agent{i}")))
+        .collect();
+    service.note_gone(&others, &none, &nobody);
+    assert!(!service.gone().agents.contains_key(&first));
+    assert!(!service.driver().has_lock(&first), "the lock stays");
+    // No version to name: nothing is kept, so the lock is not either.
+    let bare = Name::new("bare").unwrap();
+    lock(&bare).await;
+    let mut f = file("bare", &[("v1", &["/a"])], "v1", 10);
+    f.versions[0].name = None;
+    let before: BTreeMap<Name, Last> = [(
+        bare.clone(),
+        Last {
+            config_map: "bare".to_owned(),
+            file: Arc::new(f),
+        },
+    )]
+    .into_iter()
+    .collect();
+    service.note_gone(&before, &none, &nobody);
+    assert!(!service.gone().agents.contains_key(&bare));
+    assert!(!service.driver().has_lock(&bare), "the lock stays");
+}
+
 /// Once an agent's templates are gone, the replica forgets the agent, and
 /// its lock. Fails when an agent's lock outlives the agent.
 #[tokio::test]

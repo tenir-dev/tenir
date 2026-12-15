@@ -741,12 +741,17 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                 .file
                 .versions
                 .iter()
+                // Only a template the driver made from this file: a version
+                // whose entry failed to read never had one made.
+                .filter(|v| v.template.is_ok())
                 .filter_map(|v| v.name.clone())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .take(GONE_NAMES)
                 .collect();
             if names.is_empty() {
+                // Nothing of it is kept, so neither is its lock.
+                self.driver.forget_lock(agent);
                 continue;
             }
             gone.seq += 1;
@@ -763,6 +768,7 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                 break;
             };
             gone.agents.remove(&first);
+            self.driver.forget_lock(&first);
         }
     }
 

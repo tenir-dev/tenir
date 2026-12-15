@@ -258,6 +258,35 @@ fn an_agent_name_has_at_most_forty_characters_from_one_place() {
 }
 
 #[test]
+fn an_agent_name_does_not_end_in_tmpl_in_either_read() {
+    // AX names a task's templates `<task>-<run id>-tmpl-<hash>`: an agent
+    // named `<task>-<run id>-tmpl` would own that task's template.
+    let mut f = smallest();
+    f.agent = Name::new("echo-s91f434-20261123t160946-d0d8-tmpl").unwrap();
+    let text = serde_json::to_string(&named(f.clone())).unwrap();
+    for (how, errors) in [
+        ("strict", AgentFile::read(&text).map(|_| ()).unwrap_err()),
+        (
+            "driver",
+            AgentFile::read_for_driver(&text).map(|_| ()).unwrap_err(),
+        ),
+    ] {
+        assert!(
+            has(&errors, "agent", "does not end in '-tmpl'"),
+            "{how}: {errors:#?}"
+        );
+    }
+    // A name that only holds the letters, or ends in something near, is read.
+    for ok in ["tmpl", "notes-tmpls", "tmpl-notes", "notes-template"] {
+        let mut f = smallest();
+        f.agent = Name::new(ok).unwrap();
+        let text = serde_json::to_string(&named(f)).unwrap();
+        assert!(AgentFile::read(&text).is_ok(), "{ok}");
+        assert!(AgentFile::read_for_driver(&text).is_ok(), "{ok}");
+    }
+}
+
+#[test]
 fn one_rule_broken_gives_that_error_alone() {
     only(
         |f| {
