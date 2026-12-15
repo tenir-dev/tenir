@@ -284,6 +284,9 @@ pub enum Reading<'a> {
     OnlyTerminations(&'a Answer),
     /// No request reached the agent; every answer was "no room".
     NoRoom(&'a Answer),
+    /// No answer reached a decision, and a request was held past its time:
+    /// one the router held, so the image ran. The last such answer.
+    HeldOnly(&'a Answer),
     /// No request reached the agent; the last answer was this one.
     NotReached(&'a Answer),
     /// After the reaching request came an answer that was not the router's
@@ -393,7 +396,10 @@ pub fn reading(seen: &Seen) -> Reading<'_> {
             Reading::OnlyTerminations(last)
         }
         (None, _) if answers.iter().all(|a| a.class == Class::NoRoom) => Reading::NoRoom(last),
-        (None, _) => Reading::NotReached(last),
+        (None, _) => match answers.iter().rev().find(|a| a.class == Class::TimedOut) {
+            Some(held) => Reading::HeldOnly(held),
+            None => Reading::NotReached(last),
+        },
     }
 }
 
@@ -464,6 +470,11 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
             "Every answer, the last {} after the first request, was {}, Envoy's words for a connection closed before any answer, and no request was seen to reach the agent: the door says so when it reaches no router, and Agent Substrate's router when an agent's process exits right after it came up. The image may exit right after it comes up, but the trial cannot tell, so it tells nothing of the image, and a later trial may run.",
             seconds(last.after_ms),
             said(last)
+        )),
+        Reading::HeldOnly(held) => nothing(format!(
+            "No answer decided anything, and a request was held past its time ({}, {} after the first request): a request held so was one Agent Substrate's router held, so the image ran, but no answer of the agent's came to tell of it. The trial tells nothing of the image, and the next card of this declaration runs it again.",
+            said(held),
+            seconds(held.after_ms)
         )),
         Reading::NoRoom(last) => Verdict::TellsNothing {
             why: format!(
@@ -692,6 +703,10 @@ mod tests {
                 vec![a(Door, 404, "no such agent\n", 0, 31), a(Door, 404, "no such agent\n", 3_031, 3_040)], one(), one(), Expect::TellsNothing("did not reach the agent", false)),
             ("the door's overload answer alone: not tried",
                 vec![a(Envoy, 503, "envoy overloaded", 0, 3)], one(), one(), Expect::TellsNothing("did not reach the agent", false)),
+            ("only requests held past their time: the router held them, so the trial ran, and tells nothing",
+                vec![a(TimedOut, 504, "upstream request timeout", 0, 2_000), a(TimedOut, 504, "upstream request timeout", 2_000, 4_000)], one(), one(), Expect::TellsNothing("held past its time", true)),
+            ("the door's answer, then a request held past its time: tried, and tells nothing",
+                vec![a(Door, 404, "no such agent\n", 0, 31), a(TimedOut, 0, "", 3_031, 23_031)], one(), one(), Expect::TellsNothing("so the image ran", true)),
             ("the transport's error",
                 vec![a(Transport, 0, "asking the door: connection refused", 0, 3)], one(), one(), Expect::TellsNothing("could not ask the door", true)),
             ("an answer the door did not mark as the agent's own: an older door says nothing of whose an answer is, so a 200 is no pass",

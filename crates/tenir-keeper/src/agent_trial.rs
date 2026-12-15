@@ -395,6 +395,18 @@ pub fn entry(
         memory: size.memory.clone(),
         at_once: 1,
     });
+    // The door's answer time on the candidate route is the entry's
+    // answerWithin: at least TRIAL_ANSWER_LEAST_SECONDS, so that the door's
+    // timeout does not cut the router's holds (9 s for a resume, 5 s for
+    // room) whatever the draft says.
+    if let Some(serve) = form.serve.as_mut()
+        && serve
+            .answer_within
+            .as_ref()
+            .is_some_and(|a| a.seconds() < TRIAL_ANSWER_LEAST_SECONDS)
+    {
+        serve.answer_within = Duration::parse(&format!("{TRIAL_ANSWER_LEAST_SECONDS}s")).ok();
+    }
     // The gate takes a resume time of at most 8 s; the trial measures it.
     if let Some(serve) = form.serve.as_mut()
         && serve.resume_within.is_none()
@@ -405,6 +417,11 @@ pub fn entry(
     entry.trial = Some(number);
     Ok(Tried { entry, outside })
 }
+
+/// The least answer time a trial's entry gives its candidate route, in
+/// seconds: more than the router's own holds of a request, 9 seconds for a
+/// resume and 5 for room, so that the door's timeout never cuts one.
+pub const TRIAL_ANSWER_LEAST_SECONDS: u64 = 10;
 
 /// The path of the draft version's candidate route on the door, without
 /// its host: `/<team>/<agent>/_candidate/<version>`.

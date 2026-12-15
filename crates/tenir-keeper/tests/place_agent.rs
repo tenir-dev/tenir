@@ -4035,6 +4035,37 @@ async fn a_declared_agent_runs_once_before_its_card_and_a_slow_one_is_proposed()
     assert!(trial_entries(&again).is_empty(), "{statuses:#?}");
 }
 
+/// The trial's entry gives its candidate route an answer time of at least
+/// 10 seconds, whatever the draft says, so that the door's timeout does not
+/// cut the router's holds of a request; a longer one stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trial_s_entry_answers_within_ten_seconds_at_least() {
+    for (declared, entry_seconds) in [("2s", 10), ("30s", 30)] {
+        let record = all_placed();
+        let door = Door::default();
+        let dir = TempDir::new().unwrap();
+        let tries = Arc::new(Tries::default());
+        let keeper = trial_keeper(&dir, &record, &door, &tries);
+        keeper
+            .host
+            .open_change_as(
+                declared_in("growth", "quick", &format!("  answerWithin: {declared}\n")),
+                "alice",
+            )
+            .unwrap();
+        tick_until(&keeper, &door, 12, |_| {
+            !tries.started.lock().unwrap().is_empty()
+        })
+        .await;
+        let entry = trial_entries(&keeper).pop().expect("the trial's entry");
+        assert_eq!(
+            entry.serve.answer_within.as_ref().map(|d| d.seconds()),
+            Some(entry_seconds),
+            "declared {declared}"
+        );
+    }
+}
+
 /// A declaration that asks for 32 CPU and 500 sessions at once gets a trial
 /// of one session at the charter's draft allocation, and opens no change of
 /// the worker pool, before its card or after it.
