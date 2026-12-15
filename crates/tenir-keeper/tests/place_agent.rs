@@ -5983,3 +5983,70 @@ async fn an_agent_with_the_mark_and_no_placing_change_is_said_never_idle_and_tol
         .collect();
     assert_eq!(told.len(), 1, "{told:#?}");
 }
+
+/// A change that lets the callers in, which main moved past before it
+/// merged, is closed with Tenir's own mark and opened again from main as it
+/// is, and that one merges.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_let_in_that_main_moved_past_is_closed_and_opened_again_from_main() {
+    let record = notes_to_place();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    notes_tried(&keeper, &door, &tries).await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    let statuses = tick_until(&keeper, &door, 10, |k| {
+        futures_lite_block(k.host.all_open_changes())
+            .iter()
+            .any(|c| c.title.starts_with("Let the callers of growth/notes"))
+    })
+    .await;
+    let first = statuses
+        .iter()
+        .find_map(|s| match s {
+            Status::Opened { change, title } if title.starts_with("Let the callers") => {
+                Some(*change)
+            }
+            _ => None,
+        })
+        .unwrap();
+    // Main moves past it, by a change of nothing of the agent's.
+    owner_changes(
+        &keeper.host,
+        Files::from([("docs/notes.md".to_owned(), Some(b"moved\n".to_vec()))]),
+    )
+    .await;
+    let statuses = tick_until(&keeper, &door, 10, |k| {
+        notes_entry(k).is_some_and(|e| !e.trying)
+    })
+    .await;
+    let closed = futures_lite_block(keeper.host.change(&tenir_githost::ChangeRef {
+        number: first,
+        branch: String::new(),
+    }));
+    assert_eq!(closed.state, tenir_githost::State::Closed, "{statuses:#?}");
+    assert!(
+        bodies(&keeper, &closed.change)
+            .iter()
+            .any(|b| b.starts_with(tenir_keeper::branch::CLOSED_BY_TENIR)
+                && b.contains("main moved past it")),
+        "closed with Tenir's own mark"
+    );
+    let again = statuses
+        .iter()
+        .find_map(|s| match s {
+            Status::Opened { change, title } if title.starts_with("Let the callers") => {
+                Some(*change)
+            }
+            _ => None,
+        })
+        .expect("opened again from main");
+    assert_ne!(again, first);
+    let merged = futures_lite_block(keeper.host.change(&tenir_githost::ChangeRef {
+        number: again,
+        branch: String::new(),
+    }));
+    assert_eq!(merged.state, tenir_githost::State::Merged);
+}
+
