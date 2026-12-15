@@ -97,13 +97,15 @@ pub const REFUSED: &str =
     "it is placed, and serves no caller: its trial before it serves refused the image";
 
 /// What a refusal before serving says of a session that never came up, in
-/// the place of what a refusal before the card says: the second trial in a
-/// row ran with the image on the worker.
-pub const PULL_RULED_OUT: &str = "That time may include the image's pull on that worker, which Tenir cannot tell apart from its start: this was the second trial in a row whose session never came up, the image on the worker by then.";
+/// the place of what a refusal before the card says: it was the second
+/// trial in a row, which may have landed on another worker of the pool that
+/// pulled the image again, so the image's pull is not ruled out, and the
+/// agent is tried again a day later.
+pub const PULL_RULED_OUT: &str = "That time may include the image's pull on that worker, which Tenir cannot tell apart from its start: this was the second trial in a row whose session never came up, which may have run on another worker that pulled the image again, so Tenir tries it again by itself a day later.";
 
 /// What the status says of a first trial whose session never came up,
 /// which tells nothing.
-pub const FIRST_NEVER_CAME_UP: &str = "a first trial whose session never came up refuses nothing, since the image's first pull on a worker can take longer than the wakeup probe allows: a second trial, with the image on the worker, decides";
+pub const FIRST_NEVER_CAME_UP: &str = "a first trial whose session never came up refuses nothing, since the image's first pull on a worker can take longer than the wakeup probe allows: a second trial decides, on the same worker with the image there or on another one";
 
 /// What a refused agent's owner can do, and what stays meanwhile, said
 /// under a refusal before serving: `next` is when Tenir tries it again by
