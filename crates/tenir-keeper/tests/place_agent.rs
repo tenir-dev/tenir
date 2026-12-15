@@ -5852,3 +5852,69 @@ async fn a_new_image_accepted_while_the_trial_runs_is_placed_and_tried_before_an
     );
     assert!(notes_entry(&keeper).unwrap().trying);
 }
+
+/// The keeper's real tick takes an agent from its placement with the mark
+/// to its trial and to the change that lets its callers in without ever
+/// reading as idle between them: on the tick it first sees the door serve
+/// the agent, its trial starts only at the next one, and that tick still
+/// says the agent waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_tick_reads_as_idle_between_a_placement_with_the_mark_and_its_let_in() {
+    let record = notes_to_place();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    // Up to the placement's merge, as the suite drives it.
+    tick_until(&keeper, &door, 20, |k| {
+        notes_entry(k).is_some_and(|e| e.trying)
+    })
+    .await;
+    // The door lags one tick, as a real one does, then serves.
+    let statuses = keeper_ticks(&keeper, &door, 1, false).await;
+    let mut seen = statuses;
+    for _ in 0..20 {
+        seen.extend(keeper_ticks(&keeper, &door, 1, true).await);
+        if notes_entry(&keeper).is_some_and(|e| !e.trying) {
+            break;
+        }
+    }
+    assert!(
+        notes_entry(&keeper).is_some_and(|e| !e.trying),
+        "the callers were not let in: {seen:#?}"
+    );
+    let idle_before = seen
+        .iter()
+        .position(
+            |s| matches!(s, Status::Opened { title, .. } if title.starts_with("Let the callers")),
+        )
+        .map(|let_in| {
+            seen[..let_in]
+                .iter()
+                .any(|s| matches!(s, Status::Idle { .. }))
+        })
+        .expect("the change that lets the callers in was opened");
+    assert!(
+        !idle_before,
+        "a tick read as idle before the trial ran and the callers were let in: {seen:#?}"
+    );
+    assert_eq!(starts(&tries), 1);
+}
+
+/// `n` ticks of `keeper`, with the door serving what main renders when
+/// `serving`, and holding nothing of it otherwise.
+async fn keeper_ticks(keeper: &DoorKeeper, door: &Door, n: usize, serving: bool) -> Vec<Status> {
+    let mut seen = Vec::new();
+    for _ in 0..n {
+        let main = main_now(keeper);
+        if serving {
+            door.holding(&routes(&main), &routes(&main));
+            door.files_of(&main);
+        } else {
+            door.holding("routes-before", "routes-before");
+        }
+        seen.push(keeper.tick().await);
+    }
+    seen
+}

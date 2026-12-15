@@ -88,6 +88,10 @@ pub const PLACED_WORDS: &str = "It is tried before it serves: its file lists onl
 /// The first words of the status of an agent tried before it serves.
 pub const NOT_SERVING: &str = "it is placed, and serves no caller yet";
 
+/// What the keeper says of an agent tried before it serves while the door
+/// does not serve it yet, or its driver has not had time to read its file.
+pub const TRIED_ONCE_SERVED: &str = "it is tried before it serves once the door serves it and its team's session driver has had time to read its file";
+
 /// The first words of the status of an agent whose trial refused its image.
 pub const REFUSED: &str =
     "it is placed, and serves no caller: its trial before it serves refused the image";
@@ -618,8 +622,15 @@ where
             known.nothing = None;
         }
         // Waits for the door to serve it, and for its driver to read it:
-        // what [`Self::served`] says of it stands until then.
+        // what [`Self::served`] says of it stands until then. The keeper is
+        // not idle meanwhile: [`Self::served`] runs after this step in a
+        // tick, so on the tick it first sees the agent served, the trial
+        // starts only at the next, and this tick must not read as idle.
         if !self.seen_served(record, w) {
+            found.waits.get_or_insert(Status::Materialising {
+                workload: w.to_string(),
+                why: format!("{NOT_SERVING}: {TRIED_ONCE_SERVED}"),
+            });
             self.keep(w, known);
             return Ok(None);
         }
