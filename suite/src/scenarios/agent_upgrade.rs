@@ -50,10 +50,12 @@
 //!      resuming, its 503 or 504 that names why the actor could not be
 //!      resumed yet, such as no worker with room while the workers roll, or
 //!      the door's or the driver's "try later" in full, with its
-//!      `Retry-After`), retried: each is an extra resume; cut (curl's request reset with no
-//!      answer, or the router's 503 for a connection to the actor that was
-//!      reset), allowed once in a call and only while the step that rolls
-//!      the workers or the one that moves the router runs, and retried; or
+//!      `Retry-After`), retried: each is an extra resume; cut (curl's request
+//!      reset with no answer, or Envoy's 502 or 503 for a connection reset
+//!      or refused, the router's towards the actor or the door's towards the
+//!      router), allowed once in a call and only from the start of the step
+//!      that rolls the workers or of the one that moves the router until
+//!      that step's drain time and a margin after it is done, and retried; or
 //!      refused, any other answer, which fails. A call that is not answered
 //!      within [`CALL_WITHIN`] of tries fails. B must read its note at every
 //!      answer;
@@ -107,15 +109,31 @@ const C_EVERY: Duration = Duration::from_secs(5);
 /// drain takes seconds (agent-fault-worker read the note back 2 s after its
 /// worker went), and the router waits its park budget for a resume.
 const CALL_WITHIN: Duration = Duration::from_secs(120);
-/// The steps during which a request may be cut: the roll of the pool's
-/// workers, and the move of the router and the egress gateway.
-const CUT_STEPS: [&str; 2] = ["worker-pools", "network"];
+/// The steps during which a request may be cut, and for how long after
+/// each is done: the roll of the pool's workers, whose sessions' suspend
+/// waits for their requests in flight the driver's drain time at most; and
+/// the move of the router and the egress gateway, whose old router pods
+/// have Agent Substrate's grace of 60 s to drain
+/// (`terminationGracePeriodSeconds` in its `atenet-router.yaml`). A step is
+/// done once its checks pass, which can be while its old pods still drain.
+const CUT_STEPS: [(&str, Duration); 2] = [
+    ("worker-pools", tenir_sessions::door::DRAIN_WAIT),
+    ("network", Duration::from_secs(60)),
+];
+/// The margin after a step's drain time during which a cut is still its.
+const CUT_MARGIN: Duration = Duration::from_secs(30);
 /// How long one exec into a caller's pod may take: curl in it gives up
 /// after 70 s, and the exec itself takes a second or two.
 const EXEC_WITHIN: Duration = Duration::from_secs(90);
-/// Envoy's words in the router's 503 for a connection to the actor that was
-/// reset before the answer's headers.
+/// Envoy's words for a connection reset or refused before the answer's
+/// headers: the router's, for a connection to the actor, and the door's,
+/// an Envoy too, for one to the router. The door reaches the router at its
+/// Service's one address (a `STRICT_DNS` cluster), so a router pod that
+/// goes ends the door's connections to it with these words.
 const RESET: &str = "upstream connect error or disconnect/reset before headers";
+/// Envoy's words when its cluster has no host to send to, which the door
+/// says if the router's address answers with none.
+const NO_HOST: &str = "no healthy upstream";
 
 const NOTE_A: &str = "a note of session A kept before the upgrade";
 const NOTE_B: &str = "a note of session B kept before the upgrade";
@@ -199,8 +217,14 @@ fn kind_of(rc: i32, answer: &Answer, at_once: u32) -> Kind {
     {
         return Kind::Resuming(format!("the router's {}: {body}", answer.status));
     }
-    if answer.status == 503 && answer.body.starts_with(RESET) {
-        return Kind::Cut(format!("the router's 503: {}", answer.body.trim()));
+    if matches!(answer.status, 502 | 503)
+        && (answer.body.starts_with(RESET) || answer.body.trim() == NO_HOST)
+    {
+        return Kind::Cut(format!(
+            "Envoy's {}, the router's or the door's: {}",
+            answer.status,
+            answer.body.trim()
+        ));
     }
     let body: String = answer.body.trim().chars().take(200).collect();
     Kind::Refused(format!("{} {body:?}", answer.status))
@@ -461,6 +485,40 @@ fn step_at(entry: &tenir_record::ChangelogEntry, at: jiff::Timestamp) -> String 
         )
 }
 
+/// The step of [`CUT_STEPS`] that may have cut a request sent at `at`: one
+/// that had started and had not been done for longer than its drain time
+/// and [`CUT_MARGIN`].
+fn cut_by(entry: &tenir_record::ChangelogEntry, at: jiff::Timestamp) -> Option<&'static str> {
+    CUT_STEPS.iter().find_map(|(id, drain)| {
+        let tail = jiff::SignedDuration::try_from(*drain + CUT_MARGIN).ok()?;
+        entry
+            .steps
+            .iter()
+            .filter(|s| s.id.as_str() == *id)
+            .any(|s| {
+                s.started_at.as_jiff() <= at
+                    && s.finished_at
+                        .as_ref()
+                        .is_none_or(|end| end.as_jiff().checked_add(tail).is_ok_and(|e| at <= e))
+            })
+            .then_some(*id)
+    })
+}
+
+/// The bounds within which a cut is allowed, in words.
+fn cut_bounds() -> String {
+    let each: Vec<String> = CUT_STEPS
+        .iter()
+        .map(|(id, drain)| {
+            format!(
+                "during {id} and up to {} s after it is done",
+                (*drain + CUT_MARGIN).as_secs()
+            )
+        })
+        .collect();
+    format!("a cut is allowed {}", each.join(", and "))
+}
+
 /// The faults in B's and C's tries, judged against the steps then running,
 /// and a line for each kind of answer that was not a plain one.
 fn judge_tries(
@@ -491,22 +549,19 @@ fn judge_tries(
                 }
             }
             Kind::Resuming(_) => said.push(line),
-            Kind::Cut(_) => {
-                let during = step(t);
-                if CUT_STEPS.contains(&during.as_str()) {
-                    said.push(line);
-                } else {
-                    faults.push(format!(
-                        "{line}: a request cut outside the steps that replace the workers or the router ({CUT_STEPS:?})"
-                    ));
-                }
-            }
+            Kind::Cut(_) => match entry.and_then(|e| cut_by(e, t.at)) {
+                Some(by) => said.push(format!("{line}: cut by the {by} step")),
+                None => faults.push(format!(
+                    "{line}: a request cut outside the steps that replace the workers or the router, {}",
+                    cut_bounds()
+                )),
+            },
             Kind::Refused(_) => faults.push(format!("{line}: an answer the design does not allow")),
         }
     }
     // A call cut more than once, or never answered.
-    let mut calls: Vec<(&str, usize)> = tries.iter().map(|t| (t.session, t.call)).collect();
-    calls.dedup();
+    let calls: std::collections::BTreeSet<(&str, usize)> =
+        tries.iter().map(|t| (t.session, t.call)).collect();
     for (session, call) in calls {
         let of: Vec<&Try> = tries
             .iter()
@@ -927,6 +982,11 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             _ => Err(anyhow::anyhow!("{said}: the roll did not find B running")),
         }
     });
+    trace.say(format!(
+        "CUTS: {}, each the step's drain time and a margin of {} s; once in a call",
+        cut_bounds(),
+        CUT_MARGIN.as_secs()
+    ));
     let (faults, said) = judge_tries(&tries, entry);
     let of = |session: &str| {
         let mine: Vec<&Try> = tries.iter().filter(|t| t.session == session).collect();
@@ -1239,6 +1299,23 @@ mod tests {
             );
         }
         assert!(matches!(kind_of(56, &answer(0, "", ""), 2), Kind::Cut(_)));
+        // The door's own, for a router it cannot reach.
+        for (status, body) in [
+            (503, "no healthy upstream"),
+            (
+                503,
+                "upstream connect error or disconnect/reset before headers. reset reason: remote connection failure, transport failure reason: delayed connect error: Connection refused",
+            ),
+            (
+                502,
+                "upstream connect error or disconnect/reset before headers. reset reason: connection termination",
+            ),
+        ] {
+            assert!(
+                matches!(kind_of(0, &answer(status, "", body), 2), Kind::Cut(_)),
+                "{status} {body}"
+            );
+        }
         assert!(matches!(
             kind_of(0, &answer(503, "", reset), 2),
             Kind::Cut(_)
@@ -1287,13 +1364,21 @@ mod tests {
             a_try("C", 1, "2026-12-15T10:02:01Z", Kind::Answered, ""),
             a_try("C", 2, "2026-12-15T10:05:30Z", cut(), ""),
             a_try("C", 2, "2026-12-15T10:05:31Z", Kind::Answered, ""),
+            a_try("C", 3, "2026-12-15T10:08:00Z", cut(), ""),
+            a_try("C", 3, "2026-12-15T10:08:01Z", Kind::Answered, ""),
             a_try("B", 1, "2026-12-15T10:03:00Z", Kind::Answered, note),
         ];
         let (faults, said) = judge_tries(&tries, Some(&entry));
-        assert_eq!(said.len(), 1, "{said:?}");
+        // During the roll, and in the backup step, within the roll's drain
+        // time and margin after it was done; not after that.
+        assert_eq!(said.len(), 2, "{said:?}");
         assert!(said[0].contains("during worker-pools"), "{said:?}");
+        assert!(
+            said[1].contains("during backup") && said[1].contains("cut by the worker-pools step"),
+            "{said:?}"
+        );
         assert_eq!(faults.len(), 1, "{faults:?}");
-        assert!(faults[0].contains("during backup"), "{faults:?}");
+        assert!(faults[0].contains("during after backup"), "{faults:?}");
         // Twice in one call, and a call never answered.
         let tries = [
             a_try("C", 1, "2026-12-15T10:02:00Z", cut(), ""),
