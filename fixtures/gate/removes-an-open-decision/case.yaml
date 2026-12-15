@@ -1,0 +1,8 @@
+# Removing a decision nobody answered is refused, whoever asks.
+base: lab-answered
+remove: [decisions/20261120-growth-memory.yaml]
+author: alice
+approvals: [avery]
+passes: false
+expect:
+  - { change: decision 20261120-growth-memory removed, outcome: refused, why: "only a decision answered leave is removed" }

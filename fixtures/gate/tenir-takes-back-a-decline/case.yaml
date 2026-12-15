@@ -1,0 +1,8 @@
+# Tenir removes a declined entry, with ops' approval: it never does.
+base: lab-answered
+remove: [changelog/lab/20261121t080000-release-notes.yaml]
+author: tenir[bot]
+approvals: [avery]
+passes: false
+expect:
+  - { change: changelog lab/20261121t080000-release-notes removed, outcome: refused, why: "Tenir does not take a decline back" }

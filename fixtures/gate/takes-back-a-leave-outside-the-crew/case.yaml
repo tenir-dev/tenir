@@ -1,0 +1,8 @@
+# A person outside the crew that owns the decision removes it: the crew must still approve.
+base: lab-answered
+remove: [decisions/20261121-growth-left.yaml]
+author: carol
+approvals: []
+passes: false
+expect:
+  - { change: decision 20261121-growth-left removed, outcome: needs, from: [team growth], why: "a leave is taken back by the crew that owns the decision" }

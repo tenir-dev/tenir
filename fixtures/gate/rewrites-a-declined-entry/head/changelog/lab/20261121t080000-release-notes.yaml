@@ -1,0 +1,18 @@
+kind: ChangelogEntry
+version: v1alpha1
+summary: Move release-notes again
+reason: growth asked a new version of release-notes.
+class: workload-new-version
+undo: revert
+rule: { field: authority.workload-new-version, authority: ask }
+workloads: [growth/release-notes]
+openedAt: 2026-11-21T08:00:00Z
+steps:
+  - id: release-notes
+    summary: Run release-notes at its new version
+    change: acme/record#13
+    startedAt: 2026-11-21T08:00:00Z
+    finishedAt: 2026-11-21T08:30:00Z
+    result: declined
+approvals: []
+outcome: declined

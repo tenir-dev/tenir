@@ -1,0 +1,8 @@
+# Removing a decision answered retry is refused.
+base: lab-answered
+remove: [decisions/20261121-growth-retried.yaml]
+author: alice
+approvals: [avery]
+passes: false
+expect:
+  - { change: decision 20261121-growth-retried removed, outcome: refused, why: "only a decision answered leave is removed" }
