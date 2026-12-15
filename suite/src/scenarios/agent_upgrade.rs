@@ -18,8 +18,8 @@
 //!    expires during it.
 //! 2. Three sessions of notes, seen in Agent Substrate's own list:
 //!    - A: caller-a keeps a note, and the session reads `SUSPENDED` within
-//!      `suspendAfter` and a margin: its snapshot is written under the old
-//!      sandbox configuration;
+//!      `suspendAfter` and a margin: its snapshot is written before the
+//!      upgrade, and must survive the upgrade's rolls;
 //!    - B: caller-a keeps a note, and reads it every half `suspendAfter`,
 //!      in a loop of its own, so that the roll finds the session running:
 //!      Agent Substrate's list is read as the `worker-pools` step reaches
@@ -60,14 +60,20 @@
 //!      within [`CALL_WITHIN`] of tries fails. B must read its note at every
 //!      answer;
 //!    - after the last step: session A, still `SUSPENDED` under the same
-//!      actor, reads its note (a snapshot written under the old sandbox
-//!      configuration, resumed under the new one); B reads its note; C
+//!      actor, reads its note (a snapshot written before the upgrade,
+//!      resumed after it on the new workers); B reads its note; C
 //!      reads every note that was answered 201, and is then ended; a new
 //!      session D keeps a note and reads it back; notes is still placed and
 //!      the keeper's platform checks pass; only the upgrade's steps waited
 //!      for ops.
 //!
-//! What it does not show: the door's roll. The door pack has no previous
+//! What it does not show: a snapshot read under a new sandbox
+//! configuration. v1.0.0 and v1.0.1 of Agent Substrate apply the same one:
+//! their installer's `sandboxconfig` step writes the same `SandboxConfig`
+//! (`manifests/ate-install/sandboxconfig-gvisor.yaml` and
+//! `sandboxconfig-validation.yaml` are the same files at both tags), so
+//! session A shows a snapshot that survives the upgrade's rolls. Nor does it
+//! show the door's roll. The door pack has no previous
 //! release, so the door is installed at this release's Envoy before the
 //! upgrade, and Agent Substrate's move does not roll it: a request cut by
 //! a roll of the door is not shown here. Nor does Tenir resume a session of
@@ -815,7 +821,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     )
     .await?;
     trace.say(format!(
-        "A: caller-a's note kept in session upg-a, actor {}; it read SUSPENDED after {:.0} s, a snapshot written under Agent Substrate {older}'s sandbox configuration",
+        "A: caller-a's note kept in session upg-a, actor {}; it read SUSPENDED after {:.0} s, a snapshot written before the upgrade",
         session_a.name,
         waited.as_secs_f64()
     ));
@@ -1075,7 +1081,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
                 session_a.name
             );
             trace.say(format!(
-                "A: still SUSPENDED as actor {} after the upgrade, it read its note in {took:.1} s: a snapshot written under Agent Substrate {older}'s sandbox configuration, resumed under {newer}'s",
+                "A: still SUSPENDED as actor {} after the upgrade, it read its note in {took:.1} s: a snapshot written at Agent Substrate {older}, resumed at {newer} on the new workers; both releases apply the same sandbox configuration, so this shows a snapshot that survives the upgrade's rolls, not one read under a new configuration",
                 session_a.name
             ));
             Ok(())
