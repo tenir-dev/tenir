@@ -2564,6 +2564,10 @@ async fn after_ax_s_pause_failed_leave_takes_the_whole_upgrade_back() {
     let (opened, _) = ticks_until(&keeper, |s| matches!(s, Status::Idle { .. })).await;
     assert_eq!(opened.len(), 1, "{opened:#?}");
     assert!(opened[0].ends_with("left at the pause step"), "{opened:#?}");
+    // Nothing else was merged under the cluster's tree since the upgrade
+    // began, so the pull request names nothing else it takes back.
+    let said = opened_body(&dir, "left at the pause step");
+    assert!(!said.contains("It also takes back"), "{said}");
     let record = head_of(&keeper).await;
     let ax = record.platforms[&lab].component("ax").unwrap();
     assert_eq!(ax.version, OLD_AX);

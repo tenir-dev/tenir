@@ -4222,6 +4222,9 @@ where
         };
         let extra = match (&change, paused) {
             (Some((change, _)), true) => self.paused_words(record, change).await,
+            // A try ops asked for says, as its wait before it opens does,
+            // that nothing is paused.
+            (Some((_, None)), false) => "Nothing is paused.".to_owned(),
             _ => String::new(),
         };
         let under_way = change.is_some();
@@ -7024,7 +7027,7 @@ const DRIVERS_UPGRADE_PAUSE_LIFTS: &str = "The pause step's undo lifts the pause
 
 /// What ops read of a wait for the drivers before a try that they asked
 /// for with `retry`, of a step that pauses for a roll or rolls.
-const DRIVERS_RETRIED: &str = "Ops answered retry, so the step's try waits until every team's driver has led for a minute, whatever time passes: nothing of it opens or merges before, and nothing else of the platform moves. An agent cannot be taken off yet, so the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace: the keeper then goes on by itself.";
+const DRIVERS_RETRIED: &str = "Ops answered retry, so the step's try waits until every team's driver has led for a minute, whatever time passes: until then its pull request does not open, or does not merge if it is open, and nothing else of the platform moves. An agent cannot be taken off yet, so the way on is to mend the driver, its pods and the Lease tenir-session-driver in the team's runs namespace: the keeper then goes on by itself.";
 
 /// What ops read of `retry` in a decision about a step that pauses for a
 /// roll or rolls: its try waits for the drivers (`DRIVERS_RETRIED`).

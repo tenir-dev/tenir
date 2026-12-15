@@ -4351,7 +4351,7 @@ async fn a_retry_of_agent_substrate_s_pause_waits_for_the_drivers_like_the_first
     let waits = |why: &str| {
         for words in [
             "The try of the pause step of agent-substrate that ops asked for waits: the session driver of growth does not lead",
-            "Ops answered retry, so the step's try waits until every team's driver has led for a minute, whatever time passes: nothing of it opens or merges before, and nothing else of the platform moves.",
+            "Ops answered retry, so the step's try waits until every team's driver has led for a minute, whatever time passes: until then its pull request does not open, or does not merge if it is open, and nothing else of the platform moves.",
             "Nothing is paused.",
         ] {
             assert!(why.contains(words), "{words:?} in {why}");
@@ -4393,10 +4393,15 @@ async fn a_retry_of_agent_substrate_s_pause_waits_for_the_drivers_like_the_first
     checks.driver_down("growth", DOWN);
     for _ in 0..3 {
         match keeper.tick().await {
-            Status::AwaitingDrivers { step, .. } => assert_eq!(
-                step,
-                "The try of the pause step of agent-substrate that ops asked for"
-            ),
+            Status::AwaitingDrivers { step, why, .. } => {
+                assert_eq!(
+                    step,
+                    "The try of the pause step of agent-substrate that ops asked for"
+                );
+                // Its merge held, the try says what its wait before it
+                // opened said: nothing is paused.
+                waits(&why);
+            }
             other => panic!("the try does not merge: {other:?}"),
         }
     }
@@ -4477,6 +4482,17 @@ async fn closing_the_pull_request_that_lifts_a_failed_pause_says_the_schedules_s
         }
     }
     assert!(head(&keeper).await.platforms[&lab()].paused());
+    // Reopened, it merges, and the pause is lifted while ops decide.
+    keeper.host.reopen(&undo.change).unwrap();
+    let mut merged = false;
+    for _ in 0..6 {
+        if matches!(keeper.tick().await, Status::Merged { change, .. } if change == n) {
+            merged = true;
+            break;
+        }
+    }
+    assert!(merged, "#{n} merges once it is reopened");
+    assert!(!head(&keeper).await.platforms[&lab()].paused());
 }
 
 /// The roll's pull request open when a driver is lost, and the driver not
