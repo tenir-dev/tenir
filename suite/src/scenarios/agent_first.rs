@@ -3081,9 +3081,10 @@ fn judge_tried(trial: &str, start_ms: u64) -> anyhow::Result<()> {
 /// The refusal on the declaration of `agent` says, in the keeper's words,
 /// that the image was not proposed because it did not answer on port 80:
 /// its session never came up, as a real Agent Substrate's router says when
-/// the probe gave up, or crashed, or no answer came in time.
+/// the probe gave up, the one refusal the trial is certain of for such an
+/// image.
 fn judge_refusal(refusal: &str, agent: &str) -> anyhow::Result<()> {
-    use tenir_keeper::agent_trial::{CRASHED_FIRST, NEVER_CAME_UP, NO_ANSWER};
+    use tenir_keeper::agent_trial::NEVER_CAME_UP;
     let workload = tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{agent}"))
         .map_err(|e| anyhow::anyhow!(e))?;
     for said in [
@@ -3097,10 +3098,8 @@ fn judge_refusal(refusal: &str, agent: &str) -> anyhow::Result<()> {
         );
     }
     ensure!(
-        [NEVER_CAME_UP, CRASHED_FIRST, NO_ANSWER]
-            .iter()
-            .any(|first| refusal.contains(first)),
-        "the refusal is not for an agent that does not answer on port 80: {refusal}"
+        refusal.contains(NEVER_CAME_UP),
+        "the refusal is not for an agent whose session never came up: {refusal}"
     );
     Ok(())
 }
@@ -4005,47 +4004,47 @@ mod tests {
         assert!(judge_tried(line, 3_000).is_err());
         let ran = size(DRAFT_CPU, DRAFT_MEMORY);
         let answer = |status: u16, after_ms: u64, said: &str| trial::Answer {
+            class: trial::classify(status, said, None),
             status,
             after_ms,
             sent_ms: 0,
             said: said.into(),
             door: None,
         };
+        let seen = |answers: Vec<trial::Answer>| trial::Seen {
+            answers,
+            ended: Some(204),
+            error: None,
+            cut: false,
+        };
+        let exposed = ["80/tcp".to_owned(), "8080/tcp".to_owned()];
+        // What a real Agent Substrate answered for notes-8080: refused, as a
+        // session that never came up.
+        let failed = seen(vec![
+            answer(503, 9_010, "still resuming"),
+            answer(
+                500,
+                31_200,
+                "error resuming actor growth/notes-8080--p5a17e4c05a7288ade5f6",
+            ),
+        ]);
+        let trial::Verdict::Refused(why) = trial::judge(&failed, "/healthz", &ran, &ran, &exposed)
+        else {
+            panic!("not refused: {failed:?}")
+        };
+        let workload =
+            tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{ELSEWHERE}")).unwrap();
+        judge_refusal(&trial::refusal_text(&workload, &why), ELSEWHERE).unwrap();
+        // A crash, and a start that never came, tell nothing: no refusal.
         for answers in [
             vec![answer(503, 31_000, "this session has crashed")],
             vec![
                 answer(503, 9_000, "still resuming"),
                 answer(503, 45_000, "still resuming"),
             ],
-            // What a real Agent Substrate answered for notes-8080.
-            vec![
-                answer(503, 9_010, "still resuming"),
-                answer(
-                    500,
-                    31_200,
-                    "error resuming actor growth/notes-8080--p5a17e4c05a7288ade5f6",
-                ),
-            ],
         ] {
-            let seen = trial::Seen {
-                answers,
-                ended: Some(204),
-                error: None,
-                reached_ms: None,
-                cut: false,
-            };
-            let trial::Verdict::Refused(why) = trial::judge(
-                &seen,
-                "/healthz",
-                &ran,
-                &ran,
-                &["80/tcp".into(), "8080/tcp".into()],
-            ) else {
-                panic!("not refused: {seen:?}")
-            };
-            let workload =
-                tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{ELSEWHERE}")).unwrap();
-            judge_refusal(&trial::refusal_text(&workload, &why), ELSEWHERE).unwrap();
+            let verdict = trial::judge(&seen(answers), "/healthz", &ran, &ran, &exposed);
+            assert!(matches!(verdict, trial::Verdict::Failed(_)), "{verdict:?}");
         }
     }
 

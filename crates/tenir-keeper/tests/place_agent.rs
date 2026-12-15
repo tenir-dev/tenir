@@ -3719,10 +3719,10 @@ fn started_in(ms: u64) -> tenir_keeper::agent_trial::Seen {
             sent_ms: 0,
             said: "ok".into(),
             door: None,
+            class: tenir_keeper::agent_trial::classify(200, "ok", None),
         }],
         ended: Some(204),
         error: None,
-        reached_ms: None,
         cut: false,
     }
 }
@@ -3904,6 +3904,11 @@ async fn a_declared_agent_runs_once_before_its_card_and_a_slow_one_is_refused() 
                 sent_ms: 0,
                 said: "actor growth/slow--p1 is still resuming, retry".into(),
                 door: None,
+                class: tenir_keeper::agent_trial::classify(
+                    503,
+                    "actor growth/slow--p1 is still resuming, retry",
+                    None,
+                ),
             },
             tenir_keeper::agent_trial::Answer {
                 status: 200,
@@ -3911,11 +3916,11 @@ async fn a_declared_agent_runs_once_before_its_card_and_a_slow_one_is_refused() 
                 sent_ms: 0,
                 said: "ok".into(),
                 door: None,
+                class: tenir_keeper::agent_trial::classify(200, "ok", None),
             },
         ],
         ended: Some(204),
         error: None,
-        reached_ms: None,
         cut: false,
     });
     let statuses = tick_until(&keeper, &door, 12, |k| {
@@ -3934,7 +3939,10 @@ async fn a_declared_agent_runs_once_before_its_card_and_a_slow_one_is_refused() 
         .into_iter()
         .find(|b| b.contains("does not propose"))
         .unwrap();
-    assert!(refusal.contains("took 12.0 s at"), "{refusal}");
+    assert!(
+        refusal.contains("took 12.0 s, from the first request that reached the agent"),
+        "{refusal}"
+    );
     assert!(refusal.contains("At 1500m CPU"), "{refusal}");
     assert!(refusal.contains("push the change"), "{refusal}");
     assert!(
@@ -4073,10 +4081,14 @@ async fn with_no_room_for_the_one_session_the_card_says_not_tried_and_nothing_ru
             sent_ms: 0,
             said: "no worker has room for the actor".into(),
             door: None,
+            class: tenir_keeper::agent_trial::classify(
+                503,
+                "no worker has room for the actor",
+                None,
+            ),
         }],
         ended: Some(204),
         error: None,
-        reached_ms: None,
         cut: false,
     });
     tick_until(&keeper, &door, 8, |k| {
@@ -4506,10 +4518,14 @@ async fn a_trial_run_again_waits_for_the_door_to_serve_its_draft_version_again()
             sent_ms: 0,
             said: "no worker has room for the actor".into(),
             door: None,
+            class: tenir_keeper::agent_trial::classify(
+                503,
+                "no worker has room for the actor",
+                None,
+            ),
         }],
         ended: Some(204),
         error: None,
-        reached_ms: None,
         cut: false,
     });
     tick_until(&keeper, &door, 8, |k| {

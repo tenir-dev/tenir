@@ -12,11 +12,13 @@
 //!    [`tenir_keeper::agent_trial::SESSION`], again at once while Agent
 //!    Substrate's router answers that the session is still resuming or that
 //!    no worker has room, and again after a pause while the door or the
-//!    session driver answers in the agent's stead
-//!    ([`tenir_keeper::agent_trial::whose`]: a route not served yet, a file
-//!    not read yet, "try later"), until another answer comes. It asks for
-//!    `--within` from the first request that went past the door and the
-//!    driver, and for as long again before one does;
+//!    session driver answers in the agent's stead (a route not served yet, a
+//!    file not read yet, "try later"), as
+//!    [`tenir_keeper::agent_trial::next`] says, until an answer decides. It
+//!    writes each answer with its class
+//!    ([`tenir_keeper::agent_trial::classify`]), which the keeper judges by.
+//!    It asks for `--within` from the first request that reached the agent,
+//!    and for as long again before one does;
 //! 2. `DELETE <candidate route>/_tenir/session` with the same session, so
 //!    that the trial leaves no session behind;
 //! 3. one line on its output, [`tenir_keeper::agent_trial::line`], with
@@ -38,7 +40,7 @@ use reqwest::header::{AUTHORIZATION, HeaderValue};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use tenir_keeper::agent_trial::{
-    ANSWERS_MAX, Answer, SAID_CHARS_MAX, SESSION, Seen, ask_again_after, goes_on, whose,
+    ANSWERS_MAX, Answer, Class, Next, SAID_CHARS_MAX, SESSION, Seen, classify, next, reaches,
 };
 
 /// The header that names the caller's session.
@@ -133,8 +135,6 @@ async fn trial(args: &AgentTrial) -> Seen {
     })
     .await;
     seen.answers = asked.answers;
-    seen.reached_ms = asked.reached_ms;
-    seen.error = asked.error;
     let end = client
         .delete(end)
         .header(AUTHORIZATION, token)
@@ -160,22 +160,22 @@ enum Asked {
     Failed(String),
 }
 
-/// What the requests came to: the answers, when the first request that got
-/// past the door and the session driver was sent, and what stopped them.
+/// What the requests came to: the answers, each with its class.
 #[derive(Debug, Default)]
 struct Asking {
     answers: Vec<Answer>,
-    reached_ms: Option<u64>,
-    error: Option<String>,
 }
 
 /// Asks the ready path with `ask`, given the time each request may take,
-/// until an answer comes that ends the trial
-/// ([`tenir_keeper::agent_trial::goes_on`]) or the time is up. Before a
-/// request gets past the door and the driver, they get `within` to let one
-/// through; once one has, the start gets `within` from that request, and
-/// it is counted from it whatever the door or the driver answer after:
-/// the keeper says such a start tells nothing. Never more than twice
+/// and writes each answer with its class
+/// ([`tenir_keeper::agent_trial::classify`]) until one decides
+/// ([`tenir_keeper::agent_trial::next`]) or the time is up. Before a
+/// request reaches the agent, the door, the driver and a pool with no room
+/// get `within` to let one through; once one has, the start gets `within`
+/// from it. A "no room" answer never reaches the agent. A connection
+/// terminated after a request reached the agent is asked once more, and
+/// the asking ends with that answer. A request held past its time, and the
+/// transport's error, are written as answers too. Never more than twice
 /// `within` in all, nor [`ANSWERS_MAX`] answers.
 async fn ask_until<F, Fut>(within: Duration, mut ask: F) -> Asking
 where
@@ -185,7 +185,10 @@ where
     use tokio::time::Instant;
     let mut asking = Asking::default();
     let started = Instant::now();
+    // When the request that reached the agent was sent, since the last
+    // "no room".
     let mut reached: Option<Instant> = None;
+    let mut asked_once_more = false;
     let ms =
         |at: Instant| u64::try_from(at.duration_since(started).as_millis()).unwrap_or(u64::MAX);
     while asking.answers.len() < ANSWERS_MAX {
@@ -202,39 +205,39 @@ where
         // each request may last that long and a little more.
         let asked = ask(left.min(Duration::from_secs(20))).await;
         let after_ms = ms(Instant::now());
-        match asked {
+        let (status, said, door, class) = match asked {
             Asked::Answer { status, said, door } => {
-                // Whether a request got past the door and the driver
-                // before this one.
-                let past = reached.is_some();
-                let theirs = whose(status, &said, door.as_deref(), past).is_some();
-                if !theirs && reached.is_none() {
-                    reached = Some(sent);
-                    asking.reached_ms = Some(ms(sent));
-                }
-                let more = goes_on(status, &said, door.as_deref(), past);
-                let pause = ask_again_after(status, &said, door.as_deref(), past);
-                asking.answers.push(Answer {
-                    status,
-                    after_ms,
-                    sent_ms: ms(sent),
-                    said,
-                    door,
-                });
-                if !more {
-                    break;
+                let class = classify(status, &said, door.as_deref());
+                (status, said, door, class)
+            }
+            Asked::TimedOut => (0, String::new(), None, Class::TimedOut),
+            Asked::Failed(e) => (0, e, None, Class::Transport),
+        };
+        asking.answers.push(Answer {
+            status,
+            after_ms,
+            sent_ms: ms(sent),
+            said: said.chars().take(SAID_CHARS_MAX).collect(),
+            door,
+            class,
+        });
+        if asked_once_more {
+            break;
+        }
+        match class {
+            Class::NoRoom => reached = None,
+            class if reaches(class) => {
+                reached.get_or_insert(sent);
+            }
+            _ => {}
+        }
+        match next(class, reached.is_some()) {
+            Next::Stop => break,
+            Next::Again(pause) => {
+                if class == Class::Terminated && reached.is_some() {
+                    asked_once_more = true;
                 }
                 tokio::time::sleep(pause.min(left)).await;
-            }
-            Asked::TimedOut => {
-                if reached.is_none() {
-                    reached = Some(sent);
-                    asking.reached_ms = Some(ms(sent));
-                }
-            }
-            Asked::Failed(e) => {
-                asking.error = Some(e);
-                break;
             }
         }
     }
@@ -287,10 +290,9 @@ async fn body(mut answer: reqwest::Response) -> String {
         }
     }
     bytes.truncate(BODY_BYTES_MAX);
-    String::from_utf8_lossy(&bytes)
-        .chars()
-        .take(SAID_CHARS_MAX)
-        .collect()
+    // Whole, up to the bytes read: the answer is classified from all of it,
+    // and only an excerpt goes into the line.
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// A client that trusts the CA file and nothing else, follows no redirect
@@ -429,7 +431,7 @@ mod tests {
     /// does not wait on it.
     #[test]
     fn every_answer_of_the_session_driver_s_own_is_waited_on() {
-        use tenir_keeper::agent_trial::{NotTheAgent, goes_on, whose};
+        use tenir_keeper::agent_trial::{Class, Next, classify, next};
         use tenir_record::agent::Per;
         use tenir_sessions::door::Sentence;
         use tenir_sessions::{BadRequest, Issuer, OpenError, Refusal};
@@ -601,11 +603,11 @@ mod tests {
         }
         for (status, said) in &answers {
             assert_eq!(
-                whose(*status, said, None, false),
-                Some(NotTheAgent::Driver),
+                classify(*status, said, None),
+                Class::Driver,
                 "{status} {said}"
             );
-            assert!(goes_on(*status, said, None, false), "{status} {said}");
+            assert_ne!(next(Class::Driver, false), Next::Stop);
         }
         // A session that crashed, the first time or again after a restore,
         // is the image's.
@@ -616,8 +618,7 @@ mod tests {
         ] {
             kinds.insert(sentence_kind(crashed));
             let said = crashed.sentence("growth", "");
-            assert_eq!(whose(503, &said, None, false), None, "{said}");
-            assert!(!goes_on(503, &said, None, false), "{said}");
+            assert_eq!(classify(503, &said, None), Class::Crashed, "{said}");
         }
         // Every kind has an example: 13 refusals, 3 bad requests, 4
         // failures of their own and 10 fixed sentences.
@@ -662,12 +663,13 @@ mod tests {
     const NO_SUCH_AGENT: &str = "no such agent\n";
     const NOT_READ: &str = "growth's session driver has not read this agent's file: try again later; the driver's log has the cause";
     const RESUMING: &str = "actor growth/notes--p1 is still resuming, retry";
+    const NO_ROOM: &str = "actor growth/notes--p1 unavailable: no worker has room for the actor";
+    const FAILED: &str = "error resuming actor growth/notes-8080--p5a17e4c05a7288ade5f6";
 
     fn seen_of(asking: super::Asking) -> tenir_keeper::agent_trial::Seen {
         tenir_keeper::agent_trial::Seen {
             answers: asking.answers,
-            reached_ms: asking.reached_ms,
-            error: asking.error,
+            error: None,
             ended: Some(204),
             cut: false,
         }
@@ -680,66 +682,98 @@ mod tests {
         }
     }
 
+    /// The Job against the stand-in door `steps`, judged at 1 CPU declared
+    /// as at the draft allocation, or at `declared`.
+    async fn run(
+        steps: Vec<(u64, super::Asked)>,
+        declared: &str,
+    ) -> (
+        tenir_keeper::agent_trial::Seen,
+        tenir_keeper::agent_trial::Verdict,
+    ) {
+        let asking = super::ask_until(std::time::Duration::from_secs(45), stand_in(steps)).await;
+        let seen = seen_of(asking);
+        let verdict =
+            tenir_keeper::agent_trial::judge(&seen, "/healthz", &size("1"), &size(declared), &[]);
+        (seen, verdict)
+    }
+
+    fn classes(seen: &tenir_keeper::agent_trial::Seen) -> Vec<tenir_keeper::agent_trial::Class> {
+        seen.answers.iter().map(|a| a.class).collect()
+    }
+
     /// The door's and the driver's own answers come first: the Job waits on
-    /// each, asks again after its pause, and counts the start from the
-    /// first request that got past them, through the router's wait, to the
-    /// agent's answer.
+    /// each, asks again after its pause, writes each with its class, and
+    /// the start counts from the first request that reached the agent.
     #[tokio::test(start_paused = true)]
-    async fn the_start_counts_from_the_first_request_past_the_door_and_the_driver() {
-        use tenir_keeper::agent_trial::{Verdict, judge, measured_start};
-        let within = std::time::Duration::from_secs(45);
-        let asking = super::ask_until(
-            within,
-            stand_in(vec![
+    async fn the_door_s_and_the_driver_s_answers_come_before_the_start() {
+        use tenir_keeper::agent_trial::{Class::*, Verdict, measured_start};
+        let (seen, verdict) = run(
+            vec![
                 (5, says(404, NO_SUCH_AGENT)),
                 (5, says(404, NO_SUCH_AGENT)),
                 (10, says(503, NOT_READ)),
                 (2_000, says(503, RESUMING)),
                 (1_300, says(200, "ok")),
-            ]),
+            ],
+            "1",
         )
         .await;
-        let statuses: Vec<u16> = asking.answers.iter().map(|a| a.status).collect();
-        assert_eq!(statuses, [404, 404, 503, 503, 200]);
-        // Three answers of theirs, each 3 s apart: the fourth request,
-        // sent at 9.02 s, is the first to get past them.
-        assert_eq!(asking.reached_ms, Some(9_020));
-        assert_eq!(asking.answers[3].sent_ms, 9_020);
-        let seen = seen_of(asking);
+        assert_eq!(classes(&seen), [Door, Door, Driver, Resuming, Agent]);
+        // Three answers of theirs, each 3 s apart: the fourth request, sent
+        // at 9.02 s, is the first that reached the agent.
+        assert_eq!(seen.answers[3].sent_ms, 9_020);
         assert_eq!(measured_start(&seen), Some(3_300));
-        assert_eq!(
-            judge(&seen, "/healthz", &size("1"), &size("1"), &[]),
-            Verdict::Holds { start_ms: 3_300 }
-        );
+        assert_eq!(verdict, Verdict::Holds { start_ms: 3_300 });
     }
 
-    /// An answer of the door's or the driver's after the request that
-    /// reached Agent Substrate falls inside the start: the start is still
-    /// counted from that first request, never from a later one, and the
-    /// trial says its measurement tells nothing.
+    /// No room never reaches the agent: a full pool at the first ask, then
+    /// a 4 s start, is a 4 s start, not 9 s.
     #[tokio::test(start_paused = true)]
-    async fn an_answer_of_the_door_s_inside_the_start_leaves_it_unknown() {
-        use tenir_keeper::agent_trial::{Verdict, judge, measured_start};
+    async fn no_room_before_the_start_does_not_count_in_it() {
+        use tenir_keeper::agent_trial::{Class::*, Verdict};
+        let (seen, verdict) = run(
+            vec![(5_000, says(503, NO_ROOM)), (4_000, says(200, "ok"))],
+            "1",
+        )
+        .await;
+        assert_eq!(classes(&seen), [NoRoom, Agent]);
+        assert_eq!(verdict, Verdict::Holds { start_ms: 4_000 });
+        let (seen, verdict) = run(
+            vec![
+                (5_000, says(503, NO_ROOM)),
+                (9_000, says(503, RESUMING)),
+                (1_000, says(200, "ok")),
+            ],
+            "4",
+        )
+        .await;
+        assert_eq!(classes(&seen), [NoRoom, Resuming, Agent]);
+        assert_eq!(verdict, Verdict::Holds { start_ms: 10_000 });
+    }
+
+    /// An answer of the door's, the driver's or no room after the request
+    /// that reached the agent and before its first answer: the measurement
+    /// tells nothing.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_of_the_door_s_inside_the_start_tells_nothing() {
+        use tenir_keeper::agent_trial::{Verdict, measured_start};
         let team_full = super::Asked::Answer {
             status: 503,
             said: "this team's agents hold as many requests as the door lets one team hold; try again later\n".into(),
             door: Some("team-full".into()),
         };
-        for between in [team_full, says(503, NOT_READ)] {
-            let asking = super::ask_until(
-                std::time::Duration::from_secs(45),
-                stand_in(vec![
+        for between in [team_full, says(503, NOT_READ), says(503, NO_ROOM)] {
+            let (seen, verdict) = run(
+                vec![
                     (9_000, says(503, RESUMING)),
                     (2, between),
                     (800, says(200, "ok")),
-                ]),
+                ],
+                "1",
             )
             .await;
-            assert_eq!(asking.reached_ms, Some(0));
-            let seen = seen_of(asking);
-            // 9 s, the pause of 3 s and 0.8 s: never the 0.8 s alone.
-            assert_eq!(measured_start(&seen), Some(12_802));
-            let verdict = judge(&seen, "/healthz", &size("1"), &size("1"), &[]);
+            assert_eq!(measured_start(&seen), None);
             let Verdict::Failed(why) = verdict else {
                 panic!("{verdict:?}")
             };
@@ -747,119 +781,170 @@ mod tests {
         }
     }
 
-    /// A door that never lets a request through: the Job asks for `within`
-    /// and stops; the trial did not reach the agent.
+    /// A connection terminated before any request reached the agent is
+    /// waited on; a line made only of them tells nothing, and says the
+    /// image may have exited. After the reaching request the Job asks once
+    /// more and stops: a second termination refuses; the router resuming
+    /// again, as after its own restart, tells nothing.
     #[tokio::test(start_paused = true)]
-    async fn a_door_that_never_lets_a_request_through_ends_the_asking_in_its_time() {
-        use tenir_keeper::agent_trial::{Verdict, judge};
-        let started = tokio::time::Instant::now();
-        let asking = super::ask_until(
-            std::time::Duration::from_secs(45),
-            stand_in(vec![(5, says(404, NO_SUCH_AGENT))]),
-        )
-        .await;
-        assert!(started.elapsed() <= std::time::Duration::from_secs(46));
-        assert_eq!(asking.reached_ms, None);
-        assert_eq!(asking.answers.len(), 15);
-        let verdict = judge(&seen_of(asking), "/healthz", &size("1"), &size("1"), &[]);
-        assert!(matches!(verdict, Verdict::NotReached(_)), "{verdict:?}");
-    }
-
-    /// Once a request got past the door, the start gets `within` of its
-    /// own from it, the door's wait before not counted, and never more than
-    /// twice `within` in all. A request that times out while the router
-    /// waits has got past them too.
-    #[tokio::test(start_paused = true)]
-    async fn a_start_that_never_comes_gets_its_own_time_from_the_first_request_past_the_door() {
-        use tenir_keeper::agent_trial::{NO_ANSWER, Verdict, judge};
-        let started = tokio::time::Instant::now();
-        let asking = super::ask_until(
-            std::time::Duration::from_secs(45),
-            stand_in(vec![
-                (5, says(404, NO_SUCH_AGENT)),
-                (5, says(404, NO_SUCH_AGENT)),
+    async fn a_termination_is_asked_once_more_after_the_start_and_waited_on_before() {
+        use tenir_keeper::agent_trial::{
+            CAME_UP_THEN_NOTHING, CONNECTION_TERMINATION, Class::*, Verdict,
+        };
+        // Before: waited on, then the router's wait and the 200.
+        let (seen, verdict) = run(
+            vec![
+                (40, says(503, CONNECTION_TERMINATION)),
                 (9_000, says(503, RESUMING)),
-            ]),
+                (1_000, says(200, "ok")),
+            ],
+            "4",
         )
         .await;
-        let took = started.elapsed();
-        assert_eq!(asking.reached_ms, Some(6_010));
-        assert!(took >= std::time::Duration::from_secs(51), "{took:?}");
-        assert!(took <= std::time::Duration::from_secs(90), "{took:?}");
-        let verdict = judge(&seen_of(asking), "/healthz", &size("1"), &size("1"), &[]);
-        let Verdict::Refused(why) = verdict else {
+        assert_eq!(classes(&seen), [Terminated, Resuming, Agent]);
+        assert_eq!(verdict, Verdict::Holds { start_ms: 10_000 });
+        // Only terminations, for the whole time: tells nothing.
+        let (seen, verdict) = run(vec![(40, says(503, CONNECTION_TERMINATION))], "1").await;
+        assert!(seen.answers.iter().all(|a| a.class == Terminated));
+        let Verdict::Failed(why) = verdict else {
             panic!("{verdict:?}")
         };
-        assert!(why.starts_with(NO_ANSWER), "{why}");
-        // The router holds the request past the Job's 20 s: it timed out,
-        // and the start still counts from it.
-        let asking = super::ask_until(
-            std::time::Duration::from_secs(45),
-            stand_in(vec![
-                (5, says(404, NO_SUCH_AGENT)),
-                (30_000, says(200, "ok")),
-            ]),
-        )
-        .await;
-        assert_eq!(asking.reached_ms, Some(3_005));
-        assert_eq!(asking.answers.len(), 1);
-    }
-
-    /// The router's words for a connection terminated are the session
-    /// driver's own constant, and the Job reads them by what it knows: the
-    /// door's before a request got past it, waited on; the image's after,
-    /// which ends the asking.
-    #[tokio::test(start_paused = true)]
-    async fn a_connection_terminated_after_the_door_ends_the_asking() {
-        use tenir_keeper::agent_trial::{
-            CAME_UP_THEN_NOTHING, CONNECTION_TERMINATION, Verdict, judge,
-        };
-        assert_eq!(
-            CONNECTION_TERMINATION,
-            tenir_sessions::door::envoy::CONNECTION_TERMINATION
+        assert!(
+            why.contains("may have exited right after it came up"),
+            "{why}"
         );
-        let asking = super::ask_until(
-            std::time::Duration::from_secs(45),
-            stand_in(vec![
-                (5, says(503, CONNECTION_TERMINATION)),
+        // After: asked once more, then the asking ends.
+        let (seen, verdict) = run(
+            vec![
                 (9_000, says(503, RESUMING)),
                 (40, says(503, CONNECTION_TERMINATION)),
+                (30, says(503, CONNECTION_TERMINATION)),
                 (5, says(200, "ok")),
-            ]),
+            ],
+            "1",
         )
         .await;
-        let statuses: Vec<u16> = asking.answers.iter().map(|a| a.status).collect();
-        assert_eq!(statuses, [503, 503, 503]);
-        assert_eq!(asking.reached_ms, Some(3_005));
-        let verdict = judge(&seen_of(asking), "/healthz", &size("1"), &size("1"), &[]);
+        assert_eq!(classes(&seen), [Resuming, Terminated, Terminated]);
         let Verdict::Refused(why) = verdict else {
             panic!("{verdict:?}")
         };
         assert!(why.starts_with(CAME_UP_THEN_NOTHING), "{why}");
+        let (seen, verdict) = run(
+            vec![
+                (9_000, says(503, RESUMING)),
+                (40, says(503, CONNECTION_TERMINATION)),
+                (9_000, says(503, RESUMING)),
+                (5, says(200, "ok")),
+            ],
+            "1",
+        )
+        .await;
+        assert_eq!(classes(&seen), [Resuming, Terminated, Resuming]);
+        assert!(matches!(verdict, Verdict::Failed(_)), "{verdict:?}");
     }
 
-    /// The agent's own answer ends the asking at once, whatever it is.
+    /// The router's failed resume refuses only at or past the probe's time
+    /// from the request that reached the agent; sooner, it tells nothing.
     #[tokio::test(start_paused = true)]
-    async fn the_agent_s_own_answer_ends_the_asking() {
-        let asking = super::ask_until(
-            std::time::Duration::from_secs(45),
-            stand_in(vec![
-                (40, says(500, "internal error")),
-                (5, says(200, "ok")),
-            ]),
+    async fn a_failed_resume_refuses_only_past_the_probe_s_time() {
+        use tenir_keeper::agent_trial::{NEVER_CAME_UP, Verdict};
+        let (_, verdict) = run(vec![(12_000, says(500, FAILED))], "1").await;
+        let Verdict::Failed(why) = verdict else {
+            panic!("{verdict:?}")
+        };
+        assert!(why.contains("sooner than its wakeup probe's"), "{why}");
+        let (_, verdict) = run(
+            vec![
+                (9_000, says(503, RESUMING)),
+                (9_000, says(503, RESUMING)),
+                (9_000, says(503, RESUMING)),
+                (4_100, says(500, FAILED)),
+            ],
+            "1",
         )
         .await;
-        assert_eq!(asking.answers.len(), 1);
-        assert_eq!(asking.reached_ms, Some(0));
-        let asking = super::ask_until(
-            std::time::Duration::from_secs(45),
-            stand_in(vec![(
-                5,
-                super::Asked::Failed("asking the door: refused".into()),
-            )]),
+        let Verdict::Refused(why) = verdict else {
+            panic!("{verdict:?}")
+        };
+        assert!(why.starts_with(NEVER_CAME_UP), "{why}");
+    }
+
+    /// A door that never lets a request through: the Job asks for `within`
+    /// and stops; the trial did not reach the agent.
+    #[tokio::test(start_paused = true)]
+    async fn a_door_that_never_lets_a_request_through_ends_the_asking_in_its_time() {
+        use tenir_keeper::agent_trial::Verdict;
+        let started = tokio::time::Instant::now();
+        let (seen, verdict) = run(vec![(5, says(404, NO_SUCH_AGENT))], "1").await;
+        assert!(started.elapsed() <= std::time::Duration::from_secs(46));
+        assert_eq!(seen.answers.len(), 15);
+        assert!(matches!(verdict, Verdict::NotReached(_)), "{verdict:?}");
+    }
+
+    /// Once a request reached the agent, the start gets `within` of its own
+    /// from it, and never more than twice `within` in all; a start that
+    /// never comes tells nothing. A request the router holds past the Job's
+    /// 20 s is written as held, and the start counts from it.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_that_never_comes_gets_its_own_time_and_tells_nothing() {
+        use tenir_keeper::agent_trial::{Class::*, NO_ANSWER, Verdict, measured_start};
+        let started = tokio::time::Instant::now();
+        let (_, verdict) = run(
+            vec![
+                (5, says(404, NO_SUCH_AGENT)),
+                (5, says(404, NO_SUCH_AGENT)),
+                (9_000, says(503, RESUMING)),
+            ],
+            "1",
         )
         .await;
-        assert_eq!(asking.error.as_deref(), Some("asking the door: refused"));
-        assert!(asking.answers.is_empty());
+        let took = started.elapsed();
+        assert!(took >= std::time::Duration::from_secs(51), "{took:?}");
+        assert!(took <= std::time::Duration::from_secs(90), "{took:?}");
+        let Verdict::Failed(why) = verdict else {
+            panic!("{verdict:?}")
+        };
+        assert!(why.starts_with(NO_ANSWER), "{why}");
+        let (seen, _) = run(
+            vec![(5, says(404, NO_SUCH_AGENT)), (30_000, says(200, "ok"))],
+            "4",
+        )
+        .await;
+        assert_eq!(seen.answers[1].class, TimedOut);
+        assert_eq!(seen.answers[1].sent_ms, 3_005);
+        assert_eq!(measured_start(&seen), None, "no answer of the agent's came");
+    }
+
+    /// The agent's own answer ends the asking at once, whatever it is; the
+    /// transport's error is written as an answer, and ends it too.
+    #[tokio::test(start_paused = true)]
+    async fn the_agent_s_own_answer_or_the_transport_s_error_ends_the_asking() {
+        use tenir_keeper::agent_trial::Class::*;
+        let (seen, _) = run(
+            vec![(40, says(500, "internal error")), (5, says(200, "ok"))],
+            "1",
+        )
+        .await;
+        assert_eq!(classes(&seen), [Agent]);
+        let (seen, verdict) = run(
+            vec![(5, super::Asked::Failed("asking the door: refused".into()))],
+            "1",
+        )
+        .await;
+        assert_eq!(classes(&seen), [Transport]);
+        assert!(matches!(
+            verdict,
+            tenir_keeper::agent_trial::Verdict::Failed(_)
+        ));
+    }
+
+    /// The router's words for a connection terminated are the session
+    /// driver's own constant.
+    #[test]
+    fn the_connection_termination_is_the_session_driver_s_constant() {
+        assert_eq!(
+            tenir_keeper::agent_trial::CONNECTION_TERMINATION,
+            tenir_sessions::door::envoy::CONNECTION_TERMINATION
+        );
     }
 }
