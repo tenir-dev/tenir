@@ -114,6 +114,9 @@ async fn trial(args: &AgentTrial) -> Seen {
         async move {
             match request.send().await {
                 Ok(answer) => {
+                    // The answer's time is when its headers came, whatever
+                    // its body takes.
+                    let at = tokio::time::Instant::now();
                     let status = answer.status().as_u16();
                     let door = answer
                         .headers()
@@ -124,6 +127,7 @@ async fn trial(args: &AgentTrial) -> Seen {
                         status,
                         said: body(answer).await,
                         door,
+                        at,
                     }
                 }
                 // A request that timed out is the start going on past the
@@ -153,6 +157,8 @@ enum Asked {
         status: u16,
         said: String,
         door: Option<String>,
+        /// When its headers came.
+        at: tokio::time::Instant,
     },
     /// It took longer than the time it was given.
     TimedOut,
@@ -204,14 +210,18 @@ where
         // The router itself waits 9 seconds for a resume and 5 for room:
         // each request may last that long and a little more.
         let asked = ask(left.min(Duration::from_secs(20))).await;
-        let after_ms = ms(Instant::now());
-        let (status, said, door, class) = match asked {
-            Asked::Answer { status, said, door } => {
+        let (after_ms, status, said, door, class) = match asked {
+            Asked::Answer {
+                status,
+                said,
+                door,
+                at,
+            } => {
                 let class = classify(status, &said, door.as_deref());
-                (status, said, door, class)
+                (ms(at), status, said, door, class)
             }
-            Asked::TimedOut => (0, String::new(), None, Class::TimedOut),
-            Asked::Failed(e) => (0, e, None, Class::Transport),
+            Asked::TimedOut => (ms(Instant::now()), 0, String::new(), None, Class::TimedOut),
+            Asked::Failed(e) => (ms(Instant::now()), 0, e, None, Class::Transport),
         };
         asking.answers.push(Answer {
             status,
@@ -647,7 +657,18 @@ mod tests {
                     return super::Asked::TimedOut;
                 }
                 tokio::time::sleep(took).await;
-                asked
+                // Its headers come when the step ends.
+                match asked {
+                    super::Asked::Answer {
+                        status, said, door, ..
+                    } => super::Asked::Answer {
+                        status,
+                        said,
+                        door,
+                        at: tokio::time::Instant::now(),
+                    },
+                    other => other,
+                }
             })
         }
     }
@@ -657,6 +678,7 @@ mod tests {
             status,
             said: said.into(),
             door: None,
+            at: tokio::time::Instant::now(),
         }
     }
 
@@ -762,6 +784,7 @@ mod tests {
             status: 503,
             said: "this team's agents hold as many requests as the door lets one team hold; try again later\n".into(),
             door: Some("team-full".into()),
+            at: tokio::time::Instant::now(),
         };
         for between in [team_full, says(503, NOT_READ), says(503, NO_ROOM)] {
             let (seen, verdict) = run(
@@ -936,6 +959,27 @@ mod tests {
             verdict,
             tenir_keeper::agent_trial::Verdict::Failed(_)
         ));
+    }
+
+    /// An answer's time is when its headers came: a body that trickles in
+    /// adds nothing to the start.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_is_timed_at_its_headers() {
+        let asking = super::ask_until(std::time::Duration::from_secs(45), |_| {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
+                let at = tokio::time::Instant::now();
+                tokio::time::sleep(std::time::Duration::from_millis(4_000)).await;
+                super::Asked::Answer {
+                    status: 200,
+                    said: "ok".into(),
+                    door: None,
+                    at,
+                }
+            })
+        })
+        .await;
+        assert_eq!(asking.answers[0].after_ms, 1_300);
     }
 
     /// The router's words for a connection terminated are the session

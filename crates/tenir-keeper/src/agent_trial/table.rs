@@ -62,9 +62,14 @@ use crate::draft::{shown, shown_within};
 pub enum Class {
     /// The agent's own answer to its ready path.
     Agent,
-    /// The door's own: its refusal header, its answers for a route it does
-    /// not hold, or Envoy's when it reaches no router.
+    /// The door's own, certain: its refusal header, or its own answers for a
+    /// route it does not hold.
     Door,
+    /// The door's own answers known only by Envoy's words: no router to
+    /// reach (`no healthy upstream`, a connection that failed), or the door
+    /// shedding load (`envoy overloaded`). Never the agent's; but an Envoy
+    /// elsewhere says the same, so no start is measured across it.
+    Envoy,
     /// The team's session driver's own: a refusal, a "try later", a fixed
     /// sentence.
     Driver,
@@ -112,13 +117,14 @@ pub fn classify(status: u16, said: &str, door: Option<&str>) -> Class {
     if status == 503 && text == CONNECTION_TERMINATION {
         return Class::Terminated;
     }
-    if status == 503 && ENVOY_NO_ROUTER.iter().any(|w| text.starts_with(w)) {
-        return Class::Door;
+    if status == 503 && ENVOY_DOOR.iter().any(|w| text.starts_with(w)) {
+        return Class::Envoy;
     }
     if status == 504 && text == "upstream request timeout" {
         return Class::TimedOut;
     }
-    if text.contains("has crashed") || text.contains("ACTOR_STATE_CRASHED") {
+    // The driver says a session crashed with 503, as the router does.
+    if status == 503 && (text.contains("has crashed") || text.contains("ACTOR_STATE_CRASHED")) {
         return Class::Crashed;
     }
     if status == 503 && text.contains("still resuming") {
@@ -158,7 +164,7 @@ pub fn next(class: Class, reached: bool) -> Next {
         Class::Agent | Class::ResumeFailed | Class::Crashed | Class::Transport | Class::Unknown => {
             Next::Stop
         }
-        Class::Door | Class::Driver => Next::Again(pause),
+        Class::Door | Class::Envoy | Class::Driver => Next::Again(pause),
         Class::Resuming | Class::TimedOut | Class::NoRoom => Next::Again(std::time::Duration::ZERO),
         Class::Terminated if reached => Next::Again(std::time::Duration::ZERO),
         Class::Terminated => Next::Again(pause),
@@ -180,11 +186,13 @@ pub fn reaches(class: Class) -> bool {
 /// driver's.
 pub const ASK_AGAIN_AFTER_SECONDS: u64 = 3;
 
-/// Envoy's own answers when the door reaches no router: no endpoint of the
-/// router's Service, or none that took the connection.
-const ENVOY_NO_ROUTER: [&str; 2] = [
+/// Envoy's own answers that the door makes: no endpoint of the router's
+/// Service, or none that took the connection, and its overload manager's
+/// answer while it sheds load, which no local reply of the door's marks.
+const ENVOY_DOOR: [&str; 3] = [
     "no healthy upstream",
     "upstream connect error or disconnect/reset before headers",
+    "envoy overloaded",
 ];
 
 /// Envoy's words, with 503, for a connection reset before any answer's
@@ -304,7 +312,7 @@ pub fn reading(seen: &Seen) -> Reading<'_> {
         match answer.class {
             Class::Unknown => return Reading::Unreadable(answer),
             Class::Transport => return Reading::Transport(answer),
-            Class::Door | Class::Driver => {
+            Class::Door | Class::Envoy | Class::Driver => {
                 if reaching.is_some() {
                     theirs.get_or_insert(answer);
                 }
@@ -371,7 +379,7 @@ pub fn measured_start(seen: &Seen) -> Option<u64> {
 /// Whose an answer of the door's, the driver's or "no room" is, for words.
 fn whose(answer: &Answer) -> &'static str {
     match answer.class {
-        Class::Door => "the door's own",
+        Class::Door | Class::Envoy => "the door's own",
         Class::Driver => "the team's session driver's own",
         Class::NoRoom => "Agent Substrate's that no worker had room",
         _ => "not the agent's",
@@ -452,10 +460,14 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
             said(theirs)
         )),
         Reading::NoAnswer { start_ms, last } => Verdict::Failed(format!(
-            "{} the {} its start had: the router still answered {} at its end. The trial cannot tell an agent that does not start from a router that does not answer, so it tells nothing of the image, and a later trial may run.",
+            "{} the {} its start had: {}. The trial cannot tell an agent that does not start from a router that does not answer, so it tells nothing of the image, and a later trial may run.",
             super::NO_ANSWER,
             seconds(start_ms),
-            said(last)
+            if last.class == Class::TimedOut && last.status == 0 {
+                "nothing answered its last request".to_owned()
+            } else {
+                format!("the router still answered {} at its end", said(last))
+            }
         )),
         Reading::Crashed { start_ms, answer } => Verdict::Failed(format!(
             "The agent's session was said to have crashed, {} after the first request that reached the agent: {}. The trial cannot tell a crash of the image from a fault of the worker's, so it tells nothing of the image, and a later trial may run.",
@@ -686,6 +698,10 @@ mod tests {
                 vec![a(Agent, 200, "ok", 0, 12_000)], one(), four(), Expect::Holds(12_000)),
             ("a start that holds at the draft allocation and not at a lower declared CPU",
                 vec![a(Agent, 200, "ok", 0, 6_000)], one(), half(), Expect::Refused("about 12.0 s at the 500m CPU you declared")),
+            ("the door's own 503 while it sheds load is the door's, never the agent's own answer",
+                vec![a(Envoy, 503, "envoy overloaded", 0, 3), a(Agent, 200, "ok", 3_003, 4_303)], one(), one(), Expect::Holds(1_300)),
+            ("the Job's own time out ended the asking: the words say nothing answered",
+                vec![a(Resuming, 503, RESUMING, 0, 9_000), a(TimedOut, 0, "", 9_000, 29_000)], one(), one(), Expect::TellsNothing("nothing answered its last request")),
             ("a termination after the reaching request with the door's answer before it: tells nothing",
                 vec![a(Resuming, 503, RESUMING, 0, 9_000), door_full, a(Terminated, 503, CONNECTION_TERMINATION, 12_002, 12_100), a(Terminated, 503, CONNECTION_TERMINATION, 12_100, 12_150)], one(), one(), Expect::TellsNothing("Its measurement tells nothing")),
         ];
@@ -740,12 +756,14 @@ mod tests {
     fn each_answer_is_classified_once_by_whose_it_is() {
         use Class::*;
         #[rustfmt::skip]
-        let rows: [(u16, &str, Option<&str>, Class); 18] = [
+        let rows: [(u16, &str, Option<&str>, Class); 20] = [
             (404, "no such agent\n", None, Door),
             (404, "no such version\n", None, Door),
             (503, "the door could not reach growth's session driver", Some("no-driver"), Door),
-            (503, "no healthy upstream", None, Door),
-            (503, "upstream connect error or disconnect/reset before headers. reset reason: connection failure", None, Door),
+            (503, "no healthy upstream", None, Envoy),
+            (503, "upstream connect error or disconnect/reset before headers. reset reason: connection failure", None, Envoy),
+            (503, "envoy overloaded", None, Envoy),
+            (200, "it has crashed, but here I am", None, Agent),
             (503, CONNECTION_TERMINATION, None, Terminated),
             (504, "upstream request timeout", None, TimedOut),
             (504, "gateway timeout from my backend", None, Agent),
