@@ -559,6 +559,41 @@ async fn templates_of_another_agent_and_of_one_whose_name_starts_with_this_one_a
     assert!(!is_template_of(&v("notes"), "notes-1234abcd0"));
 }
 
+/// AX names a task's template `<task>-<run id>-tmpl-<8 hex>` in the atespace
+/// a team's agents share. For no agent name that the driver's read accepts
+/// is such a template an agent's: the one name that would own it, the task's
+/// template without its hash, ends in `-tmpl`, which the read refuses.
+#[test]
+fn a_task_s_template_is_never_an_agent_s_for_a_name_the_read_accepts() {
+    let task = "echo-s91f434-20261123t160946-d0d8-tmpl-5b8411c2";
+    let reads = |name: &str| {
+        AgentFile::read_for_driver(&crate::testing::text(&agent_file(
+            name,
+            &[("v1", &["/data"])],
+            "v1",
+            10,
+        )))
+        .is_ok()
+    };
+    // The name that would own it is refused.
+    let owner = &task[..task.len() - 9];
+    assert!(is_template_of(&v(owner), task));
+    assert!(!reads(owner));
+    // Every other name cut from it, and every longer or shorter one, is
+    // read or refused, and none that is read owns it.
+    let mut accepted = 0;
+    for end in 1..task.len() {
+        let Ok(name) = Name::new(&task[..end]) else {
+            continue;
+        };
+        if reads(name.as_str()) {
+            accepted += 1;
+            assert!(!is_template_of(&name, task), "{name}");
+        }
+    }
+    assert!(accepted > 10, "{accepted}");
+}
+
 /// At most [`TEMPLATE_DELETES_A_PASS`] templates go in one pass; the next
 /// pass takes the rest.
 #[tokio::test]
@@ -1150,6 +1185,52 @@ async fn an_open_with_a_file_whose_version_is_gone_makes_nothing() {
     assert_eq!(r.fake.count("CreateActorTemplate"), 0);
     assert_eq!(r.fake.count("CreateActor"), 0);
     let a = open(&r, &now, "late").await;
+    assert_eq!(template(&r, &a), template_of(&now, "v2"));
+}
+
+/// An open whose version is still in the file served when it begins, and in
+/// the file served when its template has been made sure of, makes a session;
+/// one whose version the file served meanwhile no longer names makes none:
+/// the template may be made, as the first check let it, and the caller is
+/// told to try again. Fails when an open checks the file served only before
+/// it makes the template.
+#[tokio::test]
+async fn an_open_whose_version_goes_while_its_template_is_made_makes_no_session() {
+    let r = rig().await;
+    let before = notes();
+    let now = notes_with(|f| {
+        f.settings.new_sessions = v("v2");
+        f.settings.versions.retain(|s| s.name != v("v1"));
+        f.templates.retain(|t| t.version != v("v1"));
+    });
+    let term = r.driver.leadership().term();
+    r.driver.served([&before], Some(term));
+    // The template's create takes a while, and the file served changes
+    // under it.
+    r.fake
+        .delay("CreateActorTemplate", Duration::from_millis(400));
+    r.fake.forget_calls();
+    let c = caller("support/nightly-triage");
+    let asking = session(&c, "meanwhile");
+    let ask = asking.ask();
+    let opening = r.driver.open_session(&before, &ask);
+    let changing = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        r.driver.served([&now], Some(term));
+    };
+    let (late, ()) = tokio::join!(opening, changing);
+    assert!(
+        matches!(late, Err(OpenError::Later(Error::FileChanged { .. }))),
+        "{:?}",
+        late.map(|o| o.actor.name().to_owned())
+    );
+    assert_eq!(
+        r.fake.count("CreateActorTemplate"),
+        1,
+        "made, as the first check let it"
+    );
+    assert_eq!(r.fake.count("CreateActor"), 0);
+    let a = open(&r, &now, "meanwhile").await;
     assert_eq!(template(&r, &a), template_of(&now, "v2"));
 }
 
