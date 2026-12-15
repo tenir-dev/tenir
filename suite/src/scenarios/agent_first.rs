@@ -832,10 +832,20 @@ async fn place_notes<'c>(
     .iter()
     .map(|e| e.parse().map_err(|e| anyhow::anyhow!("{e}")))
     .collect::<anyhow::Result<_>>()?;
+    let writer = cluster.keeper_writer(Scope::tenir()).await?;
     keeper.trials = Some(Arc::new(ClusterTrials {
         reader: reader.clone(),
-        writer: cluster.keeper_writer(Scope::tenir()).await?,
+        writer: writer.clone(),
         settings: trial,
+    }));
+    // The runs lister the keeper has in the cluster (crates/tenir/src/cmd/
+    // keeper.rs): an upgrade's pause step waits on it for the runs in
+    // flight, and fails without it. A platform with agents alone has no
+    // task, so it lists nothing and the pause goes on; nothing else of
+    // agent-first's path reads it.
+    keeper.runs = Some(Arc::new(tenir_keeper::runs::ClusterRuns {
+        reader: reader.clone(),
+        writer,
     }));
     let local = dir.path().display().to_string();
     *trace.record.lock().unwrap_or_else(|p| p.into_inner()) = Some((bare.clone(), dir));
