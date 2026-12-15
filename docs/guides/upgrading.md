@@ -142,7 +142,7 @@ After a failed `pause`, `retry` opens `Move <component> <version>: the pause ste
 - **AX**: the pause is the upgrade's first step, so nothing of it stays. AX stays at its commit, and the entry ends `undone`: `leave` is the undo of the whole upgrade here, and the decision says so.
 - **Agent Substrate**: the `certificates` and `node-agent` steps have run. The certificates and the node agent stay at the new version, as their Jobs left them, and every other part, the worker pools included, stays at the old one. Those steps undo by restoring, which Tenir does not do by itself, so no answer takes them back, and the decision offers none. The entry ends `failed`. The platform's check reads Agent Substrate as it is: its check `agent-substrate/versions` fails with `platform.yaml has <old version>, and the pack pins <new version>`, as it does for any upgrade that ops left.
 
-A decision is answered once: a `leave` holds until a release pins another version.
+A decision is answered once: a `leave` holds until a release pins another version, or until the crew that owns the decision takes it back by removing `decisions/<id>.yaml` from `main` in a pull request. The gate allows that removal for an answer of `leave` only, and refuses it for Tenir, for an open decision, for any other answer and for a withdrawn decision. Once the file is gone, the keeper asks again. Where the move was undone, it plans the move again, and asks again if its step fails again. Where the change still stands at a step later than the pause, nothing is planned again: at the step's next failed check the keeper asks again from that same step, under the same decision.
 
 After a failed step later than the pause, such as AX's `prove`, `leave` does not end the upgrade in this release: the change stays at that step with every task's schedule paused, and the keeper checks the step again on every tick. It goes on with the upgrade if the step passes, and otherwise opens a pull request that the gate refuses, since the decision was already answered.
 
@@ -269,7 +269,7 @@ tenir release --cluster lab
 
 Closing the first pull request of a move without merging it declines the move. Tenir records that in the changelog and does not open the same move again.
 
-To take it back, remove the decline's file, `changelog/<cluster>/<entry>.yaml`, from `main` in a pull request, then reopen the move's pull request. `tenir status` names both under "Closed without a merge".
+To take it back, ops remove the decline's file, `changelog/<cluster>/<entry>.yaml`, from `main` in a pull request, then reopen the move's pull request. The gate allows that removal for an entry whose outcome is `declined`, by ops and under their approval, and refuses it for Tenir and for every other entry. `tenir status` names both under "Closed without a merge".
 
 ## A first build is one pull request
 

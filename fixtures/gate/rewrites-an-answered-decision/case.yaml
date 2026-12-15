@@ -1,0 +1,7 @@
+# The answer of a decision cannot be changed, and a leave is not taken back that way.
+base: lab-answered
+author: alice
+approvals: [avery]
+passes: false
+expect:
+  - { change: "decision 20261121-growth-left rewritten: answer", outcome: refused, why: "a decision can only be answered, and only once" }
