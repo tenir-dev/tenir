@@ -1319,6 +1319,24 @@ const CARD_WITHIN: Duration = Duration::from_secs(1200);
 /// pruning of the file, and two of the driver's passes for the template.
 const LEFT_WITHIN: Duration = Duration::from_secs(300);
 
+/// How long a trial's template may stay once its draft version's ConfigMap
+/// is gone: the session driver deletes it when two of its passes in a row
+/// find no ConfigMap naming the agent and no actor on it, and a pass may be
+/// under way when the ConfigMap goes, so three passes.
+const TEMPLATES_WITHIN: Duration =
+    Duration::from_secs(3 * tenir_packs::render::session_driver::PASS_SECONDS);
+
+// The wait for what a trial leaves holds the template's time after the
+// ConfigMap's going, and as long again for the ConfigMap to go.
+const _: () = assert!(LEFT_WITHIN.as_secs() >= 2 * TEMPLATES_WITHIN.as_secs());
+
+/// Whether what a trial left may still go: within [`LEFT_WITHIN`] of its
+/// entry's coming off, or within [`TEMPLATES_WITHIN`] of its ConfigMap's
+/// going, whichever is later.
+fn left_within(gone: Instant, file_gone: Option<Instant>) -> bool {
+    gone.elapsed() < LEFT_WITHIN || file_gone.is_some_and(|at| at.elapsed() < TEMPLATES_WITHIN)
+}
+
 /// What a trial must not leave, for `agent`: its Job in the team's runs
 /// namespace and its candidate session in Agent Substrate. Waits at most
 /// [`LEFT_WITHIN`] and prints how long it took.
@@ -1461,6 +1479,7 @@ where
     );
     let api = Api::default();
     let gone = Instant::now();
+    let mut file_gone: Option<Instant> = None;
     loop {
         let file = cluster.kubectl(&[
             "-n",
@@ -1483,8 +1502,11 @@ where
         if file.trim().is_empty() && templates.is_empty() {
             break;
         }
+        if file.trim().is_empty() {
+            file_gone.get_or_insert_with(Instant::now);
+        }
         ensure!(
-            gone.elapsed() < LEFT_WITHIN,
+            left_within(gone, file_gone),
             "notes-8080 left, {} s after its entry came off: its file {file:?}, its templates {templates:?}",
             gone.elapsed().as_secs()
         );
@@ -1617,15 +1639,12 @@ where
         !platform.agents.iter().any(|a| a.trial.is_some()),
         "the platform file still holds a trial's entry once the card is posted"
     );
-    // Nothing is left, the draft version's template among it. The team's
-    // session driver deletes a template once its agent's file no longer
-    // names it, but it serves no file at all for an agent whose ConfigMap
-    // is gone, so a real run found notes-twin's template left 302 s after
-    // the card. That is the session driver's to fix, not the keeper's to
-    // work around: this check stays as it is, and passes once the driver
-    // deletes the templates of an agent whose file is gone.
+    // Nothing is left, the draft version's template among it: the team's
+    // session driver deletes it once two of its passes in a row find no
+    // ConfigMap naming the agent and no actor on it ([`TEMPLATES_WITHIN`]).
     let api = Api::default();
     let gone = Instant::now();
+    let mut file_gone: Option<Instant> = None;
     loop {
         let file = cluster.kubectl(&[
             "-n",
@@ -1655,8 +1674,11 @@ where
         if file.trim().is_empty() && templates.is_empty() && actors.is_empty() {
             break;
         }
+        if file.trim().is_empty() {
+            file_gone.get_or_insert_with(Instant::now);
+        }
         ensure!(
-            gone.elapsed() < LEFT_WITHIN,
+            left_within(gone, file_gone),
             "notes-twin's trial left, {} s after its card: its file {file:?}, its templates {templates:?}, its actors {actors:?}",
             gone.elapsed().as_secs()
         );
