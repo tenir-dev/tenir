@@ -55,8 +55,12 @@ jobs:
   # NOT RUN when it is named. agent-sessions and agent-fault-worker run on
   # the platform agent-first leaves, so the job on two nodes runs the three,
   # in that order, whenever the list names any of them. The one-node job is not started when
-  # the list names nothing else. A candidate's acceptance runs on one node,
-  # as before. The workflow is green when every job it started is.
+  # the list names nothing else. agent-upgrade builds a platform of its own
+  # with an agent at the previous release of Agent Substrate, which it takes
+  # away first, so it runs in a third job, "two nodes, agent-upgrade", beside
+  # the others, whenever the list names it or names nothing. A candidate's
+  # acceptance runs on one node, as before. The workflow is green when every
+  # job it started is.
   plan:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -71,20 +75,25 @@ jobs:
           read -r -a chosen <<< "${SCENARIOS}"
           one=true
           two=false
+          upgrade=false
           if [[ -z "${CANDIDATE}" ]]; then
             if ((${#chosen[@]} == 0)); then
               two=true
+              upgrade=true
             else
               others=0
               for name in "${chosen[@]}"; do
-                if [[ "${name}" == agent-first || "${name}" == agent-sessions || "${name}" == agent-fault-worker ]]; then two=true; else others=$((others + 1)); fi
+                if [[ "${name}" == agent-first || "${name}" == agent-sessions || "${name}" == agent-fault-worker ]]; then two=true
+                elif [[ "${name}" == agent-upgrade ]]; then upgrade=true
+                else others=$((others + 1)); fi
               done
               ((others > 0)) || one=false
             fi
           fi
-          clusters="$(jq -cn --arg scenarios "${SCENARIOS}" --argjson one "${one}" --argjson two "${two}" '
+          clusters="$(jq -cn --arg scenarios "${SCENARIOS}" --argjson one "${one}" --argjson two "${two}" --argjson upgrade "${upgrade}" '
             [ (if $one then {name: "one node", nodes: 1, scenarios: $scenarios} else empty end),
-              (if $two then {name: "two nodes, agent-first", nodes: 2, scenarios: "agent-first agent-sessions agent-fault-worker"} else empty end) ]')"
+              (if $two then {name: "two nodes, agent-first", nodes: 2, scenarios: "agent-first agent-sessions agent-fault-worker"} else empty end),
+              (if $upgrade then {name: "two nodes, agent-upgrade", nodes: 2, scenarios: "agent-upgrade"} else empty end) ]')"
           echo "clusters=${clusters}" >> "${GITHUB_OUTPUT}"
           echo "the clusters: ${clusters}"
 
@@ -151,8 +160,8 @@ jobs:
           code=0
           suite/run.sh "${chosen[@]}" 2>&1 | tee "${RUNNER_TEMP}/suite.log" || code=$?
           if [[ "${code}" == 3 && "${TENIR_SUITE_NODES}" == 1 ]] \
-            && ! grep '^NOT RUN ' "${RUNNER_TEMP}/suite.log" | grep -qvE '^NOT RUN agent-(first|sessions|fault-worker): it needs a cluster of 2 nodes'; then
-            echo "::notice title=agent-first::not run on one node; the job on two nodes runs agent-first, agent-sessions and agent-fault-worker"
+            && ! grep '^NOT RUN ' "${RUNNER_TEMP}/suite.log" | grep -qvE '^NOT RUN agent-(first|sessions|fault-worker|upgrade): it needs a cluster of 2 nodes'; then
+            echo "::notice title=agent-first::not run on one node; the jobs on two nodes run agent-first, agent-sessions, agent-fault-worker and agent-upgrade"
             exit 0
           fi
           exit "${code}"
@@ -184,6 +193,28 @@ jobs:
         with:
           name: agent-first
           path: suite/.tmp/agent-first
+          retention-days: 30
+          if-no-files-found: error
+      # agent-upgrade keeps what it saw under suite/.tmp/agent-upgrade, as
+      # agent-first does, with every try of its sessions B and C during the
+      # upgrade: masked and checked the same way, and kept as the artifact
+      # agent-upgrade only when nothing is left.
+      - name: The traces of agent-upgrade, checked for secrets
+        id: agent-upgrade-traces
+        if: always() && inputs.candidate == '' && matrix.nodes == 2 && hashFiles('suite/.tmp/agent-upgrade/summary.txt') != ''
+        run: |
+          target="$(cargo metadata --format-version 1 --no-deps --quiet | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)"
+          "${target}/suite/tenir-suite" --mask-traces suite/.tmp/agent-upgrade
+          "${target}/suite/tenir-suite" --check-traces suite/.tmp/agent-upgrade
+          if grep -rlE 'PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}' suite/.tmp/agent-upgrade; then
+            echo "::error title=agent-upgrade::a token or a key in the traces; nothing is kept"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.agent-upgrade-traces.outcome == 'success'
+        with:
+          name: agent-upgrade
+          path: suite/.tmp/agent-upgrade
           retention-days: 30
           if-no-files-found: error
       # A rehearsal that passed ends with 3: it is no acceptance, and no

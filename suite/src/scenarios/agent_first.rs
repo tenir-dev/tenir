@@ -119,6 +119,8 @@ use super::common::{self, lab};
 pub(super) mod fault_worker;
 #[path = "agent_sessions.rs"]
 pub(super) mod sessions;
+#[path = "agent_upgrade.rs"]
+pub(super) mod upgrade;
 use super::task::{image, image_from, root, run as command, tenir as command_tenir};
 use crate::cluster::Cluster;
 use crate::keeper::{drive_watched, tick_once};
@@ -146,6 +148,9 @@ const LEASE: &str = "tenir-session-driver";
 /// status for 2 min 32 s on the runner (Argo CD's wave 2 from 01:58:12 to
 /// the step's check at 02:00:44); six minutes is more than twice that.
 const ONE_STATUS: Duration = Duration::from_secs(360);
+/// Agent Substrate's router's words for a session it is still resuming,
+/// in its 503: a caller retries.
+const STILL_RESUMING: &str = "still resuming";
 /// The base of the callers' image: the one Tenir's own image starts from.
 const ALPINE: &str =
     "alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf";
@@ -483,6 +488,28 @@ impl Caller<'_> {
         body: Option<&str>,
         token: bool,
     ) -> anyhow::Result<Answer> {
+        let (rc, answer) = self.exchange(session, method, path, body, token)?;
+        ensure!(
+            rc == 0,
+            "curl from {} ended with {rc}: {}{}",
+            self.pod,
+            answer.headers,
+            answer.body
+        );
+        Ok(answer)
+    }
+
+    /// [`Caller::call_in`], with curl's exit code beside what it read,
+    /// whatever that code: a request cut before its answer reads as a code
+    /// that is not 0.
+    fn exchange(
+        &self,
+        session: &str,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        token: bool,
+    ) -> anyhow::Result<(i32, Answer)> {
         let mut script = String::from(
             "d=$(mktemp -d); set -- --silent --show-error --max-time 70 --cacert /run/door/ca.pem -o \"$d/body\" -D \"$d/head\" -w '%{http_code} %{time_total}'",
         );
@@ -517,13 +544,15 @@ impl Caller<'_> {
             .unwrap_or(rest)
             .split_once("BODY\n")
             .unwrap_or((rest, ""));
-        ensure!(rc == 0, "curl from {} ended with {rc}: {rest}", self.pod);
-        Ok(Answer {
-            status,
-            seconds,
-            headers: head.replace('\r', ""),
-            body: body.to_owned(),
-        })
+        Ok((
+            rc,
+            Answer {
+                status,
+                seconds,
+                headers: head.replace('\r', ""),
+                body: body.to_owned(),
+            },
+        ))
     }
 
     /// Whether a TCP connection from the pod reaches `address`: curl's exit
@@ -600,7 +629,7 @@ impl Calls<'_> {
                 "\n-- try {attempt}, sent {at}: status {}, {:.3} s (curl's time_total)\nanswer's headers:\n{}answer's body:\n{}\n",
                 answer.status, answer.seconds, answer.headers, answer.body
             ));
-            let resuming = answer.status == 503 && answer.body.contains("still resuming");
+            let resuming = answer.status == 503 && answer.body.contains(STILL_RESUMING);
             last = Some(answer);
             if !resuming {
                 break;
@@ -634,7 +663,39 @@ impl Calls<'_> {
     }
 }
 
-async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
+/// What the build of the platform and notes' placement leave for the steps
+/// after them.
+struct Placed<'c> {
+    keeper: common::SuiteKeeper<'static, 'c>,
+    /// The record's bare repository.
+    bare: PathBuf,
+    /// alice's clone of the record.
+    local: String,
+    /// The sample agent's image, as the suite pushed it.
+    notes: String,
+    /// The callers' image.
+    client: String,
+    /// Tenir's image, as the platform names it.
+    tenir: String,
+    /// The image Tenir staged into the charter's registry for notes.
+    staged: String,
+    /// The user the sample's image config names.
+    user: String,
+    /// When the keeper went idle after notes' placement.
+    idle: Instant,
+}
+
+/// From nothing to notes placed and taking callers, by the product's own
+/// path: the images, Tenir installed, ops' registry Secrets, alice's
+/// `tenir declare` of notes, Tenir's draft and her acceptance, then the
+/// keeper's build of the platform with the packs in effect and notes'
+/// placement, which ops approve, the door and the driver rolled out.
+/// `declared` gives what alice adds to her declaration from the fixture's.
+async fn place_notes<'c>(
+    cluster: &'c Cluster,
+    trace: &Trace,
+    declared: impl Fn(Vec<u8>) -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<Placed<'c>> {
     // The images: the sample agent, with the path that ends its process
     // and the one it answers 503 on itself, which agent-fault-worker asks
     // once each (its step 5), and the callers' client.
@@ -701,10 +762,12 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let charter_text = charter_text.replacen(&wraps, &format!("  wraps: {staging_registry}\n"), 1);
     files.insert(charter_path, Some(charter_text.into_bytes()));
     // What alice writes in her declaration besides the image and callers.
-    let declared = files
-        .remove(DECLARED)
-        .flatten()
-        .context("the fixture's declaration")?;
+    let declared = declared(
+        files
+            .remove(DECLARED)
+            .flatten()
+            .context("the fixture's declaration")?,
+    )?;
     let (record, inputs) =
         common::prepare_from(cluster, files, true, common::ArgoImages::Installed)?;
     registry_secrets(cluster)?;
@@ -824,6 +887,32 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         opened.iter().any(|t| t == "Place growth/notes on lab"),
         "the keeper opened no change that places notes: {opened:?}"
     );
+
+    Ok(Placed {
+        keeper,
+        bare,
+        local,
+        notes,
+        client,
+        tenir,
+        staged,
+        user,
+        idle,
+    })
+}
+
+async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
+    let Placed {
+        keeper,
+        bare,
+        local,
+        notes,
+        client,
+        tenir,
+        staged,
+        user,
+        idle,
+    } = place_notes(cluster, trace, Ok).await?;
 
     // The platform: Agent Substrate, the worker pool and the door, and no AX.
     let head = common::head_record(&bare)?;
