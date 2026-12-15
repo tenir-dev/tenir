@@ -16,6 +16,23 @@ pub enum Error {
     /// This replica does not hold the lease, so it does not act.
     #[error("this session driver does not hold the lease{}", held_by(.holder))]
     NotLeader { holder: Option<String> },
+    /// This replica acts, and no pass whose read of the agents' files began
+    /// in its present term has served them yet: it makes no session and
+    /// moves none until one has.
+    #[error(
+        "this session driver acts from term {term}, and has not read the agents' files in that term yet"
+    )]
+    FilesNotRead { term: u64 },
+    /// No ConfigMap names the agent in the files a pass served last: the
+    /// driver makes no session of it and moves none.
+    #[error("{agent} is not served: no ConfigMap names it now")]
+    NotServed { agent: String },
+    /// The request took a file of the agent that the driver has been
+    /// served anew since, and the new one no longer holds the version the
+    /// request would use: it makes nothing, and the next request takes the
+    /// present file.
+    #[error("{agent}'s file changed since this request read it")]
+    FileChanged { agent: String },
     /// An agent's name leaves no room for what an actor's name adds to it.
     #[error(
         "{agent:?} is too long for a session driver's names: at most {max} characters, because every session's name adds -- and a hash to it"

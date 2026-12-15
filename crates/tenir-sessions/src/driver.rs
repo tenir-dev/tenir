@@ -737,18 +737,36 @@ pub struct Driver<L> {
     refused_templates: std::sync::Mutex<BTreeMap<String, RefusedTemplate>>,
     /// [`TEMPLATE_RETRY_FIRST`], or less in a test.
     template_retry: Duration,
+    /// [`RETIRE_WAIT_SAID_AFTER`], or less in a test.
+    retire_wait_after: Duration,
     /// The sessions that cannot move to the version marked "move
     /// everyone", by session and the marked version's template: said once,
     /// and not tried again while the mark stays.
     unmovable: std::sync::Mutex<BTreeSet<(String, String)>>,
-    /// What each agent's file says, as a pass was served it last: a move
-    /// and the open of a new session are held to it.
-    files_held: std::sync::Mutex<BTreeMap<Name, HeldFile>>,
-    /// What this replica ended and deleted of each retiring agent, and
-    /// whether it said the agent retired.
-    retired: std::sync::Mutex<BTreeMap<Name, RetireCount>>,
+    /// What each agent's file says, as a pass was served it last, and the
+    /// term that pass read it in: a move and the open of a new session are
+    /// held to it.
+    files_held: std::sync::Mutex<Served>,
+    /// What this replica ended and deleted of each retiring agent in the
+    /// present term, and whether it said the agent retired.
+    retired: std::sync::Mutex<RetiredIn>,
     /// What the door's server hears about the sessions ([`SessionNews`]).
     news: tokio::sync::broadcast::Sender<SessionNews>,
+}
+
+/// The agents' files as a pass was served them last, and when that pass
+/// read them.
+#[derive(Debug, Default)]
+struct Served {
+    /// Whether a pass serves this driver its files ([`Driver::served`]).
+    /// A driver that no pass serves (the door's harness) holds a new session
+    /// and a move only to the file each is handed and to what
+    /// [`Driver::note_file`] kept.
+    by_passes: bool,
+    /// The term of the lease the read of these files began in, when this
+    /// replica acted as it began; `None` when it did not act.
+    read_in: Option<u64>,
+    files: BTreeMap<Name, HeldFile>,
 }
 
 /// What the driver keeps of an agent's file as a pass was served it last.
@@ -761,13 +779,45 @@ struct HeldFile {
     retire: bool,
 }
 
+/// What this replica ended and deleted of the retiring agents, in one term
+/// of the lease: a new term starts from nothing, since the other replica
+/// may have acted meanwhile (ended sessions, said an agent retired, or
+/// seen it come back and retire again).
+#[derive(Debug, Default)]
+struct RetiredIn {
+    term: u64,
+    agents: BTreeMap<Name, RetireCount>,
+}
+
 /// What this replica ended and deleted of a retiring agent.
 #[derive(Debug, Default)]
 struct RetireCount {
     sessions: usize,
     templates: usize,
     said: bool,
+    /// The agent's sessions that Agent Substrate was deleting as the last
+    /// pass listed them, and since when this replica's passes have seen
+    /// each so: at most the agent's sessions.
+    deleting: BTreeMap<String, tokio::time::Instant>,
+    /// When the sessions still deleting past [`RETIRE_WAIT_SAID_AFTER`]
+    /// were last said.
+    waits_said: Option<tokio::time::Instant>,
 }
+
+/// How long a retiring agent's session may stay `DELETING` in Agent
+/// Substrate before the driver says that its retire waits for it. Agent
+/// Substrate deletes an actor within seconds, a slow worker's teardown
+/// within a minute or two; a session left deleting holds `Retired` back for
+/// as long, and nothing else would say why.
+pub const RETIRE_WAIT_SAID_AFTER: Duration = Duration::from_secs(5 * 60);
+
+/// How often, at most, the driver says again that a retire waits for
+/// sessions kept deleting: the time between two passes.
+pub const RETIRE_WAIT_SAID_EVERY: Duration = Duration::from_secs(30);
+
+/// How many of the sessions a retire waits for are named in what the
+/// driver says; the rest are counted.
+const RETIRE_WAIT_NAMED: usize = 10;
 
 /// A revert this replica sent whose answer it did not get.
 #[derive(Debug, Clone)]
@@ -1032,9 +1082,10 @@ impl<L: Lease> Driver<L> {
             events: None,
             refused_templates: std::sync::Mutex::new(BTreeMap::new()),
             template_retry: TEMPLATE_RETRY_FIRST,
+            retire_wait_after: RETIRE_WAIT_SAID_AFTER,
             unmovable: std::sync::Mutex::new(BTreeSet::new()),
-            files_held: std::sync::Mutex::new(BTreeMap::new()),
-            retired: std::sync::Mutex::new(BTreeMap::new()),
+            files_held: std::sync::Mutex::new(Served::default()),
+            retired: std::sync::Mutex::new(RetiredIn::default()),
             news: tokio::sync::broadcast::channel(NEWS).0,
         }
     }
@@ -1343,6 +1394,27 @@ impl<L: Lease> Driver<L> {
         self.lock(agent).await
     }
 
+    /// Forgets `agent`'s lock when nobody holds it or waits for it: for an
+    /// agent that went, so that the locks are those of agents that exist.
+    pub fn forget_lock(&self, agent: &Name) {
+        let mut opening = self.opening.lock().unwrap_or_else(|e| e.into_inner());
+        if opening
+            .get(agent)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            opening.remove(agent);
+        }
+    }
+
+    /// Whether the driver keeps a lock for `agent`, for a test.
+    #[cfg(test)]
+    pub(crate) fn has_lock(&self, agent: &Name) -> bool {
+        self.opening
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(agent)
+    }
+
     /// How many hold or wait for `agent`'s lock now, for a test.
     #[cfg(test)]
     pub(crate) fn lock_users(&self, agent: &Name) -> usize {
@@ -1370,7 +1442,19 @@ impl<L: Lease> Driver<L> {
         &self,
         agent: &DriverFile,
     ) -> Result<Vec<TemplateOutcome>, Error> {
-        self.leadership.require()?;
+        self.ensure_templates_in(agent, self.leadership.term())
+            .await
+    }
+
+    /// [`Driver::ensure_templates`] from a file read in `term`: no template
+    /// is written once the term is another, since the other replica may
+    /// have acted on a newer file in between.
+    pub async fn ensure_templates_in(
+        &self,
+        agent: &DriverFile,
+        term: u64,
+    ) -> Result<Vec<TemplateOutcome>, Error> {
+        self.require_in(term)?;
         self.note_file(agent);
         let mut done = Vec::new();
         if agent.retire {
@@ -1380,7 +1464,7 @@ impl<L: Lease> Driver<L> {
             let (made, warnings) = match &v.template {
                 Err(errors) => (Err(Unusable::InFile(errors.clone())), Vec::new()),
                 Ok(t) => {
-                    let made = self.ensure_template(t, None).await?;
+                    let made = self.ensure_template(t, None, term).await?;
                     let settings = agent.settings.versions.iter().find(|s| s.name == v.version);
                     (
                         made,
@@ -1407,10 +1491,14 @@ impl<L: Lease> Driver<L> {
     /// A template Substrate refused is not sent again with the same content
     /// before its wait has passed ([`TEMPLATE_RETRY_FIRST`]): until then the
     /// same verdict is given with no create.
+    ///
+    /// The create is sent only in `term`, the term in which the caller read
+    /// or checked the file `t` comes from ([`Driver::require_in`]).
     async fn ensure_template(
         &self,
         t: &VersionTemplate,
         retiring: Option<&Name>,
+        term: u64,
     ) -> Result<Result<Made, Unusable>, Error> {
         let atespace = &t.template.metadata.atespace;
         if *atespace != self.atespace {
@@ -1447,7 +1535,7 @@ impl<L: Lease> Driver<L> {
                 message: r.message.clone(),
             }));
         }
-        self.leadership.require()?;
+        self.require_in(term)?;
         let created = self.control.create_template(&want).await;
         match &created {
             Err(ControlError::Invalid(message) | ControlError::FailedPrecondition(message)) => {
@@ -1515,9 +1603,10 @@ impl<L: Lease> Driver<L> {
         &self,
         agent: &'a DriverFile,
         version: &Name,
+        term: u64,
     ) -> Result<&'a VersionTemplate, Error> {
         let t = self.usable(agent, version)?;
-        self.ensure_template(t, agent.retire.then_some(&agent.agent))
+        self.ensure_template(t, agent.retire.then_some(&agent.agent), term)
             .await?
             .map_err(|why| Error::VersionUnusable {
                 agent: agent.agent.as_str().to_owned(),
@@ -1762,19 +1851,24 @@ impl<L: Lease> Driver<L> {
         agent: &DriverFile,
         admitted: &Admitted,
     ) -> Result<(ate::Actor, bool), OpenError> {
-        // The request's file may be older than the one the driver was
-        // served last: once that one retires the agent, no new session is
-        // made, so that nothing is left behind an agent said retired.
-        if agent.retire || self.retiring_now(&agent.agent) {
+        if agent.retire {
             return Err(OpenError::Retiring {
                 agent: agent.agent.as_str().to_owned(),
             });
         }
+        // The request's file may be older than the one the driver was
+        // served last, or than the present term.
+        self.may_make(&agent.agent)?;
+        self.file_still_holds(agent, &admitted.version)?;
         let term = self.leadership.term();
         let held = self.held(&agent.agent).await?;
         bounds(agent, admitted.kind, held)?;
-        let template = self.ready(agent, &admitted.version).await?;
+        let template = self.ready(agent, &admitted.version, term).await?;
         self.leadership.require()?;
+        // Once more, after the calls above: the term or the file served may
+        // have changed.
+        self.may_make(&agent.agent)?;
+        self.file_still_holds(agent, &admitted.version)?;
         let counting = Counting::start(&self.counts, term, agent.agent.as_str(), admitted.kind);
         // A request let in before this create reached another session of
         // the same name: its 503 is no proof against this one.
@@ -2650,19 +2744,18 @@ impl<L: Lease> Driver<L> {
         // that file retires, and none to a version that file no longer
         // names, so that no session is pointed at a template the agent's
         // file does not hold, or that a retire has deleted.
-        if self.retiring_now(&agent.agent) {
-            return Err(Error::Retiring {
-                agent: agent.agent.as_str().to_owned(),
-            });
-        }
+        self.may_make(&agent.agent)?;
+        let term = self.leadership.term();
         if !self.file_holds(&agent.agent, &target.name) {
             return Err(Error::UnknownVersion {
                 agent: agent.agent.as_str().to_owned(),
                 version: version.as_str().to_owned(),
             });
         }
-        let target = self.ready(agent, version).await?;
+        let target = self.ready(agent, version, term).await?;
         self.leadership.require()?;
+        // Once more, after the calls above: the term may have changed.
+        self.may_make(&agent.agent)?;
         Ok(self
             .control
             .point_actor_at(&self.atespace, actor, &target.name)
@@ -2673,6 +2766,7 @@ impl<L: Lease> Driver<L> {
     /// what a move with an older file is held to ([`Driver::file_holds`]).
     fn note_file(&self, agent: &DriverFile) {
         self.files_held()
+            .files
             .insert(agent.agent.clone(), HeldFile::of(agent));
     }
 
@@ -2680,30 +2774,131 @@ impl<L: Lease> Driver<L> {
     /// what moves and opens are held to from now on. A pass calls it where
     /// it takes the files, on every replica and before it acts, so that a
     /// replica that leads again holds no file of its earlier lead.
-    pub fn served<'a>(&self, files: impl IntoIterator<Item = &'a DriverFile>) {
-        *self.files_held() = files
+    /// `read_in` is the term of the lease the pass's read of the files
+    /// began in, when this replica acted as it began, and `None` when it did
+    /// not: from then on, a new session and a move wait for files read in
+    /// the present term.
+    pub fn served<'a>(
+        &self,
+        files: impl IntoIterator<Item = &'a DriverFile>,
+        read_in: Option<u64>,
+    ) {
+        let files = files
             .into_iter()
             .map(|f| (f.agent.clone(), HeldFile::of(f)))
             .collect();
+        *self.files_held() = Served {
+            by_passes: true,
+            read_in,
+            files,
+        };
     }
 
-    /// Whether the agent's file, as a pass was served it last, carries the
-    /// retire mark.
-    fn retiring_now(&self, agent: &Name) -> bool {
-        self.files_held().get(agent).is_some_and(|f| f.retire)
+    /// That this replica acts, and in `term`: what was read or checked in
+    /// one term is not written in a later one. Between the two the lease
+    /// lapsed, and the other replica may have acted meanwhile (read a
+    /// retire mark, deleted the agent's templates and said it retired). A
+    /// write already in flight when acting ends is given up by the client's
+    /// guard, and a term changes only after acting has ended, so a check
+    /// right before a write holds it to one term.
+    fn require_in(&self, term: u64) -> Result<(), Error> {
+        self.leadership.require()?;
+        if self.leadership.term() != term {
+            return Err(Error::NotLeader { holder: None });
+        }
+        Ok(())
+    }
+
+    /// Whether a pass whose read of the agents' files began in the present
+    /// term has served them: until one has, this replica makes no new
+    /// session and moves none ([`crate::service::Service::run`] tries such a
+    /// pass again, after [`crate::service::PASS_RETRY`] at first).
+    pub fn files_of_term(&self) -> bool {
+        self.files_held().read_in == Some(self.leadership.term())
+    }
+
+    /// Whether this replica may make a new session of `agent`, or point a
+    /// session of it at a template, by the files a pass served it last; with
+    /// the agent's lock held.
+    ///
+    /// **Only from files read in the present term.** A replica that takes
+    /// the lease may hold files it read before, as a standby or in an
+    /// earlier term: the other replica may have read a retire mark since,
+    /// ended the agent's sessions, deleted its templates and said it
+    /// retired, and then handed the lease back. A session made from the
+    /// older file would be left behind an agent said retired, and nothing
+    /// would end it once its ConfigMap is gone. So until a pass whose read
+    /// began in the present term has served the files, a new session and a
+    /// move are refused as a passing condition, as when no replica leads,
+    /// and the caller tries again. A session that exists, and needs nothing
+    /// made, is not held back: the open finds it, and a request reaches it,
+    /// as before. The pass that ends this wait runs as soon as a term
+    /// begins, and while its read fails it is tried again after
+    /// [`crate::service::PASS_RETRY`], then after twice as long each time
+    /// up to the time between passes ([`crate::service::Service::run`]):
+    /// the wait lasts until a read of the agents' ConfigMaps in the present
+    /// term succeeds, and a caller of a new session is answered 503 with
+    /// `Retry-After` meanwhile.
+    ///
+    /// **Not for an agent those files retire.**
+    ///
+    /// **Not for an agent those files do not name.** Once its ConfigMap
+    /// goes (the keeper takes a retired agent's), the next pass is served no
+    /// file of the agent; a request that took the file before the retire
+    /// mark, and reaches the agent's lock only after that pass, would make a
+    /// session that no pass ever ends, since no pass serves the agent any
+    /// more. It is refused as a passing condition: the caller's next
+    /// request finds no file of the agent, and is answered as the door
+    /// answers an agent it does not serve. This keeps nothing for an agent
+    /// that went, so a team that retires many agents costs nothing here, and
+    /// it holds too on a replica that never read the mark, when the mark
+    /// and the ConfigMap's delete both came between two of its passes.
+    fn may_make(&self, agent: &Name) -> Result<(), Error> {
+        let held = self.files_held();
+        if held.by_passes {
+            let term = self.leadership.term();
+            if held.read_in != Some(term) {
+                return Err(Error::FilesNotRead { term });
+            }
+        }
+        match held.files.get(agent) {
+            Some(f) if f.retire => Err(Error::Retiring {
+                agent: agent.as_str().to_owned(),
+            }),
+            None if held.by_passes => Err(Error::NotServed {
+                agent: agent.as_str().to_owned(),
+            }),
+            Some(_) | None => Ok(()),
+        }
+    }
+
+    /// That the file the driver was served last for `agent` still holds the
+    /// template of `version` in the request's file `agent`: an open makes
+    /// neither a template nor a session of a version the present file no
+    /// longer names, as a move does not. The caller is told to try again,
+    /// and its next request takes the present file.
+    fn file_still_holds(&self, agent: &DriverFile, version: &Name) -> Result<(), Error> {
+        let target = self.usable(agent, version)?;
+        if self.file_holds(&agent.agent, &target.name) {
+            Ok(())
+        } else {
+            Err(Error::FileChanged {
+                agent: agent.agent.as_str().to_owned(),
+            })
+        }
     }
 
     /// Whether the agent's file, as a pass was served it last, holds the
     /// template `name`: true when no pass has been served a file of it yet,
     /// or when the file holds a template entry the driver cannot name.
     fn file_holds(&self, agent: &Name, name: &str) -> bool {
-        match self.files_held().get(agent).map(|f| &f.names) {
+        match self.files_held().files.get(agent).map(|f| &f.names) {
             Some(Some(names)) => names.contains(name),
             Some(None) | None => true,
         }
     }
 
-    fn files_held(&self) -> std::sync::MutexGuard<'_, BTreeMap<Name, HeldFile>> {
+    fn files_held(&self) -> std::sync::MutexGuard<'_, Served> {
         self.files_held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -2815,9 +3010,14 @@ impl<L: Lease> Driver<L> {
             // The agent's file, as the driver was served it last, no longer
             // names the marked version, or retires the agent: no move, and
             // nothing to try again.
-            Err(Error::UnknownVersion { .. } | Error::Retiring { .. }) => {
+            // No pass of the present term has read the files yet: a later
+            // look tries again, as after a lease lost.
+            Err(e @ Error::FilesNotRead { .. }) => Err(e),
+            Err(
+                Error::UnknownVersion { .. } | Error::Retiring { .. } | Error::NotServed { .. },
+            ) => {
                 eprintln!(
-                    "tenir session-driver: session {actor} stays on {from}: the agent's file no longer names version {to}, marked to move everyone in the file this move began with, or retires the agent"
+                    "tenir session-driver: session {actor} stays on {from}: the agent's file no longer names version {to}, marked to move everyone in the file this move began with, or retires the agent, or no ConfigMap names the agent any more"
                 );
                 Ok(Move::Stays)
             }
@@ -2855,8 +3055,14 @@ impl<L: Lease> Driver<L> {
     ///   Substrate is deleting already is left to go. Once none is left, its
     ///   templates are deleted, the ones the file names too. When lists
     ///   taken under the agent's lock find nothing left, a `Retired` Event
-    ///   says so: once for each replica that leads then, so once more after
-    ///   a change of leader.
+    ///   says so: once in each term of the lease in which a replica finds
+    ///   it, so once more after a change of leader, or after this replica's
+    ///   lease lapsed and came back. A session that Agent Substrate keeps deleting
+    ///   holds that back: once this replica's passes have seen one so for
+    ///   [`RETIRE_WAIT_SAID_AFTER`], the driver says which sessions the
+    ///   retire still waits for, in its log and in one `RetireWaits` Event
+    ///   series for the agent, at most once every
+    ///   [`RETIRE_WAIT_SAID_EVERY`].
     ///
     /// It keeps nothing but what it says: a new leader, or a pass after a
     /// restart, goes on from what Agent Substrate holds.
@@ -2869,7 +3075,7 @@ impl<L: Lease> Driver<L> {
         self.leadership.require()?;
         self.note_file(agent);
         if !agent.retire {
-            self.retired().remove(&agent.agent);
+            self.retired().agents.remove(&agent.agent);
             return Ok(VersionsPass {
                 deleted: self.delete_unused(agent, actors, templates, false).await?,
                 retiring: None,
@@ -2904,10 +3110,11 @@ impl<L: Lease> Driver<L> {
             }
         }
         retiring.left = sessions.len() - retiring.ended.len();
-        self.retired()
-            .entry(agent.agent.clone())
-            .or_default()
-            .sessions += retiring.ended.len();
+        let waits = self.retire_waits(agent, &sessions, retiring.ended.len());
+        if let Some(said) = waits {
+            eprintln!("tenir session-driver: {said}");
+            self.note(agent.agent.as_str(), Reason::RetireWaits, said);
+        }
         let mut deleted = Vec::new();
         if sessions.is_empty() {
             deleted = self.delete_unused(agent, actors, templates, true).await?;
@@ -2919,12 +3126,12 @@ impl<L: Lease> Driver<L> {
             retiring.done = self.nothing_left(agent).await?;
         }
         let mut retired = self.retired();
-        let count = retired.entry(agent.agent.clone()).or_default();
+        let count = retired.agents.entry(agent.agent.clone()).or_default();
         count.templates += deleted.len();
         if retiring.done && !count.said {
             count.said = true;
             let said = format!(
-                "agent {} is retired: no session and no template of it is left in Agent Substrate ({} session(s) and {} template(s) went by this replica's count); its ConfigMap may go",
+                "agent {} is retired: no session and no template of it is left in Agent Substrate ({} session(s) and {} template(s) went by this replica's count since it began to act this time); its ConfigMap may go",
                 agent.agent, count.sessions, count.templates
             );
             drop(retired);
@@ -2935,6 +3142,62 @@ impl<L: Lease> Driver<L> {
             deleted,
             retiring: Some(retiring),
         })
+    }
+
+    /// Counts the `ended` sessions of retiring `agent`, keeps since when
+    /// each of its `sessions` (as the pass listed them) has been seen
+    /// deleting, and says which the retire still waits for, when one has
+    /// been deleting for [`RETIRE_WAIT_SAID_AFTER`] and nothing was said
+    /// within [`RETIRE_WAIT_SAID_EVERY`].
+    fn retire_waits(
+        &self,
+        agent: &DriverFile,
+        sessions: &[&ate::Actor],
+        ended: usize,
+    ) -> Option<String> {
+        let now = tokio::time::Instant::now();
+        let deleting: BTreeSet<&str> = sessions
+            .iter()
+            .filter(|s| s.state() == ate::ActorState::Deleting)
+            .map(|s| s.name())
+            .collect();
+        let mut retired = self.retired();
+        let count = retired.agents.entry(agent.agent.clone()).or_default();
+        count.sessions += ended;
+        count
+            .deleting
+            .retain(|name, _| deleting.contains(name.as_str()));
+        for name in deleting {
+            count.deleting.entry(name.to_owned()).or_insert(now);
+        }
+        let long: Vec<&str> = count
+            .deleting
+            .iter()
+            .filter(|(_, since)| now.duration_since(**since) >= self.retire_wait_after)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if long.is_empty()
+            || count
+                .waits_said
+                .is_some_and(|t| now.duration_since(t) < RETIRE_WAIT_SAID_EVERY)
+        {
+            return None;
+        }
+        let named: Vec<&str> = long.iter().take(RETIRE_WAIT_NAMED).copied().collect();
+        let said = format!(
+            "agent {} is retiring, and is not retired yet: Agent Substrate has kept {} of its session(s) deleting for {} s or more, and the driver waits for them to go before it deletes the agent's templates: {}{}",
+            agent.agent,
+            long.len(),
+            self.retire_wait_after.as_secs(),
+            named.join(", "),
+            if long.len() > named.len() {
+                format!(" and {} more", long.len() - named.len())
+            } else {
+                String::new()
+            }
+        );
+        count.waits_said = Some(now);
+        Some(said)
     }
 
     /// Whether Agent Substrate holds no session and no template of
@@ -2950,8 +3213,18 @@ impl<L: Lease> Driver<L> {
         Ok(!templates.iter().any(|t| self.ours(agent, t)))
     }
 
-    fn retired(&self) -> std::sync::MutexGuard<'_, BTreeMap<Name, RetireCount>> {
-        self.retired.lock().unwrap_or_else(|e| e.into_inner())
+    /// What this replica ended and deleted of the retiring agents in the
+    /// present term: what was kept in an earlier term is dropped.
+    fn retired(&self) -> std::sync::MutexGuard<'_, RetiredIn> {
+        let term = self.leadership.term();
+        let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        if retired.term != term {
+            *retired = RetiredIn {
+                term,
+                agents: BTreeMap::new(),
+            };
+        }
+        retired
     }
 
     /// Whether `t` is a template of `agent` in the team's atespace.
@@ -3045,6 +3318,76 @@ impl<L: Lease> Driver<L> {
                 );
                 eprintln!("tenir session-driver: {said}");
                 self.note(agent.agent.as_str(), Reason::TemplateKept, said);
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+impl<L: Lease> Driver<L> {
+    /// Deletes the template `name` of `agent`, an agent that no ConfigMap
+    /// names any more (a trial's draft version, or an agent whose file was
+    /// taken away), in `term`, the term of the pass that found it so: under
+    /// the agent's lock, once the files a pass served last still name no
+    /// such agent, a fresh list finds no actor on it, and a read finds it
+    /// there. Whether it was deleted now.
+    ///
+    /// Nothing can be put on it meanwhile: an open of a new session and a
+    /// move of a session of `agent` take the same lock, and under it each is
+    /// refused while no file served names the agent. A session left on the
+    /// template keeps it; this ends no session.
+    ///
+    /// The agent's ConfigMap is gone, so the delete is said in the log and
+    /// in a `TemplateDeleted` Event on the driver's Lease, one series for
+    /// each template; a delete Agent Substrate refuses is a `TemplateKept`
+    /// Event there, and a later pass looks again.
+    pub async fn delete_left_template(
+        &self,
+        agent: &Name,
+        name: &str,
+        term: u64,
+    ) -> Result<bool, Error> {
+        let _held = self.lock(agent).await;
+        self.require_in(term)?;
+        if self.files_held().files.contains_key(agent) {
+            return Ok(false);
+        }
+        let actors = self.control.list_actors(&self.atespace).await?;
+        if actors.iter().any(|a| a.template() == name) {
+            return Ok(false);
+        }
+        match self.control.get_template(&self.atespace, name).await {
+            Ok(_) => {}
+            Err(ControlError::NotFound(_)) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        self.require_in(term)?;
+        let said = |reason: Reason, said: String| {
+            eprintln!("tenir session-driver: {said}");
+            if let Some(events) = &self.events {
+                events.record_of(events.lease(), reason, name, said);
+            }
+        };
+        match self.control.delete_template(&self.atespace, name).await {
+            Ok(_) => {
+                self.refused_templates().remove(name);
+                said(
+                    Reason::TemplateDeleted,
+                    format!(
+                        "deleted template {name} of agent {agent}: no ConfigMap names the agent any more, and no session is on the template"
+                    ),
+                );
+                Ok(true)
+            }
+            Err(ControlError::NotFound(_)) => Ok(false),
+            Err(ControlError::FailedPrecondition(message)) => {
+                said(
+                    Reason::TemplateKept,
+                    format!(
+                        "kept template {name} of agent {agent}, which no ConfigMap names any more: Agent Substrate refused its delete ({message}); a later pass looks again"
+                    ),
+                );
                 Ok(false)
             }
             Err(e) => Err(e.into()),
