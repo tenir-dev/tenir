@@ -2538,6 +2538,56 @@ async fn after_agent_substrate_s_pause_failed_leave_ends_the_upgrade_there() {
     assert_eq!(head_of(&keeper).await.decisions.len(), decisions);
 }
 
+/// Ops take a decision back by removing its file in a pull request, as a
+/// person does: the gate judges it, and it merges only if the gate lets it.
+async fn take_back(keeper: &Pausing, id: &str, by: &str) {
+    let change = keeper
+        .host
+        .open_change_as(
+            NewChange {
+                branch: format!("{by}/take-back-{id}"),
+                title: format!("Take back {id}"),
+                body: String::new(),
+                files: BTreeMap::from([(format!("decisions/{id}.yaml"), None)]),
+            },
+            by,
+        )
+        .unwrap();
+    keeper.host.merge(&change).await.unwrap();
+}
+
+/// Ops take `leave` back by removing the decision's file. The keeper acts as
+/// if the question had never been answered: it plans the upgrade again, the
+/// pause fails again and it asks again, and ops' `retry` lets the upgrade go
+/// on. The gate judges ops' removal.
+#[tokio::test]
+async fn a_leave_taken_back_asks_again_and_the_upgrade_goes_on() {
+    let lab = Name::new("lab").unwrap();
+    let dir = TempDir::new().unwrap();
+    let fails = PauseFails::failing();
+    let keeper = pausing_keeper(&dir, built_by_the_previous_release(), &fails);
+    ticks_until(&keeper, |s| matches!(s, Status::HeldBack { .. })).await;
+    let record = head_of(&keeper).await;
+    failed_pause_stays_open(&record, "agent-substrate");
+    let left = answer_open(&keeper.host, &record, "pause", "leave");
+    ticks_until(&keeper, |s| matches!(s, Status::Idle { .. })).await;
+    for _ in 0..3 {
+        assert!(matches!(keeper.tick().await, Status::Idle { .. }));
+    }
+    take_back(&keeper, &left, "avery").await;
+    assert!(!head_of(&keeper).await.decisions.contains_key(&tenir_record::Id::new(left.as_str()).unwrap()));
+    ticks_until(&keeper, |s| matches!(s, Status::HeldBack { .. })).await;
+    let record = head_of(&keeper).await;
+    let open: Vec<_> = record.decisions.values().filter(|d| d.is_open()).collect();
+    assert_eq!(open.len(), 1, "the keeper asks again: {:#?}", record.decisions);
+    answer_open(&keeper.host, &record, "pause", "retry");
+    fails.set(false);
+    ticks_until(&keeper, |s| matches!(s, Status::Idle { .. })).await;
+    let record = head_of(&keeper).await;
+    let substrate = record.platforms[&lab].component("agent-substrate").unwrap();
+    assert_eq!(substrate.version, NEXT, "the upgrade went on");
+}
+
 /// AX's pause is its upgrade's first step, so its revert takes back all
 /// the upgrade did: `leave` there is the undo of the whole change, and the
 /// decision says so and offers no other. The tree goes back as it was
