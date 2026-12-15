@@ -2575,11 +2575,21 @@ async fn a_leave_taken_back_asks_again_and_the_upgrade_goes_on() {
         assert!(matches!(keeper.tick().await, Status::Idle { .. }));
     }
     take_back(&keeper, &left, "avery").await;
-    assert!(!head_of(&keeper).await.decisions.contains_key(&tenir_record::Id::new(left.as_str()).unwrap()));
+    assert!(
+        !head_of(&keeper)
+            .await
+            .decisions
+            .contains_key(&tenir_record::Id::new(left.as_str()).unwrap())
+    );
     ticks_until(&keeper, |s| matches!(s, Status::HeldBack { .. })).await;
     let record = head_of(&keeper).await;
     let open: Vec<_> = record.decisions.values().filter(|d| d.is_open()).collect();
-    assert_eq!(open.len(), 1, "the keeper asks again: {:#?}", record.decisions);
+    assert_eq!(
+        open.len(),
+        1,
+        "the keeper asks again: {:#?}",
+        record.decisions
+    );
     answer_open(&keeper.host, &record, "pause", "retry");
     fails.set(false);
     ticks_until(&keeper, |s| matches!(s, Status::Idle { .. })).await;
