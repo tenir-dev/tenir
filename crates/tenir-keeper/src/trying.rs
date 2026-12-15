@@ -57,7 +57,7 @@ use tenir_record::snapshot::WorkloadDir;
 use tenir_record::values::WorkloadRef;
 use tenir_record::{Name, Snapshot};
 
-use crate::agent_trial::{self, Outcome, Size, Verdict};
+use crate::agent_trial::{self, Outcome, Size, Start, Verdict};
 use crate::branch::Branch;
 use crate::declare::{self, Declaration};
 use crate::draft::{self, AgentDraft, Found, Trialled};
@@ -402,10 +402,13 @@ where
                 seen,
             };
             return match verdict {
-                Verdict::Holds { start_ms } => card(Outcome::Passed { start_ms }, Some(run)),
-                Verdict::Failed(why) => card(Outcome::Failed(why), Some(run)),
-                Verdict::NoRoom(why) => card(Outcome::NotTried(why), Some(run)),
-                Verdict::NotReached(why) => card(Outcome::NotReached(why), Some(run)),
+                Verdict::Answered(start) => card(Outcome::Passed(start), Some(run)),
+                Verdict::TellsNothing { why, tried: true } => {
+                    card(Outcome::TellsNothing(why), Some(run))
+                }
+                Verdict::TellsNothing { why, tried: false } => {
+                    card(Outcome::NotReached(why), Some(run))
+                }
                 Verdict::Refused(why) => {
                     let why = format!(
                         "{why}\n\n{}.",
@@ -482,7 +485,7 @@ where
             AgentRun::Running => {
                 if overdue() {
                     trials.clean_agent_trial(declaration).await;
-                    return card(Outcome::Failed(overdue_words), None);
+                    return card(Outcome::TellsNothing(overdue_words), None);
                 }
                 mark_tried();
                 Ok(Step::Waits)
@@ -491,7 +494,7 @@ where
                 trials.clean_agent_trial(declaration).await;
                 let seen = match result {
                     Ok(seen) => seen,
-                    Err(why) => return card(Outcome::Failed(why), None),
+                    Err(why) => return card(Outcome::TellsNothing(why), None),
                 };
                 if let Ok(mut trying) = self.trying.lock() {
                     trying.read.push((number, seen.clone()));
@@ -515,10 +518,18 @@ where
                     seen.ended
                 );
                 match verdict {
-                    Verdict::Holds { start_ms } => card(Outcome::Passed { start_ms }, Some(run())),
-                    Verdict::Failed(why) => card(Outcome::Failed(why), None),
-                    Verdict::NoRoom(why) => card(Outcome::NotTried(why), None),
-                    Verdict::NotReached(why) => card(Outcome::NotReached(why), None),
+                    // A start measured on a clean line is carried; the rest
+                    // is not, and the next card runs the trial again.
+                    Verdict::Answered(Start::Measured(start_ms)) => {
+                        card(Outcome::Passed(Start::Measured(start_ms)), Some(run()))
+                    }
+                    Verdict::Answered(start) => card(Outcome::Passed(start), None),
+                    Verdict::TellsNothing { why, tried: true } => {
+                        card(Outcome::TellsNothing(why), None)
+                    }
+                    Verdict::TellsNothing { why, tried: false } => {
+                        card(Outcome::NotReached(why), None)
+                    }
                     Verdict::Refused(why) => {
                         self.refuse_trial(status, workload, comments, charter, &why, Some(&run()))
                             .await?;

@@ -5,53 +5,48 @@
 //!
 //! The trial's Job reads each answer it gets once, as it comes, and writes
 //! its class into its line ([`classify`]): the agent's own answer, the
-//! door's, the session driver's, the router's "still resuming" or "no
-//! worker has room", a request held past its time while the router waited,
-//! the router's failed resume, a connection terminated before any answer,
-//! a session said to have crashed, or the transport's error. The judge
-//! reads the classes and never the words again, so a cut or filtered line
-//! cannot change a class; a class this release does not read tells nothing.
+//! door's (by its header or its own bodies, or only by Envoy's words), the
+//! session driver's, the router's "still resuming" or "no worker has
+//! room", a request held past its time, the router's failed resume, a
+//! connection terminated before any answer, a session said to have
+//! crashed, or the transport's error. The judge reads the classes and never
+//! the words again, so a cut or filtered line cannot change a class; a
+//! class this release does not read tells nothing.
 //!
-//! **A trial refuses an image only on what it is certain of. Anything it
-//! cannot attribute cleanly tells nothing, writes no mark, and leaves a
-//! later trial free to run.** [`reading`] is the table every verdict
-//! comes from:
+//! **A trial refuses an image for two things only, and says everything
+//! else.** [`reading`] is the table every verdict comes from:
 //!
 //! - **The reaching request** is the first request answered by the agent
-//!   itself, the router's "still resuming", a hold past its time, the
-//!   router's failed resume or a crash. A "no room" answer never reaches
-//!   the agent, nor does an answer of the door's or the driver's: before
-//!   the reaching request they are waited on. The start counts from the
-//!   reaching request's sending.
-//! - **A clean line** has nothing of the door's, the driver's or "no room"
-//!   between the reaching request and the agent's first answer. On one that
-//!   is not, the trial tells nothing.
-//! - **The agent's own answer** on a clean line: 200 passes or is refused
-//!   for a slow start, at the declared CPU by its CPU-seconds; anything else
-//!   is refused, as the ready path's own answer.
-//! - **A failed resume** on a clean line refuses ("never came up") only at
-//!   or past the wakeup probe's time from the reaching request; sooner, the
+//!   itself, the router's "still resuming" or the router's failed resume.
+//!   Nothing else reaches the agent; "no room" never does, so a start
+//!   counts from the first request after the last one.
+//! - **Refused: the agent's own answer is not 200,** with nothing but the
+//!   router's "still resuming" between the reaching request and it.
+//! - **Refused: the session never came up,** the router's failed resume at
+//!   or past the wakeup probe's time from the reaching request, on the same
+//!   clean line, at the size declared or more; sooner, or at less, the
 //!   trial tells nothing.
-//! - **A connection terminated** before the reaching request is waited on;
-//!   a line made only of them tells nothing, and says the image may have
-//!   exited right after it came up. After the reaching request the Job asks
-//!   once more: a second termination, or a crash, refuses ("came up, then
-//!   its process answered nothing"); anything else tells nothing.
-//! - **A crash** alone tells nothing: the trial cannot tell it from a fault
-//!   of the worker's.
-//! - **No agent's answer** in the time the start had tells nothing; no
-//!   request that reached the agent says so (not tried), and a pool with no
-//!   room for the session says that.
-//! - Where the trial ran at less than the declared size, a failed resume, a
-//!   termination or a crash tells nothing of the image at that size.
+//! - **Answered, with its start:** the agent's 200, with nothing but the
+//!   router's "still resuming" between the reaching request and it, and
+//!   nothing but the door's certain answers, the driver's or "no room"
+//!   before the reaching request. The start may include the image's pull on
+//!   the worker, which the trial cannot tell apart, so a start over what a
+//!   resume may take is said on the card and refuses nothing.
+//! - **Answered, with no start:** the agent's 200 on any other line.
+//! - **Tells nothing,** with a sentence true to what was seen: a line that
+//!   reaches no decision, or reaches one across anything else (a
+//!   termination, a crash, a request held past its time, an answer of the
+//!   door's, the driver's or "no room" inside the start, the door's Envoy
+//!   words), the transport's error, a line that cannot be read; and, not
+//!   tried, a line that never reached the agent, or that found no room.
 //!
-//! Only a pass and a refusal write a mark that a later card carries.
+//! Only an answer with its start writes a mark that a later card carries.
 
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Answer, NEVER_CAME_UP, PROBE_SECONDS, RESUME_LIMIT_SECONDS, SAID_CHARS_MAX, Seen, Size,
-    Verdict, cpu_for_limit, cpu_words, expected_start, exposed_words, probe_words, seconds,
+    Answer, NEVER_CAME_UP, PROBE_SECONDS, SAID_CHARS_MAX, Seen, Size, Verdict, exposed_words,
+    probe_words, seconds,
 };
 use crate::draft::{shown, shown_within};
 
@@ -152,38 +147,33 @@ pub enum Next {
     Stop,
 }
 
-/// What the Job does after an answer of `class`, `reached` saying whether
-/// a request has reached the agent since the last "no room": the agent's,
-/// a failed resume, a crash or the transport's error stops it; the door's
-/// and the driver's are asked again after [`ASK_AGAIN_AFTER_SECONDS`], the
-/// router's waits at once; a termination before the reaching request is
-/// asked again after the pause, and after it once more at once.
-pub fn next(class: Class, reached: bool) -> Next {
+/// What the Job does after an answer of `class`: the agent's, a failed
+/// resume, a crash or the transport's error stops it; the door's, the
+/// driver's and a connection terminated are asked again after
+/// [`ASK_AGAIN_AFTER_SECONDS`]; the router's waits, and a request held past
+/// its time, are asked again at once.
+pub fn next(class: Class) -> Next {
     let pause = std::time::Duration::from_secs(ASK_AGAIN_AFTER_SECONDS);
     match class {
         Class::Agent | Class::ResumeFailed | Class::Crashed | Class::Transport | Class::Unknown => {
             Next::Stop
         }
-        Class::Door | Class::Envoy | Class::Driver => Next::Again(pause),
+        Class::Door | Class::Envoy | Class::Driver | Class::Terminated => Next::Again(pause),
         Class::Resuming | Class::TimedOut | Class::NoRoom => Next::Again(std::time::Duration::ZERO),
-        Class::Terminated if reached => Next::Again(std::time::Duration::ZERO),
-        Class::Terminated => Next::Again(pause),
     }
 }
 
-/// Whether an answer of `class` reaches the agent: the start counts from
-/// the first such request after the last "no room".
+/// Whether an answer of `class` reaches the agent: the agent's own, the
+/// router's wait for its resume, or the router's failed resume. The Job's
+/// time for the start counts from the first such request after the last
+/// "no room".
 pub fn reaches(class: Class) -> bool {
-    matches!(
-        class,
-        Class::Agent | Class::Resuming | Class::TimedOut | Class::ResumeFailed | Class::Crashed
-    )
+    matches!(class, Class::Agent | Class::Resuming | Class::ResumeFailed)
 }
 
 /// How long the Job waits before it asks again after an answer of the
-/// door's, the session driver's, or a termination before the reaching
-/// request: long enough not to press on them, short against a pass of the
-/// driver's.
+/// door's, the session driver's, or a connection terminated: long enough
+/// not to press on them, short against a pass of the driver's.
 pub const ASK_AGAIN_AFTER_SECONDS: u64 = 3;
 
 /// Envoy's own answers that the door makes: no endpoint of the router's
@@ -202,11 +192,6 @@ const ENVOY_DOOR: [&str; 3] = [
 /// equal, saw it on a real Agent Substrate). The door, an Envoy too, says
 /// the same whoever closed the connection, so one alone is not certain.
 pub const CONNECTION_TERMINATION: &str = "upstream connect error or disconnect/reset before headers. reset reason: connection termination";
-
-/// The first words of a refusal of an agent whose session came up and
-/// whose process then answered nothing.
-pub const CAME_UP_THEN_NOTHING: &str =
-    "The agent's session came up, then its process answered nothing";
 
 /// The start of Agent Substrate's router's own answer, with 500, when a
 /// session's resume failed. These are the router's words as a real Agent
@@ -255,9 +240,19 @@ const DRIVER_WORDS: [&str; 26] = [
     "_tenir/session path takes DELETE alone",
 ];
 
+/// Whether a measured start was taken, and if not, why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Start {
+    /// From the reaching request's sending to the agent's 200, on a clean
+    /// line, in milliseconds.
+    Measured(u64),
+    /// Why no start was measured.
+    NotMeasured(String),
+}
+
 /// What a trial's line shows, read by the table: the one place every
 /// verdict and every measured start comes from ([`reading`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Reading<'a> {
     /// The Job could not ask, or got no answer at all.
     NoAnswers,
@@ -265,6 +260,8 @@ pub enum Reading<'a> {
     Unreadable(&'a Answer),
     /// The transport's error ended the asking.
     Transport(&'a Answer),
+    /// A session said to have crashed.
+    Crashed(&'a Answer),
     /// No request reached the agent; every answer was a connection
     /// terminated.
     OnlyTerminations(&'a Answer),
@@ -272,29 +269,39 @@ pub enum Reading<'a> {
     NoRoom(&'a Answer),
     /// No request reached the agent; the last answer was this one.
     NotReached(&'a Answer),
-    /// Between the reaching request and the agent's first answer, or the
-    /// end, came an answer of the door's, the driver's or "no room".
+    /// After the reaching request came an answer that was not the router's
+    /// "still resuming" (`theirs`), and the agent's 200 never came.
     Inside {
         reaching: &'a Answer,
         theirs: &'a Answer,
     },
-    /// A request reached the agent, and no answer of the agent's came in
-    /// the time the start had: the last answer was this one.
+    /// A request reached the agent, nothing else came between, and no
+    /// answer of the agent's came in the time the start had.
     NoAnswer { start_ms: u64, last: &'a Answer },
-    /// The agent's own answer, on a clean line, `start_ms` after the
-    /// reaching request's sending.
-    Answered { start_ms: u64, answer: &'a Answer },
-    /// The router's failed resume, on a clean line.
+    /// The agent's own answer, not 200, on a clean line from the reaching
+    /// request.
+    OwnAnswer { start_ms: u64, answer: &'a Answer },
+    /// The router's failed resume, on a clean line from the reaching
+    /// request.
     ResumeFailed { start_ms: u64, answer: &'a Answer },
-    /// A crash, on a clean line, with no termination before it.
-    Crashed { start_ms: u64, answer: &'a Answer },
-    /// A connection terminated after the reaching request, then asked once
-    /// more: `again` is that answer, when one came.
-    Terminated {
-        start_ms: u64,
-        answer: &'a Answer,
-        again: Option<&'a Answer>,
-    },
+    /// The agent's 200, with its start or why none was measured.
+    Answered { answer: &'a Answer, start: Start },
+}
+
+/// Whose an answer that is not the agent's or the router's wait is, for
+/// words.
+fn whose(answer: &Answer) -> &'static str {
+    match answer.class {
+        Class::Door => "the door's own",
+        Class::Envoy => "the door's own, known only by Envoy's words",
+        Class::Driver => "the team's session driver's own",
+        Class::NoRoom => "Agent Substrate's that no worker had room",
+        Class::Terminated => {
+            "a connection closed before any answer, which an image that exits right after it comes up gives, and a router that restarts too"
+        }
+        Class::TimedOut => "a request held past its time",
+        _ => "not the agent's",
+    }
 }
 
 /// The table: what the line shows, from the classes alone.
@@ -303,50 +310,53 @@ pub fn reading(seen: &Seen) -> Reading<'_> {
     if seen.error.is_some() || answers.is_empty() {
         return Reading::NoAnswers;
     }
-    // The reaching request: the first that reached the agent since the last
-    // "no room". What came after it of the door's, the driver's or "no room"
-    // leaves the start unknown.
+    // What came before the reaching request that is neither the door's
+    // certain answer, the driver's, nor "no room": it may hide a start.
+    let mut before: Option<&Answer> = None;
     let mut reaching: Option<&Answer> = None;
+    // What came after it that is not the router's "still resuming".
     let mut theirs: Option<&Answer> = None;
-    for (at, answer) in answers.iter().enumerate() {
+    for answer in answers {
         match answer.class {
             Class::Unknown => return Reading::Unreadable(answer),
             Class::Transport => return Reading::Transport(answer),
-            Class::Door | Class::Envoy | Class::Driver => {
-                if reaching.is_some() {
-                    theirs.get_or_insert(answer);
-                }
-            }
-            Class::NoRoom => {
-                if reaching.is_some() {
-                    theirs.get_or_insert(answer);
-                }
-            }
-            Class::Resuming | Class::TimedOut => {
+            Class::Crashed => return Reading::Crashed(answer),
+            Class::Resuming => {
                 reaching.get_or_insert(answer);
             }
-            Class::Terminated => {
-                if let Some(reaching) = reaching {
-                    if let Some(theirs) = theirs {
-                        return Reading::Inside { reaching, theirs };
-                    }
-                    return Reading::Terminated {
-                        start_ms: answer.after_ms.saturating_sub(reaching.sent_ms),
-                        answer,
-                        again: answers.get(at + 1),
-                    };
+            Class::Door | Class::Driver | Class::NoRoom => {
+                if reaching.is_some() {
+                    theirs.get_or_insert(answer);
                 }
             }
-            Class::Agent | Class::ResumeFailed | Class::Crashed => {
+            Class::Envoy | Class::Terminated | Class::TimedOut => {
+                if reaching.is_some() {
+                    theirs.get_or_insert(answer);
+                } else {
+                    before.get_or_insert(answer);
+                }
+            }
+            Class::Agent | Class::ResumeFailed => {
                 let reaching = *reaching.get_or_insert(answer);
+                let start_ms = answer.after_ms.saturating_sub(reaching.sent_ms);
+                if answer.class == Class::Agent && answer.status == 200 {
+                    let start = match theirs.or(before) {
+                        None => Start::Measured(start_ms),
+                        Some(unclean) => Start::NotMeasured(format!(
+                            "{} the first request that reached the agent came an answer that was {}, {}, which a start counted across may misread",
+                            if theirs.is_some() { "after" } else { "before" },
+                            whose(unclean),
+                            said(unclean)
+                        )),
+                    };
+                    return Reading::Answered { answer, start };
+                }
                 if let Some(theirs) = theirs {
                     return Reading::Inside { reaching, theirs };
                 }
-                let start_ms = answer.after_ms.saturating_sub(reaching.sent_ms);
                 return match answer.class {
-                    Class::Agent => Reading::Answered { start_ms, answer },
-                    Class::ResumeFailed => Reading::ResumeFailed { start_ms, answer },
-                    _ => Reading::Crashed { start_ms, answer },
+                    Class::Agent => Reading::OwnAnswer { start_ms, answer },
+                    _ => Reading::ResumeFailed { start_ms, answer },
                 };
             }
         }
@@ -367,27 +377,22 @@ pub fn reading(seen: &Seen) -> Reading<'_> {
 }
 
 /// The start a Job's line measured, as the table reads it: from the
-/// sending of the reaching request to the agent's own first answer, on a
-/// clean line.
+/// sending of the reaching request to the agent's 200, on a clean line.
 pub fn measured_start(seen: &Seen) -> Option<u64> {
     match reading(seen) {
-        Reading::Answered { start_ms, .. } => Some(start_ms),
+        Reading::Answered {
+            start: Start::Measured(start_ms),
+            ..
+        } => Some(start_ms),
         _ => None,
-    }
-}
-
-/// Whose an answer of the door's, the driver's or "no room" is, for words.
-fn whose(answer: &Answer) -> &'static str {
-    match answer.class {
-        Class::Door | Class::Envoy => "the door's own",
-        Class::Driver => "the team's session driver's own",
-        Class::NoRoom => "Agent Substrate's that no worker had room",
-        _ => "not the agent's",
     }
 }
 
 /// What an answer said, as a card shows it.
 fn said(answer: &Answer) -> String {
+    if answer.class == Class::TimedOut && answer.status == 0 {
+        return "no answer before the Job's own time ran out".to_owned();
+    }
     let text = answer.said.trim();
     let door = answer
         .door
@@ -412,55 +417,61 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
     let raw_ready = ready;
     let ready = shown(ready);
     let smaller = ran.cpu < declared.cpu || ran.memory < declared.memory;
-    let at_your_size = |what: String| {
-        Verdict::Failed(format!(
-            "{what}, at the draft allocation of {} CPU and {}, less than the {} CPU and {} you declared: an agent that needs more than that may fail there, so the trial tells nothing of the image at your size, and a later trial may run.",
-            ran.cpu, ran.memory, declared.cpu, declared.memory
-        ))
-    };
+    let nothing = |why: String| Verdict::TellsNothing { why, tried: true };
     match reading(seen) {
-        Reading::NoAnswers => Verdict::Failed(match &seen.error {
+        Reading::NoAnswers => nothing(match &seen.error {
             Some(error) => format!(
                 "The trial's Job could not ask the door: {}.",
                 shown_within(error, SAID_CHARS_MAX)
             ),
             None => "The trial's Job got no answer from the door.".into(),
         }),
-        Reading::Unreadable(answer) => Verdict::Failed(format!(
+        Reading::Unreadable(answer) => nothing(format!(
             "The trial's line holds an answer, {}, of a kind this release does not read, so the trial tells nothing of the image, and a later trial may run.",
             said(answer)
         )),
-        Reading::Transport(answer) => Verdict::Failed(format!(
+        Reading::Transport(answer) => nothing(format!(
             "The trial's Job could not ask the door: {}. The trial tells nothing of the image, and a later trial may run.",
             said(answer)
         )),
-        Reading::OnlyTerminations(last) => Verdict::Failed(format!(
-            "Every answer, the last {} after the first request, was {}, Envoy's words for a connection closed before any answer, and no request was seen to reach the agent: the door says so when it reaches no router, and Agent Substrate's router when an agent's process exits right after it came up. The image may have exited right after it came up, but the trial cannot tell, so it tells nothing of the image, and a later trial may run.",
+        Reading::Crashed(answer) => nothing(format!(
+            "The agent's session was said to have crashed, {} after the first request: {}. The trial cannot tell a crash of the image from a fault of the worker's, so it tells nothing of the image, and a later trial may run.",
+            seconds(answer.after_ms),
+            said(answer)
+        )),
+        Reading::OnlyTerminations(last) => nothing(format!(
+            "Every answer, the last {} after the first request, was {}, Envoy's words for a connection closed before any answer, and no request was seen to reach the agent: the door says so when it reaches no router, and Agent Substrate's router when an agent's process exits right after it came up. The image may exit right after it comes up, but the trial cannot tell, so it tells nothing of the image, and a later trial may run.",
             seconds(last.after_ms),
             said(last)
         )),
-        Reading::NoRoom(last) => Verdict::NoRoom(format!(
-            "no worker of the pool had room for its one session at the draft allocation of {} CPU and {} for {}: Agent Substrate answered {}",
-            ran.cpu,
-            ran.memory,
-            seconds(last.after_ms),
-            said(last)
-        )),
-        Reading::NotReached(last) => Verdict::NotReached(format!(
-            "the trial's Job did not reach the agent: after {}, the last of its {} answers was {}, {}, and the door, the driver and a pool with no room say nothing of the image",
-            seconds(last.after_ms),
-            seen.answers.len(),
-            whose(last),
-            said(last)
-        )),
-        Reading::Inside { reaching, theirs } => Verdict::Failed(format!(
-            "Its measurement tells nothing: a request reached the agent {} after the first, and before the agent's own first answer came an answer that was {}, {}. A start counted across it could read shorter or longer than it was, so the trial tells nothing of the image, and a later trial may run.",
+        Reading::NoRoom(last) => Verdict::TellsNothing {
+            why: format!(
+                "no worker of the pool had room for its one session at the draft allocation of {} CPU and {} for {}: Agent Substrate answered {}",
+                ran.cpu,
+                ran.memory,
+                seconds(last.after_ms),
+                said(last)
+            ),
+            tried: false,
+        },
+        Reading::NotReached(last) => Verdict::TellsNothing {
+            why: format!(
+                "the trial's Job did not reach the agent: after {}, the last of its {} answers was {}, {}, and the door, the driver and a pool with no room say nothing of the image",
+                seconds(last.after_ms),
+                seen.answers.len(),
+                whose(last),
+                said(last)
+            ),
+            tried: false,
+        },
+        Reading::Inside { reaching, theirs } => nothing(format!(
+            "Its line tells nothing: a request reached the agent {} after the first, and before the agent's own answer came one that was {}, {}. The trial tells nothing of the image, and a later trial may run.",
             seconds(reaching.sent_ms),
             whose(theirs),
             said(theirs)
         )),
-        Reading::NoAnswer { start_ms, last } => Verdict::Failed(format!(
-            "{} the {} its start had: {}. The trial cannot tell an agent that does not start from a router that does not answer, so it tells nothing of the image, and a later trial may run.",
+        Reading::NoAnswer { start_ms, last } => nothing(format!(
+            "{} the {} its start had: {}. Nothing of the agent's answered, which the trial cannot tell from a router that does not answer, so it tells nothing of the image, and a later trial may run.",
             super::NO_ANSWER,
             seconds(start_ms),
             if last.class == Class::TimedOut && last.status == 0 {
@@ -469,23 +480,22 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
                 format!("the router still answered {} at its end", said(last))
             }
         )),
-        Reading::Crashed { start_ms, answer } => Verdict::Failed(format!(
-            "The agent's session was said to have crashed, {} after the first request that reached the agent: {}. The trial cannot tell a crash of the image from a fault of the worker's, so it tells nothing of the image, and a later trial may run.",
-            seconds(start_ms),
-            said(answer)
-        )),
         Reading::ResumeFailed { start_ms, answer } => {
             if start_ms < PROBE_SECONDS * 1000 {
-                Verdict::Failed(format!(
+                nothing(format!(
                     "Agent Substrate's router answered {} {} after the first request that reached the agent, its own words that the session's resume failed, sooner than its wakeup probe's {PROBE_SECONDS} seconds: something other than the image may have failed the resume, such as a worker that could not pull the staged image, so the trial tells nothing of the image, and a later trial may run.",
                     said(answer),
                     seconds(start_ms)
                 ))
             } else if smaller {
-                at_your_size(format!(
-                    "{NEVER_CAME_UP}: after {}, Agent Substrate's router answered {}",
+                nothing(format!(
+                    "{NEVER_CAME_UP}: after {}, Agent Substrate's router answered {}, at the draft allocation of {} CPU and {}, less than the {} CPU and {} you declared: an agent that needs more than that may not come up there, so the trial tells nothing of the image at your size, and a later trial may run.",
                     seconds(start_ms),
-                    said(answer)
+                    said(answer),
+                    ran.cpu,
+                    ran.memory,
+                    declared.cpu,
+                    declared.memory
                 ))
             } else {
                 Verdict::Refused(format!(
@@ -497,69 +507,12 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
                 ))
             }
         }
-        Reading::Terminated {
-            start_ms,
-            answer,
-            again,
-        } => match again {
-            Some(again) if matches!(again.class, Class::Terminated | Class::Crashed) => {
-                if smaller {
-                    at_your_size(format!(
-                        "{CAME_UP_THEN_NOTHING}: {} after the first request that reached the agent, its router answered {}",
-                        seconds(start_ms),
-                        said(answer)
-                    ))
-                } else {
-                    Verdict::Refused(format!(
-                        "{CAME_UP_THEN_NOTHING}: {} after the first request that reached the agent, its router answered {}, its words for a connection closed before any answer, and asked once more it answered {}. Agent Substrate had found the agent's ready path answering, so the session came up; then, asked {ready}, its process exited or closed the connection without answering.",
-                        seconds(start_ms),
-                        said(answer),
-                        said(again)
-                    ))
-                }
-            }
-            _ => Verdict::Failed(format!(
-                "A connection was closed before any answer, {} after the first request that reached the agent ({}), and asked once more the trial got {}: one such answer can be the router's, which a restart of it gives too, so the trial tells nothing of the image, and a later trial may run.",
-                seconds(start_ms),
-                said(answer),
-                again.map_or_else(|| "no answer".to_owned(), said)
-            )),
-        },
-        Reading::Answered { start_ms, answer } => {
-            if answer.status != 200 {
-                return Verdict::Refused(format!(
-                    "Its ready path {ready} answered {} through the door, {} after the first request that reached the agent, where 200 says the agent can take requests: Agent Substrate's wakeup probe and every caller read it the same way.",
-                    said(answer),
-                    seconds(start_ms)
-                ));
-            }
-            let expected = expected_start(start_ms, &ran.cpu, &declared.cpu);
-            if expected <= RESUME_LIMIT_SECONDS * 1000 {
-                return Verdict::Holds { start_ms };
-            }
-            let needed = cpu_for_limit(start_ms, &ran.cpu);
-            let took = if ran.cpu == declared.cpu {
-                format!(
-                    "Its cold start took {}, from the first request that reached the agent, at its CPU limit of {}",
-                    seconds(start_ms),
-                    ran.cpu
-                )
-            } else {
-                format!(
-                    "Its cold start took {}, from the first request that reached the agent, at the draft allocation's {} CPU, the size a trial runs at before anyone approves it, and the trial expects about {} at the {} CPU you declared",
-                    seconds(start_ms),
-                    ran.cpu,
-                    seconds(expected),
-                    declared.cpu
-                )
-            };
-            Verdict::Refused(format!(
-                "{took}, and an agent must answer within {RESUME_LIMIT_SECONDS} s of a cold start: Agent Substrate's router gives up on a resume at 9 s, and every resume of a session is a cold start. At {} CPU the trial expects it to start within {RESUME_LIMIT_SECONDS} s (its start's CPU-seconds, {} at {}, over {RESUME_LIMIT_SECONDS} s, rounded up to a tenth of a CPU). This is one sample, and the worker may have pulled the image for it, which a later start does not do: Tenir cannot tell the pull apart from the start yet.",
-                cpu_words(needed),
-                seconds(start_ms),
-                ran.cpu
-            ))
-        }
+        Reading::OwnAnswer { start_ms, answer } => Verdict::Refused(format!(
+            "Its ready path {ready} answered {} through the door, {} after the first request that reached the agent, where 200 says the agent can take requests: Agent Substrate's wakeup probe and every caller read it the same way.",
+            said(answer),
+            seconds(start_ms)
+        )),
+        Reading::Answered { start, .. } => Verdict::Answered(start),
     }
 }
 
@@ -589,14 +542,17 @@ mod tests {
         }
     }
 
-    /// What a row expects.
+    /// What a row expects the card to read.
     #[derive(Debug)]
     enum Expect {
-        Holds(u64),
+        /// Refused, with these words.
         Refused(&'static str),
-        TellsNothing(&'static str),
-        NoRoom,
-        NotReached,
+        /// Proposed, with this measured start.
+        Measured(u64),
+        /// Proposed, with no start, for this reason.
+        NotMeasured(&'static str),
+        /// The trial tells nothing, in these words; tried or not.
+        TellsNothing(&'static str, bool),
     }
 
     const RESUMING: &str = "actor growth/notes--p1 is still resuming, retry";
@@ -606,9 +562,9 @@ mod tests {
     const CRASHED: &str = "this session has crashed before its first save, so growth's session driver has nothing to restore it to";
 
     /// Every order of answers the trial has been found to read, and each cell
-    /// of the rule: what the table makes of it, and why.
+    /// of the rule: what the card reads now, and why. Two refusals only.
     #[test]
-    fn the_table_refuses_only_on_what_it_is_certain_of() {
+    fn the_table_refuses_for_two_things_only_and_says_the_rest() {
         use Class::*;
         let one = || size("1", "2Gi");
         let half = || size("500m", "2Gi");
@@ -624,86 +580,99 @@ mod tests {
                 9_002,
             )
         };
+        let term = |sent: u64, after: u64| a(Terminated, 503, CONNECTION_TERMINATION, sent, after);
         #[rustfmt::skip]
         let rows: Vec<(&str, Vec<Answer>, Size, Size, Expect)> = vec![
-            ("the agent's 200 at once: the start is the answer's time (the first real run's notes-twin)",
-                vec![a(Agent, 200, "ok", 0, 1_303)], one(), one(), Expect::Holds(1_303)),
-            ("the router's waits, then the 200: the start counts from the first request that reached the agent",
-                vec![a(Resuming, 503, RESUMING, 0, 9_000), a(Agent, 200, "ok", 9_000, 11_200)], one(), four(), Expect::Holds(11_200)),
-            ("the door's own 404 while it does not serve the route yet, waited on, then the 200: the start counts from the 200's own request (the second trial of the first real run)",
-                vec![a(Door, 404, "no such agent\n", 0, 31), a(Door, 404, "no such agent\n", 3_031, 3_040), a(Agent, 200, "ok", 6_040, 7_343)], one(), one(), Expect::Holds(1_303)),
-            ("the driver's \"not read yet\" before the router's wait: the start counts from the wait's request",
-                vec![a(Driver, 503, NOT_READ, 0, 10), a(Resuming, 503, RESUMING, 3_010, 12_010), a(Agent, 200, "ok", 12_010, 13_310)], one(), four(), Expect::Holds(10_300)),
-            ("no room, then the 200: no room never reaches the agent, so a 4 s start is a 4 s start, not 9 s",
-                vec![a(NoRoom, 503, NO_ROOM, 0, 5_000), a(Agent, 200, "ok", 5_000, 9_000)], half(), half(), Expect::Holds(4_000)),
-            ("no room, the router's wait, then the 200: the start counts from the wait's request",
-                vec![a(NoRoom, 503, NO_ROOM, 0, 5_000), a(Resuming, 503, RESUMING, 5_000, 14_000), a(Agent, 200, "ok", 14_000, 15_000)], one(), four(), Expect::Holds(10_000)),
-            ("the door's team-full inside the start: the measurement tells nothing",
-                vec![a(Resuming, 503, RESUMING, 0, 9_000), door_full.clone(), a(Agent, 200, "ok", 12_002, 12_800)], one(), one(), Expect::TellsNothing("Its measurement tells nothing")),
-            ("the driver's \"try later\" inside the start: the measurement tells nothing",
-                vec![a(Resuming, 503, RESUMING, 0, 9_000), a(Driver, 503, NOT_READ, 9_000, 9_010), a(Agent, 200, "ok", 12_010, 12_800)], one(), one(), Expect::TellsNothing("Its measurement tells nothing")),
-            ("no room inside the start: the measurement tells nothing",
-                vec![a(Resuming, 503, RESUMING, 0, 9_000), a(NoRoom, 503, NO_ROOM, 9_000, 14_000), a(Agent, 200, "ok", 14_000, 15_000)], one(), one(), Expect::TellsNothing("Its measurement tells nothing")),
-            ("the agent's own 404 on its ready path, on a clean line: refused",
+            // The two refusals.
+            ("the agent's own 404 on its ready path: refused",
                 vec![a(Agent, 404, "not found", 0, 1_000)], one(), one(), Expect::Refused("answered 404")),
-            ("the agent's own 500 on its ready path, after the router's wait: refused, as its own answer",
+            ("the agent's own 500 after the router's wait: refused, as its own answer",
                 vec![a(Resuming, 503, RESUMING, 0, 9_000), a(Agent, 500, "internal error", 9_000, 9_100)], one(), one(), Expect::Refused("answered 500 `internal error`")),
-            ("the agent's own answer after an answer of the door's inside the start: tells nothing",
-                vec![a(Resuming, 503, RESUMING, 0, 9_000), door_full.clone(), a(Agent, 500, "internal error", 12_002, 12_100)], one(), one(), Expect::TellsNothing("Its measurement tells nothing")),
-            ("an agent's 403 that says the driver's words is read as the driver's: never refused, never reached",
-                vec![a(Driver, 403, "the candidate route of notes is the team's scenario account's", 0, 40)], one(), one(), Expect::NotReached),
             ("the router's failed resume past the probe's time: never came up, refused (the real runs' notes-8080, 31.1 s)",
                 vec![a(Resuming, 503, RESUMING, 0, 9_010), a(Resuming, 503, RESUMING, 9_010, 18_020), a(ResumeFailed, 500, FAILED, 18_020, 31_100)], one(), one(), Expect::Refused(NEVER_CAME_UP)),
-            ("the router's failed resume sooner than the probe's time, as for an image a worker cannot pull: tells nothing",
-                vec![a(ResumeFailed, 500, FAILED, 0, 12_000)], one(), one(), Expect::TellsNothing("sooner than its wakeup probe's")),
-            ("a failed resume past the probe's time after the driver answered inside the start: tells nothing",
-                vec![a(Resuming, 503, RESUMING, 0, 9_000), a(Driver, 503, NOT_READ, 9_000, 9_010), a(ResumeFailed, 500, FAILED, 12_010, 31_000)], one(), one(), Expect::TellsNothing("Its measurement tells nothing")),
-            ("a failed resume past the probe's time at less than the declared memory: tells nothing at that size",
-                vec![a(ResumeFailed, 500, FAILED, 0, 31_000)], small(), one(), Expect::TellsNothing("tells nothing of the image at your size")),
-            ("only connections terminated, none past the door: the image may have exited, and the trial tells nothing",
-                vec![a(Terminated, 503, CONNECTION_TERMINATION, 0, 40), a(Terminated, 503, CONNECTION_TERMINATION, 3_040, 3_080)], one(), one(), Expect::TellsNothing("may have exited right after it came up")),
-            ("a termination before the reaching request, then the router's wait and the 200: the start counts from the wait",
-                vec![a(Terminated, 503, CONNECTION_TERMINATION, 0, 40), a(Resuming, 503, RESUMING, 3_040, 12_040), a(Agent, 200, "ok", 12_040, 13_040)], one(), four(), Expect::Holds(10_000)),
-            ("a termination after the reaching request, and a second when asked once more: came up, then answered nothing",
-                vec![a(Resuming, 503, RESUMING, 0, 9_010), a(Terminated, 503, CONNECTION_TERMINATION, 9_010, 9_060), a(Terminated, 503, CONNECTION_TERMINATION, 9_060, 9_090)], one(), one(), Expect::Refused(CAME_UP_THEN_NOTHING)),
-            ("a termination after the reaching request, then the word that the session crashed: refused",
-                vec![a(Resuming, 503, RESUMING, 0, 9_010), a(Terminated, 503, CONNECTION_TERMINATION, 9_010, 9_060), a(Crashed, 503, CRASHED, 9_060, 9_090)], one(), one(), Expect::Refused(CAME_UP_THEN_NOTHING)),
-            ("a termination after the reaching request, then the router resuming again, as after its own restart: tells nothing",
-                vec![a(Resuming, 503, RESUMING, 0, 9_010), a(Terminated, 503, CONNECTION_TERMINATION, 9_010, 9_060), a(Resuming, 503, RESUMING, 9_060, 18_060)], one(), one(), Expect::TellsNothing("one such answer can be the router's")),
-            ("a termination after the reaching request and nothing more: tells nothing",
-                vec![a(Resuming, 503, RESUMING, 0, 9_010), a(Terminated, 503, CONNECTION_TERMINATION, 9_010, 9_060)], one(), one(), Expect::TellsNothing("one such answer can be the router's")),
-            ("two terminations at less than the declared memory: tells nothing at that size",
-                vec![a(Resuming, 503, RESUMING, 0, 9_010), a(Terminated, 503, CONNECTION_TERMINATION, 9_010, 9_060), a(Terminated, 503, CONNECTION_TERMINATION, 9_060, 9_090)], small(), one(), Expect::TellsNothing("tells nothing of the image at your size")),
-            ("a crash alone: the trial cannot tell it from a fault of the worker's, and tells nothing",
-                vec![a(Resuming, 503, RESUMING, 0, 9_000), a(Crashed, 503, CRASHED, 9_000, 31_000)], one(), one(), Expect::TellsNothing("cannot tell a crash of the image")),
-            ("the router still resuming at the end of the time the start had: tells nothing, with that time",
-                vec![a(Door, 404, "no such agent\n", 0, 5), a(Resuming, 503, RESUMING, 3_005, 12_005), a(Resuming, 503, RESUMING, 12_005, 21_005)], one(), one(), Expect::TellsNothing("18.0 s its start had")),
-            ("no room every time: not tried, no room",
-                vec![a(NoRoom, 503, NO_ROOM, 0, 5_000), a(NoRoom, 503, NO_ROOM, 5_000, 10_000)], one(), one(), Expect::NoRoom),
-            ("the door alone, every time: the trial did not reach the agent",
-                vec![a(Door, 404, "no such agent\n", 0, 31), a(Door, 404, "no such agent\n", 3_031, 3_040)], one(), one(), Expect::NotReached),
-            ("the transport's error: tells nothing",
-                vec![a(Transport, 0, "asking the door: connection refused", 0, 3)], one(), one(), Expect::TellsNothing("could not ask the door")),
-            ("an answer of a class this release does not read: tells nothing",
-                vec![a(Unknown, 200, "ok", 0, 1_000)], one(), one(), Expect::TellsNothing("does not read")),
-            ("a line cut to nothing keeps its classes: the router's wait with no words is still the router's",
-                vec![a(Resuming, 503, "", 0, 9_000), a(Agent, 200, "", 9_000, 10_000)], one(), four(), Expect::Holds(10_000)),
-            ("the door's own 504 while the router waits, for an answerWithin under 9 s: the request reached it, and the start runs on",
-                vec![a(TimedOut, 504, "upstream request timeout", 0, 5_010), a(Agent, 200, "ok", 5_010, 7_200)], one(), one(), Expect::Holds(7_200)),
-            ("the Job's own time out on a request the router held: the start counts from it",
-                vec![a(TimedOut, 0, "", 3_000, 23_000), a(Agent, 200, "ok", 23_000, 25_000)], one(), four(), Expect::Holds(22_000)),
-            ("a slow start at the declared CPU: refused for it",
-                vec![a(Resuming, 503, RESUMING, 0, 9_010), a(Agent, 200, "ok", 9_010, 12_000)], one(), one(), Expect::Refused("Its cold start took 12.0 s")),
+            // A 200, with its start.
+            ("the agent's 200 at once (the first real run's notes-twin)",
+                vec![a(Agent, 200, "ok", 0, 1_303)], one(), one(), Expect::Measured(1_303)),
+            ("the router's wait, then the 200: from the first request that reached the agent",
+                vec![a(Resuming, 503, RESUMING, 0, 9_000), a(Agent, 200, "ok", 9_000, 11_200)], one(), four(), Expect::Measured(11_200)),
+            ("the door's own 404 while it does not serve the route yet, then the 200 (the second trial of the first real run)",
+                vec![a(Door, 404, "no such agent\n", 0, 31), a(Door, 404, "no such agent\n", 3_031, 3_040), a(Agent, 200, "ok", 6_040, 7_343)], one(), one(), Expect::Measured(1_303)),
+            ("the driver's \"not read yet\" before the router's wait",
+                vec![a(Driver, 503, NOT_READ, 0, 10), a(Resuming, 503, RESUMING, 3_010, 12_010), a(Agent, 200, "ok", 12_010, 13_310)], one(), four(), Expect::Measured(10_300)),
+            ("no room, then the 200: no room never reaches the agent, so a 4 s start is a 4 s start, not 9 s",
+                vec![a(NoRoom, 503, NO_ROOM, 0, 5_000), a(Agent, 200, "ok", 5_000, 9_000)], half(), half(), Expect::Measured(4_000)),
+            ("no room, the router's wait, then the 200",
+                vec![a(NoRoom, 503, NO_ROOM, 0, 5_000), a(Resuming, 503, RESUMING, 5_000, 14_000), a(Agent, 200, "ok", 14_000, 15_000)], one(), four(), Expect::Measured(10_000)),
+            ("a line cut to nothing keeps its classes",
+                vec![a(Resuming, 503, "", 0, 9_000), a(Agent, 200, "", 9_000, 10_000)], one(), four(), Expect::Measured(10_000)),
+            ("a slow start is measured and said, never refused: 12 s at the declared CPU",
+                vec![a(Resuming, 503, RESUMING, 0, 9_010), a(Agent, 200, "ok", 9_010, 12_000)], one(), one(), Expect::Measured(12_000)),
             ("a slow start at the draft allocation that holds at the declared CPU",
-                vec![a(Agent, 200, "ok", 0, 12_000)], one(), four(), Expect::Holds(12_000)),
-            ("a start that holds at the draft allocation and not at a lower declared CPU",
-                vec![a(Agent, 200, "ok", 0, 6_000)], one(), half(), Expect::Refused("about 12.0 s at the 500m CPU you declared")),
-            ("the door's own 503 while it sheds load is the door's, never the agent's own answer",
-                vec![a(Envoy, 503, "envoy overloaded", 0, 3), a(Agent, 200, "ok", 3_003, 4_303)], one(), one(), Expect::Holds(1_300)),
-            ("the Job's own time out ended the asking: the words say nothing answered",
-                vec![a(Resuming, 503, RESUMING, 0, 9_000), a(TimedOut, 0, "", 9_000, 29_000)], one(), one(), Expect::TellsNothing("nothing answered its last request")),
-            ("a termination after the reaching request with the door's answer before it: tells nothing",
-                vec![a(Resuming, 503, RESUMING, 0, 9_000), door_full, a(Terminated, 503, CONNECTION_TERMINATION, 12_002, 12_100), a(Terminated, 503, CONNECTION_TERMINATION, 12_100, 12_150)], one(), one(), Expect::TellsNothing("Its measurement tells nothing")),
+                vec![a(Agent, 200, "ok", 0, 12_000)], one(), four(), Expect::Measured(12_000)),
+            ("a start that holds at the draft allocation and not at a lower declared CPU: measured, said, proposed",
+                vec![a(Agent, 200, "ok", 0, 6_000)], one(), half(), Expect::Measured(6_000)),
+            ("a slow start at less memory than declared: measured, proposed",
+                vec![a(Agent, 200, "ok", 0, 12_000)], small(), one(), Expect::Measured(12_000)),
+            ("an agent's 200 that says the session crashed is the agent's 200",
+                vec![a(Agent, 200, "it has crashed, but here I am", 0, 900)], one(), one(), Expect::Measured(900)),
+            // A 200 with no start.
+            ("the door's team-full inside the start",
+                vec![a(Resuming, 503, RESUMING, 0, 9_000), door_full.clone(), a(Agent, 200, "ok", 12_002, 12_800)], one(), one(), Expect::NotMeasured("after the first request")),
+            ("the driver's \"try later\" inside the start",
+                vec![a(Resuming, 503, RESUMING, 0, 9_000), a(Driver, 503, NOT_READ, 9_000, 9_010), a(Agent, 200, "ok", 12_010, 12_800)], one(), one(), Expect::NotMeasured("after the first request")),
+            ("no room inside the start",
+                vec![a(Resuming, 503, RESUMING, 0, 9_000), a(NoRoom, 503, NO_ROOM, 9_000, 14_000), a(Agent, 200, "ok", 14_000, 15_000)], one(), one(), Expect::NotMeasured("after the first request")),
+            ("the door's overload answer before the 200: the door's, never the agent's, but Envoy-worded, so no start",
+                vec![a(Envoy, 503, "envoy overloaded", 0, 3), a(Agent, 200, "ok", 3_003, 4_303)], one(), one(), Expect::NotMeasured("known only by Envoy's words")),
+            ("a termination before the reaching request, then a fast 200: it may hide an earlier start",
+                vec![term(0, 40), a(Agent, 200, "ok", 3_040, 3_300)], one(), one(), Expect::NotMeasured("before the first request")),
+            ("a termination before the router's wait and the 200",
+                vec![term(0, 40), a(Resuming, 503, RESUMING, 3_040, 12_040), a(Agent, 200, "ok", 12_040, 13_040)], one(), four(), Expect::NotMeasured("before the first request")),
+            ("a 200 as the answer after a termination past the reaching request",
+                vec![a(Resuming, 503, RESUMING, 0, 9_010), term(9_010, 9_060), a(Agent, 200, "ok", 12_060, 12_500)], one(), one(), Expect::NotMeasured("after the first request")),
+            ("the door's own 504 while the router waits: a request held past its time, so no start",
+                vec![a(TimedOut, 504, "upstream request timeout", 0, 5_010), a(Agent, 200, "ok", 5_010, 7_200)], one(), one(), Expect::NotMeasured("held past its time")),
+            ("a timeout that cuts a \"no room\" hold, then the 200",
+                vec![a(TimedOut, 504, "upstream request timeout", 0, 2_000), a(Agent, 200, "ok", 2_000, 6_000)], one(), one(), Expect::NotMeasured("held past its time")),
+            ("the Job's own time out on a request, then the 200",
+                vec![a(TimedOut, 0, "", 3_000, 23_000), a(Agent, 200, "ok", 23_000, 25_000)], one(), four(), Expect::NotMeasured("held past its time")),
+            // Tells nothing.
+            ("the agent's own 500 after the door's answer inside the start: tells nothing",
+                vec![a(Resuming, 503, RESUMING, 0, 9_000), door_full.clone(), a(Agent, 500, "internal error", 12_002, 12_100)], one(), one(), Expect::TellsNothing("Its line tells nothing", true)),
+            ("an agent's 403 that says the driver's words is the driver's: not tried, never refused",
+                vec![a(Driver, 403, "the candidate route of notes is the team's scenario account's", 0, 40)], one(), one(), Expect::TellsNothing("did not reach the agent", false)),
+            ("a failed resume sooner than the probe's time, as for an image a worker cannot pull",
+                vec![a(ResumeFailed, 500, FAILED, 0, 12_000)], one(), one(), Expect::TellsNothing("sooner than its wakeup probe's", true)),
+            ("a failed resume past the probe's time after the driver answered inside the start",
+                vec![a(Resuming, 503, RESUMING, 0, 9_000), a(Driver, 503, NOT_READ, 9_000, 9_010), a(ResumeFailed, 500, FAILED, 12_010, 31_000)], one(), one(), Expect::TellsNothing("Its line tells nothing", true)),
+            ("a failed resume past the probe's time at less memory than declared",
+                vec![a(ResumeFailed, 500, FAILED, 0, 31_000)], small(), one(), Expect::TellsNothing("at your size", true)),
+            ("only connections terminated: the image may exit right after it comes up",
+                vec![term(0, 40), term(3_040, 3_080)], one(), one(), Expect::TellsNothing("may exit right after it comes up", true)),
+            ("two terminations after the reaching request, as a router restart gives too",
+                vec![a(Resuming, 503, RESUMING, 0, 9_010), term(9_010, 9_060), term(12_060, 12_090)], one(), one(), Expect::TellsNothing("Its line tells nothing", true)),
+            ("a termination, then the word that the session crashed",
+                vec![a(Resuming, 503, RESUMING, 0, 9_010), term(9_010, 9_060), a(Crashed, 503, CRASHED, 12_060, 12_090)], one(), one(), Expect::TellsNothing("said to have crashed", true)),
+            ("a termination, then the router resuming again",
+                vec![a(Resuming, 503, RESUMING, 0, 9_010), term(9_010, 9_060), a(Resuming, 503, RESUMING, 12_060, 21_060)], one(), one(), Expect::TellsNothing("Its line tells nothing", true)),
+            ("a termination after the reaching request, then the door's answer",
+                vec![a(Resuming, 503, RESUMING, 0, 9_010), term(9_010, 9_060), a(Door, 404, "no such agent\n", 12_060, 12_070)], one(), one(), Expect::TellsNothing("Its line tells nothing", true)),
+            ("a crash alone",
+                vec![a(Resuming, 503, RESUMING, 0, 9_000), a(Crashed, 503, CRASHED, 9_000, 31_000)], one(), one(), Expect::TellsNothing("cannot tell a crash of the image", true)),
+            ("the router still resuming at the end of the time the start had: nothing answered",
+                vec![a(Door, 404, "no such agent\n", 0, 5), a(Resuming, 503, RESUMING, 3_005, 12_005), a(Resuming, 503, RESUMING, 12_005, 21_005)], one(), one(), Expect::TellsNothing("18.0 s its start had", true)),
+            ("the Job's own time out ended the asking: nothing answered",
+                vec![a(Resuming, 503, RESUMING, 0, 9_000), a(TimedOut, 0, "", 9_000, 29_000)], one(), one(), Expect::TellsNothing("held past its time", true)),
+            ("no room every time: not tried",
+                vec![a(NoRoom, 503, NO_ROOM, 0, 5_000), a(NoRoom, 503, NO_ROOM, 5_000, 10_000)], one(), one(), Expect::TellsNothing("no worker of the pool had room", false)),
+            ("the door alone, every time: not tried",
+                vec![a(Door, 404, "no such agent\n", 0, 31), a(Door, 404, "no such agent\n", 3_031, 3_040)], one(), one(), Expect::TellsNothing("did not reach the agent", false)),
+            ("the door's overload answer alone: not tried",
+                vec![a(Envoy, 503, "envoy overloaded", 0, 3)], one(), one(), Expect::TellsNothing("did not reach the agent", false)),
+            ("the transport's error",
+                vec![a(Transport, 0, "asking the door: connection refused", 0, 3)], one(), one(), Expect::TellsNothing("could not ask the door", true)),
+            ("an answer of a class this release does not read",
+                vec![a(Unknown, 200, "ok", 0, 1_000)], one(), one(), Expect::TellsNothing("does not read", true)),
         ];
         for (why, answers, ran, declared, expect) in rows {
             let seen = Seen {
@@ -714,25 +683,22 @@ mod tests {
             };
             let verdict = judge(&seen, "/healthz", &ran, &declared, &[]);
             let held = match (&expect, &verdict) {
-                (Expect::Holds(start), Verdict::Holds { start_ms }) => start == start_ms,
                 (Expect::Refused(words), Verdict::Refused(text)) => text.contains(words),
-                (Expect::TellsNothing(words), Verdict::Failed(text)) => text.contains(words),
-                (Expect::NoRoom, Verdict::NoRoom(_))
-                | (Expect::NotReached, Verdict::NotReached(_)) => true,
+                (Expect::Measured(start), Verdict::Answered(Start::Measured(ms))) => start == ms,
+                (Expect::NotMeasured(words), Verdict::Answered(Start::NotMeasured(text))) => {
+                    text.contains(words)
+                }
+                (Expect::TellsNothing(words, tried), Verdict::TellsNothing { why, tried: was }) => {
+                    why.contains(words) && tried == was
+                }
                 _ => false,
             };
             assert!(held, "{why}: expected {expect:?}, got {verdict:?}");
-            // A pass's start is the measured one; a start is measured only
-            // from the agent's own answer on a clean line.
-            match verdict {
-                Verdict::Holds { start_ms } => {
-                    assert_eq!(measured_start(&seen), Some(start_ms), "{why}");
-                }
-                _ if !matches!(reading(&seen), Reading::Answered { .. }) => {
-                    assert_eq!(measured_start(&seen), None, "{why}");
-                }
-                _ => {}
-            }
+            let measured = match &verdict {
+                Verdict::Answered(Start::Measured(ms)) => Some(*ms),
+                _ => None,
+            };
+            assert_eq!(measured_start(&seen), measured, "{why}");
         }
         // The Job could not ask, or got nothing: tells nothing.
         let error = Seen {
@@ -741,13 +707,62 @@ mod tests {
         };
         assert!(matches!(
             judge(&error, "/r", &one(), &one(), &[]),
-            Verdict::Failed(_)
+            Verdict::TellsNothing { tried: true, .. }
         ));
         assert!(matches!(
             judge(&Seen::default(), "/r", &one(), &one(), &[]),
-            Verdict::Failed(_)
+            Verdict::TellsNothing { tried: true, .. }
         ));
         assert!(NO_ANSWER.starts_with("The agent did not answer"));
+    }
+
+    /// The card for a slow start: the start, that it may include the pull,
+    /// that it is over what a resume may take at the declared CPU and what
+    /// to do; and that the image is proposed all the same.
+    #[test]
+    fn a_slow_start_is_said_on_the_card_and_proposed() {
+        let trial = crate::draft::Trialled {
+            outcome: Outcome::Passed(Start::Measured(6_000)),
+            ran: size("1", "2Gi"),
+            declared: size("500m", "2Gi"),
+            outside: Vec::new(),
+            run: None,
+        };
+        let line = card_line(
+            &trial,
+            &tenir_record::Name::new("growth").unwrap(),
+            "/healthz",
+        );
+        for words in [
+            crate::agent_trial::answered_words("/healthz"),
+            crate::agent_trial::start_words(6_000),
+            crate::agent_trial::PULL_WORDS.to_owned(),
+            format!(
+                "12.0 s at your 500m CPU: {}",
+                crate::agent_trial::over_the_limit()
+            ),
+            "raise allocation.cpu to 800m or more, or make the image start sooner".to_owned(),
+            "Tenir proposes it all the same".to_owned(),
+        ] {
+            assert!(line.contains(&words), "{words}: {line}");
+        }
+        // A pass with no start says why.
+        let unmeasured = crate::draft::Trialled {
+            outcome: Outcome::Passed(Start::NotMeasured(
+                "a request was held past its time".into(),
+            )),
+            ..trial
+        };
+        let line = card_line(
+            &unmeasured,
+            &tenir_record::Name::new("growth").unwrap(),
+            "/healthz",
+        );
+        assert!(
+            line.contains("cold start: not measured, since a request was held past its time"),
+            "{line}"
+        );
+        assert!(!line.contains(crate::agent_trial::PULL_WORDS), "{line}");
     }
 
     /// What the Job writes for each answer: whose it is, from its status,
@@ -784,25 +799,25 @@ mod tests {
     }
 
     /// What the Job does after each class: the agent's, a failed resume, a
-    /// crash and the transport's error stop it; a termination is asked
-    /// again after the pause before the reaching request, at once after it.
+    /// crash and the transport's error stop it; the door's, the driver's and
+    /// a termination are asked again after the pause, the router's at once.
     #[test]
     fn the_job_asks_again_on_what_does_not_decide() {
         use Class::*;
         let pause = std::time::Duration::from_secs(ASK_AGAIN_AFTER_SECONDS);
         let now = std::time::Duration::ZERO;
         for class in [Agent, ResumeFailed, Crashed, Transport, Unknown] {
-            assert_eq!(next(class, false), Next::Stop, "{class:?}");
+            assert_eq!(next(class), Next::Stop, "{class:?}");
         }
-        for class in [Door, Driver] {
-            assert_eq!(next(class, true), Next::Again(pause), "{class:?}");
+        for class in [Door, Envoy, Driver, Terminated] {
+            assert_eq!(next(class), Next::Again(pause), "{class:?}");
         }
         for class in [Resuming, TimedOut, NoRoom] {
-            assert_eq!(next(class, false), Next::Again(now), "{class:?}");
+            assert_eq!(next(class), Next::Again(now), "{class:?}");
         }
-        assert_eq!(next(Terminated, false), Next::Again(pause));
-        assert_eq!(next(Terminated, true), Next::Again(now));
-        assert!(!reaches(NoRoom) && !reaches(Door) && !reaches(Driver) && !reaches(Terminated));
+        for class in [NoRoom, Door, Envoy, Driver, Terminated, TimedOut, Crashed] {
+            assert!(!reaches(class), "{class:?}");
+        }
     }
 
     /// A card for a trial that never reached the agent says why, not the

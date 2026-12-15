@@ -619,7 +619,9 @@ impl Trialled {
     /// The start measured, when the image ran and held.
     pub fn start_ms(&self) -> Option<u64> {
         match self.outcome {
-            crate::agent_trial::Outcome::Passed { start_ms } => Some(start_ms),
+            crate::agent_trial::Outcome::Passed(crate::agent_trial::Start::Measured(start_ms)) => {
+                Some(start_ms)
+            }
             _ => None,
         }
     }

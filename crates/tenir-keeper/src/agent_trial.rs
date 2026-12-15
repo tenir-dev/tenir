@@ -55,17 +55,17 @@
 //! What the trial is certain of, and so every verdict, is one table
 //! ([`reading`]): the Job writes each answer's class into its line
 //! ([`classify`]), and the judge ([`judge`]) reads the classes alone. A
-//! trial refuses an image only on what it is certain of, at the size it ran
-//! at beside the size the draft proposes: the agent's own answer other
-//! than 200, or a cold start that comes to more than
-//! [`tenir_record::agent::RESUME_LIMIT_SECONDS`] at the declared CPU by its
-//! CPU-seconds ([`expected_start`], with the CPU limit at which it would
-//! hold, [`cpu_for_limit`]), each on a clean line from the request that
-//! reached the agent; the router's failed resume at or past the wakeup
-//! probe's time; or a connection terminated twice. Anything it cannot
-//! attribute cleanly tells nothing, writes no mark, and leaves a later
-//! trial free to run; a trial that never reached the agent, or found no
-//! worker with room, did not try the image.
+//! trial refuses an image for two things only, each on a clean line from
+//! the request that reached the agent: the agent's own answer on its ready
+//! path is not 200, or its session never came up (the router's failed
+//! resume at or past the wakeup probe's time). Everything else is said, not
+//! judged: a 200 is proposed, with the start measured where the line is
+//! clean, which may include the image's pull on the worker, and is said
+//! against the 8 seconds a resume may take at the declared CPU
+//! ([`expected_start`], with the CPU limit at which it would hold,
+//! [`cpu_for_limit`]) without refusing; anything else tells nothing, in a
+//! sentence true to what was seen. Only a start measured on a clean line is
+//! carried to a later card.
 
 use std::fmt::Write as _;
 
@@ -81,8 +81,8 @@ use crate::draft::shown;
 
 mod table;
 pub use table::{
-    ASK_AGAIN_AFTER_SECONDS, CAME_UP_THEN_NOTHING, CONNECTION_TERMINATION, Class, Next, Reading,
-    classify, judge, measured_start, next, reaches, reading,
+    ASK_AGAIN_AFTER_SECONDS, CONNECTION_TERMINATION, Class, Next, Reading, Start, classify, judge,
+    measured_start, next, reaches, reading,
 };
 
 /// The start of the one line the trial's Job prints with what it saw.
@@ -254,19 +254,16 @@ pub fn probe_words(ready: &str) -> String {
 /// What the trial found.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
-    /// The agent can be proposed: it started in `start_ms` at the size the
-    /// trial ran at, and its ready path answered 200.
-    Holds { start_ms: u64 },
-    /// The agent is not proposed as it stands: why, with the measurement.
+    /// The agent is not proposed as it stands: its ready path answered
+    /// other than 200, or its session never came up. Why, with what was
+    /// seen.
     Refused(String),
-    /// The trial tells nothing of the image: why, for the owner or ops.
-    Failed(String),
-    /// No worker of the pool had room for the trial's one session: why. The
-    /// image was not tried.
-    NoRoom(String),
-    /// Every answer was the door's or the session driver's own, never the
-    /// agent's: why, with what they said last. The image was not tried.
-    NotReached(String),
+    /// The agent's ready path answered 200, with the start measured or why
+    /// none was. It is proposed.
+    Answered(Start),
+    /// The trial tells nothing of the image: why, in a sentence true to what
+    /// was seen. `tried` is false where no request reached the agent.
+    TellsNothing { why: String, tried: bool },
 }
 
 /// The CPU limit, in millicores, at which a start measured at `start_ms`
@@ -423,10 +420,11 @@ pub fn candidate_path(workload: &WorkloadRef, version: &Name) -> String {
 /// What a trial came to, as its card says it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
-    /// It ran and held: the cold start measured at the size it ran at.
-    Passed { start_ms: u64 },
+    /// Its ready path answered 200: the cold start measured at the size it
+    /// ran at, or why none was.
+    Passed(Start),
     /// It ran, or began to, and tells nothing of the image: why.
-    Failed(String),
+    TellsNothing(String),
     /// It did not run: why, in plain words.
     NotTried(String),
     /// Its Job never got past the door and the session driver: why, with
@@ -551,6 +549,30 @@ pub fn carried_words(at: &str) -> String {
     )
 }
 
+/// What the card says of a ready path that answered 200 in the trial.
+pub fn answered_words(ready: &str) -> String {
+    format!("{ready} answered 200 on port 80 with PORT=80 set (measured)")
+}
+
+/// What the card says of a start measured on a clean line.
+pub fn start_words(start_ms: u64) -> String {
+    format!(
+        "cold start {}, one sample, from the first request that reached the agent to its answer",
+        seconds(start_ms)
+    )
+}
+
+/// What the card says beside every measured start: the image was just
+/// staged, so the worker most likely pulled it for this start.
+pub const PULL_WORDS: &str =
+    "it may include the image's pull on that worker: Tenir cannot tell the two apart";
+
+/// What the card says of a start that comes to more than a resume may take
+/// at the declared CPU.
+pub fn over_the_limit() -> String {
+    format!("over the {RESUME_LIMIT_SECONDS} s a resume of a session may take")
+}
+
 /// What the card says of the trial, on its `Trial run:` line.
 pub fn card_line(trial: &crate::draft::Trialled, team: &Name, ready: &str) -> String {
     let (ran, declared) = (&trial.ran, &trial.declared);
@@ -567,19 +589,38 @@ pub fn card_line(trial: &crate::draft::Trialled, team: &Name, ready: &str) -> St
         Outcome::NotReached(why) => {
             return format!("{NOT_TRIED}: {why}; a later trial may run");
         }
-        Outcome::Failed(why) => format!(
+        Outcome::TellsNothing(why) => format!(
             "tried once, {at}, and it tells nothing of the image: {}",
             why.trim_end_matches('.')
         ),
-        Outcome::Passed { start_ms } => {
+        Outcome::Passed(Start::NotMeasured(why)) => format!(
+            "tried once, as one session of a draft version through the door's candidate route, {at} (you declared {} CPU and {}): {} · cold start: not measured, since {} · CPU time and peak memory: not measured, Agent Substrate reports none Tenir reads · hosts refused: not measured",
+            declared.cpu,
+            declared.memory,
+            answered_words(ready),
+            why.trim_end_matches('.')
+        ),
+        Outcome::Passed(Start::Measured(start_ms)) => {
             let mut out = format!(
-                "tried once, as one session of a draft version through the door's candidate route, {at} (you declared {} CPU and {}): cold start {}, one sample (measured: from the first request that reached the agent, sent, to the agent's answer) · {ready} answered 200 on port 80 with PORT=80 set (measured)",
+                "tried once, as one session of a draft version through the door's candidate route, {at} (you declared {} CPU and {}): {} · {}; {PULL_WORDS}",
                 declared.cpu,
                 declared.memory,
-                seconds(*start_ms)
+                answered_words(ready),
+                start_words(*start_ms)
             );
             let expected = expected_start(*start_ms, &ran.cpu, &declared.cpu);
-            if declared.cpu > ran.cpu {
+            if expected > RESUME_LIMIT_SECONDS * 1000 {
+                // Over what a resume may take: said, and no refusal, since
+                // the start may include the pull.
+                let _ = write!(
+                    out,
+                    " · {} at your {} CPU: {}; raise allocation.cpu to {} or more, or make the image start sooner. Tenir proposes it all the same",
+                    seconds(expected),
+                    declared.cpu,
+                    over_the_limit(),
+                    cpu_words(cpu_for_limit(*start_ms, &ran.cpu))
+                );
+            } else if declared.cpu > ran.cpu {
                 let _ = write!(
                     out,
                     " · at your {} CPU the start should take less, about {}, by its CPU-seconds",
@@ -601,7 +642,7 @@ pub fn card_line(trial: &crate::draft::Trialled, team: &Name, ready: &str) -> St
                     ran.memory, declared.memory, declared.memory
                 );
             }
-            out.push_str(" · the worker may have pulled the image for this start, which a later start does not do: Tenir does not tell the two apart yet · CPU time and peak memory: not measured, Agent Substrate reports none Tenir reads · hosts refused: not measured");
+            out.push_str(" · CPU time and peak memory: not measured, Agent Substrate reports none Tenir reads · hosts refused: not measured");
             out
         }
     };
@@ -974,7 +1015,7 @@ mod tests {
         // what it measured is judged again.
         let carried = crate::draft::Trialled {
             run: Some(run("ok", true)),
-            ..trialled(Outcome::Passed { start_ms: 1_303 }, "1", "1")
+            ..trialled(Outcome::Passed(Start::Measured(1_303)), "1", "1")
         };
         let line = card_line(&carried, &Name::new("growth").unwrap(), "/healthz");
         assert!(line.contains("cold start 1.3 s"), "{line}");
@@ -1004,7 +1045,7 @@ mod tests {
     fn the_card_says_the_size_the_trial_ran_at_beside_the_declared_one() {
         let team = Name::new("growth").unwrap();
         let passed = card_line(
-            &trialled(Outcome::Passed { start_ms: 2_000 }, "1", "4"),
+            &trialled(Outcome::Passed(Start::Measured(2_000)), "1", "4"),
             &team,
             "/healthz",
         );
@@ -1016,7 +1057,7 @@ mod tests {
         assert!(passed.contains("you declared 4 CPU and 2Gi"), "{passed}");
         assert!(passed.contains("cold start 2.0 s, one sample"), "{passed}");
         assert!(passed.contains("should take less, about 0.5 s"), "{passed}");
-        assert!(passed.contains("may have pulled the image"), "{passed}");
+        assert!(passed.contains(PULL_WORDS), "{passed}");
         assert!(
             passed.contains(
                 "`api.example.com`: declared, but outside what the charter lets growth reach"
@@ -1024,7 +1065,7 @@ mod tests {
             "{passed}"
         );
         let slower = card_line(
-            &trialled(Outcome::Passed { start_ms: 2_000 }, "1", "500m"),
+            &trialled(Outcome::Passed(Start::Measured(2_000)), "1", "500m"),
             &team,
             "/healthz",
         );
@@ -1033,7 +1074,11 @@ mod tests {
             "{slower}"
         );
         let failed = card_line(
-            &trialled(Outcome::Failed("the door refused it".into()), "1", "1"),
+            &trialled(
+                Outcome::TellsNothing("the door refused it".into()),
+                "1",
+                "1",
+            ),
             &team,
             "/healthz",
         );

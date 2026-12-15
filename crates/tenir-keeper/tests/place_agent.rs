@@ -3780,10 +3780,12 @@ fn futures_lite_block<T>(f: impl Future<Output = Result<T, tenir_githost::Error>
 /// measured start beside the size it ran at, and proposes `resumeWithin`
 /// from it. Once the result is read, the draft version comes off again, and
 /// nothing of the trial is left. An image whose cold start is too slow is
-/// not proposed: its owner reads the reason, the measurement and the CPU
-/// limit at which it would hold, and its draft version comes off too.
+/// proposed all the same: its card says the start, that it may include the
+/// image's pull, what it comes to at the declared CPU and what to do. An
+/// image whose ready path does not answer 200 is not proposed: its owner
+/// reads why, and its draft version comes off too.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_declared_agent_runs_once_before_its_card_and_a_slow_one_is_refused() {
+async fn a_declared_agent_runs_once_before_its_card_and_a_slow_one_is_proposed() {
     let record = all_placed();
     let door = Door::default();
     let dir = TempDir::new().unwrap();
@@ -3885,8 +3887,7 @@ async fn a_declared_agent_runs_once_before_its_card_and_a_slow_one_is_refused() 
     ticks_for(&keeper, &door, 2).await;
     assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-    // A slow image: refused, with the CPU limit that would hold, and its
-    // draft version taken off.
+    // A slow image: proposed, its card saying what its start comes to.
     *tries.seen.lock().unwrap() = None;
     let slow = keeper
         .host
@@ -3896,24 +3897,21 @@ async fn a_declared_agent_runs_once_before_its_card_and_a_slow_one_is_refused() 
         !tries.started.lock().unwrap().is_empty()
     })
     .await;
+    let resuming = "actor growth/slow--p1 is still resuming, retry";
     *tries.seen.lock().unwrap() = Some(tenir_keeper::agent_trial::Seen {
         answers: vec![
             tenir_keeper::agent_trial::Answer {
                 status: 503,
                 after_ms: 9_010,
                 sent_ms: 0,
-                said: "actor growth/slow--p1 is still resuming, retry".into(),
+                said: resuming.into(),
                 door: None,
-                class: tenir_keeper::agent_trial::classify(
-                    503,
-                    "actor growth/slow--p1 is still resuming, retry",
-                    None,
-                ),
+                class: tenir_keeper::agent_trial::classify(503, resuming, None),
             },
             tenir_keeper::agent_trial::Answer {
                 status: 200,
                 after_ms: 12_000,
-                sent_ms: 0,
+                sent_ms: 9_010,
                 said: "ok".into(),
                 door: None,
                 class: tenir_keeper::agent_trial::classify(200, "ok", None),
@@ -3923,37 +3921,84 @@ async fn a_declared_agent_runs_once_before_its_card_and_a_slow_one_is_refused() 
         error: None,
         cut: false,
     });
+    tick_until(&keeper, &door, 12, |k| {
+        trial_entries(k).is_empty() && card_of(k, &slow).is_some()
+    })
+    .await;
+    let card = card_of(&keeper, &slow).unwrap();
+    assert!(card.contains("cold start 12.0 s"), "{card}");
+    assert!(
+        card.contains(tenir_keeper::agent_trial::PULL_WORDS),
+        "{card}"
+    );
+    assert!(
+        card.contains(&tenir_keeper::agent_trial::over_the_limit()),
+        "{card}"
+    );
+    assert!(
+        card.contains("raise allocation.cpu to 1500m or more"),
+        "{card}"
+    );
+    assert!(
+        !bodies(&keeper, &slow)
+            .iter()
+            .any(|b| b.contains("does not propose")),
+        "a slow start refuses nothing"
+    );
+
+    // An image whose ready path answers 404: refused, and its draft version
+    // taken off.
+    *tries.seen.lock().unwrap() = None;
+    let broken = keeper
+        .host
+        .open_change_as(declared_agent("broken"), "alice")
+        .unwrap();
+    tick_until(&keeper, &door, 12, |_| {
+        !tries.started.lock().unwrap().is_empty()
+    })
+    .await;
+    *tries.seen.lock().unwrap() = Some(tenir_keeper::agent_trial::Seen {
+        answers: vec![tenir_keeper::agent_trial::Answer {
+            status: 404,
+            after_ms: 1_200,
+            sent_ms: 0,
+            said: "not found".into(),
+            door: None,
+            class: tenir_keeper::agent_trial::classify(404, "not found", None),
+        }],
+        ended: Some(204),
+        error: None,
+        cut: false,
+    });
     let statuses = tick_until(&keeper, &door, 12, |k| {
         trial_entries(k).is_empty()
-            && bodies(k, &slow)
+            && bodies(k, &broken)
                 .iter()
                 .any(|b| b.contains("does not propose"))
     })
     .await;
     assert!(
         statuses.iter().any(|s| matches!(s,
-            Status::Opened { title, .. } if title == "End the trial of growth/slow on lab")),
+            Status::Opened { title, .. } if title == "End the trial of growth/broken on lab")),
         "{statuses:#?}"
     );
-    let refusal = bodies(&keeper, &slow)
+    let refusal = bodies(&keeper, &broken)
         .into_iter()
         .find(|b| b.contains("does not propose"))
         .unwrap();
-    assert!(
-        refusal.contains("took 12.0 s, from the first request that reached the agent"),
-        "{refusal}"
-    );
-    assert!(refusal.contains("At 1500m CPU"), "{refusal}");
+    assert!(refusal.contains("answered 404 `not found`"), "{refusal}");
     assert!(refusal.contains("push the change"), "{refusal}");
     assert!(
-        card_of(&keeper, &slow).is_none(),
+        card_of(&keeper, &broken).is_none(),
         "a refused image gets no card"
     );
     assert!(
         !main_now(&keeper)
             .files
             .keys()
-            .any(|p| p.contains("apps/growth/helper") || p.contains("apps/growth/slow")),
+            .any(|p| p.contains("apps/growth/helper")
+                || p.contains("apps/growth/slow")
+                || p.contains("apps/growth/broken")),
         "the draft versions' files are gone"
     );
 
@@ -3984,7 +4029,7 @@ async fn a_declared_agent_runs_once_before_its_card_and_a_slow_one_is_refused() 
     let statuses = ticks_for(&again, &door, 4).await;
     assert_eq!(
         tries.starts.load(std::sync::atomic::Ordering::SeqCst),
-        2,
+        3,
         "{statuses:#?}"
     );
     assert!(trial_entries(&again).is_empty(), "{statuses:#?}");
@@ -4647,14 +4692,14 @@ fn helper_files(image: &str, more: &str) -> tenir_githost::Files {
     files
 }
 
-/// A carried trial is a measurement, never a verdict: what its Job saw is
-/// judged again against the declaration as it stands. An image that
-/// started in 6 s at the draft allocation's 1 CPU holds while 1 CPU is
-/// declared; declared again after another image, at 500m, the same image
-/// carries that trial, runs none, and is refused, as the judge refuses
-/// 12 s at 500m.
+/// A carried pass is a measurement, judged again against the declaration
+/// as it stands only for what the card says of its start: an image that
+/// started in 6 s at the draft allocation's 1 CPU, declared again after
+/// another image at 500m, carries that trial, runs none, and its card says
+/// the start comes to 12 s at 500m, over what a resume may take. It is
+/// proposed all the same: a carried pass never turns into a refusal.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_carried_trial_is_judged_again_and_a_lowered_declaration_refuses_it() {
+async fn a_carried_pass_is_judged_again_only_for_what_the_card_says_of_its_start() {
     let record = all_placed();
     let door = Door::default();
     let dir = TempDir::new().unwrap();
@@ -4699,12 +4744,7 @@ async fn a_carried_trial_is_judged_again_and_a_lowered_declaration_refuses_it() 
             "alice",
         )
         .unwrap();
-    let statuses = tick_until(&keeper, &door, 20, |k| {
-        bodies(k, &helper)
-            .iter()
-            .any(|b| b.contains("does not propose"))
-    })
-    .await;
+    let statuses = tick_until(&keeper, &door, 20, |k| cards(k).len() == 3).await;
     assert!(
         !statuses
             .iter()
@@ -4712,85 +4752,21 @@ async fn a_carried_trial_is_judged_again_and_a_lowered_declaration_refuses_it() 
         "{statuses:#?}"
     );
     assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 2);
-    let refusal = bodies(&keeper, &helper)
-        .into_iter()
-        .find(|b| b.contains("does not propose"))
-        .unwrap();
+    let third = cards(&keeper).pop().unwrap();
+    assert!(third.contains("cold start 6.0 s"), "{third}");
     assert!(
-        refusal.contains("about 12.0 s at the 500m CPU you declared"),
-        "{refusal}"
+        third.contains(&format!(
+            "12.0 s at your 500m CPU: {}",
+            tenir_keeper::agent_trial::over_the_limit()
+        )),
+        "{third}"
     );
-    assert!(refusal.contains("is not run again"), "{refusal}");
-    assert_eq!(cards(&keeper).len(), 2, "no card passes it");
-}
-
-/// The reverse: a refusal for size carries what its trial measured, and a
-/// declaration raised on the pull request is judged again from it, with
-/// no new trial: 6 s at 1 CPU is refused at 500m declared and holds at 1
-/// CPU.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_refusal_for_size_that_a_raised_declaration_lifts_passes_with_no_new_trial() {
-    let record = all_placed();
-    let door = Door::default();
-    let dir = TempDir::new().unwrap();
-    let tries = Arc::new(Tries::default());
-    let keeper = trial_keeper(&dir, &record, &door, &tries);
-    let helper = keeper
-        .host
-        .open_change_as(
-            declared_in(
-                "growth",
-                "helper",
-                "allocation: { cpu: 500m, memory: 2Gi, atOnce: 1 }\n",
-            ),
-            "alice",
-        )
-        .unwrap();
-    *tries.seen.lock().unwrap() = Some(started_in(6_000));
-    tick_until(&keeper, &door, 16, |k| {
-        trial_entries(k).is_empty()
-            && bodies(k, &helper)
-                .iter()
-                .any(|b| b.contains("does not propose"))
-    })
-    .await;
-    let refusal = bodies(&keeper, &helper)
-        .into_iter()
-        .find(|b| b.contains("does not propose"))
-        .unwrap();
+    assert!(third.contains("is not run again"), "{third}");
     assert!(
-        refusal.contains("about 12.0 s at the 500m CPU you declared"),
-        "{refusal}"
-    );
-    assert!(refusal.contains("tenir:trial-run"), "{refusal}");
-    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
-    // alice raises the declaration to 1 CPU.
-    *tries.seen.lock().unwrap() = None;
-    keeper
-        .host
-        .push_to_change_as(
-            &helper,
-            helper_files(
-                "helper:1.0",
-                "allocation: { cpu: \"1\", memory: 2Gi, atOnce: 1 }\n",
-            ),
-            "alice",
-        )
-        .unwrap();
-    let statuses = tick_until(&keeper, &door, 20, |k| card_of(k, &helper).is_some()).await;
-    assert!(
-        !statuses
+        !bodies(&keeper, &helper)
             .iter()
-            .any(|s| matches!(s, Status::Opened { title, .. } if title.starts_with("Try "))),
-        "{statuses:#?}"
-    );
-    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
-    let card = card_of(&keeper, &helper).unwrap();
-    assert!(card.contains("Trial run:       tried once"), "{card}");
-    assert!(card.contains("cold start 6.0 s"), "{card}");
-    assert!(
-        card.contains("judged again against the declaration as it stands"),
-        "{card}"
+            .any(|b| b.contains("does not propose")),
+        "a carried pass never turns into a refusal"
     );
 }
 

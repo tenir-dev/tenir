@@ -3060,13 +3060,14 @@ fn judge_not_tried(card: &str, why: &str) -> anyhow::Result<String> {
 /// draft allocation, through the candidate route, with the start its Job
 /// measured, `start_ms`.
 fn judge_tried(trial: &str, start_ms: u64) -> anyhow::Result<()> {
-    let seconds = tenir_keeper::agent_trial::seconds;
+    use tenir_keeper::agent_trial::{PULL_WORDS, answered_words, start_words};
     for said in [
         "tried once, as one session of a draft version through the door's candidate route"
             .to_owned(),
         format!("at the draft allocation of {DRAFT_CPU} CPU and {DRAFT_MEMORY}"),
-        format!("cold start {}, one sample", seconds(start_ms)),
-        "/healthz answered 200 on port 80 with PORT=80 set (measured)".to_owned(),
+        start_words(start_ms),
+        PULL_WORDS.to_owned(),
+        answered_words("/healthz"),
         "CPU time and peak memory: not measured".to_owned(),
         "hosts refused: not measured".to_owned(),
     ] {
@@ -3998,7 +3999,7 @@ mod tests {
     /// image that did not answer on port 80, crashed or silent.
     #[test]
     fn the_scenario_judges_a_tried_card_and_a_refusal_in_the_keeper_s_words() {
-        let card = card_of(Outcome::Passed { start_ms: 2_140 });
+        let card = card_of(Outcome::Passed(trial::Start::Measured(2_140)));
         let line = card.lines().find(|l| l.starts_with("Trial run:")).unwrap();
         judge_tried(line, 2_140).unwrap();
         assert!(judge_tried(line, 3_000).is_err());
@@ -4044,7 +4045,10 @@ mod tests {
             ],
         ] {
             let verdict = trial::judge(&seen(answers), "/healthz", &ran, &ran, &exposed);
-            assert!(matches!(verdict, trial::Verdict::Failed(_)), "{verdict:?}");
+            assert!(
+                matches!(verdict, trial::Verdict::TellsNothing { .. }),
+                "{verdict:?}"
+            );
         }
     }
 
