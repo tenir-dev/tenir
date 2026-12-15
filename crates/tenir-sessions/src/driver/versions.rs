@@ -1188,6 +1188,52 @@ async fn an_open_with_a_file_whose_version_is_gone_makes_nothing() {
     assert_eq!(template(&r, &a), template_of(&now, "v2"));
 }
 
+/// An open whose version is still in the file served when it begins, and in
+/// the file served when its template has been made sure of, makes a session;
+/// one whose version the file served meanwhile no longer names makes none:
+/// the template may be made, as the first check let it, and the caller is
+/// told to try again. Fails when an open checks the file served only before
+/// it makes the template.
+#[tokio::test]
+async fn an_open_whose_version_goes_while_its_template_is_made_makes_no_session() {
+    let r = rig().await;
+    let before = notes();
+    let now = notes_with(|f| {
+        f.settings.new_sessions = v("v2");
+        f.settings.versions.retain(|s| s.name != v("v1"));
+        f.templates.retain(|t| t.version != v("v1"));
+    });
+    let term = r.driver.leadership().term();
+    r.driver.served([&before], Some(term));
+    // The template's create takes a while, and the file served changes
+    // under it.
+    r.fake
+        .delay("CreateActorTemplate", Duration::from_millis(400));
+    r.fake.forget_calls();
+    let c = caller("support/nightly-triage");
+    let asking = session(&c, "meanwhile");
+    let ask = asking.ask();
+    let opening = r.driver.open_session(&before, &ask);
+    let changing = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        r.driver.served([&now], Some(term));
+    };
+    let (late, ()) = tokio::join!(opening, changing);
+    assert!(
+        matches!(late, Err(OpenError::Later(Error::FileChanged { .. }))),
+        "{:?}",
+        late.map(|o| o.actor.name().to_owned())
+    );
+    assert_eq!(
+        r.fake.count("CreateActorTemplate"),
+        1,
+        "made, as the first check let it"
+    );
+    assert_eq!(r.fake.count("CreateActor"), 0);
+    let a = open(&r, &now, "meanwhile").await;
+    assert_eq!(template(&r, &a), template_of(&now, "v2"));
+}
+
 /// A pass's call to make sure of an agent's templates, with a file read in
 /// an earlier term, does nothing: it neither reads nor writes a template,
 /// nor keeps that file over the one served in the present term. Fails when
