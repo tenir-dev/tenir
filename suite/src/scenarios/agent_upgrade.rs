@@ -67,8 +67,11 @@
 //!      the keeper's platform checks pass; only the upgrade's steps waited
 //!      for ops.
 //!
-//! What it does not show: Tenir resumes no session of its own after the
-//! sandbox configuration moves; the session A stands for that.
+//! What it does not show: the door's roll. The door pack has no previous
+//! release, so the door is installed at this release's Envoy before the
+//! upgrade, and Agent Substrate's move does not roll it: a request cut by
+//! a roll of the door is not shown here. Nor does Tenir resume a session of
+//! its own after the `sandbox-config` step.
 //!
 //! Its traces go under `agent-upgrade/` in the suite's work directory, as
 //! agent-first's do, with `session-b-c.txt`, every try of B and C with the
