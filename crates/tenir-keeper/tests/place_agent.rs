@@ -5918,3 +5918,68 @@ async fn keeper_ticks(keeper: &DoorKeeper, door: &Door, n: usize, serving: bool)
     }
     seen
 }
+
+/// An agent with the mark whose placing change the keeper cannot find, as
+/// one merged round the gate: it is not tried, and the keeper says so,
+/// naming what it looked for, never reads as idle for it, and tells ops
+/// once for its run.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_with_the_mark_and_no_placing_change_is_said_never_idle_and_told_to_ops() {
+    let charter = with_charter(&fixture(), |c| {
+        format!("{c}notify:\n  ops: tenir-notify-ops\n")
+    });
+    let mut record = with(
+        &charter,
+        &build(
+            &charter,
+            &["claims/intake", "growth/notes", "growth/release-helper"],
+        ),
+    );
+    let mut platform = record.platforms[&lab()].clone();
+    for agent in &mut platform.agents {
+        if agent.workload.to_string() == "growth/notes" {
+            agent.trying = true;
+        }
+    }
+    let files =
+        tenir_keeper::execute::platform_files(&record, &lab(), &packs(), &platform).unwrap();
+    record = with(&record, &files);
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries).with_notifier(Arc::new(
+        tenir_keeper::notify::Notifier {
+            webhooks: Box::new(Hook(server.uri())),
+            http: reqwest::Client::new(),
+            record_url: "https://github.com/acme/record".into(),
+        },
+    ));
+    let statuses = ticks_for(&keeper, &door, 4).await;
+    assert!(
+        statuses.iter().all(|s| !matches!(s, Status::Idle { .. })),
+        "{statuses:#?}"
+    );
+    let said = said_of_notes(&keeper);
+    assert!(
+        said.contains("Tenir cannot find the change that placed it, a merged pull request from tenir/place/growth/notes-")
+            && said.ends_with("; ops are told"),
+        "{said}"
+    );
+    assert_eq!(starts(&tries), 0);
+    let told: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .filter(|b| b.contains("Tenir cannot find the change that placed it"))
+        .collect();
+    assert_eq!(told.len(), 1, "{told:#?}");
+}

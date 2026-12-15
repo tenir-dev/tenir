@@ -116,6 +116,14 @@ pub fn what_next(next: &Timestamp) -> String {
     )
 }
 
+/// What the keeper says of an agent tried before it serves whose placing
+/// change it cannot find, `looked` being what it looked for.
+pub fn unplaced_words(looked: &str) -> String {
+    format!(
+        "Tenir cannot find the change that placed it, {looked}, whose number its trial's Job would carry, so it is not tried and lets no caller in: its entry came onto main some other way, such as a merge round the gate. Take its workload file away, and Tenir takes it off; or accept a change of it, and Tenir places it again and tries it"
+    )
+}
+
 /// The title of the change that lets an agent's callers in.
 pub fn let_in_title(workload: &WorkloadRef, cluster: &tenir_record::Name) -> String {
     format!("Let the callers of {workload} in on {cluster}")
@@ -344,6 +352,8 @@ struct Entry {
     told_refused: bool,
     /// What ops were told of trials that tell nothing, or why not.
     told_nothing: Option<String>,
+    /// What ops were told, or why not, of a placing change not found.
+    told_unplaced: Option<String>,
     passed: bool,
     /// Whether its trial's Job was ended, before a change over it.
     ended: bool,
@@ -577,17 +587,51 @@ where
             return self.let_in(record, platform, entry, let_in).await.map(Some);
         }
         if known.placed.is_none() {
+            // A placing change the host gives no merge time for counts the
+            // hour before ops are told, and the trials' times, from this
+            // keeper's first read of it: a keeper that restarts counts again.
             known.placed = placement(&self.host, &self.branch_prefix, entry, file)
                 .await
                 .map(|(number, at)| (number, at.unwrap_or(now)));
         }
         let Some((number, placed_at)) = known.placed else {
-            found.said.insert(
-                w.clone(),
-                format!(
-                    "{NOT_SERVING}: Tenir cannot find the merged change that placed it, whose number its trial's Job carries, so it is not tried yet"
-                ),
+            // Its entry came onto main by no change of this keeper's, such
+            // as a merge round the gate or a keeper with another branch
+            // prefix: no trial's Job can be labelled, so it is not tried and
+            // serves nobody. Said, never idle, and told to ops.
+            let looked = format!(
+                "a merged pull request from {} or {}",
+                materialise::branch(&self.branch_prefix, w, file),
+                materialise::again_branch(&self.branch_prefix, entry)
             );
+            let mut words = format!("{NOT_SERVING}: {}", unplaced_words(&looked));
+            if known.told_unplaced.is_none() {
+                let line = format!(
+                    "{w} is placed on {cluster} with the mark that it is tried before it serves, and serves no caller: {}",
+                    unplaced_words(&looked)
+                );
+                let link = self
+                    .notifier
+                    .as_ref()
+                    .map(|n| n.workload(w))
+                    .unwrap_or_default();
+                known.told_unplaced = Some(match self.tell_ops(record, &line, link).await {
+                    Ok(()) => "ops are told".to_owned(),
+                    Err(crate::served::Untold::Not(why)) => format!("ops are not told ({why})"),
+                    Err(crate::served::Untold::Failed(why)) => {
+                        format!("ops are not told: the post failed ({why})")
+                    }
+                });
+            }
+            if let Some(ops) = &known.told_unplaced {
+                words.push_str(&format!("; {ops}"));
+            }
+            found.said.insert(w.clone(), words.clone());
+            found.waits.get_or_insert(Status::Materialising {
+                workload: w.to_string(),
+                why: words,
+            });
+            self.keep(w, known);
             return Ok(None);
         };
         // A refusal is recorded by its comment, with when it was made: read
