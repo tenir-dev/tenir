@@ -5052,6 +5052,8 @@ fn opened_as(statuses: &[Status], title: &str) -> Option<u64> {
 /// declaration, and the draft version stays while the declaration is open;
 /// once it is closed, Tenir opens the change again, under another name, and
 /// the draft version comes off: a closed End change holds nothing for ever.
+/// Only Tenir's own comment says it was told: a person's comment that holds
+/// Tenir's mark of it does not stop it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_end_change_is_said_and_opened_again_once_the_declaration_closes() {
     let record = all_placed();
@@ -5078,6 +5080,14 @@ async fn a_closed_end_change_is_said_and_opened_again_once_the_declaration_close
             number: end,
             branch: String::new(),
         })
+        .unwrap();
+    keeper
+        .host
+        .comment_as(
+            &helper,
+            "mallory",
+            &format!("Told.\n\n<!-- tenir:declaration trial-end-closed {end} -->"),
+        )
         .unwrap();
     ticks_for(&keeper, &door, 3).await;
     assert_eq!(
