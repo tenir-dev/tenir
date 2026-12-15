@@ -28,7 +28,12 @@
 //! Substrate, the worker pool and the door, and no AX, and places the agent
 //! with its team's session driver, which ops approve, the placement entry
 //! and the actor template naming the staged image, and its platform checks
-//! pass. Then,
+//! pass. notes is placed to be tried before it serves: while its trial
+//! runs, caller-a, which it lists, gets 403 with the session driver's words
+//! for a caller the file does not list, since the file lists the team's
+//! trial account alone; its trial's Job's line is a pass by the trial's own
+//! table, and Tenir opens the change that lets its callers in, in its own
+//! words, and merges it with nothing asked of ops. Then,
 //! from pods that call the door's address over
 //! TLS with the cluster's trust bundle and a projected token for the door's
 //! audience, as an owner's caller does:
@@ -57,6 +62,14 @@
 //!   the same way, and its card says the start the trial's Job measured, as
 //!   the Job's own line has it; once the card is posted nothing of the
 //!   trial is left, and nothing waited for ops; alice then closes it;
+//! - alice merges her declaration of notes-8080 by hand, with a file she
+//!   writes naming the image its refused trial ran: Tenir places it to be
+//!   tried before it serves, tries it, and its trial refuses it, its
+//!   session never came up; it stays placed and serves nobody, the keeper
+//!   says why in its status and once on the declaration, and caller-a is
+//!   refused throughout. alice's change to the notes image, merged, is
+//!   placed over it, tried, and let in by Tenir alone, and caller-a's call
+//!   is answered. notes-8080 stays placed and serving, beside notes;
 //! - last, growth's change of notes' `expireAfter` from the fixture's hour to
 //!   2 minutes is placed again the same way, for agent-sessions, which runs
 //!   next on this platform. Until then no session of agent-first's can
@@ -764,46 +777,115 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         declared_at.elapsed().as_secs()
     ));
 
-    // The platform is built for the accepted agent, and notes placed.
+    // The platform is built for the accepted agent, and notes placed, to be
+    // tried before it serves: the keeper is driven until its trial runs.
     let build = Instant::now();
-    let opened = drive_watched(
+    let notes_ref =
+        tenir_record::values::WorkloadRef::parse("growth/notes").map_err(|e| anyhow::anyhow!(e))?;
+    let (mut opened, tried) = crate::keeper::drive_until(
         &keeper,
         cluster,
         "avery",
         Duration::from_secs(5400),
         Some(ONE_STATUS),
+        &|s| being_tried(s, &notes_ref),
     )
     .await
     .map_err(|e| with_pods_not_ready(cluster, e))?;
+    let said_of_agents = || -> Vec<String> {
+        keeper
+            .agents_said()
+            .iter()
+            .map(|(w, why)| format!("{w}: {why}"))
+            .collect()
+    };
+    if !opened.iter().any(|t| t == "Place growth/notes on lab") {
+        anyhow::bail!(
+            "the keeper opened no change that places notes; what it says of each agent: {:?}",
+            said_of_agents()
+        );
+    }
+    ensure!(
+        tried,
+        "the keeper went idle and never tried notes before it serves; what it says of each agent: {:?}",
+        said_of_agents()
+    );
+    let entry = common::head_record(&bare)?
+        .platforms
+        .get(&lab())
+        .and_then(|p| p.agents.iter().find(|a| a.workload == notes_ref).cloned())
+        .context("notes is not placed")?;
+    ensure!(
+        entry.trying,
+        "notes is placed without the mark that it is tried before it serves"
+    );
+    trace.say(format!(
+        "notes is placed with trying: true, and its trial runs; the keeper says: {}",
+        keeper
+            .agents_said()
+            .get(&notes_ref)
+            .cloned()
+            .unwrap_or_default()
+    ));
+    rolled_out(cluster, DOOR, "door").map_err(|e| with_pods_not_ready(cluster, e))?;
+    rolled_out(cluster, RUNS, "session-driver").map_err(|e| with_pods_not_ready(cluster, e))?;
+
+    // The callers: two the agent lists, and one it does not.
+    callers(cluster, &client)?;
+    trace.say(format!(
+        "callers in {CALLERS}: caller-a and caller-b, which notes lists, and stranger, which it does not"
+    ));
+    let a = Caller {
+        cluster,
+        namespace: CALLERS,
+        pod: "caller-a",
+    };
+    let b = Caller {
+        cluster,
+        namespace: CALLERS,
+        pod: "caller-b",
+    };
+    let stranger = Caller {
+        cluster,
+        namespace: CALLERS,
+        pod: "stranger",
+    };
+    let mut calls = Calls { trace, n: 0 };
+    let base = format!("/{TEAM}/{AGENT}");
+    // While it is tried, a caller it lists is refused, in the driver's words
+    // for a caller the file does not list: the file lists the trial account
+    // alone.
+    refused_while_tried(&mut calls, &a, &format!("{base}/notes"), AGENT)?;
+
+    // Its trial passes, and Tenir lets the callers in, alone.
+    let (more, _) = crate::keeper::drive_until(
+        &keeper,
+        cluster,
+        "avery",
+        Duration::from_secs(900),
+        Some(ONE_STATUS),
+        &|_| false,
+    )
+    .await
+    .map_err(|e| with_pods_not_ready(cluster, e))?;
+    opened.extend(more);
     // The moment the keeper went idle: what a caller who acts on it meets is
     // timed from here.
     let idle = Instant::now();
     for title in &opened {
         trace.say(format!("the keeper opened: {title}"));
     }
-    if !opened.iter().any(|t| t == "Place growth/notes on lab") {
-        let said: Vec<String> = keeper
-            .agents_said()
-            .iter()
-            .map(|(w, why)| format!("{w}: {why}"))
-            .collect();
-        anyhow::bail!(
-            "the keeper went idle and opened no change that places notes; what it says of each agent: {said:?}"
-        );
-    }
-    rolled_out(cluster, DOOR, "door").map_err(|e| with_pods_not_ready(cluster, e))?;
-    rolled_out(cluster, RUNS, "session-driver").map_err(|e| with_pods_not_ready(cluster, e))?;
+    let_in_by_tenir(trace, &keeper, &local, &notes_ref, &opened, true)?;
     let built = build.elapsed();
     trace.say(format!(
         "notes was placed, the door and the driver ready, in {} s after alice's acceptance (the runner's time), {} pull requests",
         built.as_secs(),
         opened.len()
     ));
-    // growth's first agent brings its team's objects: ops approve its
-    // placement, as they approve the build.
-    crate::keeper::waited_for_ops(&|title| {
-        common::a_build_step_for_ops(title) || title == "Place growth/notes on lab"
-    })?;
+    // growth's first agent brings its team's objects: ops approved its
+    // placement, as they approve the build, and nothing else
+    // (`let_in_by_tenir`): the change that lets its callers in waited for
+    // nobody.
     // Only once alice accepted does the keeper propose the platform: its
     // build first, then notes' placement, nothing before the build.
     let placed_at = opened
@@ -866,6 +948,10 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     ensure!(
         platform.agents[0].trial.is_none(),
         "notes is placed as a trial's entry, not as accepted"
+    );
+    ensure!(
+        !platform.agents[0].trying,
+        "notes is still marked as tried before it serves once the keeper is idle"
     );
     let placed_image = platform.agents[0].image.to_string();
     ensure!(
@@ -1002,29 +1088,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // their certificates.
     let leader = driver_pods(cluster, trace, &tenir)?;
 
-    // The callers: two the agent lists, and one it does not.
-    callers(cluster, &client)?;
-    trace.say(format!(
-        "callers in {CALLERS}: caller-a and caller-b, which notes lists, and stranger, which it does not"
-    ));
-    let a = Caller {
-        cluster,
-        namespace: CALLERS,
-        pod: "caller-a",
-    };
-    let b = Caller {
-        cluster,
-        namespace: CALLERS,
-        pod: "caller-b",
-    };
-    let stranger = Caller {
-        cluster,
-        namespace: CALLERS,
-        pod: "stranger",
-    };
     let api = Api::default();
-    let mut calls = Calls { trace, n: 0 };
-    let base = format!("/{TEAM}/{AGENT}");
 
     // caller-a writes and reads back, in one session.
     let note_a = "a note of caller-a in session s1";
@@ -1282,15 +1346,41 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     judged("the guard step", keeper_guard(cluster, trace, &keeper));
     // An image that cannot hold the promise is not proposed, and nothing of
     // its trial is left.
-    judged(
-        "the refusal of notes-8080",
-        refused_early(cluster, trace, &keeper, &local, &notes).await,
-    );
+    let elsewhere = refused_early(cluster, trace, &keeper, &local, &notes).await;
+    let elsewhere = match elsewhere {
+        Ok(staged) => Some(staged),
+        Err(e) => {
+            judged("the refusal of notes-8080", Err(e));
+            None
+        }
+    };
     // An image that holds it: the card says what its trial's Job measured,
     // and nothing of the trial is left once the card is posted.
     judged(
         "the trial of notes-twin",
         tried_once(cluster, trace, &keeper, &local, &notes).await,
+    );
+    // notes-8080 accepted by a merge by hand: placed, tried, refused and
+    // never serving, until alice's fix is placed over it, tried and served.
+    judged(
+        "notes-8080 accepted by hand, refused before it serves, then fixed",
+        match &elsewhere {
+            Some(elsewhere) => {
+                accepted_by_hand(
+                    cluster,
+                    trace,
+                    &keeper,
+                    &local,
+                    (elsewhere, &staged),
+                    &a,
+                    &mut calls,
+                )
+                .await
+            }
+            None => Err(anyhow::anyhow!(
+                "not run: notes-8080's refusal before its card failed, so its staged image is not known"
+            )),
+        },
     );
     // agent-sessions, which runs next on this platform, needs a short
     // expiry; agent-first's own sessions kept the fixture's long one.
@@ -1299,6 +1389,149 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         short_expiry(cluster, trace, &keeper).await,
     );
     ensure!(failed.is_empty(), "{}", failed.join("; "));
+    Ok(())
+}
+
+/// Whether the keeper's status is that `agent`'s trial before it serves
+/// runs: its words, from the keeper's own.
+fn being_tried(status: &tenir_keeper::Status, agent: &tenir_record::values::WorkloadRef) -> bool {
+    matches!(status, tenir_keeper::Status::Materialising { workload, why }
+    if *workload == agent.to_string()
+        && why.starts_with(&format!(
+            "{}: it is tried before it serves",
+            tenir_keeper::serving_trial::NOT_SERVING
+        )))
+}
+
+/// A caller that `agent`'s accepted file lists calls it while it is tried
+/// before it serves: refused with 403, in the session driver's own words
+/// for a caller the file does not list, since the file lists the trial
+/// account alone.
+fn refused_while_tried(
+    calls: &mut Calls<'_>,
+    caller: &Caller<'_>,
+    path: &str,
+    agent: &str,
+) -> anyhow::Result<()> {
+    let what = format!(
+        "{} calls {agent} while it is tried before it serves",
+        caller.pod
+    );
+    let (answer, _) = calls.make(&what, caller, "GET", path, None, true)?;
+    let says = tenir_sessions::ask::Refusal::NotACaller {
+        agent: agent.to_owned(),
+        caller: format!("pod:{}/{}", caller.namespace, caller.pod),
+    }
+    .to_string();
+    ensure!(
+        answer.status == 403 && answer.body.contains(&says),
+        "{what}: {} {}, not 403 with {says:?}",
+        answer.status,
+        answer.body
+    );
+    Ok(())
+}
+
+/// The pull requests of the record's host under `local`, by number: their
+/// title, body and state.
+fn pulls_of(local: &str) -> anyhow::Result<Vec<Value>> {
+    let mut pulls = Vec::new();
+    for entry in std::fs::read_dir(std::path::Path::new(local).join("pulls"))? {
+        let text = std::fs::read_to_string(entry?.path())?;
+        pulls.push(serde_json::from_str::<Value>(&text)?);
+    }
+    pulls.sort_by_key(|p| p["number"].as_u64().unwrap_or(0));
+    Ok(pulls)
+}
+
+/// The change that lets `agent`'s callers in was opened, in the keeper's
+/// own words, and merged with nothing asked of ops; its trial's line, as
+/// the keeper read it, is a pass by the trial's own table. `first` is
+/// whether the agent was placed for the first time in what `opened` holds.
+fn let_in_by_tenir<G, C>(
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+    local: &str,
+    agent: &tenir_record::values::WorkloadRef,
+    opened: &[String],
+    first: bool,
+) -> anyhow::Result<()>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    use tenir_keeper::serving_trial::{let_in_body, let_in_title};
+    let title = let_in_title(agent, &lab());
+    let placed_title = if first {
+        format!("Place {agent} on lab")
+    } else {
+        format!("Place {agent} again on lab")
+    };
+    let placed_at = opened
+        .iter()
+        .position(|t| *t == placed_title)
+        .with_context(|| format!("no change {placed_title:?}: {opened:?}"))?;
+    let let_in_at = opened
+        .iter()
+        .position(|t| *t == title)
+        .with_context(|| format!("no change {title:?} after its trial: {opened:?}"))?;
+    ensure!(
+        placed_at < let_in_at,
+        "the callers of {agent} were let in before it was placed: {opened:?}"
+    );
+    let pulls = pulls_of(local)?;
+    let pull = pulls
+        .iter()
+        .rev()
+        .find(|p| p["title"] == title.as_str())
+        .with_context(|| format!("no pull request {title:?}"))?;
+    ensure!(
+        pull["state"] == "merged" || pull["state"] == "Merged",
+        "{title}: {}",
+        pull["state"]
+    );
+    ensure!(
+        pull["body"] == let_in_body(agent).as_str(),
+        "{title} says {}, not the keeper's words that its trial passed",
+        pull["body"]
+    );
+    let placed_number = pulls
+        .iter()
+        .rev()
+        .find(|p| p["title"] == placed_title.as_str())
+        .and_then(|p| p["number"].as_u64())
+        .with_context(|| format!("no pull request {placed_title:?}"))?;
+    let (_, seen) = keeper
+        .trials_read()
+        .into_iter()
+        .rev()
+        .find(|(n, _)| *n == placed_number)
+        .with_context(|| format!("the keeper read no line of {agent}'s trial before it serves"))?;
+    let size = tenir_keeper::agent_trial::Size {
+        cpu: tenir_record::values::Quantity::parse("250m").map_err(|e| anyhow::anyhow!(e))?,
+        memory: tenir_record::values::Quantity::parse("256Mi").map_err(|e| anyhow::anyhow!(e))?,
+    };
+    let verdict = tenir_keeper::agent_trial::judge(&seen, "/healthz", &size, &size, &[]);
+    ensure!(
+        matches!(verdict, tenir_keeper::agent_trial::Verdict::Answered(_)),
+        "the trial of {agent} before it serves: {verdict:?}"
+    );
+    trace.write(
+        &format!("keeper/trial-before-serving-{}.json", agent.name),
+        &serde_json::to_string_pretty(&seen)?,
+    );
+    trace.say(format!(
+        "{agent} was tried before it serves: its Job's line, as the keeper read it, is {verdict:?}; Tenir opened #{} \"{title}\" and merged it: {}",
+        pull["number"],
+        let_in_body(agent)
+    ));
+    if first && agent.name.as_str() == AGENT {
+        // growth's first agent: ops approve the build and its placement,
+        // which brings the team's objects, and nothing else.
+        crate::keeper::waited_for_ops(&|t| common::a_build_step_for_ops(t) || t == placed_title)?;
+    } else {
+        crate::keeper::none_waited_for_ops(&[placed_title.as_str(), title.as_str()])?;
+    }
     Ok(())
 }
 
@@ -1391,13 +1624,14 @@ async fn refused_early<G, C>(
     keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
     local: &str,
     notes: &str,
-) -> anyhow::Result<()>
+) -> anyhow::Result<String>
 where
     G: tenir_cluster::gitops::GitOpsEngine + Sync,
     C: tenir_keeper::execute::Checker + Sync,
 {
     use tenir_githost::GitHost;
     let started = Instant::now();
+    let mut staged = None;
     let elsewhere = image_from(ELSEWHERE, notes, "EXPOSE 8080\nCMD [\"--port\", \"8080\"]")?;
     let tag = format!(
         "{}:{}",
@@ -1432,6 +1666,19 @@ where
         .context("alice's declaration of notes-8080 is not open")?;
     let refusal = loop {
         let (status, _) = tick_once(keeper, cluster, "avery").await?;
+        // The image its trial's draft version runs, staged under the
+        // charter's registry: alice names it when she accepts it by hand.
+        if staged.is_none() {
+            staged = common::head_record(keeper.host.repository())?
+                .platforms
+                .get(&lab())
+                .and_then(|p| {
+                    p.agents
+                        .iter()
+                        .find(|a| a.workload.name.as_str() == ELSEWHERE && a.trial.is_some())
+                        .map(|a| a.image.to_string())
+                });
+        }
         let comments = keeper.host.comments(&change).await?;
         ensure!(
             !comments
@@ -1521,6 +1768,272 @@ where
         "nothing of notes-8080 is placed or left: no entry in the platform file, no file in {RUNS}, no Job, no session and no template in Agent Substrate, {} s after its entry came off; its declaration stays open for alice's fix. The second declaration took {} s in all",
         gone.elapsed().as_secs(),
         started.elapsed().as_secs()
+    ));
+    staged.context("the keeper never placed notes-8080's draft version for its trial")
+}
+
+/// notes-8080's file as alice accepts it by hand: notes' accepted file on
+/// main with the image `image`, at one session at once, so that growth's
+/// share holds both agents.
+fn by_hand(keeper_repo: &std::path::Path, image: &str) -> anyhow::Result<String> {
+    let head = common::head_record(keeper_repo)?;
+    let mut file = head
+        .workloads
+        .get(
+            &tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{AGENT}"))
+                .map_err(|e| anyhow::anyhow!(e))?,
+        )
+        .context("notes' file")?
+        .workload
+        .clone();
+    file.image = tenir_record::values::ImageRef::parse(image).map_err(|e| anyhow::anyhow!(e))?;
+    file.allocation = Some(tenir_record::workload::WorkloadAllocation {
+        cpu: tenir_record::values::Quantity::parse("250m").map_err(|e| anyhow::anyhow!(e))?,
+        memory: tenir_record::values::Quantity::parse("256Mi").map_err(|e| anyhow::anyhow!(e))?,
+        at_once: 1,
+    });
+    Ok(serde_saphyr::to_string(&file)?)
+}
+
+/// Drives the keeper until `agent` is tried before it serves, and gives
+/// the changes it opened.
+async fn until_tried<G, C>(
+    cluster: &Cluster,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+    agent: &tenir_record::values::WorkloadRef,
+) -> anyhow::Result<Vec<String>>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    let (opened, tried) = crate::keeper::drive_until(
+        keeper,
+        cluster,
+        "avery",
+        ONE_STATUS * 3,
+        Some(ONE_STATUS),
+        &|s| being_tried(s, agent),
+    )
+    .await?;
+    ensure!(
+        tried,
+        "the keeper went idle and never tried {agent} before it serves: it opened {opened:?}, and says {:?}",
+        keeper.agents_said().get(agent)
+    );
+    Ok(opened)
+}
+
+/// alice merges her declaration of notes-8080 by hand, with a file she
+/// writes, the image its refused trial ran: Tenir places it, as an agent is
+/// placed, to be tried before it serves; its trial refuses it, its session
+/// never came up, and it serves nobody: the keeper says why, once on the
+/// declaration and in its status, and its callers are refused throughout.
+/// Then alice's change to the notes image, accepted by a merge, is placed
+/// over it, tried, and let in by Tenir alone: caller-a's call is answered.
+#[allow(clippy::too_many_arguments)]
+async fn accepted_by_hand<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+    local: &str,
+    (elsewhere, good): (&str, &str),
+    caller: &Caller<'_>,
+    calls: &mut Calls<'_>,
+) -> anyhow::Result<()>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    use tenir_githost::GitHost;
+    use tenir_keeper::serving_trial::{NOT_SERVING, REFUSED, WHAT_NEXT};
+    let started = Instant::now();
+    let agent = tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{ELSEWHERE}"))
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let path = format!("workloads/{TEAM}/{ELSEWHERE}/workload.yaml");
+    let notes_path = format!("/{TEAM}/{ELSEWHERE}/notes");
+    let change = keeper
+        .host
+        .all_open_changes()
+        .await?
+        .iter()
+        .find(|c| c.paths.contains(&path))
+        .map(|c| c.change.clone())
+        .context("alice's declaration of notes-8080 is not open")?;
+    // Her file, pushed and merged at once, with no card and no tenir accept.
+    let file = by_hand(keeper.host.repository(), elsewhere)?;
+    trace.write("declare/notes-8080-by-hand.yaml", &file);
+    keeper.host.push_to_change_as(
+        &change,
+        tenir_githost::Files::from([(path.clone(), Some(file.into_bytes()))]),
+        "alice",
+    )?;
+    let gate = keeper.host.change(&change).await?.gate;
+    ensure!(
+        gate == tenir_githost::Gate::Passed,
+        "the gate on alice's notes-8080 written by hand: {gate:?}"
+    );
+    keeper.host.merge(&change).await?;
+    crate::record::publish(keeper.host.repository(), cluster)?;
+    trace.say(format!(
+        "alice merged her declaration #{} by hand, with a file she wrote naming {elsewhere}, the image Tenir staged for the trial that refused it before its card",
+        change.number
+    ));
+
+    // Placed with the mark, and tried; its callers refused meanwhile.
+    let mut opened = until_tried(cluster, keeper, &agent).await?;
+    ensure!(
+        opened.iter().any(|t| *t == format!("Place {agent} on lab")),
+        "the keeper did not place notes-8080 as an agent is placed: {opened:?}"
+    );
+    let entry = common::head_record(keeper.host.repository())?
+        .platforms
+        .get(&lab())
+        .and_then(|p| p.agents.iter().find(|a| a.workload == agent).cloned())
+        .context("notes-8080 is not placed")?;
+    ensure!(
+        entry.trying && entry.image.to_string() == elsewhere,
+        "notes-8080 is placed as {entry:?}"
+    );
+    refused_while_tried(calls, caller, &notes_path, ELSEWHERE)?;
+    // Refused: the keeper says why, and nothing lets the callers in.
+    let more = drive_watched(keeper, cluster, "avery", ONE_STATUS * 3, Some(ONE_STATUS)).await?;
+    opened.extend(more);
+    let said = keeper
+        .agents_said()
+        .get(&agent)
+        .cloned()
+        .unwrap_or_default();
+    trace.write(
+        "keeper/notes-8080-refused-before-serving.txt",
+        &(said.clone() + "\n"),
+    );
+    ensure!(
+        said.starts_with(REFUSED) && said.contains(tenir_keeper::agent_trial::NEVER_CAME_UP),
+        "the keeper does not say that notes-8080's trial refused it, its session never came up: {said}"
+    );
+    let let_in = tenir_keeper::serving_trial::let_in_title(&agent, &lab());
+    ensure!(
+        !opened.contains(&let_in),
+        "the keeper let notes-8080's callers in after its trial refused it: {opened:?}"
+    );
+    let comments = keeper.host.comments(&change).await?;
+    let refusals: Vec<&str> = comments
+        .iter()
+        .filter(|c| {
+            c.author == "tenir[bot]" && c.body.contains("<!-- tenir:serving-trial refused ")
+        })
+        .map(|c| c.body.as_str())
+        .collect();
+    ensure!(
+        refusals.len() == 1,
+        "the declaration #{} holds {} refusals of the trial before it serves: {refusals:?}",
+        change.number,
+        refusals.len()
+    );
+    trace.write("declare/notes-8080-refused-before-serving.md", refusals[0]);
+    for words in [
+        tenir_keeper::agent_trial::NEVER_CAME_UP.to_owned(),
+        tenir_keeper::agent_trial::probe_words("/healthz"),
+        WHAT_NEXT.to_owned(),
+    ] {
+        ensure!(
+            refusals[0].contains(&words),
+            "the refusal on #{} does not say {words:?}: {}",
+            change.number,
+            refusals[0]
+        );
+    }
+    refused_while_tried(calls, caller, &notes_path, ELSEWHERE)?;
+    let placed = common::head_record(keeper.host.repository())?
+        .platforms
+        .get(&lab())
+        .and_then(|p| p.agents.iter().find(|a| a.workload == agent).cloned())
+        .context("notes-8080 is no longer placed")?;
+    ensure!(
+        placed.trying,
+        "notes-8080 lost its mark after its trial refused it"
+    );
+    trace.say(format!(
+        "notes-8080 stays placed and serves nobody, {} s after alice's merge: the keeper says {said}",
+        started.elapsed().as_secs()
+    ));
+
+    // alice's fix, the notes image, accepted by a merge: placed over the
+    // entry, tried, and let in.
+    let fixed = by_hand(keeper.host.repository(), good)?;
+    let owners = keeper.host.open_change_as(
+        tenir_githost::NewChange {
+            branch: "growth/notes-8080-fix".into(),
+            title: "notes-8080: the image that listens on PORT".into(),
+            body:
+                "Growth replaces notes-8080's image with the notes sample, which listens on $PORT."
+                    .into(),
+            files: tenir_githost::Files::from([(path.clone(), Some(fixed.into_bytes()))]),
+        },
+        "alice",
+    )?;
+    let gate = keeper.host.change(&owners).await?.gate;
+    ensure!(
+        gate == tenir_githost::Gate::Passed,
+        "the gate on alice's fix of notes-8080: {gate:?}"
+    );
+    keeper.host.merge(&owners).await?;
+    crate::record::publish(keeper.host.repository(), cluster)?;
+    let fixed_at = Instant::now();
+    let mut opened = until_tried(cluster, keeper, &agent).await?;
+    ensure!(
+        opened
+            .iter()
+            .any(|t| *t == format!("Place {agent} again on lab")),
+        "the keeper did not place alice's fix over notes-8080: {opened:?}"
+    );
+    let said = keeper
+        .agents_said()
+        .get(&agent)
+        .cloned()
+        .unwrap_or_default();
+    ensure!(said.starts_with(NOT_SERVING), "{said}");
+    refused_while_tried(calls, caller, &notes_path, ELSEWHERE)?;
+    let more = drive_watched(keeper, cluster, "avery", ONE_STATUS * 3, Some(ONE_STATUS)).await?;
+    opened.extend(more);
+    for title in &opened {
+        trace.say(format!("the keeper opened: {title}"));
+    }
+    let_in_by_tenir(trace, keeper, local, &agent, &opened, false)?;
+    let served = common::head_record(keeper.host.repository())?
+        .platforms
+        .get(&lab())
+        .and_then(|p| p.agents.iter().find(|a| a.workload == agent).cloned())
+        .context("notes-8080 is not placed")?;
+    ensure!(
+        !served.trying && served.image.to_string() == good,
+        "notes-8080 once let in: {served:?}"
+    );
+    // Served: caller-a, which its file lists, is answered.
+    let started_call = Instant::now();
+    let answer = loop {
+        let (answer, _) = calls.make(
+            "caller-a calls notes-8080 once it serves",
+            caller,
+            "GET",
+            &notes_path,
+            None,
+            true,
+        )?;
+        if answer.status == 200 || started_call.elapsed() > CHANGE_HOLDS_WITHIN {
+            break answer;
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    };
+    ensure!(
+        answer.status == 200,
+        "caller-a, once notes-8080 serves: {} {}",
+        answer.status,
+        answer.body
+    );
+    trace.say(format!(
+        "alice's fix of notes-8080 was placed over it, tried and let in by Tenir alone, and caller-a's call answered, {} s after the fix merged",
+        fixed_at.elapsed().as_secs()
     ));
     Ok(())
 }

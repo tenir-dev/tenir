@@ -282,6 +282,22 @@ pub fn waited_for_ops(needs: &dyn Fn(&str) -> bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// None of `titles` waited for ops, whatever else did, since a scenario
+/// last checked: each is Tenir's alone.
+pub fn none_waited_for_ops(titles: &[&str]) -> anyhow::Result<()> {
+    let (_, approved) = std::mem::take(&mut *seen());
+    let waited: Vec<&String> = approved
+        .iter()
+        .filter(|t| titles.contains(&t.as_str()))
+        .collect();
+    anyhow::ensure!(
+        waited.is_empty(),
+        "these waited for ops, and are Tenir's alone: {waited:?}"
+    );
+    println!("  waited for ops: {approved:?}; none of {titles:?}");
+    Ok(())
+}
+
 fn compare(
     opened: &[String],
     approved: &[String],
@@ -491,6 +507,26 @@ where
     G: GitOpsEngine + Sync,
     C: Checker + Sync,
 {
+    drive_until(keeper, cluster, ops, timeout, stall, &|_| false)
+        .await
+        .map(|(opened, _)| opened)
+}
+
+/// [`drive_watched`], until the keeper is idle or a status of it meets
+/// `until`: the changes it opened, and whether `until` was met, in which
+/// case the keeper is not driven past that tick.
+pub async fn drive_until<G, C>(
+    keeper: &Keeper<LocalHost, GitDir, G, C>,
+    cluster: &Cluster,
+    ops: &str,
+    timeout: Duration,
+    stall: Option<Duration>,
+    until: &(dyn Fn(&Status) -> bool + Sync),
+) -> anyhow::Result<(Vec<String>, bool)>
+where
+    G: GitOpsEngine + Sync,
+    C: Checker + Sync,
+{
     let started = Instant::now();
     let mut opened = Vec::new();
     let mut failures = 0;
@@ -499,9 +535,15 @@ where
     loop {
         let (status, pause) = tick_once(keeper, cluster, ops).await?;
         let shown = format!("{status:?}");
+        if let Status::Opened { title, .. } = &status {
+            opened.push(title.clone());
+        }
+        if until(&status) {
+            return Ok((opened, true));
+        }
         match &status {
-            Status::Idle { .. } => return Ok(opened),
-            Status::Opened { title, .. } => opened.push(title.clone()),
+            Status::Idle { .. } => return Ok((opened, false)),
+            Status::Opened { .. } => {}
             Status::Failed { error } => {
                 failures += 1;
                 if failures > 5 {
