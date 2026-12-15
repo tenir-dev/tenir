@@ -41,6 +41,7 @@ pub mod run;
 pub mod runs;
 pub mod self_update;
 pub mod served;
+pub mod serving_trial;
 pub mod sign_in;
 pub mod state;
 pub mod trial;
@@ -280,6 +281,18 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// What this keeper saw serve the placed agents ([`served`]): a cache
     /// that a restart empties, which only makes it ask the cluster again.
     serving: Mutex<served::Serving>,
+    /// What this keeper knows of the agents tried before they serve
+    /// ([`serving_trial`]): a cache that a restart empties.
+    serving_trial: Mutex<serving_trial::Serving>,
+    /// The first pause before an agent tried before it serves is tried
+    /// again after a trial that told nothing
+    /// ([`serving_trial::FIRST_PAUSE`]).
+    pub serving_first_pause: std::time::Duration,
+    /// The longest such pause ([`serving_trial::PAUSE_CAP`]).
+    pub serving_pause_cap: std::time::Duration,
+    /// How long such trials tell nothing before ops are told, once
+    /// ([`serving_trial::TOLD_AFTER`]).
+    pub serving_told_after: std::time::Duration,
     pub checker: C,
     pub inputs: Inputs,
     /// Brings AX's objects to the record after each merge, when set.
@@ -431,6 +444,10 @@ impl<H, S> Keeper<H, S> {
             trial_read_within: agent_trial::TRIAL_READ_WITHIN,
             room_said: Mutex::new(None),
             serving: Mutex::new(served::Serving::default()),
+            serving_trial: Mutex::new(serving_trial::Serving::default()),
+            serving_first_pause: serving_trial::FIRST_PAUSE,
+            serving_pause_cap: serving_trial::PAUSE_CAP,
+            serving_told_after: serving_trial::TOLD_AFTER,
             checker: NoChecks,
             inputs: Inputs {
                 keeper_image: format!("ghcr.io/tenir-dev/tenir:{}", env!("CARGO_PKG_VERSION")),
@@ -539,6 +556,10 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             trial_read_within: self.trial_read_within,
             room_said: self.room_said,
             serving: self.serving,
+            serving_trial: self.serving_trial,
+            serving_first_pause: self.serving_first_pause,
+            serving_pause_cap: self.serving_pause_cap,
+            serving_told_after: self.serving_told_after,
             checker,
             inputs,
             ax: self.ax,
@@ -3072,6 +3093,16 @@ where
                 {
                     return Ok(status);
                 }
+                // An accepted agent placed to be tried before it serves is
+                // tried, let in, or taken off.
+                let mut serving_found = serving_trial::Found::default();
+                if let Some(trials) = &self.trials
+                    && let Some(status) = self
+                        .serving_trials(&record, &platform, trials.as_ref(), &mut serving_found)
+                        .await?
+                {
+                    return Ok(status);
+                }
                 let placing = match &self.trials {
                     Some(trials) => {
                         let plan =
@@ -3104,6 +3135,10 @@ where
                         // A placed agent is placed once the door serves
                         // it: until then the keeper is not idle.
                         let serving = self.served(&record, &platform, &mut said).await;
+                        // What an agent tried before it serves is at says
+                        // more than that the door serves it.
+                        said.extend(std::mem::take(&mut serving_found.said));
+                        let serving = serving.or(serving_found.waits.take());
                         if let Ok(mut agents) = self.agents_said.lock() {
                             if let Ok(mut views) = self.views.lock()
                                 && let Some(views) = views.as_mut()

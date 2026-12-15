@@ -858,7 +858,14 @@ mod tests {
             &tenir_record::Name::new("growth").unwrap(),
             "/healthz",
         );
-        assert!(line.ends_with(crate::agent_trial::RUN_AGAIN), "{line}");
+        assert!(
+            line.ends_with(&format!(
+                "{} · {}",
+                crate::agent_trial::RUN_AGAIN,
+                crate::agent_trial::TRIED_ONCE_MORE
+            )),
+            "{line}"
+        );
     }
 
     /// What the Job writes for each answer: whose it is, from its status,
@@ -955,7 +962,10 @@ mod tests {
         );
         assert_eq!(
             line,
-            "not tried: the trial's Job did not reach the agent; the next card of this declaration runs the trial again"
+            format!(
+                "not tried: the trial's Job did not reach the agent; the next card of this declaration runs the trial again; {}",
+                crate::agent_trial::TRIED_AFTER
+            )
         );
     }
 }
