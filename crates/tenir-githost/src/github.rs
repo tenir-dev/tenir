@@ -489,31 +489,33 @@ impl GitHost for GitHub {
         Ok(open)
     }
 
+    /// Read through GraphQL, since GitHub's REST comment names no editor:
+    /// each page of a hundred comments is one request that gives their
+    /// bodies with who wrote them and who last edited them, read together.
     async fn comments(&self, change: &ChangeRef) -> Result<Vec<Comment>, Error> {
+        let client = self.client().await?;
+        let number = i64::try_from(change.number)
+            .map_err(|_| Error::Host(format!("pull request #{} cannot be read", change.number)))?;
         let mut bodies = Vec::new();
-        for page in 1.. {
-            let comments = self
-                .get(format!(
-                    "{}/issues/{}/comments?per_page=100&page={page}",
-                    self.base(),
-                    change.number
-                ))
-                .await?;
-            let found: Vec<Comment> = comments
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|c| {
-                    Some(Comment {
-                        author: c["user"]["login"].as_str().unwrap_or_default().to_owned(),
-                        body: c["body"].as_str()?.to_owned(),
-                    })
-                })
-                .collect();
-            let full = found.len() == 100;
-            bodies.extend(found);
-            if !full {
-                break;
+        let mut after: Option<String> = None;
+        loop {
+            let data: Value = client
+                .graphql(&json!({
+                    "query": COMMENTS,
+                    "variables": {
+                        "owner": self.config.owner,
+                        "repo": self.config.repo,
+                        "number": number,
+                        "after": after,
+                    },
+                }))
+                .await
+                .map_err(host)?;
+            let page = comments_page(&data, change.number)?;
+            bodies.extend(page.comments);
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
             }
         }
         Ok(bodies)
@@ -779,6 +781,105 @@ fn signed(mut body: Value, signature: Option<&Value>) -> Value {
         body["committer"] = signature.clone();
     }
     body
+}
+
+/// Tenir's latest card among comments of GitHub's REST API: the last
+/// comment with Tenir's mark that the charter's bot wrote and nobody edited
+/// since, the card the keeper reads.
+fn tenir_card<'a>(comments: &'a [Value], bot: &str) -> Option<&'a Value> {
+    comments
+        .iter()
+        .rev()
+        .find(|c| bot_card(c, bot) && !edited(c))
+}
+
+/// Whether a comment of GitHub's REST API is a card that `bot` posted,
+/// edited since or not.
+fn bot_card(comment: &Value, bot: &str) -> bool {
+    comment["user"]["login"]
+        .as_str()
+        .is_some_and(|login| login.eq_ignore_ascii_case(bot))
+        && comment["body"].as_str().is_some_and(drafted::is_card)
+}
+
+/// Whether a comment of GitHub's REST API was edited after it was posted.
+/// REST names no editor, so where it is read, as by `tenir accept` with
+/// the person's own sign-in, any edit counts.
+fn edited(comment: &Value) -> bool {
+    comment["updated_at"] != comment["created_at"]
+}
+
+/// The GraphQL query for a page of a pull request's comments, oldest
+/// first, with who wrote each and who last edited it.
+const COMMENTS: &str = "query($owner: String!, $repo: String!, $number: Int!, $after: String) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) { comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { body lastEditedAt author { __typename login } editor { __typename login } } } } } }";
+
+/// A page of comments, and the cursor of the next page when there is one.
+struct CommentsPage {
+    comments: Vec<Comment>,
+    next: Option<String>,
+}
+
+/// The comments of a page of GitHub's answer to [`COMMENTS`], its `data`.
+/// An answer that names an error fails in octocrab, and one that lacks the
+/// page fails here: a mark read from part of the comments may be the wrong
+/// one.
+fn comments_page(data: &Value, number: u64) -> Result<CommentsPage, Error> {
+    let connection = &data["repository"]["pullRequest"]["comments"];
+    let nodes = connection["nodes"].as_array().ok_or_else(|| {
+        Error::Host(format!(
+            "GitHub gave no comments for pull request #{number}"
+        ))
+    })?;
+    let comments = nodes
+        .iter()
+        .filter_map(|c| {
+            Some(Comment {
+                author: written_by(c),
+                body: c["body"].as_str()?.to_owned(),
+            })
+        })
+        .collect();
+    let next = if connection["pageInfo"]["hasNextPage"].as_bool() == Some(true) {
+        let cursor = connection["pageInfo"]["endCursor"]
+            .as_str()
+            .ok_or_else(|| {
+                Error::Host(format!(
+                    "GitHub named no next page of the comments of pull request #{number}"
+                ))
+            })?;
+        Some(cursor.to_owned())
+    } else {
+        None
+    };
+    Ok(CommentsPage { comments, next })
+}
+
+/// Who wrote a comment's body as it stands, by GitHub's GraphQL comment:
+/// its author while it was never edited, else its last editor, who may be
+/// its author. A comment edited by an account GitHub no longer names has
+/// nobody, and neither has one whose author is gone.
+fn written_by(comment: &Value) -> String {
+    let edited = !comment["lastEditedAt"].is_null() || !comment["editor"].is_null();
+    let actor = if edited {
+        &comment["editor"]
+    } else {
+        &comment["author"]
+    };
+    rest_login(actor).unwrap_or_default()
+}
+
+/// An actor's login as GitHub's REST API spells it, which is how Tenir
+/// knows its bot: GraphQL names an app's bot without the `[bot]` that REST
+/// adds.
+fn rest_login(actor: &Value) -> Option<String> {
+    let login = actor["login"].as_str().filter(|l| !l.is_empty())?;
+    Some(
+        if actor["__typename"].as_str() == Some("Bot") && !login.ends_with("[bot]") {
+            format!("{login}[bot]")
+        } else {
+            login.to_owned()
+        },
+    )
 }
 
 /// The GraphQL call that merges a pull request with the merge commit
@@ -1349,7 +1450,8 @@ async fn prepare(
     };
     // What the card says was made on main as it was then: where main moved
     // since in what the card reads, Tenir posts a new card, and the person
-    // accepts that one.
+    // accepts that one. The card is Tenir's latest that nobody edited, the
+    // one the keeper reads and the draft is committed from.
     let mut comments: Vec<Value> = Vec::new();
     for page in 1.. {
         let found: Value = client
@@ -1366,15 +1468,7 @@ async fn prepare(
             break;
         }
     }
-    let card_main = comments
-        .iter()
-        .rev()
-        .find(|c| {
-            c["user"]["login"]
-                .as_str()
-                .is_some_and(|l| l.eq_ignore_ascii_case(acceptance.bot))
-                && c["body"].as_str().is_some_and(crate::drafted::is_card)
-        })
+    let card_main = tenir_card(&comments, acceptance.bot)
         .and_then(|c| crate::drafted::card_main(c["body"].as_str().unwrap_or_default()));
     if let Some(card_main) = card_main
         && !main.is_empty()
@@ -1519,11 +1613,12 @@ async fn run_workflow(
 
 /// Commits to the pull request, in the person's name, the files of Tenir's
 /// draft that its head lacks, and gives the new head when it made a commit.
-/// The draft is the one on Tenir's latest card: the last comment with
-/// Tenir's mark that the charter's bot wrote. A comment from anyone else
-/// counts for nothing, and a card that was edited after Tenir posted it
-/// gives nothing to commit, since anyone who may write to the repository
-/// may edit a comment. A file the person changed after the card is theirs.
+/// The draft is the one on Tenir's latest card that nobody edited
+/// ([`tenir_card`]). A comment from anyone else counts for nothing, and
+/// neither does a card edited after Tenir posted it, since anyone who may
+/// write to the repository may edit a comment: when every card was edited,
+/// nothing is committed and accepting stops. A file the person changed
+/// after the card is theirs.
 async fn commit_draft(
     client: &Octocrab,
     base: &str,
@@ -1549,12 +1644,14 @@ async fn commit_draft(
             break;
         }
     }
-    let Some(card) = comments.iter().rev().find(|c| {
-        c["user"]["login"]
-            .as_str()
-            .is_some_and(|login| login.eq_ignore_ascii_case(acceptance.bot))
-            && c["body"].as_str().is_some_and(drafted::is_card)
-    }) else {
+    let Some(card) = tenir_card(&comments, acceptance.bot) else {
+        // Every card of Tenir's was edited after it was posted: none holds,
+        // and the keeper posts a new one.
+        if comments.iter().any(|c| bot_card(c, acceptance.bot)) {
+            return Err(Error::Host(format!(
+                "Tenir's card on pull request #{number} was edited after Tenir posted it, and anyone who may write to the repository may edit a comment, so it holds nothing and tenir accept commits nothing: Tenir posts a new card by itself; read it, then accept again"
+            )));
+        }
         return Ok(None);
     };
     // A card from before Tenir put its drafts in its cards holds none: the
@@ -1571,7 +1668,6 @@ async fn commit_draft(
             "Tenir's card on pull request #{number} holds files outside {dir}/: nothing is committed"
         )));
     }
-    let edited = card["updated_at"] != card["created_at"];
     let mut lacking = Vec::new();
     for (path, bytes) in &draft.files {
         let now = read_at(client, base, path, head).await?;
@@ -1600,11 +1696,6 @@ async fn commit_draft(
     }
     if lacking.is_empty() {
         return Ok(None);
-    }
-    if edited {
-        return Err(Error::Host(format!(
-            "Tenir's card on pull request #{number} was edited after Tenir posted it, so tenir accept does not commit its draft: commit the files to the pull request yourself"
-        )));
     }
     let same = pull["head"]["repo"]["id"].as_u64().is_some()
         && pull["head"]["repo"]["id"] == pull["base"]["repo"]["id"];

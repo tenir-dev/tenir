@@ -4265,7 +4265,10 @@ where
         // another start, and is said again.
         let key = format!("Its merge waits for the drivers seen without a leader since {since}.");
         let said = self.host.comments(&found.change).await?;
-        if !said.iter().any(|c| c.body.contains(&key)) {
+        if !said
+            .iter()
+            .any(|c| c.author == found.author && c.body.contains(&key))
+        {
             // What becomes of it is not the same inside a change under way,
             // which fails its step once the wait is overdue.
             let then = match overdue {
