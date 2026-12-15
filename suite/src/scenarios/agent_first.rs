@@ -4009,6 +4009,7 @@ mod tests {
                 answers,
                 ended: Some(204),
                 error: None,
+                reached_ms: None,
                 cut: false,
             };
             let trial::Verdict::Refused(why) = trial::judge(

@@ -161,6 +161,12 @@ pub struct Seen {
     /// The status of the `DELETE` that ended the session, when it was sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<u16>,
+    /// Milliseconds from the first request's sending to the sending of the
+    /// first request that got past the door and the session driver, which
+    /// the start is counted from, when one did: an answer neither of theirs,
+    /// or a request that timed out while the router waited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reached_ms: Option<u64>,
     /// What stopped the Job before it could ask, when something did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -226,7 +232,7 @@ pub fn read(log: &str) -> Option<Seen> {
 }
 
 /// The start a Job's line measured, as [`judge`] reads it: from the
-/// sending of the first request that went past the door and the session
+/// sending of the first request that got past the door and the session
 /// driver to the first answer that is neither theirs nor the router's
 /// "still resuming" or "no worker has room".
 pub fn measured_start(seen: &Seen) -> Option<u64> {
@@ -234,22 +240,47 @@ pub fn measured_start(seen: &Seen) -> Option<u64> {
         .answers
         .iter()
         .position(|a| !goes_on(a.status, &a.said, a.door.as_deref()))?;
-    Some(
-        seen.answers[at]
-            .after_ms
-            .saturating_sub(reached_at(seen, at)),
-    )
+    let reached = reached_ms(seen).unwrap_or(seen.answers[at].sent_ms);
+    Some(seen.answers[at].after_ms.saturating_sub(reached))
 }
 
-/// When the request was sent that began the start the answer at `at`
-/// ends: the first after the last answer of the door's or the driver's own
-/// before it. A request they answered never reached the agent.
-fn reached_at(seen: &Seen, at: usize) -> u64 {
-    seen.answers[..at]
+/// When the first request that got past the door and the driver was sent:
+/// the Job's own, or the first answer of neither of theirs in a line that
+/// does not say it. A request they answered never reached the agent.
+fn reached_ms(seen: &Seen) -> Option<u64> {
+    seen.reached_ms.or_else(|| {
+        seen.answers
+            .iter()
+            .find(|a| whose(a.status, &a.said, a.door.as_deref()).is_none())
+            .map(|a| a.sent_ms)
+    })
+}
+
+/// The first answer of the door's or the driver's own, among the first
+/// `upto`, to a request sent after the one that reached Agent Substrate at
+/// `reached`: one that falls inside the start.
+fn theirs_after(seen: &Seen, reached: u64, upto: usize) -> Option<&Answer> {
+    seen.answers[..upto]
         .iter()
-        .rposition(|a| whose(a.status, &a.said, a.door.as_deref()).is_some())
-        .and_then(|last| seen.answers.get(last + 1))
-        .map_or(0, |a| a.sent_ms)
+        .find(|a| a.sent_ms > reached && whose(a.status, &a.said, a.door.as_deref()).is_some())
+}
+
+/// What a trial whose start an answer of the door's or the driver's fell
+/// inside says: its measurement tells nothing.
+fn inside_the_start(reached: u64, theirs: &Answer) -> Verdict {
+    let who = match whose(theirs.status, &theirs.said, theirs.door.as_deref()) {
+        Some(NotTheAgent::Driver) => "the team's session driver's own",
+        _ => "the door's own",
+    };
+    let door = theirs
+        .door
+        .as_deref()
+        .map_or_else(String::new, |d| format!(" ({})", shown_within(d, 40)));
+    Verdict::Failed(format!(
+        "Its measurement tells nothing: a request reached Agent Substrate {} after the first, and before the agent's own first answer came an answer that was {who}, {}{door}. A start counted across it could read shorter or longer than it was, so the trial tells nothing of the image, and a later trial may run.",
+        seconds(reached),
+        said(theirs)
+    ))
 }
 
 /// What the Job does with an answer: waits on, or stops. It waits while
@@ -526,11 +557,14 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
         .answers
         .iter()
         .position(|a| !goes_on(a.status, &a.said, a.door.as_deref()));
+    let reached = reached_ms(seen);
     let Some(at) = started else {
         let last = seen.answers.last().unwrap_or(first);
-        // The door or the driver answered last: the trial did not reach
-        // the agent, whatever came before.
-        if let Some(who) = whose(last.status, &last.said, last.door.as_deref()) {
+        // No request got past the door and the driver: the trial did not
+        // reach the agent.
+        if reached.is_none()
+            && let Some(who) = whose(last.status, &last.said, last.door.as_deref())
+        {
             let who = match who {
                 NotTheAgent::Door => "the door's own",
                 NotTheAgent::Driver => "the team's session driver's own",
@@ -546,18 +580,23 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
                 said(last)
             ));
         }
-        let waited = seconds(
-            last.after_ms
-                .saturating_sub(reached_at(seen, seen.answers.len())),
-        );
-        // What the router said since the last answer of the door's or the
-        // driver's own.
-        let since = seen
+        let reached = reached.unwrap_or(0);
+        // The door or the driver answered after a request had reached
+        // Agent Substrate: what the start came to is not known.
+        if let Some(theirs) = theirs_after(seen, reached, seen.answers.len()) {
+            return inside_the_start(reached, theirs);
+        }
+        // What the router said from the request that reached it on.
+        let since: Vec<&Answer> = seen
             .answers
             .iter()
-            .rposition(|a| whose(a.status, &a.said, a.door.as_deref()).is_some())
-            .map_or(0, |i| i + 1);
-        if seen.answers[since..].iter().all(|a| no_room(&a.said)) {
+            .filter(|a| {
+                a.sent_ms >= reached && whose(a.status, &a.said, a.door.as_deref()).is_none()
+            })
+            .collect();
+        let last = since.last().copied().unwrap_or(last);
+        let waited = seconds(last.after_ms.saturating_sub(reached));
+        if !since.is_empty() && since.iter().all(|a| no_room(&a.said)) {
             return Verdict::NoRoom(format!(
                 "no worker of the pool had room for its one session at the draft allocation of {} CPU and {} for {}: Agent Substrate answered {}",
                 ran.cpu,
@@ -588,9 +627,14 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
         ));
     };
     let answer = &seen.answers[at];
-    // The start is timed from the request that went past the door and the
-    // driver: one they answered never reached the agent.
-    let start = answer.after_ms.saturating_sub(reached_at(seen, at));
+    // The start is timed from the first request that got past the door and
+    // the driver: one they answered never reached the agent. An answer of
+    // theirs after it, before the agent's, leaves the start unknown.
+    let reached = reached.unwrap_or(answer.sent_ms);
+    if let Some(theirs) = theirs_after(seen, reached, at) {
+        return inside_the_start(reached, theirs);
+    }
+    let start = answer.after_ms.saturating_sub(reached);
     if crashed(&answer.said) {
         if smaller {
             return Verdict::Failed(format!(
@@ -1282,6 +1326,7 @@ mod tests {
             ],
             ended: Some(204),
             error: None,
+            reached_ms: None,
             cut: false,
         };
         let verdict = judge(
@@ -1321,6 +1366,7 @@ mod tests {
             ],
             ended: Some(204),
             error: None,
+            reached_ms: None,
             cut: false,
         };
         let Verdict::Refused(why) =
@@ -1338,6 +1384,7 @@ mod tests {
             answers: vec![answer(404, 1_000, "<a href=x>not found</a> <!-- x -->")],
             ended: Some(204),
             error: None,
+            reached_ms: None,
             cut: false,
         };
         let Verdict::Refused(why) = judge(&seen, "/healthz", &at("1"), &at("1"), &[]) else {
@@ -1405,6 +1452,7 @@ mod tests {
             answers: vec![answer(404, 31, "no such agent\n")],
             ended: Some(404),
             error: None,
+            reached_ms: None,
             cut: false,
         };
         let verdict = judge(&seen, "/healthz", &at("1"), &at("1"), &["80/tcp".into()]);
@@ -1435,6 +1483,7 @@ mod tests {
             ],
             ended: Some(204),
             error: None,
+            reached_ms: None,
             cut: false,
         };
         assert_eq!(
@@ -1534,6 +1583,7 @@ mod tests {
             ],
             ended: Some(204),
             error: None,
+            reached_ms: None,
             cut: false,
         };
         let verdict = judge(
@@ -1627,6 +1677,7 @@ mod tests {
             ],
             ended: Some(204),
             error: None,
+            reached_ms: None,
             cut: false,
         };
         assert_eq!(
@@ -1647,6 +1698,7 @@ mod tests {
             answers: vec![answer(200, 12_000, "ok")],
             ended: Some(204),
             error: None,
+            reached_ms: None,
             cut: false,
         };
         // 12 s at 1 CPU is 3 s at 4 CPU: it holds at the declared size.
@@ -1780,6 +1832,7 @@ mod tests {
             answers,
             ended: Some(204),
             error: None,
+            reached_ms: None,
             cut: false,
         };
         assert!(line(&seen).len() > TERMINATION_BYTES_MAX);
@@ -1802,6 +1855,7 @@ mod tests {
             answers: vec![answer(200, 10, &"x".repeat(SAID_CHARS_MAX + 50))],
             ended: Some(204),
             error: None,
+            reached_ms: None,
             cut: false,
         };
         let log = format!("noise\n{}\n{RESULT_PREFIX}not json\n", line(&seen));
