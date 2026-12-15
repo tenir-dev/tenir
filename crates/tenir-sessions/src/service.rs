@@ -741,6 +741,9 @@ impl<S: AgentSource, L: Lease> Service<S, L> {
                 .file
                 .versions
                 .iter()
+                // Only a template the driver made from this file: a version
+                // whose entry failed to read never had one made.
+                .filter(|v| v.template.is_ok())
                 .filter_map(|v| v.name.clone())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
