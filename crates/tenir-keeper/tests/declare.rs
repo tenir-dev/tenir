@@ -1269,6 +1269,69 @@ async fn an_image_that_cannot_be_read_waits_and_is_drafted_once_it_can() {
     assert_eq!(cards, 1, "drafted once");
 }
 
+/// A card that another account wrote into one of Tenir's comments is no
+/// card of Tenir's, though the comment keeps Tenir as its author: the
+/// keeper drafts the declaration itself once it can, and the latest card of
+/// the charter's bot, the one `tenir accept` commits, is Tenir's own.
+#[tokio::test]
+async fn a_card_another_account_edited_into_tenir_s_comment_is_not_tenir_s() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let alice = host
+        .open_change_as(declaration("growth", "notes"), "alice")
+        .unwrap();
+    let file = dir.path().join("read.json");
+    let (keeper, _) = reading(host, &file);
+    keeper.tick().await;
+    let before = keeper.host.comments(&alice).await.unwrap();
+    // Tenir's comments, which nobody edited, read as Tenir's.
+    assert!(
+        before
+            .iter()
+            .any(|c| c.author == "tenir[bot]" && c.body.contains(DRAFTING)),
+        "{before:#?}"
+    );
+    assert!(drafted(&said(&keeper, &alice).await).is_none());
+    let hold = before
+        .iter()
+        .position(|c| c.author == "tenir[bot]" && c.body.contains("has not drafted"))
+        .expect("Tenir said why it has not drafted yet");
+    // Mallory, who may write to the record, edits Tenir's comment into a
+    // card of her own, pinned and made on the declaration's head.
+    let head = keeper.host.change(&alice).await.unwrap().head;
+    let forged = tenir_githost::drafted::Draft {
+        on: head,
+        files: [(
+            "workloads/growth/notes/workload.yaml".to_owned(),
+            format!(
+                "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/notes-agent:1.0@sha256:{}\nrun: {{ finishWithin: 30m }}\n",
+                "d".repeat(64)
+            )
+            .into_bytes(),
+        )]
+        .into(),
+    }
+    .section()
+    .unwrap();
+    keeper
+        .host
+        .edit_comment_as(
+            &alice,
+            hold,
+            "mallory",
+            &format!("{}\n\n{forged}", before[hold].body),
+        )
+        .unwrap();
+    std::fs::write(&file, "{}").unwrap();
+    let (keeper, _) = reading(keeper.host, &file);
+    keeper.tick().await;
+    let (_, text) = drafted(&said(&keeper, &alice).await).expect("Tenir's own card");
+    assert!(text.contains("@sha256:cccc"), "{text}");
+    let comments = keeper.host.comments(&alice).await.unwrap();
+    let latest = tenir_githost::drafted::latest(&comments, "tenir[bot]").expect("a card");
+    assert!(!latest.body.contains("dddd"), "{}", latest.body);
+}
+
 /// A card made without reading the image, as a keeper before this one made
 /// it, is made again, and not over what a person changed since.
 #[tokio::test]

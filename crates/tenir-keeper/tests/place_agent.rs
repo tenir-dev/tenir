@@ -4570,6 +4570,117 @@ async fn a_trial_that_failed_for_a_passing_reason_is_run_again_for_the_next_card
     assert!(second.contains("cold start 1.4 s"), "{second}");
 }
 
+/// A trial's mark in a card that another account edited is not carried,
+/// though the card keeps Tenir as its author: anyone who may write to the
+/// record may edit any comment. Here the mark of a pass is rewritten into
+/// a faster one, and the next card runs the trial again, which refuses the
+/// image, where the forged mark would have carried a pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trial_s_mark_that_another_account_edited_is_not_carried() {
+    let record = all_placed();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let helper = keeper
+        .host
+        .open_change_as(declared_agent("helper"), "alice")
+        .unwrap();
+    *tries.seen.lock().unwrap() = Some(started_in(1_400));
+    tick_until(&keeper, &door, 16, |k| {
+        card_of(k, &helper).is_some() && trial_entries(k).is_empty()
+    })
+    .await;
+    let comments = futures_lite_block(keeper.host.comments(&helper));
+    let at = comments
+        .iter()
+        .position(|c| c.body.contains(tenir_keeper::draft::DRAFTED))
+        .unwrap();
+    let card = comments[at].body.clone();
+    assert_eq!(comments[at].author, "tenir[bot]", "{comments:#?}");
+    let mark = card
+        .lines()
+        .find(|l| tenir_keeper::agent_trial::has_run_mark(l))
+        .expect("a pass's mark")
+        .to_owned();
+    let key = mark.split_whitespace().nth(2).unwrap().to_owned();
+    let (_, ran_at) = tenir_keeper::agent_trial::earlier_run(&card, &key).unwrap();
+    // Mallory, who may write to the record, rewrites the mark.
+    let forged = tenir_keeper::agent_trial::run_mark(&tenir_keeper::draft::TrialRun {
+        hash: key.clone(),
+        at: ran_at,
+        carried: false,
+        seen: started_in(100),
+    });
+    keeper
+        .host
+        .edit_comment_as(&helper, at, "mallory", &card.replace(&mark, &forged))
+        .unwrap();
+    // The image's next trial refuses it.
+    *tries.seen.lock().unwrap() = Some(tenir_keeper::agent_trial::Seen {
+        answers: vec![tenir_keeper::agent_trial::Answer {
+            status: 404,
+            after_ms: 1_200,
+            sent_ms: 0,
+            said: "not found".into(),
+            door: None,
+            class: tenir_keeper::agent_trial::Class::Agent,
+        }],
+        ended: Some(204),
+        error: None,
+        cut: false,
+    });
+    let charter = String::from_utf8(record.files["charter/lab.yaml"].clone()).unwrap();
+    let edited = keeper
+        .host
+        .open_change(tenir_githost::NewChange {
+            branch: "charter-notify".into(),
+            title: "Name a channel".into(),
+            body: String::new(),
+            files: [(
+                "charter/lab.yaml".to_owned(),
+                Some(
+                    charter
+                        .replace("allocation: ask", "allocation: ask\n# a note")
+                        .into_bytes(),
+                ),
+            )]
+            .into(),
+        })
+        .await
+        .unwrap();
+    keeper.host.approve(&edited, "avery").unwrap();
+    keeper.host.merge(&edited).await.unwrap();
+    let answered = |k: &DoorKeeper| {
+        futures_lite_block(k.host.comments(&helper))
+            .into_iter()
+            .skip(at + 1)
+            .any(|c| {
+                c.author == "tenir[bot]"
+                    && (c.body.contains(tenir_keeper::draft::DRAFTED)
+                        || c.body.contains("does not propose"))
+            })
+    };
+    tick_until(&keeper, &door, 20, |k| {
+        answered(k) && trial_entries(k).is_empty()
+    })
+    .await;
+    let said = bodies(&keeper, &helper);
+    assert_eq!(
+        tries.starts.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "tried again: {said:#?}"
+    );
+    assert!(
+        said.iter().any(|b| b.contains("does not propose")),
+        "{said:#?}"
+    );
+    assert!(
+        !said.iter().skip(at + 1).any(|b| b.contains("is not run again")),
+        "nothing carried: {said:#?}"
+    );
+}
+
 /// Only a pass with a start measured on a clean line is carried. A refusal
 /// is not: the next head of the same image runs the trial again, by which
 /// time the image is on the worker. Nor is a pass with no measured start:
