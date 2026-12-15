@@ -1988,3 +1988,32 @@ fn grants_come_last_and_the_hook_goes_after_the_door() {
         &retired
     ));
 }
+
+/// An open declaration sizes no pool and installs no platform: the planner
+/// reads the record, which holds no declaration, and a trial's entry on the
+/// platform runs its one session in the room the pool keeps for drafts,
+/// whatever its allocation says. So a trial's entry of 32 CPU and 500
+/// sessions at once leaves the plan as it is without it.
+#[test]
+fn a_trial_s_entry_changes_nothing_of_the_plan() {
+    let packs = Index::builtin().unwrap();
+    let record = agents_only();
+    let without = plan(&record, &lab(), &packs, &inputs(true));
+    let mut tried = record.clone();
+    let (accepted, dir) = record.workloads.iter().next().unwrap();
+    let huge = tenir_record::values::WorkloadRef {
+        name: tenir_record::Name::new("huge").unwrap(),
+        ..accepted.clone()
+    };
+    let mut entry = tenir_record::platform::PlacedAgent::of(&huge, &dir.workload, None).unwrap();
+    let platform = tried.platforms.get_mut(&lab()).unwrap();
+    entry.allocation.cpu = tenir_record::values::Quantity::parse("32").unwrap();
+    entry.allocation.memory = tenir_record::values::Quantity::parse("128Gi").unwrap();
+    entry.allocation.at_once = 500;
+    entry.trial = Some(7);
+    platform.agents.push(entry);
+    let with = plan(&tried, &lab(), &packs, &inputs(true));
+    assert_eq!(installs(&with), installs(&without));
+    assert_eq!(pool(&with), pool(&without));
+    assert_eq!(with.settings, without.settings);
+}

@@ -186,7 +186,74 @@ pub trait Trials: Send + Sync {
         &'a self,
         declaration: &'a Declaration,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+    /// Where the trial Job of a declared agent is, the Job that calls its
+    /// draft version through the door (`crate::agent_trial`), for the draft
+    /// `trial`, the hash of the entry it tries: a Job of another draft is
+    /// deleted and reads as not started. `None` for trials that run no
+    /// agent's trial, whose agents are drafted from their inspection alone,
+    /// as before the trial was built; the cluster's trials run it.
+    fn agent_trial<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+        _trial: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<AgentRun>> + Send + 'a>> {
+        Box::pin(async { None })
+    }
+    /// Starts the trial Job of a declared agent, labelled with the hash of
+    /// the draft it tries.
+    fn start_agent_trial<'a>(
+        &'a self,
+        _job: &'a Job,
+        _trial: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Err("these trials run no agent's trial".to_owned()) })
+    }
+    /// Whether the guard on the keeper's right to start a trial's Job in
+    /// `team`'s runs namespace is on the cluster: the policy that admits
+    /// from the keeper only the trial's own Job there, and its binding. The
+    /// keeper starts no trial without it, and the error says, in plain
+    /// words, what is missing.
+    fn agent_trial_guard<'a>(
+        &'a self,
+        _team: &'a tenir_record::Name,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Err("these trials start no agent's trial".to_owned()) })
+    }
+    /// Deletes a declared agent's trial Jobs, with their pods.
+    fn clean_agent_trial<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+    /// Deletes the trial Jobs of declaration `number` in `team`'s runs
+    /// namespace, with their pods: for a declaration that is closed or
+    /// accepted, whose trial ends at once.
+    fn end_agent_trial<'a>(
+        &'a self,
+        _team: &'a tenir_record::Name,
+        _number: u64,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
 }
+
+/// Where a declared agent's trial Job is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentRun {
+    /// No Job of this draft's.
+    NotStarted,
+    /// Its Job is there, and its pod has started no container yet: the
+    /// image has not run.
+    Pending,
+    Running,
+    /// The Job ended: what it printed, when its line reads, or why nothing
+    /// can be read of it.
+    Ended(Result<crate::agent_trial::Seen, String>),
+}
+
+/// The annotation that names the draft an agent's trial Job tries.
+pub const AGENT_TRIAL_ANNOTATION: &str = "tenir.dev/trial-of";
 
 /// Trials on the cluster the keeper runs in.
 pub struct ClusterTrials {
@@ -863,6 +930,204 @@ impl Trials for ClusterTrials {
         declaration: &'a Declaration,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(ClusterTrials::clean(self, declaration))
+    }
+
+    fn agent_trial<'a>(
+        &'a self,
+        declaration: &'a Declaration,
+        trial: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<AgentRun>> + Send + 'a>> {
+        Box::pin(async move { Some(ClusterTrials::agent_trial(self, declaration, trial).await) })
+    }
+
+    fn start_agent_trial<'a>(
+        &'a self,
+        job: &'a Job,
+        trial: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut job = job.clone();
+            job.metadata
+                .annotations
+                .get_or_insert_with(Default::default)
+                .insert(AGENT_TRIAL_ANNOTATION.into(), trial.to_owned());
+            let namespace = job.metadata.namespace.clone().unwrap_or_default();
+            self.writer
+                .start_job(&namespace, &job)
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn agent_trial_guard<'a>(
+        &'a self,
+        team: &'a tenir_record::Name,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(ClusterTrials::agent_trial_guard(self, team))
+    }
+
+    fn clean_agent_trial<'a>(
+        &'a self,
+        declaration: &'a Declaration,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.delete_agent_jobs(&declaration.workload.team, declaration.change.number))
+    }
+
+    fn end_agent_trial<'a>(
+        &'a self,
+        team: &'a tenir_record::Name,
+        number: u64,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.delete_agent_jobs(team, number))
+    }
+}
+
+impl ClusterTrials {
+    /// Whether the guard on the keeper's right in `team`'s runs namespace is
+    /// on the cluster, as Tenir renders it: the admission policy, failing
+    /// closed, and its binding, which denies. Without it the keeper's right
+    /// to create Jobs there is not used.
+    async fn agent_trial_guard(&self, team: &tenir_record::Name) -> Result<(), String> {
+        use k8s_openapi::api::admissionregistration::v1::{
+            ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,
+        };
+        let name = tenir_packs::render::session_driver::trial_guard(team);
+        let namespace = tenir_record::agent::runs_namespace(team);
+        let missing = |what: String| {
+            format!(
+                "the guard that lets the keeper start only the trial's own Job in {namespace} is not on the cluster: {what}"
+            )
+        };
+        let policy = self
+            .reader
+            .get::<ValidatingAdmissionPolicy>(&name)
+            .await
+            .map_err(|e| missing(format!("Tenir could not read its policy {name}: {e}")))?
+            .ok_or_else(|| missing(format!("no admission policy {name}")))?;
+        let spec = policy.spec.unwrap_or_default();
+        if spec.failure_policy.as_deref().is_some_and(|f| f != "Fail") {
+            return Err(missing(format!("its policy {name} does not fail closed")));
+        }
+        if spec.validations.unwrap_or_default().is_empty() {
+            return Err(missing(format!("its policy {name} holds no rule")));
+        }
+        let binding = self
+            .reader
+            .get::<ValidatingAdmissionPolicyBinding>(&name)
+            .await
+            .map_err(|e| missing(format!("Tenir could not read its binding {name}: {e}")))?
+            .ok_or_else(|| missing(format!("no binding {name} of its policy")))?;
+        let spec = binding.spec;
+        let denies = spec.validation_actions.iter().any(|a| a == "Deny");
+        if spec.policy_name != name || !denies {
+            return Err(missing(format!(
+                "its binding {name} does not deny what its policy refuses"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Deletes the trial Jobs of declaration `number` in `team`'s runs
+    /// namespace.
+    async fn delete_agent_jobs(&self, team: &tenir_record::Name, number: u64) {
+        let namespace = tenir_record::agent::runs_namespace(team);
+        for job in self.jobs_of(team, number).await.unwrap_or_default() {
+            let name = job.metadata.name.unwrap_or_default();
+            let _ = self.writer.delete_job(&namespace, &name).await;
+        }
+    }
+
+    /// A declared agent's trial Jobs, in its team's runs namespace.
+    async fn agent_jobs(&self, declaration: &Declaration) -> Result<Vec<Job>, String> {
+        self.jobs_of(&declaration.workload.team, declaration.change.number)
+            .await
+    }
+
+    /// The trial Jobs of declaration `number` in `team`'s runs namespace.
+    async fn jobs_of(&self, team: &tenir_record::Name, number: u64) -> Result<Vec<Job>, String> {
+        let namespace = tenir_record::agent::runs_namespace(team);
+        let params = ListParams::default().labels(&format!(
+            "{DECLARATION_LABEL}={number},tenir.dev/job=agent-trial"
+        ));
+        self.reader
+            .list_in::<Job>(&namespace, &params)
+            .await
+            .map(|list| list.items)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn agent_trial(&self, declaration: &Declaration, trial: &str) -> AgentRun {
+        let namespace = tenir_record::agent::runs_namespace(&declaration.workload.team);
+        let jobs = match self.agent_jobs(declaration).await {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                return AgentRun::Ended(Err(format!(
+                    "Tenir could not read the trial's Jobs in {namespace}: {e}"
+                )));
+            }
+        };
+        let of = |job: &Job| {
+            job.metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(AGENT_TRIAL_ANNOTATION))
+                .is_some_and(|t| t == trial)
+        };
+        // A Job of another draft, or a head before this one, is stale.
+        for stale in jobs.iter().filter(|j| !of(j)) {
+            let name = stale.metadata.name.clone().unwrap_or_default();
+            let _ = self.writer.delete_job(&namespace, &name).await;
+        }
+        let Some(job) = jobs.iter().find(|j| of(j)) else {
+            return AgentRun::NotStarted;
+        };
+        let found = result_of(job);
+        let name = job.metadata.name.clone().unwrap_or_default();
+        let params = ListParams::default().labels(&format!("job-name={name}"));
+        let pods = match self.reader.list_in::<Pod>(&namespace, &params).await {
+            Ok(pods) => pods.items,
+            Err(e) => {
+                return AgentRun::Ended(Err(format!("Tenir could not read the trial's pod: {e}")));
+            }
+        };
+        let statuses = || {
+            pods.iter()
+                .filter_map(|p| p.status.as_ref())
+                .flat_map(|s| s.container_statuses.clone().unwrap_or_default())
+        };
+        if found.state == JobState::Running {
+            // A pod that started no container has not run the image.
+            let started = statuses().any(|c| {
+                c.state
+                    .as_ref()
+                    .is_some_and(|s| s.running.is_some() || s.terminated.is_some())
+            });
+            return if started {
+                AgentRun::Running
+            } else {
+                AgentRun::Pending
+            };
+        }
+        // The Job's line, from its container's termination message, which
+        // the pod's status holds: the keeper reads pods already, and needs
+        // no right to read their logs.
+        let log: String = statuses()
+            .filter_map(|c| c.state.and_then(|s| s.terminated).and_then(|t| t.message))
+            .collect::<Vec<_>>()
+            .join("\n");
+        match crate::agent_trial::read(&log) {
+            Some(seen) => AgentRun::Ended(Ok(seen)),
+            None => AgentRun::Ended(Err(match found.state {
+                JobState::Failed { reason, message } => format!(
+                    "The trial's Job ended without a result: {} {}, within its {} s.",
+                    crate::draft::shown_within(&reason, 60),
+                    crate::draft::shown_within(&message, 200),
+                    crate::agent_trial::JOB_DEADLINE_SECONDS
+                ),
+                _ => "The trial's Job ended, and its termination message holds no result Tenir can read.".into(),
+            })),
+        }
     }
 }
 

@@ -3720,6 +3720,10 @@ impl World {
                 Some(pr) => ok(pr.json()),
                 None => missing(),
             },
+            // Main has not moved past a pull request here.
+            ("GET", ["compare", _]) => {
+                ok(json!({ "behind_by": 0, "base_commit": { "sha": sha(0) } }))
+            }
             ("GET", ["pulls", n, "files"]) => {
                 match self.pulls.get(&n.parse().unwrap_or_default()) {
                     Some(pr) => ok(json!(

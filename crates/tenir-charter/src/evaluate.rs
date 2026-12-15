@@ -358,6 +358,20 @@ impl Judge<'_> {
                 missing.join(", ")
             ));
         }
+        // An agent's image reaches the charter's registry by Tenir's stage
+        // of a declared image, by its digest: a file that names one from
+        // elsewhere was written by hand, and is refused. A charter that
+        // names no registry refuses nothing here.
+        let brings_image = !matches!(
+            &c.change,
+            Change::WorkloadChanged { fields, .. } if !fields.iter().any(|f| f == "image")
+        );
+        if workload.is_agent()
+            && brings_image
+            && let Some(why) = image_outside_registry(workload, charter)
+        {
+            return refused(why);
+        }
         let resize = matches!(
             &c.change,
             Change::WorkloadChanged { fields, .. } if fields.iter().all(|f| f == "allocation")
@@ -1105,6 +1119,20 @@ fn agent_charter_faults(
     faults
 }
 
+/// The words for an agent's image outside the charter's registry, where the
+/// charter names one.
+fn image_outside_registry(workload: &Workload, charter: &Charter) -> Option<String> {
+    let registry = charter.registry()?;
+    let under = format!("{}/", registry.wraps().as_str().trim_end_matches('/'));
+    (!workload.image.as_str().starts_with(&under)).then(|| {
+        format!(
+            "the agent's image {} is not in the charter's registry, {}: declare the image instead, with tenir declare --agent, and Tenir copies it there by its digest and drafts the agent's file",
+            workload.image,
+            registry.wraps()
+        )
+    })
+}
+
 /// The words for an agent whose model's credential the charter does not
 /// define: its file could not be rendered, and no one's approval mends that.
 /// It asks the charter the way the renderer does.
@@ -1285,6 +1313,26 @@ mod tests {
             .into_iter()
             .map(|(rule, _)| rule)
             .collect()
+    }
+
+    /// Where the charter names a registry, an agent's image outside it is
+    /// refused with what to do; a charter that names none refuses nothing.
+    #[test]
+    fn an_agent_s_image_outside_the_charter_s_registry_is_refused_only_where_it_names_one() {
+        let mut workload: Workload =
+            tenir_record::parse::from_yaml(DIGEST_BOT).expect("the workload reads");
+        let mut with = charter("{ host: api.openai.com, env: OPENAI_API_KEY }");
+        assert_eq!(image_outside_registry(&workload, &with), None);
+        workload.image = tenir_record::values::ImageRef::parse(&format!(
+            "docker.io/acme/digest-bot@sha256:{}",
+            "61".repeat(32)
+        ))
+        .unwrap();
+        let why = image_outside_registry(&workload, &with).expect("refused");
+        assert!(why.contains("declare the image instead"), "{why}");
+        with.registry = None;
+        with.must_reuse.registry = None;
+        assert_eq!(image_outside_registry(&workload, &with), None);
     }
 
     #[test]

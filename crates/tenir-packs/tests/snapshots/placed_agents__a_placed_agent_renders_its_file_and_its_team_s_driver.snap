@@ -12,6 +12,7 @@ platform/lab/system/door/namespace.yaml
 platform/lab/system/door/network-policy.yaml
 platform/lab/system/tenir-credentials/policy.yaml
 platform/lab/system/tenir-credentials/restart.yaml
+platform/lab/system/tenir-runs-growth/keeper-trial.yaml
 platform/lab/system/tenir-runs-growth/namespace.yaml
 platform/lab/system/tenir-runs-growth/scenario.yaml
 platform/lab/system/tenir-runs-growth/session-driver-workers.yaml

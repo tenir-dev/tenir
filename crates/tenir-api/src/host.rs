@@ -86,6 +86,13 @@ pub fn draft_lacking(
             .map(|then| then.files.get(&file).map(Vec::as_slice));
         if drafted::lacks(&bytes, has, had) {
             lacking.insert(file, Some(bytes));
+        } else if let Some((now, tried)) = has.and_then(|has| drafted::image_differs(&bytes, has)) {
+            // What is accepted is what the card tried.
+            bail!(drafted::image_differs_words(
+                "the pull request's head",
+                &now,
+                &tried
+            ));
         }
     }
     Ok(lacking)

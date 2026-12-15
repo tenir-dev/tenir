@@ -124,7 +124,7 @@ data:
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       connect_timeout: 2s
       load_assignment:
-        cluster_name: routes-d7994951917dcfdfb7d9b6d05c1a3ca3212e57da6624db83ac0fcf1cb4ccd26d
+        cluster_name: routes-e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
         endpoints:
         - lb_endpoints:
           - endpoint:
@@ -132,7 +132,7 @@ data:
                 socket_address:
                   address: "127.0.0.1"
                   port_value: 8081
-      name: routes-d7994951917dcfdfb7d9b6d05c1a3ca3212e57da6624db83ac0fcf1cb4ccd26d
+      name: routes-e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
       type: STATIC
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       cluster_type:
@@ -392,7 +392,7 @@ data:
           - name: envoy.filters.http.upstream_codec
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.upstream_codec.v3.UpstreamCodec
-    version_info: d7994951917dcfdfb7d9b6d05c1a3ca3212e57da6624db83ac0fcf1cb4ccd26d
+    version_info: e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
   lds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.listener.v3.Listener
@@ -504,6 +504,10 @@ data:
                     metadata_namespace: tenir.door.answer
                     type: STRING
                   remove: false
+            - disabled: true
+              name: mark_agent_answer
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
             - name: drop_foreign_door_headers
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.common.matching.v3.ExtensionWithMatcher
@@ -886,7 +890,7 @@ data:
                     append_action: OVERWRITE_IF_EXISTS_OR_ADD
                     header:
                       key: tenir-door-status
-                      value: d7994951917dcfdfb7d9b6d05c1a3ca3212e57da6624db83ac0fcf1cb4ccd26d
+                      value: e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
             http_filters:
             - name: envoy.filters.http.router
               typed_config:
@@ -960,7 +964,7 @@ data:
             stat_prefix: stop
       ignore_global_conn_limit: true
       name: stop
-    version_info: d7994951917dcfdfb7d9b6d05c1a3ca3212e57da6624db83ac0fcf1cb4ccd26d
+    version_info: e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
   rds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
@@ -978,10 +982,10 @@ data:
             headers:
             - name: tenir-door-status
               string_match:
-                exact: d7994951917dcfdfb7d9b6d05c1a3ca3212e57da6624db83ac0fcf1cb4ccd26d
-            path: /routes/d7994951917dcfdfb7d9b6d05c1a3ca3212e57da6624db83ac0fcf1cb4ccd26d
+                exact: e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
+            path: /routes/e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
           route:
-            cluster: routes-d7994951917dcfdfb7d9b6d05c1a3ca3212e57da6624db83ac0fcf1cb4ccd26d
+            cluster: routes-e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
             prefix_rewrite: /ready
             timeout: 5s
           typed_per_filter_config:
@@ -1120,6 +1124,16 @@ data:
                               regex: claims/[a-z0-9]([a-z0-9-]*[a-z0-9])?
                       principals:
                       - any: true
+            mark_agent_answer:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutationPerRoute
+              mutations:
+                response_mutations:
+                - append:
+                    append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                    header:
+                      key: tenir-door-agent
+                      value: "%RESP(x-envoy-upstream-service-time)%"
+                    keep_empty_value: false
         - direct_response:
             body:
               inline_string: |
@@ -1281,6 +1295,16 @@ data:
                               regex: growth/[a-z0-9]([a-z0-9-]*[a-z0-9])?
                       principals:
                       - any: true
+            mark_agent_answer:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutationPerRoute
+              mutations:
+                response_mutations:
+                - append:
+                    append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                    header:
+                      key: tenir-door-agent
+                      value: "%RESP(x-envoy-upstream-service-time)%"
+                    keep_empty_value: false
         - direct_response:
             body:
               inline_string: |
@@ -1375,9 +1399,9 @@ data:
           typed_per_filter_config:
             hold_to_team:
               "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
-    version_info: d7994951917dcfdfb7d9b6d05c1a3ca3212e57da6624db83ac0fcf1cb4ccd26d
+    version_info: e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
   routes-version: |
-    d7994951917dcfdfb7d9b6d05c1a3ca3212e57da6624db83ac0fcf1cb4ccd26d
+    e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
   sds-client.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret

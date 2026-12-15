@@ -136,6 +136,10 @@ pub enum Error {
     NotMergeable { number: u64, why: String },
     #[error("{0}")]
     Host(String),
+    /// A merge of the branch named that stopped on a conflict, and was
+    /// aborted.
+    #[error("{0} cannot be merged without a conflict")]
+    Conflict(String),
 }
 
 pub trait GitHost {

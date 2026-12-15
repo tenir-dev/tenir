@@ -306,9 +306,9 @@ pub fn file(workload: &Workload) -> String {
 pub const AGENT_PORT: u16 = 80;
 
 /// The resume time the draft of an agent proposes when its owner names
-/// none: the longest the gate accepts, and the longest a cold start may
-/// take at the CPU limit before the trial refuses the image.
-/// Not measured: the trial is not built yet.
+/// none and no trial measured its start: the longest the gate accepts, and
+/// the longest a cold start may take at the CPU limit before the trial
+/// refuses the image. A trial's measured start replaces it ([`with_trial`]).
 pub const PROPOSED_RESUME: &str = "8s";
 
 /// Why an agent's draft is held, when it is: the image was not read, or,
@@ -575,6 +575,90 @@ pub struct AgentDraft {
     /// What the owner should do before accepting: said under the card. None
     /// of it stops the draft.
     pub warnings: Vec<String>,
+    /// What the trial measured, when the image ran once before the draft.
+    pub trial: Option<Trialled>,
+}
+
+/// What an agent's trial found, for its card: tried and passed, tried and
+/// told nothing, or not tried, with the size it ran at beside the declared
+/// one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trialled {
+    pub outcome: crate::agent_trial::Outcome,
+    /// The size the trial ran at, or would have: the charter's draft
+    /// allocation.
+    pub ran: crate::agent_trial::Size,
+    /// The size the draft proposes.
+    pub declared: crate::agent_trial::Size,
+    /// The declared hosts the trial could not reach, since the charter does
+    /// not let the team reach them.
+    pub outside: Vec<tenir_record::values::Host>,
+    /// When the trial ran, for a trial that ran: a card made again carries
+    /// it and runs none ([`crate::agent_trial::run_mark`]).
+    pub run: Option<TrialRun>,
+}
+
+/// When a trial ran, and of which entry: what a card made again for
+/// another reason carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrialRun {
+    /// The key of the trial's run: a hash of its entry, which holds all the
+    /// trial depends on, the staged image, its ready path and what the trial
+    /// runs with, and of the image the declaration names.
+    pub hash: String,
+    /// When the keeper read its result, to the second, in UTC.
+    pub at: String,
+    /// Whether it ran for an earlier card.
+    pub carried: bool,
+    /// What its Job saw: the measurement each card that carries it says
+    /// again against the declaration as it stands.
+    pub seen: crate::agent_trial::Seen,
+}
+
+impl Trialled {
+    /// The start measured, when the image ran and held.
+    pub fn start_ms(&self) -> Option<u64> {
+        match self.outcome {
+            crate::agent_trial::Outcome::Passed(crate::agent_trial::Start::Measured(start_ms)) => {
+                Some(start_ms)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The draft of an agent with what its trial found. Where the image ran and
+/// held, `resumeWithin` is proposed from the start the trial expects at the
+/// declared CPU where its owner named none
+/// ([`crate::agent_trial::proposed_resume`]), and a declared one that the
+/// start shows cannot hold is said under the card. Nothing acts on
+/// `resumeWithin` yet, and the card says so.
+pub fn with_trial(agent: &mut AgentDraft, declared: &Workload, trialled: Trialled) {
+    if let Some(start_ms) = trialled.start_ms() {
+        let expected =
+            crate::agent_trial::expected_start(start_ms, &trialled.ran.cpu, &trialled.declared.cpu);
+        let start = crate::agent_trial::seconds(expected);
+        let declared_resume = declared
+            .serve
+            .as_ref()
+            .and_then(|s| s.resume_within.clone());
+        let proposed = crate::agent_trial::proposed_resume(expected);
+        match declared_resume {
+            Some(resume) if u128::from(resume.seconds()) * 1000 < u128::from(expected) => {
+                agent.warnings.push(format!(
+                    "Your resumeWithin of {resume} cannot hold: the trial's cold start comes to {start} at the agent's CPU limit, and every resume of a session is a cold start. Raise resumeWithin to {proposed}s or more, or raise allocation.cpu. Nothing acts on resumeWithin yet: Tenir does not time a resume against it."
+                ));
+            }
+            Some(_) => {}
+            None => {
+                if let Some(serve) = agent.completed.serve.as_mut() {
+                    serve.resume_within = Duration::parse(&format!("{proposed}s")).ok();
+                }
+                agent.proposed.retain(|p| !p.starts_with("resumeWithin "));
+            }
+        }
+    }
+    agent.trial = Some(trialled);
 }
 
 /// How many sessions of `cpu` and `memory` fit in the team's allocation
@@ -653,7 +737,7 @@ pub fn complete_agent(
         let ports: Vec<String> = i.exposed_ports.iter().map(|p| shown(p)).collect();
         if !i.exposes(AGENT_PORT) {
             warnings.push(format!(
-                "The image exposes {}, not port {AGENT_PORT}. Agent Substrate sends each request to port {AGENT_PORT} of the agent, with `PORT={AGENT_PORT}` set, so an agent that listens elsewhere fails every request. Make it listen on `$PORT`, or on port {AGENT_PORT}, and declare it with `EXPOSE {AGENT_PORT}`. Tenir does not run the image yet, so nothing has checked where it listens.",
+                "The image exposes {}, not port {AGENT_PORT}. Agent Substrate sends each request to port {AGENT_PORT} of the agent, with `PORT={AGENT_PORT}` set, so an agent that listens elsewhere fails every request. Make it listen on `$PORT`, or on port {AGENT_PORT}, and declare it with `EXPOSE {AGENT_PORT}`.",
                 listed_or(&ports, "no port")
             ));
         } else {
@@ -765,14 +849,26 @@ pub fn complete_agent(
         proposed,
         read,
         warnings,
+        trial: None,
     }
 }
 
 /// The completed workload file of an agent.
 pub fn agent_file(workload: &Workload) -> String {
+    agent_file_from(workload, false)
+}
+
+/// The completed workload file of an agent, said to rest on one trial run
+/// when `trialled`.
+pub fn agent_file_from(workload: &Workload, trialled: bool) -> String {
     let body = serde_saphyr::to_string(workload).unwrap_or_default();
+    let from = if trialled {
+        "its inspection of the image and one trial run"
+    } else {
+        "its inspection of the image, with no trial run"
+    };
     format!(
-        "# Drafted by Tenir from its inspection of the image, with no trial run. Change what you know better; what you write stays.\n{body}"
+        "# Drafted by Tenir from {from}. Change what you know better; what you write stays.\n{body}"
     )
 }
 
@@ -888,7 +984,7 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
             .and_then(|k| k.save_every.clone())
             .unwrap_or_else(|| default(tenir_record::agent::SAVE_EVERY_DEFAULT));
         format!(
-            "files under {}, across its suspends · saved at least every {save} · not memory · not a session whose worker died: a crashed session is not restored yet",
+            "files under {}, across its suspends and a worker that drains · saved at least every {save} · after a crash, its files as of its last save, and a session never saved is refused · not memory",
             crate::build::and_list(&files)
         )
     };
@@ -917,6 +1013,25 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
             "May use:         {} CPU, {} per running session · {} running at once · from the {} allocation",
             a.cpu, a.memory, a.at_once, w.team
         );
+    }
+    if let Some(trial) = &agent.trial {
+        let ready = serve
+            .ready
+            .as_ref()
+            .map_or("its ready path".to_owned(), |r| r.to_string());
+        let _ = writeln!(
+            out,
+            "Trial run:       {}",
+            crate::agent_trial::card_line(trial, &w.team, &ready)
+        );
+        if trial.start_ms().is_some()
+            && let Some(resume) = &serve.resume_within
+        {
+            let _ = writeln!(
+                out,
+                "                 resumeWithin {resume} from that start; nothing acts on resumeWithin yet: Tenir does not time a resume against it"
+            );
+        }
     }
     if !agent.proposed.is_empty() {
         let _ = writeln!(
@@ -952,10 +1067,17 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
     } else {
         format!("your {} scenarios: none is run yet", card.scenarios.len())
     };
-    let _ = writeln!(
-        out,
-        "Still to prove:  that the image serves: no trial run yet, it has not run · {scenarios} · the resume time{resume}: not measured"
-    );
+    if agent.trial.as_ref().and_then(Trialled::start_ms).is_some() {
+        let _ = writeln!(
+            out,
+            "Still to prove:  {scenarios} · a resume of a suspended session{resume}: the trial timed a cold start, which every resume is, and no resume"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Still to prove:  that the image serves: no trial run yet, it has not run · {scenarios} · the resume time{resume}: not measured"
+        );
+    }
     if card.needs_ops.is_empty() {
         let _ = writeln!(out, "Needs ops:       nothing");
     } else {
@@ -976,6 +1098,15 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
     }
     for note in &card.found.notes {
         let _ = writeln!(out, "\n{}", unmarked(&tenir_secrets::filter(note).text));
+    }
+    // What the trial found, for a card made again with no new trial.
+    if let Some(mark) = agent
+        .trial
+        .as_ref()
+        .and_then(|t| t.run.as_ref())
+        .map(crate::agent_trial::run_mark)
+    {
+        let _ = writeln!(out, "\n{mark}");
     }
     tail(&mut out, card);
     out

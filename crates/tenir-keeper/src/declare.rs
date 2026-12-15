@@ -159,7 +159,7 @@ where
                         None => "does not copy it, since the charter names no registry".to_owned(),
                     };
                     format!(
-                        "Tenir is drafting the agent `{workload}`: it inspects `{image}`, {stage}, and posts the completed workload file on this pull request with what it read of the image. It does not run the image yet: an agent's trial run is not built.\n\n{DRAFTING}\n{AGENT}"
+                        "Tenir is drafting the agent `{workload}`: it inspects `{image}`, {stage}, tries it once where the trial needs nothing a person must approve, and posts the completed workload file on this pull request with what it read and what the trial found, or why it was not tried.\n\n{DRAFTING}\n{AGENT}"
                     )
                 } else {
                     format!(

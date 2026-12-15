@@ -226,11 +226,29 @@ impl Caller {
     }
 }
 
-/// The service account that a team's trial, scenario and `tenir call` Jobs
-/// run under, in the team's runs namespace: the team's scenario account. The session driver admits
-/// it on the candidate route of the team's agents and nowhere else,
-/// and the Jobs that call the door run as it. Its one name is here.
+/// The service account that a team's scenario and `tenir call` Jobs run
+/// under, in the team's runs namespace: the team's scenario account. The
+/// session driver admits it on the candidate route of the team's agents and
+/// nowhere else. A trial's Job runs as [`TRIAL_ACCOUNT`] instead. Its one
+/// name is here.
 pub const SCENARIO_ACCOUNT: &str = "tenir-scenario";
+
+/// The service account that a declared agent's trial Job runs under, in the
+/// team's runs namespace: the team's trial account. It holds no right in
+/// Kubernetes. The session driver admits it on the candidate route of an
+/// agent whose file names it among its callers, which only the file of a
+/// draft version on trial does, and nowhere else: so the trial's Job reaches
+/// the draft version on trial and no serving agent's version.
+pub const TRIAL_ACCOUNT: &str = "tenir-trial";
+
+/// The team's trial account as a caller: `pod:tenir-runs-<team>/tenir-trial`.
+/// `None` for a team whose runs namespace would not be a name.
+pub fn trial_caller(team: &Name) -> Option<Caller> {
+    Some(Caller::Pod {
+        namespace: Name::new(runs_namespace(team)).ok()?,
+        account: TRIAL_ACCOUNT.to_owned(),
+    })
+}
 
 /// The namespace of a team's runs, which holds its session driver and its
 /// scenario account.
@@ -346,7 +364,9 @@ string_type!(
 
 /// A path on the agent's HTTP server, such as `/healthz` or
 /// `/v1/summaries?limit=5`: it starts with `/` and holds no space or control
-/// character.
+/// character, no backslash, and no `.` or `..` segment, written plainly or
+/// percent-encoded, nor an encoded `/` or `\`. A request to it goes under
+/// an agent's route on the door, and such a segment would lead out of it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UrlPath {
     text: String,
@@ -358,6 +378,19 @@ impl UrlPath {
             && text.len() <= 2048
             && !text.starts_with("//")
             && text.bytes().all(|b| b.is_ascii_graphic() && b != b'#');
+        let path = text.split_once('?').map_or(text, |(path, _)| path);
+        let lower = path.to_ascii_lowercase();
+        let leaves = path.contains('\\')
+            || lower.contains("%2f")
+            || lower.contains("%5c")
+            || lower
+                .split('/')
+                .any(|segment| matches!(segment.replace("%2e", ".").as_str(), "." | ".."));
+        if ok && leaves {
+            return Err(format!(
+                "{text:?} is not a path on the agent's server: a '.' or '..' segment, plain or percent-encoded, a backslash or an encoded '/' would lead out of the agent's route"
+            ));
+        }
         if ok {
             Ok(Self {
                 text: text.to_owned(),
@@ -695,11 +728,42 @@ mod tests {
 
     #[test]
     fn paths_start_with_one_slash() {
-        for ok in ["/", "/healthz", "/v1/summaries?limit=5"] {
+        for ok in [
+            "/",
+            "/healthz",
+            "/v1/summaries?limit=5",
+            "/a..b/.well-known/x",
+            "/x?next=../y",
+        ] {
             assert!(UrlPath::parse(ok).is_ok(), "{ok}");
         }
         for bad in ["", "healthz", "//host/x", "/a b", "/a#b", "/é"] {
             assert!(UrlPath::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A path that would lead out of the agent's route on the door is no
+    /// path on the agent's server, plain or percent-encoded.
+    #[test]
+    fn a_path_has_no_dot_segment_plain_or_encoded() {
+        for bad in [
+            "/..",
+            "/../../growth/helper/_candidate/v1/x",
+            "/a/./b",
+            "/a/.",
+            "/%2e%2e/x",
+            "/%2E%2e/x",
+            "/.%2e/x",
+            "/%2e/x",
+            "/a\\..\\b",
+            "/a%2f..%2fb",
+            "/a%5cb",
+        ] {
+            let why = UrlPath::parse(bad).unwrap_err();
+            assert!(
+                why.contains("lead out of the agent's route"),
+                "{bad}: {why}"
+            );
         }
     }
 

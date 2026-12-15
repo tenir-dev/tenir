@@ -27,7 +27,9 @@
 //!   replaces it later.
 //!
 //! "Served" means seen served once for that agent, at its own placement:
-//! the file the record's head renders for it. Once seen, the agent stays
+//! the file the record's head renders for it. An agent taken off is
+//! forgotten, so one placed again with the same file, as a trial's draft
+//! version run a second time is, waits again. Once seen, the agent stays
 //! served while only the routes' version moves, as it does when another
 //! agent is placed, and it is not read again until its own file changes;
 //! its status says when the door was seen to serve it, not that it serves
@@ -162,6 +164,40 @@ where
     G: GitOpsEngine + Sync,
     C: Checker + Sync,
 {
+    /// Whether the door was seen to serve `agent` at the file the record
+    /// renders for it now, as [`Self::served`] last saw it.
+    pub(crate) fn served_file(&self, record: &Snapshot, agent: &WorkloadRef) -> bool {
+        let Ok(file) = rendered_file(record, &self.cluster, agent) else {
+            return false;
+        };
+        self.serving
+            .lock()
+            .ok()
+            .and_then(|s| s.served.get(agent).cloned())
+            .is_some_and(|(held, _, _)| held == file)
+    }
+
+    /// Forgets what was seen of an agent that is no longer placed, and the
+    /// routes every door pod held once the record renders others: an agent
+    /// placed again, a trial's draft version among them, is looked at again
+    /// and waits two passes, even with the same file and routes as before,
+    /// which the door pods have moved off since.
+    pub(crate) fn forget_unplaced(&self, platform: &Platform) {
+        let version = tenir_packs::render::door::routes_version(platform, &self.packs);
+        if let Ok(mut serving) = self.serving.lock() {
+            if serving.door.as_ref() != Some(&version) {
+                serving.door = None;
+            }
+            let placed: std::collections::BTreeSet<&WorkloadRef> =
+                platform.agents.iter().map(|a| &a.workload).collect();
+            serving.served.retain(|a, _| placed.contains(a));
+            serving.files.retain(|a, _| placed.contains(a));
+            serving.since.retain(|a, _| placed.contains(a));
+            serving.told.retain(|a, _| placed.contains(a));
+            serving.tried.retain(|a, _| placed.contains(a));
+        }
+    }
+
     /// Whether the door was seen to serve every agent placed on `platform`.
     /// Says in `said`, for each, when the door was seen to serve it or what
     /// it waits for, and
@@ -176,6 +212,7 @@ where
         platform: &Platform,
         said: &mut BTreeMap<WorkloadRef, String>,
     ) -> Option<Status> {
+        self.forget_unplaced(platform);
         if platform.agents.is_empty() {
             return None;
         }

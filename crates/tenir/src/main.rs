@@ -214,6 +214,10 @@ enum Command {
     /// the door's own pod; nothing else.
     #[command(hide = true)]
     KeyRelay(cmd::key_relay::KeyRelay),
+    /// Run a declared agent's trial once through the door's candidate
+    /// route; run by the keeper's Job in the team's runs namespace.
+    #[command(hide = true)]
+    AgentTrial(cmd::agent_trial::AgentTrial),
     /// Restart a Deployment for a reason; run by the Job that follows a
     /// change of the credential provider's policy.
     #[command(hide = true)]
@@ -288,6 +292,7 @@ fn main() -> ExitCode {
         Some(Command::RunDriver(args)) => cmd::run_driver::run(&args),
         Some(Command::SessionDriver(args)) => cmd::session_driver::run(&args),
         Some(Command::KeyRelay(args)) => cmd::key_relay::run(&args),
+        Some(Command::AgentTrial(args)) => cmd::agent_trial::run(&args),
         Some(Command::RestartDeployment(args)) => cmd::restart::run(&args),
         Some(Command::EngineJob(args)) => cmd::engine_job::run(&args),
     };

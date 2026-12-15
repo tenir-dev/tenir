@@ -468,3 +468,77 @@ async fn merged(host: &LocalHost, branch: &str) {
     host.approve(&opened, "avery").unwrap();
     host.merge(&opened).await.unwrap();
 }
+
+/// A person brings main into a pull request that main moved past, as
+/// GitHub's "Update branch" does: the gate then reads the change's own
+/// files over main as it is. A branch that holds main already is left.
+#[tokio::test]
+async fn a_person_brings_main_into_a_change_main_moved_past() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let declared = host
+        .open_change_as(change("declare/growth/notes", "workloads/notes"), "alice")
+        .unwrap();
+    assert!(!host.bring_main_as(&declared, "alice").unwrap());
+    let other = host
+        .open_change(change("tenir/trial/growth/notes", "platform/lab"))
+        .await
+        .unwrap();
+    host.approve(&other, "avery").unwrap();
+    host.merge(&other).await.unwrap();
+    let before = host.change(&declared).await.unwrap();
+    assert!(before.paths.contains(&"workloads/notes".to_owned()));
+    assert!(host.bring_main_as(&declared, "alice").unwrap());
+    let after = host.change(&declared).await.unwrap();
+    assert_ne!(after.head, before.head);
+    // The change's own files are what it brings; main's are on it.
+    assert_eq!(after.paths, ["workloads/notes"]);
+    let held = run(
+        host.repository(),
+        &["show", &format!("{}:platform/lab", after.head.0)],
+    )
+    .unwrap();
+    assert_eq!(held, "generated\n");
+    assert!(!host.bring_main_as(&declared, "alice").unwrap());
+}
+
+/// Main cannot be brought in without a conflict: the merge is aborted,
+/// nothing is pushed, the error says to bring main in by hand, and the
+/// host's checkout is left clean, so that what follows still works there.
+#[tokio::test]
+async fn a_conflict_bringing_main_in_leaves_the_checkout_as_it_was() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let mut declared = change("declare/growth/notes", "workloads/notes");
+    declared.files.insert(
+        "charter/lab.yaml".into(),
+        Some(b"kind: Charter # mine\n".to_vec()),
+    );
+    let declared = host.open_change_as(declared, "alice").unwrap();
+    let mut other = change("tenir/other", "platform/lab");
+    other.files.insert(
+        "charter/lab.yaml".into(),
+        Some(b"kind: Charter # theirs\n".to_vec()),
+    );
+    let other = host.open_change(other).await.unwrap();
+    host.approve(&other, "avery").unwrap();
+    host.merge(&other).await.unwrap();
+    let before = host.change(&declared).await.unwrap();
+    let error = host.bring_main_as(&declared, "alice").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("its changes and main's conflict"),
+        "{error}"
+    );
+    assert_eq!(host.change(&declared).await.unwrap().head, before.head);
+    // The checkout holds no merge under way: a later change opens and
+    // merges there.
+    let later = host
+        .open_change(change("tenir/later", "platform/later"))
+        .await
+        .unwrap();
+    host.approve(&later, "avery").unwrap();
+    host.merge(&later).await.unwrap();
+    assert!(host.bring_main_as(&declared, "alice").is_err());
+}

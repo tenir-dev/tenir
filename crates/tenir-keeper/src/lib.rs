@@ -11,6 +11,7 @@
 pub mod accepted;
 pub mod addressed;
 pub mod adopt;
+pub mod agent_trial;
 pub mod asked;
 pub mod ax_sync;
 pub mod branch;
@@ -43,6 +44,7 @@ pub mod served;
 pub mod sign_in;
 pub mod state;
 pub mod trial;
+mod trying;
 pub mod upgrade;
 pub mod wrap;
 
@@ -266,6 +268,10 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// ConfigMap has held its file, with the driver ready, for two of these
     /// ([`served::DRIVER_WAIT`]).
     pub driver_pass: std::time::Duration,
+    /// How long a declared agent's trial may go without its result read,
+    /// from when the keeper first sees its draft version placed: then it is
+    /// ended, and its card says so ([`agent_trial::TRIAL_READ_WITHIN`]).
+    pub trial_read_within: std::time::Duration,
     /// What the build under way said of the room, by its entry, while the
     /// cluster seemed to lack it: kept until that entry closes, or until
     /// neither the record nor an open change holds it
@@ -369,6 +375,9 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// The pull requests of the declines that the record holds, by their
     /// branch.
     declines: Mutex<BTreeMap<String, Option<u64>>>,
+    /// What declared agents' trials need of the platform, from this tick's
+    /// drafting (`trying`).
+    trying: Mutex<trying::Trying>,
 }
 
 /// A draft that waits for its image to be read.
@@ -419,6 +428,7 @@ impl<H, S> Keeper<H, S> {
             drivers_ahead: Mutex::new(std::time::Duration::ZERO),
             pull_waited: Mutex::new(BTreeMap::new()),
             driver_pass: served::DRIVER_PASS,
+            trial_read_within: agent_trial::TRIAL_READ_WITHIN,
             room_said: Mutex::new(None),
             serving: Mutex::new(served::Serving::default()),
             checker: NoChecks,
@@ -468,6 +478,7 @@ impl<H, S> Keeper<H, S> {
             closed: branch::Closed::default(),
             on_main: Mutex::new(BTreeMap::new()),
             declines: Mutex::new(BTreeMap::new()),
+            trying: Mutex::new(trying::Trying::default()),
         }
     }
 }
@@ -525,6 +536,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             drivers_ahead: self.drivers_ahead,
             pull_waited: self.pull_waited,
             driver_pass: self.driver_pass,
+            trial_read_within: self.trial_read_within,
             room_said: self.room_said,
             serving: self.serving,
             checker,
@@ -561,6 +573,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             closed: self.closed,
             on_main: self.on_main,
             declines: self.declines,
+            trying: self.trying,
             ask_again_for: self.ask_again_for,
             judge_again_after: self.judge_again_after,
             refused: self.refused,
@@ -775,6 +788,16 @@ where
     G: GitOpsEngine + Sync,
     C: Checker + Sync,
 {
+    /// What the declared agents' trials' Jobs printed, as this keeper read
+    /// it, by declaration: the line each Job measured, for a reader to hold
+    /// the card against.
+    pub fn trials_read(&self) -> Vec<(u64, agent_trial::Seen)> {
+        self.trying
+            .lock()
+            .map(|t| t.read.clone())
+            .unwrap_or_default()
+    }
+
     /// One look at the record and one step at most.
     /// Stops the proof under way, when this keeper no longer leads.
     pub async fn stop_proof(&self) {
@@ -808,11 +831,23 @@ where
     async fn draft(
         &self,
         main: &Snapshot,
+        main_at: &tenir_githost::Revision,
         charter: &tenir_record::charter::Charter,
         trials: &dyn trial::Trials,
     ) -> Result<(), Error> {
         use tenir_record::workload::Completeness;
-        for status in self.open_now().await? {
+        // What the declared agents' trials need is worked out again on
+        // every tick, from the declarations open now.
+        if let Ok(mut trying) = self.trying.lock() {
+            trying.start_tick();
+        }
+        let open = self.open_now().await?;
+        if let Ok(mut trying) = self.trying.lock() {
+            for status in &open {
+                trying.seen_open(status.change.number);
+            }
+        }
+        for status in open {
             if charter.bot.matches(&status.author) {
                 continue;
             }
@@ -830,10 +865,26 @@ where
                 .iter()
                 .rev()
                 .find(|c| charter.bot.matches(&c.author) && c.body.contains(draft::DRAFTED));
-            let again = match card.map(|c| draft::without_digest(&c.body)) {
+            // So is a card made on a main that moved since in what the card
+            // reads: what it says may no longer hold, and `tenir accept`
+            // waits for the new one.
+            let mut carded = None;
+            let mut again = match card.map(|c| (c, draft::without_digest(&c.body))) {
                 None => None,
-                Some(Some(unpinned)) => Some(unpinned),
-                Some(None) => continue,
+                Some((_, Some(unpinned))) => Some(unpinned),
+                Some((card, None)) => match self
+                    .card_moved(status.change.number, &card.body, main, main_at)
+                    .await
+                {
+                    Some(moved) => Some(moved),
+                    None => {
+                        carded = tenir_githost::drafted::Draft::read(&card.body);
+                        if carded.is_none() {
+                            continue;
+                        }
+                        None
+                    }
+                },
             };
             let Some(workload) = status
                 .paths
@@ -857,8 +908,30 @@ where
             if dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared {
                 continue;
             }
-            // Nothing is drafted over what a person changed since the card.
-            if let Some(before) = &again
+            // A head whose trial refused the image is not tried again: the
+            // refusal on its pull request says so, after a restart too.
+            if trying::refused_on(&comments, charter, &status.head) {
+                continue;
+            }
+            // What is accepted is what was tried: an image the person
+            // declares after the card gets a card of its own, and its own
+            // trial, never the old card's measurements.
+            let mut image_changed = false;
+            if let Some(before) = carded {
+                if self
+                    .image_changed_since(status.change.number, &before, &head, &workload)
+                    .await
+                {
+                    again = Some(before);
+                    image_changed = true;
+                } else {
+                    continue;
+                }
+            }
+            // Nothing else is drafted over what a person changed since the
+            // card.
+            if !image_changed
+                && let Some(before) = &again
                 && !self.unchanged_since(before, &head, &workload).await?
             {
                 continue;
@@ -909,15 +982,71 @@ where
                 // agent's bounds, whatever the stage printed.
                 let mut found = *found;
                 found.inspection = found.inspection.take().map(tenir_oci::Inspection::bounded);
+                // What the trial of this head found, kept when the host
+                // refused its card: the card is posted again without a new
+                // trial.
+                let kept = self
+                    .trying
+                    .lock()
+                    .ok()
+                    .and_then(|t| t.refused_card(number, &status.head));
+                let mut found_trial = None;
                 let card = match draft::agent_held(&found, charter) {
                     Some(why) => Err(why),
                     None => {
-                        self.agent_card(main, &head, dir, &workload, &status, charter, found)
-                            .await
+                        let agent = self.agent_draft(main, dir, &workload, charter, &found);
+                        let step = match &agent {
+                            Ok(_) if kept.is_some() => {
+                                trying::Step::Card(kept.clone().unwrap_or_default())
+                            }
+                            Ok(agent) => {
+                                self.agent_trial_step(trying::Ask {
+                                    main,
+                                    dir,
+                                    workload: &workload,
+                                    status: &status,
+                                    comments: &comments,
+                                    charter,
+                                    declaration: &declaration,
+                                    found: &found,
+                                    agent,
+                                    trials,
+                                })
+                                .await?
+                            }
+                            Err(why) => trying::Step::Held(why.clone()),
+                        };
+                        match (step, agent) {
+                            // The stage Job stays while the trial goes on.
+                            (trying::Step::Waits, _) => continue,
+                            (trying::Step::Refused, _) => {
+                                trials.clean(&declaration).await;
+                                trials.clean_agent_trial(&declaration).await;
+                                continue;
+                            }
+                            (trying::Step::Held(why), _) => Err(why),
+                            (trying::Step::Card(trialled), Ok(mut agent)) => {
+                                found_trial = Some(trialled.clone());
+                                if let Some(trialled) = trialled {
+                                    draft::with_trial(&mut agent, &dir.workload, *trialled);
+                                } else if let Some(note) =
+                                    trying::no_trial_note(main, &self.cluster, &workload)
+                                {
+                                    found.notes.push(note);
+                                }
+                                self.agent_card(
+                                    main, &head, dir, &workload, &status, charter, found, agent,
+                                )
+                                .await
+                            }
+                            (trying::Step::Card(_), Err(why)) => Err(why),
+                        }
                     }
                 };
                 // A card the host refuses holds this declaration alone:
                 // the others in the tick are drafted all the same.
+                let card = card.map(|body| with_main(&body, main_at));
+                let made = card.is_ok();
                 let card = match card {
                     Ok(body) if body.chars().count() > tenir_githost::COMMENT_CHARS_MAX => {
                         Err(format!(
@@ -938,8 +1067,21 @@ where
                         if let Ok(mut unread) = self.unread.lock() {
                             unread.remove(&number);
                         }
+                        if let Ok(mut trying) = self.trying.lock() {
+                            trying.card_posted(number);
+                        }
                     }
                     Err(why) => {
+                        // A card made and refused by the host keeps what
+                        // the trial found for its head: the card is posted
+                        // again later with no new trial, and a new push
+                        // tries again.
+                        if made
+                            && let Some(trialled) = found_trial
+                            && let Ok(mut trying) = self.trying.lock()
+                        {
+                            trying.card_refused(number, &status.head, trialled);
+                        }
                         if let Err(e) = self
                             .hold_agent_draft(&status, &workload, &comments, charter, why)
                             .await
@@ -951,6 +1093,7 @@ where
                     }
                 }
                 trials.clean(&declaration).await;
+                trials.clean_agent_trial(&declaration).await;
                 continue;
             }
             let draft_allocation = charter
@@ -1031,8 +1174,13 @@ where
                 words: words.as_deref(),
                 drafted: &drafted,
             });
-            self.host.comment(&status.change, &body).await?;
+            self.host
+                .comment(&status.change, &with_main(&body, main_at))
+                .await?;
             trials.clean(&declaration).await;
+        }
+        if let Ok(mut trying) = self.trying.lock() {
+            trying.end_tick();
         }
         Ok(())
     }
@@ -1041,17 +1189,18 @@ where
     /// stage read of the image, the charter on main and the team's other
     /// accepted workloads there. A draft whose image names no digest is
     /// not made: why, instead.
-    #[allow(clippy::too_many_arguments)]
-    async fn agent_card(
+    /// The draft of a declared agent from its inspection and stage, the
+    /// charter on main and the team's other accepted workloads there, before
+    /// its trial. A draft whose image names no digest is not made: why,
+    /// instead.
+    fn agent_draft(
         &self,
         main: &Snapshot,
-        head: &Snapshot,
         dir: &tenir_record::snapshot::WorkloadDir,
         workload: &tenir_record::values::WorkloadRef,
-        status: &ChangeStatus,
         charter: &tenir_record::charter::Charter,
-        mut found: draft::Found,
-    ) -> Result<String, String> {
+        found: &draft::Found,
+    ) -> Result<draft::AgentDraft, String> {
         use tenir_record::workload::Completeness;
         let others: Vec<&tenir_record::workload::Workload> = main
             .workloads
@@ -1063,13 +1212,28 @@ where
             })
             .map(|(_, d)| &d.workload)
             .collect();
-        let mut agent = draft::complete_agent(&dir.workload, &found, charter, &others);
+        let agent = draft::complete_agent(&dir.workload, found, charter, &others);
         if agent.completed.image.digest().is_none() {
             return Err(format!(
                 "Tenir read the image, but the draft would name {} with no digest, which the gate refuses.",
                 agent.completed.image
             ));
         }
+        Ok(agent)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn agent_card(
+        &self,
+        main: &Snapshot,
+        head: &Snapshot,
+        dir: &tenir_record::snapshot::WorkloadDir,
+        workload: &tenir_record::values::WorkloadRef,
+        status: &ChangeStatus,
+        charter: &tenir_record::charter::Charter,
+        mut found: draft::Found,
+        mut agent: draft::AgentDraft,
+    ) -> Result<String, String> {
         let labelled = found
             .inspection
             .as_ref()
@@ -1101,9 +1265,28 @@ where
                 "workloads/{}/{}/workload.yaml",
                 workload.team, workload.name
             ),
-            draft::agent_file(&agent.completed).into_bytes(),
+            draft::agent_file_from(
+                &agent.completed,
+                agent
+                    .trial
+                    .as_ref()
+                    .and_then(draft::Trialled::start_ms)
+                    .is_some(),
+            )
+            .into_bytes(),
         );
-        let mut files = head.files.clone();
+        // The declaration's own files over main as it is: main moves while
+        // an agent is drafted, by its trial and the platform's build, and
+        // `tenir accept` brings main in before the gate judges it.
+        let folder = format!("workloads/{}/{}/", workload.team, workload.name);
+        let mut files = main.files.clone();
+        files.retain(|path, _| !path.starts_with(&folder));
+        files.extend(
+            head.files
+                .iter()
+                .filter(|(path, _)| path.starts_with(&folder))
+                .map(|(path, bytes)| (path.clone(), bytes.clone())),
+        );
         files.extend(drafted.files.clone());
         let (with_draft, _) = Snapshot::from_files(files);
         let needs_ops = draft::dry_run(main, &with_draft, &status.author, &self.packs);
@@ -1134,6 +1317,75 @@ where
     /// Whether the workload's files at the head are those that Tenir drafted
     /// from, or the draft's own, committed as they were: nobody changed them
     /// since the card.
+    /// The draft of a card made on a main that moved since in what the card
+    /// reads (the charter, the team's other workloads), when it was: the
+    /// card is made again on main as it is. `None` for a card that names no
+    /// main, or whose main holds the same in what it reads.
+    async fn card_moved(
+        &self,
+        number: u64,
+        body: &str,
+        main: &Snapshot,
+        main_at: &tenir_githost::Revision,
+    ) -> Option<tenir_githost::drafted::Draft> {
+        use tenir_githost::drafted;
+        let card_main = drafted::card_main(body).filter(|m| m != main_at)?;
+        let draft = drafted::Draft::read(body)?;
+        let key = (number, card_main.0.clone(), main_at.0.clone());
+        if let Some(moved) = self.trying.lock().ok().and_then(|t| t.moved(&key)) {
+            return moved.then_some(draft);
+        }
+        let file = draft
+            .files
+            .keys()
+            .find(|p| p.ends_with("/workload.yaml"))?
+            .clone();
+        let (then, _) = self.source.record(&card_main).await.ok()?;
+        let moved = then
+            .files
+            .keys()
+            .chain(main.files.keys())
+            .filter(|p| drafted::card_reads(p, &file))
+            .any(|p| then.files.get(p) != main.files.get(p));
+        if let Ok(mut trying) = self.trying.lock() {
+            trying.saw_moved(key, moved);
+        }
+        moved.then_some(draft)
+    }
+
+    /// Whether the image the declaration names at `head` is another than
+    /// the one it named when the card `draft` was made from it.
+    async fn image_changed_since(
+        &self,
+        number: u64,
+        draft: &tenir_githost::drafted::Draft,
+        head: &Snapshot,
+        workload: &tenir_record::values::WorkloadRef,
+    ) -> bool {
+        let now = head
+            .workload(workload.team.as_str(), workload.name.as_str())
+            .map(|d| d.workload.image.clone());
+        let key = (
+            number,
+            format!("image {}", draft.on.0),
+            now.as_ref().map(ToString::to_string).unwrap_or_default(),
+        );
+        if let Some(changed) = self.trying.lock().ok().and_then(|t| t.moved(&key)) {
+            return changed;
+        }
+        let Ok((then, _)) = self.source.record(&draft.on).await else {
+            return false;
+        };
+        let was = then
+            .workload(workload.team.as_str(), workload.name.as_str())
+            .map(|d| d.workload.image.clone());
+        let changed = now.is_some() && was.is_some() && now != was;
+        if let Ok(mut trying) = self.trying.lock() {
+            trying.saw_moved(key, changed);
+        }
+        changed
+    }
+
     async fn unchanged_since(
         &self,
         draft: &tenir_githost::drafted::Draft,
@@ -2659,7 +2911,7 @@ where
             last.extend(picked);
         }
         if let Some(trials) = &self.trials {
-            self.draft(&record, charter, trials.as_ref()).await?;
+            self.draft(&record, &head, charter, trials.as_ref()).await?;
         }
         // Every step of a change rewrites platform.yaml, so Tenir's open
         // changes for the cluster are the ones that touch it.
@@ -2813,6 +3065,13 @@ where
                     return Ok(status);
                 }
                 self.close_stale(instead).await?;
+                // A declared agent's draft version is placed for its trial,
+                // or taken off once it is done, before anything is placed.
+                if self.trials.is_some()
+                    && let Some(status) = self.trial_changes(&record, &platform).await?
+                {
+                    return Ok(status);
+                }
                 let placing = match &self.trials {
                     Some(trials) => {
                         let plan =
@@ -2832,6 +3091,15 @@ where
                             &mut said,
                         )
                         .await?;
+                        // An accepted agent held behind its trial's draft
+                        // version names the closed change that keeps it.
+                        for (w, why) in said.iter_mut() {
+                            if why == materialise::TRIAL_WAITS
+                                && let Some(words) = self.end_closed_words(w)
+                            {
+                                *why = words;
+                            }
+                        }
                         self.name_pull_waits(&record, &platform, &mut said).await;
                         // A placed agent is placed once the door serves
                         // it: until then the keeper is not idle.
@@ -7082,5 +7350,19 @@ fn plan_body(planned: &Planned) -> String {
         steps.len(),
         steps.join(", "),
         planned.component.reason
+    )
+}
+
+/// A card's body with the line that names the main it was made on, before
+/// Tenir's mark.
+fn with_main(body: &str, main_at: &tenir_githost::Revision) -> String {
+    body.replacen(
+        draft::DRAFTED,
+        &format!(
+            "{}\n{}",
+            tenir_githost::drafted::main_mark(main_at),
+            draft::DRAFTED
+        ),
+        1,
     )
 }

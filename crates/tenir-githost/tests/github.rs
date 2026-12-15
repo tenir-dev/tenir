@@ -768,6 +768,13 @@ async fn a_check_of_the_gate_s_name_from_another_app_leaves_the_gate_pending() {
 /// the same file, is listed first.
 async fn declarations(server: &MockServer, check_runs: serde_json::Value) {
     whoami(server).await;
+    // Main has not moved past the declaration.
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/compare/main...draft123")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "behind_by": 0, "base_commit": { "sha": "a".repeat(40) } })))
+        .mount(server)
+        .await;
     Mock::given(method("GET"))
         .and(path(format!("{REPO}/pulls")))
         .and(header("authorization", "Bearer person-token-dummy"))
@@ -1816,4 +1823,191 @@ async fn says_whether_main_holds_the_commit_a_change_was_made_on() {
     )
     .await;
     assert!(host.made_on_main(&made("refused")).await.is_err());
+}
+
+/// That main is `behind` commits past the declaration, as GitHub's
+/// comparison with its base says, whatever GitHub's own word for the pull
+/// request's state.
+async fn behind(server: &MockServer, behind: u64) {
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/compare/main...draft123")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "behind_by": behind, "base_commit": { "sha": "a".repeat(40) } })))
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
+/// Main moved past the declaration, and GitHub reads its state as `blocked`
+/// (a review waits): `tenir accept` brings main in from the comparison with
+/// the base, in alice's name, says so on the pull request, and goes on
+/// with the head that holds main.
+#[tokio::test]
+async fn accept_brings_main_in_when_the_comparison_says_it_is_behind() {
+    let server = MockServer::start().await;
+    declarations(
+        &server,
+        json!([{ "status": "completed", "conclusion": "success",
+            "app": { "id": 424242, "slug": "tenir-verify" } }]),
+    )
+    .await;
+    behind(&server, 2).await;
+    Mock::given(method("PUT"))
+        .and(path(format!("{REPO}/pulls/7/update-branch")))
+        .and(header("authorization", "Bearer person-token-dummy"))
+        .and(body_partial_json(
+            json!({ "expected_head_sha": "draft123" }),
+        ))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/pulls/7")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 7, "node_id": "PR_seven", "state": "open", "mergeable_state": "blocked",
+            "head": { "sha": "merged456", "ref": "declare/growth/notes" },
+            "user": { "login": "alice" } })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{REPO}/issues/7/comments")))
+        .and(body_partial_json(json!({ "body":
+            tenir_githost::drafted::brought_main_words("alice") })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/commits/merged456/check-runs")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "check_runs": [
+            { "status": "completed", "conclusion": "success",
+              "app": { "id": 424242, "slug": "tenir-verify" } }] })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_partial_json(
+            json!({ "variables": { "id": "PR_seven", "head": "merged456" } }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(merged(7)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(accept(&server, &notes(Some(424242))).await.unwrap(), 7);
+}
+
+/// GitHub cannot bring main in: a conflict and a fork that does not allow
+/// edits by maintainers are told apart, each in words that say what to do.
+#[tokio::test]
+async fn accept_tells_a_conflict_from_a_fork_that_allows_no_edits() {
+    for (fork, said, words) in [
+        (
+            false,
+            "merge conflict between base and head",
+            "its changes and main's conflict",
+        ),
+        (
+            true,
+            "Resource not accessible",
+            "comes from a fork that does not allow edits by maintainers",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        declarations(&server, json!([])).await;
+        behind(&server, 3).await;
+        if fork {
+            Mock::given(method("GET"))
+                .and(path(format!("{REPO}/pulls")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                    { "number": 7, "node_id": "PR_seven", "state": "open",
+                      "maintainer_can_modify": false,
+                      "head": { "sha": "draft123", "ref": "declare/growth/notes",
+                                "repo": { "id": 2, "full_name": "alice/record" } },
+                      "base": { "repo": { "id": 1, "full_name": "acme/record" } },
+                      "user": { "login": "alice" } },
+                ])))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("PUT"))
+            .and(path(format!("{REPO}/pulls/7/update-branch")))
+            .respond_with(ResponseTemplate::new(422).set_body_json(json!({ "message": said })))
+            .mount(&server)
+            .await;
+        let error = accept(&server, &notes(Some(424242))).await.unwrap_err();
+        assert!(error.to_string().contains(words), "{fork}: {error}");
+    }
+}
+
+/// Main moved since Tenir's card in what the card reads: `tenir accept`
+/// stops and says that Tenir posts a new card; a move elsewhere, such as the
+/// platform file, does not stop it.
+#[tokio::test]
+async fn accept_stops_when_main_moved_in_what_the_card_reads() {
+    for (moved, stops) in [
+        ("charter/lab.yaml", true),
+        ("workloads/growth/helper/workload.yaml", true),
+        ("platform/lab/platform.yaml", false),
+        // More files than GitHub lists of a comparison: what moved cannot
+        // be read whole, so it stops, and says so.
+        ("many", true),
+    ] {
+        let server = MockServer::start().await;
+        declarations(
+            &server,
+            json!([{ "status": "completed", "conclusion": "success",
+                "app": { "id": 424242, "slug": "tenir-verify" } }]),
+        )
+        .await;
+        let card_main = tenir_githost::Revision("b".repeat(40));
+        Mock::given(method("GET"))
+            .and(path(format!("{REPO}/issues/7/comments")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "user": { "login": "tenir-dev[bot]" }, "body": format!(
+                    "the card\n\n{}\n\n{}\n", tenir_githost::drafted::main_mark(&card_main),
+                    tenir_githost::drafted::MARK) },
+            ])))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "{REPO}/compare/{}...{}",
+                "b".repeat(40),
+                "a".repeat(40)
+            )))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(if moved == "many" {
+                    json!({ "files": (0..300)
+                    .map(|i| json!({ "filename": format!("platform/lab/f{i}.yaml") }))
+                    .collect::<Vec<_>>() })
+                } else {
+                    json!({ "files": [{ "filename": moved }] })
+                }),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(merged(7)))
+            .mount(&server)
+            .await;
+        let accepted = accept(&server, &notes(Some(424242))).await;
+        if stops {
+            let error = accepted.unwrap_err().to_string();
+            assert!(error.contains("main moved since Tenir's card"), "{error}");
+            if moved == "many" {
+                assert!(error.contains("300 files or more"), "{error}");
+            } else {
+                assert!(error.contains(moved), "{error}");
+                assert!(error.contains("Tenir posts a new card"), "{error}");
+            }
+        } else {
+            assert_eq!(accepted.unwrap(), 7, "{moved}");
+        }
+    }
 }

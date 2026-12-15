@@ -142,16 +142,29 @@ impl Workdir {
         Ok(())
     }
 
-    /// Merges `branch` into the current branch with a merge commit.
+    /// Merges `branch` into the current branch with a merge commit. A merge
+    /// that stops on a conflict is aborted, so the checkout is left as it
+    /// was, and the error says it was a conflict.
     pub fn merge(&self, branch: &str, message: &str) -> Result<Revision, Error> {
-        self.git(&[
+        let merged = self.git(&[
             "merge",
             "-q",
             "--no-ff",
             "-m",
             message,
             &format!("origin/{branch}"),
-        ])?;
+        ]);
+        if let Err(e) = merged {
+            let conflict = self
+                .git(&["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+                .is_ok();
+            let _ = self.git(&["merge", "--abort"]);
+            return Err(if conflict {
+                Error::Conflict(branch.to_owned())
+            } else {
+                e
+            });
+        }
         self.rev_parse("HEAD")
     }
 

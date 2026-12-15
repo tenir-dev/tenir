@@ -138,6 +138,12 @@ pub enum Refusal {
         "the candidate route of {agent} is the team's scenario account's, and {caller} is not it"
     )]
     CandidateRoute { agent: String, caller: String },
+    /// The team's trial account calls a draft version on trial, on its
+    /// candidate route, and nothing else.
+    #[error(
+        "the team's trial account calls a draft version on trial alone, on its candidate route, and {agent} is not one there"
+    )]
+    TrialAccount { agent: String },
 }
 
 /// What a caller does about a token whose life the driver refuses.
@@ -312,9 +318,28 @@ pub(crate) fn rules<'a>(
     let name = || agent.agent.as_str().to_owned();
     let caller = ask.caller.caller();
     let is_scenario = scenario == Some(caller);
+    // The team's trial account, beside its scenario account in the same
+    // namespace: admitted on the candidate route of a file that names it
+    // among its callers, as only a draft version on trial's file does, and
+    // on no other route of any agent.
+    let is_trial = match scenario {
+        Some(Caller::Pod { namespace, .. }) => {
+            *caller
+                == Caller::Pod {
+                    namespace: namespace.clone(),
+                    account: tenir_record::agent::TRIAL_ACCOUNT.to_owned(),
+                }
+        }
+        _ => false,
+    };
+    if is_trial
+        && (!matches!(ask.route, Route::Candidate(_)) || !agent.settings.callers.contains(caller))
+    {
+        return Err(Refusal::TrialAccount { agent: name() }.into());
+    }
     let version = match ask.route {
         Route::Candidate(version) => {
-            if !is_scenario {
+            if !is_scenario && !is_trial {
                 return Err(Refusal::CandidateRoute {
                     agent: name(),
                     caller: caller.to_string(),

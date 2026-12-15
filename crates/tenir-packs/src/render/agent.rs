@@ -30,7 +30,7 @@ use tenir_record::agent::template::{
 };
 use tenir_record::agent::{
     ActorTemplate, AgentFile, EgressRule, SessionSettings, SessionVersion, TEAM_NAME_MAX,
-    VersionTemplate,
+    VersionTemplate, trial_caller,
 };
 use tenir_record::charter::{Charter, Credential};
 use tenir_record::platform::PlacedAgent;
@@ -49,7 +49,7 @@ const PORT: u16 = 80;
 /// How long the wakeup probe polls, in seconds: the probe is what Agent
 /// Substrate's `ResumeActor` waits for, and the router gives up on a resume
 /// at 9 s.
-const WAKEUP_SECONDS: u32 = 30;
+pub const WAKEUP_SECONDS: u32 = 30;
 
 /// The port a host that an agent reaches is let through on.
 const HOST_PORT: u16 = 443;
@@ -306,7 +306,24 @@ pub fn placed_agent_file(
     placed: &PlacedAgent,
     charter: &Charter,
 ) -> Result<AgentFile, Vec<String>> {
-    let form = placed.form();
+    let mut form = placed.form();
+    // A trial's entry serves nobody: its one caller is the team's trial
+    // account, which the session driver admits on the candidate route of a
+    // file that names it, and refuses on every serving route: so its draft
+    // version is reached on the candidate route alone, by the trial's Job,
+    // and the trial's Job reaches no other agent.
+    if placed.trial.is_some()
+        && let Some(serve) = form.serve.as_mut()
+    {
+        let trial = trial_caller(&placed.workload.team).ok_or_else(|| {
+            vec![format!(
+                "the team {} has no runs namespace that is a name",
+                placed.workload.team
+            )]
+        })?;
+        serve.callers = vec![trial];
+        serve.tenants_from = Vec::new();
+    }
     let version = version_name(&placed.image)
         .and_then(|v| SessionVersion::of(&form, v, placed.image.clone()))
         .map_err(|e| vec![e])?;

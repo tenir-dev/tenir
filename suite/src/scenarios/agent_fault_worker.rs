@@ -167,6 +167,16 @@ const ROUTER_WORDS_BYTES: usize = 95;
 /// pass's half minute.
 const CRASH_REVERTED_WITHIN: Duration = Duration::from_secs(10);
 
+/// The longest `suspendAfter` and `expireAfter` the scenario runs with:
+/// those agent-first leaves notes with.
+const SHORT_SUSPEND: Duration = Duration::from_secs(120);
+const SHORT_EXPIRY: Duration = Duration::from_secs(300);
+
+/// How long the scenario waits for a place under `sessions.max`: the
+/// sessions it ended go at once, and one left idle goes within the
+/// shortest expiry it runs with, and a minute.
+const PLACE_WITHIN: Duration = Duration::from_secs(300 + 60);
+
 /// How long after the worker pod's deletion the session must read
 /// `SUSPENDED`.
 const SUSPENDED_WITHIN: Duration = Duration::from_secs(30);
@@ -308,6 +318,21 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         expire_after.as_secs(),
         settings.at_once
     ));
+    // It runs on the platform agent-first leaves, with notes' short
+    // settings: without them its waits, which follow them, would last as
+    // long as an hour, and it says so at once instead.
+    ensure!(
+        suspend_after <= SHORT_SUSPEND
+            && expire_after <= SHORT_EXPIRY
+            && settings.at_once < settings.sessions.max,
+        "agent-fault-worker needs notes' short settings (suspendAfter at most {} s, expireAfter at most {} s, atOnce under sessions.max), as fixtures/records/agent-first and agent-first's last change give them: notes has suspendAfter {} s, expireAfter {} s, atOnce {} and sessions.max {}",
+        SHORT_SUSPEND.as_secs(),
+        SHORT_EXPIRY.as_secs(),
+        suspend_after.as_secs(),
+        expire_after.as_secs(),
+        settings.at_once,
+        settings.sessions.max
+    );
     let listed: Vec<&str> = settings
         .callers
         .iter()
@@ -373,8 +398,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             break;
         }
         ensure!(
-            waited.elapsed() < expire_after + Duration::from_secs(60),
-            "agent-fault-worker needs a place under sessions.max {max}, and Agent Substrate holds {now:?}"
+            waited.elapsed() < PLACE_WITHIN,
+            "agent-fault-worker needs a place under sessions.max {max}, and after {} s Agent Substrate still holds {now:?}",
+            PLACE_WITHIN.as_secs()
         );
         tokio::time::sleep(Duration::from_secs(5)).await;
     }

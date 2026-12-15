@@ -263,7 +263,9 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             more_than_declared(dir) && !placed_agents.iter().any(|a| &a.workload == *workload)
         })
         .filter_map(|(_, dir)| dir.workload.allocation.clone())
-        .chain(placed_agents.iter().map(|a| {
+        // A trial's entry runs one session in the room the pool keeps for
+        // trials, the draft allocation, below.
+        .chain(placed_agents.iter().filter(|a| a.trial.is_none()).map(|a| {
             let file = record
                 .workloads
                 .get(&a.workload)

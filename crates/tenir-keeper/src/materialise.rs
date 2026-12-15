@@ -149,16 +149,12 @@ pub fn agent_waits(
     pending: &BTreeMap<String, String>,
     team: &Name,
 ) -> Option<String> {
-    for (pack, what) in AGENTS_NEED {
-        let component = platform.components.iter().find(|c| c.pack.as_str() == pack);
-        if component.is_some_and(|c| c.change.is_some()) {
-            return Some(format!("it waits for the change of {what} under way"));
-        }
-        if let Some(why) = pending.get(pack) {
-            return Some(format!("it waits for {what}: {why}"));
-        }
-        let Some(component) = component else {
-            return Some(format!("it waits for {what} to be installed"));
+    if let Some(why) = platform_waits(platform, pending) {
+        return Some(why);
+    }
+    for (pack, _) in AGENTS_NEED {
+        let Some(component) = platform.components.iter().find(|c| c.pack.as_str() == pack) else {
+            continue;
         };
         if pack == "agent-substrate" {
             let teams = match component.parameters.get("agentTeams") {
@@ -170,6 +166,29 @@ pub fn agent_waits(
                     "it waits for Agent Substrate's settings to give {team} its atespace, with its session driver as editor"
                 ));
             }
+        }
+    }
+    None
+}
+
+/// What an accepted agent says while the draft version its trial ran is
+/// still on the platform.
+pub const TRIAL_WAITS: &str = "it waits until the draft version its trial ran is taken off";
+
+/// Why the platform cannot serve agents yet, whatever their team, if it
+/// cannot: Agent Substrate, the worker pool and the door are installed,
+/// none declined and none waiting. `pending` is what [`pending`] gives.
+pub fn platform_waits(platform: &Platform, pending: &BTreeMap<String, String>) -> Option<String> {
+    for (pack, what) in AGENTS_NEED {
+        let component = platform.components.iter().find(|c| c.pack.as_str() == pack);
+        if component.is_some_and(|c| c.change.is_some()) {
+            return Some(format!("it waits for the change of {what} under way"));
+        }
+        if let Some(why) = pending.get(pack) {
+            return Some(format!("it waits for {what}: {why}"));
+        }
+        if component.is_none() {
+            return Some(format!("it waits for {what} to be installed"));
         }
     }
     None
@@ -386,7 +405,9 @@ pub async fn materialise<H: GitHost + Sync>(
     // failed, so that a task's failure still shows.
     let mut waits = None;
     // A placed agent that the record no longer accepts as an agent stays.
-    for placed in &platform.agents {
+    // A trial's entry is no accepted agent: it comes off once its trial is
+    // read, or its declaration is closed or accepted (`crate::agent_trial`).
+    for placed in platform.agents.iter().filter(|p| p.trial.is_none()) {
         if !accepted
             .iter()
             .any(|(w, f)| **w == placed.workload && f.is_agent())
@@ -407,7 +428,11 @@ pub async fn materialise<H: GitHost + Sync>(
     let mut unrendered: Option<(WorkloadRef, String)> = None;
     for (workload, file) in &accepted {
         if file.is_agent() {
-            let again = platform.agents.iter().find(|p| &p.workload == *workload);
+            // An accepted agent's trial's entry is no placement of it.
+            let again = platform
+                .agents
+                .iter()
+                .find(|p| &p.workload == *workload && p.trial.is_none());
             let mut again_entry = None;
             if let Some(placed) = again {
                 match place_again(placed, workload, file) {
@@ -427,6 +452,17 @@ pub async fn materialise<H: GitHost + Sync>(
                 }
                 // No new version: placed again below, as a first placement
                 // is, by the same rules.
+            }
+            // The draft version of its trial comes off first, in a change of
+            // its own: the accepted agent is placed after it.
+            if again.is_none()
+                && platform
+                    .agents
+                    .iter()
+                    .any(|p| &p.workload == *workload && p.trial.is_some())
+            {
+                said.insert((*workload).clone(), TRIAL_WAITS.to_owned());
+                continue;
             }
             // A placed task whose file became an agent comes off as a task
             // first, below.

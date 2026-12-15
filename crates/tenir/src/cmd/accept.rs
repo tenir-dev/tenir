@@ -102,7 +102,44 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
                 if !found.paths.iter().any(|p| p == &path) {
                     bail!("pull request #{number} does not hold {path}");
                 }
+                // Main may have moved since the declaration: main is brought
+                // into it first, in the person's name, so that the gate
+                // judges the declaration's own changes over main as it is,
+                // and not their undoing. A conflict stops here, with the
+                // checkout as it was.
+                let found = if host.bring_main_as(&found.change, login)? {
+                    host.comment_as(
+                        &found.change,
+                        login,
+                        &tenir_githost::drafted::brought_main_words(login),
+                    )?;
+                    println!("brought main into pull request #{number} in your name");
+                    host.change(&found.change).await?
+                } else {
+                    found
+                };
                 let comments = host.comments(&found.change).await?;
+                // What the card says was made on main as it was then: where
+                // main moved since in what the card reads, Tenir posts a new
+                // card, and the person accepts that one.
+                let main = host.head().await?;
+                if let Some(card_main) = tenir_githost::drafted::latest(&comments, &bot)
+                    .and_then(|c| tenir_githost::drafted::card_main(&c.body))
+                    .filter(|card_main| *card_main != main)
+                {
+                    let moved = tenir_githost::repo::run(
+                        host.repository(),
+                        &["diff", "--name-only", &card_main.0, &main.0],
+                    )?;
+                    let paths: Vec<String> = moved
+                        .lines()
+                        .filter(|p| tenir_githost::drafted::card_reads(p, &path))
+                        .map(str::to_owned)
+                        .collect();
+                    if !paths.is_empty() {
+                        bail!(tenir_githost::drafted::card_moved_words(number, &paths));
+                    }
+                }
                 let lacking = tenir_api::host::draft_lacking(
                     host.repository(),
                     &comments,

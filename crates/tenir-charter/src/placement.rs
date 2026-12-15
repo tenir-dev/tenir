@@ -98,6 +98,14 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
                 });
             };
             let w = &entry.workload;
+            if entry.trial.is_some() {
+                let was = before.and_then(|b| b.agents.iter().find(|a| a.workload == *w));
+                let charter = head.charters.get(cluster);
+                for why in trial_faults(entry, was, before, head, charter) {
+                    wrong(why);
+                }
+                continue;
+            }
             let Some(dir) = head.workload(w.team.as_str(), w.name.as_str()) else {
                 wrong(format!("places {w}, which the record does not hold"));
                 continue;
@@ -115,7 +123,11 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
                 continue;
             }
             // Placed again: no new version over the one its sessions run on.
-            let was = before.and_then(|b| b.agents.iter().find(|a| a.workload == *w));
+            // An accepted agent placed over its trial's entry is a first
+            // placement: no session of the trial's is left to keep.
+            let was = before
+                .and_then(|b| b.agents.iter().find(|a| a.workload == *w))
+                .filter(|was| was.trial.is_none());
             if let Some(was) = was.filter(|was| !was.same_version(&entry.form())) {
                 wrong(format!(
                     "places {w} again with another {} than it was placed with, which is a new version: until versions are built, a placed agent is placed again only for a change that is no new version, such as its callers, the hosts it reaches or its atOnce",
@@ -134,6 +146,134 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
         }
     }
     errors
+}
+
+/// What a trial's entry may not be. Tenir places one for an agent that is
+/// only declared, to run its draft once before it is proposed, and no
+/// person approves it, so it runs small and closed: it serves nobody and
+/// holds nothing of the team's, no caller, no tenant source and no model;
+/// one session at most and one at once, at the charter's draft allocation
+/// whatever the declaration asks; of the hosts, only those the charter
+/// already lets the team reach, and no repository or other agent. Its image
+/// is pinned by digest and, where the charter names a registry, staged
+/// there. It is placed only for a team the charter lets run agents and
+/// whose objects are on the platform already, an agent of it placed, since
+/// a trial asks ops for nothing; and never over an accepted or placed agent
+/// of the same name, whose versions are not built.
+fn trial_faults(
+    entry: &tenir_record::platform::PlacedAgent,
+    was: Option<&tenir_record::platform::PlacedAgent>,
+    before: Option<&tenir_record::platform::Platform>,
+    head: &Snapshot,
+    charter: Option<&tenir_record::charter::Charter>,
+) -> Vec<String> {
+    use tenir_record::charter::WorkloadType;
+    let w = &entry.workload;
+    let mut faults = Vec::new();
+    if was.is_some_and(|was| was.trial.is_none()) {
+        faults.push(format!(
+            "places a trial of {w} over the placed agent: a trial of a new version waits for versions to be built"
+        ));
+    }
+    if let Some(dir) = head.workload(w.team.as_str(), w.name.as_str())
+        && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
+    {
+        faults.push(format!(
+            "places a trial of {w}, which is accepted: Tenir tries an agent before it is proposed, and places an accepted one as it was accepted"
+        ));
+    }
+    if !before.is_some_and(|b| {
+        b.agents
+            .iter()
+            .any(|a| a.workload.team == w.team && a.trial.is_none())
+    }) {
+        faults.push(format!(
+            "places a trial of {w} for a team with no agent placed: a trial runs only where {}'s objects are on the platform already, since it asks ops for nothing",
+            w.team
+        ));
+    }
+    let serve = &entry.serve;
+    if !serve.callers.is_empty() || !serve.tenants_from.is_empty() {
+        faults.push(format!(
+            "places a trial of {w} with callers: a trial's entry names none, and only the team's trial account reaches it, on the candidate route"
+        ));
+    }
+    if serve.sessions_max() != 1 || entry.allocation.at_once != 1 {
+        faults.push(format!(
+            "places a trial of {w} with {} sessions and {} at once: a trial runs one session",
+            serve.sessions_max(),
+            entry.allocation.at_once
+        ));
+    }
+    if entry.reach.model.is_some() {
+        faults.push(format!(
+            "places a trial of {w} that reaches a model: a trial runs without the team's credential, which comes with the accepted agent"
+        ));
+    }
+    if !entry.reach.repositories.is_empty() || !entry.reach.agents.is_empty() {
+        faults.push(format!(
+            "places a trial of {w} that reaches repositories or other agents: a trial reaches neither"
+        ));
+    }
+    if entry.image.digest().is_none() {
+        faults.push(format!(
+            "places a trial of {w} with an image that is not pinned by its digest"
+        ));
+    }
+    match charter {
+        None => faults.push(format!(
+            "places a trial of {w} on a cluster that has no charter"
+        )),
+        Some(charter) => {
+            if !charter
+                .may_run
+                .iter()
+                .any(|m| m.kind == WorkloadType::Agent)
+            {
+                faults.push(format!(
+                    "places a trial of {w}: the charter does not allow agents (mayRun has no type agent)"
+                ));
+            }
+            match charter.draft_allocation() {
+                Some(draft)
+                    if draft.cpu == entry.allocation.cpu
+                        && draft.memory == entry.allocation.memory => {}
+                Some(draft) => faults.push(format!(
+                    "places a trial of {w} at {} CPU and {}: a trial runs at the charter's draft allocation, {} CPU and {}, whatever the declaration asks",
+                    entry.allocation.cpu, entry.allocation.memory, draft.cpu, draft.memory
+                )),
+                None => faults.push(format!(
+                    "places a trial of {w}: the charter has no draft allocation, the size a trial runs at"
+                )),
+            }
+            let reach = charter.reach.get(&w.team);
+            let outside: Vec<&str> = entry
+                .reach
+                .hosts
+                .iter()
+                .filter(|h| !reach.is_some_and(|r| r.hosts.contains(h)))
+                .map(|h| h.as_str())
+                .collect();
+            if !outside.is_empty() {
+                faults.push(format!(
+                    "places a trial of {w} that reaches {}, which the charter does not let {} reach: a trial reaches only hosts it does",
+                    outside.join(", "),
+                    w.team
+                ));
+            }
+            if let Some(registry) = charter.registry() {
+                let under = format!("{}/", registry.wraps().as_str().trim_end_matches('/'));
+                if !entry.image.as_str().starts_with(&under) {
+                    faults.push(format!(
+                        "places a trial of {w} with the image {}, which is not staged under {}",
+                        entry.image,
+                        registry.wraps()
+                    ));
+                }
+            }
+        }
+    }
+    faults
 }
 
 #[cfg(test)]
@@ -174,6 +314,177 @@ mod tests {
     }
 
     fn same(_: &mut PlacedAgent) {}
+
+    /// The record with release-helper only declared, its file reduced to
+    /// what an owner declares, and the platform's agents growth/notes,
+    /// placed, and `entries`.
+    fn declared_with(entries: Vec<PlacedAgent>) -> Snapshot {
+        let mut record = record(&["growth/notes"], &same);
+        let w = WorkloadRef::parse("growth/release-helper").unwrap();
+        let dir = record.workloads.get_mut(&w).unwrap();
+        dir.workload.allocation = None;
+        let agents = &mut record.platforms.get_mut(&lab()).unwrap().agents;
+        agents.extend(entries);
+        agents.sort_by(|a, b| a.workload.cmp(&b.workload));
+        record
+    }
+
+    /// A trial's entry for release-helper, as Tenir makes it: no caller,
+    /// one session at the draft allocation, no model, no repository or
+    /// agent, only the hosts the charter lets growth reach, its image under
+    /// the charter's registry.
+    fn trial_entry() -> PlacedAgent {
+        let accepted = record(&["growth/release-helper"], &same);
+        let mut entry = accepted.platforms[&lab()].agents[0].clone();
+        entry.serve.callers.clear();
+        entry.serve.tenants_from.clear();
+        entry.serve.sessions = Some(tenir_record::workload::Sessions {
+            max: Some(1),
+            expire_after: None,
+        });
+        entry.allocation = tenir_record::workload::WorkloadAllocation {
+            cpu: tenir_record::values::Quantity::parse("1").unwrap(),
+            memory: tenir_record::values::Quantity::parse("2Gi").unwrap(),
+            at_once: 1,
+        };
+        entry.reach = tenir_record::workload::WorkloadReach {
+            hosts: vec![tenir_record::values::Host::parse("api.github.com").unwrap()],
+            ..Default::default()
+        };
+        entry.trial = Some(7);
+        entry
+    }
+
+    #[test]
+    fn a_trial_s_entry_serves_nobody_runs_one_session_and_reaches_no_model() {
+        let base = declared_with(Vec::new());
+        let head = declared_with(vec![trial_entry()]);
+        assert!(
+            placements(&base, &head).is_empty(),
+            "{:#?}",
+            placements(&base, &head)
+        );
+        // The team has its objects: the trial brings no team, and is Tenir's
+        // alone where the charter lets it place a workload alone.
+        let seen = changes(&base, &head);
+        assert!(
+            seen.iter().any(|c| matches!(c,
+                Change::WorkloadPlaced { workload, new_team: false, .. }
+                    if workload.to_string() == "growth/release-helper")),
+            "{seen:#?}"
+        );
+        type Edit<'a> = &'a dyn Fn(&mut PlacedAgent);
+        let wrongs: [(Edit, &str); 8] = [
+            (
+                &|e| {
+                    e.serve.callers =
+                        vec![tenir_record::agent::Caller::parse("support/nightly-triage").unwrap()]
+                },
+                "with callers",
+            ),
+            (&|e| e.allocation.at_once = 2, "a trial runs one session"),
+            (
+                &|e| e.reach.model = Some(tenir_record::Name::new("growth-openai").unwrap()),
+                "reaches a model",
+            ),
+            (
+                &|e| {
+                    e.image =
+                        ImageRef::parse(&HELPER.replace("ghcr.io/acme/agents", "docker.io/acme"))
+                            .unwrap()
+                },
+                "not staged under",
+            ),
+            // Any other size than the draft allocation, the declared one
+            // or a larger one.
+            (
+                &|e| e.allocation.cpu = tenir_record::values::Quantity::parse("32").unwrap(),
+                "a trial runs at the charter's draft allocation, 1 CPU and 2Gi",
+            ),
+            (
+                &|e| e.allocation.memory = tenir_record::values::Quantity::parse("128Gi").unwrap(),
+                "a trial runs at the charter's draft allocation",
+            ),
+            (
+                &|e| {
+                    e.reach
+                        .hosts
+                        .push(tenir_record::values::Host::parse("example.com").unwrap())
+                },
+                "reaches example.com, which the charter does not let growth reach",
+            ),
+            (
+                &|e| e.reach.agents = vec![WorkloadRef::parse("claims/intake").unwrap()],
+                "reaches repositories or other agents",
+            ),
+        ];
+        for (edit, said) in wrongs {
+            let mut entry = trial_entry();
+            edit(&mut entry);
+            let errors = placements(&base, &declared_with(vec![entry]));
+            assert_eq!(errors.len(), 1, "{errors:#?}");
+            assert!(errors[0].message.contains(said), "{errors:#?}");
+        }
+        // A team with no agent placed: its first agent's trial would bring
+        // its objects, which a trial never asks ops for.
+        let mut bare = base.clone();
+        bare.platforms.get_mut(&lab()).unwrap().agents.clear();
+        let mut alone = head.clone();
+        alone
+            .platforms
+            .get_mut(&lab())
+            .unwrap()
+            .agents
+            .retain(|a| a.trial.is_some());
+        let errors = placements(&bare, &alone);
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(
+            errors[0].message.contains("a team with no agent placed"),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn no_trial_over_an_accepted_or_placed_agent_and_the_accepted_one_is_placed_over_its_trial() {
+        // Over an accepted file: refused.
+        let accepted = record(&[], &same);
+        let mut head = accepted.clone();
+        head.platforms.get_mut(&lab()).unwrap().agents = vec![trial_entry()];
+        let errors = placements(&accepted, &head);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("which is accepted")),
+            "{errors:#?}"
+        );
+        // Over a placed agent: refused.
+        let placed = record(&["growth/release-helper"], &same);
+        let mut over = placed.clone();
+        over.platforms.get_mut(&lab()).unwrap().agents = vec![trial_entry()];
+        let errors = placements(&placed, &over);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("over the placed agent")),
+            "{errors:#?}"
+        );
+        // The accepted agent placed over its trial's entry is a first
+        // placement, held to its accepted file, and its team is not new.
+        let mut tried = accepted.clone();
+        tried.platforms.get_mut(&lab()).unwrap().agents = vec![trial_entry()];
+        assert!(
+            placements(&tried, &placed).is_empty(),
+            "{:#?}",
+            placements(&tried, &placed)
+        );
+        let seen = changes(&tried, &placed);
+        assert!(
+            !seen
+                .iter()
+                .any(|c| matches!(c, Change::WorkloadPlaced { new_team: true, .. })),
+            "{seen:#?}"
+        );
+    }
 
     #[test]
     fn an_agent_is_placed_as_it_was_accepted_and_the_gate_sees_the_placement() {

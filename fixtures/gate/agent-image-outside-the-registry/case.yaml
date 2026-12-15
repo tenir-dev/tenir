@@ -1,0 +1,9 @@
+# An agent's file written by hand that names an image outside the charter's registry: Tenir
+# copies a declared image into that registry by its digest, so the gate refuses the file and
+# says to declare the image instead.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: workload growth/digest-bot declared, outcome: refused, why: "is not in the charter's registry, ghcr.io/acme/agents: declare the image instead" }

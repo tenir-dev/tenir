@@ -507,6 +507,12 @@ func serve(dir, addr string, ready func(net.Addr)) error {
 
 func main() {
 	port := env("PORT", "80")
+	// `--port N` fixes the port whatever PORT says. The suite builds an
+	// agent that Tenir's trial refuses from it: one that listens elsewhere
+	// than on the port Agent Substrate sends requests to.
+	if len(os.Args) > 2 && os.Args[1] == "--port" {
+		port = os.Args[2]
+	}
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
 		path := "/healthz"
 		if len(os.Args) > 2 {

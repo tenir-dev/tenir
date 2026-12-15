@@ -692,8 +692,14 @@ pub fn workload_views(
     let placed = |w: &WorkloadRef| {
         platform.and_then(|p| p.workloads.iter().find(|placed| &placed.workload == w))
     };
+    // A trial's entry is no placement of its agent: it is a draft version,
+    // said as on trial below.
     let agent_on = |w: &WorkloadRef| {
-        platform.and_then(|p| p.agents.iter().find(|placed| &placed.workload == w))
+        platform.and_then(|p| {
+            p.agents
+                .iter()
+                .find(|placed| &placed.workload == w && placed.trial.is_none())
+        })
     };
     // What a placed agent's status says. The keeper adds
     // when the door was seen to serve it, or what it waits for ([`crate::served`]).
@@ -898,11 +904,12 @@ pub fn workload_views(
                 .into_iter()
                 .flat_map(|p| p.workloads.iter().map(|w| w.workload.clone())),
         )
-        .chain(
-            platform
-                .into_iter()
-                .flat_map(|p| p.agents.iter().map(|a| a.workload.clone())),
-        )
+        .chain(platform.into_iter().flat_map(|p| {
+            p.agents
+                .iter()
+                .filter(|a| a.trial.is_none())
+                .map(|a| a.workload.clone())
+        }))
         .filter(|w| ours(w) && !views.contains_key(w))
         .collect();
     gone.sort();
@@ -929,6 +936,35 @@ pub fn workload_views(
                 decisions: decisions(&w),
             },
         );
+    }
+    // A declared agent's draft version on trial is said as such, on its
+    // declaration's view or on one of its own: never as a retired workload.
+    for entry in platform.into_iter().flat_map(|p| p.agents.iter()) {
+        let Some(number) = entry.trial else { continue };
+        let w = &entry.workload;
+        if !ours(w) {
+            continue;
+        }
+        let on_trial = format!("a draft version is on trial for #{number}, on {cluster}");
+        match views.get_mut(w) {
+            Some(view) if view.state == WorkloadState::Proposed => {
+                view.because = format!("{} · {on_trial}", view.because);
+            }
+            Some(_) => {}
+            None => {
+                views.insert(
+                    w.clone(),
+                    WorkloadView {
+                        workload: w.to_string(),
+                        state: WorkloadState::Proposed,
+                        because: format!("on trial for #{number}: {on_trial}"),
+                        card: Vec::new(),
+                        change: Some(number),
+                        decisions: decisions(w),
+                    },
+                );
+            }
+        }
     }
     views.into_values().collect()
 }

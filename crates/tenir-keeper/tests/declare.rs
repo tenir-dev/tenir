@@ -492,7 +492,8 @@ async fn a_declared_agent_is_drafted_from_its_staged_image_and_inspection() {
         said[0].contains("Tenir is drafting the agent `growth/helper`")
             && said[0]
                 .contains("copies it into ghcr.io/acme/agents by its digest with nothing added")
-            && said[0].contains("It does not run the image yet")
+            && said[0]
+                .contains("tries it once where the trial needs nothing a person must approve")
             && said[0].contains(DRAFTING)
             && said[0].contains(tenir_keeper::declare::AGENT),
         "{}",

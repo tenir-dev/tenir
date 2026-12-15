@@ -105,6 +105,20 @@ pub struct PlacedAgent {
     /// When Tenir placed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placed_at: Option<Timestamp>,
+    /// Set on a trial's entry: the number of the declaration's pull request
+    /// whose draft this entry runs once, before it is proposed. Such an entry
+    /// is no accepted agent. It renders as one with a single difference: its
+    /// file lists the team's trial account alone as its caller
+    /// ([`crate::agent::TRIAL_ACCOUNT`]), which the session driver admits on
+    /// a candidate route of a file that names it and on no serving route, so
+    /// that nothing reaches the draft version but its candidate route, and
+    /// the trial reaches no other agent. No person approves it, so its
+    /// entry names no caller and no model, runs one session at the charter's
+    /// draft allocation, reaches only hosts the charter already lets the team
+    /// reach, and is placed only for a team with an agent placed. Tenir takes
+    /// it off as soon as the trial's result is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial: Option<u64>,
 }
 
 /// The fields of an agent's file that make a new version of a placed agent,
@@ -145,6 +159,7 @@ impl PlacedAgent {
                 .clone()
                 .ok_or_else(|| format!("{workload} has no allocation"))?,
             placed_at: at,
+            trial: None,
         })
     }
 

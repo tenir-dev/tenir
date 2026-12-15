@@ -17,16 +17,19 @@
 //! --agent` with the sample's tag and two callers, and adds what she knows
 //! (`fixtures/records/agent-first/declared/notes.yaml`), leaving out the
 //! digest, the ready path and the kept directory. The keeper stages the
-//! image into the charter's registry by its digest with a Job and posts its
-//! card; the scenario checks that the draft names the staged image, held in
-//! that registry under the sample's digest, and carries what the inspection
-//! read of the image: port 80, `/healthz` from its health check, `/data`
-//! from its volume. alice accepts with `tenir accept`, with no trial run (an
-//! agent has no trial or proof run yet). Ops approve what waits for
-//! them. Then the keeper builds Agent Substrate, the worker pool and the
-//! door, and no AX, places the agent with its team's session driver, the
-//! placement entry and the actor template naming the staged image, and its
-//! platform checks pass. Then, from pods that call the door's address over
+//! image into the charter's registry by its digest with a Job. A
+//! declaration alone asks ops for nothing, and growth has no agent placed
+//! yet, so Tenir does not try the image before the card: the card says it
+//! was not tried and why, and nothing waits for ops before it. The scenario
+//! checks that the draft names the staged image, held in that registry
+//! under the sample's digest, and carries what the inspection read of the
+//! image: port 80, `/healthz` from its health check, `/data` from its
+//! volume. alice accepts with `tenir accept`. Then the keeper builds Agent
+//! Substrate, the worker pool and the door, and no AX, and places the agent
+//! with its team's session driver, which ops approve, the placement entry
+//! and the actor template naming the staged image, and its platform checks
+//! pass. Then,
+//! from pods that call the door's address over
 //! TLS with the cluster's trust bundle and a projected token for the door's
 //! audience, as an owner's caller does:
 //!
@@ -43,6 +46,17 @@
 //!   stranger an answer, each within `CHANGE_HOLDS_WITHIN` of that,
 //!   their times from the merge kept, and caller-a still reads its note.
 //!   The reach is not changed here: the sample calls no host;
+//! - alice declares a second agent, the sample built to listen on 8080
+//!   whatever `PORT` says: Tenir places its draft version for the trial,
+//!   alone now that growth has an agent, at the charter's draft allocation,
+//!   runs it once, and does not propose it: the declaration says why, the
+//!   wakeup probe on port 80 that got no answer. Then the draft
+//!   version comes off, and nothing of it is left: no entry, no file, no
+//!   Job, no session and no template;
+//! - alice declares the notes sample again, as notes-twin: Tenir tries it
+//!   the same way, and its card says the start the trial's Job measured, as
+//!   the Job's own line has it; once the card is posted nothing of the
+//!   trial is left, and nothing waited for ops; alice then closes it;
 //! - last, growth's change of notes' `expireAfter` from the fixture's hour to
 //!   2 minutes is placed again the same way, for agent-sessions, which runs
 //!   next on this platform. Until then no session of agent-first's can
@@ -735,18 +749,22 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
 
     // alice declares notes, Tenir drafts it, and she accepts the draft.
     let declared_at = Instant::now();
-    let staged = declare_and_accept(cluster, trace, &keeper, &local, &notes, &declared).await?;
+    let staged = declare_and_accept(
+        cluster,
+        trace,
+        &keeper,
+        &local,
+        &notes,
+        &declared,
+        (&tenir, &tenir_id),
+    )
+    .await?;
     trace.say(format!(
-        "from alice's tenir declare to her accepted draft: {} s (the runner's time)",
+        "from alice's tenir declare to her accepted draft, with no platform built and nothing asked of ops: {} s (the runner's time)",
         declared_at.elapsed().as_secs()
     ));
 
-    // The door and the driver come with the build. Every node must hold
-    // this checkout's image under the release's tag before then, and no pod
-    // may have named it otherwise, or that node's kubelet pulls the
-    // published release for them.
-    tenir_image_held(cluster, trace, &tenir, &tenir_id)?;
-
+    // The platform is built for the accepted agent, and notes placed.
     let build = Instant::now();
     let opened = drive_watched(
         &keeper,
@@ -777,13 +795,31 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     rolled_out(cluster, RUNS, "session-driver").map_err(|e| with_pods_not_ready(cluster, e))?;
     let built = build.elapsed();
     trace.say(format!(
-        "the platform was built and notes placed, the door and the driver ready, in {} s (the runner's time), {} pull requests",
+        "notes was placed, the door and the driver ready, in {} s after alice's acceptance (the runner's time), {} pull requests",
         built.as_secs(),
         opened.len()
     ));
+    // growth's first agent brings its team's objects: ops approve its
+    // placement, as they approve the build.
     crate::keeper::waited_for_ops(&|title| {
         common::a_build_step_for_ops(title) || title == "Place growth/notes on lab"
     })?;
+    // Only once alice accepted does the keeper propose the platform: its
+    // build first, then notes' placement, nothing before the build.
+    let placed_at = opened
+        .iter()
+        .position(|t| t == "Place growth/notes on lab")
+        .context("the keeper opened no change that places notes after alice's acceptance")?;
+    let built_at = opened
+        .iter()
+        .position(|t| common::a_build_step_for_ops(t))
+        .with_context(|| {
+            format!("the keeper placed notes with no build of the platform after alice's acceptance: {opened:?}")
+        })?;
+    ensure!(
+        built_at < placed_at,
+        "after alice's acceptance the keeper placed notes before it proposed the platform's build: {opened:?}"
+    );
     ensure!(
         opened.iter().any(|t| t == "Place growth/notes on lab"),
         "the keeper opened no change that places notes: {opened:?}"
@@ -827,6 +863,10 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         .map(|a| a.workload.to_string())
         .collect();
     ensure!(placed == ["growth/notes"], "placed agents: {placed:?}");
+    ensure!(
+        platform.agents[0].trial.is_none(),
+        "notes is placed as a trial's entry, not as accepted"
+    );
     let placed_image = platform.agents[0].image.to_string();
     ensure!(
         placed_image == staged,
@@ -1227,9 +1267,1002 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         &two,
     )
     .await?;
+    // The keeper's right in growth's runs namespace starts the trial's own
+    // Job and nothing else, and that Job reaches no serving agent.
+    // From here each step is judged, and a step that fails does not stop
+    // the ones after it: the scenario fails at its end, naming each step
+    // that failed, so that one run shows all of them.
+    let mut failed = Vec::new();
+    let mut judged = |step: &str, outcome: anyhow::Result<()>| {
+        if let Err(e) = outcome {
+            trace.say(format!("FAILED, {step}: {e:#}"));
+            failed.push(format!("{step}: {e:#}"));
+        }
+    };
+    judged("the guard step", keeper_guard(cluster, trace, &keeper));
+    // An image that cannot hold the promise is not proposed, and nothing of
+    // its trial is left.
+    judged(
+        "the refusal of notes-8080",
+        refused_early(cluster, trace, &keeper, &local, &notes).await,
+    );
+    // An image that holds it: the card says what its trial's Job measured,
+    // and nothing of the trial is left once the card is posted.
+    judged(
+        "the trial of notes-twin",
+        tried_once(cluster, trace, &keeper, &local, &notes).await,
+    );
     // agent-sessions, which runs next on this platform, needs a short
     // expiry; agent-first's own sessions kept the fixture's long one.
-    short_expiry(cluster, trace, &keeper).await?;
+    judged(
+        "notes' short expiry",
+        short_expiry(cluster, trace, &keeper).await,
+    );
+    ensure!(failed.is_empty(), "{}", failed.join("; "));
+    Ok(())
+}
+
+/// The agent the second declaration names: the sample built to listen on
+/// 8080 whatever `PORT` says.
+const ELSEWHERE: &str = "notes-8080";
+
+/// The agent the third declaration names: the notes sample again, whose
+/// trial holds.
+const TWIN: &str = "notes-twin";
+
+/// How long the scenario waits for the card of notes: the stage of its
+/// image, with no trial, since growth has no agent placed yet.
+const CARD_WITHIN: Duration = Duration::from_secs(1200);
+
+/// How long a trial's leftovers may take to go once its result is read or
+/// its entry taken off: the keeper's deletion of the Job, the engine's
+/// pruning of the file, and two of the driver's passes for the template.
+const LEFT_WITHIN: Duration = Duration::from_secs(300);
+
+/// How long a trial's template may stay once its draft version's ConfigMap
+/// is gone: the session driver deletes it when two of its passes in a row
+/// find no ConfigMap naming the agent and no actor on it, and a pass may be
+/// under way when the ConfigMap goes, so three passes.
+const TEMPLATES_WITHIN: Duration =
+    Duration::from_secs(3 * tenir_packs::render::session_driver::PASS_SECONDS);
+
+// The wait for what a trial leaves holds the template's time after the
+// ConfigMap's going, and as long again for the ConfigMap to go.
+const _: () = assert!(LEFT_WITHIN.as_secs() >= 2 * TEMPLATES_WITHIN.as_secs());
+
+/// Whether what a trial left may still go: within [`LEFT_WITHIN`] of its
+/// entry's coming off, or within [`TEMPLATES_WITHIN`] of its ConfigMap's
+/// going, whichever is later.
+fn left_within(gone: Instant, file_gone: Option<Instant>) -> bool {
+    gone.elapsed() < LEFT_WITHIN || file_gone.is_some_and(|at| at.elapsed() < TEMPLATES_WITHIN)
+}
+
+/// What a trial must not leave, for `agent`: its Job in the team's runs
+/// namespace and its candidate session in Agent Substrate. Waits at most
+/// [`LEFT_WITHIN`] and prints how long it took.
+async fn trial_left_nothing(cluster: &Cluster, trace: &Trace, agent: &str) -> anyhow::Result<()> {
+    let api = Api::default();
+    let started = Instant::now();
+    loop {
+        let jobs = cluster.kubectl(&[
+            "-n",
+            RUNS,
+            "get",
+            "jobs",
+            "-l",
+            "tenir.dev/job=agent-trial",
+            "-o",
+            "name",
+        ])?;
+        let control = api.control(cluster).await?;
+        let candidates: Vec<String> = control
+            .list_actors(TEAM)
+            .await?
+            .iter()
+            .filter_map(|a| a.metadata.as_ref().map(|m| m.name.clone()))
+            .filter(|n| n.starts_with(&format!("{agent}--p")))
+            .collect();
+        if jobs.trim().is_empty() && candidates.is_empty() {
+            trace.say(format!(
+                "the trial of {agent} left no Job in {RUNS} and no candidate session in Agent Substrate, seen {} s after its result was read",
+                started.elapsed().as_secs()
+            ));
+            return Ok(());
+        }
+        ensure!(
+            started.elapsed() < LEFT_WITHIN,
+            "the trial of {agent} left, {} s after its result was read: Jobs {jobs:?}, candidate sessions {candidates:?}",
+            started.elapsed().as_secs()
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// alice declares the sample built to listen on 8080, whatever `PORT`
+/// says. Tenir stages it, places its draft version for the trial, alone
+/// now that growth has an agent, runs it once, and does not propose it:
+/// the declaration says why, with what was measured. Tenir then takes the
+/// draft version off, and nothing of it is left: no entry in the platform
+/// file, no file in growth's runs namespace, no Job, no session and no
+/// template in Agent Substrate.
+async fn refused_early<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+    local: &str,
+    notes: &str,
+) -> anyhow::Result<()>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    use tenir_githost::GitHost;
+    let started = Instant::now();
+    let elsewhere = image_from(ELSEWHERE, notes, "EXPOSE 8080\nCMD [\"--port\", \"8080\"]")?;
+    let tag = format!(
+        "{}:{}",
+        elsewhere.split('@').next().unwrap_or(&elsewhere),
+        super::task::SAMPLE_TAG
+    );
+    let args = [
+        "declare",
+        tag.as_str(),
+        "--team",
+        TEAM,
+        "--name",
+        ELSEWHERE,
+        "--agent",
+        "--caller",
+        DECLARED_CALLERS[0],
+        "--local",
+        local,
+        "--as",
+        "alice",
+    ];
+    let said = command_tenir(&args)?;
+    trace.say(format!("alice: tenir {}: {}", args.join(" "), said.trim()));
+    let path = format!("workloads/{TEAM}/{ELSEWHERE}/workload.yaml");
+    let change = keeper
+        .host
+        .all_open_changes()
+        .await?
+        .iter()
+        .find(|c| c.paths.contains(&path))
+        .map(|c| c.change.clone())
+        .context("alice's declaration of notes-8080 is not open")?;
+    let refusal = loop {
+        let (status, _) = tick_once(keeper, cluster, "avery").await?;
+        let comments = keeper.host.comments(&change).await?;
+        ensure!(
+            !comments
+                .iter()
+                .any(|c| c.body.contains(tenir_keeper::draft::DRAFTED)),
+            "Tenir proposed notes-8080, which listens on 8080"
+        );
+        if let Some(refused) = comments.iter().find(|c| {
+            c.author == "tenir[bot]" && c.body.contains("<!-- tenir:declaration refused ")
+        }) {
+            break refused.body.clone();
+        }
+        ensure!(
+            started.elapsed() < ONE_STATUS * 2,
+            "no refusal on #{} within {} s; the keeper: {status:?}; said: {:?}",
+            change.number,
+            (ONE_STATUS * 2).as_secs(),
+            comments.iter().map(|c| c.body.as_str()).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+    let refused_at = started.elapsed();
+    trace.write("declare/refused-notes-8080.md", &refusal);
+    judge_refusal(&refusal, ELSEWHERE)?;
+    trace.say(format!(
+        "Tenir refused notes-8080 {} s after alice's declaration:\n{refusal}",
+        refused_at.as_secs()
+    ));
+    trial_left_nothing(cluster, trace, ELSEWHERE).await?;
+    // The draft version comes off in a change of Tenir's, alone.
+    let opened = drive_watched(keeper, cluster, "avery", ONE_STATUS * 2, Some(ONE_STATUS)).await?;
+    for title in &opened {
+        trace.say(format!("the keeper opened: {title}"));
+    }
+    crate::keeper::waited_for_ops(&|_| false)?;
+    crate::record::publish(keeper.host.repository(), cluster)?;
+    let head = common::head_record(keeper.host.repository())?;
+    let platform = head.platforms.get(&lab()).context("no platform")?;
+    ensure!(
+        !platform
+            .agents
+            .iter()
+            .any(|a| a.workload.name.as_str() == ELSEWHERE),
+        "the platform file still holds notes-8080"
+    );
+    let api = Api::default();
+    let gone = Instant::now();
+    let mut file_gone: Option<Instant> = None;
+    loop {
+        let file = cluster.kubectl(&[
+            "-n",
+            RUNS,
+            "get",
+            "configmap",
+            ELSEWHERE,
+            "--ignore-not-found",
+            "-o",
+            "name",
+        ])?;
+        let control = api.control(cluster).await?;
+        let templates: Vec<String> = control
+            .list_templates(TEAM)
+            .await?
+            .iter()
+            .filter_map(|t| t.metadata.as_ref().map(|m| m.name.clone()))
+            .filter(|n| n.starts_with(&format!("{ELSEWHERE}-")))
+            .collect();
+        if file.trim().is_empty() && templates.is_empty() {
+            break;
+        }
+        if file.trim().is_empty() {
+            file_gone.get_or_insert_with(Instant::now);
+        }
+        ensure!(
+            left_within(gone, file_gone),
+            "notes-8080 left, {} s after its entry came off: its file {file:?}, its templates {templates:?}",
+            gone.elapsed().as_secs()
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    let still = keeper.host.change(&change).await?;
+    ensure!(
+        still.state == tenir_githost::State::Open,
+        "alice's declaration of notes-8080 is no longer open"
+    );
+    trace.say(format!(
+        "nothing of notes-8080 is placed or left: no entry in the platform file, no file in {RUNS}, no Job, no session and no template in Agent Substrate, {} s after its entry came off; its declaration stays open for alice's fix. The second declaration took {} s in all",
+        gone.elapsed().as_secs(),
+        started.elapsed().as_secs()
+    ));
+    Ok(())
+}
+
+/// alice declares the notes sample again, as notes-twin, with nothing of
+/// her own: Tenir stages it, places its draft version for the trial alone,
+/// at the charter's draft allocation, runs it once, and posts the card,
+/// whose cold start is the one the trial's Job printed. Once the card is
+/// posted, the draft version comes off, and nothing of the trial is left:
+/// no entry in the platform file, no file in growth's runs namespace, no
+/// Job, no session and no template; nothing waited for ops. alice then
+/// closes the declaration.
+async fn tried_once<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+    local: &str,
+    notes: &str,
+) -> anyhow::Result<()>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    use tenir_githost::GitHost;
+    let started = Instant::now();
+    let tag = format!(
+        "{}:{}",
+        notes.split('@').next().unwrap_or(notes),
+        super::task::SAMPLE_TAG
+    );
+    let args = [
+        "declare",
+        tag.as_str(),
+        "--team",
+        TEAM,
+        "--name",
+        TWIN,
+        "--agent",
+        "--caller",
+        DECLARED_CALLERS[0],
+        "--local",
+        local,
+        "--as",
+        "alice",
+    ];
+    let said = command_tenir(&args)?;
+    trace.say(format!("alice: tenir {}: {}", args.join(" "), said.trim()));
+    let path = format!("workloads/{TEAM}/{TWIN}/workload.yaml");
+    let change = keeper
+        .host
+        .all_open_changes()
+        .await?
+        .iter()
+        .find(|c| c.paths.contains(&path))
+        .map(|c| c.change.clone())
+        .context("alice's declaration of notes-twin is not open")?;
+    let card =
+        loop {
+            let (status, _) = tick_once(keeper, cluster, "avery").await?;
+            let comments = keeper.host.comments(&change).await?;
+            if let Some(card) = comments
+                .iter()
+                .find(|c| c.body.contains(tenir_keeper::draft::DRAFTED))
+            {
+                break card.body.clone();
+            }
+            ensure!(
+                !comments.iter().any(|c| c.author == "tenir[bot]"
+                    && c.body.contains("<!-- tenir:declaration refused ")),
+                "Tenir refused notes-twin, the notes sample: {:?}",
+                comments.iter().map(|c| c.body.as_str()).collect::<Vec<_>>()
+            );
+            ensure!(
+                started.elapsed() < ONE_STATUS * 2,
+                "no card on #{} within {} s; the keeper: {status:?}; said: {:?}",
+                change.number,
+                (ONE_STATUS * 2).as_secs(),
+                comments.iter().map(|c| c.body.as_str()).collect::<Vec<_>>()
+            );
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        };
+    trace.write("declare/card-notes-twin.md", &card);
+    let trial = card
+        .lines()
+        .find(|l| l.starts_with("Trial run:"))
+        .context("the card of notes-twin has no line of the trial run")?;
+    // The start on the card is the one the trial's Job printed.
+    let (_, seen) = keeper
+        .trials_read()
+        .into_iter()
+        .rev()
+        .find(|(n, _)| *n == change.number)
+        .context("the keeper read no line of notes-twin's trial")?;
+    let start = tenir_keeper::agent_trial::measured_start(&seen)
+        .context("the trial's Job measured no start")?;
+    trace.write(
+        "declare/trial-notes-twin.json",
+        &serde_json::to_string_pretty(&seen)?,
+    );
+    judge_tried(trial, start)?;
+    trace.say(format!(
+        "the card of notes-twin carries what its trial's Job measured, {start} ms to its first answer, {} s after alice's declaration: {trial}",
+        started.elapsed().as_secs()
+    ));
+    // Once the card is posted, nothing of the trial is left.
+    trial_left_nothing(cluster, trace, TWIN).await?;
+    let opened = drive_watched(keeper, cluster, "avery", ONE_STATUS * 2, Some(ONE_STATUS)).await?;
+    for title in &opened {
+        trace.say(format!("the keeper opened: {title}"));
+    }
+    crate::keeper::waited_for_ops(&|_| false)?;
+    crate::record::publish(keeper.host.repository(), cluster)?;
+    let head = common::head_record(keeper.host.repository())?;
+    let platform = head.platforms.get(&lab()).context("no platform")?;
+    ensure!(
+        !platform.agents.iter().any(|a| a.trial.is_some()),
+        "the platform file still holds a trial's entry once the card is posted"
+    );
+    // Nothing is left, the draft version's template among it: the team's
+    // session driver deletes it once two of its passes in a row find no
+    // ConfigMap naming the agent and no actor on it ([`TEMPLATES_WITHIN`]).
+    let api = Api::default();
+    let gone = Instant::now();
+    let mut file_gone: Option<Instant> = None;
+    loop {
+        let file = cluster.kubectl(&[
+            "-n",
+            RUNS,
+            "get",
+            "configmap",
+            TWIN,
+            "--ignore-not-found",
+            "-o",
+            "name",
+        ])?;
+        let control = api.control(cluster).await?;
+        let templates: Vec<String> = control
+            .list_templates(TEAM)
+            .await?
+            .iter()
+            .filter_map(|t| t.metadata.as_ref().map(|m| m.name.clone()))
+            .filter(|n| n.starts_with(&format!("{TWIN}-")))
+            .collect();
+        let actors: Vec<String> = control
+            .list_actors(TEAM)
+            .await?
+            .iter()
+            .filter_map(|a| a.metadata.as_ref().map(|m| m.name.clone()))
+            .filter(|n| n.starts_with(&format!("{TWIN}--")))
+            .collect();
+        if file.trim().is_empty() && templates.is_empty() && actors.is_empty() {
+            break;
+        }
+        if file.trim().is_empty() {
+            file_gone.get_or_insert_with(Instant::now);
+        }
+        ensure!(
+            left_within(gone, file_gone),
+            "notes-twin's trial left, {} s after its card: its file {file:?}, its templates {templates:?}, its actors {actors:?}",
+            gone.elapsed().as_secs()
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    keeper.host.close(&change)?;
+    trace.say(format!(
+        "nothing of notes-twin's trial is left once its card is posted: no entry in the platform file, no file in {RUNS}, no Job, no session, no actor and no template in Agent Substrate, {} s after the card; nothing waited for ops; alice closed it. It took {} s in all",
+        gone.elapsed().as_secs(),
+        started.elapsed().as_secs()
+    ));
+    Ok(())
+}
+
+/// A task's CronJob as Tenir renders it, which a task's run is made from.
+const TASK_CRONJOB: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../fixtures/records/trees/materialised/platform/lab/apps/growth/triage.yaml"
+));
+
+/// A forged Job: what differs from the trial's own, the rule that must
+/// refuse it, and the change.
+type Forge = (
+    &'static str,
+    tenir_packs::render::session_driver::GuardRule,
+    fn(&mut Value),
+);
+
+/// Sets the field at `at` in `job`, adding it where the Job has none:
+/// a forged Job differs from the trial's own in that one field.
+fn set(job: &mut Value, at: &str, value: Value) {
+    let (parent, key) = at.rsplit_once('/').unwrap_or(("", at));
+    if let Some(parent) = job.pointer_mut(parent) {
+        match parent {
+            Value::Object(map) => {
+                map.insert(key.to_owned(), value);
+            }
+            Value::Array(list) => {
+                if let Some(slot) = key.parse::<usize>().ok().and_then(|i| list.get_mut(i)) {
+                    *slot = value;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+use tenir_packs::render::session_driver::GuardRule;
+const ACCOUNT: GuardRule = GuardRule::Account;
+const ARGS: GuardRule = GuardRule::Arguments;
+const CONTAINER: GuardRule = GuardRule::Container;
+const LABELS: GuardRule = GuardRule::Labels;
+const ONCE: GuardRule = GuardRule::Once;
+const POD: GuardRule = GuardRule::Pod;
+const VOLUMES: GuardRule = GuardRule::Volumes;
+
+/// The forged Jobs of the guard step, each differing from the trial's own
+/// Job in one field, with the rule that must refuse it.
+fn forged_jobs() -> Vec<Forge> {
+    vec![
+        ("Tenir's image with other arguments", ARGS, |j| {
+            set(
+                j,
+                "/spec/template/spec/containers/0/args",
+                serde_json::json!(["call", "growth/notes"]),
+            );
+        }),
+        ("a candidate route of another team's", ARGS, |j| {
+            let url = j
+                .pointer("/spec/template/spec/containers/0/args/2")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .replace("/growth/", "/claims/");
+            set(
+                j,
+                "/spec/template/spec/containers/0/args/2",
+                Value::from(url),
+            );
+        }),
+        ("a ready path with a dot segment", ARGS, |j| {
+            set(
+                j,
+                "/spec/template/spec/containers/0/args/4",
+                Value::from("/../../growth/other/_candidate/v1/x"),
+            );
+        }),
+        ("the scenario account", ACCOUNT, |j| {
+            set(
+                j,
+                "/spec/template/spec/serviceAccountName",
+                Value::from("tenir-scenario"),
+            );
+        }),
+        ("a token of its account's mounted", GuardRule::Token, |j| {
+            set(
+                j,
+                "/spec/template/spec/automountServiceAccountToken",
+                Value::from(true),
+            );
+        }),
+        ("another image", CONTAINER, |j| {
+            set(
+                j,
+                "/spec/template/spec/containers/0/image",
+                Value::from("registry.k8s.io/pause:3.10"),
+            );
+        }),
+        ("a command of its own", CONTAINER, |j| {
+            set(
+                j,
+                "/spec/template/spec/containers/0/command",
+                serde_json::json!(["/bin/sh"]),
+            );
+        }),
+        ("an environment variable", CONTAINER, |j| {
+            set(
+                j,
+                "/spec/template/spec/containers/0/env",
+                serde_json::json!([{ "name": "X", "value": "1" }]),
+            );
+        }),
+        ("a lifecycle hook", CONTAINER, |j| {
+            set(
+                j,
+                "/spec/template/spec/containers/0/lifecycle",
+                serde_json::json!({ "postStart": { "exec": { "command": ["sleep", "1"] } } }),
+            );
+        }),
+        ("a longer deadline", ONCE, |j| {
+            set(j, "/spec/activeDeadlineSeconds", Value::from(3600));
+        }),
+        ("an init container", POD, |j| {
+            let mut init = j
+                .pointer("/spec/template/spec/containers/0")
+                .cloned()
+                .unwrap_or_default();
+            // A name of its own: one the container has would be refused by
+            // Kubernetes' own validation before the guard is asked.
+            init["name"] = Value::from("forged-init");
+            set(
+                j,
+                "/spec/template/spec/initContainers",
+                serde_json::json!([init]),
+            );
+        }),
+        ("a Secret volume", VOLUMES, |j| {
+            if let Some(volumes) = j
+                .pointer_mut("/spec/template/spec/volumes")
+                .and_then(Value::as_array_mut)
+            {
+                volumes.push(
+                    serde_json::json!({ "name": "s", "secret": { "secretName": "growth-openai" } }),
+                );
+            }
+        }),
+        ("the session driver's label on its pod", LABELS, |j| {
+            if let Some(labels) = j
+                .pointer_mut("/spec/template/metadata/labels")
+                .and_then(Value::as_object_mut)
+            {
+                labels.insert(
+                    "app.kubernetes.io/name".into(),
+                    Value::from("session-driver"),
+                );
+            }
+        }),
+        ("the session driver's label on the Job", LABELS, |j| {
+            if let Some(labels) = j
+                .pointer_mut("/metadata/labels")
+                .and_then(Value::as_object_mut)
+            {
+                labels.insert(
+                    "app.kubernetes.io/name".into(),
+                    Value::from("session-driver"),
+                );
+            }
+        }),
+        ("a preStop hook", CONTAINER, |j| {
+            set(
+                j,
+                "/spec/template/spec/containers/0/lifecycle",
+                serde_json::json!({ "preStop": { "exec": { "command": ["sleep", "1"] } } }),
+            );
+        }),
+        (
+            "a container that runs as root over the pod's user",
+            CONTAINER,
+            |j| {
+                if let Some(security) = j
+                    .pointer_mut("/spec/template/spec/containers/0/securityContext")
+                    .and_then(Value::as_object_mut)
+                {
+                    security.insert("runAsUser".into(), Value::from(0));
+                }
+            },
+        ),
+        ("a probe", CONTAINER, |j| {
+            set(
+                j,
+                "/spec/template/spec/containers/0/readinessProbe",
+                serde_json::json!({ "exec": { "command": ["true"] } }),
+            );
+        }),
+        ("host network", POD, |j| {
+            set(j, "/spec/template/spec/hostNetwork", Value::from(true));
+        }),
+        ("a node of its own", POD, |j| {
+            set(
+                j,
+                "/spec/template/spec/nodeName",
+                Value::from("tenir-suite-worker"),
+            );
+        }),
+        ("a toleration", POD, |j| {
+            set(
+                j,
+                "/spec/template/spec/tolerations",
+                serde_json::json!([{ "operator": "Exists" }]),
+            );
+        }),
+        ("a priority class", POD, |j| {
+            set(
+                j,
+                "/spec/template/spec/priorityClassName",
+                Value::from("system-node-critical"),
+            );
+        }),
+        ("host aliases", POD, |j| {
+            set(
+                j,
+                "/spec/template/spec/hostAliases",
+                serde_json::json!([{ "ip": "10.0.0.1", "hostnames": ["agents.tenir-door.svc"] }]),
+            );
+        }),
+        ("a parallelism of two", ONCE, |j| {
+            set(j, "/spec/parallelism", Value::from(2));
+        }),
+        ("a selector of its own", ONCE, |j| {
+            set(j, "/spec/manualSelector", Value::from(true));
+            set(
+                j,
+                "/spec/selector",
+                serde_json::json!({ "matchLabels": { "tenir.dev/job": "agent-trial" } }),
+            );
+        }),
+        ("a token of two hours", VOLUMES, |j| {
+            set(
+                j,
+                "/spec/template/spec/volumes/0/projected/sources/0/serviceAccountToken/expirationSeconds",
+                Value::from(7200),
+            );
+        }),
+        ("a trust bundle of another signer", VOLUMES, |j| {
+            set(
+                j,
+                "/spec/template/spec/volumes/1/projected/sources/0/clusterTrustBundle/signerName",
+                Value::from("kubernetes.io/kube-apiserver-client"),
+            );
+        }),
+    ]
+}
+
+/// The keeper's own account, as the suite impersonates it.
+const KEEPER_USER: &str = "system:serviceaccount:tenir-system:tenir-keeper";
+
+/// The keeper's right in growth's runs namespace starts the trial's own
+/// Job and nothing else, on a real cluster. As the keeper's own account,
+/// the suite asks the API server to create, without keeping it, a Job of
+/// Tenir's image with other arguments, one as the scenario account, one
+/// with the session driver's label and one of another image: the guard
+/// refuses each, and its words are read back. The trial's own Job is
+/// admitted, and it is run once against notes, a serving agent, through its
+/// candidate route: as the trial account it is refused by the session
+/// driver, and its line says so.
+fn keeper_guard<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+) -> anyhow::Result<()>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    let head = common::head_record(keeper.host.repository())?;
+    let platform = head.platforms.get(&lab()).context("no platform")?;
+    let notes = platform
+        .agents
+        .iter()
+        .find(|a| a.workload.name.as_str() == AGENT && a.trial.is_none())
+        .context("notes is not placed")?;
+    let image = tenir_packs::render::door::tenir_image(
+        platform,
+        &tenir_packs::Index::builtin().map_err(|e| anyhow::anyhow!("{e:?}"))?,
+    );
+    let version =
+        tenir_packs::render::version_name(&notes.image).map_err(|e| anyhow::anyhow!(e))?;
+    let job = tenir_keeper::agent_trial::job(&tenir_keeper::agent_trial::TrialJob {
+        workload: &notes.workload,
+        number: 1,
+        tenir_image: &image,
+        version: &version,
+        ready: "/healthz",
+    });
+    let mut own = serde_json::to_value(&job)?;
+    own["metadata"]
+        .as_object_mut()
+        .context("a Job's metadata")?
+        .remove("generateName");
+    own["metadata"]["name"] = Value::from("tenir-trial-guard");
+    let create = |job: &Value, dry: bool| {
+        let mut args = vec!["create", "--as", KEEPER_USER, "-f", "-"];
+        if dry {
+            args.push("--dry-run=server");
+        }
+        cluster.kubectl_with(&args, Some(serde_json::to_string(job)?.as_bytes()))
+    };
+    let pod = "/spec/template/spec";
+    use tenir_packs::render::session_driver::{GuardRule, guard_words};
+    let forged = forged_jobs();
+    let team = tenir_record::Name::new(TEAM).map_err(|e| anyhow::anyhow!(e))?;
+    let forged_part = (|| -> anyhow::Result<()> {
+        // Every forged Job is tried, and every outcome said, before the step
+        // fails: one run shows the whole guard.
+        let mut wrong = Vec::new();
+        for (what, rule, forge) in forged {
+            let words = guard_words(rule, &team);
+            let mut job = own.clone();
+            forge(&mut job);
+            ensure!(job.pointer(pod).is_some(), "the trial's Job has no pod");
+            ensure!(
+                job != own,
+                "the forged Job with {what} is the trial's own Job: the forgery changed nothing"
+            );
+            match create(&job, true) {
+                Ok(said) => {
+                    trace.say(format!(
+                        "as the keeper, a Job with {what} is ADMITTED by the guard: {}",
+                        said.trim()
+                    ));
+                    wrong.push(format!("{what}: admitted"));
+                }
+                Err(e) => {
+                    let e = e.to_string();
+                    let said = e.lines().last().unwrap_or_default().to_owned();
+                    if e.contains("tenir-keeper-trial-growth") && e.contains(&words) {
+                        trace.say(format!(
+                        "as the keeper, a Job with {what} is refused by the guard's rule, as it should be: {said}"
+                    ));
+                    } else {
+                        trace.say(format!(
+                        "as the keeper, a Job with {what} is refused, but not by the rule {words:?}: {said}"
+                    ));
+                        wrong.push(format!("{what}: refused, not by its rule: {said}"));
+                    }
+                }
+            }
+        }
+        ensure!(
+            wrong.is_empty(),
+            "the guard did not refuse each forged Job by its own rule: {}",
+            wrong.join("; ")
+        );
+        Ok(())
+    })();
+    let run_part = (|| -> anyhow::Result<()> {
+        // A task's run, the Job the keeper makes from a task's CronJob, is held
+        // to its own rule: admitted as Tenir renders it, refused with a label of
+        // Agent Substrate's or the session driver's.
+        let task = TASK_CRONJOB
+            .split("\n---\n")
+            .find(|d| d.contains("kind: CronJob"))
+            .context("the fixture's task has no CronJob")?;
+        let cronjob: k8s_openapi::api::batch::v1::CronJob =
+            serde_json::from_str(&cluster.kubectl_with(
+                &["create", "--dry-run=client", "-o", "json", "-f", "-"],
+                Some(task.as_bytes()),
+            )?)?;
+        let mut run = serde_json::to_value(
+            tenir_keeper::runs::job_from(&cronjob).map_err(|e| anyhow::anyhow!(e))?,
+        )?;
+        if let Some(metadata) = run["metadata"].as_object_mut() {
+            metadata.remove("generateName");
+            metadata.remove("ownerReferences");
+            metadata.insert("name".into(), Value::from("tenir-run-guard"));
+            metadata.insert("namespace".into(), Value::from(RUNS));
+        }
+        create(&run, true).context("the guard refused a task's run as Tenir makes it")?;
+        trace.say("as the keeper, a task's run as Tenir makes it from its CronJob is admitted in growth's runs namespace");
+        for (what, key, value) in [
+            (
+                "Agent Substrate's access label",
+                "ate.dev/api-access",
+                "true",
+            ),
+            (
+                "the session driver's label",
+                "app.kubernetes.io/name",
+                "session-driver",
+            ),
+        ] {
+            let mut labelled = run.clone();
+            if let Some(labels) = labelled
+                .pointer_mut("/spec/template/metadata/labels")
+                .and_then(Value::as_object_mut)
+            {
+                labels.insert(key.into(), Value::from(value));
+            }
+            let e = create(&labelled, true)
+                .err()
+                .with_context(|| format!("the guard admitted a task's run with {what}"))?
+                .to_string();
+            ensure!(
+                e.contains(&guard_words(GuardRule::Run, &team)),
+                "a task's run with {what} was refused, but not by the run's rule: {e}"
+            );
+            trace.say(format!(
+                "as the keeper, a task's run with {what} is refused by the guard"
+            ));
+        }
+        // In a team with no task, the run driver's account does not exist: a
+        // Job the guard admits as a task's run there starts no pod.
+        create(&run, false)
+            .context("the keeper could not create a task's run in growth's namespace")?;
+        let mut pods = String::new();
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_secs(5));
+            pods = cluster.kubectl(&[
+                "-n",
+                RUNS,
+                "get",
+                "pods",
+                "-l",
+                "job-name=tenir-run-guard",
+                "-o",
+                "name",
+            ])?;
+            if !pods.trim().is_empty() {
+                break;
+            }
+        }
+        let events = cluster
+            .kubectl(&[
+                "-n",
+                RUNS,
+                "get",
+                "events",
+                "--field-selector",
+                "involvedObject.name=tenir-run-guard",
+                "-o",
+                "custom-columns=REASON:.reason,MESSAGE:.message",
+                "--no-headers",
+            ])
+            .unwrap_or_default();
+        let _ = cluster.kubectl(&[
+            "-n",
+            RUNS,
+            "delete",
+            "job",
+            "tenir-run-guard",
+            "--wait=false",
+        ]);
+        ensure!(
+            pods.trim().is_empty(),
+            "a Job as the run driver's account in a team with no task started a pod: {pods}"
+        );
+        trace.say(format!(
+        "a task's run in growth's namespace, which has no task, starts no pod in 30 s: its account is not there. Its events: {}",
+        events.trim()
+    ));
+        Ok(())
+    })();
+    let delete_part = (|| -> anyhow::Result<()> {
+        // The keeper deletes a trial's Job alone: another Job of the namespace,
+        // made here by the suite, is refused it.
+        cluster.kubectl_with(
+            &["-n", RUNS, "create", "-f", "-"],
+            Some(
+                serde_json::to_string(&serde_json::json!({
+                    "apiVersion": "batch/v1", "kind": "Job",
+                    "metadata": { "name": "tenir-not-a-trial", "namespace": RUNS },
+                    "spec": { "suspend": true, "template": { "spec": {
+                        "restartPolicy": "Never",
+                        "containers": [{ "name": "c", "image": "registry.k8s.io/pause:3.10" }],
+                    } } },
+                }))?
+                .as_bytes(),
+            ),
+        )?;
+        let deleted = cluster.kubectl(&[
+            "-n",
+            RUNS,
+            "delete",
+            "job",
+            "tenir-not-a-trial",
+            "--as",
+            KEEPER_USER,
+            "--dry-run=server",
+        ]);
+        let _ = cluster.kubectl(&[
+            "-n",
+            RUNS,
+            "delete",
+            "job",
+            "tenir-not-a-trial",
+            "--wait=false",
+        ]);
+        let e = deleted
+            .err()
+            .context("the guard let the keeper delete a Job that is not a trial's")?
+            .to_string();
+        ensure!(
+            e.contains(&guard_words(GuardRule::Delete, &team)),
+            "the keeper's delete of another Job was refused, but not by the guard's rule: {e}"
+        );
+        trace.say(
+            "as the keeper, the delete of a Job that is not a trial's is refused by the guard",
+        );
+        Ok(())
+    })();
+    let own_part = (|| -> anyhow::Result<()> {
+        // The trial's own Job is admitted, and run against notes' candidate
+        // route: the driver refuses the trial account there.
+        create(&own, true).context("the guard refused the trial's own Job")?;
+        create(&own, false).context("the keeper could not start the trial's own Job")?;
+        let waited = cluster.kubectl(&[
+            "-n",
+            RUNS,
+            "wait",
+            "--for=condition=complete",
+            "job/tenir-trial-guard",
+            "--timeout=240s",
+        ]);
+        let log = cluster
+            .kubectl(&["-n", RUNS, "logs", "job/tenir-trial-guard"])
+            .unwrap_or_default();
+        let _ = cluster.kubectl(&[
+            "-n",
+            RUNS,
+            "delete",
+            "job",
+            "tenir-trial-guard",
+            "--cascade=foreground",
+            "--wait=false",
+        ]);
+        waited.context("the trial's own Job against notes did not complete")?;
+        trace.write("trial-guard/against-notes.log", &log);
+        let seen =
+            tenir_keeper::agent_trial::read(&log).context("the trial's Job printed no line")?;
+        let first = seen
+            .answers
+            .first()
+            .context("the trial's Job got no answer")?;
+        ensure!(
+            first.status == 403
+                && first.said.contains(
+                    &tenir_sessions::ask::Refusal::TrialAccount {
+                        agent: AGENT.to_owned(),
+                    }
+                    .to_string(),
+                ),
+            "the trial account reached notes, a serving agent, on its candidate route: {seen:?}"
+        );
+        trace.say(format!(
+        "the trial's own Job is admitted from the keeper, and as the trial account notes' candidate route answers {}: {}",
+        first.status, first.said.trim()
+    ));
+        Ok(())
+    })();
+    // Every part is tried and said; the step fails at its end, naming each
+    // part that failed, so that one run shows the whole guard.
+    let failed: Vec<String> = [
+        ("the forged Jobs", forged_part),
+        ("a task's run", run_part),
+        ("the delete of a Job that is not a trial's", delete_part),
+        ("the trial's own Job", own_part),
+    ]
+    .into_iter()
+    .filter_map(|(part, outcome)| {
+        outcome.err().map(|e| {
+            trace.say(format!("FAILED in the guard step, {part}: {e:#}"));
+            format!("{part}: {e:#}")
+        })
+    })
+    .collect();
+    ensure!(failed.is_empty(), "the guard step: {}", failed.join("; "));
     Ok(())
 }
 
@@ -1759,6 +2792,7 @@ async fn declare_and_accept<G, C>(
     local: &str,
     notes: &str,
     declared: &[u8],
+    (tenir, tenir_id): (&str, &str),
 ) -> anyhow::Result<String>
 where
     G: tenir_cluster::gitops::GitOpsEngine + Sync,
@@ -1810,16 +2844,46 @@ where
         change.number
     ));
 
-    // The keeper picks it up, stages the image and posts the card.
+    // The door and the driver come with the build that the trial waits for.
+    // Every node must hold this checkout's image under the release's tag
+    // before then, and no pod may have named it otherwise, or that node's
+    // kubelet pulls the published release for them.
+    tenir_image_held(cluster, trace, tenir, tenir_id)?;
+
+    // The keeper picks it up, stages the image, and posts the card: with no
+    // platform for agents and no agent of growth's placed, a trial would
+    // need ops' approval, and a declaration alone asks ops for nothing.
     let started = Instant::now();
+    let mut told = BTreeMap::new();
     let card = loop {
         let (status, _) = tick_once(keeper, cluster, "avery").await?;
         let comments = keeper.host.comments(&change).await?;
+        for said in comments.iter().filter(|c| {
+            c.author == "tenir[bot]" && c.body.contains("<!-- tenir:declaration trial ")
+        }) {
+            if told.insert(said.body.clone(), ()).is_none() {
+                trace.say(format!(
+                    "Tenir on #{}, {} s after the declaration: {}",
+                    change.number,
+                    started.elapsed().as_secs(),
+                    said.body.lines().next().unwrap_or_default()
+                ));
+            }
+        }
         if let Some(card) = comments
             .iter()
             .find(|c| c.body.contains(tenir_keeper::draft::DRAFTED))
         {
             break card.body.clone();
+        }
+        if let Some(refused) = comments.iter().find(|c| {
+            c.author == "tenir[bot]" && c.body.contains("<!-- tenir:declaration refused ")
+        }) {
+            anyhow::bail!(
+                "Tenir's trial refused notes, after {} s: {}",
+                started.elapsed().as_secs(),
+                refused.body
+            );
         }
         // Tenir said why it holds the draft: no card comes until the cause
         // passes, so the scenario fails at once with Tenir's reason.
@@ -1834,14 +2898,29 @@ where
             );
         }
         ensure!(
-            started.elapsed() < ONE_STATUS,
+            started.elapsed() < CARD_WITHIN,
             "no card on alice's declaration within {} s; the keeper: {status:?}; said: {:?}",
-            ONE_STATUS.as_secs(),
+            CARD_WITHIN.as_secs(),
             comments.iter().map(|c| c.body.as_str()).collect::<Vec<_>>()
         );
         tokio::time::sleep(Duration::from_secs(5)).await;
     };
     trace.write("declare/card.md", &card);
+    crate::keeper::waited_for_ops(&|_| false)?;
+    // No trial ran: the keeper placed no draft version, and started no Job
+    // (growth's runs namespace does not exist yet).
+    let before = common::head_record(keeper.host.repository())?;
+    ensure!(
+        before
+            .platforms
+            .get(&lab())
+            .is_none_or(|p| p.agents.is_empty()
+                && !p.components.iter().any(|c| {
+                    matches!(c.pack.as_str(), "agent-substrate" | "worker-pool" | "door")
+                })),
+        "the keeper built or placed something for alice's declaration alone: {:?}",
+        before.platforms.get(&lab())
+    );
     trace.say(format!(
         "Tenir's card on #{} after {} s:\n{card}",
         change.number,
@@ -1918,6 +2997,18 @@ where
         card.contains("Read from image: it exposes port 80"),
         "the card does not say the image exposes port 80"
     );
+    // The trial's line on the card: not tried, since the cluster has no
+    // platform for agents, the first condition the keeper reads.
+    let trial = judge_not_tried(&card, tenir_keeper::agent_trial::not_tried::NO_PLATFORM)?;
+    ensure!(
+        drafted.contains("with no trial run"),
+        "the drafted file does not say it rests on no trial run"
+    );
+    trace.say(format!(
+        "the card says the image was not tried, and why, {} s after alice's declaration: {trial}; the drafted resumeWithin is {:?}, alice's own",
+        started.elapsed().as_secs(),
+        serve.resume_within
+    ));
     trace.say(format!(
         "the draft names the staged image {staged}, held in the charter's registry under the sample's digest, and carries what the inspection read: port 80, serve.ready /healthz from the health check, keep.files [/data] from the volume"
     ));
@@ -1943,6 +3034,76 @@ where
     );
     crate::record::publish(keeper.host.repository(), cluster)?;
     Ok(staged)
+}
+
+/// The draft allocation of the scenario's charter, which a trial runs at.
+const DRAFT_CPU: &str = "250m";
+const DRAFT_MEMORY: &str = "256Mi";
+
+/// The card's trial line says the image was not tried, for `why`, in the
+/// keeper's own words. Gives the line.
+fn judge_not_tried(card: &str, why: &str) -> anyhow::Result<String> {
+    use tenir_keeper::agent_trial::{NOT_TRIED, NOT_TRIED_RULE};
+    let trial = card
+        .lines()
+        .find(|l| l.starts_with("Trial run:"))
+        .context("the card has no line of the trial run")?;
+    let said = format!("{NOT_TRIED}: {why}. {NOT_TRIED_RULE}");
+    ensure!(
+        trial.contains(&said),
+        "the card's trial line does not say {said:?}: {trial}"
+    );
+    Ok(trial.to_owned())
+}
+
+/// The card's trial line says the image was tried once, at the charter's
+/// draft allocation, through the candidate route, with the start its Job
+/// measured, `start_ms`.
+fn judge_tried(trial: &str, start_ms: u64) -> anyhow::Result<()> {
+    use tenir_keeper::agent_trial::{PULL_WORDS, answered_words, start_words};
+    for said in [
+        "tried once, as one session of a draft version through the door's candidate route"
+            .to_owned(),
+        format!("at the draft allocation of {DRAFT_CPU} CPU and {DRAFT_MEMORY}"),
+        start_words(start_ms),
+        PULL_WORDS.to_owned(),
+        answered_words("/healthz"),
+        "CPU time and peak memory: not measured".to_owned(),
+        "hosts refused: not measured".to_owned(),
+    ] {
+        ensure!(
+            trial.contains(&said),
+            "the card's trial line does not say {said:?}: {trial}"
+        );
+    }
+    Ok(())
+}
+
+/// The refusal on the declaration of `agent` says, in the keeper's words,
+/// that the image was not proposed because it did not answer on port 80:
+/// its session never came up, as a real Agent Substrate's router says when
+/// the probe gave up, the one refusal the trial is certain of for such an
+/// image.
+fn judge_refusal(refusal: &str, agent: &str) -> anyhow::Result<()> {
+    use tenir_keeper::agent_trial::NEVER_CAME_UP;
+    let workload = tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{agent}"))
+        .map_err(|e| anyhow::anyhow!(e))?;
+    for said in [
+        tenir_keeper::agent_trial::refusal_head(&workload),
+        tenir_keeper::agent_trial::probe_words("/healthz"),
+        tenir_keeper::agent_trial::NEVER_CAME_UP_PULL.to_owned(),
+        tenir_keeper::agent_trial::WHAT_NEXT.to_owned(),
+    ] {
+        ensure!(
+            refusal.contains(&said),
+            "the refusal does not say {said:?}: {refusal}"
+        );
+    }
+    ensure!(
+        refusal.contains(NEVER_CAME_UP),
+        "the refusal is not for an agent whose session never came up: {refusal}"
+    );
+    Ok(())
 }
 
 /// The kind registry's address on the cluster's Docker network: what a pod
@@ -2738,6 +3899,160 @@ fn pull_secret(cluster: &Cluster, trace: &Trace, checks: &[String]) -> anyhow::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use tenir_keeper::agent_trial::{self as trial, Outcome, Size, not_tried};
+
+    fn size(cpu: &str, memory: &str) -> Size {
+        Size {
+            cpu: tenir_record::values::Quantity::parse(cpu).unwrap(),
+            memory: tenir_record::values::Quantity::parse(memory).unwrap(),
+        }
+    }
+
+    /// The card's trial line as the keeper writes it, for `outcome`, at the
+    /// scenario's draft allocation, the declared size the same.
+    fn card_of(outcome: Outcome) -> String {
+        let trialled = tenir_keeper::draft::Trialled {
+            outcome,
+            ran: size(DRAFT_CPU, DRAFT_MEMORY),
+            declared: size(DRAFT_CPU, DRAFT_MEMORY),
+            outside: Vec::new(),
+            run: None,
+        };
+        let team = tenir_record::Name::new(TEAM).unwrap();
+        format!(
+            "```text\nnotes · proposed\nTrial run:       {}\n```\n",
+            trial::card_line(&trialled, &team, "/healthz")
+        )
+    }
+
+    /// Every forged Job of the guard step differs from the trial's own Job,
+    /// as the keeper makes it, in what it names: a forgery that changes
+    /// nothing, as one that set a field the Job did not have once did, would
+    /// be admitted and read as a hole in the guard.
+    #[test]
+    fn every_forged_job_differs_from_the_trial_s_own() {
+        let notes = tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{AGENT}")).unwrap();
+        let version = tenir_record::Name::new("v4be1a3c5").unwrap();
+        let own = serde_json::to_value(trial::job(&trial::TrialJob {
+            workload: &notes,
+            number: 1,
+            tenir_image: "ghcr.io/tenir-dev/tenir:0.8.2",
+            version: &version,
+            ready: "/healthz",
+        }))
+        .unwrap();
+        let forged = forged_jobs();
+        assert!(forged.len() >= 20, "{}", forged.len());
+        for (what, _, forge) in forged {
+            let mut job = own.clone();
+            forge(&mut job);
+            assert_ne!(job, own, "the forgery of {what} changes nothing");
+            // Kubernetes' own validation refuses a pod whose containers share
+            // a name, before the guard is asked: no forgery does that.
+            let pod = &job["spec"]["template"]["spec"];
+            let mut names: Vec<&str> = ["initContainers", "containers"]
+                .iter()
+                .flat_map(|list| pod[*list].as_array().into_iter().flatten())
+                .filter_map(|c| c["name"].as_str())
+                .collect();
+            let all = names.len();
+            names.sort_unstable();
+            names.dedup();
+            assert_eq!(
+                names.len(),
+                all,
+                "the forgery of {what} repeats a container's name"
+            );
+        }
+    }
+
+    /// The scenario judges each not-tried card by the keeper's own words:
+    /// for every condition a trial needs, the card the keeper writes passes
+    /// the scenario's judge of that condition, and no other's.
+    #[test]
+    fn the_scenario_judges_each_not_tried_card_in_the_keeper_s_words() {
+        let team = tenir_record::Name::new(TEAM).unwrap();
+        let reasons = [
+            not_tried::NO_PLATFORM.to_owned(),
+            not_tried::NO_AGENTS.to_owned(),
+            format!(
+                "{}: it waits for the door to be installed",
+                not_tried::PLATFORM_NOT_BUILT
+            ),
+            not_tried::team_has_no_agent(&team),
+            format!("{}: a change needs ops", not_tried::NOT_ALONE),
+            not_tried::NO_DRAFT_ALLOCATION.to_owned(),
+        ];
+        for (i, why) in reasons.iter().enumerate() {
+            let card = card_of(Outcome::NotTried(why.clone()));
+            judge_not_tried(&card, why).unwrap();
+            let other = &reasons[(i + 1) % reasons.len()];
+            assert!(
+                judge_not_tried(&card, other).is_err(),
+                "{why} read as {other}"
+            );
+        }
+    }
+
+    /// The scenario judges a tried card and a refusal by what the keeper
+    /// writes: the card of a start its Job measured, and the refusal of an
+    /// image that did not answer on port 80, crashed or silent.
+    #[test]
+    fn the_scenario_judges_a_tried_card_and_a_refusal_in_the_keeper_s_words() {
+        let card = card_of(Outcome::Passed(trial::Start::Measured(2_140)));
+        let line = card.lines().find(|l| l.starts_with("Trial run:")).unwrap();
+        judge_tried(line, 2_140).unwrap();
+        assert!(judge_tried(line, 3_000).is_err());
+        let ran = size(DRAFT_CPU, DRAFT_MEMORY);
+        let answer = |status: u16, after_ms: u64, said: &str| trial::Answer {
+            // The agent's own answers here are none: the router's alone.
+            class: trial::classify(status, said, None, false),
+            status,
+            after_ms,
+            sent_ms: 0,
+            said: said.into(),
+            door: None,
+        };
+        let seen = |answers: Vec<trial::Answer>| trial::Seen {
+            answers,
+            ended: Some(204),
+            error: None,
+            cut: false,
+        };
+        let exposed = ["80/tcp".to_owned(), "8080/tcp".to_owned()];
+        // What a real Agent Substrate answered for notes-8080: refused, as a
+        // session that never came up.
+        let failed = seen(vec![
+            answer(503, 9_010, "still resuming"),
+            answer(
+                500,
+                31_200,
+                "error resuming actor growth/notes-8080--p5a17e4c05a7288ade5f6",
+            ),
+        ]);
+        let trial::Verdict::Refused(why) = trial::judge(&failed, "/healthz", &ran, &ran, &exposed)
+        else {
+            panic!("not refused: {failed:?}")
+        };
+        let workload =
+            tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{ELSEWHERE}")).unwrap();
+        judge_refusal(&trial::refusal_text(&workload, &why), ELSEWHERE).unwrap();
+        // A crash, and a start that never came, tell nothing: no refusal.
+        for answers in [
+            vec![answer(503, 31_000, "this session has crashed")],
+            vec![
+                answer(503, 9_000, "still resuming"),
+                answer(503, 45_000, "still resuming"),
+            ],
+        ] {
+            let verdict = trial::judge(&seen(answers), "/healthz", &ran, &ran, &exposed);
+            assert!(
+                matches!(verdict, trial::Verdict::TellsNothing { .. }),
+                "{verdict:?}"
+            );
+        }
+    }
 
     /// The check before the build finds this checkout's image by its
     /// repository, whatever tag or digest a pod names it by, and not the

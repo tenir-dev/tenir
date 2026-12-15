@@ -289,6 +289,15 @@ pub const TEAM_FULL_BODY: &str =
 /// the header on any other answer. CI's job `door` shows the driver's
 /// forgery on the door's refusal as it reaches the caller.
 pub const REFUSAL_HEADER: &str = "tenir-door-refusal";
+/// The door's own answer, 404, for a path under no agent's route it holds:
+/// an agent it does not serve, or not yet.
+pub const NO_SUCH_AGENT_BODY: &str = "no such agent\n";
+/// The door's own answer, 404, for a path under an agent's `_candidate`
+/// that names no version.
+pub const NO_SUCH_VERSION_BODY: &str = "no such version\n";
+/// The door's own answer, 502, for a call under an agent's `_tenir/` that
+/// reached a route the session driver should have answered itself.
+pub const DRIVER_CALL_BODY: &str = "the session driver answers this call itself\n";
 /// [`REFUSAL_HEADER`]'s value when a team's budget towards the router is
 /// full.
 pub const REFUSAL_TEAM_FULL: &str = "team-full";
@@ -804,6 +813,23 @@ const ANSWER_METADATA_FILTER: &str = "note_router_answer";
 /// ([`ENVOY_PREFIX`]). A number, and no part of a request or of a body.
 pub const ANSWER_METADATA: &str = "tenir.door.answer";
 const DROP_FOREIGN_FILTER: &str = "drop_foreign_door_headers";
+/// The filter that marks, on a candidate route alone, an answer that
+/// carried Agent Substrate's router's `x-envoy-upstream-service-time`
+/// ([`AGENT_ANSWER_HEADER`]). Off on every other route.
+const MARK_AGENT_FILTER: &str = "mark_agent_answer";
+/// The header the door adds, on a candidate route alone, to an answer an
+/// agent's own process sent: one that carried Agent Substrate's router's
+/// `x-envoy-upstream-service-time`, which the router adds to every answer an
+/// actor sends, after the actor sent it, and to none of its own replies.
+/// Its value is the router's own `x-envoy-upstream-service-time`, in
+/// milliseconds: its presence is what counts. Envoy adds no header whose
+/// value comes out empty, so an answer that carried no such time gets no
+/// mark. Its name begins with [`DOOR_PREFIX`], which the door
+/// drops from every agent's and driver's answer before it adds this, so no
+/// agent or driver can write it. A trial's Job reads an answer as the
+/// agent's own by it alone. The serving routes do not carry it: what a
+/// caller of an agent reads is as it was.
+pub const AGENT_ANSWER_HEADER: &str = "tenir-door-agent";
 const MARK_FOREIGN_FILTER: &str = "mark_foreign_answers";
 /// The filter of each team's cluster towards the router that drops every
 /// [`DOOR_PREFIX`] header and [`RESTORED_HEADER`] from the agent's answer.
@@ -1421,6 +1447,15 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
             },
         }),
     ];
+    // Third, where the door holds agents, so that it sees an answer after
+    // every `tenir-door-*` header the agent or a driver set is gone, and
+    // before the first drops the router's `x-envoy-upstream-service-time`:
+    // on a candidate route alone, the answer that carried it is the
+    // agent's own, and the door says so. A door with no agent renders as
+    // it did.
+    if !teams.is_empty() {
+        filters.insert(2, mark_agent_filter());
+    }
     // One authorisation filter for each team, off until a route turns it on:
     // a request is asked about at its own team's driver and no other's.
     for team in teams {
@@ -1802,6 +1837,37 @@ fn mark_foreign_filter() -> Value {
             refusal(REFUSAL_NO_DRIVER),
         ] } }),
     )
+}
+
+/// The filter that marks an agent's own answer on a candidate route: off
+/// by default, with nothing of its own; a candidate route turns it on with
+/// its mutation ([`candidate_route_filters`]).
+fn mark_agent_filter() -> Value {
+    json!({
+        "name": MARK_AGENT_FILTER,
+        "disabled": true,
+        "typed_config": {
+            "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation"),
+        },
+    })
+}
+
+/// What [`mark_agent_filter`] adds on a candidate route:
+/// [`AGENT_ANSWER_HEADER`] with the router's
+/// `x-envoy-upstream-service-time`, which Envoy leaves out where it comes
+/// out empty, as it does on an answer that carried none.
+fn agent_answer_mark() -> Value {
+    json!({
+        "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_mutation.v3.HeaderMutationPerRoute"),
+        "mutations": { "response_mutations": [{ "append": {
+            "header": {
+                "key": AGENT_ANSWER_HEADER,
+                "value": "%RESP(x-envoy-upstream-service-time)%",
+            },
+            "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+            "keep_empty_value": false,
+        } }] },
+    })
 }
 
 /// The filter that removes every [`DOOR_PREFIX`] header from an answer that
@@ -2378,6 +2444,14 @@ fn agent_route_filters(team: &Name, mark: &str) -> Value {
     })
 }
 
+/// What a candidate route turns on: an agent's route's filters, and the
+/// mark of the agent's own answer ([`mark_agent_filter`]).
+fn candidate_route_filters(team: &Name, mark: &str) -> Value {
+    let mut filters = agent_route_filters(team, mark);
+    filters[MARK_AGENT_FILTER] = agent_answer_mark();
+    filters
+}
+
 /// A route that passes nothing on: the team check is off, since there is no
 /// actor to hold.
 fn closed_route_filters() -> Value {
@@ -2410,7 +2484,7 @@ fn agent_routes(agent: &Agent) -> Vec<Value> {
     let version = format!("{base}{CANDIDATE}/{NAME_PATTERN}/");
     let timeout = format!("{}s", agent.answer_seconds);
     // What a wrong driver would let through on a reserved path.
-    let refused = json!({ "status": 502, "body": { "inline_string": "the session driver answers this call itself\n" } });
+    let refused = json!({ "status": 502, "body": { "inline_string": DRIVER_CALL_BODY } });
     let to_router = |rewrite: Value| -> Value {
         let mut route = json!({ "cluster": router_cluster(team), "timeout": timeout, "host_rewrite_literal": HOST });
         for (key, value) in rewrite.as_object().into_iter().flatten() {
@@ -2436,12 +2510,12 @@ fn agent_routes(agent: &Agent) -> Vec<Value> {
                 "regex_rewrite": { "pattern": { "regex": format!("^{version}") }, "substitution": "/" },
             })),
             "metadata": route_metadata(team, "candidate"),
-            "typed_per_filter_config": agent_route_filters(team, &candidate),
+            "typed_per_filter_config": candidate_route_filters(team, &candidate),
         }),
         // Any other path under `_candidate` names no version.
         json!({
             "match": regex_match(format!("{base}{underscore}{candidate_word}.*")),
-            "direct_response": { "status": 404, "body": { "inline_string": "no such version\n" } },
+            "direct_response": { "status": 404, "body": { "inline_string": NO_SUCH_VERSION_BODY } },
             "typed_per_filter_config": closed_route_filters(),
         }),
         // The driver's own calls on a session: never passed on.
@@ -2524,7 +2598,7 @@ fn routes(agents: &[Agent], substrate: &str, version: &str) -> Value {
     all.extend(agents.iter().flat_map(agent_routes));
     all.push(json!({
         "match": { "prefix": "/" },
-        "direct_response": { "status": 404, "body": { "inline_string": "no such agent\n" } },
+        "direct_response": { "status": 404, "body": { "inline_string": NO_SUCH_AGENT_BODY } },
         "typed_per_filter_config": closed_route_filters(),
     }));
     json!({
@@ -2920,6 +2994,7 @@ mod tests {
             [
                 STRIP_FILTER,
                 ANSWER_METADATA_FILTER,
+                MARK_AGENT_FILTER,
                 DROP_FOREIGN_FILTER,
                 DROP_LOCATION_FILTER,
                 "envoy.filters.http.jwt_authn",
@@ -2929,7 +3004,7 @@ mod tests {
                 TEAM_FILTER,
                 "envoy.filters.http.router"
             ],
-            "the caller's headers go, the router's service time is noted for the log, a driver's redirect loses its location, the token is checked, the driver is asked, its answer is held to the team, then the router; an answer is marked before a driver adds to it, and loses the door's headers after"
+            "the caller's headers go, the router's service time is noted for the log, an agent's own answer is marked on a candidate route, a driver's redirect loses its location, the token is checked, the driver is asked, its answer is held to the team, then the router; an answer is marked before a driver adds to it, and loses the door's headers after"
         );
         for team in ["claims", "growth"] {
             let filter = named(&filters, &format!("ext_authz_{team}"));
@@ -3052,7 +3127,14 @@ mod tests {
             !rds.contains("key: ate-target-actor"),
             "no route sets the target"
         );
-        assert!(!rds.contains("x-envoy"), "{rds}");
+        // The routes write no x-envoy-* header; the candidate route's mark
+        // of an agent's own answer reads the router's service time, and that
+        // alone.
+        assert!(
+            !rds.replace("%RESP(x-envoy-upstream-service-time)%", "")
+                .contains("x-envoy"),
+            "{rds}"
+        );
         let lds = &config.files["lds.yaml"];
         assert!(!lds.contains("x-envoy-original-path"), "{lds}");
         assert!(
@@ -3848,6 +3930,60 @@ mod tests {
             })
         );
         assert!("x-envoy-upstream-service-time".starts_with(ENVOY_PREFIX));
+    }
+
+    /// On a candidate route alone, the door marks an answer that carried
+    /// Agent Substrate's router's `x-envoy-upstream-service-time` as the
+    /// agent's own: the filter is off in the chain, sits after the first two,
+    /// so it sees the router's header before the first drops it, and before
+    /// the filter that drops every `tenir-door-*` header an agent or a driver
+    /// set, so it sees the answer after them; only the candidate route that
+    /// passes on to the router turns it on, and a serving route, a closed
+    /// route and the candidate's own reserved path do not.
+    #[test]
+    fn the_door_marks_an_agent_s_own_answer_on_a_candidate_route_alone() {
+        let config = config(&two(), "ate-system", DEFAULT_ISSUER);
+        let filters = http_filters(&config);
+        assert_eq!(filters[2]["name"], MARK_AGENT_FILTER);
+        assert_eq!(filters[3]["name"], DROP_FOREIGN_FILTER);
+        assert_eq!(filters[2]["disabled"], true);
+        assert!(filters[2]["typed_config"].get("mutations").is_none());
+        assert!(AGENT_ANSWER_HEADER.starts_with(DOOR_PREFIX));
+        let on = |route: &Value| {
+            route["typed_per_filter_config"]
+                .get(MARK_AGENT_FILTER)
+                .is_some_and(|c| {
+                    c["mutations"]["response_mutations"]
+                        == serde_json::json!([{ "append": {
+                            "header": {
+                                "key": "tenir-door-agent",
+                                "value": "%RESP(x-envoy-upstream-service-time)%",
+                            },
+                            "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+                            "keep_empty_value": false,
+                        } }])
+                })
+        };
+        let routes = all_routes(&config);
+        let marked: Vec<&Value> = routes.iter().filter(|r| on(r)).collect();
+        // One for each agent: the candidate route that goes to the router.
+        assert_eq!(marked.len(), two().len(), "{marked:#?}");
+        for route in &marked {
+            assert!(
+                route["name"].as_str().unwrap().ends_with(CANDIDATE),
+                "{route:#?}"
+            );
+            assert!(route.get("route").is_some(), "{route:#?}");
+            assert!(route.get("direct_response").is_none(), "{route:#?}");
+        }
+        for route in routes.iter().filter(|r| !on(r)) {
+            assert!(
+                route["typed_per_filter_config"]
+                    .get(MARK_AGENT_FILTER)
+                    .is_none(),
+                "{route:#?}"
+            );
+        }
     }
 
     #[test]

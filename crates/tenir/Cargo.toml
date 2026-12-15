@@ -51,6 +51,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "signal", "sync", "time"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "ring", "pem"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 wiremock.workspace = true
