@@ -13,7 +13,8 @@ use tenir_record::agent::template::{
     READY_PATH_CHARS_MAX, VOLUMES_MAX, cpu_millicores, memory_bytes,
 };
 use tenir_record::agent::{
-    AGENT_NAME_MAX, ANSWER_LIMIT_SECONDS, Caller, RESUME_LIMIT_SECONDS, TEAM_NAME_MAX,
+    AGENT_NAME_MAX, ANSWER_LIMIT_SECONDS, Caller, RESUME_LIMIT_SECONDS, TASK_TEMPLATE_END,
+    TEAM_NAME_MAX,
 };
 use tenir_record::charter::{Authority, Charter, Sandbox};
 use tenir_record::decision::Crew;
@@ -336,6 +337,11 @@ impl Judge<'_> {
         if workload.is_agent() && w.name.as_str().contains("--") {
             return refused(format!(
                 "an agent's name may not contain \"--\": its actors are named after it, as <agent>--<hash> ({w})"
+            ));
+        }
+        if workload.is_agent() && w.name.as_str().ends_with(TASK_TEMPLATE_END) {
+            return refused(format!(
+                "an agent's name may not end in \"{TASK_TEMPLATE_END}\": a task's template in the same atespace is named that way, and the session driver would take it for the agent's ({w})"
             ));
         }
         // A name that no draft mends either: the team's.

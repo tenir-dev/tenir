@@ -92,6 +92,13 @@ pub const DRIVER_SERVE_LEAD_MS: u64 = 2000;
 /// that a Kubernetes name allows.
 pub const AGENT_NAME_MAX: usize = 40;
 
+/// The end that no agent's name may have. AX names a task's templates
+/// `<task>-<run id>-tmpl-<hash>` in the atespace a team's agents share, and
+/// the session driver takes a template named `<agent>-<hash>` for an agent's:
+/// an agent named `<task>-<run id>-tmpl` would own that task's template in the
+/// driver's eyes, and the driver could delete it.
+pub const TASK_TEMPLATE_END: &str = "-tmpl";
+
 /// The longest a team's name may be, in characters, so that its namespace
 /// `tenir-runs-<team>` stays within the 63 that a Kubernetes name allows.
 /// A task's render and an agent's ConfigMap both hold to it.
