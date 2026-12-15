@@ -298,7 +298,16 @@ impl Watch {
             let began = Instant::now();
             calls += 1;
             let note = format!("note {calls} of session C");
-            if self.call(&cluster, &b, "C", calls, "POST", &path, Some(&note), &mut tries) {
+            if self.call(
+                &cluster,
+                &b,
+                "C",
+                calls,
+                "POST",
+                &path,
+                Some(&note),
+                &mut tries,
+            ) {
                 kept.push(note);
             }
             if let Some(rest) = C_EVERY.checked_sub(began.elapsed()) {
@@ -361,25 +370,19 @@ impl Watch {
                 ])
                 .unwrap_or_else(|e| format!("not read: {e:#}"));
             let at = jiff::Timestamp::now();
-            let (rc, answer) = match caller.exchange_within(
-                &name,
-                method,
-                path,
-                body,
-                true,
-                Some(EXEC_WITHIN),
-            ) {
-                Ok(got) => got,
-                Err(e) => (
-                    -1,
-                    Answer {
-                        status: 0,
-                        seconds: 0.0,
-                        headers: String::new(),
-                        body: format!("kubectl exec failed: {e:#}"),
-                    },
-                ),
-            };
+            let (rc, answer) =
+                match caller.exchange_within(&name, method, path, body, true, Some(EXEC_WITHIN)) {
+                    Ok(got) => got,
+                    Err(e) => (
+                        -1,
+                        Answer {
+                            status: 0,
+                            seconds: 0.0,
+                            headers: String::new(),
+                            body: format!("kubectl exec failed: {e:#}"),
+                        },
+                    ),
+                };
             let kind = if rc == -1 {
                 // The suite's own exec into the caller's pod, not the door.
                 Kind::Resuming("the suite's exec into the caller's pod failed".into())
