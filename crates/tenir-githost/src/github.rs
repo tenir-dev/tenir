@@ -783,6 +783,25 @@ fn signed(mut body: Value, signature: Option<&Value>) -> Value {
     body
 }
 
+/// Tenir's latest card among comments of GitHub's REST API: the last
+/// comment with Tenir's mark that the charter's bot wrote and nobody edited
+/// since, the card the keeper reads.
+fn tenir_card<'a>(comments: &'a [Value], bot: &str) -> Option<&'a Value> {
+    comments
+        .iter()
+        .rev()
+        .find(|c| bot_card(c, bot) && !edited(c))
+}
+
+/// Whether a comment of GitHub's REST API is a card that `bot` posted,
+/// edited since or not.
+fn bot_card(comment: &Value, bot: &str) -> bool {
+    comment["user"]["login"]
+        .as_str()
+        .is_some_and(|login| login.eq_ignore_ascii_case(bot))
+        && comment["body"].as_str().is_some_and(drafted::is_card)
+}
+
 /// Whether a comment of GitHub's REST API was edited after it was posted.
 /// REST names no editor, so where it is read, as by `tenir accept` with
 /// the person's own sign-in, any edit counts.
@@ -1431,8 +1450,8 @@ async fn prepare(
     };
     // What the card says was made on main as it was then: where main moved
     // since in what the card reads, Tenir posts a new card, and the person
-    // accepts that one. A card edited after Tenir posted it carries no
-    // mark of Tenir's, as it gives nothing to commit.
+    // accepts that one. The card is Tenir's latest that nobody edited, the
+    // one the keeper reads and the draft is committed from.
     let mut comments: Vec<Value> = Vec::new();
     for page in 1.. {
         let found: Value = client
@@ -1449,16 +1468,7 @@ async fn prepare(
             break;
         }
     }
-    let card_main = comments
-        .iter()
-        .rev()
-        .find(|c| {
-            c["user"]["login"]
-                .as_str()
-                .is_some_and(|l| l.eq_ignore_ascii_case(acceptance.bot))
-                && c["body"].as_str().is_some_and(crate::drafted::is_card)
-        })
-        .filter(|c| !edited(c))
+    let card_main = tenir_card(&comments, acceptance.bot)
         .and_then(|c| crate::drafted::card_main(c["body"].as_str().unwrap_or_default()));
     if let Some(card_main) = card_main
         && !main.is_empty()
@@ -1603,11 +1613,12 @@ async fn run_workflow(
 
 /// Commits to the pull request, in the person's name, the files of Tenir's
 /// draft that its head lacks, and gives the new head when it made a commit.
-/// The draft is the one on Tenir's latest card: the last comment with
-/// Tenir's mark that the charter's bot wrote. A comment from anyone else
-/// counts for nothing, and a card that was edited after Tenir posted it
-/// gives nothing to commit, since anyone who may write to the repository
-/// may edit a comment. A file the person changed after the card is theirs.
+/// The draft is the one on Tenir's latest card that nobody edited
+/// ([`tenir_card`]). A comment from anyone else counts for nothing, and
+/// neither does a card edited after Tenir posted it, since anyone who may
+/// write to the repository may edit a comment: when every card was edited,
+/// nothing is committed and accepting stops. A file the person changed
+/// after the card is theirs.
 async fn commit_draft(
     client: &Octocrab,
     base: &str,
@@ -1633,12 +1644,14 @@ async fn commit_draft(
             break;
         }
     }
-    let Some(card) = comments.iter().rev().find(|c| {
-        c["user"]["login"]
-            .as_str()
-            .is_some_and(|login| login.eq_ignore_ascii_case(acceptance.bot))
-            && c["body"].as_str().is_some_and(drafted::is_card)
-    }) else {
+    let Some(card) = tenir_card(&comments, acceptance.bot) else {
+        // Every card of Tenir's was edited after it was posted: none holds,
+        // and the keeper posts a new one.
+        if comments.iter().any(|c| bot_card(c, acceptance.bot)) {
+            return Err(Error::Host(format!(
+                "Tenir's card on pull request #{number} was edited after Tenir posted it, and anyone who may write to the repository may edit a comment, so it holds nothing and tenir accept commits nothing: Tenir posts a new card by itself; read it, then accept again"
+            )));
+        }
         return Ok(None);
     };
     // A card from before Tenir put its drafts in its cards holds none: the
@@ -1655,7 +1668,6 @@ async fn commit_draft(
             "Tenir's card on pull request #{number} holds files outside {dir}/: nothing is committed"
         )));
     }
-    let edited = edited(card);
     let mut lacking = Vec::new();
     for (path, bytes) in &draft.files {
         let now = read_at(client, base, path, head).await?;
@@ -1684,11 +1696,6 @@ async fn commit_draft(
     }
     if lacking.is_empty() {
         return Ok(None);
-    }
-    if edited {
-        return Err(Error::Host(format!(
-            "Tenir's card on pull request #{number} was edited after Tenir posted it, so tenir accept does not commit its draft: commit the files to the pull request yourself"
-        )));
     }
     let same = pull["head"]["repo"]["id"].as_u64().is_some()
         && pull["head"]["repo"]["id"] == pull["base"]["repo"]["id"];

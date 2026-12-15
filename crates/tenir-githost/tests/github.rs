@@ -962,6 +962,11 @@ async fn accept_refuses_a_declaration_branch_opened_outside_the_team() {
 /// Tenir's card on a declaration, as the charter's bot posted it, with its
 /// draft of the workload's file and of one scenario.
 fn card(author: &str, edited: bool) -> serde_json::Value {
+    card_saying(author, edited, "goal: Say it\n")
+}
+
+/// A card as [`card`] makes it, whose scenario is `goal`.
+fn card_saying(author: &str, edited: bool, goal: &str) -> serde_json::Value {
     let draft = tenir_githost::drafted::Draft {
         on: Revision("a".repeat(40)),
         files: [
@@ -971,7 +976,7 @@ fn card(author: &str, edited: bool) -> serde_json::Value {
             ),
             (
                 "workloads/growth/notes/scenarios/says/scenario.yaml".to_owned(),
-                b"goal: Say it\n".to_vec(),
+                goal.as_bytes().to_vec(),
             ),
         ]
         .into(),
@@ -1010,19 +1015,21 @@ async fn declared(server: &MockServer) {
 }
 
 /// `tenir accept` commits Tenir's draft, in alice's name, onto her own
-/// pull request, from the card that the charter's bot wrote; then the new
-/// head waits on the gate.
+/// pull request, from the latest card that the charter's bot wrote and
+/// nobody edited; then the new head waits on the gate.
 #[tokio::test]
 async fn accept_commits_tenir_s_draft_in_the_person_s_name() {
     use base64::Engine as _;
     let server = MockServer::start().await;
     declarations(&server, json!([])).await;
     declared(&server).await;
-    // Mallory's comment after Tenir's card, with a draft of her own.
+    // After Tenir's card, a newer card of Tenir's that someone edited to
+    // hold another draft, and Mallory's comment with a draft of her own.
     Mock::given(method("GET"))
         .and(path(format!("{REPO}/issues/7/comments")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([
             card("tenir-dev[bot]", false),
+            card_saying("tenir-dev[bot]", true, "goal: Say what mallory says\n"),
             card("mallory", false)
         ])))
         .with_priority(1)
@@ -2076,19 +2083,23 @@ async fn accept_tells_a_conflict_from_a_fork_that_allows_no_edits() {
 
 /// Main moved since Tenir's card in what the card reads: `tenir accept`
 /// stops and says that Tenir posts a new card; a move elsewhere, such as the
-/// platform file, does not stop it.
+/// platform file, does not stop it. The card is Tenir's latest that nobody
+/// edited: a newer one that someone edited is not read, and when every
+/// card was edited, accepting stops and says so.
 #[tokio::test]
 async fn accept_stops_when_main_moved_in_what_the_card_reads() {
-    for (moved, stops, edited) in [
-        ("charter/lab.yaml", true, false),
-        ("workloads/growth/helper/workload.yaml", true, false),
-        ("platform/lab/platform.yaml", false, false),
+    // Which cards the bot posted: "one" untouched; "edited", that one card
+    // edited since; "older", an untouched card made on the main the test
+    // compares, then a newer one edited to name main as it is now.
+    for (moved, stops, cards) in [
+        ("charter/lab.yaml", true, "one"),
+        ("workloads/growth/helper/workload.yaml", true, "one"),
+        ("platform/lab/platform.yaml", false, "one"),
         // More files than GitHub lists of a comparison: what moved cannot
         // be read whole, so it stops, and says so.
-        ("many", true, false),
-        // A card edited after Tenir posted it carries no mark of Tenir's:
-        // what it says of main is not read, and nothing is compared.
-        ("charter/lab.yaml", false, true),
+        ("many", true, "one"),
+        ("charter/lab.yaml", true, "edited"),
+        ("charter/lab.yaml", true, "older"),
     ] {
         let server = MockServer::start().await;
         declarations(
@@ -2097,16 +2108,22 @@ async fn accept_stops_when_main_moved_in_what_the_card_reads() {
                 "app": { "id": 424242, "slug": "tenir-verify" } }]),
         )
         .await;
-        let card_main = tenir_githost::Revision("b".repeat(40));
+        let made_on = |main: &str, edited: bool| {
+            json!({ "user": { "login": "tenir-dev[bot]" }, "body": format!(
+                "the card\n\n{}\n\n{}\n",
+                tenir_githost::drafted::main_mark(&tenir_githost::Revision(main.repeat(40))),
+                tenir_githost::drafted::MARK),
+              "created_at": "2026-12-15T09:00:00Z",
+              "updated_at": if edited { "2026-12-15T09:05:00Z" } else { "2026-12-15T09:00:00Z" } })
+        };
+        let said = match cards {
+            "one" => json!([made_on("b", false)]),
+            "edited" => json!([made_on("b", true)]),
+            _ => json!([made_on("b", false), made_on("a", true)]),
+        };
         Mock::given(method("GET"))
             .and(path(format!("{REPO}/issues/7/comments")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                { "user": { "login": "tenir-dev[bot]" }, "body": format!(
-                    "the card\n\n{}\n\n{}\n", tenir_githost::drafted::main_mark(&card_main),
-                    tenir_githost::drafted::MARK),
-                  "created_at": "2026-12-15T09:00:00Z",
-                  "updated_at": if edited { "2026-12-15T09:05:00Z" } else { "2026-12-15T09:00:00Z" } },
-            ])))
+            .respond_with(ResponseTemplate::new(200).set_body_json(said))
             .with_priority(1)
             .mount(&server)
             .await;
@@ -2125,7 +2142,11 @@ async fn accept_stops_when_main_moved_in_what_the_card_reads() {
                     json!({ "files": [{ "filename": moved }] })
                 }),
             )
-            .expect(if edited { 0..=0 } else { 1..=u64::MAX })
+            .expect(if cards == "edited" {
+                0..=0
+            } else {
+                1..=u64::MAX
+            })
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -2134,7 +2155,14 @@ async fn accept_stops_when_main_moved_in_what_the_card_reads() {
             .mount(&server)
             .await;
         let accepted = accept(&server, &notes(Some(424242))).await;
-        if stops {
+        if cards == "edited" {
+            let error = accepted.unwrap_err().to_string();
+            assert!(
+                error.contains("was edited after Tenir posted it")
+                    && error.contains("commits nothing"),
+                "{error}"
+            );
+        } else if stops {
             let error = accepted.unwrap_err().to_string();
             assert!(error.contains("main moved since Tenir's card"), "{error}");
             if moved == "many" {
