@@ -20,8 +20,10 @@
 //!    - A: caller-a keeps a note, and the session reads `SUSPENDED` within
 //!      `suspendAfter` and a margin: its snapshot is written under the old
 //!      sandbox configuration;
-//!    - B: caller-a keeps a note, and the session is kept running by a read
-//!      every half `suspendAfter`, so that the roll finds it running;
+//!    - B: caller-a keeps a note, and reads it every half `suspendAfter`,
+//!      in a loop of its own, so that the roll finds the session running:
+//!      Agent Substrate's list is read as the `worker-pools` step reaches
+//!      main, and a B not `RUNNING` then fails that judgement;
 //!    - C: caller-b keeps a new note every few seconds through the whole
 //!      upgrade.
 //!
@@ -80,7 +82,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, ensure};
 use tenir_record::agent::AgentFile;
 use tenir_record::changelog::{CheckResult, StepResult};
-use tenir_substrate::control::ate;
+use tenir_substrate::control::{ActorExt, ate};
 
 use super::sessions::{Session, patiently, sessions, try_later_of, wait_for};
 use super::{
@@ -210,8 +212,9 @@ fn wait_after(answer: &Answer) -> Duration {
         .map_or(Duration::from_secs(1), |s| Duration::from_secs(s.min(5)))
 }
 
-/// The calls of B and C during the upgrade, in a thread of their own: the
-/// keeper's drive runs meanwhile.
+/// The calls of B and of C during the upgrade, each in a thread of its own:
+/// the keeper's drive runs meanwhile.
+#[derive(Clone)]
 struct Watch {
     work: PathBuf,
     kubeconfig: PathBuf,
@@ -237,17 +240,18 @@ impl Watch {
         }
     }
 
-    fn run(self, stop: &AtomicBool) -> (Vec<Try>, Vec<String>) {
-        let cluster = Cluster {
+    fn cluster(&self) -> Cluster {
+        Cluster {
             work: self.work.clone(),
             kubeconfig: self.kubeconfig.clone(),
             context: self.context.clone(),
-        };
-        let a = Caller {
-            cluster: &cluster,
-            namespace: CALLERS,
-            pod: "caller-a",
-        };
+        }
+    }
+
+    /// Session C: caller-b keeps a new note every [`C_EVERY`] until `stop`.
+    /// Its tries, and the notes it was answered 201 for.
+    fn run_c(self, stop: &AtomicBool) -> (Vec<Try>, Vec<String>) {
+        let cluster = self.cluster();
         let b = Caller {
             cluster: &cluster,
             namespace: CALLERS,
@@ -256,34 +260,42 @@ impl Watch {
         let path = format!("/{TEAM}/{AGENT}/notes");
         let mut tries = Vec::new();
         let mut kept = Vec::new();
-        let mut last_b: Option<Instant> = None;
-        let (mut calls_b, mut calls_c) = (0, 0);
+        let mut calls = 0;
         while !stop.load(Ordering::SeqCst) {
             let began = Instant::now();
-            calls_c += 1;
-            let note = format!("note {calls_c} of session C");
-            if self.call(
-                &cluster,
-                &b,
-                "C",
-                calls_c,
-                "POST",
-                &path,
-                Some(&note),
-                &mut tries,
-            ) {
+            calls += 1;
+            let note = format!("note {calls} of session C");
+            if self.call(&cluster, &b, "C", calls, "POST", &path, Some(&note), &mut tries) {
                 kept.push(note);
-            }
-            if last_b.is_none_or(|at| at.elapsed() >= self.every_b) {
-                calls_b += 1;
-                self.call(&cluster, &a, "B", calls_b, "GET", &path, None, &mut tries);
-                last_b = Some(Instant::now());
             }
             if let Some(rest) = C_EVERY.checked_sub(began.elapsed()) {
                 std::thread::sleep(rest);
             }
         }
         (tries, kept)
+    }
+
+    /// Session B: caller-a reads its notes every `every_b` until `stop`, in
+    /// a loop of its own, so that a long call of C's never leaves B idle.
+    fn run_b(self, stop: &AtomicBool) -> Vec<Try> {
+        let cluster = self.cluster();
+        let a = Caller {
+            cluster: &cluster,
+            namespace: CALLERS,
+            pod: "caller-a",
+        };
+        let path = format!("/{TEAM}/{AGENT}/notes");
+        let mut tries = Vec::new();
+        let mut calls = 0;
+        while !stop.load(Ordering::SeqCst) {
+            let began = Instant::now();
+            calls += 1;
+            self.call(&cluster, &a, "B", calls, "GET", &path, None, &mut tries);
+            if let Some(rest) = self.every_b.checked_sub(began.elapsed()) {
+                std::thread::sleep(rest);
+            }
+        }
+        tries
     }
 
     /// One call, tried until it is answered or [`CALL_WITHIN`] has passed:
@@ -370,6 +382,56 @@ impl Watch {
             }
             std::thread::sleep(wait);
         }
+    }
+}
+
+/// Reads session B's state in Agent Substrate once the upgrade's
+/// `worker-pools` step reaches main, which is when the workers begin to
+/// roll: the record on main says the step it is at only once the pull
+/// request that opens it has merged.
+struct RollWatch {
+    cluster: Cluster,
+    bare: PathBuf,
+    /// Session B's actor.
+    uid: String,
+    handle: tokio::runtime::Handle,
+}
+
+impl RollWatch {
+    /// When B was read and its state, as Agent Substrate names it; why it
+    /// could not be read; or nothing when the step never reached main
+    /// before `stop`. Main is looked at every 2 s.
+    fn run(self, stop: &AtomicBool) -> Option<Result<(jiff::Timestamp, String), String>> {
+        while !stop.load(Ordering::SeqCst) {
+            let at_roll = common::head_record(&self.bare).ok().is_some_and(|head| {
+                head.platforms
+                    .get(&lab())
+                    .and_then(|p| p.component("agent-substrate"))
+                    .and_then(|c| c.change.as_ref())
+                    .is_some_and(|c| c.step.as_str() == "worker-pools")
+            });
+            if at_roll {
+                let api = Api::default();
+                let read = self.handle.block_on(async {
+                    let control = api.control(&self.cluster).await?;
+                    let listed = control.list_actors(TEAM).await?;
+                    anyhow::Ok(
+                        listed
+                            .iter()
+                            .find(|a| a.uid() == self.uid)
+                            .map(|a| a.state().as_str_name().to_owned()),
+                    )
+                });
+                let at = jiff::Timestamp::now();
+                return Some(match read {
+                    Ok(Some(state)) => Ok((at, state)),
+                    Ok(None) => Err("Agent Substrate lists no actor of B's".to_owned()),
+                    Err(e) => Err(format!("{e:#}")),
+                });
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        None
     }
 }
 
@@ -743,8 +805,22 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         every_b: suspend_after / 2,
         live: trace.dir.join("session-b-c-live.txt"),
     };
+    let (stopping, watch_b) = (Arc::clone(&stop), watch.clone());
+    let watching_c = std::thread::spawn(move || watch.run_c(&stopping));
     let stopping = Arc::clone(&stop);
-    let watching = std::thread::spawn(move || watch.run(&stopping));
+    let watching_b = std::thread::spawn(move || watch_b.run_b(&stopping));
+    let roll = RollWatch {
+        cluster: Cluster {
+            work: cluster.work.clone(),
+            kubeconfig: cluster.kubeconfig.clone(),
+            context: cluster.context.clone(),
+        },
+        bare: bare.clone(),
+        uid: session_b.uid.clone(),
+        handle: tokio::runtime::Handle::current(),
+    };
+    let stopping = Arc::clone(&stop);
+    let watching_roll = std::thread::spawn(move || roll.run(&stopping));
     // A step below that fails ends the calls too.
     let _stops = StopOnDrop(Arc::clone(&stop));
 
@@ -769,9 +845,18 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let upgrade_began = Instant::now();
     let drive = crate::keeper::drive(&keeper, cluster, "avery", UPGRADE_WITHIN).await;
     stop.store(true, Ordering::SeqCst);
-    let (tries, kept) = watching
+    let (mut tries, kept) = watching_c
         .join()
-        .map_err(|_| anyhow::anyhow!("the thread of B's and C's calls panicked"))?;
+        .map_err(|_| anyhow::anyhow!("the thread of C's calls panicked"))?;
+    tries.extend(
+        watching_b
+            .join()
+            .map_err(|_| anyhow::anyhow!("the thread of B's calls panicked"))?,
+    );
+    tries.sort_by_key(|t| t.at);
+    let b_at_roll = watching_roll
+        .join()
+        .map_err(|_| anyhow::anyhow!("the thread that read B at the roll panicked"))?;
     trace.say(format!(
         "the keeper went idle {:.0} s after the new release was available{}",
         upgrade_began.elapsed().as_secs_f64(),
@@ -828,6 +913,20 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
                 Ok(())
             }),
     );
+    judged("session B running as the workers rolled", {
+        let said = match &b_at_roll {
+            Some(Ok((at, state))) => format!(
+                "B: Agent Substrate read session B {state} at {at}, as the worker-pools step reached main"
+            ),
+            Some(Err(why)) => format!("B: its state as the workers rolled was not read: {why}"),
+            None => "B: the worker-pools step never reached main while B and C called".to_owned(),
+        };
+        trace.say(said.clone());
+        match &b_at_roll {
+            Some(Ok((_, state))) if state == ate::ActorState::Running.as_str_name() => Ok(()),
+            _ => Err(anyhow::anyhow!("{said}: the roll did not find B running")),
+        }
+    });
     let (faults, said) = judge_tries(&tries, entry);
     let of = |session: &str| {
         let mine: Vec<&Try> = tries.iter().filter(|t| t.session == session).collect();
