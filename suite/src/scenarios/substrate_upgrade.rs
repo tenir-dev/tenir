@@ -211,7 +211,14 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
 
     let opened =
         crate::keeper::drive(&setup.keeper, cluster, "avery", Duration::from_secs(5400)).await?;
-    moved(cluster, &setup.head()?, &opened, &newer, &images, &installed)?;
+    moved(
+        cluster,
+        &setup.head()?,
+        &opened,
+        &newer,
+        &images,
+        &installed,
+    )?;
 
     let run = setup.run_once("echo").await?;
     ensure!(

@@ -240,7 +240,16 @@ impl Watch {
             let began = Instant::now();
             calls_c += 1;
             let note = format!("note {calls_c} of session C");
-            if self.call(&cluster, &b, "C", calls_c, "POST", &path, Some(&note), &mut tries) {
+            if self.call(
+                &cluster,
+                &b,
+                "C",
+                calls_c,
+                "POST",
+                &path,
+                Some(&note),
+                &mut tries,
+            ) {
                 kept.push(note);
             }
             if last_b.is_none_or(|at| at.elapsed() >= self.every_b) {
@@ -627,7 +636,16 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         none.is_empty(),
         "no session of notes before the scenario's, and Agent Substrate holds {none:?}"
     );
-    let session_a = opened(cluster, &api, trace, &mut calls, &a, ("upg-a", NOTE_A), &none).await?;
+    let session_a = opened(
+        cluster,
+        &api,
+        trace,
+        &mut calls,
+        &a,
+        ("upg-a", NOTE_A),
+        &none,
+    )
+    .await?;
     let waited = wait_for(
         cluster,
         &api,
@@ -646,14 +664,32 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         waited.as_secs_f64()
     ));
     let now = sessions(cluster, &api, trace, "after A's suspend").await?;
-    let session_b = opened(cluster, &api, trace, &mut calls, &a, ("upg-b", NOTE_B), &now).await?;
+    let session_b = opened(
+        cluster,
+        &api,
+        trace,
+        &mut calls,
+        &a,
+        ("upg-b", NOTE_B),
+        &now,
+    )
+    .await?;
     trace.say(format!(
         "B: caller-a's note kept in session upg-b, actor {}, read again every {} s so that it runs when the workers roll",
         session_b.name,
         (suspend_after / 2).as_secs()
     ));
     let now = sessions(cluster, &api, trace, "after B's note").await?;
-    let session_c = opened(cluster, &api, trace, &mut calls, &b, ("upg-c", "note 0 of session C"), &now).await?;
+    let session_c = opened(
+        cluster,
+        &api,
+        trace,
+        &mut calls,
+        &b,
+        ("upg-c", "note 0 of session C"),
+        &now,
+    )
+    .await?;
     trace.say(format!(
         "C: caller-b's first note kept in session upg-c, actor {}; from now on it keeps a note every {} s",
         session_c.name,
@@ -689,7 +725,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     ));
     let installed = cluster.kubectl(substrate_upgrade::INSTALL_JOB)?;
     for (at, said) in crate::keeper::held_for_drivers() {
-        trace.say(format!("the keeper held the build for the session drivers at {at}: {said}"));
+        trace.say(format!(
+            "the keeper held the build for the session drivers at {at}: {said}"
+        ));
     }
     let upgrade_began = Instant::now();
     let drive = crate::keeper::drive(&keeper, cluster, "avery", UPGRADE_WITHIN).await;
@@ -769,7 +807,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             not.iter()
                 .filter(|t| matches!(t.kind, Kind::Resuming(_)))
                 .count(),
-            not.iter().filter(|t| matches!(t.kind, Kind::Cut(_))).count(),
+            not.iter()
+                .filter(|t| matches!(t.kind, Kind::Cut(_)))
+                .count(),
             not.iter()
                 .filter(|t| matches!(t.kind, Kind::Refused(_)))
                 .count(),
@@ -877,7 +917,12 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
                 &path,
                 None,
             )?;
-            ensure!(read.status == 200, "session C read {} {:?}", read.status, read.body);
+            ensure!(
+                read.status == 200,
+                "session C read {} {:?}",
+                read.status,
+                read.body
+            );
             let notes = notes_of(&read.body)?;
             let first = "note 0 of session C".to_owned();
             let lost: Vec<&String> = std::iter::once(&first)
@@ -902,7 +947,12 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
                 &format!("/{TEAM}/{AGENT}/_tenir/session"),
                 None,
             )?;
-            ensure!(ended.status == 204, "the end of C: {} {}", ended.status, ended.body);
+            ensure!(
+                ended.status == 204,
+                "the end of C: {} {}",
+                ended.status,
+                ended.body
+            );
             wait_for(
                 cluster,
                 &api,
@@ -921,7 +971,16 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         "a new session after the upgrade",
         async {
             let now = sessions(cluster, &api, trace, "before session D").await?;
-            let d = opened(cluster, &api, trace, &mut calls, &a, ("upg-d", NOTE_D), &now).await?;
+            let d = opened(
+                cluster,
+                &api,
+                trace,
+                &mut calls,
+                &a,
+                ("upg-d", NOTE_D),
+                &now,
+            )
+            .await?;
             let (read, _) = patiently(
                 &mut calls,
                 "upg-d",
@@ -1031,7 +1090,10 @@ mod tests {
             Kind::Resuming(_)
         ));
         for (status, body) in [
-            (503, "actor \"notes--0123\" unavailable: no worker has room for the actor"),
+            (
+                503,
+                "actor \"notes--0123\" unavailable: no worker has room for the actor",
+            ),
             (503, "actor \"notes--0123\" unavailable: router at capacity"),
             (504, "actor notes--0123 request timed out"),
         ] {
@@ -1101,12 +1163,23 @@ mod tests {
             a_try("C", 1, "2026-12-15T10:02:00Z", cut(), ""),
             a_try("C", 1, "2026-12-15T10:02:01Z", cut(), ""),
             a_try("C", 1, "2026-12-15T10:02:02Z", Kind::Answered, ""),
-            a_try("B", 1, "2026-12-15T10:03:00Z", Kind::Resuming("x".into()), ""),
+            a_try(
+                "B",
+                1,
+                "2026-12-15T10:03:00Z",
+                Kind::Resuming("x".into()),
+                "",
+            ),
         ];
         let (faults, _) = judge_tries(&tries, Some(&entry));
-        assert!(faults.iter().any(|f| f.contains("cut 2 times")), "{faults:?}");
         assert!(
-            faults.iter().any(|f| f.contains("session B call 1 was not answered")),
+            faults.iter().any(|f| f.contains("cut 2 times")),
+            "{faults:?}"
+        );
+        assert!(
+            faults
+                .iter()
+                .any(|f| f.contains("session B call 1 was not answered")),
             "{faults:?}"
         );
         // B reads its note at every answer.

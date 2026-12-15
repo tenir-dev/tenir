@@ -4009,7 +4009,9 @@ async fn an_agent_substrate_upgrade_says_the_drivers_led_as_its_pause_and_its_ro
     .await;
     let said = drivers_checks(&head(&keeper).await);
     assert_eq!(
-        said.iter().map(|(step, _)| step.as_str()).collect::<Vec<_>>(),
+        said.iter()
+            .map(|(step, _)| step.as_str())
+            .collect::<Vec<_>>(),
         ["node-agent", "pause"],
         "{said:#?}"
     );
