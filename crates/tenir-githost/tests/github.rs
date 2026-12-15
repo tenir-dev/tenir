@@ -1312,6 +1312,77 @@ async fn comments_fail_when_github_names_an_error() {
     assert!(error.contains("Could not resolve"), "{error}");
 }
 
+/// An answer that cannot be the whole list fails to read, though GitHub
+/// names no error: a next page without its cursor, or no pull request.
+#[tokio::test]
+async fn comments_fail_when_github_gives_part_of_them() {
+    let mut wrong = Vec::new();
+    for (answer, says) in [
+        (
+            comments_answer(vec![graphql_comment(BOT, None, "first")], None),
+            None,
+        ),
+        (
+            json!({ "data": { "repository": null } }),
+            Some("GitHub gave no comments for pull request #3"),
+        ),
+        (
+            json!({ "data": { "repository": { "pullRequest": null } } }),
+            Some("GitHub gave no comments for pull request #3"),
+        ),
+    ] {
+        let mut answer = answer;
+        let says = says.unwrap_or_else(|| {
+            // A next page that GitHub names no cursor for.
+            answer["data"]["repository"]["pullRequest"]["comments"]["pageInfo"] =
+                json!({ "hasNextPage": true, "endCursor": null });
+            "GitHub named no next page of the comments of pull request #3"
+        });
+        let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+        let host = github(&server, &dir)
+            .await
+            .expect("openssl makes the app's key");
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .expect(1)
+            .mount(&server)
+            .await;
+        match host.comments(&three()).await {
+            Err(error) if error.to_string().contains(says) => {}
+            read => wrong.push(format!("{says}: {read:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A comment GitHub gives as `null` is left out, and the others are read.
+#[tokio::test]
+async fn comments_leave_out_a_comment_github_gives_as_null() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let host = github(&server, &dir)
+        .await
+        .expect("openssl makes the app's key");
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(comments_answer(
+            vec![
+                graphql_comment(BOT, None, "first"),
+                serde_json::Value::Null,
+                graphql_comment(MALLORY, None, "third"),
+            ],
+            None,
+        )))
+        .mount(&server)
+        .await;
+    let comments = host.comments(&three()).await.unwrap();
+    let read: Vec<(&str, &str)> = comments
+        .iter()
+        .map(|c| (c.author.as_str(), c.body.as_str()))
+        .collect();
+    assert_eq!(read, [("tenir-dev[bot]", "first"), ("mallory", "third")]);
+}
+
 /// A TCP server that accepts and never says a word.
 async fn silent() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
