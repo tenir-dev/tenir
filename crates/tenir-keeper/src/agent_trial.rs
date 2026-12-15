@@ -458,6 +458,11 @@ fn crashed(said: &str) -> bool {
 /// caller; in the trial's Job, the status and these words are what there is.
 const ROUTER_RESUME_FAILED: &str = "error resuming actor ";
 
+/// How long Agent Substrate's wakeup probe asks the ready path before it
+/// gives up on a session: a failed resume blames the image only once the
+/// probe had that long.
+pub const PROBE_SECONDS: u64 = 30;
+
 /// The router's own answer that the session's resume failed, as against an
 /// agent's own 500 on its ready path.
 fn resume_failed(status: u16, said: &str) -> bool {
@@ -711,6 +716,16 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
     // The router's own answer that the resume failed: the session never
     // came up, and its ready path never answered.
     if resume_failed(answer.status, &answer.said) {
+        // Sooner than the wakeup probe's time, the resume failed for
+        // something else than the probe: a worker that could not pull the
+        // staged image, or a fault of Agent Substrate's own.
+        if start < PROBE_SECONDS * 1000 {
+            return Verdict::Failed(format!(
+                "Agent Substrate's router answered {} {} after the first request that reached it, its own words that the session's resume failed, sooner than its wakeup probe's {PROBE_SECONDS} seconds: something other than the image may have failed the resume, such as a worker that could not pull the staged image, so the trial tells nothing of the image, and a later trial may run.",
+                said(answer),
+                seconds(start)
+            ));
+        }
         if smaller {
             return Verdict::Failed(format!(
                 "{NEVER_CAME_UP} at the draft allocation of {} CPU and {}, less than the {} CPU and {} you declared: after {}, Agent Substrate's router answered {}, its own words that the session's resume failed. An agent that needs more than that may not start there, so the trial tells nothing of the image at your size.",
@@ -1709,6 +1724,36 @@ mod tests {
                 "{why}"
             );
         }
+    }
+
+    /// The router's failed resume blames the image only when the wakeup
+    /// probe had its 30 seconds: sooner, as when a worker cannot pull the
+    /// staged image, the trial tells nothing of the image.
+    #[test]
+    fn a_resume_failed_sooner_than_the_probe_s_time_does_not_blame_the_image() {
+        let failed = "error resuming actor growth/notes-8080--p5a17e4c05a7288ade5f6";
+        let at_ms = |ms: u64| Seen {
+            answers: vec![answer(500, ms, failed)],
+            ended: Some(204),
+            reached_ms: Some(0),
+            error: None,
+            cut: false,
+        };
+        let verdict = judge(&at_ms(12_000), "/healthz", &at("1"), &at("1"), &[]);
+        let Verdict::Failed(why) = verdict else {
+            panic!("{verdict:?}")
+        };
+        assert!(
+            why.contains("sooner than its wakeup probe's 30 seconds"),
+            "{why}"
+        );
+        assert!(why.contains("a later trial may run"), "{why}");
+        // The real run's 31.1 s, past the probe's time: the image is refused.
+        let verdict = judge(&at_ms(31_100), "/healthz", &at("1"), &at("1"), &[]);
+        let Verdict::Refused(why) = verdict else {
+            panic!("{verdict:?}")
+        };
+        assert!(why.starts_with(NEVER_CAME_UP), "{why}");
     }
 
     /// The router's 503 for a connection closed before any answer begins
