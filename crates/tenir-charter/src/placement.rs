@@ -178,8 +178,9 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
 }
 
 /// What an accepted agent's entry may not be as to the mark `trying`,
-/// against `was`, its entry in the base, if it was placed. The mark is on a
-/// first placement, and stays on an entry placed again over one that
+/// against `was`, its entry in the base, if it was placed. The mark is on
+/// every first placement, a placement over a trial's entry among them,
+/// whatever wrote it, and stays on an entry placed again over one that
 /// carries it; it never comes onto an agent that serves, which is not tried
 /// again. It goes only by itself: the entry that loses it is the entry that
 /// carried it, the mark aside, so that Tenir lets the callers in alone to
@@ -191,6 +192,9 @@ fn trying_faults(
     let w = &entry.workload;
     let mut faults = Vec::new();
     match was {
+        None if !entry.trying => faults.push(format!(
+            "places {w} for the first time without the mark trying: an agent's first placement is tried before it serves, and lets no caller in until its trial passes"
+        )),
         Some(was) if entry.trying && !was.trying => faults.push(format!(
             "places {w} to be tried again, and it serves its callers: an agent is tried before it serves, on its first placement, and not once it serves"
         )),
@@ -540,13 +544,21 @@ mod tests {
             "{errors:#?}"
         );
         // The accepted agent placed over its trial's entry is a first
-        // placement, held to its accepted file, and its team is not new.
+        // placement, held to its accepted file, with the mark, and its team
+        // is not new.
         let mut tried = accepted.clone();
         tried.platforms.get_mut(&lab()).unwrap().agents = vec![trial_entry()];
+        let first = record(&["growth/release-helper"], &marked);
         assert!(
-            placements(&tried, &placed).is_empty(),
+            placements(&tried, &first).is_empty(),
             "{:#?}",
-            placements(&tried, &placed)
+            placements(&tried, &first)
+        );
+        assert_eq!(
+            faults(&tried, &placed),
+            [
+                "places growth/release-helper for the first time without the mark trying: an agent's first placement is tried before it serves, and lets no caller in until its trial passes"
+            ]
         );
         let seen = changes(&tried, &placed);
         assert!(
@@ -561,7 +573,7 @@ mod tests {
     fn an_agent_is_placed_as_it_was_accepted_and_the_gate_sees_the_placement() {
         let none = record(&[], &same);
         let helper = record(&["growth/release-helper"], &same);
-        assert!(placements(&none, &helper).is_empty());
+        assert!(placements(&none, &record(&["growth/release-helper"], &marked)).is_empty());
         let seen = changes(&none, &helper);
         assert!(
             seen.iter().any(|c| matches!(c,
@@ -571,7 +583,10 @@ mod tests {
         );
         // A second agent of the team: its team is not new.
         let both = record(&["growth/notes", "growth/release-helper"], &same);
-        assert!(placements(&helper, &both).is_empty());
+        let notes_marked = record(&["growth/notes", "growth/release-helper"], &|e| {
+            e.trying = e.workload.name.as_str() == "notes";
+        });
+        assert!(placements(&helper, &notes_marked).is_empty());
         let seen = changes(&helper, &both);
         assert!(
             seen.iter().any(|c| matches!(c,
@@ -606,7 +621,10 @@ mod tests {
             (&callers, "serve"),
             (&both, "image, keep, reach, allocation"),
         ] {
-            let head = record(&["growth/release-helper"], edit);
+            let head = record(&["growth/release-helper"], &|e| {
+                edit(e);
+                marked(e);
+            });
             let errors = placements(&none, &head);
             assert_eq!(errors.len(), 1, "{errors:#?}");
             assert_eq!(
