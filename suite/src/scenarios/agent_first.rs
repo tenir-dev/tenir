@@ -945,15 +945,20 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         .map(|a| a.workload.to_string())
         .collect();
     ensure!(placed == ["growth/notes"], "placed agents: {placed:?}");
+    let notes_entry = platform
+        .agents
+        .iter()
+        .find(|a| a.workload == notes_ref)
+        .context("notes is not placed")?;
     ensure!(
-        platform.agents[0].trial.is_none(),
+        notes_entry.trial.is_none(),
         "notes is placed as a trial's entry, not as accepted"
     );
     ensure!(
-        !platform.agents[0].trying,
+        !notes_entry.trying,
         "notes is still marked as tried before it serves once the keeper is idle"
     );
-    let placed_image = platform.agents[0].image.to_string();
+    let placed_image = notes_entry.image.to_string();
     ensure!(
         placed_image == staged,
         "the placed image is {placed_image}, not the staged {staged}"
@@ -1507,11 +1512,23 @@ where
         .rev()
         .find(|(n, _)| *n == placed_number)
         .with_context(|| format!("the keeper read no line of {agent}'s trial before it serves"))?;
+    // The trial ran at the entry's own size: the accepted one.
+    let entry = common::head_record(keeper.host.repository())?
+        .platforms
+        .get(&lab())
+        .and_then(|p| p.agents.iter().find(|a| a.workload == *agent).cloned())
+        .with_context(|| format!("{agent} is not placed"))?;
     let size = tenir_keeper::agent_trial::Size {
-        cpu: tenir_record::values::Quantity::parse("250m").map_err(|e| anyhow::anyhow!(e))?,
-        memory: tenir_record::values::Quantity::parse("256Mi").map_err(|e| anyhow::anyhow!(e))?,
+        cpu: entry.allocation.cpu.clone(),
+        memory: entry.allocation.memory.clone(),
     };
-    let verdict = tenir_keeper::agent_trial::judge(&seen, "/healthz", &size, &size, &[]);
+    let ready = entry
+        .serve
+        .ready
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    let verdict = tenir_keeper::agent_trial::judge(&seen, &ready, &size, &size, &[]);
     ensure!(
         matches!(verdict, tenir_keeper::agent_trial::Verdict::Answered(_)),
         "the trial of {agent} before it serves: {verdict:?}"
@@ -1845,7 +1862,7 @@ where
     C: tenir_keeper::execute::Checker + Sync,
 {
     use tenir_githost::GitHost;
-    use tenir_keeper::serving_trial::{NOT_SERVING, REFUSED, WHAT_NEXT};
+    use tenir_keeper::serving_trial::{FIRST_NEVER_CAME_UP, NOT_SERVING, PULL_RULED_OUT, REFUSED};
     let started = Instant::now();
     let agent = tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{ELSEWHERE}"))
         .map_err(|e| anyhow::anyhow!(e))?;
@@ -1895,9 +1912,46 @@ where
         "notes-8080 is placed as {entry:?}"
     );
     refused_while_tried(calls, caller, &notes_path, ELSEWHERE)?;
-    // Refused: the keeper says why, and nothing lets the callers in.
+    // Its first trial: the session never came up, which refuses nothing,
+    // since the image's first pull on a worker can take longer than the
+    // wakeup probe allows. The keeper says so, and runs a second after its
+    // pause.
+    let (more, first) = crate::keeper::drive_until(
+        keeper,
+        cluster,
+        "avery",
+        ONE_STATUS * 2,
+        Some(ONE_STATUS),
+        &|s| {
+            matches!(s, tenir_keeper::Status::Materialising { workload, why }
+            if *workload == agent.to_string() && why.contains(FIRST_NEVER_CAME_UP))
+        },
+    )
+    .await?;
+    opened.extend(more);
+    ensure!(
+        first,
+        "the keeper never said that notes-8080's first trial, whose session never came up, refuses nothing; it says {:?}",
+        keeper.agents_said().get(&agent)
+    );
+    let first_at = Instant::now();
+    trace.say(format!(
+        "notes-8080's first trial before it serves: {}",
+        keeper
+            .agents_said()
+            .get(&agent)
+            .cloned()
+            .unwrap_or_default()
+    ));
+    refused_while_tried(calls, caller, &notes_path, ELSEWHERE)?;
+    // Its second, a pause later: refused. The keeper says why, and nothing
+    // lets the callers in.
     let more = drive_watched(keeper, cluster, "avery", ONE_STATUS * 3, Some(ONE_STATUS)).await?;
     opened.extend(more);
+    trace.say(format!(
+        "notes-8080's second trial ended {} s after its first was said",
+        first_at.elapsed().as_secs()
+    ));
     let said = keeper
         .agents_said()
         .get(&agent)
@@ -1934,7 +1988,9 @@ where
     for words in [
         tenir_keeper::agent_trial::NEVER_CAME_UP.to_owned(),
         tenir_keeper::agent_trial::probe_words("/healthz"),
-        WHAT_NEXT.to_owned(),
+        PULL_RULED_OUT.to_owned(),
+        "Meanwhile the agent stays placed and serves nobody".to_owned(),
+        "Tenir tries it again by itself once a day, next at ".to_owned(),
     ] {
         ensure!(
             refusals[0].contains(&words),
@@ -1943,6 +1999,27 @@ where
             refusals[0]
         );
     }
+    ensure!(
+        !refusals[0].contains(tenir_keeper::agent_trial::NEVER_CAME_UP_PULL),
+        "the refusal after an acceptance advises a push to a merged pull request: {}",
+        refusals[0]
+    );
+    // Two trials ran, by the lines the keeper read of them.
+    let placed_number = pulls_of(local)?
+        .iter()
+        .rev()
+        .find(|p| p["title"] == format!("Place {agent} on lab").as_str())
+        .and_then(|p| p["number"].as_u64())
+        .context("no pull request that placed notes-8080")?;
+    let lines = keeper
+        .trials_read()
+        .iter()
+        .filter(|(n, _)| *n == placed_number)
+        .count();
+    ensure!(
+        lines >= 2,
+        "the keeper read {lines} lines of notes-8080's trials before it serves, not two"
+    );
     refused_while_tried(calls, caller, &notes_path, ELSEWHERE)?;
     let placed = common::head_record(keeper.host.repository())?
         .platforms
