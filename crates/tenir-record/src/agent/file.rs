@@ -48,7 +48,7 @@ use super::template::{
     MEMORY_BYTES_MIN, SESSION_DIR, TRUST_DIR, TRUST_VOLUME, cert_file, cpu_millicores,
     memory_bytes,
 };
-use super::{AGENT_NAME_MAX, SessionSettings, SessionVersion};
+use super::{AGENT_NAME_MAX, SessionSettings, SessionVersion, TASK_TEMPLATE_END};
 use crate::name::Name;
 use crate::parse::{Errors, FieldError, Validate, yaml_value};
 
@@ -291,6 +291,14 @@ fn check_outside(
 ) {
     for e in settings.validate() {
         errors.push(format!("settings.{}", e.field), e.message);
+    }
+    if agent.as_str().ends_with(TASK_TEMPLATE_END) {
+        errors.push(
+            "agent",
+            format!(
+                "an agent's name does not end in '{TASK_TEMPLATE_END}': a task's template in the same atespace is named that way, and the driver would take it for the agent's"
+            ),
+        );
     }
     if agent.as_str().contains("--") || agent.as_str().len() > AGENT_NAME_MAX {
         errors.push(

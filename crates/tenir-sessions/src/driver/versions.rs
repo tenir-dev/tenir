@@ -559,6 +559,41 @@ async fn templates_of_another_agent_and_of_one_whose_name_starts_with_this_one_a
     assert!(!is_template_of(&v("notes"), "notes-1234abcd0"));
 }
 
+/// AX names a task's template `<task>-<run id>-tmpl-<8 hex>` in the atespace
+/// a team's agents share. For no agent name that the driver's read accepts
+/// is such a template an agent's: the one name that would own it, the task's
+/// template without its hash, ends in `-tmpl`, which the read refuses.
+#[test]
+fn a_task_s_template_is_never_an_agent_s_for_a_name_the_read_accepts() {
+    let task = "echo-s91f434-20261123t160946-d0d8-tmpl-5b8411c2";
+    let reads = |name: &str| {
+        AgentFile::read_for_driver(&crate::testing::text(&agent_file(
+            name,
+            &[("v1", &["/data"])],
+            "v1",
+            10,
+        )))
+        .is_ok()
+    };
+    // The name that would own it is refused.
+    let owner = &task[..task.len() - 9];
+    assert!(is_template_of(&v(owner), task));
+    assert!(!reads(owner));
+    // Every other name cut from it, and every longer or shorter one, is
+    // read or refused, and none that is read owns it.
+    let mut accepted = 0;
+    for end in 1..task.len() {
+        let Ok(name) = Name::new(&task[..end]) else {
+            continue;
+        };
+        if reads(name.as_str()) {
+            accepted += 1;
+            assert!(!is_template_of(&name, task), "{name}");
+        }
+    }
+    assert!(accepted > 10, "{accepted}");
+}
+
 /// At most [`TEMPLATE_DELETES_A_PASS`] templates go in one pass; the next
 /// pass takes the rest.
 #[tokio::test]

@@ -1,0 +1,7 @@
+# An agent whose name ends in -tmpl is refused for its name before it is drafted, not for what it still needs.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: workload growth/echo-d0d8-tmpl declared, outcome: refused, why: "may not end in" }
