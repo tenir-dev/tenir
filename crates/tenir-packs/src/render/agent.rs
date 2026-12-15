@@ -40,7 +40,7 @@ use tenir_record::{Name, Validate};
 
 pub use tenir_record::agent::template::{SESSION_DIR, TRUST_DIR, TRUST_VOLUME};
 
-use super::workload::{credential_env, rule_hostnames, runs_namespace, version_name};
+use super::workload::{credential_env, rule_hostnames, runs_namespace};
 use super::{door, yaml};
 
 /// The port an agent serves on: the router sends every request to port 80.
@@ -198,12 +198,28 @@ pub fn egress_rules(
     workload: &Workload,
     charter: &Charter,
 ) -> Result<Vec<EgressRule>, String> {
+    egress_rules_with(team, workload, &[], charter)
+}
+
+/// The rules of [`egress_rules`], with the model credentials of the agent's
+/// other live versions, `models`, beside the workload's own: a session stays
+/// on the version it started on, and reaches the model that version was
+/// accepted with while the version is live.
+pub fn egress_rules_with(
+    team: &Name,
+    workload: &Workload,
+    models: &[Name],
+    charter: &Charter,
+) -> Result<Vec<EgressRule>, String> {
     let reach = &workload.reach;
     let mut rules = Vec::new();
-    let mut injected = None;
-    if let Some(model) = &reach.model {
+    let mut injected = Vec::new();
+    let mut all: Vec<&Name> = reach.model.iter().chain(models).collect();
+    all.sort();
+    all.dedup();
+    for model in all {
         let credential = charter.credential_of(model)?;
-        injected = Some(credential.host.as_str());
+        injected.push(credential.host.as_str());
         rules.push(EgressRule::Https(HostRule {
             hostnames: rule_hostnames([credential.host.as_str()]),
             ports: None,
@@ -225,7 +241,7 @@ pub fn egress_rules(
         .hosts
         .iter()
         .map(|h| h.as_str())
-        .filter(|h| Some(*h) != injected)
+        .filter(|h| !injected.contains(h))
         .collect();
     hosts.sort_unstable();
     hosts.dedup();
@@ -249,6 +265,7 @@ pub fn egress_rules(
         .map(|r| (serde_json::to_string(&r).expect("a rule is JSON"), r))
         .collect();
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.dedup_by(|a, b| a.0 == b.0);
     Ok(keyed.into_iter().map(|(_, r)| r).collect())
 }
 
@@ -267,15 +284,43 @@ pub fn agent_file(
     charter: &Charter,
     retire: bool,
 ) -> Result<AgentFile, Vec<String>> {
+    let models = vec![workload.reach.model.clone(); versions.len()];
+    file_of(
+        workload_ref,
+        workload,
+        versions.into_iter().zip(models).collect(),
+        new_sessions,
+        charter,
+        retire,
+    )
+}
+
+/// The file of [`agent_file`], where each live version reaches its own
+/// model: its template sets that credential's variable, and the egress
+/// rules hold every live version's model.
+fn file_of(
+    workload_ref: &WorkloadRef,
+    workload: &Workload,
+    versions: Vec<(SessionVersion, Option<Name>)>,
+    new_sessions: Name,
+    charter: &Charter,
+    retire: bool,
+) -> Result<AgentFile, Vec<String>> {
     let (team, agent) = (&workload_ref.team, &workload_ref.name);
     team_fits(team).map_err(|e| vec![e])?;
-    let settings = SessionSettings::of(workload, versions, new_sessions).map_err(|e| vec![e])?;
-    let model = match &workload.reach.model {
-        Some(model) => Some(charter.credential_of(model).map_err(|e| vec![e])?),
-        None => None,
-    };
+    let models: Vec<Option<Name>> = versions.iter().map(|(_, m)| m.clone()).collect();
+    let settings = SessionSettings::of(
+        workload,
+        versions.into_iter().map(|(v, _)| v).collect(),
+        new_sessions,
+    )
+    .map_err(|e| vec![e])?;
     let mut templates = Vec::new();
-    for version in &settings.versions {
+    for (version, model) in settings.versions.iter().zip(&models) {
+        let model = match model {
+            Some(model) => Some(charter.credential_of(model).map_err(|e| vec![e])?),
+            None => None,
+        };
         let template = actor_template(team, agent, version, model).map_err(|e| vec![e])?;
         templates.push(VersionTemplate {
             version: version.name.clone(),
@@ -283,11 +328,12 @@ pub fn agent_file(
             template,
         });
     }
+    let others: Vec<Name> = models.into_iter().flatten().collect();
     let file = AgentFile {
         agent: agent.clone(),
         settings,
         templates,
-        egress: egress_rules(team, workload, charter).map_err(|e| vec![e])?,
+        egress: egress_rules_with(team, workload, &others, charter).map_err(|e| vec![e])?,
         retire,
     };
     let errors = file.validate();
@@ -299,14 +345,30 @@ pub fn agent_file(
 }
 
 /// The file of a placed agent, from its placement entry and the charter
-/// alone: its one live version is the image it was placed
-/// with, named by [`version_name`]. Placing an agent renders this, and so
-/// does placing it again.
+/// alone. Its live versions are the entry's own, the one new sessions get,
+/// named by [`PlacedAgent::version_name`]; then its earlier versions, which
+/// sessions may still be on; then its next version, placed beside to be
+/// tried, which serves nobody. An entry with one version renders as it
+/// always did. Placing an agent renders this, and so does placing it again.
+///
+/// While a next version is beside, the file lists the team's trial account
+/// among the callers too: the session driver admits that account on a
+/// candidate route of a file that names it, and on no serving route, so
+/// the keeper's trial reaches the next version on its candidate route, and
+/// no caller is served by it.
 pub fn placed_agent_file(
     placed: &PlacedAgent,
     charter: &Charter,
 ) -> Result<AgentFile, Vec<String>> {
     let mut form = placed.form();
+    let trial = || {
+        trial_caller(&placed.workload.team).ok_or_else(|| {
+            vec![format!(
+                "the team {} has no runs namespace that is a name",
+                placed.workload.team
+            )]
+        })
+    };
     // A trial's entry, and an accepted agent's entry while it is tried
     // before it serves, serve nobody: the one caller is the team's trial
     // account, which the session driver admits on the candidate route of a
@@ -319,21 +381,44 @@ pub fn placed_agent_file(
     if (placed.trial.is_some() || placed.trying)
         && let Some(serve) = form.serve.as_mut()
     {
-        let trial = trial_caller(&placed.workload.team).ok_or_else(|| {
-            vec![format!(
-                "the team {} has no runs namespace that is a name",
-                placed.workload.team
-            )]
-        })?;
-        serve.callers = vec![trial];
+        serve.callers = vec![trial()?];
         serve.tenants_from = Vec::new();
         serve.per = tenir_record::agent::Per::Session;
+    } else if placed.next.is_some()
+        && let Some(serve) = form.serve.as_mut()
+    {
+        let trial = trial()?;
+        if !serve.callers.contains(&trial) {
+            serve.callers.push(trial);
+        }
     }
-    let version = version_name(&placed.image)
+    let version = placed
+        .version_name()
         .and_then(|v| SessionVersion::of(&form, v, placed.image.clone()))
         .map_err(|e| vec![e])?;
     let live = version.name.clone();
-    agent_file(&placed.workload, &form, vec![version], live, charter, false)
+    let mut versions = vec![(version, placed.reach.model.clone())];
+    for earlier in &placed.earlier {
+        versions.push((
+            SessionVersion {
+                name: earlier.name.clone(),
+                image: earlier.image.clone(),
+                ready: earlier.ready.clone(),
+                cpu: earlier.cpu.clone(),
+                memory: earlier.memory.clone(),
+                files: earlier.files.clone(),
+            },
+            earlier.model.clone(),
+        ));
+    }
+    if let Some(next) = placed.next.as_deref() {
+        let version = next
+            .version_name()
+            .and_then(|v| SessionVersion::of(&next.form(), v, next.image.clone()))
+            .map_err(|e| vec![e])?;
+        versions.push((version, next.reach.model.clone()));
+    }
+    file_of(&placed.workload, &form, versions, live, charter, false)
 }
 
 /// A team's name that `tenir-runs-<team>` can be made of: a task's render

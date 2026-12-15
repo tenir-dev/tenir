@@ -291,3 +291,150 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
         );
     }
 }
+
+/// The notes agent's accepted file, with `edit` applied to its text.
+fn notes(edit: impl Fn(&str) -> String) -> tenir_record::workload::Workload {
+    tenir_record::from_yaml(&edit(
+        "kind: Workload
+version: v1alpha1
+type: agent
+team: growth
+image: ghcr.io/acme/agents/notes@sha256:4be1a3c5d7e9f0b2c4d6e8f1a3b5c7d9e0f2a4b6c8d0e1f3a5b7c9d1e3f5a7b9
+serve:
+  per: session
+  ready: /healthz
+  callers: [\"pod:helpdesk/web\"]
+keep: { files: [/data] }
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+",
+    ))
+    .unwrap()
+}
+
+const NEW_IMAGE: &str =
+    "ghcr.io/acme/agents/notes@sha256:9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0";
+
+fn notes_ref() -> tenir_record::values::WorkloadRef {
+    tenir_record::values::WorkloadRef::parse("growth/notes").unwrap()
+}
+
+/// A new version placed beside an agent's version keeps that version as the
+/// one new sessions get and takes the name its image gives; a resize, whose
+/// image is the same, gets that name and six hex digits of its own fields.
+/// Once the next version passes, it becomes the version new sessions get,
+/// with its name and the time the agent was first placed, and the version
+/// that served joins the earlier ones; going back to an earlier form makes
+/// it the version new sessions get again, under its name, without a next
+/// version; and an earlier version goes alone. Fails when a version's name
+/// moves with a switch, when a resize takes the name of the version it
+/// resizes, or when going back keeps a next version.
+#[test]
+fn a_new_version_is_placed_beside_switched_to_gone_back_from_and_dropped() {
+    use tenir_record::platform::PlacedAgent;
+    use tenir_record::values::Timestamp;
+
+    let at = Timestamp::parse("2026-12-10T09:00:00Z").unwrap();
+    let v1 = PlacedAgent::of(&notes_ref(), &notes(|t| t.to_owned()), Some(at.clone())).unwrap();
+    assert_eq!(v1.version_name().unwrap().as_str(), "v4be1a3c5");
+    assert_eq!(v1.version, None, "a first version's name is its image's");
+
+    let image = notes(|t| t.replace(&t[t.find("ghcr").unwrap()..t.find("\nserve").unwrap()], NEW_IMAGE));
+    let beside = v1.beside(&notes_ref(), &image).unwrap();
+    let next = beside.next.as_deref().unwrap();
+    assert_eq!(next.version_name().unwrap().as_str(), "v9f8e7d6c");
+    assert_eq!((next.version.as_ref(), next.placed_at.as_ref()), (None, None));
+    assert_eq!(beside.without_next(), v1, "the version that serves stays as it is");
+
+    let resized = notes(|t| t.replace("memory: 1Gi", "memory: 2Gi"));
+    let resize = v1.beside(&notes_ref(), &resized).unwrap();
+    let name = resize.next.as_deref().unwrap().version_name().unwrap();
+    assert!(
+        name.as_str().starts_with("v4be1a3c5-") && name.as_str().len() == "v4be1a3c5-".len() + 6,
+        "{name}"
+    );
+    assert_eq!(resize.next.as_deref().unwrap().version.as_ref(), Some(&name));
+
+    let switched = beside.switched().unwrap().unwrap();
+    assert_eq!(switched.image.as_str(), NEW_IMAGE);
+    assert_eq!(switched.version_name().unwrap().as_str(), "v9f8e7d6c");
+    assert_eq!(switched.placed_at, Some(at.clone()));
+    assert_eq!(switched.next, None);
+    assert_eq!(switched.earlier, vec![v1.as_version().unwrap()]);
+    assert_eq!(switched.live_names().len(), 2);
+
+    // The resize switched to, then a new image beside it: the resize keeps
+    // its name, which the image no longer gives.
+    let resize_serves = resize.switched().unwrap().unwrap();
+    assert_eq!(resize_serves.version_name().unwrap(), name);
+    let then = resize_serves.beside(&notes_ref(), &image).unwrap();
+    assert_eq!(then.next.as_deref().unwrap().version_name().unwrap().as_str(), "v9f8e7d6c");
+
+    // Going back to the first form, while a next version is beside.
+    let over = switched
+        .beside(&notes_ref(), &resized.clone())
+        .unwrap();
+    assert!(over.next.is_some());
+    let back = over.back_to(&notes_ref(), &notes(|t| t.to_owned())).unwrap().unwrap();
+    assert_eq!(back.version_name().unwrap().as_str(), "v4be1a3c5");
+    assert_eq!(back.version, None);
+    assert_eq!(back.next, None, "the accepted file is no longer the next version");
+    assert_eq!(back.placed_at, Some(at));
+    assert_eq!(
+        back.earlier.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        ["v9f8e7d6c"]
+    );
+    assert!(over.back_to(&notes_ref(), &resized).is_none(), "no earlier version is that form");
+
+    // An earlier version goes alone; the one that serves never does.
+    let dropped = switched.dropped(&v1.version_name().unwrap()).unwrap();
+    assert_eq!(dropped, PlacedAgent { earlier: Vec::new(), ..switched.clone() });
+    assert!(switched.dropped(&switched.version_name().unwrap()).is_none());
+}
+
+/// The record refuses an entry whose versions are not what Tenir writes: a
+/// next version or an earlier one on a draft version on trial or on an
+/// agent tried before it serves, a version named twice, and a next version
+/// with versions or marks of its own.
+#[test]
+fn an_entry_s_versions_are_held_to_their_shape() {
+    use tenir_record::Validate;
+    use tenir_record::platform::PlacedAgent;
+
+    let loaded = common::assert_all_load::<Platform>("platforms/valid");
+    let mut platform = loaded
+        .iter()
+        .find(|(path, _)| path.ends_with("built.yaml"))
+        .unwrap()
+        .1
+        .clone();
+    let v1 = PlacedAgent::of(&notes_ref(), &notes(|t| t.to_owned()), None).unwrap();
+    let resized = notes(|t| t.replace("memory: 1Gi", "memory: 2Gi"));
+    let beside = v1.beside(&notes_ref(), &resized).unwrap();
+    let mut errors = |entry: PlacedAgent| {
+        platform.agents = vec![entry];
+        platform
+            .validate()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<String>>()
+    };
+    assert_eq!(errors(beside.clone()), Vec::<String>::new());
+    assert_eq!(errors(beside.switched().unwrap().unwrap()), Vec::<String>::new());
+    let trying = PlacedAgent {
+        trying: true,
+        ..beside.clone()
+    };
+    assert!(
+        errors(trying).iter().any(|e| e.contains("agents[0].next") && e.contains("have one version")),
+    );
+    let mut twice = beside.switched().unwrap().unwrap();
+    twice.earlier.push(twice.earlier[0].clone());
+    assert!(errors(twice).iter().any(|e| e.contains("named more than once")));
+    let mut nested = beside.clone();
+    nested.next.as_mut().unwrap().trying = true;
+    assert!(
+        errors(nested)
+            .iter()
+            .any(|e| e.contains("agents[0].next") && e.contains("the accepted file's entry alone")),
+    );
+}

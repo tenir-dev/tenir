@@ -754,6 +754,20 @@ One of: string.
 | `version` | `Version` | yes |  |
 | `workloads` | list of `Placed` | no | The workloads whose objects are on the platform, each as it was last accepted: a change to a workload file reaches the cluster only when Tenir materialises it here. |
 
+### `AgentVersion`
+
+One live version of a placed agent that new sessions no longer get: everything of it that reaches its actor template, with its name.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `cpu` | `Quantity` | yes | CPU limit of one running session. |
+| `files` | list of `KeptDir` | no | The directories a session keeps. |
+| `image` | `ImageRef` | yes | The owner's image, pinned by digest. |
+| `memory` | `Quantity` | yes | Memory limit of one running session. |
+| `model` | `Name` | no | The model credential the version reaches, by name: its template sets the credential's variable, and the agent's egress keeps the credential's host while the version is live. |
+| `name` | `Name` | yes | The version's name, which the agent's file and its candidate route carry. |
+| `ready` | `UrlPath` | no | The path that answers 200 when the agent can take requests. |
+
 ### `Build`
 
 The first build of an empty cluster, under way: every install step of every component in one change, judged once and checked step by step after it merges.
@@ -903,13 +917,16 @@ An agent as it was placed: everything of its accepted file that renders. Its fil
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `allocation` | `WorkloadAllocation` | yes | What one session may use, and how many run at once, as it was accepted. |
+| `earlier` | list of `AgentVersion` | no | The agent's earlier versions that are still live: each served new sessions once, and sessions may still be on it. Their templates stay in the agent's file until Tenir drops a version, once Agent Substrate holds no actor on its template; new sessions never get one. |
 | `image` | `ImageRef` | yes | The owner's image, pinned by digest, as it was accepted. Agent Substrate runs it as it is. |
 | `keep` | `Keep` | no | What each session keeps, as it was accepted. |
+| `next` | `PlacedAgent` | no | An accepted new version placed beside this one, as its entry: the accepted file at its accepted size, with its own name in `version`. It serves nobody: the keeper tries it through its candidate route, as an agent is tried before it first serves, and once its trial passes Tenir makes it the version new sessions get, by a change of its own that moves this entry's version among the earlier ones and nothing else. A refused one stays beside, serving nobody, until an accepted change is placed over it. |
 | `placedAt` | `Timestamp` | no | When Tenir placed it. |
 | `reach` | `WorkloadReach` | no | What its sessions reach, as it was accepted. |
 | `serve` | `Serve` | yes | How it is called, as it was accepted: who may call, per session or per tenant, the ready path, the times and the session limits. |
 | `trial` | integer | no | Set on a trial's entry: the number of the declaration's pull request whose draft this entry runs once, before it is proposed. Such an entry is no accepted agent. It renders as one with a single difference: its file lists the team's trial account alone as its caller ([`crate::agent::TRIAL_ACCOUNT`]), which the session driver admits on a candidate route of a file that names it and on no serving route, so that nothing reaches the draft version but its candidate route, and the trial reaches no other agent. No person approves it, so its entry names no caller and no model, runs one session at the charter's draft allocation, reaches only hosts the charter already lets the team reach, and is placed only for a team with an agent placed. Tenir takes it off as soon as the trial's result is read. |
 | `trying` | boolean | no | Set on an accepted agent's entry from its first placement until its trial passes: the agent is being tried, and serves no caller yet. Such an entry is the accepted file, at its accepted size, with its accepted reach and model, and renders as such with a single difference: its file lists the team's trial account alone as its caller, as a trial's entry's does, so that the session driver refuses every other caller on every route, and the keeper's trial reaches it on its candidate route alone. Once the trial passes, Tenir lets the callers in by a change that takes this off and nothing else. Until then an accepted change of the agent, a new image included, is placed over the entry and tried again, since no caller was ever served, and an agent whose file is taken away comes off at once. An entry placed before this field existed has none, and serves as it did. |
+| `version` | `Name` | no | The name of the version this entry's form is, the one new sessions get, when it is not the name its image gives ([`image_version_name`]): set on a version that was placed beside another, whose name was chosen then. Absent on an agent's first version, whose name its image gives, as it always did. |
 | `workload` | `WorkloadRef` | yes |  |
 
 ### `PlatformKind`

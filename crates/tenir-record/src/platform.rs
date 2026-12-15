@@ -40,7 +40,8 @@ use crate::Version;
 use crate::charter::WorkloadType;
 use crate::name::{Id, Name};
 use crate::parse::{Errors, FieldError, Validate};
-use crate::values::{Date, Duration, ImageRef, Timestamp, WorkloadRef};
+use crate::agent::{KeptDir, UrlPath};
+use crate::values::{Date, Duration, ImageRef, Quantity, Timestamp, WorkloadRef};
 use crate::workload::{
     Keep, Run, Schedule, Serve, WhileOpen, Workload, WorkloadAllocation, WorkloadKind,
     WorkloadReach,
@@ -81,8 +82,9 @@ pub struct Platform {
 /// So an owner's later change to the file waits in the record until Tenir
 /// places the agent again: a change that is no new version, such as its
 /// callers, the hosts it reaches or its `atOnce`, as soon as it is accepted;
-/// a new version ([`PlacedAgent::new_version`]), its retirement or its
-/// removal once versions and retiring are built.
+/// a new version ([`PlacedAgent::new_version`]) beside the one that serves,
+/// as [`PlacedAgent::next`], until its trial passes; its retirement or its
+/// removal once retiring is built.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PlacedAgent {
@@ -134,6 +136,80 @@ pub struct PlacedAgent {
     /// before this field existed has none, and serves as it did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trying: bool,
+    /// The name of the version this entry's form is, the one new sessions
+    /// get, when it is not the name its image gives
+    /// ([`image_version_name`]): set on a version that was placed beside
+    /// another, whose name was chosen then. Absent on an agent's first
+    /// version, whose name its image gives, as it always did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<Name>,
+    /// The agent's earlier versions that are still live: each served new
+    /// sessions once, and sessions may still be on it. Their templates stay
+    /// in the agent's file until Tenir drops a version, once Agent
+    /// Substrate holds no actor on its template; new sessions never get one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<AgentVersion>,
+    /// An accepted new version placed beside this one, as its entry: the
+    /// accepted file at its accepted size, with its own name in `version`.
+    /// It serves nobody: the keeper tries it through its candidate route,
+    /// as an agent is tried before it first serves, and once its trial
+    /// passes Tenir makes it the version new sessions get, by a change of
+    /// its own that moves this entry's version among the earlier ones and
+    /// nothing else. A refused one stays beside, serving nobody, until an
+    /// accepted change is placed over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<Box<PlacedAgent>>,
+}
+
+/// One live version of a placed agent that new sessions no longer get:
+/// everything of it that reaches its actor template, with its name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AgentVersion {
+    /// The version's name, which the agent's file and its candidate route
+    /// carry.
+    pub name: Name,
+    /// The owner's image, pinned by digest.
+    pub image: ImageRef,
+    /// The path that answers 200 when the agent can take requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<UrlPath>,
+    /// CPU limit of one running session.
+    pub cpu: Quantity,
+    /// Memory limit of one running session.
+    pub memory: Quantity,
+    /// The directories a session keeps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<KeptDir>,
+    /// The model credential the version reaches, by name: its template sets
+    /// the credential's variable, and the agent's egress keeps the
+    /// credential's host while the version is live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<Name>,
+}
+
+impl AgentVersion {
+    /// Whether `accepted` is this version: the same image, ready path,
+    /// limits, kept directories (as a set) and model.
+    pub fn is_of(&self, accepted: &Workload) -> bool {
+        let files = |f: &[KeptDir]| f.iter().cloned().collect::<BTreeSet<_>>();
+        Some(&self.image) == Some(&accepted.image)
+            && accepted.serve.as_ref().and_then(|s| s.ready.as_ref()) == self.ready.as_ref()
+            && accepted.allocation.as_ref().map(|a| &a.cpu) == Some(&self.cpu)
+            && accepted.allocation.as_ref().map(|a| &a.memory) == Some(&self.memory)
+            && files(accepted.kept_files()) == files(&self.files)
+            && accepted.reach.model == self.model
+    }
+}
+
+/// The name of an agent's version that its image gives: `v` and the first
+/// eight hex digits of its digest. An agent's first version is named so.
+pub fn image_version_name(image: &ImageRef) -> Result<Name, String> {
+    let digest = image
+        .digest()
+        .ok_or("a placed agent's image is pinned by digest")?;
+    let hex = digest.split_once(':').map_or(digest, |(_, h)| h);
+    Name::new(format!("v{}", &hex[..hex.len().min(8)])).map_err(|e| e.to_string())
 }
 
 /// The fields of an agent's file that make a new version of a placed agent,
@@ -176,6 +252,9 @@ impl PlacedAgent {
             placed_at: at,
             trial: None,
             trying: false,
+            version: None,
+            earlier: Vec::new(),
+            next: None,
         })
     }
 
@@ -225,8 +304,8 @@ impl PlacedAgent {
     /// version: [`Self::new_version`] names no field. Then Tenir places the
     /// agent again with `accepted`'s entry over this one, the template that
     /// renders from it is the template this entry renders, and its sessions
-    /// stay on the version they run (a placed agent is held as placed only
-    /// for a new version).
+    /// stay on the version they run (a new version is placed beside it
+    /// instead, as [`Self::next`]).
     pub fn same_version(&self, accepted: &Workload) -> bool {
         self.new_version(accepted).is_empty()
     }
@@ -239,11 +318,12 @@ impl PlacedAgent {
     /// `serve.ready`, `allocation.cpu`, `allocation.memory`, `keep.files`
     /// (as a set: the renderer sorts them) and `reach.model`, whose
     /// credential's variable the template sets. A template's name is a hash
-    /// of all of it, and a version's name comes from its image alone, so a
-    /// change of any of them would put another template under the version
-    /// that running sessions' actors name. The charter's part, the
-    /// credential's `env`, reaches the template through `reach.model` alone:
-    /// the entry and the accepted file render with the same charter.
+    /// of all of it, and templates cannot change, so a change of any of them
+    /// is another template: a version of its own, placed beside the one that
+    /// serves ([`Self::beside`]), with a name of its own
+    /// ([`Self::new_version_name`]). The charter's part, the credential's
+    /// `env`, reaches the template through `reach.model` alone: the entry and
+    /// the accepted file render with the same charter.
     ///
     /// `serve.per` and `serve.tenantsFrom` reach no template and are one all
     /// the same (as a set, for `tenantsFrom`): the session driver keys each
@@ -332,6 +412,179 @@ impl PlacedAgent {
             while_open: WhileOpen::default(),
         }
     }
+
+    /// The name of the version this entry's form is: its `version`, or the
+    /// one its image gives.
+    pub fn version_name(&self) -> Result<Name, String> {
+        match &self.version {
+            Some(name) => Ok(name.clone()),
+            None => image_version_name(&self.image),
+        }
+    }
+
+    /// This entry's form as one of the agent's versions, with its name.
+    pub fn as_version(&self) -> Result<AgentVersion, String> {
+        Ok(AgentVersion {
+            name: self.version_name()?,
+            image: self.image.clone(),
+            ready: self.serve.ready.clone(),
+            cpu: self.allocation.cpu.clone(),
+            memory: self.allocation.memory.clone(),
+            files: self.keep.as_ref().map(|k| k.files.clone()).unwrap_or_default(),
+            model: self.reach.model.clone(),
+        })
+    }
+
+    /// The names of every live version: this entry's, the earlier ones' and
+    /// the next one's.
+    pub fn live_names(&self) -> Vec<Name> {
+        let mut names: Vec<Name> = self.version_name().into_iter().collect();
+        names.extend(self.earlier.iter().map(|e| e.name.clone()));
+        names.extend(self.next.iter().filter_map(|n| n.version_name().ok()));
+        names
+    }
+
+    /// The earlier live version that `accepted` is, if it is one.
+    pub fn earlier_of(&self, accepted: &Workload) -> Option<&AgentVersion> {
+        self.earlier.iter().find(|e| e.is_of(accepted))
+    }
+
+    /// The fields of `accepted` that every version of the agent shares and
+    /// that its sessions are keyed by, which differ from this entry's:
+    /// `serve.per` and `serve.tenantsFrom` (as a set). The agent's file
+    /// holds one of each for all its versions, so a version that changes
+    /// one cannot be placed beside the one that serves: a switch of `per`
+    /// would answer every running caller's request with 400, and a caller
+    /// dropped from `tenantsFrom` could no longer name the tenants it opened
+    /// sessions for.
+    pub fn shared_differs(&self, accepted: &Workload) -> Vec<&'static str> {
+        self.new_version(accepted)
+            .into_iter()
+            .filter(|f| matches!(*f, "serve.per" | "serve.tenantsFrom"))
+            .collect()
+    }
+
+    /// The name a new version made of `accepted` gets beside this entry:
+    /// the one its image gives, when no live version has it; else that name
+    /// and six hex digits of the version's own fields, so that a version
+    /// that keeps the image, such as a resize, has a name of its own.
+    pub fn new_version_name(&self, accepted: &Workload) -> Result<Name, String> {
+        use sha2::{Digest, Sha256};
+        let taken = |n: &Name| self.live_names().contains(n);
+        let named = image_version_name(&accepted.image)?;
+        if !taken(&named) {
+            return Ok(named);
+        }
+        let mut files: Vec<String> = accepted
+            .kept_files()
+            .iter()
+            .map(|f| f.as_str().to_owned())
+            .collect();
+        files.sort();
+        files.dedup();
+        let allocation = accepted.allocation.as_ref();
+        let fields = serde_json::json!({
+            "image": accepted.image.as_str(),
+            "ready": accepted.serve.as_ref().and_then(|s| s.ready.as_ref()).map(|r| r.as_str()),
+            "cpu": allocation.map(|a| a.cpu.millis().to_string()),
+            "memory": allocation.map(|a| a.memory.millis().to_string()),
+            "files": files,
+            "model": accepted.reach.model.as_ref().map(|m| m.as_str()),
+        });
+        let digest = Sha256::digest(fields.to_string().as_bytes());
+        for n in 0u8..=255 {
+            let hex: String = digest
+                .iter()
+                .skip(usize::from(n))
+                .take(3)
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let name = Name::new(format!("{named}-{hex}")).map_err(|e| e.to_string())?;
+            if !taken(&name) {
+                return Ok(name);
+            }
+        }
+        Err("no name is free for the new version".to_owned())
+    }
+
+    /// This entry with `accepted`, the file of `workload` and a new version
+    /// of it, placed beside it as its next version, over any next version it
+    /// had. The version that serves, and the earlier ones, stay as they are.
+    pub fn beside(&self, workload: &WorkloadRef, accepted: &Workload) -> Result<Self, String> {
+        let mut next = Self::of(workload, accepted, None)?;
+        let name = self.without_next().new_version_name(accepted)?;
+        next.version = named(name, &next.image);
+        Ok(Self {
+            next: Some(Box::new(next)),
+            ..self.clone()
+        })
+    }
+
+    /// This entry with no next version.
+    pub fn without_next(&self) -> Self {
+        Self {
+            next: None,
+            ..self.clone()
+        }
+    }
+
+    /// This entry once its next version is the one new sessions get: the
+    /// next version's entry, with the time the agent was first placed, and
+    /// this entry's version among the earlier ones. Nothing without a next
+    /// version.
+    pub fn switched(&self) -> Option<Result<Self, String>> {
+        let next = self.next.as_deref()?;
+        Some(self.as_version().map(|current| {
+            let mut earlier = self.earlier.clone();
+            earlier.push(current);
+            Self {
+                placed_at: self.placed_at,
+                earlier,
+                next: None,
+                ..next.clone()
+            }
+        }))
+    }
+
+    /// This entry with `accepted`, the file of `workload`, as the version new
+    /// sessions get again, when it is one of the earlier live versions: no
+    /// trial, since it served. This entry's version joins the earlier ones,
+    /// and a next version, which the accepted file no longer is, goes.
+    pub fn back_to(&self, workload: &WorkloadRef, accepted: &Workload) -> Option<Result<Self, String>> {
+        let back = self.earlier_of(accepted)?;
+        Some(
+            Self::of(workload, accepted, self.placed_at).and_then(|mut entry| {
+                let mut earlier: Vec<AgentVersion> = self
+                    .earlier
+                    .iter()
+                    .filter(|e| e.name != back.name)
+                    .cloned()
+                    .collect();
+                earlier.push(self.as_version()?);
+                entry.version = named(back.name.clone(), &entry.image);
+                entry.earlier = earlier;
+                Ok(entry)
+            }),
+        )
+    }
+
+    /// This entry without its earlier version `name`, if it has one.
+    pub fn dropped(&self, name: &Name) -> Option<Self> {
+        self.earlier.iter().any(|e| &e.name == name).then(|| Self {
+            earlier: self
+                .earlier
+                .iter()
+                .filter(|e| &e.name != name)
+                .cloned()
+                .collect(),
+            ..self.clone()
+        })
+    }
+}
+
+/// `name` as an entry's `version`: absent when the image gives it.
+fn named(name: Name, image: &ImageRef) -> Option<Name> {
+    (image_version_name(image).ok().as_ref() != Some(&name)).then_some(name)
 }
 
 /// A workload as it was materialised. Its objects under `system/`, `apps/`
@@ -677,6 +930,51 @@ impl Validate for Platform {
                     format!("{field}.trying"),
                     "a trial's entry is a draft version, never an accepted agent being tried",
                 );
+            }
+            if (a.trial.is_some() || a.trying) && (a.next.is_some() || !a.earlier.is_empty()) {
+                errors.push(
+                    format!("{field}.next"),
+                    "a draft version on trial, and an agent tried before it serves, have one version: a new version is placed over them",
+                );
+            }
+            let mut names = BTreeSet::new();
+            for name in a.live_names() {
+                if !names.insert(name.clone()) {
+                    errors.push(
+                        format!("{field}.earlier"),
+                        format!("the version {name} is named more than once"),
+                    );
+                }
+            }
+            for (j, e) in a.earlier.iter().enumerate() {
+                if e.image.digest().is_none() {
+                    errors.push(
+                        format!("{field}.earlier[{j}].image"),
+                        "must be pinned by digest",
+                    );
+                }
+            }
+            if let Some(next) = &a.next {
+                if next.workload != a.workload {
+                    errors.push(
+                        format!("{field}.next.workload"),
+                        format!("is {}, and the next version is {}'s", next.workload, a.workload),
+                    );
+                }
+                if next.image.digest().is_none() {
+                    errors.push(format!("{field}.next.image"), "must be pinned by digest");
+                }
+                if next.next.is_some()
+                    || !next.earlier.is_empty()
+                    || next.trial.is_some()
+                    || next.trying
+                    || next.placed_at.is_some()
+                {
+                    errors.push(
+                        format!("{field}.next"),
+                        "a next version is the accepted file's entry alone: it has no next, earlier, trial, trying or placedAt of its own",
+                    );
+                }
             }
         }
         errors.into_vec()

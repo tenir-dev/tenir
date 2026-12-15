@@ -57,6 +57,64 @@
     "release"
   ],
   "$defs": {
+    "AgentVersion": {
+      "description": "One live version of a placed agent that new sessions no longer get:\neverything of it that reaches its actor template, with its name.",
+      "type": "object",
+      "properties": {
+        "cpu": {
+          "description": "CPU limit of one running session.",
+          "$ref": "#/$defs/Quantity"
+        },
+        "files": {
+          "description": "The directories a session keeps.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/KeptDir"
+          }
+        },
+        "image": {
+          "description": "The owner's image, pinned by digest.",
+          "$ref": "#/$defs/ImageRef"
+        },
+        "memory": {
+          "description": "Memory limit of one running session.",
+          "$ref": "#/$defs/Quantity"
+        },
+        "model": {
+          "description": "The model credential the version reaches, by name: its template sets\nthe credential's variable, and the agent's egress keeps the\ncredential's host while the version is live.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Name"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "description": "The version's name, which the agent's file and its candidate route\ncarry.",
+          "$ref": "#/$defs/Name"
+        },
+        "ready": {
+          "description": "The path that answers 200 when the agent can take requests.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UrlPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "image",
+        "cpu",
+        "memory"
+      ]
+    },
     "Build": {
       "description": "The first build of an empty cluster, under way: every install step of\nevery component in one change, judged once and checked step by step after\nit merges.",
       "type": "object",
@@ -420,6 +478,13 @@
           "description": "What one session may use, and how many run at once, as it was\naccepted.",
           "$ref": "#/$defs/WorkloadAllocation"
         },
+        "earlier": {
+          "description": "The agent's earlier versions that are still live: each served new\nsessions once, and sessions may still be on it. Their templates stay\nin the agent's file until Tenir drops a version, once Agent\nSubstrate holds no actor on its template; new sessions never get one.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentVersion"
+          }
+        },
         "image": {
           "description": "The owner's image, pinned by digest, as it was accepted. Agent\nSubstrate runs it as it is.",
           "$ref": "#/$defs/ImageRef"
@@ -429,6 +494,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/Keep"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "next": {
+          "description": "An accepted new version placed beside this one, as its entry: the\naccepted file at its accepted size, with its own name in `version`.\nIt serves nobody: the keeper tries it through its candidate route,\nas an agent is tried before it first serves, and once its trial\npasses Tenir makes it the version new sessions get, by a change of\nits own that moves this entry's version among the earlier ones and\nnothing else. A refused one stays beside, serving nobody, until an\naccepted change is placed over it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlacedAgent"
             },
             {
               "type": "null"
@@ -467,6 +543,17 @@
         "trying": {
           "description": "Set on an accepted agent's entry from its first placement until its\ntrial passes: the agent is being tried, and serves no caller yet.\nSuch an entry is the accepted file, at its accepted size, with its\naccepted reach and model, and renders as such with a single\ndifference: its file lists the team's trial account alone as its\ncaller, as a trial's entry's does, so that the session driver refuses\nevery other caller on every route, and the keeper's trial reaches it\non its candidate route alone. Once the trial passes, Tenir lets the\ncallers in by a change that takes this off and nothing else. Until\nthen an accepted change of the agent, a new image included, is placed\nover the entry and tried again, since no caller was ever served, and\nan agent whose file is taken away comes off at once. An entry placed\nbefore this field existed has none, and serves as it did.",
           "type": "boolean"
+        },
+        "version": {
+          "description": "The name of the version this entry's form is, the one new sessions\nget, when it is not the name its image gives\n([`image_version_name`]): set on a version that was placed beside\nanother, whose name was chosen then. Absent on an agent's first\nversion, whose name its image gives, as it always did.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Name"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "workload": {
           "$ref": "#/$defs/WorkloadRef"
