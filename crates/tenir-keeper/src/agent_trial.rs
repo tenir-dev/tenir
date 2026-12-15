@@ -493,12 +493,13 @@ struct RunMark {
     seen: Seen,
 }
 
-/// The line a card or a refusal carries of the trial that ran for it: its
-/// run's key, when it ran, and what its Job saw, the measurement, never
-/// the verdict. A later card or refusal of the same run's key carries it,
-/// runs no new trial, and judges what the Job saw again against the
-/// declaration as it stands ([`earlier_run`]). What the agent said passes
-/// Tenir's secret filter and is cut as the Job's own line is.
+/// The line a card carries of a trial whose ready path answered 200 with a
+/// start measured on a clean line, the only trial carried: its run's key,
+/// when it ran, and what its Job saw, the measurement, never the verdict. A
+/// later card of the same run's key carries it, runs no new trial, and says
+/// again what its start comes to against the declaration as it stands
+/// ([`earlier_run`]). What the agent said passes Tenir's secret filter and
+/// is cut as the Job's own line is.
 pub fn run_mark(run: &crate::draft::TrialRun) -> String {
     let mut seen = run.seen.clone();
     for answer in &mut seen.answers {
@@ -541,11 +542,11 @@ pub fn has_run_mark(body: &str) -> bool {
     body.lines().any(|l| l.trim().starts_with(RUN_MARK))
 }
 
-/// What a card or refusal that carries a trial says of it: when it ran,
-/// and that what it measured is judged again.
+/// What a card that carries a trial says of it: when it ran, and that what
+/// its start comes to is said again.
 pub fn carried_words(at: &str) -> String {
     format!(
-        "this trial ran at {at}, for an earlier card or refusal of this pull request, and is not run again: the image, its ready path and what the trial runs with are the same, and what it measured is judged again against the declaration as it stands"
+        "this trial ran at {at}, for an earlier card of this pull request, and is not run again: the image, its ready path and what the trial runs with are the same, and what its start comes to is said again against the declaration as it stands"
     )
 }
 
@@ -1024,7 +1025,7 @@ mod tests {
             "{line}"
         );
         assert!(
-            line.contains("judged again against the declaration as it stands"),
+            line.contains("said again against the declaration as it stands"),
             "{line}"
         );
     }

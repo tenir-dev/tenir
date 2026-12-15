@@ -274,14 +274,6 @@ pub(crate) fn refused_on(
     declare::marked(comments, charter, &trial_mark(head, "refused", ""))
 }
 
-/// `text` with its first letter capitalised.
-fn capitalised(text: &str) -> String {
-    let mut chars = text.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
-}
-
 /// The branch of the change that places a trial's entry.
 fn try_branch(prefix: &str, w: &WorkloadRef, hash: &str) -> String {
     format!("{prefix}trial/{}/{}-{hash}", w.team, w.name)
@@ -384,41 +376,28 @@ where
             .as_ref()
             .map(|i| i.exposed_ports.clone())
             .unwrap_or_default();
-        // A trial that ran for an earlier card or refusal of the same run's
-        // key, the image, its ready path and what the trial runs with, is
-        // not run again. What its Job saw is a measurement, never a
-        // verdict: it is judged again against the declaration as it stands.
+        // A pass with a start measured on a clean line, for an earlier card
+        // of the same run's key (the image, its ready path and what the trial
+        // runs with), is not run again: what its Job saw is judged again
+        // against the declaration as it stands, which changes only what the
+        // card says of the start. Nothing else is carried: a refusal, a pass
+        // with no measured start and a trial that told nothing leave the next
+        // card to run the trial again.
         if let Some((seen, at)) = comments
             .iter()
             .rev()
             .filter(|c| charter.bot.matches(&c.author) && agent_trial::has_run_mark(&c.body))
             .find_map(|c| agent_trial::earlier_run(&c.body, &carry))
+            && let Verdict::Answered(Start::Measured(start_ms)) =
+                agent_trial::judge(&seen, ready.as_str(), &ran, &declared, &exposed)
         {
-            let verdict = agent_trial::judge(&seen, ready.as_str(), &ran, &declared, &exposed);
             let run = draft::TrialRun {
                 hash: carry,
                 at,
                 carried: true,
                 seen,
             };
-            return match verdict {
-                Verdict::Answered(start) => card(Outcome::Passed(start), Some(run)),
-                Verdict::TellsNothing { why, tried: true } => {
-                    card(Outcome::TellsNothing(why), Some(run))
-                }
-                Verdict::TellsNothing { why, tried: false } => {
-                    card(Outcome::NotReached(why), Some(run))
-                }
-                Verdict::Refused(why) => {
-                    let why = format!(
-                        "{why}\n\n{}.",
-                        capitalised(&agent_trial::carried_words(&run.at))
-                    );
-                    self.refuse_trial(status, workload, comments, charter, &why, Some(&run))
-                        .await?;
-                    Ok(Step::Refused)
-                }
-            };
+            return card(Outcome::Passed(Start::Measured(start_ms)), Some(run));
         }
         let placed = platform.and_then(|p| {
             p.agents
@@ -531,7 +510,7 @@ where
                         card(Outcome::NotReached(why), None)
                     }
                     Verdict::Refused(why) => {
-                        self.refuse_trial(status, workload, comments, charter, &why, Some(&run()))
+                        self.refuse_trial(status, workload, comments, charter, &why)
                             .await?;
                         Ok(Step::Refused)
                     }
@@ -798,7 +777,6 @@ where
         comments: &[Comment],
         charter: &Charter,
         why: &str,
-        run: Option<&draft::TrialRun>,
     ) -> Result<(), Error> {
         self.say_once(format!(
             "#{}, {workload}: not proposed: {}",
@@ -810,16 +788,12 @@ where
             return Ok(());
         }
         let why = draft::held_reason(&tenir_secrets::filter(why).text);
-        // The trial's run, which a later head of the same run's key carries
-        // and judges again, without a new trial.
-        let ran = run.map_or_else(String::new, |r| format!("{}\n", agent_trial::run_mark(r)));
+        // No mark of the trial's run: a refusal is never carried, and the
+        // next head of this pull request runs the trial again.
         self.host
             .comment(
                 &status.change,
-                &format!(
-                    "{}\n\n{ran}{mark}",
-                    agent_trial::refusal_text(workload, &why)
-                ),
+                &format!("{}\n\n{mark}", agent_trial::refusal_text(workload, &why)),
             )
             .await?;
         Ok(())

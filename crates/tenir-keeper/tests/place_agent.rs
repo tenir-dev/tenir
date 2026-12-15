@@ -4438,8 +4438,7 @@ async fn a_card_is_made_again_when_main_moves_in_what_it_reads() {
     assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(second.contains("cold start 1.4 s"), "{second}");
     assert!(
-        second
-            .contains("for an earlier card or refusal of this pull request, and is not run again"),
+        second.contains("for an earlier card of this pull request, and is not run again"),
         "{second}"
     );
     // Main moves again: the third card carries the same trial still.
@@ -4534,6 +4533,126 @@ async fn a_trial_that_failed_for_a_passing_reason_is_run_again_for_the_next_card
         .rfind(|b| b.contains(tenir_keeper::draft::DRAFTED))
         .unwrap();
     assert!(second.contains("cold start 1.4 s"), "{second}");
+}
+
+/// Only a pass with a start measured on a clean line is carried. A refusal
+/// is not: the next head of the same image runs the trial again, by which
+/// time the image is on the worker. Nor is a pass with no measured start:
+/// when main moves in what its card reads, the card is made from a new
+/// trial.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_pass_with_a_measured_start_is_carried() {
+    let record = all_placed();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let answer = |status: u16, sent_ms: u64, after_ms: u64, said: &str, class| {
+        tenir_keeper::agent_trial::Answer {
+            status,
+            after_ms,
+            sent_ms,
+            said: said.into(),
+            door: None,
+            class,
+        }
+    };
+    let seen = |answers| tenir_keeper::agent_trial::Seen {
+        answers,
+        ended: Some(204),
+        error: None,
+        cut: false,
+    };
+    use tenir_keeper::agent_trial::Class;
+    // Refused for its ready path's 404, then pushed again with the same
+    // image: tried again.
+    let broken = keeper
+        .host
+        .open_change_as(declared_agent("broken"), "alice")
+        .unwrap();
+    *tries.seen.lock().unwrap() =
+        Some(seen(vec![answer(404, 0, 1_200, "not found", Class::Agent)]));
+    tick_until(&keeper, &door, 16, |k| {
+        trial_entries(k).is_empty()
+            && bodies(k, &broken)
+                .iter()
+                .any(|b| b.contains("does not propose"))
+    })
+    .await;
+    assert!(
+        !bodies(&keeper, &broken)
+            .iter()
+            .any(|b| b.contains("tenir:trial-run")),
+        "a refusal writes no mark"
+    );
+    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    *tries.seen.lock().unwrap() = Some(started_in(1_400));
+    let mut again = declared_agent("broken");
+    let file = again.files.values_mut().next().unwrap().as_mut().unwrap();
+    file.extend_from_slice(b"# fixed\n");
+    keeper
+        .host
+        .push_to_change_as(&broken, again.files, "alice")
+        .unwrap();
+    tick_until(&keeper, &door, 20, |k| {
+        card_of(k, &broken).is_some() && trial_entries(k).is_empty()
+    })
+    .await;
+    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(
+        card_of(&keeper, &broken)
+            .unwrap()
+            .contains("cold start 1.4 s")
+    );
+    // A pass with no measured start, here after the door's Envoy words:
+    // no mark, and a new trial when main moves in what the card reads.
+    let helper = keeper
+        .host
+        .open_change_as(declared_agent("helper"), "alice")
+        .unwrap();
+    *tries.seen.lock().unwrap() = Some(seen(vec![
+        answer(503, 0, 3, "envoy overloaded", Class::Envoy),
+        answer(200, 3_003, 4_303, "ok", Class::Agent),
+    ]));
+    tick_until(&keeper, &door, 16, |k| {
+        card_of(k, &helper).is_some() && trial_entries(k).is_empty()
+    })
+    .await;
+    let first = card_of(&keeper, &helper).unwrap();
+    assert!(first.contains("cold start: not measured"), "{first}");
+    assert!(!first.contains("tenir:trial-run"), "{first}");
+    *tries.seen.lock().unwrap() = Some(started_in(1_400));
+    let charter = String::from_utf8(record.files["charter/lab.yaml"].clone()).unwrap();
+    let edited = keeper
+        .host
+        .open_change(tenir_githost::NewChange {
+            branch: "charter-notify".into(),
+            title: "Name a channel".into(),
+            body: String::new(),
+            files: [(
+                "charter/lab.yaml".to_owned(),
+                Some(
+                    charter
+                        .replace("allocation: ask", "allocation: ask\n# a note")
+                        .into_bytes(),
+                ),
+            )]
+            .into(),
+        })
+        .await
+        .unwrap();
+    keeper.host.approve(&edited, "avery").unwrap();
+    keeper.host.merge(&edited).await.unwrap();
+    tick_until(&keeper, &door, 20, |k| {
+        bodies(k, &helper)
+            .iter()
+            .filter(|b| b.contains(tenir_keeper::draft::DRAFTED))
+            .count()
+            == 2
+            && trial_entries(k).is_empty()
+    })
+    .await;
+    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 4);
 }
 
 /// A trial that runs again for the same entry, here after a card that

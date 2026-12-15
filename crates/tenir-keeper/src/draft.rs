@@ -608,7 +608,7 @@ pub struct TrialRun {
     pub hash: String,
     /// When the keeper read its result, to the second, in UTC.
     pub at: String,
-    /// Whether it ran for an earlier card or refusal.
+    /// Whether it ran for an earlier card.
     pub carried: bool,
     /// What its Job saw: the measurement each card or refusal that carries
     /// it is judged from again.
