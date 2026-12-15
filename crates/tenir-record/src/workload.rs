@@ -207,10 +207,12 @@ impl Run {
 /// where the trial needs nothing a person must approve, runs it once
 /// before it proposes it: one session of a draft version that serves
 /// nobody, at the charter's draft allocation, through the door's candidate
-/// route. The trial times the cold start and reads the ready path; an image
-/// that does not answer 200 there on port 80, or whose start comes to more
-/// than 8 seconds at its declared CPU, is not proposed, and the draft
-/// proposes `resumeWithin` from the start. It does not yet
+/// route. The trial reads the ready path and times the cold start; an
+/// image that does not answer 200 there on port 80, or whose session never
+/// comes up within the wakeup probe's time, is not proposed. A start over
+/// 8 seconds at its declared CPU is said on the card and proposed all the
+/// same, since it may include the image's pull, and the draft proposes
+/// `resumeWithin` from a measured start. It does not yet
 /// run an agent's scenarios, place a new version over a placed agent, take
 /// one off, or measure a resume. So `resumeWithin` and `moveEveryone` are
 /// accepted and not acted on yet. A change of a placed
