@@ -1,0 +1,13 @@
+kind: Decision
+version: v1alpha1
+cluster: lab
+owner: { team: growth }
+cause: step/release-notes/left
+about: growth/release-notes
+question: A step of release-notes failed. Try again or leave it?
+options:
+  - { id: retry, summary: Try the change again., cost: Another try. }
+  - { id: leave, summary: Leave the change as it is., cost: The change waits for a new version. }
+fallback: The last accepted version keeps running.
+openedAt: 2026-11-21T08:00:00Z
+answer: { option: retry, by: alice, at: 2026-11-21T09:00:00Z }

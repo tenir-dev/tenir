@@ -1,0 +1,8 @@
+# A member of the crew that owns a decision answered leave takes the answer back by removing the decision's file.
+base: lab-answered
+remove: [decisions/20261121-growth-left.yaml]
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: decision 20261121-growth-left removed, outcome: allowed }
