@@ -394,6 +394,31 @@ impl LocalHost {
         self.save(&pull)
     }
 
+    /// Edits the comment at `index`, the oldest first, as `editor`, as
+    /// anyone who may write to a repository on GitHub may edit any comment,
+    /// Tenir's own included. As on the host, the body is then `editor`'s:
+    /// the comment counts as its author's no longer, unless its author
+    /// edits it.
+    pub fn edit_comment_as(
+        &self,
+        change: &ChangeRef,
+        index: usize,
+        editor: &str,
+        body: &str,
+    ) -> Result<(), Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let mut pull = self.load(change.number)?;
+        let comment = pull.comments.get_mut(index).ok_or_else(|| {
+            Error::Host(format!(
+                "pull request #{} has no comment {index}",
+                change.number
+            ))
+        })?;
+        comment.author = editor.to_owned();
+        comment.body = body.to_owned();
+        self.save(&pull)
+    }
+
     fn path(&self, number: u64) -> PathBuf {
         self.pulls.join(format!("{number}.json"))
     }
