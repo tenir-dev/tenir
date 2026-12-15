@@ -242,6 +242,24 @@ fn refused_in(body: &str, hash: &str) -> Option<(String, Timestamp)> {
     Some((said, at))
 }
 
+/// The latest refusal of the entry `hash` that the comments of Tenir's,
+/// those whose author `by_bot` takes, record, and that is not dated after
+/// `now`: a mark dated later would hold the daily trial off, and no
+/// refusal of Tenir's is made in the future.
+fn standing_refusal(
+    comments: &[tenir_githost::Comment],
+    by_bot: &dyn Fn(&str) -> bool,
+    hash: &str,
+    now: &Timestamp,
+) -> Option<(String, Timestamp)> {
+    comments
+        .iter()
+        .rev()
+        .filter(|c| by_bot(&c.author))
+        .filter_map(|c| refused_in(&c.body, hash))
+        .find(|(_, at)| at.as_jiff() <= now.as_jiff())
+}
+
 /// The branch of the change that lets an entry's callers in.
 fn let_in_branch(prefix: &str, entry: &PlacedAgent, hash: &str) -> String {
     format!(
@@ -640,16 +658,13 @@ where
             known.read_back = true;
             let bot = record.charters.get(cluster).map(|c| &c.bot);
             let (targets, _) = self.refusal_targets(w, number).await;
-            'read: for change in targets {
+            for change in targets {
                 let comments = self.host.comments(&change).await.unwrap_or_default();
-                for c in comments.iter().rev() {
-                    if bot.is_some_and(|b| b.matches(&c.author))
-                        && let Some(refused) = refused_in(&c.body, &hash)
-                    {
-                        known.refused = Some(refused);
-                        known.told_refused = true;
-                        break 'read;
-                    }
+                let by_bot = |author: &str| bot.is_some_and(|b| b.matches(author));
+                if let Some(refused) = standing_refusal(&comments, &by_bot, &hash, &now) {
+                    known.refused = Some(refused);
+                    known.told_refused = true;
+                    break;
                 }
             }
         }
@@ -1084,6 +1099,48 @@ mod tests {
             .map(|n| pause(n, FIRST_PAUSE, PAUSE_CAP).as_secs() / 60)
             .collect();
         assert_eq!(minutes, [1, 2, 4, 8, 16, 30, 30, 30]);
+    }
+
+    /// A refusal's mark dated after now is not taken: it would hold the
+    /// daily trial off. An earlier one still is, and so is the latest of
+    /// those; a mark of another entry, or by another author, is not.
+    #[test]
+    fn a_refusal_dated_after_now_is_not_taken() {
+        let now = Timestamp::parse("2026-12-15T12:00:00Z").unwrap();
+        let comment = |author: &str, at: &str, hash: &str| tenir_githost::Comment {
+            author: author.into(),
+            body: format!(
+                "refused\n\nwhy at {at}\n\n{}",
+                refused_mark(hash, &Timestamp::parse(at).unwrap())
+            ),
+        };
+        let bot = |author: &str| author == "tenir[bot]";
+        let early = comment("tenir[bot]", "2026-12-15T09:00:00Z", "abc");
+        let later = comment("tenir[bot]", "2026-12-15T11:00:00Z", "abc");
+        let future = comment("tenir[bot]", "2099-01-01T00:00:00Z", "abc");
+        let other = comment("tenir[bot]", "2026-12-15T11:30:00Z", "def");
+        let person = comment("mallory", "2026-12-15T11:45:00Z", "abc");
+        let found = |comments: &[tenir_githost::Comment]| {
+            standing_refusal(comments, &bot, "abc", &now).map(|(said, at)| (said, at.to_string()))
+        };
+        assert_eq!(found(std::slice::from_ref(&future)), None);
+        assert_eq!(
+            found(&[early.clone(), later.clone(), future, other, person]),
+            Some((
+                "why at 2026-12-15T11:00:00Z".into(),
+                Timestamp::parse("2026-12-15T11:00:00Z")
+                    .unwrap()
+                    .to_string()
+            ))
+        );
+        assert_eq!(
+            found(&[early]).map(|(_, at)| at),
+            Some(
+                Timestamp::parse("2026-12-15T09:00:00Z")
+                    .unwrap()
+                    .to_string()
+            )
+        );
     }
 
     /// The trials' times count from the merge of the change that placed the
