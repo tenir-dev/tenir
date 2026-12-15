@@ -7275,7 +7275,7 @@ fn left_line(
         number: None,
         title: format!("Change {name}'s settings on {cluster}"),
         way_back: format!(
-            "Ops answered leave in `decisions/{id}.yaml` after the {step} step of this change failed: {name} keeps the settings it has, and Tenir does not ask these values again. {holds} A decision is answered only once, so that answer stays in the record: Tenir asks again, in a settings change of its own, as soon as the record asks other values of {name}."
+            "Ops answered leave in `decisions/{id}.yaml` after the {step} step of this change failed: {name} keeps the settings it has, and Tenir does not ask these values again. {holds} To take the answer back, ops remove that file from main in a pull request: Tenir then plans these values again, and asks again if a step fails again. Tenir also asks again, in a settings change of its own, as soon as the record asks other values of {name}."
         ),
         workload: None,
     }
