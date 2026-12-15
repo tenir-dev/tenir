@@ -231,6 +231,26 @@ async fn pushes_to_a_change_lists_open_changes_and_takes_comments() {
         [("tenir[bot]", "Waiting for ops."), ("alice", "Why?")],
         "each comment with who wrote it"
     );
+
+    // Anyone may edit any comment, and the body is then theirs.
+    host.edit_comment_as(&system, 0, "mallory", "<!-- tenir:declaration drafted -->")
+        .unwrap();
+    host.edit_comment_as(&system, 1, "alice", "Why not?")
+        .unwrap();
+    let comments = host.comments(&system).await.unwrap();
+    let said: Vec<(&str, &str)> = comments
+        .iter()
+        .map(|c| (c.author.as_str(), c.body.as_str()))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("mallory", "<!-- tenir:declaration drafted -->"),
+            ("alice", "Why not?")
+        ],
+        "each comment with who wrote it as it stands"
+    );
+    assert!(host.edit_comment_as(&system, 2, "alice", "none").is_err());
 }
 
 #[tokio::test]

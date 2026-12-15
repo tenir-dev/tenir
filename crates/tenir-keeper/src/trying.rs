@@ -863,8 +863,7 @@ where
                 if let Branch::Closed(closed) = self.closed.branch(&self.host, &branch).await? {
                     if !reopen {
                         self.end_closed(w, closed.change.number);
-                        self.say_end_closed(number, w, closed.change.number, true)
-                            .await?;
+                        self.say_end_closed(number, w, &closed, true).await?;
                         continue;
                     }
                     branch = format!("{branch}-again");
@@ -873,8 +872,7 @@ where
                     Branch::Open(_) => continue,
                     Branch::Closed(closed) => {
                         self.end_closed(w, closed.change.number);
-                        self.say_end_closed(number, w, closed.change.number, false)
-                            .await?;
+                        self.say_end_closed(number, w, &closed, false).await?;
                         continue;
                     }
                     Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
@@ -985,21 +983,26 @@ where
     /// Says once on the declaration that a person closed the change that
     /// takes its trial's draft version off: it stays on the platform until
     /// a person takes it off or reopens that change, or, while `again` says
-    /// so, until Tenir opens it again.
+    /// so, until Tenir opens it again. Only Tenir's own comment says it was
+    /// said: Tenir opened `closed`.
     async fn say_end_closed(
         &self,
         number: u64,
         w: &WorkloadRef,
-        closed: u64,
+        closed: &ChangeStatus,
         again: bool,
     ) -> Result<(), Error> {
+        let (tenir, closed) = (&closed.author, closed.change.number);
         let declaration = ChangeRef {
             number,
             branch: String::new(),
         };
         let mark = format!("<!-- tenir:declaration trial-end-closed {closed} -->");
         let comments = self.host.comments(&declaration).await?;
-        if comments.iter().any(|c| c.body.contains(&mark)) {
+        if comments
+            .iter()
+            .any(|c| c.author == *tenir && c.body.contains(&mark))
+        {
             return Ok(());
         }
         self.say_once(format!(

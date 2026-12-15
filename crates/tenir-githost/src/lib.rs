@@ -39,7 +39,13 @@ pub struct NewChange {
 /// A comment on a pull request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Comment {
-    /// The login of who wrote it.
+    /// The login of who wrote the body as it stands: the comment's author
+    /// while nobody else edited it, and its last editor once someone did.
+    /// Anyone who may write to a repository may edit any comment on it,
+    /// Tenir's own included, and the comment keeps its author, so a comment
+    /// counts as its author's only while its author wrote it last. Empty
+    /// when the host cannot name that account, as for one that is gone: it
+    /// matches nobody.
     pub author: String,
     pub body: String,
 }
@@ -199,7 +205,8 @@ pub trait GitHost {
     ) -> impl Future<Output = Result<Vec<ChangeStatus>, Error>> + Send;
     /// Every open pull request.
     fn all_open_changes(&self) -> impl Future<Output = Result<Vec<ChangeStatus>, Error>> + Send;
-    /// The comments on a pull request, oldest first, each with who wrote it.
+    /// The comments on a pull request, oldest first, each with who wrote
+    /// it as it stands: see [`Comment::author`].
     fn comments(
         &self,
         change: &ChangeRef,
