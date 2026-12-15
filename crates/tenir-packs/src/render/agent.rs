@@ -49,7 +49,7 @@ const PORT: u16 = 80;
 /// How long the wakeup probe polls, in seconds: the probe is what Agent
 /// Substrate's `ResumeActor` waits for, and the router gives up on a resume
 /// at 9 s.
-const WAKEUP_SECONDS: u32 = 30;
+pub const WAKEUP_SECONDS: u32 = 30;
 
 /// The port a host that an agent reaches is let through on.
 const HOST_PORT: u16 = 443;

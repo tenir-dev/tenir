@@ -463,9 +463,10 @@ fn crashed(said: &str) -> bool {
 const ROUTER_RESUME_FAILED: &str = "error resuming actor ";
 
 /// How long Agent Substrate's wakeup probe asks the ready path before it
-/// gives up on a session: a failed resume blames the image only once the
-/// probe had that long.
-pub const PROBE_SECONDS: u64 = 30;
+/// gives up on a session, as the renderer writes it into every agent's
+/// template: a failed resume blames the image only once the probe had that
+/// long.
+pub const PROBE_SECONDS: u64 = tenir_packs::render::agent::WAKEUP_SECONDS as u64;
 
 /// The router's own answer that the session's resume failed, as against an
 /// agent's own 500 on its ready path.
@@ -657,7 +658,7 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
             ));
         }
         return Verdict::Refused(format!(
-            "{NO_ANSWER} the {waited} its start had: the router still answered {} at its end. {}, and gives up after 30 seconds without a 200.{}",
+            "{NO_ANSWER} the {waited} its start had: the router still answered {} at its end. {}, and gives up after {PROBE_SECONDS} seconds without a 200.{}",
             said(last),
             probe_words(raw_ready),
             exposed_words(exposed)
@@ -685,7 +686,7 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
             ));
         }
         return Verdict::Refused(format!(
-            "{CRASHED_FIRST}, {} after the first request: {}. {}, and got no answer within 30 seconds: the agent does not listen on port 80, its ready path does not answer, or it takes longer than that to start.{}",
+            "{CRASHED_FIRST}, {} after the first request: {}. {}, and got no answer within {PROBE_SECONDS} seconds: the agent does not listen on port 80, its ready path does not answer, or it takes longer than that to start.{}",
             seconds(start),
             said(answer),
             probe_words(raw_ready),
@@ -738,7 +739,7 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
             ));
         }
         return Verdict::Refused(format!(
-            "{NEVER_CAME_UP}: after {}, Agent Substrate's router answered {}, its own words that the session's resume failed, not the agent's. {}, and got no 200 before it gave up: that is what an image that listens on another port, or takes longer than 30 seconds to start, looks like.{}",
+            "{NEVER_CAME_UP}: after {}, Agent Substrate's router answered {}, its own words that the session's resume failed, not the agent's. {}, and got no 200 before it gave up: that is what an image that listens on another port, or takes longer than {PROBE_SECONDS} seconds to start, looks like.{}",
             seconds(start),
             said(answer),
             probe_words(raw_ready),
