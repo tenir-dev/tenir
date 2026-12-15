@@ -789,6 +789,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         Duration::from_secs(5400),
         Some(ONE_STATUS),
         &|s| being_tried(s, &notes_ref),
+        true,
     )
     .await
     .map_err(|e| with_pods_not_ready(cluster, e))?;
@@ -865,6 +866,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         Duration::from_secs(900),
         Some(ONE_STATUS),
         &|_| false,
+        true,
     )
     .await
     .map_err(|e| with_pods_not_ready(cluster, e))?;
@@ -1830,6 +1832,7 @@ where
         ONE_STATUS * 3,
         Some(ONE_STATUS),
         &|s| being_tried(s, agent),
+        true,
     )
     .await?;
     ensure!(
@@ -1926,6 +1929,7 @@ where
             matches!(s, tenir_keeper::Status::Materialising { workload, why }
             if *workload == agent.to_string() && why.contains(FIRST_NEVER_CAME_UP))
         },
+        true,
     )
     .await?;
     opened.extend(more);
@@ -1946,7 +1950,17 @@ where
     refused_while_tried(calls, caller, &notes_path, ELSEWHERE)?;
     // Its second, a pause later: refused. The keeper says why, and nothing
     // lets the callers in.
-    let more = drive_watched(keeper, cluster, "avery", ONE_STATUS * 3, Some(ONE_STATUS)).await?;
+    let more = crate::keeper::drive_until(
+        keeper,
+        cluster,
+        "avery",
+        ONE_STATUS * 3,
+        Some(ONE_STATUS),
+        &|_| false,
+        true,
+    )
+    .await?
+    .0;
     opened.extend(more);
     trace.say(format!(
         "notes-8080's second trial ended {} s after its first was said",
@@ -2071,7 +2085,17 @@ where
         .unwrap_or_default();
     ensure!(said.starts_with(NOT_SERVING), "{said}");
     refused_while_tried(calls, caller, &notes_path, ELSEWHERE)?;
-    let more = drive_watched(keeper, cluster, "avery", ONE_STATUS * 3, Some(ONE_STATUS)).await?;
+    let more = crate::keeper::drive_until(
+        keeper,
+        cluster,
+        "avery",
+        ONE_STATUS * 3,
+        Some(ONE_STATUS),
+        &|_| false,
+        true,
+    )
+    .await?
+    .0;
     opened.extend(more);
     for title in &opened {
         trace.say(format!("the keeper opened: {title}"));

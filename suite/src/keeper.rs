@@ -507,14 +507,17 @@ where
     G: GitOpsEngine + Sync,
     C: Checker + Sync,
 {
-    drive_until(keeper, cluster, ops, timeout, stall, &|_| false)
+    drive_until(keeper, cluster, ops, timeout, stall, &|_| false, false)
         .await
         .map(|(opened, _)| opened)
 }
 
 /// [`drive_watched`], until the keeper is idle or a status of it meets
 /// `until`: the changes it opened, and whether `until` was met, in which
-/// case the keeper is not driven past that tick.
+/// case the keeper is not driven past that tick. With `settled`, one idle
+/// tick is not enough: the keeper must read as idle on two ticks in a row,
+/// with the pause between ticks, so that a keeper idle between two steps of
+/// its own is not taken for one with nothing left to do.
 pub async fn drive_until<G, C>(
     keeper: &Keeper<LocalHost, GitDir, G, C>,
     cluster: &Cluster,
@@ -522,6 +525,7 @@ pub async fn drive_until<G, C>(
     timeout: Duration,
     stall: Option<Duration>,
     until: &(dyn Fn(&Status) -> bool + Sync),
+    settled: bool,
 ) -> anyhow::Result<(Vec<String>, bool)>
 where
     G: GitOpsEngine + Sync,
@@ -530,6 +534,7 @@ where
     let started = Instant::now();
     let mut opened = Vec::new();
     let mut failures = 0;
+    let mut idle_before = false;
     let mut last = String::new();
     let mut since = Instant::now();
     loop {
@@ -541,8 +546,16 @@ where
         if until(&status) {
             return Ok((opened, true));
         }
+        let idle = matches!(status, Status::Idle { .. });
+        if idle && (!settled || idle_before) {
+            return Ok((opened, false));
+        }
+        if idle {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        idle_before = idle;
         match &status {
-            Status::Idle { .. } => return Ok((opened, false)),
+            Status::Idle { .. } => {}
             Status::Opened { .. } => {}
             Status::Failed { error } => {
                 failures += 1;
