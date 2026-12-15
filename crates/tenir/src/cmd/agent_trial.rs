@@ -436,6 +436,56 @@ mod tests {
         let agent = || "notes".to_owned();
         let caller = || "pod:helpdesk/desk".to_owned();
         let mut answers: Vec<(u16, String)> = Vec::new();
+        // Each type of the driver's answers is listed through an exhaustive
+        // match: a new refusal, bad request, failure or fixed sentence of the
+        // driver's does not compile until it is given a kind here, and the
+        // test fails until an example of it is listed above.
+        let mut kinds: std::collections::BTreeSet<&'static str> = std::collections::BTreeSet::new();
+        let refusal_kind = |r: &Refusal| match r {
+            Refusal::NotASubject { .. } => "NotASubject",
+            Refusal::NotAWorkload { .. } => "NotAWorkload",
+            Refusal::BothIssuers => "BothIssuers",
+            Refusal::NoSubject { .. } => "NoSubject",
+            Refusal::TokenLifeUnknown { .. } => "TokenLifeUnknown",
+            Refusal::TokenLivesTooLong { .. } => "TokenLivesTooLong",
+            Refusal::NotBoundToAPod => "NotBoundToAPod",
+            Refusal::NoIssuer => "NoIssuer",
+            Refusal::NotACaller { .. } => "NotACaller",
+            Refusal::NotATenantSource { .. } => "NotATenantSource",
+            Refusal::ScenarioAccountServes { .. } => "ScenarioAccountServes",
+            Refusal::CandidateRoute { .. } => "CandidateRoute",
+            Refusal::TrialAccount { .. } => "TrialAccount",
+        };
+        let bad_kind = |b: &BadRequest| match b {
+            BadRequest::NoSession { .. } => "NoSession",
+            BadRequest::NotTaken { .. } => "NotTaken",
+            BadRequest::BadName(_) => "BadName",
+        };
+        // A refusal and a bad request are listed by their own types; a
+        // version that cannot be used, a passing condition and a fault are
+        // answered with a fixed sentence, listed by `Sentence`.
+        let open_kind = |e: &OpenError| match e {
+            OpenError::Refused(_) | OpenError::BadRequest(_) => "listed by its own type",
+            OpenError::VersionUnusable { .. } | OpenError::Later(_) | OpenError::Fault(_) => {
+                "answered with a fixed sentence"
+            }
+            OpenError::Full { .. } => "Full",
+            OpenError::AtOnce { .. } => "AtOnce",
+            OpenError::NoSuchVersion { .. } => "NoSuchVersion",
+            OpenError::Retiring { .. } => "Retiring",
+        };
+        let sentence_kind = |s: Sentence| match s {
+            Sentence::Fault => "Fault",
+            Sentence::Later => "Later",
+            Sentence::NotRead => "NotRead",
+            Sentence::VersionUnusable => "VersionUnusable",
+            Sentence::Crashed => "Crashed",
+            Sentence::CrashedOften => "CrashedOften",
+            Sentence::RestoredLater => "RestoredLater",
+            Sentence::NoSession => "SentenceNoSession",
+            Sentence::SharedTenant => "SharedTenant",
+            Sentence::OnlyDelete => "OnlyDelete",
+        };
         for issuer in [Issuer::ApiServer, Issuer::Substrate] {
             for refusal in [
                 Refusal::NotASubject {
@@ -450,6 +500,7 @@ mod tests {
                     most: 3600,
                 },
             ] {
+                kinds.insert(refusal_kind(&refusal));
                 answers.push((403, refusal.to_string()));
             }
         }
@@ -473,6 +524,7 @@ mod tests {
             },
             Refusal::TrialAccount { agent: agent() },
         ] {
+            kinds.insert(refusal_kind(&refusal));
             answers.push((403, refusal.to_string()));
         }
         for bad in [
@@ -484,6 +536,7 @@ mod tests {
             },
             BadRequest::BadName("a b".into()),
         ] {
+            kinds.insert(bad_kind(&bad));
             answers.push((400, bad.to_string()));
         }
         for e in [
@@ -501,6 +554,7 @@ mod tests {
             },
             OpenError::Retiring { agent: agent() },
         ] {
+            kinds.insert(open_kind(&e));
             answers.push((e.answer().status(), e.to_string()));
         }
         for (status, sentence) in [
@@ -512,6 +566,7 @@ mod tests {
             (403, Sentence::SharedTenant),
             (405, Sentence::OnlyDelete),
         ] {
+            kinds.insert(sentence_kind(sentence));
             for id in ["", "7a384ead"] {
                 answers.push((status, sentence.sentence("growth", id)));
             }
@@ -559,10 +614,14 @@ mod tests {
             Sentence::CrashedOften,
             Sentence::RestoredLater,
         ] {
+            kinds.insert(sentence_kind(crashed));
             let said = crashed.sentence("growth", "");
             assert_eq!(whose(503, &said, None, false), None, "{said}");
             assert!(!goes_on(503, &said, None, false), "{said}");
         }
+        // Every kind has an example: 13 refusals, 3 bad requests, 4
+        // failures of their own and 10 fixed sentences.
+        assert_eq!(kinds.len(), 13 + 3 + 4 + 10, "{kinds:?}");
     }
 
     /// A stand-in door: each request takes the next step's time, then

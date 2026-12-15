@@ -648,20 +648,16 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
         }
         if smaller {
             return Verdict::Failed(format!(
-                "The agent did not answer within {} at the draft allocation of {} CPU and {}, less than the {} CPU and {} you declared: after {} the router still answered {}. The trial tells nothing of its start at your size.",
-                seconds(START_WITHIN_SECONDS * 1000),
+                "{NO_ANSWER} the {waited} its start had at the draft allocation of {} CPU and {}, less than the {} CPU and {} you declared: the router still answered {} at its end. The trial tells nothing of its start at your size.",
                 ran.cpu,
                 ran.memory,
                 declared.cpu,
                 declared.memory,
-                waited,
                 said(last)
             ));
         }
         return Verdict::Refused(format!(
-            "{NO_ANSWER} {}: after {} the router still answered {}. {}, and gives up after 30 seconds without a 200.{}",
-            seconds(START_WITHIN_SECONDS * 1000),
-            waited,
+            "{NO_ANSWER} the {waited} its start had: the router still answered {} at its end. {}, and gives up after 30 seconds without a 200.{}",
             said(last),
             probe_words(raw_ready),
             exposed_words(exposed)
@@ -892,6 +888,10 @@ pub enum Outcome {
     Failed(String),
     /// It did not run: why, in plain words.
     NotTried(String),
+    /// Its Job never got past the door and the session driver: why, with
+    /// what they said last. The image did not run for it, and none of the
+    /// conditions of a trial is why.
+    NotReached(String),
 }
 
 /// The words before every reason a trial was not run.
@@ -1022,6 +1022,9 @@ pub fn card_line(trial: &crate::draft::Trialled, team: &Name, ready: &str) -> St
             return format!(
                 "{NOT_TRIED}: {why}. {NOT_TRIED_RULE}: the platform for agents built, the team's objects on the cluster, the charter letting Tenir place the trial alone, and room for one session in the worker pool as it is"
             );
+        }
+        Outcome::NotReached(why) => {
+            return format!("{NOT_TRIED}: {why}; a later trial may run");
         }
         Outcome::Failed(why) => format!(
             "tried once, {at}, and it tells nothing of the image: {}",
@@ -1735,6 +1738,48 @@ mod tests {
                 "{why}"
             );
         }
+    }
+
+    /// A start that never came is said with the time it had, from the
+    /// request that reached Agent Substrate; a trial that never reached the
+    /// agent says why on the card, not the conditions of a trial.
+    #[test]
+    fn a_start_that_never_came_says_its_time_and_one_not_reached_says_why() {
+        let seen = Seen {
+            answers: vec![
+                answer(404, 5, "no such agent\n"),
+                Answer {
+                    sent_ms: 3_005,
+                    ..answer(503, 12_005, "still resuming")
+                },
+                Answer {
+                    sent_ms: 12_005,
+                    ..answer(503, 21_005, "still resuming")
+                },
+            ],
+            ended: Some(204),
+            reached_ms: Some(3_005),
+            error: None,
+            cut: false,
+        };
+        let Verdict::Refused(why) = judge(&seen, "/healthz", &at("1"), &at("1"), &[]) else {
+            panic!()
+        };
+        assert!(
+            why.starts_with("The agent did not answer within the 18.0 s its start had"),
+            "{why}"
+        );
+        let not_reached = trialled(
+            Outcome::NotReached("the trial's Job did not reach the agent".into()),
+            "1",
+            "1",
+        );
+        let line = card_line(&not_reached, &Name::new("growth").unwrap(), "/healthz");
+        assert_eq!(
+            line,
+            "not tried: the trial's Job did not reach the agent; a later trial may run"
+        );
+        assert!(!line.contains(NOT_TRIED_RULE), "{line}");
     }
 
     /// The router's failed resume blames the image only when the wakeup

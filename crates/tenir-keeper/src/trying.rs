@@ -404,9 +404,8 @@ where
             return match verdict {
                 Verdict::Holds { start_ms } => card(Outcome::Passed { start_ms }, Some(run)),
                 Verdict::Failed(why) => card(Outcome::Failed(why), Some(run)),
-                Verdict::NoRoom(why) | Verdict::NotReached(why) => {
-                    card(Outcome::NotTried(why), Some(run))
-                }
+                Verdict::NoRoom(why) => card(Outcome::NotTried(why), Some(run)),
+                Verdict::NotReached(why) => card(Outcome::NotReached(why), Some(run)),
                 Verdict::Refused(why) => {
                     let why = format!(
                         "{why}\n\n{}.",
@@ -518,9 +517,8 @@ where
                 match verdict {
                     Verdict::Holds { start_ms } => card(Outcome::Passed { start_ms }, Some(run())),
                     Verdict::Failed(why) => card(Outcome::Failed(why), None),
-                    Verdict::NoRoom(why) | Verdict::NotReached(why) => {
-                        card(Outcome::NotTried(why), None)
-                    }
+                    Verdict::NoRoom(why) => card(Outcome::NotTried(why), None),
+                    Verdict::NotReached(why) => card(Outcome::NotReached(why), None),
                     Verdict::Refused(why) => {
                         self.refuse_trial(status, workload, comments, charter, &why, Some(&run()))
                             .await?;
