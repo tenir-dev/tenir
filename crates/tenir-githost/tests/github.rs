@@ -962,6 +962,11 @@ async fn accept_refuses_a_declaration_branch_opened_outside_the_team() {
 /// Tenir's card on a declaration, as the charter's bot posted it, with its
 /// draft of the workload's file and of one scenario.
 fn card(author: &str, edited: bool) -> serde_json::Value {
+    card_saying(author, edited, "goal: Say it\n")
+}
+
+/// A card as [`card`] makes it, whose scenario is `goal`.
+fn card_saying(author: &str, edited: bool, goal: &str) -> serde_json::Value {
     let draft = tenir_githost::drafted::Draft {
         on: Revision("a".repeat(40)),
         files: [
@@ -971,7 +976,7 @@ fn card(author: &str, edited: bool) -> serde_json::Value {
             ),
             (
                 "workloads/growth/notes/scenarios/says/scenario.yaml".to_owned(),
-                b"goal: Say it\n".to_vec(),
+                goal.as_bytes().to_vec(),
             ),
         ]
         .into(),
@@ -1010,19 +1015,21 @@ async fn declared(server: &MockServer) {
 }
 
 /// `tenir accept` commits Tenir's draft, in alice's name, onto her own
-/// pull request, from the card that the charter's bot wrote; then the new
-/// head waits on the gate.
+/// pull request, from the latest card that the charter's bot wrote and
+/// nobody edited; then the new head waits on the gate.
 #[tokio::test]
 async fn accept_commits_tenir_s_draft_in_the_person_s_name() {
     use base64::Engine as _;
     let server = MockServer::start().await;
     declarations(&server, json!([])).await;
     declared(&server).await;
-    // Mallory's comment after Tenir's card, with a draft of her own.
+    // After Tenir's card, a newer card of Tenir's that someone edited to
+    // hold another draft, and Mallory's comment with a draft of her own.
     Mock::given(method("GET"))
         .and(path(format!("{REPO}/issues/7/comments")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([
             card("tenir-dev[bot]", false),
+            card_saying("tenir-dev[bot]", true, "goal: Say what mallory says\n"),
             card("mallory", false)
         ])))
         .with_priority(1)
@@ -1223,25 +1230,227 @@ async fn an_approval_on_the_second_page_of_reviews_counts() {
     );
 }
 
-/// A comment comes with the login that wrote it.
+/// A comment as GitHub's GraphQL API gives it: `edited` names who last
+/// edited it, `Some(None)` an editor GitHub no longer names.
+fn graphql_comment(
+    author: (&str, &str),
+    edited: Option<Option<(&str, &str)>>,
+    body: &str,
+) -> serde_json::Value {
+    let actor = |(kind, login): (&str, &str)| json!({ "__typename": kind, "login": login });
+    json!({
+        "body": body,
+        "author": actor(author),
+        "lastEditedAt": edited.map(|_| "2026-12-15T09:00:00Z"),
+        "editor": edited.flatten().map(actor),
+    })
+}
+
+/// GitHub's GraphQL answer with a page of pull request 3's comments, and
+/// the cursor of the next page.
+fn comments_answer(nodes: Vec<serde_json::Value>, next: Option<&str>) -> serde_json::Value {
+    json!({ "data": { "repository": { "pullRequest": { "comments": {
+        "pageInfo": { "hasNextPage": next.is_some(), "endCursor": next },
+        "nodes": nodes,
+    } } } } })
+}
+
+const BOT: (&str, &str) = ("Bot", "tenir-dev");
+const MALLORY: (&str, &str) = ("User", "mallory");
+
+/// A comment comes with the login that wrote it as it stands: its author
+/// while nobody else edited it, else its last editor, and nobody when
+/// GitHub no longer names the editor. The bot is named as GitHub's REST
+/// API names it, which is how the charter names it.
 #[tokio::test]
-async fn comments_say_who_wrote_them() {
+async fn comments_say_who_wrote_them_as_they_stand() {
     let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
     let host = github(&server, &dir)
         .await
         .expect("openssl makes the app's key");
-    Mock::given(method("GET"))
-        .and(path(format!("{REPO}/issues/3/comments")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            { "user": { "login": "mallory" }, "body": "<!-- tenir:declaration drafting -->" },
-            { "user": { "login": "tenir-dev[bot]" }, "body": "Tenir is drafting." },
-        ])))
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_partial_json(json!({
+            "variables": { "owner": "acme", "repo": "record", "number": 3 },
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(comments_answer(
+            vec![
+                graphql_comment(MALLORY, None, "<!-- tenir:declaration drafting -->"),
+                graphql_comment(BOT, None, "Tenir is drafting."),
+                graphql_comment(BOT, Some(Some(BOT)), "Tenir edited this."),
+                graphql_comment(MALLORY, Some(Some(MALLORY)), "Mallory edited this."),
+                graphql_comment(BOT, Some(Some(MALLORY)), "<!-- tenir:trial-run passed -->"),
+                graphql_comment(BOT, Some(None), "<!-- tenir:declaration drafted -->"),
+                graphql_comment(("User", "avery"), Some(Some(BOT)), "Tenir wrote this."),
+            ],
+            None,
+        )))
+        .expect(1)
         .mount(&server)
         .await;
     let comments = host.comments(&three()).await.unwrap();
-    let authors: Vec<&str> = comments.iter().map(|c| c.author.as_str()).collect();
-    assert_eq!(authors, ["mallory", "tenir-dev[bot]"]);
-    assert_eq!(comments[1].body, "Tenir is drafting.");
+    let read: Vec<(&str, &str)> = comments
+        .iter()
+        .map(|c| (c.author.as_str(), c.body.as_str()))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            ("mallory", "<!-- tenir:declaration drafting -->"),
+            ("tenir-dev[bot]", "Tenir is drafting."),
+            ("tenir-dev[bot]", "Tenir edited this."),
+            ("mallory", "Mallory edited this."),
+            ("mallory", "<!-- tenir:trial-run passed -->"),
+            ("", "<!-- tenir:declaration drafted -->"),
+            ("tenir-dev[bot]", "Tenir wrote this."),
+        ]
+    );
+}
+
+/// Every page of comments is read, one request for each hundred: 250
+/// comments take three requests.
+#[tokio::test]
+async fn comments_are_read_a_page_of_a_hundred_at_a_time() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let host = github(&server, &dir)
+        .await
+        .expect("openssl makes the app's key");
+    let page = |from: usize, count: usize| -> Vec<serde_json::Value> {
+        (from..from + count)
+            .map(|n| graphql_comment(BOT, None, &format!("comment {n}")))
+            .collect()
+    };
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_partial_json(
+            json!({ "variables": { "after": "first" } }),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(comments_answer(page(100, 100), Some("second"))),
+        )
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_partial_json(
+            json!({ "variables": { "after": "second" } }),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(comments_answer(page(200, 50), None)),
+        )
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(comments_answer(page(0, 100), Some("first"))),
+        )
+        .with_priority(2)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let comments = host.comments(&three()).await.unwrap();
+    assert_eq!(comments.len(), 250);
+    assert_eq!(comments[0].body, "comment 0");
+    assert_eq!(comments[249].body, "comment 249");
+    assert!(comments.iter().all(|c| c.author == "tenir-dev[bot]"));
+    server.verify().await;
+}
+
+/// Comments that GitHub could not read whole fail to read, rather than
+/// give some of them: a mark is read only from every comment.
+#[tokio::test]
+async fn comments_fail_when_github_names_an_error() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let host = github(&server, &dir)
+        .await
+        .expect("openssl makes the app's key");
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "repository": { "pullRequest": null } },
+            "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve to a PullRequest with the number of 3." }],
+        })))
+        .mount(&server)
+        .await;
+    let error = host.comments(&three()).await.unwrap_err().to_string();
+    assert!(error.contains("Could not resolve"), "{error}");
+}
+
+/// An answer that cannot be the whole list fails to read, though GitHub
+/// names no error: a next page without its cursor, or no pull request.
+#[tokio::test]
+async fn comments_fail_when_github_gives_part_of_them() {
+    let mut wrong = Vec::new();
+    for (answer, says) in [
+        (
+            comments_answer(vec![graphql_comment(BOT, None, "first")], None),
+            None,
+        ),
+        (
+            json!({ "data": { "repository": null } }),
+            Some("GitHub gave no comments for pull request #3"),
+        ),
+        (
+            json!({ "data": { "repository": { "pullRequest": null } } }),
+            Some("GitHub gave no comments for pull request #3"),
+        ),
+    ] {
+        let mut answer = answer;
+        let says = says.unwrap_or_else(|| {
+            // A next page that GitHub names no cursor for.
+            answer["data"]["repository"]["pullRequest"]["comments"]["pageInfo"] =
+                json!({ "hasNextPage": true, "endCursor": null });
+            "GitHub named no next page of the comments of pull request #3"
+        });
+        let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+        let host = github(&server, &dir)
+            .await
+            .expect("openssl makes the app's key");
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .expect(1)
+            .mount(&server)
+            .await;
+        match host.comments(&three()).await {
+            Err(error) if error.to_string().contains(says) => {}
+            read => wrong.push(format!("{says}: {read:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A comment GitHub gives as `null` is left out, and the others are read.
+#[tokio::test]
+async fn comments_leave_out_a_comment_github_gives_as_null() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let host = github(&server, &dir)
+        .await
+        .expect("openssl makes the app's key");
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(comments_answer(
+            vec![
+                graphql_comment(BOT, None, "first"),
+                serde_json::Value::Null,
+                graphql_comment(MALLORY, None, "third"),
+            ],
+            None,
+        )))
+        .mount(&server)
+        .await;
+    let comments = host.comments(&three()).await.unwrap();
+    let read: Vec<(&str, &str)> = comments
+        .iter()
+        .map(|c| (c.author.as_str(), c.body.as_str()))
+        .collect();
+    assert_eq!(read, [("tenir-dev[bot]", "first"), ("mallory", "third")]);
 }
 
 /// A TCP server that accepts and never says a word.
@@ -2015,16 +2224,23 @@ async fn accept_tells_a_conflict_from_a_fork_that_allows_no_edits() {
 
 /// Main moved since Tenir's card in what the card reads: `tenir accept`
 /// stops and says that Tenir posts a new card; a move elsewhere, such as the
-/// platform file, does not stop it.
+/// platform file, does not stop it. The card is Tenir's latest that nobody
+/// edited: a newer one that someone edited is not read, and when every
+/// card was edited, accepting stops and says so.
 #[tokio::test]
 async fn accept_stops_when_main_moved_in_what_the_card_reads() {
-    for (moved, stops) in [
-        ("charter/lab.yaml", true),
-        ("workloads/growth/helper/workload.yaml", true),
-        ("platform/lab/platform.yaml", false),
+    // Which cards the bot posted: "one" untouched; "edited", that one card
+    // edited since; "older", an untouched card made on the main the test
+    // compares, then a newer one edited to name main as it is now.
+    for (moved, stops, cards) in [
+        ("charter/lab.yaml", true, "one"),
+        ("workloads/growth/helper/workload.yaml", true, "one"),
+        ("platform/lab/platform.yaml", false, "one"),
         // More files than GitHub lists of a comparison: what moved cannot
         // be read whole, so it stops, and says so.
-        ("many", true),
+        ("many", true, "one"),
+        ("charter/lab.yaml", true, "edited"),
+        ("charter/lab.yaml", true, "older"),
     ] {
         let server = MockServer::start().await;
         declarations(
@@ -2033,14 +2249,22 @@ async fn accept_stops_when_main_moved_in_what_the_card_reads() {
                 "app": { "id": 424242, "slug": "tenir-verify" } }]),
         )
         .await;
-        let card_main = tenir_githost::Revision("b".repeat(40));
+        let made_on = |main: &str, edited: bool| {
+            json!({ "user": { "login": "tenir-dev[bot]" }, "body": format!(
+                "the card\n\n{}\n\n{}\n",
+                tenir_githost::drafted::main_mark(&tenir_githost::Revision(main.repeat(40))),
+                tenir_githost::drafted::MARK),
+              "created_at": "2026-12-15T09:00:00Z",
+              "updated_at": if edited { "2026-12-15T09:05:00Z" } else { "2026-12-15T09:00:00Z" } })
+        };
+        let said = match cards {
+            "one" => json!([made_on("b", false)]),
+            "edited" => json!([made_on("b", true)]),
+            _ => json!([made_on("b", false), made_on("a", true)]),
+        };
         Mock::given(method("GET"))
             .and(path(format!("{REPO}/issues/7/comments")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                { "user": { "login": "tenir-dev[bot]" }, "body": format!(
-                    "the card\n\n{}\n\n{}\n", tenir_githost::drafted::main_mark(&card_main),
-                    tenir_githost::drafted::MARK) },
-            ])))
+            .respond_with(ResponseTemplate::new(200).set_body_json(said))
             .with_priority(1)
             .mount(&server)
             .await;
@@ -2059,6 +2283,11 @@ async fn accept_stops_when_main_moved_in_what_the_card_reads() {
                     json!({ "files": [{ "filename": moved }] })
                 }),
             )
+            .expect(if cards == "edited" {
+                0..=0
+            } else {
+                1..=u64::MAX
+            })
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -2067,7 +2296,14 @@ async fn accept_stops_when_main_moved_in_what_the_card_reads() {
             .mount(&server)
             .await;
         let accepted = accept(&server, &notes(Some(424242))).await;
-        if stops {
+        if cards == "edited" {
+            let error = accepted.unwrap_err().to_string();
+            assert!(
+                error.contains("was edited after Tenir posted it")
+                    && error.contains("commits nothing"),
+                "{error}"
+            );
+        } else if stops {
             let error = accepted.unwrap_err().to_string();
             assert!(error.contains("main moved since Tenir's card"), "{error}");
             if moved == "many" {
