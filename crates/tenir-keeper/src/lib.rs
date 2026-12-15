@@ -6539,12 +6539,27 @@ where
         // this step fails as a step that cannot go on, with the drivers'
         // check as its reason: a decision asks ops, and nothing rolls by
         // itself. An upgrade's pause that fails so is undone by its revert,
-        // which lifts the pause while ops decide.
-        if !failed
+        // which lifts the pause while ops decide. When every team's driver
+        // leads, the step's evidence says so, so that the change itself
+        // shows that the step after it opened with the drivers leading; a
+        // platform with no placed agent asks nothing and says nothing.
+        let drivers = if !failed
             && let Some(following) = steps.get(index + 1)
             && opens_a_roll(&steps, index + 1)
-            && let Some(down) = self.drivers_seen(platform).await
         {
+            match self.drivers_seen(platform).await {
+                Some(down) => Some((following, down)),
+                None => {
+                    if let Some(led) = drivers_led(platform, &following.id, &component.name) {
+                        checks.push(led);
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some((following, down)) = drivers {
             if !down.late {
                 let paused = if change.paused {
                     self.paused_words(record, &change).await
@@ -6984,9 +6999,41 @@ impl std::fmt::Display for Since {
 /// Agent Substrate's check that its router lists what the record renders.
 const ROUTER_CHECK: &str = "router-identities";
 
-/// The check, in a step's changelog, that fails a step inside a change under
-/// way whose wait for the session drivers is overdue.
-const DRIVERS_CHECK: &str = "session-drivers";
+/// The check, in a step's changelog, about the session drivers before a
+/// step that restarts the pool's workers: it fails a step inside a change
+/// under way whose wait for the drivers is overdue, and passes, on a
+/// platform with a placed agent, when every team's driver leads as the
+/// step that restarts them opens.
+pub const DRIVERS_CHECK: &str = "session-drivers";
+
+/// The passed [`DRIVERS_CHECK`] of the step before `following`, a step of
+/// `component` that restarts the pool's workers or pauses the schedules for
+/// it, once every team with a placed agent has a session driver that leads:
+/// `None` on a platform with no placed agent, which asks nothing about the
+/// drivers.
+fn drivers_led(platform: &Platform, following: &Name, component: &Name) -> Option<CheckRecord> {
+    let teams: std::collections::BTreeSet<&str> = platform
+        .agents
+        .iter()
+        .map(|a| a.workload.team.as_str())
+        .collect();
+    if teams.is_empty() {
+        return None;
+    }
+    let teams: Vec<&str> = teams.into_iter().collect();
+    Some(CheckRecord {
+        name: DRIVERS_CHECK.into(),
+        result: CheckResult::Passed,
+        at: now(),
+        evidence: format!(
+            "{DRIVERS_LED} {}, so the {following} step of {component} opens",
+            teams.join(", ")
+        ),
+    })
+}
+
+/// How the passed [`DRIVERS_CHECK`] begins: the teams follow it.
+pub const DRIVERS_LED: &str = "every team with a placed agent has a session driver that leads:";
 
 /// How Tenir's comment begins on a pull request of its own whose merge it
 /// holds for the session drivers: such a pull request merges only on the

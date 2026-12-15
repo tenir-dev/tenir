@@ -3836,6 +3836,15 @@ fn built_before(components: &[&str]) -> Files {
 
 /// The same, with a charter that keeps what `keep` says.
 fn built_before_keeping(keep: impl Fn(WorkloadType) -> bool, components: &[&str]) -> Files {
+    built_before_placing(keep, components, true)
+}
+
+/// The same, with the agent placed only when `agent` says so.
+fn built_before_placing(
+    keep: impl Fn(WorkloadType) -> bool,
+    components: &[&str],
+    agent: bool,
+) -> Files {
     let mut files = record(keep, false, built_for_all);
     let previous = previous_release();
     let (record, errors) = Snapshot::from_files(
@@ -3846,11 +3855,17 @@ fn built_before_keeping(keep: impl Fn(WorkloadType) -> bool, components: &[&str]
     );
     assert!(errors.is_empty(), "{errors:#?}");
     let mut platform = record.platforms[&lab()].clone();
-    let agent = WorkloadRef::parse("growth/release-helper").unwrap();
-    platform.agents.push(
-        tenir_record::platform::PlacedAgent::of(&agent, &record.workloads[&agent].workload, None)
+    if agent {
+        let agent = WorkloadRef::parse("growth/release-helper").unwrap();
+        platform.agents.push(
+            tenir_record::platform::PlacedAgent::of(
+                &agent,
+                &record.workloads[&agent].workload,
+                None,
+            )
             .unwrap(),
-    );
+        );
+    }
     for component in platform
         .components
         .iter_mut()
@@ -3948,6 +3963,88 @@ async fn an_agent_substrate_upgrade_waits_for_the_drivers_before_its_first_step(
             "the worker-pools step"
         ]
     );
+}
+
+/// The drivers' check of each step after which Agent Substrate's upgrade
+/// pauses the schedules or rolls the pools, as the changelog holds it.
+fn drivers_checks(record: &Snapshot) -> Vec<(String, CheckRecord)> {
+    let entry = record
+        .changelog
+        .iter()
+        .find(|((_, id), _)| id.as_str().starts_with("upgrade-agent-substrate"))
+        .map(|(_, entry)| entry)
+        .expect("the upgrade's entry");
+    entry
+        .steps
+        .iter()
+        .flat_map(|s| {
+            s.checks
+                .iter()
+                .filter(|c| c.name == tenir_keeper::DRIVERS_CHECK)
+                .map(|c| (s.id.to_string(), c.clone()))
+        })
+        .collect()
+}
+
+/// With every team's driver leading, the steps before Agent Substrate's
+/// pause and its roll each say so in their evidence, naming the team and
+/// the step that opens: the change itself shows that neither opened while
+/// a driver did not lead. A step's evidence reaches main with the pull
+/// request of the step after it, so the roll's is read once the backup
+/// step has opened.
+#[tokio::test]
+async fn an_agent_substrate_upgrade_says_the_drivers_led_as_its_pause_and_its_roll_opened() {
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper_with(
+        &dir,
+        &built_before(&["agent-substrate", "tenir-workers"]),
+        Some(Running::default()),
+        Checks::default(),
+        Applies::default(),
+    );
+    tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the backup step")),
+    )
+    .await;
+    let said = drivers_checks(&head(&keeper).await);
+    assert_eq!(
+        said.iter().map(|(step, _)| step.as_str()).collect::<Vec<_>>(),
+        ["node-agent", "pause"],
+        "{said:#?}"
+    );
+    for ((_, check), opens) in said.iter().zip(["pause", "worker-pools"]) {
+        assert_eq!(check.result, CheckResult::Passed, "{check:?}");
+        assert_eq!(
+            check.evidence,
+            format!(
+                "{} growth, so the {opens} step of agent-substrate opens",
+                tenir_keeper::DRIVERS_LED
+            )
+        );
+    }
+}
+
+/// On a platform with no placed agent, Agent Substrate's upgrade asks
+/// nothing about the drivers and its evidence says nothing of them.
+#[tokio::test]
+async fn an_agent_substrate_upgrade_without_agents_says_nothing_of_drivers() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let keeper = keeper_with(
+        &dir,
+        &built_before_placing(tasks, &["agent-substrate", "tenir-workers"], false),
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    tick_until(
+        &keeper,
+        |s| matches!(s, Status::Opened { title, .. } if title.ends_with("the worker-pools step")),
+    )
+    .await;
+    assert!(drivers_checks(&head(&keeper).await).is_empty());
+    assert_eq!(*checks.drivers_asked.lock().unwrap(), 0);
 }
 
 /// While Agent Substrate's upgrade waits for the drivers before it starts,
