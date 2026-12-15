@@ -5355,7 +5355,11 @@ async fn a_refused_agent_stays_placed_and_not_serving_until_a_new_image_is_place
         .filter(|b| b.contains("<!-- tenir:serving-trial refused "))
         .collect();
     assert_eq!(comments.len(), 1, "{comments:#?}");
-    assert!(comments[0].contains(tenir_keeper::serving_trial::WHAT_NEXT));
+    assert!(comments[0].contains("Tenir tries it again by itself once a day"));
+    assert!(
+        comments[0].contains(tenir_keeper::serving_trial::NO_DECLARATION_FOUND),
+        "no pull request brought notes' file: the fixture holds it from its first commit"
+    );
     assert!(comments[0].contains("answered 404"), "{}", comments[0]);
     let statuses = ticks_for(&keeper, &door, 3).await;
     assert!(opened_titles(&statuses).is_empty(), "{statuses:#?}");
@@ -5455,63 +5459,396 @@ async fn an_agent_that_never_served_comes_off_at_once_when_its_file_is_taken_awa
     );
 }
 
-/// A trial that tells nothing is no pass: the keeper tries again after a
-/// pause, and says what the last trial saw and when the next runs. Past
-/// the time ops are told after, they are told once.
+/// A trial that tells nothing is no pass: the keeper tries again at times
+/// counted from the merge of the change that placed the entry, and says
+/// what the last trial saw and when the next runs. An hour after that merge
+/// ops are told, once: also by a keeper that restarted, which counts from
+/// the same merge.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_trial_that_tells_nothing_is_run_again_after_a_pause() {
+async fn a_trial_that_tells_nothing_is_run_again_at_times_counted_from_the_placement() {
     let nothing = tenir_keeper::agent_trial::Seen {
         answers: Vec::new(),
         ended: None,
         error: Some("asking the door: connection refused".into()),
         cut: false,
     };
-    // A long pause: no second trial before it.
     let record = notes_to_place();
     let door = Door::default();
     let dir = TempDir::new().unwrap();
     let tries = Arc::new(Tries::default());
-    let mut keeper = trial_keeper(&dir, &record, &door, &tries);
-    keeper.serving_first_pause = std::time::Duration::from_secs(3600);
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
     notes_tried(&keeper, &door, &tries).await;
     *tries.seen.lock().unwrap() = Some(nothing.clone());
     tick_until(&keeper, &door, 10, |k| {
-        k.agents_said()
-            .get(&workload("growth/notes"))
-            .is_some_and(|s| s.contains("its first trial before it serves"))
+        said_of_notes(k).contains("its first trial before it serves")
     })
     .await;
-    let said = keeper.agents_said()[&workload("growth/notes")].clone();
+    let said = said_of_notes(&keeper);
     assert!(said.contains("it told nothing of the image"), "{said}");
     assert!(said.contains("the next runs at "), "{said}");
     assert!(!said.contains("ops are"), "{said}");
     let statuses = ticks_for(&keeper, &door, 3).await;
-    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(starts(&tries), 1, "no trial before its pause");
     assert!(
         statuses.iter().all(|s| !matches!(s, Status::Idle { .. })),
         "the keeper does not idle while an agent waits for its next trial: {statuses:#?}"
     );
-    assert!(notes_entry(&keeper).unwrap().trying);
-
-    // No pause, and ops told at once: a second trial runs, and ops are
-    // told once.
-    let dir = TempDir::new().unwrap();
-    let tries = Arc::new(Tries::default());
-    let mut keeper = trial_keeper(&dir, &record, &door, &tries);
-    keeper.serving_first_pause = std::time::Duration::ZERO;
-    keeper.serving_told_after = std::time::Duration::ZERO;
-    notes_tried(&keeper, &door, &tries).await;
-    *tries.seen.lock().unwrap() = Some(nothing);
+    // A minute on: the second trial runs.
+    keeper.move_serving_clock(std::time::Duration::from_secs(90));
     tick_until(&keeper, &door, 10, |k| {
-        k.agents_said()
-            .get(&workload("growth/notes"))
-            .is_some_and(|s| s.contains("its second trial before it serves"))
+        said_of_notes(k).contains("its second trial before it serves")
     })
     .await;
-    let said = keeper.agents_said()[&workload("growth/notes")].clone();
+    assert_eq!(starts(&tries), 2);
+    assert!(notes_entry(&keeper).unwrap().trying);
+
+    // A keeper that restarts an hour after the placement's merge tries at
+    // once, and tells ops, counting from that merge.
+    drop(keeper);
+    let keeper = reopened(&dir, &door, &tries);
+    keeper.move_serving_clock(std::time::Duration::from_secs(61 * 60));
+    tick_until(&keeper, &door, 10, |k| said_of_notes(k).contains("ops are")).await;
+    let said = said_of_notes(&keeper);
     assert!(
-        said.contains("ops are not told (the keeper has no notifier)"),
+        said.contains("its trials have told nothing since its placement merged at")
+            && said.contains("ops are not told (the keeper has no notifier)"),
         "{said}"
     );
-    assert!(tries.starts.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    assert_eq!(starts(&tries), 3);
+}
+
+/// What the keeper says of growth/notes.
+fn said_of_notes(keeper: &DoorKeeper) -> String {
+    keeper
+        .agents_said()
+        .get(&workload("growth/notes"))
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn starts(tries: &Tries) -> usize {
+    tries.starts.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A keeper over the host that `dir` already holds, as one that restarts:
+/// it remembers nothing.
+fn reopened(dir: &TempDir, door: &Door, tries: &Arc<Tries>) -> DoorKeeper {
+    let mut checks = tenir_keeper::checks::platform::PlatformChecks::new(door.clone());
+    checks.attempts = 1;
+    checks.pause = std::time::Duration::ZERO;
+    let host = LocalHost::open(
+        dir.path(),
+        "tenir[bot]",
+        Identity {
+            name: "tenir[bot]".into(),
+            email: "tenir@example.test".into(),
+        },
+        Box::new(|_| Gate::Passed),
+    )
+    .unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let mut keeper = Keeper::new(lab(), host, source, packs())
+        .with_trials(tries.clone())
+        .with(tenir_keeper::NoEngine, checks, inputs());
+    keeper.driver_pass = std::time::Duration::ZERO;
+    keeper
+}
+
+/// What a trial's Job saw of a session that never came up: the router's
+/// failed resume, past the wakeup probe's time.
+fn never_came_up() -> tenir_keeper::agent_trial::Seen {
+    let said = "error resuming actor growth/notes--p5a17e4c05a7288ade5f6: the wakeup probe failed";
+    tenir_keeper::agent_trial::Seen {
+        answers: vec![tenir_keeper::agent_trial::Answer {
+            status: 500,
+            after_ms: 31_100,
+            sent_ms: 0,
+            said: said.into(),
+            door: None,
+            class: tenir_keeper::agent_trial::classify(500, said, None, false),
+        }],
+        ended: Some(204),
+        error: None,
+        cut: false,
+    }
+}
+
+/// A first trial whose session never came up refuses nothing: the image's
+/// first pull on a worker can take longer than the probe allows. It is
+/// tried again after the pause, and its pass lets the callers in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_session_that_never_came_up_is_tried_again_and_a_pass_lets_the_callers_in() {
+    let record = notes_to_place();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    notes_tried(&keeper, &door, &tries).await;
+    *tries.seen.lock().unwrap() = Some(never_came_up());
+    tick_until(&keeper, &door, 10, |k| {
+        said_of_notes(k).contains("its first trial before it serves")
+    })
+    .await;
+    let said = said_of_notes(&keeper);
+    assert!(
+        said.contains(tenir_keeper::serving_trial::FIRST_NEVER_CAME_UP),
+        "{said}"
+    );
+    assert!(
+        !said.starts_with(tenir_keeper::serving_trial::REFUSED),
+        "{said}"
+    );
+    *tries.seen.lock().unwrap() = None;
+    keeper.move_serving_clock(std::time::Duration::from_secs(90));
+    tick_until(&keeper, &door, 10, |_| starts(&tries) == 2).await;
+    *tries.seen.lock().unwrap() = Some(started_in(1_300));
+    let statuses = tick_until(&keeper, &door, 20, |k| {
+        notes_entry(k).is_some_and(|e| !e.trying)
+    })
+    .await;
+    assert_eq!(
+        opened_titles(&statuses),
+        [tenir_keeper::serving_trial::let_in_title(
+            &workload("growth/notes"),
+            &lab()
+        )]
+    );
+}
+
+/// Two trials in a row whose session never came up refuse the image: the
+/// words say what holds after an acceptance, with no push to a merged pull
+/// request, and they are said on the pull request that brought the agent's
+/// file. Ops are told once.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_sessions_in_a_row_that_never_came_up_refuse_in_words_true_after_an_acceptance() {
+    let charter = with_charter(&fixture(), |c| {
+        format!("{c}notify:\n  ops: tenir-notify-ops\n")
+    });
+    let record = with(
+        &charter,
+        &build(&charter, &["claims/intake", "growth/release-helper"]),
+    );
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries).with_notifier(Arc::new(
+        tenir_keeper::notify::Notifier {
+            webhooks: Box::new(Hook(server.uri())),
+            http: reqwest::Client::new(),
+            record_url: "https://github.com/acme/record".into(),
+        },
+    ));
+    // The owner's change of notes' file merges before it is placed: that
+    // pull request brought the file the agent is placed from.
+    let path = "workloads/growth/notes/workload.yaml";
+    let text = String::from_utf8(main_now(&keeper).files[path].clone()).unwrap();
+    let changed = text.replace("suspendAfter: 10m", "suspendAfter: 9m");
+    assert_ne!(changed, text);
+    owner_changes(
+        &keeper.host,
+        Files::from([(path.to_owned(), Some(changed.into_bytes()))]),
+    )
+    .await;
+    let brought = futures_lite_block(keeper.host.all_open_changes()).len();
+    assert_eq!(brought, 0);
+    notes_tried(&keeper, &door, &tries).await;
+    *tries.seen.lock().unwrap() = Some(never_came_up());
+    tick_until(&keeper, &door, 10, |k| {
+        said_of_notes(k).contains("its first trial before it serves")
+    })
+    .await;
+    keeper.move_serving_clock(std::time::Duration::from_secs(90));
+    tick_until(&keeper, &door, 10, |k| {
+        said_of_notes(k).starts_with(tenir_keeper::serving_trial::REFUSED)
+    })
+    .await;
+    assert_eq!(starts(&tries), 2);
+    let said = said_of_notes(&keeper);
+    assert!(
+        said.contains(tenir_keeper::agent_trial::NEVER_CAME_UP),
+        "{said}"
+    );
+    assert!(
+        said.contains(
+            "it holds its share of the worker pool, and Tenir tries it again by itself at "
+        ),
+        "{said}"
+    );
+    // Said on the owner's pull request, which brought the file.
+    let owners = tenir_githost::ChangeRef {
+        number: 1,
+        branch: String::new(),
+    };
+    let refusals: Vec<String> = bodies(&keeper, &owners)
+        .into_iter()
+        .filter(|b| b.contains("<!-- tenir:serving-trial refused "))
+        .collect();
+    assert_eq!(refusals.len(), 1, "{refusals:#?}");
+    let refusal = &refusals[0];
+    assert!(
+        refusal.contains(tenir_keeper::serving_trial::PULL_RULED_OUT),
+        "{refusal}"
+    );
+    assert!(!refusal.contains("push"), "{refusal}");
+    assert!(!refusal.contains(tenir_keeper::serving_trial::NO_DECLARATION_FOUND));
+    for words in [
+        "Meanwhile the agent stays placed and serves nobody",
+        "holds its share of the worker pool",
+        "Tenir tries it again by itself once a day, next at ",
+        "have the change of the workload's file accepted",
+        "take the workload's file away",
+    ] {
+        assert!(refusal.contains(words), "{words:?} in {refusal}");
+    }
+    // Ops are told once, however many ticks follow.
+    ticks_for(&keeper, &door, 3).await;
+    let told: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .filter(|b| b.contains("its trial before it serves refused its image"))
+        .collect();
+    assert_eq!(told.len(), 1, "{told:#?}");
+}
+
+/// A refusal is never for good: the refused agent is tried again by itself
+/// a day after its refusal, counted from the refusal its comment records,
+/// so a keeper that restarted does the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_agent_is_tried_again_a_day_later_also_after_a_restart() {
+    let record = notes_to_place();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    notes_tried(&keeper, &door, &tries).await;
+    *tries.seen.lock().unwrap() = Some(answered(404, "not found"));
+    tick_until(&keeper, &door, 10, |k| {
+        said_of_notes(k).starts_with(tenir_keeper::serving_trial::REFUSED)
+    })
+    .await;
+    *tries.seen.lock().unwrap() = None;
+    // A keeper that restarts reads the refusal back, and waits its day.
+    drop(keeper);
+    let keeper = reopened(&dir, &door, &tries);
+    ticks_for(&keeper, &door, 3).await;
+    assert_eq!(starts(&tries), 1);
+    assert!(
+        said_of_notes(&keeper).starts_with(tenir_keeper::serving_trial::REFUSED),
+        "{}",
+        said_of_notes(&keeper)
+    );
+    keeper.move_serving_clock(std::time::Duration::from_secs(23 * 60 * 60));
+    ticks_for(&keeper, &door, 2).await;
+    assert_eq!(starts(&tries), 1, "not before the day is out");
+    keeper.move_serving_clock(std::time::Duration::from_secs(2 * 60 * 60));
+    tick_until(&keeper, &door, 10, |_| starts(&tries) == 2).await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    let statuses = tick_until(&keeper, &door, 20, |k| {
+        notes_entry(k).is_some_and(|e| !e.trying)
+    })
+    .await;
+    assert_eq!(
+        opened_titles(&statuses),
+        [tenir_keeper::serving_trial::let_in_title(
+            &workload("growth/notes"),
+            &lab()
+        )]
+    );
+}
+
+/// The change that lets the callers in never merges stale. Opened, and the
+/// owner's new image accepted before it merges: Tenir closes it, with its
+/// own mark, places the new image over the still marked entry, and tries
+/// it; only one change of Tenir's for the agent is open at a time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_let_in_opened_before_a_new_image_is_accepted_is_closed_and_the_image_tried() {
+    let record = notes_to_place();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    notes_tried(&keeper, &door, &tries).await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    let statuses = tick_until(&keeper, &door, 10, |k| {
+        futures_lite_block(k.host.all_open_changes())
+            .iter()
+            .any(|c| c.title.starts_with("Let the callers of growth/notes"))
+    })
+    .await;
+    let let_in = statuses
+        .iter()
+        .find_map(|s| match s {
+            Status::Opened { change, .. } => Some(*change),
+            _ => None,
+        })
+        .unwrap();
+    let path = "workloads/growth/notes/workload.yaml";
+    let text = String::from_utf8(main_now(&keeper).files[path].clone()).unwrap();
+    let new = text.replace("sha256:7a1c3e5f", "sha256:8b1c3e5f");
+    *tries.seen.lock().unwrap() = None;
+    owner_changes(
+        &keeper.host,
+        Files::from([(path.to_owned(), Some(new.into_bytes()))]),
+    )
+    .await;
+    let statuses = tick_until(&keeper, &door, 20, |_| starts(&tries) == 2).await;
+    assert_eq!(
+        opened_titles(&statuses),
+        ["Place growth/notes again on lab"]
+    );
+    let closed = futures_lite_block(keeper.host.change(&tenir_githost::ChangeRef {
+        number: let_in,
+        branch: String::new(),
+    }));
+    assert_eq!(closed.state, tenir_githost::State::Closed);
+    assert!(
+        bodies(&keeper, &closed.change)
+            .iter()
+            .any(|b| b.starts_with(tenir_keeper::branch::CLOSED_BY_TENIR)),
+        "closed with Tenir's own mark"
+    );
+    let entry = notes_entry(&keeper).unwrap();
+    assert!(entry.trying && entry.image.as_str().contains("sha256:8b1c3e5f"));
+}
+
+/// The other order: the owner's new image is accepted while the old one's
+/// trial runs. Its pass opens no change that lets the callers in to the
+/// old image: the new one is placed over the entry and tried.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_image_accepted_while_the_trial_runs_is_placed_and_tried_before_any_let_in() {
+    let record = notes_to_place();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    notes_tried(&keeper, &door, &tries).await;
+    let path = "workloads/growth/notes/workload.yaml";
+    let text = String::from_utf8(main_now(&keeper).files[path].clone()).unwrap();
+    let new = text.replace("sha256:7a1c3e5f", "sha256:8b1c3e5f");
+    owner_changes(
+        &keeper.host,
+        Files::from([(path.to_owned(), Some(new.into_bytes()))]),
+    )
+    .await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    let statuses = tick_until(&keeper, &door, 20, |k| {
+        notes_entry(k).is_some_and(|e| e.image.as_str().contains("sha256:8b1c3e5f"))
+    })
+    .await;
+    let titles = opened_titles(&statuses);
+    assert!(
+        !titles.iter().any(|t| t.starts_with("Let the callers")),
+        "{titles:?}"
+    );
+    assert!(notes_entry(&keeper).unwrap().trying);
 }

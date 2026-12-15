@@ -9,7 +9,8 @@
 //! but its file lists the team's trial account alone as its caller, so the
 //! session driver refuses every other caller on every route. The change
 //! that places it is the change that places an agent, of the same class and
-//! with the same approval.
+//! with the same approval, and the gate refuses a first placement without
+//! the mark.
 //!
 //! Once the door serves the entry and the team's driver has had time to read
 //! its file, the keeper tries it with the trial's own Job and table
@@ -20,29 +21,35 @@
 //!
 //! - **The agent's own 200**, with or without a measured start: Tenir lets
 //!   the callers in by a change of its own, which takes the mark off the
-//!   entry and nothing else, and which it merges alone: the gate checks that
-//!   only the mark went and that the entry is the accepted file. From then
-//!   on the agent is placed as any other.
+//!   entry and nothing else, and which it merges alone, never behind main:
+//!   the gate checks that only the mark went and that the entry is the
+//!   accepted file. One that the accepted file no longer matches is closed,
+//!   and the new file is placed over the marked entry and tried.
+//! - **A session that never came up**, the first time: no refusal, since the
+//!   image's first pull on a worker can take longer than the wakeup probe
+//!   allows. The trial runs again, after the pause a trial that tells
+//!   nothing has; only a second such trial in a row refuses.
 //! - **One of the trial's two refusals**: the agent stays placed and serves
-//!   nobody. Its status says why, in the refusal's own words, and so does
-//!   one comment on the pull request that accepted it (its declaration's,
-//!   or else the change that placed it), and ops are told once. No decision
-//!   is opened: no answer of ops' mends an image. The way on is an accepted
-//!   change of its image, which Tenir places over the entry and tries again,
-//!   or the workload's file taken away, and Tenir takes the agent off at
-//!   once. The comment is the record of the refusal: a keeper that restarts
-//!   reads it back and does not try that entry again.
-//! - **A trial that tells nothing**, or one that could not run: no pass. The
-//!   keeper tries again after a pause that doubles from
-//!   [`FIRST_PAUSE`] up to [`PAUSE_CAP`], says in the status what the last
-//!   trial saw and when the next runs, and tells ops once after
-//!   [`TOLD_AFTER`] of it.
+//!   nobody, holding its share of the worker pool. Its status says why, in
+//!   the refusal's own words, and so does one comment on the pull request
+//!   that brought its file, and ops are told once. No decision is opened:
+//!   no answer of ops' mends an image. A refusal is never for good: the
+//!   agent is tried again by itself once a day ([`TRIED_AGAIN_AFTER`]),
+//!   counted from the refusal that its comment records, and at once when
+//!   an accepted change of it is placed over its entry. Its file taken away,
+//!   Tenir takes it off at once.
+//! - **A trial that tells nothing**, or one that could not run: no pass.
+//!   The keeper tries again at times counted from the merge of the change
+//!   that placed the entry, after pauses that double from [`FIRST_PAUSE`]
+//!   up to [`PAUSE_CAP`], says in the status what the last trial saw and
+//!   when the next runs, and tells ops once [`TOLD_AFTER`] after that merge.
+//!   A keeper that restarts counts from the same merge.
 //!
 //! An entry placed before this release carries no mark, and serves as it
 //! did: nothing of this touches it.
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tenir_githost::{ChangeRef, GitHost, NewChange, Revision, State};
 use tenir_record::Snapshot;
@@ -66,8 +73,13 @@ pub const FIRST_PAUSE: Duration = Duration::from_secs(60);
 /// 1, 2, 4, 8 and 16 minutes, then every 30.
 pub const PAUSE_CAP: Duration = Duration::from_secs(30 * 60);
 
-/// How long trials that tell nothing go on before ops are told, once.
+/// How long after the merge of the change that placed an agent its trials
+/// may tell nothing before ops are told, once.
 pub const TOLD_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// How long after a refusal before it serves an agent is tried again by
+/// itself: a day.
+pub const TRIED_AGAIN_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What a placement change says of an agent placed to be tried before it
 /// serves.
@@ -80,9 +92,23 @@ pub const NOT_SERVING: &str = "it is placed, and serves no caller yet";
 pub const REFUSED: &str =
     "it is placed, and serves no caller: its trial before it serves refused the image";
 
-/// What an owner does with an agent whose trial refused its image, said on
-/// the pull request that accepted it.
-pub const WHAT_NEXT: &str = "Its entry stays on the platform and serves nobody: the team's session driver refuses every caller but the trial's. Change the image so that it listens on `$PORT`, which Agent Substrate sets to 80, and answers 200 on its ready path once it can take requests, within the wakeup probe's 30 seconds of starting, and have the change accepted: Tenir places it over the entry and tries it again before it serves. Or take the workload's file away, and Tenir takes the agent off at once. No decision is opened: no answer of ops' mends an image.";
+/// What a refusal before serving says of a session that never came up, in
+/// the place of what a refusal before the card says: the second trial in a
+/// row ran with the image on the worker.
+pub const PULL_RULED_OUT: &str = "That time may include the image's pull on that worker, which Tenir cannot tell apart from its start: this was the second trial in a row whose session never came up, the image on the worker by then.";
+
+/// What the status says of a first trial whose session never came up,
+/// which tells nothing.
+pub const FIRST_NEVER_CAME_UP: &str = "a first trial whose session never came up refuses nothing, since the image's first pull on a worker can take longer than the wakeup probe allows: a second trial, with the image on the worker, decides";
+
+/// What a refused agent's owner can do, and what stays meanwhile, said
+/// under a refusal before serving: `next` is when Tenir tries it again by
+/// itself.
+pub fn what_next(next: &Timestamp) -> String {
+    format!(
+        "Meanwhile the agent stays placed and serves nobody: the team's session driver refuses every caller but the trial's, and the agent holds its share of the worker pool. Tenir tries it again by itself once a day, next at {next}, and at once when an accepted change of it is placed over its entry. To mend it, change the image so that it listens on `$PORT`, which Agent Substrate sets to 80, and answers 200 on its ready path within the wakeup probe's 30 seconds of starting, and have the change of the workload's file accepted: Tenir places it over the entry and tries it before it serves. Or take the workload's file away, and Tenir takes the agent off at once. No decision is opened: no answer of ops' mends an image."
+    )
+}
 
 /// The title of the change that lets an agent's callers in.
 pub fn let_in_title(workload: &WorkloadRef, cluster: &tenir_record::Name) -> String {
@@ -110,10 +136,17 @@ pub fn passed_words(number: u64) -> String {
 }
 
 /// The status of an agent whose trial refused its image, with the
-/// refusal's own words.
-pub fn refused_words(why: &str) -> String {
-    format!("{REFUSED}: {why}")
+/// refusal's own words and when it is tried again.
+pub fn refused_words(why: &str, next: &Timestamp) -> String {
+    format!(
+        "{REFUSED}: {}; it holds its share of the worker pool, and Tenir tries it again by itself at {next}, and at once when an accepted change of it is placed over its entry",
+        why.trim_end_matches('.')
+    )
 }
+
+/// What the comment says when Tenir could not find with certainty the pull
+/// request that brought the agent's file.
+pub const NO_DECLARATION_FOUND: &str = "Tenir could not find with certainty the pull request that brought this agent's file to main, so it says this on the change that placed it.";
 
 /// The pause before trial `tries + 1`, after `tries` trials that told
 /// nothing: [`FIRST_PAUSE`] doubled for each, at most [`PAUSE_CAP`], with
@@ -123,10 +156,76 @@ pub fn pause(tries: u32, first: Duration, cap: Duration) -> Duration {
     doubled.min(cap)
 }
 
-/// The mark of the comment that records a refusal of an entry, by its
-/// hash.
-fn refused_mark(hash: &str) -> String {
-    format!("<!-- tenir:serving-trial refused {hash} -->")
+/// The time of the next trial after `now` of an entry whose placing change
+/// merged at `placed`: the trials run at `placed`, then after each pause of
+/// [`pause`] in turn, so the times do not hang on what a keeper remembers.
+/// The count of the trials that time is after, and the time.
+pub fn next_trial(
+    placed: &Timestamp,
+    now: &Timestamp,
+    first: Duration,
+    cap: Duration,
+) -> (u32, Timestamp) {
+    let first = first.max(Duration::from_secs(1));
+    let mut at = placed.as_jiff().as_second();
+    let now = now.as_jiff().as_second();
+    let mut tries = 0u32;
+    while at <= now {
+        tries += 1;
+        let step = i64::try_from(pause(tries, first, cap).as_secs()).unwrap_or(i64::MAX);
+        if pause(tries, first, cap) >= cap && at.saturating_add(step) <= now {
+            // The rest at the cap, at once.
+            let left = (now - at) / step.max(1) + 1;
+            at = at.saturating_add(left.saturating_mul(step));
+            tries = tries.saturating_add(u32::try_from(left).unwrap_or(u32::MAX) - 1);
+            break;
+        }
+        at = at.saturating_add(step);
+    }
+    (tries, seconds_at(at))
+}
+
+/// The timestamp `seconds` after the epoch.
+fn seconds_at(seconds: i64) -> Timestamp {
+    jiff::Timestamp::from_second(seconds)
+        .ok()
+        .and_then(|t| Timestamp::parse(&t.to_string()).ok())
+        .unwrap_or_else(crate::now)
+}
+
+/// `at` moved on by `by`.
+fn later(at: &Timestamp, by: Duration) -> Timestamp {
+    seconds_at(
+        at.as_jiff()
+            .as_second()
+            .saturating_add(i64::try_from(by.as_secs()).unwrap_or(i64::MAX)),
+    )
+}
+
+/// Whether `at`, moved on by `by`, is past `now`.
+fn past(at: &Timestamp, by: Duration, now: &Timestamp) -> bool {
+    later(at, by).as_jiff() <= now.as_jiff()
+}
+
+/// The mark of the comment that records a refusal of an entry, by its hash,
+/// with when it was refused.
+fn refused_mark(hash: &str, at: &Timestamp) -> String {
+    format!("<!-- tenir:serving-trial refused {hash} {at} -->")
+}
+
+/// The start of every refusal mark of an entry.
+fn refused_mark_of(hash: &str) -> String {
+    format!("<!-- tenir:serving-trial refused {hash} ")
+}
+
+/// When the refusal that `body` records of the entry `hash` was made, and
+/// what it said, if it records one.
+fn refused_in(body: &str, hash: &str) -> Option<(String, Timestamp)> {
+    let mark = refused_mark_of(hash);
+    let rest = body.lines().find_map(|l| l.trim().strip_prefix(&mark))?;
+    let at = Timestamp::parse(rest.strip_suffix(" -->")?.trim()).ok()?;
+    let said = body.split("\n\n").nth(1)?.to_owned();
+    Some((said, at))
 }
 
 /// The branch of the change that lets an entry's callers in.
@@ -137,6 +236,13 @@ fn let_in_branch(prefix: &str, entry: &PlacedAgent, hash: &str) -> String {
     )
 }
 
+/// Whether `branch` is one of the changes that let an agent's callers in.
+pub(crate) fn is_let_in(prefix: &str, branch: &str) -> bool {
+    branch
+        .strip_prefix(prefix)
+        .is_some_and(|b| b.starts_with("serve/"))
+}
+
 /// The branch of the change that takes off an agent that never served.
 fn take_off_branch(prefix: &str, entry: &PlacedAgent, hash: &str) -> String {
     format!(
@@ -145,15 +251,16 @@ fn take_off_branch(prefix: &str, entry: &PlacedAgent, hash: &str) -> String {
     )
 }
 
-/// The number of the change that placed `entry`, whose file is `file`:
-/// the change that placed it again over an entry tried before it serves,
-/// or its first placement. The trial's Job is labelled with it.
-async fn placement_number<H: GitHost + Sync>(
+/// The change that placed `entry`, whose file is `file`: the change that
+/// placed it again over an entry tried before it serves, or its first
+/// placement. Its number, which the trial's Job is labelled with, and when
+/// it merged, which the trials' times count from.
+async fn placement<H: GitHost + Sync>(
     host: &H,
     prefix: &str,
     entry: &PlacedAgent,
     file: &Workload,
-) -> Option<u64> {
+) -> Option<(u64, Option<Timestamp>)> {
     for branch in [
         materialise::again_branch(prefix, entry),
         materialise::branch(prefix, &entry.workload, file),
@@ -161,7 +268,7 @@ async fn placement_number<H: GitHost + Sync>(
         if let Ok(Some(found)) = host.find_change(&branch).await
             && found.state == State::Merged
         {
-            return Some(found.change.number);
+            return Some((found.change.number, found.merged_at));
         }
     }
     None
@@ -198,42 +305,47 @@ pub(crate) async fn end_trial<H: GitHost + Sync>(
     } else {
         &form
     };
-    if let Some(number) = placement_number(host, prefix, placed, file).await {
+    if let Some((number, _)) = placement(host, prefix, placed, file).await {
         trials.end_agent_trial(&placed.workload.team, number).await;
     }
 }
 
-/// A run of trials that told nothing.
+/// The trials that told nothing, as this keeper saw them.
 #[derive(Debug, Clone)]
 struct Nothing {
-    since: Instant,
-    since_at: Timestamp,
+    /// How many trials since the placement's merge, by the times of
+    /// [`next_trial`].
     tries: u32,
-    next: Instant,
-    next_at: Timestamp,
+    next: Timestamp,
     last: String,
-    /// What ops were told, or why not, once told.
-    ops: Option<String>,
 }
 
 /// What this keeper knows of one entry tried before it serves.
 #[derive(Debug, Clone, Default)]
 struct Entry {
     hash: String,
-    number: Option<u64>,
+    /// The change that placed it, and when that merged.
+    placed: Option<(u64, Timestamp)>,
     /// Whether the comments that may record its refusal were read.
     read_back: bool,
-    started: Option<Instant>,
+    started: Option<Timestamp>,
     nothing: Option<Nothing>,
-    refused: Option<String>,
+    /// How many trials in a row found that its session never came up.
+    never_came_up: u32,
+    /// Its last refusal: what it said, and when.
+    refused: Option<(String, Timestamp)>,
+    /// Whether its refusal is said on a pull request, and to ops.
     told_refused: bool,
+    /// What ops were told of trials that tell nothing, or why not.
+    told_nothing: Option<String>,
     passed: bool,
     /// Whether its trial's Job was ended, before a change over it.
     ended: bool,
 }
 
 /// What this keeper knows of the agents tried before they serve, in
-/// memory: a restart empties it, and reads a refusal back from its comment.
+/// memory: a restart empties it, reads a refusal back from its comment and
+/// counts the times of the trials from the record.
 #[derive(Debug, Default)]
 pub struct Serving {
     by: BTreeMap<WorkloadRef, Entry>,
@@ -300,6 +412,45 @@ where
         }
     }
 
+    /// Closes `open`, a change of Tenir's that lets an agent's callers in,
+    /// with Tenir's own mark, saying why.
+    async fn close_let_in(
+        &self,
+        open: &tenir_githost::ChangeStatus,
+        why: &str,
+    ) -> Result<(), Error> {
+        self.host
+            .comment(
+                &open.change,
+                &format!("{}: {why}", crate::branch::CLOSED_BY_TENIR),
+            )
+            .await?;
+        self.host.close_change(&open.change).await?;
+        self.forget_open();
+        Ok(())
+    }
+
+    /// A change of Tenir's that lets an agent's callers in, about to merge:
+    /// whether it must not, since main moved past it. Tenir closes it, with
+    /// its own mark, and the next tick opens it again from main, if the
+    /// record still leads to it.
+    pub(crate) async fn let_in_behind(
+        &self,
+        change: &tenir_githost::ChangeStatus,
+    ) -> Result<bool, Error> {
+        if !is_let_in(&self.branch_prefix, &change.change.branch)
+            || !self.host.behind(&change.head).await?
+        {
+            return Ok(false);
+        }
+        self.close_let_in(
+            change,
+            "main moved past it, and a change that lets an agent's callers in merges only on main as it is: Tenir opens it again from main if the agent's entry is still the accepted file",
+        )
+        .await?;
+        Ok(true)
+    }
+
     async fn serving_trial(
         &self,
         record: &Snapshot,
@@ -312,14 +463,19 @@ where
         let cluster = &self.cluster;
         let hash = crate::trying::entry_hash(entry);
         let mut known = self.known(w, &hash);
+        let now = self.serving_now();
         let file = record
             .workloads
             .get(w)
             .filter(|dir| materialise::accepts_agent(dir))
             .map(|dir| &dir.workload);
+        let let_in = let_in_branch(&self.branch_prefix, entry, &hash);
         // Its file taken away: it never served, so it comes off at once,
         // its entry and everything of it.
         let Some(file) = file else {
+            if let Branch::Open(open) = self.closed.branch(&self.host, &let_in).await? {
+                self.close_let_in(&open, "the record no longer accepts the agent, which never served: Tenir takes it off instead").await?;
+            }
             if !known.ended {
                 let form = entry.form();
                 end_trial(&self.host, trials, &self.branch_prefix, entry, &form).await;
@@ -372,9 +528,13 @@ where
                 title,
             }));
         };
-        // A change of its file is placed over it, and tried again: its trial
-        // waits for that placement, and its Job ends now.
+        // A change of its file is placed over it, and tried again: a change
+        // that would let the callers in to the entry as it is closes, its
+        // trial waits for that placement, and its Job ends now.
         if !materialise::agent_placed_as_accepted(entry, file) {
+            if let Branch::Open(open) = self.closed.branch(&self.host, &let_in).await? {
+                self.close_let_in(&open, "the agent's accepted file changed since its trial passed, so the change it would let the callers in to is no longer the accepted one: Tenir places the file as it is now over the entry, which keeps the mark, and tries it before it serves").await?;
+            }
             if !known.ended {
                 end_trial(&self.host, trials, &self.branch_prefix, entry, file).await;
                 self.keep(
@@ -388,7 +548,6 @@ where
             }
             return Ok(None);
         }
-        let let_in = let_in_branch(&self.branch_prefix, entry, &hash);
         match self.closed.branch(&self.host, &let_in).await? {
             Branch::Open(open) => {
                 found
@@ -411,11 +570,12 @@ where
         if known.passed {
             return self.let_in(record, platform, entry, let_in).await.map(Some);
         }
-        let number = match known.number {
-            Some(number) => Some(number),
-            None => placement_number(&self.host, &self.branch_prefix, entry, file).await,
-        };
-        let Some(number) = number else {
+        if known.placed.is_none() {
+            known.placed = placement(&self.host, &self.branch_prefix, entry, file)
+                .await
+                .map(|(number, at)| (number, at.unwrap_or(now)));
+        }
+        let Some((number, placed_at)) = known.placed else {
             found.said.insert(
                 w.clone(),
                 format!(
@@ -424,32 +584,38 @@ where
             );
             return Ok(None);
         };
-        known.number = Some(number);
-        // A refusal is recorded by its comment: read back once by a keeper
-        // that does not know of it.
+        // A refusal is recorded by its comment, with when it was made: read
+        // back once by a keeper that does not know of it.
         if !known.read_back {
             known.read_back = true;
-            let mark = refused_mark(&hash);
             let bot = record.charters.get(cluster).map(|c| &c.bot);
-            for change in self.refusal_targets(w, number).await {
+            let (targets, _) = self.refusal_targets(w, number).await;
+            'read: for change in targets {
                 let comments = self.host.comments(&change).await.unwrap_or_default();
-                if let Some(said) = comments
-                    .iter()
-                    .find(|c| c.body.contains(&mark) && bot.is_some_and(|b| b.matches(&c.author)))
-                    .and_then(|c| c.body.split("\n\n").nth(1))
-                {
-                    known.refused = Some(said.to_owned());
-                    known.told_refused = true;
-                    break;
+                for c in comments.iter().rev() {
+                    if bot.is_some_and(|b| b.matches(&c.author))
+                        && let Some(refused) = refused_in(&c.body, &hash)
+                    {
+                        known.refused = Some(refused);
+                        known.told_refused = true;
+                        break 'read;
+                    }
                 }
             }
         }
-        if let Some(why) = &known.refused {
-            found
-                .said
-                .insert(w.clone(), refused_words(&crate::draft::hold_line(why)));
-            self.keep(w, known);
-            return Ok(None);
+        // Refused: tried again by itself once a day.
+        if let Some((why, at)) = known.refused.clone() {
+            let next = later(&at, self.serving_tried_again_after);
+            if !past(&at, self.serving_tried_again_after, &now) {
+                found.said.insert(
+                    w.clone(),
+                    refused_words(&crate::draft::hold_line(&why), &next),
+                );
+                self.keep(w, known);
+                return Ok(None);
+            }
+            known.refused = None;
+            known.nothing = None;
         }
         // Waits for the door to serve it, and for its driver to read it:
         // what [`Self::served`] says of it stands until then.
@@ -460,12 +626,13 @@ where
         if let Some(nothing) = known
             .nothing
             .as_ref()
-            .filter(|n| Instant::now() < n.next && known.started.is_none())
+            .filter(|n| now.as_jiff() < n.next.as_jiff() && known.started.is_none())
         {
-            found.said.insert(w.clone(), nothing_words(nothing));
+            let words = self.nothing_words(nothing, &known);
+            found.said.insert(w.clone(), words.clone());
             found.waits.get_or_insert(Status::Materialising {
                 workload: w.to_string(),
-                why: nothing_words(nothing),
+                why: words,
             });
             self.keep(w, known);
             return Ok(None);
@@ -501,7 +668,8 @@ where
         let overdue = |known: &Entry| {
             known
                 .started
-                .is_some_and(|at| at.elapsed() >= self.trial_read_within)
+                .as_ref()
+                .is_some_and(|at| past(at, self.trial_read_within, &now))
         };
         let verdict = match run {
             AgentRun::NotStarted => {
@@ -526,7 +694,7 @@ where
                             eprintln!(
                                 "tenir keeper: {w}: tried before it serves, its Job runs the version {version} once, through the door's candidate route"
                             );
-                            known.started = Some(Instant::now());
+                            known.started = Some(now);
                             found.said.insert(w.clone(), running(&known));
                             found.waits.get_or_insert(Status::Materialising {
                                 workload: w.to_string(),
@@ -547,7 +715,7 @@ where
                 }
             }
             AgentRun::Pending | AgentRun::Running if !overdue(&known) => {
-                known.started.get_or_insert_with(Instant::now);
+                known.started.get_or_insert(now);
                 found.said.insert(w.clone(), running(&known));
                 found.waits.get_or_insert(Status::Materialising {
                     workload: w.to_string(),
@@ -586,6 +754,26 @@ where
             }
         };
         known.started = None;
+        // A first session that never came up tells nothing: the image's
+        // first pull on a worker can take longer than the wakeup probe
+        // allows. A second in a row refuses.
+        let verdict = match verdict {
+            Verdict::Refused(why) if why.starts_with(agent_trial::NEVER_CAME_UP) => {
+                known.never_came_up += 1;
+                if known.never_came_up >= 2 {
+                    Verdict::Refused(why.replace(agent_trial::NEVER_CAME_UP_PULL, PULL_RULED_OUT))
+                } else {
+                    Verdict::TellsNothing {
+                        why: format!("{}: {FIRST_NEVER_CAME_UP}.", agent_trial::NEVER_CAME_UP),
+                        tried: true,
+                    }
+                }
+            }
+            other => {
+                known.never_came_up = 0;
+                other
+            }
+        };
         match verdict {
             Verdict::Answered(_) => {
                 known.passed = true;
@@ -595,45 +783,38 @@ where
             }
             Verdict::Refused(why) => {
                 let why = tenir_secrets::filter(&why).text;
+                let next = later(&now, self.serving_tried_again_after);
                 if !known.told_refused {
-                    self.refuse_serving(record, entry, number, &hash, &why)
+                    self.refuse_serving(record, entry, number, &hash, &why, &now, &next)
                         .await?;
                     known.told_refused = true;
                 }
-                found
-                    .said
-                    .insert(w.clone(), refused_words(&crate::draft::hold_line(&why)));
-                known.refused = Some(why);
+                found.said.insert(
+                    w.clone(),
+                    refused_words(&crate::draft::hold_line(&why), &next),
+                );
+                known.refused = Some((why, now));
                 known.nothing = None;
+                known.never_came_up = 0;
                 self.keep(w, known);
                 Ok(None)
             }
             Verdict::TellsNothing { why, .. } => {
-                let now = Instant::now();
-                let at = crate::now();
-                let mut nothing = known.nothing.take().unwrap_or(Nothing {
-                    since: now,
-                    since_at: at,
-                    tries: 0,
-                    next: now,
-                    next_at: at,
-                    last: String::new(),
-                    ops: None,
-                });
-                nothing.tries += 1;
-                let pause = pause(
-                    nothing.tries,
+                let (tries, next) = next_trial(
+                    &placed_at,
+                    &now,
                     self.serving_first_pause,
                     self.serving_pause_cap,
                 );
-                nothing.next = now + pause;
-                nothing.next_at = later(at, pause);
-                nothing.last = format!("at {at}, it told nothing of the image: {why}");
-                if nothing.ops.is_none() && nothing.since.elapsed() >= self.serving_told_after {
+                let nothing = Nothing {
+                    tries,
+                    next,
+                    last: format!("at {now}, it told nothing of the image: {why}"),
+                };
+                if known.told_nothing.is_none() && past(&placed_at, self.serving_told_after, &now) {
                     let line = format!(
-                        "{w} is placed on {cluster} and serves no caller: its trials before it serves have told nothing of its image for over {} minutes, since {}. The last, {}",
+                        "{w} is placed on {cluster} and serves no caller: its trials before it serves have told nothing of its image since its placement merged at {placed_at}, over {} minutes ago. The last, {}",
                         self.serving_told_after.as_secs() / 60,
-                        nothing.since_at,
                         nothing.last
                     );
                     let link = self
@@ -641,7 +822,7 @@ where
                         .as_ref()
                         .map(|n| n.workload(w))
                         .unwrap_or_default();
-                    nothing.ops = Some(match self.tell_ops(record, &line, link).await {
+                    known.told_nothing = Some(match self.tell_ops(record, &line, link).await {
                         Ok(()) => "ops are told".to_owned(),
                         Err(crate::served::Untold::Not(why)) => {
                             format!("ops are not told ({why})")
@@ -651,11 +832,12 @@ where
                         }
                     });
                 }
-                eprintln!("tenir keeper: {w}: {}", nothing_words(&nothing));
-                found.said.insert(w.clone(), nothing_words(&nothing));
+                let words = self.nothing_words(&nothing, &known);
+                eprintln!("tenir keeper: {w}: {words}");
+                found.said.insert(w.clone(), words.clone());
                 found.waits.get_or_insert(Status::Materialising {
                     workload: w.to_string(),
-                    why: nothing_words(&nothing),
+                    why: words,
                 });
                 known.nothing = Some(nothing);
                 self.keep(w, known);
@@ -664,27 +846,79 @@ where
         }
     }
 
-    /// The pull requests a refusal of `w` is said on: its declaration's,
-    /// merged, which accepted it, or else the change that placed it.
-    async fn refusal_targets(&self, w: &WorkloadRef, placed: u64) -> Vec<ChangeRef> {
-        let mut targets = Vec::new();
-        if let Ok(Some(found)) = self
-            .host
-            .find_change(&format!("declare/{}/{}", w.team, w.name))
-            .await
-            && found.state == State::Merged
-        {
-            targets.push(found.change);
+    /// What the status says of an agent whose trials told nothing.
+    fn nothing_words(&self, nothing: &Nothing, known: &Entry) -> String {
+        let mut words = format!(
+            "{NOT_SERVING}: its {} trial before it serves, {}; the next runs at {}",
+            nth(nothing.tries),
+            nothing.last.trim_end_matches('.'),
+            nothing.next
+        );
+        if let (Some(ops), Some((_, placed))) = (&known.told_nothing, &known.placed) {
+            words.push_str(&format!(
+                "; its trials have told nothing since its placement merged at {placed}, and {ops}"
+            ));
         }
-        targets.push(ChangeRef {
-            number: placed,
-            branch: String::new(),
-        });
-        targets
+        words
     }
 
-    /// Says once on the pull request that accepted `entry` why its trial
-    /// refused its image, and tells ops once.
+    /// The pull requests a refusal of `w` is said on, the first being where
+    /// it is said: the pull request that brought the agent's file to main,
+    /// as the host says of the commit of main's own history that last
+    /// changed it, and the change that placed it, `placed`; and whether the
+    /// first was found with certainty.
+    async fn refusal_targets(&self, w: &WorkloadRef, placed: u64) -> (Vec<ChangeRef>, bool) {
+        let placing = ChangeRef {
+            number: placed,
+            branch: String::new(),
+        };
+        let path = format!("workloads/{}/{}/workload.yaml", w.team, w.name);
+        let brought = async {
+            let repo = self.source.history().await.ok()?;
+            let head = self.host.head().await.ok()?;
+            let commit = tenir_githost::repo::run(
+                &repo,
+                &[
+                    "log",
+                    "-1",
+                    "--first-parent",
+                    "--format=%H",
+                    &head.0,
+                    "--",
+                    &path,
+                ],
+            )
+            .ok()?;
+            let commit = commit.trim();
+            if commit.is_empty() {
+                return None;
+            }
+            self.host
+                .brought(&Revision(commit.to_owned()))
+                .await
+                .ok()
+                .flatten()?
+                .change
+        }
+        .await;
+        match brought.filter(|n| *n != placed) {
+            Some(number) => (
+                vec![
+                    ChangeRef {
+                        number,
+                        branch: String::new(),
+                    },
+                    placing,
+                ],
+                true,
+            ),
+            None => (vec![placing], false),
+        }
+    }
+
+    /// Says once on the pull request that brought `entry`'s file why its
+    /// trial refused its image, and tells ops once.
+    #[allow(clippy::too_many_arguments)]
     async fn refuse_serving(
         &self,
         record: &Snapshot,
@@ -692,6 +926,8 @@ where
         number: u64,
         hash: &str,
         why: &str,
+        at: &Timestamp,
+        next: &Timestamp,
     ) -> Result<(), Error> {
         let w = &entry.workload;
         self.say_once(format!(
@@ -699,27 +935,29 @@ where
             crate::draft::hold_line(why)
         ));
         let why = crate::draft::held_reason(why);
-        let target = self
-            .refusal_targets(w, number)
-            .await
-            .into_iter()
-            .next()
-            .unwrap_or(ChangeRef {
-                number,
-                branch: String::new(),
-            });
+        let (targets, certain) = self.refusal_targets(w, number).await;
+        let target = targets.into_iter().next().unwrap_or(ChangeRef {
+            number,
+            branch: String::new(),
+        });
+        let found = if certain {
+            String::new()
+        } else {
+            format!("{NO_DECLARATION_FOUND}\n\n")
+        };
         self.host
             .comment(
                 &target,
                 &format!(
-                    "`{w}` is placed on {}, and does not serve its callers: Tenir tried it before it serves, at its accepted size, through the door's candidate route, and the trial refused the image:\n\n{why}\n\n{WHAT_NEXT}\n\n{}",
+                    "`{w}` is placed on {}, and does not serve its callers: Tenir tried it before it serves, at its accepted size, through the door's candidate route, and the trial refused the image:\n\n{why}\n\n{}\n\n{found}{}",
                     self.cluster,
-                    refused_mark(hash)
+                    what_next(next),
+                    refused_mark(hash, at)
                 ),
             )
             .await?;
         let line = format!(
-            "{w} is placed on {} and serves no caller: its trial before it serves refused its image: {}",
+            "{w} is placed on {} and serves no caller: its trial before it serves refused its image: {} It holds its share of the worker pool, and Tenir tries it again by itself at {next}, and at once when an accepted change of it is placed over its entry.",
             self.cluster,
             crate::draft::hold_line(&why)
         );
@@ -779,34 +1017,6 @@ fn nth(n: u32) -> String {
     }
 }
 
-/// `at` moved on by `by`.
-fn later(at: Timestamp, by: Duration) -> Timestamp {
-    let then = at
-        .as_jiff()
-        .checked_add(jiff::SignedDuration::from_secs(
-            i64::try_from(by.as_secs()).unwrap_or(i64::MAX),
-        ))
-        .unwrap_or(at.as_jiff());
-    Timestamp::parse(&then.to_string()).unwrap_or(at)
-}
-
-/// What the status says of an agent whose trials told nothing.
-fn nothing_words(nothing: &Nothing) -> String {
-    let mut words = format!(
-        "{NOT_SERVING}: its {} trial before it serves, {}; the next runs at {}",
-        nth(nothing.tries),
-        nothing.last.trim_end_matches('.'),
-        nothing.next_at
-    );
-    if let Some(ops) = &nothing.ops {
-        words.push_str(&format!(
-            "; its trials have told nothing since {}, and {ops}",
-            nothing.since_at
-        ));
-    }
-    words
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,5 +1027,26 @@ mod tests {
             .map(|n| pause(n, FIRST_PAUSE, PAUSE_CAP).as_secs() / 60)
             .collect();
         assert_eq!(minutes, [1, 2, 4, 8, 16, 30, 30, 30]);
+    }
+
+    /// The trials' times count from the merge of the change that placed the
+    /// entry, whatever a keeper remembers: 1, 3, 7, 15 and 31 minutes after
+    /// it, then every 30.
+    #[test]
+    fn the_trials_run_at_times_counted_from_the_placement() {
+        let placed = Timestamp::parse("2026-12-15T10:00:00Z").unwrap();
+        let at = |minutes: i64| seconds_at(placed.as_jiff().as_second() + minutes * 60);
+        for (now, tries, next) in [
+            (0, 1, 1),
+            (2, 2, 3),
+            (3, 3, 7),
+            (20, 5, 31),
+            (31, 6, 61),
+            (100, 8, 121),
+            (24 * 60, 52, 24 * 60 + 1),
+        ] {
+            let (n, when) = next_trial(&placed, &at(now), FIRST_PAUSE, PAUSE_CAP);
+            assert_eq!((n, when), (tries, at(next)), "at {now} minutes");
+        }
     }
 }

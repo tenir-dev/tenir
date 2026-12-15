@@ -293,6 +293,12 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// How long such trials tell nothing before ops are told, once
     /// ([`serving_trial::TOLD_AFTER`]).
     pub serving_told_after: std::time::Duration,
+    /// How long after a refusal before it serves an agent is tried again by
+    /// itself ([`serving_trial::TRIED_AGAIN_AFTER`]).
+    pub serving_tried_again_after: std::time::Duration,
+    /// How far ahead of the wall clock the trials before serving count:
+    /// moved by tests alone ([`Self::move_serving_clock`]).
+    serving_ahead: Mutex<std::time::Duration>,
     pub checker: C,
     pub inputs: Inputs,
     /// Brings AX's objects to the record after each merge, when set.
@@ -448,6 +454,8 @@ impl<H, S> Keeper<H, S> {
             serving_first_pause: serving_trial::FIRST_PAUSE,
             serving_pause_cap: serving_trial::PAUSE_CAP,
             serving_told_after: serving_trial::TOLD_AFTER,
+            serving_tried_again_after: serving_trial::TRIED_AGAIN_AFTER,
+            serving_ahead: Mutex::new(std::time::Duration::ZERO),
             checker: NoChecks,
             inputs: Inputs {
                 keeper_image: format!("ghcr.io/tenir-dev/tenir:{}", env!("CARGO_PKG_VERSION")),
@@ -515,6 +523,33 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
         *ahead += by;
     }
 
+    /// For tests only: moves the clock that times the trials before an
+    /// agent serves `by` ahead, so that a test passes a pause, the hour
+    /// before ops are told or the day before a refused agent is tried again
+    /// without waiting them. Nothing but the tests moves it.
+    #[doc(hidden)]
+    pub fn move_serving_clock(&self, by: std::time::Duration) {
+        let mut ahead = self
+            .serving_ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *ahead += by;
+    }
+
+    /// Now, as the trials before an agent serves count it.
+    fn serving_now(&self) -> Timestamp {
+        let ahead = *self
+            .serving_ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = now();
+        jiff::SignedDuration::try_from(ahead)
+            .ok()
+            .and_then(|ahead| at.as_jiff().checked_add(ahead).ok())
+            .and_then(|later| Timestamp::parse(&later.to_string()).ok())
+            .unwrap_or(at)
+    }
+
     /// Now, as the waits for the session drivers count it.
     fn drivers_now(&self) -> Timestamp {
         let ahead = *self
@@ -560,6 +595,8 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             serving_first_pause: self.serving_first_pause,
             serving_pause_cap: self.serving_pause_cap,
             serving_told_after: self.serving_told_after,
+            serving_tried_again_after: self.serving_tried_again_after,
+            serving_ahead: self.serving_ahead,
             checker,
             inputs,
             ax: self.ax,
@@ -2989,17 +3026,22 @@ where
                 }
                 return self.ways_out_beside(&record, &open[1..], status).await;
             }
-            if change.gate == Gate::Passed {
+            // A change that lets an agent's callers in merges only on main
+            // as it is: one that main moved past is closed, and opened
+            // again from main if the record still leads to it.
+            if self.let_in_behind(change).await? {
+                // Closed: this tick goes on as if it were not open.
+            } else if change.gate == Gate::Passed {
                 let revision = self.host.merge(&change.change).await?;
                 return Ok(Status::Merged {
                     change: change.change.number,
                     revision: revision.0,
                 });
-            }
-            if !self.host.behind(&change.head).await? {
+            } else if !self.host.behind(&change.head).await? {
                 return Ok(self.waiting(change.clone()).await);
+            } else {
+                self.catch_up(Some(change.clone()));
             }
-            self.catch_up(Some(change.clone()));
         }
         let platform = record
             .platforms
