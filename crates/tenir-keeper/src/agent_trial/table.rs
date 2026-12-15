@@ -305,6 +305,10 @@ pub enum Reading<'a> {
     Answered { answer: &'a Answer, start: Start },
 }
 
+/// What a refusal for a session that never came up says of what it cannot
+/// tell, and how to try again.
+pub const NEVER_CAME_UP_PULL: &str = "That time may include the image's pull on that worker, which Tenir cannot tell apart from its start; a push to this pull request, even with the image unchanged, runs the trial again, by when the image is on the worker.";
+
 /// Whose an answer that is not the agent's or the router's wait is, for
 /// words.
 fn whose(answer: &Answer) -> &'static str {
@@ -516,7 +520,7 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
                 ))
             } else {
                 Verdict::Refused(format!(
-                    "{NEVER_CAME_UP}: {} after the first request that reached the agent, Agent Substrate's router answered {}, its own words that the session's resume failed, not the agent's. {}, and got no 200 before it gave up: that is what an image that listens on another port, or takes longer than {PROBE_SECONDS} seconds to start, looks like.{}",
+                    "{NEVER_CAME_UP}: {} after the first request that reached the agent, Agent Substrate's router answered {}, its own words that the session's resume failed, not the agent's. {}, and got no 200 before it gave up: that is what an image that listens on another port, or takes longer than {PROBE_SECONDS} seconds to start, looks like.{} {NEVER_CAME_UP_PULL}",
                     seconds(start_ms),
                     said(answer),
                     probe_words(raw_ready),
@@ -607,6 +611,8 @@ mod tests {
                 vec![a(Resuming, 503, RESUMING, 0, 9_000), a(Agent, 500, "internal error", 9_000, 9_100)], one(), one(), Expect::Refused("answered 500 `internal error`")),
             ("the router's failed resume past the probe's time: never came up, refused (the real runs' notes-8080, 31.1 s)",
                 vec![a(Resuming, 503, RESUMING, 0, 9_010), a(Resuming, 503, RESUMING, 9_010, 18_020), a(ResumeFailed, 500, FAILED, 18_020, 31_100)], one(), one(), Expect::Refused(NEVER_CAME_UP)),
+            ("never came up says that its time may include the pull, and that a push runs the trial again",
+                vec![a(ResumeFailed, 500, FAILED, 0, 31_100)], one(), one(), Expect::Refused(NEVER_CAME_UP_PULL)),
             // A 200, with its start.
             ("the agent's 200 at once (the first real run's notes-twin)",
                 vec![a(Agent, 200, "ok", 0, 1_303)], one(), one(), Expect::Measured(1_303)),

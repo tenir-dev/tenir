@@ -81,8 +81,8 @@ use crate::draft::shown;
 
 mod table;
 pub use table::{
-    ASK_AGAIN_AFTER_SECONDS, CONNECTION_TERMINATION, Class, Next, Reading, Start, classify, judge,
-    measured_start, next, reaches, reading,
+    ASK_AGAIN_AFTER_SECONDS, CONNECTION_TERMINATION, Class, NEVER_CAME_UP_PULL, Next, Reading,
+    Start, classify, judge, measured_start, next, reaches, reading,
 };
 
 /// The start of the one line the trial's Job prints with what it saw.

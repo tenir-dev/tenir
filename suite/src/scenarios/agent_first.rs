@@ -3091,6 +3091,7 @@ fn judge_refusal(refusal: &str, agent: &str) -> anyhow::Result<()> {
     for said in [
         tenir_keeper::agent_trial::refusal_head(&workload),
         tenir_keeper::agent_trial::probe_words("/healthz"),
+        tenir_keeper::agent_trial::NEVER_CAME_UP_PULL.to_owned(),
         tenir_keeper::agent_trial::WHAT_NEXT.to_owned(),
     ] {
         ensure!(
