@@ -6539,18 +6539,23 @@ where
         // this step fails as a step that cannot go on, with the drivers'
         // check as its reason: a decision asks ops, and nothing rolls by
         // itself. An upgrade's pause that fails so is undone by its revert,
-        // which lifts the pause while ops decide. When every team's driver
-        // leads, the step's evidence says so, so that the change itself
-        // shows that the step after it opened with the drivers leading; a
-        // platform with no placed agent asks nothing and says nothing.
+        // which lifts the pause while ops decide. When the checker read
+        // that every team's driver leads, the step's evidence says so, so
+        // that the change itself shows that the step after it opened with
+        // the drivers leading; a platform with no placed agent asks nothing
+        // and says nothing.
         let drivers = if !failed
             && let Some(following) = steps.get(index + 1)
             && opens_a_roll(&steps, index + 1)
         {
             match self.drivers_seen(platform).await {
                 Some(down) => Some((following, down)),
+                // Said only from a read: a checker that does not ask says
+                // nobody is down without knowing it.
                 None => {
-                    if let Some(led) = drivers_led(platform, &following.id, &component.name) {
+                    if self.checker.reads_drivers()
+                        && let Some(led) = drivers_led(platform, &following.id, &component.name)
+                    {
                         checks.push(led);
                     }
                     None

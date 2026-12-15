@@ -132,6 +132,10 @@ impl Checks {
 }
 
 impl Checker for Checks {
+    fn reads_drivers(&self) -> bool {
+        true
+    }
+
     async fn drivers_down(&self, teams: &[Name]) -> Vec<tenir_keeper::execute::DriverDown> {
         *self.drivers_asked.lock().unwrap() += 1;
         let down = self.down.lock().unwrap();
@@ -4025,6 +4029,54 @@ async fn an_agent_substrate_upgrade_says_the_drivers_led_as_its_pause_and_its_ro
             )
         );
     }
+}
+
+/// [`Checks`] for the steps, with the trait's own answer about the drivers,
+/// which asks nothing.
+struct Unasked(Checks);
+
+impl Checker for Unasked {
+    async fn check(
+        &self,
+        cluster: &Name,
+        c: &Component,
+        pack: &Pack,
+        step: &Step,
+    ) -> Vec<CheckRecord> {
+        self.0.check(cluster, c, pack, step).await
+    }
+}
+
+/// A checker that does not read the drivers lets the upgrade go, as before,
+/// but the keeper writes no passed drivers' check from it: it would say a
+/// driver leads from no read at all.
+#[tokio::test]
+async fn an_agent_substrate_upgrade_says_nothing_of_drivers_it_did_not_read() {
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper_with(
+        &dir,
+        &built_before(&["agent-substrate", "tenir-workers"]),
+        Some(Running::default()),
+        Unasked(Checks::default()),
+        Applies::default(),
+    );
+    let mut opened = Vec::new();
+    for _ in 0..40 {
+        if let Status::Opened { title, .. } = keeper.tick().await {
+            let backup = title.ends_with("the backup step");
+            opened.push(title);
+            if backup {
+                break;
+            }
+        }
+    }
+    assert!(
+        opened
+            .last()
+            .is_some_and(|t| t.ends_with("the backup step")),
+        "{opened:#?}"
+    );
+    assert!(drivers_checks(&head(&keeper).await).is_empty());
 }
 
 /// On a platform with no placed agent, Agent Substrate's upgrade asks
