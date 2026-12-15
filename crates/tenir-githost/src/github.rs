@@ -489,31 +489,33 @@ impl GitHost for GitHub {
         Ok(open)
     }
 
+    /// Read through GraphQL, since GitHub's REST comment names no editor:
+    /// each page of a hundred comments is one request that gives their
+    /// bodies with who wrote them and who last edited them, read together.
     async fn comments(&self, change: &ChangeRef) -> Result<Vec<Comment>, Error> {
+        let client = self.client().await?;
+        let number = i64::try_from(change.number)
+            .map_err(|_| Error::Host(format!("pull request #{} cannot be read", change.number)))?;
         let mut bodies = Vec::new();
-        for page in 1.. {
-            let comments = self
-                .get(format!(
-                    "{}/issues/{}/comments?per_page=100&page={page}",
-                    self.base(),
-                    change.number
-                ))
-                .await?;
-            let found: Vec<Comment> = comments
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|c| {
-                    Some(Comment {
-                        author: c["user"]["login"].as_str().unwrap_or_default().to_owned(),
-                        body: c["body"].as_str()?.to_owned(),
-                    })
-                })
-                .collect();
-            let full = found.len() == 100;
-            bodies.extend(found);
-            if !full {
-                break;
+        let mut after: Option<String> = None;
+        loop {
+            let data: Value = client
+                .graphql(&json!({
+                    "query": COMMENTS,
+                    "variables": {
+                        "owner": self.config.owner,
+                        "repo": self.config.repo,
+                        "number": number,
+                        "after": after,
+                    },
+                }))
+                .await
+                .map_err(host)?;
+            let page = comments_page(&data, change.number)?;
+            bodies.extend(page.comments);
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
             }
         }
         Ok(bodies)
@@ -779,6 +781,77 @@ fn signed(mut body: Value, signature: Option<&Value>) -> Value {
         body["committer"] = signature.clone();
     }
     body
+}
+
+/// The GraphQL query for a page of a pull request's comments, oldest
+/// first, with who wrote each and who last edited it.
+const COMMENTS: &str = "query($owner: String!, $repo: String!, $number: Int!, $after: String) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) { comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { body lastEditedAt author { __typename login } editor { __typename login } } } } } }";
+
+/// A page of comments, and the cursor of the next page when there is one.
+struct CommentsPage {
+    comments: Vec<Comment>,
+    next: Option<String>,
+}
+
+/// The comments of a page of GitHub's answer to [`COMMENTS`], its `data`.
+/// An answer that names an error fails in octocrab, and one that lacks the
+/// page fails here: a mark read from part of the comments may be the wrong
+/// one.
+fn comments_page(data: &Value, number: u64) -> Result<CommentsPage, Error> {
+    let connection = &data["repository"]["pullRequest"]["comments"];
+    let nodes = connection["nodes"].as_array().ok_or_else(|| {
+        Error::Host(format!(
+            "GitHub gave no comments for pull request #{number}"
+        ))
+    })?;
+    let comments = nodes
+        .iter()
+        .filter_map(|c| {
+            Some(Comment {
+                author: written_by(c),
+                body: c["body"].as_str()?.to_owned(),
+            })
+        })
+        .collect();
+    let next = if connection["pageInfo"]["hasNextPage"].as_bool() == Some(true) {
+        let cursor = connection["pageInfo"]["endCursor"].as_str().ok_or_else(|| {
+            Error::Host(format!(
+                "GitHub named no next page of the comments of pull request #{number}"
+            ))
+        })?;
+        Some(cursor.to_owned())
+    } else {
+        None
+    };
+    Ok(CommentsPage { comments, next })
+}
+
+/// Who wrote a comment's body as it stands, by GitHub's GraphQL comment:
+/// its author while it was never edited, else its last editor, who may be
+/// its author. A comment edited by an account GitHub no longer names has
+/// nobody, and neither has one whose author is gone.
+fn written_by(comment: &Value) -> String {
+    let edited = !comment["lastEditedAt"].is_null() || !comment["editor"].is_null();
+    let actor = if edited {
+        &comment["editor"]
+    } else {
+        &comment["author"]
+    };
+    rest_login(actor).unwrap_or_default()
+}
+
+/// An actor's login as GitHub's REST API spells it, which is how Tenir
+/// knows its bot: GraphQL names an app's bot without the `[bot]` that REST
+/// adds.
+fn rest_login(actor: &Value) -> Option<String> {
+    let login = actor["login"].as_str().filter(|l| !l.is_empty())?;
+    Some(
+        if actor["__typename"].as_str() == Some("Bot") && !login.ends_with("[bot]") {
+            format!("{login}[bot]")
+        } else {
+            login.to_owned()
+        },
+    )
 }
 
 /// The GraphQL call that merges a pull request with the merge commit
