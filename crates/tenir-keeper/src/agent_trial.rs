@@ -573,7 +573,7 @@ pub fn card_line(trial: &crate::draft::Trialled, team: &Name, ready: &str) -> St
         ),
         Outcome::Passed { start_ms } => {
             let mut out = format!(
-                "tried once, as one session of a draft version through the door's candidate route, {at} (you declared {} CPU and {}): cold start {}, one sample (measured: the first request, sent to answered) · {ready} answered 200 on port 80 with PORT=80 set (measured)",
+                "tried once, as one session of a draft version through the door's candidate route, {at} (you declared {} CPU and {}): cold start {}, one sample (measured: from the first request that reached the agent, sent, to the agent's answer) · {ready} answered 200 on port 80 with PORT=80 set (measured)",
                 declared.cpu,
                 declared.memory,
                 seconds(*start_ms)

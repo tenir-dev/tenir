@@ -22,7 +22,7 @@
 //! 2. `DELETE <candidate route>/_tenir/session` with the same session, so
 //!    that the trial leaves no session behind;
 //! 3. one line on its output, [`tenir_keeper::agent_trial::line`], with
-//!    every answer's status, its time from the first request and the start
+//!    every answer's class and status, its time from the first request and the start
 //!    of its body. The keeper judges it.
 //!
 //! It follows no redirect and uses no proxy, and the token goes to the door
