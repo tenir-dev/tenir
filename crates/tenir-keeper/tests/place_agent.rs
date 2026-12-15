@@ -4676,7 +4676,10 @@ async fn a_trial_s_mark_that_another_account_edited_is_not_carried() {
         "{said:#?}"
     );
     assert!(
-        !said.iter().skip(at + 1).any(|b| b.contains("is not run again")),
+        !said
+            .iter()
+            .skip(at + 1)
+            .any(|b| b.contains("is not run again")),
         "nothing carried: {said:#?}"
     );
 }

@@ -235,7 +235,8 @@ async fn pushes_to_a_change_lists_open_changes_and_takes_comments() {
     // Anyone may edit any comment, and the body is then theirs.
     host.edit_comment_as(&system, 0, "mallory", "<!-- tenir:declaration drafted -->")
         .unwrap();
-    host.edit_comment_as(&system, 1, "alice", "Why not?").unwrap();
+    host.edit_comment_as(&system, 1, "alice", "Why not?")
+        .unwrap();
     let comments = host.comments(&system).await.unwrap();
     let said: Vec<(&str, &str)> = comments
         .iter()
