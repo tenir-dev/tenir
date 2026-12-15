@@ -1,0 +1,7 @@
+# No actor is left on release-helper's earlier version: Tenir drops it from the entry, and nothing else, so the session driver deletes its template. Tenir's own, of no class.
+base: agents-new-version-served
+author: tenir[bot]
+passes: true
+expect:
+  - { change: agent growth/release-helper drops its version v4be1a3c5 on lab, outcome: allowed, why: Tenir's own notes in platform.yaml }
+  - { change: generated platform/lab/apps/growth/release-helper.yaml changed, outcome: allowed }

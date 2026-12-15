@@ -1,0 +1,8 @@
+# A person makes the next version the one new sessions get: only Tenir does, once its trial passed.
+base: agents-new-version-beside
+head: agent-new-version-served
+author: alice
+passes: false
+expect:
+  - { change: agent growth/release-helper gives new sessions its version v9f8e7d6c on lab, outcome: refused, why: Tenir writes platform.yaml }
+  - { change: generated platform/lab/apps/growth/release-helper.yaml changed, outcome: refused }

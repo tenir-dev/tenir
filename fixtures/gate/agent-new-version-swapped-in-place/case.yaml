@@ -1,0 +1,8 @@
+# Tenir would place the new image over the version that serves, in place: refused, since the sessions run on that version; a new version is placed beside it.
+base: agents-new-version
+author: tenir[bot]
+passes: false
+errors: ["which is a new version: a new version is placed beside the one that serves"]
+expect:
+  - { change: "workload growth/release-helper replaced on lab: image", outcome: allowed, class: workload-same-version }
+  - { change: generated platform/lab/apps/growth/release-helper.yaml changed, outcome: allowed }
