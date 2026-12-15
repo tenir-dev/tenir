@@ -33,8 +33,13 @@ permissions:
   # The candidate's artifacts, from its run of the release workflow.
   actions: read
 
+# One run at a time for each branch, and one for a release's acceptance. A
+# run shares nothing with another: each has its own runner and makes its own
+# kind cluster. So the runs of two branches go side by side. A second run of
+# one branch waits for the first, and a third takes the second's place in
+# the wait. A candidate's acceptance keeps the one group it had.
 concurrency:
-  group: suite
+  group: ${{ inputs.candidate != '' && 'suite' || format('suite-{0}', github.ref) }}
   cancel-in-progress: false
 
 env:
