@@ -239,7 +239,7 @@ pub fn measured_start(seen: &Seen) -> Option<u64> {
     let at = seen
         .answers
         .iter()
-        .position(|a| !goes_on(a.status, &a.said, a.door.as_deref()))?;
+        .position(|a| !goes_on(a.status, &a.said, a.door.as_deref(), after(seen, a)))?;
     let reached = reached_ms(seen).unwrap_or(seen.answers[at].sent_ms);
     Some(seen.answers[at].after_ms.saturating_sub(reached))
 }
@@ -251,24 +251,30 @@ fn reached_ms(seen: &Seen) -> Option<u64> {
     seen.reached_ms.or_else(|| {
         seen.answers
             .iter()
-            .find(|a| whose(a.status, &a.said, a.door.as_deref()).is_none())
+            .find(|a| whose(a.status, &a.said, a.door.as_deref(), false).is_none())
             .map(|a| a.sent_ms)
     })
+}
+
+/// Whether the request of `answer` was sent after one had got past the
+/// door and the driver.
+fn after(seen: &Seen, answer: &Answer) -> bool {
+    reached_ms(seen).is_some_and(|reached| reached < answer.sent_ms)
 }
 
 /// The first answer of the door's or the driver's own, among the first
 /// `upto`, to a request sent after the one that reached Agent Substrate at
 /// `reached`: one that falls inside the start.
 fn theirs_after(seen: &Seen, reached: u64, upto: usize) -> Option<&Answer> {
-    seen.answers[..upto]
-        .iter()
-        .find(|a| a.sent_ms > reached && whose(a.status, &a.said, a.door.as_deref()).is_some())
+    seen.answers[..upto].iter().find(|a| {
+        a.sent_ms > reached && whose(a.status, &a.said, a.door.as_deref(), true).is_some()
+    })
 }
 
 /// What a trial whose start an answer of the door's or the driver's fell
 /// inside says: its measurement tells nothing.
 fn inside_the_start(reached: u64, theirs: &Answer) -> Verdict {
-    let who = match whose(theirs.status, &theirs.said, theirs.door.as_deref()) {
+    let who = match whose(theirs.status, &theirs.said, theirs.door.as_deref(), true) {
         Some(NotTheAgent::Driver) => "the team's session driver's own",
         _ => "the door's own",
     };
@@ -287,17 +293,22 @@ fn inside_the_start(reached: u64, theirs: &Answer) -> Verdict {
 /// the router says the session still resumes or no worker has room, and
 /// on every answer of the door's or the session driver's own: none of them
 /// says anything of the image.
-pub fn goes_on(status: u16, said: &str, door: Option<&str>) -> bool {
+pub fn goes_on(status: u16, said: &str, door: Option<&str>, past: bool) -> bool {
     (door.is_none()
         && ((status == 503 && (resuming(said) || no_room(said))) || door_timeout(status, said)))
-        || whose(status, said, door).is_some()
+        || whose(status, said, door, past).is_some()
 }
 
 /// How long the Job waits before it asks again after this answer: at once
 /// after the router's, which waited itself, and [`ASK_AGAIN_AFTER_SECONDS`]
 /// after the door's or the driver's own.
-pub fn ask_again_after(status: u16, said: &str, door: Option<&str>) -> std::time::Duration {
-    if whose(status, said, door).is_some() {
+pub fn ask_again_after(
+    status: u16,
+    said: &str,
+    door: Option<&str>,
+    past: bool,
+) -> std::time::Duration {
+    if whose(status, said, door, past).is_some() {
         std::time::Duration::from_secs(ASK_AGAIN_AFTER_SECONDS)
     } else {
         std::time::Duration::ZERO
@@ -323,7 +334,11 @@ pub enum NotTheAgent {
 /// for a route it does not hold, Envoy's own when the door reaches no
 /// router, and every refusal and "try later" of the driver, by its words.
 /// A session the driver says crashed is the image's, and is not among them.
-pub fn whose(status: u16, said: &str, door: Option<&str>) -> Option<NotTheAgent> {
+/// `past` says whether an earlier request got past the door and the
+/// driver: after one did, a connection the router says was terminated
+/// before any answer ([`CONNECTION_TERMINATION`]) is the image's process
+/// answering nothing, not the door reaching no router.
+pub fn whose(status: u16, said: &str, door: Option<&str>, past: bool) -> Option<NotTheAgent> {
     use tenir_packs::render::door as d;
     if door.is_some() {
         return Some(NotTheAgent::Door);
@@ -335,7 +350,9 @@ pub fn whose(status: u16, said: &str, door: Option<&str>) -> Option<NotTheAgent>
         d::DRIVER_CALL_BODY,
     ];
     if own.iter().any(|b| text == b.trim())
-        || (status == 503 && ENVOY_NO_ROUTER.iter().any(|w| text.starts_with(w)))
+        || (status == 503
+            && ENVOY_NO_ROUTER.iter().any(|w| text.starts_with(w))
+            && !(past && text == CONNECTION_TERMINATION))
     {
         return Some(NotTheAgent::Door);
     }
@@ -351,6 +368,20 @@ const ENVOY_NO_ROUTER: [&str; 2] = [
     "no healthy upstream",
     "upstream connect error or disconnect/reset before headers",
 ];
+
+/// Envoy's words, with 503, for a connection reset before any answer's
+/// headers: Agent Substrate's router answers so for a request whose
+/// actor's process exited after its wakeup probe, or closed the connection
+/// without answering (`tenir_sessions`' door, whose test holds the two
+/// equal, saw it on a real Agent Substrate). The door, an Envoy too, can
+/// say the same when it reaches no router, so it is the image's only once
+/// a request has got past the door ([`whose`]).
+pub const CONNECTION_TERMINATION: &str = "upstream connect error or disconnect/reset before headers. reset reason: connection termination";
+
+/// The first words of a refusal of an agent whose session came up and
+/// whose process then answered nothing.
+pub const CAME_UP_THEN_NOTHING: &str =
+    "The agent's session came up, then its process answered nothing";
 
 /// The session driver's own words in its answers through the door: each
 /// refusal and each "try later" of `tenir_sessions`, its `Refusal`,
@@ -556,14 +587,14 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
     let started = seen
         .answers
         .iter()
-        .position(|a| !goes_on(a.status, &a.said, a.door.as_deref()));
+        .position(|a| !goes_on(a.status, &a.said, a.door.as_deref(), after(seen, a)));
     let reached = reached_ms(seen);
     let Some(at) = started else {
         let last = seen.answers.last().unwrap_or(first);
         // No request got past the door and the driver: the trial did not
         // reach the agent.
         if reached.is_none()
-            && let Some(who) = whose(last.status, &last.said, last.door.as_deref())
+            && let Some(who) = whose(last.status, &last.said, last.door.as_deref(), false)
         {
             let who = match who {
                 NotTheAgent::Door => "the door's own",
@@ -591,7 +622,8 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
             .answers
             .iter()
             .filter(|a| {
-                a.sent_ms >= reached && whose(a.status, &a.said, a.door.as_deref()).is_none()
+                a.sent_ms >= reached
+                    && whose(a.status, &a.said, a.door.as_deref(), after(seen, a)).is_none()
             })
             .collect();
         let last = since.last().copied().unwrap_or(last);
@@ -653,6 +685,27 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
             said(answer),
             probe_words(raw_ready),
             exposed_words(exposed)
+        ));
+    }
+    // The router's words for a connection terminated before any answer,
+    // after a request got past the door: the session came up, its wakeup
+    // probe answered, and then its process answered nothing.
+    if answer.status == 503 && answer.said.trim() == CONNECTION_TERMINATION {
+        if smaller {
+            return Verdict::Failed(format!(
+                "{CAME_UP_THEN_NOTHING}, at the draft allocation of {} CPU and {}, less than the {} CPU and {} you declared: {} after the first request that reached Agent Substrate, its router answered {}, its words for a connection closed before any answer. An agent that needs more than that may exit there, so the trial tells nothing of the image at your size.",
+                ran.cpu,
+                ran.memory,
+                declared.cpu,
+                declared.memory,
+                seconds(start),
+                said(answer)
+            ));
+        }
+        return Verdict::Refused(format!(
+            "{CAME_UP_THEN_NOTHING}: {} after the first request that reached Agent Substrate, its router answered {}, its words for a connection closed before any answer. Agent Substrate had found the agent's ready path answering, so the session came up; then, asked {ready}, its process exited or closed the connection without answering.",
+            seconds(start),
+            said(answer)
         ));
     }
     // The router's own answer that the resume failed: the session never
@@ -1441,10 +1494,13 @@ mod tests {
     /// on, and a trial that never gets past them did not try the image.
     #[test]
     fn the_door_s_no_such_agent_is_waited_on_and_never_refuses_the_image() {
-        assert_eq!(whose(404, "no such agent\n", None), Some(NotTheAgent::Door));
-        assert!(goes_on(404, "no such agent\n", None));
         assert_eq!(
-            ask_again_after(404, "no such agent\n", None),
+            whose(404, "no such agent\n", None, false),
+            Some(NotTheAgent::Door)
+        );
+        assert!(goes_on(404, "no such agent\n", None, false));
+        assert_eq!(
+            ask_again_after(404, "no such agent\n", None, false),
             std::time::Duration::from_secs(ASK_AGAIN_AFTER_SECONDS)
         );
         // As the run saw it: one answer, and the session's end refused too.
@@ -1494,12 +1550,12 @@ mod tests {
         // Envoy's own answers when the door reaches no router are the
         // door's too; an agent's own 404 and 500 are the agent's.
         assert_eq!(
-            whose(503, "no healthy upstream", None),
+            whose(503, "no healthy upstream", None, false),
             Some(NotTheAgent::Door)
         );
-        assert_eq!(whose(404, "not found", None), None);
-        assert_eq!(whose(500, "internal error", None), None);
-        assert_eq!(whose(200, "growth's session driver", None), None);
+        assert_eq!(whose(404, "not found", None, false), None);
+        assert_eq!(whose(500, "internal error", None, false), None);
+        assert_eq!(whose(200, "growth's session driver", None, false), None);
     }
 
     /// A card carries what its trial found, and when it ran, in a mark that
@@ -1655,18 +1711,85 @@ mod tests {
         }
     }
 
+    /// The router's 503 for a connection closed before any answer begins
+    /// with the door's own words when it reaches no router. Before a
+    /// request got past the door it is the door's, and waited on; after one
+    /// did, it is the image's process answering nothing, and refused.
+    #[test]
+    fn a_connection_closed_after_a_request_reached_the_agent_is_the_image_s() {
+        assert_eq!(
+            whose(503, CONNECTION_TERMINATION, None, false),
+            Some(NotTheAgent::Door)
+        );
+        assert_eq!(whose(503, CONNECTION_TERMINATION, None, true), None);
+        assert!(!goes_on(503, CONNECTION_TERMINATION, None, true));
+        // Another reset reason is still the door's: it reached no router.
+        let failure = "upstream connect error or disconnect/reset before headers. reset reason: connection failure";
+        assert_eq!(whose(503, failure, None, true), Some(NotTheAgent::Door));
+        let seen = Seen {
+            answers: vec![
+                answer(
+                    503,
+                    9_010,
+                    "actor growth/notes--p1 is still resuming, retry",
+                ),
+                Answer {
+                    sent_ms: 9_010,
+                    ..answer(503, 9_060, CONNECTION_TERMINATION)
+                },
+            ],
+            ended: Some(204),
+            reached_ms: Some(0),
+            error: None,
+            cut: false,
+        };
+        let verdict = judge(&seen, "/healthz", &at("1"), &at("1"), &[]);
+        let Verdict::Refused(why) = verdict else {
+            panic!("{verdict:?}")
+        };
+        assert!(why.starts_with(CAME_UP_THEN_NOTHING), "{why}");
+        assert!(
+            why.contains("9.0 s after the first request that reached"),
+            "{why}"
+        );
+        assert!(
+            why.contains("its process exited or closed the connection without answering"),
+            "{why}"
+        );
+        // At less than the declared size, it tells nothing of the image.
+        let small = Size {
+            cpu: cpu("1"),
+            memory: cpu("1Gi"),
+        };
+        assert!(matches!(
+            judge(&seen, "/healthz", &small, &at("1"), &[]),
+            Verdict::Failed(_)
+        ));
+        // As the first answer, before any request got past the door, it is
+        // the door's: the trial did not reach the agent.
+        let first = Seen {
+            answers: vec![answer(503, 3, CONNECTION_TERMINATION)],
+            reached_ms: None,
+            ..seen
+        };
+        assert!(matches!(
+            judge(&first, "/healthz", &at("1"), &at("1"), &[]),
+            Verdict::NotReached(_)
+        ));
+    }
+
     /// The door's route gives up on the router after the agent's own
     /// `answerWithin`, which may be shorter than the router's 9 seconds, and
     /// Envoy answers 504 while the session still resumes: the Job asks
     /// again, and the start runs on from the first request.
     #[test]
     fn the_door_s_timeout_during_a_start_is_waited_through() {
-        assert!(goes_on(504, "upstream request timeout", None));
+        assert!(goes_on(504, "upstream request timeout", None, false));
         assert_eq!(
-            ask_again_after(504, "upstream request timeout", None),
+            ask_again_after(504, "upstream request timeout", None, false),
             std::time::Duration::ZERO
         );
-        assert_eq!(whose(504, "upstream request timeout", None), None);
+        assert_eq!(whose(504, "upstream request timeout", None, false), None);
         let seen = Seen {
             answers: vec![
                 answer(504, 5_010, "upstream request timeout"),
@@ -1685,7 +1808,12 @@ mod tests {
             Verdict::Holds { start_ms: 7_200 }
         );
         // An agent's own 504 is its answer.
-        assert!(!goes_on(504, "gateway timeout from my backend", None));
+        assert!(!goes_on(
+            504,
+            "gateway timeout from my backend",
+            None,
+            false
+        ));
     }
 
     /// A trial runs at the draft allocation: a start measured there is

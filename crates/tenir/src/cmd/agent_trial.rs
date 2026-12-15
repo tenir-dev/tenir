@@ -204,13 +204,16 @@ where
         let after_ms = ms(Instant::now());
         match asked {
             Asked::Answer { status, said, door } => {
-                let theirs = whose(status, &said, door.as_deref()).is_some();
+                // Whether a request got past the door and the driver
+                // before this one.
+                let past = reached.is_some();
+                let theirs = whose(status, &said, door.as_deref(), past).is_some();
                 if !theirs && reached.is_none() {
                     reached = Some(sent);
                     asking.reached_ms = Some(ms(sent));
                 }
-                let more = goes_on(status, &said, door.as_deref());
-                let pause = ask_again_after(status, &said, door.as_deref());
+                let more = goes_on(status, &said, door.as_deref(), past);
+                let pause = ask_again_after(status, &said, door.as_deref(), past);
                 asking.answers.push(Answer {
                     status,
                     after_ms,
@@ -543,11 +546,11 @@ mod tests {
         }
         for (status, said) in &answers {
             assert_eq!(
-                whose(*status, said, None),
+                whose(*status, said, None, false),
                 Some(NotTheAgent::Driver),
                 "{status} {said}"
             );
-            assert!(goes_on(*status, said, None), "{status} {said}");
+            assert!(goes_on(*status, said, None, false), "{status} {said}");
         }
         // A session that crashed, the first time or again after a restore,
         // is the image's.
@@ -557,8 +560,8 @@ mod tests {
             Sentence::RestoredLater,
         ] {
             let said = crashed.sentence("growth", "");
-            assert_eq!(whose(503, &said, None), None, "{said}");
-            assert!(!goes_on(503, &said, None), "{said}");
+            assert_eq!(whose(503, &said, None, false), None, "{said}");
+            assert!(!goes_on(503, &said, None, false), "{said}");
         }
     }
 
@@ -741,6 +744,39 @@ mod tests {
         .await;
         assert_eq!(asking.reached_ms, Some(3_005));
         assert_eq!(asking.answers.len(), 1);
+    }
+
+    /// The router's words for a connection terminated are the session
+    /// driver's own constant, and the Job reads them by what it knows: the
+    /// door's before a request got past it, waited on; the image's after,
+    /// which ends the asking.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_terminated_after_the_door_ends_the_asking() {
+        use tenir_keeper::agent_trial::{
+            CAME_UP_THEN_NOTHING, CONNECTION_TERMINATION, Verdict, judge,
+        };
+        assert_eq!(
+            CONNECTION_TERMINATION,
+            tenir_sessions::door::envoy::CONNECTION_TERMINATION
+        );
+        let asking = super::ask_until(
+            std::time::Duration::from_secs(45),
+            stand_in(vec![
+                (5, says(503, CONNECTION_TERMINATION)),
+                (9_000, says(503, RESUMING)),
+                (40, says(503, CONNECTION_TERMINATION)),
+                (5, says(200, "ok")),
+            ]),
+        )
+        .await;
+        let statuses: Vec<u16> = asking.answers.iter().map(|a| a.status).collect();
+        assert_eq!(statuses, [503, 503, 503]);
+        assert_eq!(asking.reached_ms, Some(3_005));
+        let verdict = judge(&seen_of(asking), "/healthz", &size("1"), &size("1"), &[]);
+        let Verdict::Refused(why) = verdict else {
+            panic!("{verdict:?}")
+        };
+        assert!(why.starts_with(CAME_UP_THEN_NOTHING), "{why}");
     }
 
     /// The agent's own answer ends the asking at once, whatever it is.
