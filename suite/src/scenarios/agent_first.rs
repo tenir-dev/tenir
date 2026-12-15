@@ -1405,8 +1405,9 @@ fn being_tried(status: &tenir_keeper::Status, agent: &tenir_record::values::Work
     matches!(status, tenir_keeper::Status::Materialising { workload, why }
     if *workload == agent.to_string()
         && why.starts_with(&format!(
-            "{}: it is tried before it serves",
-            tenir_keeper::serving_trial::NOT_SERVING
+            "{}: {}",
+            tenir_keeper::serving_trial::NOT_SERVING,
+            tenir_keeper::serving_trial::BEING_TRIED
         )))
 }
 

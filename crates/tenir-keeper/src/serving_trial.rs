@@ -90,7 +90,12 @@ pub const NOT_SERVING: &str = "it is placed, and serves no caller yet";
 
 /// What the keeper says of an agent tried before it serves while the door
 /// does not serve it yet, or its driver has not had time to read its file.
-pub const TRIED_ONCE_SERVED: &str = "it is tried before it serves once the door serves it and its team's session driver has had time to read its file";
+pub const TRIED_ONCE_SERVED: &str = "it waits for the door to serve it and its team's session driver to have had time to read its file, and its trial before it serves runs then";
+
+/// The first words of the status of an agent whose trial before it serves
+/// runs, after [`NOT_SERVING`]: what a reader such as the suite waits for,
+/// and no other status says.
+pub const BEING_TRIED: &str = "it is tried before it serves, at its accepted size";
 
 /// The first words of the status of an agent whose trial refused its image.
 pub const REFUSED: &str =
@@ -727,7 +732,7 @@ where
         };
         let running = |known: &Entry| {
             format!(
-                "{NOT_SERVING}: it is tried before it serves, at its accepted size of {} CPU and {}, through the door's candidate route{}",
+                "{NOT_SERVING}: {BEING_TRIED} of {} CPU and {}, through the door's candidate route{}",
                 size.cpu,
                 size.memory,
                 known

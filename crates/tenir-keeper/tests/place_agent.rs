@@ -6050,3 +6050,80 @@ async fn a_let_in_that_main_moved_past_is_closed_and_opened_again_from_main() {
     assert_eq!(merged.state, tenir_githost::State::Merged);
 }
 
+/// The twin of the test before, for an entry placed again over a refused
+/// one: from the merge of that placement to the change that lets its
+/// callers in, no tick reads as idle, the trial starts on the first tick
+/// after the door serves the new file, and no status before it says that
+/// the agent is being tried.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_tick_reads_as_idle_between_an_entry_placed_again_over_a_refused_one_and_its_let_in() {
+    use tenir_keeper::serving_trial::{BEING_TRIED, NOT_SERVING};
+    let record = notes_to_place();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    notes_tried(&keeper, &door, &tries).await;
+    *tries.seen.lock().unwrap() = Some(answered(404, "not found"));
+    tick_until(&keeper, &door, 10, |k| {
+        said_of_notes(k).starts_with(tenir_keeper::serving_trial::REFUSED)
+    })
+    .await;
+    // The owner's new image, placed again over the refused entry.
+    let path = "workloads/growth/notes/workload.yaml";
+    let text = String::from_utf8(main_now(&keeper).files[path].clone()).unwrap();
+    let new = text.replace("sha256:7a1c3e5f", "sha256:8b1c3e5f");
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    owner_changes(
+        &keeper.host,
+        Files::from([(path.to_owned(), Some(new.into_bytes()))]),
+    )
+    .await;
+    tick_until(&keeper, &door, 20, |k| {
+        notes_entry(k).is_some_and(|e| e.image.as_str().contains("sha256:8b1c3e5f"))
+    })
+    .await;
+    assert_eq!(starts(&tries), 1);
+    // The door lags a tick, then serves the new file.
+    let mut seen = keeper_ticks(&keeper, &door, 1, false).await;
+    let mut started_after = None;
+    for n in 1..=20 {
+        seen.extend(keeper_ticks(&keeper, &door, 1, true).await);
+        if started_after.is_none() && starts(&tries) == 2 {
+            started_after = Some(n);
+        }
+        if notes_entry(&keeper).is_some_and(|e| !e.trying) {
+            break;
+        }
+    }
+    assert!(
+        notes_entry(&keeper).is_some_and(|e| !e.trying),
+        "the callers were not let in: {seen:#?}"
+    );
+    // Seen served on the first serving tick, tried on the second.
+    assert!(
+        started_after.is_some_and(|n| n <= 2),
+        "{started_after:?}: {seen:#?}"
+    );
+    let let_in = seen
+        .iter()
+        .position(
+            |s| matches!(s, Status::Opened { title, .. } if title.starts_with("Let the callers")),
+        )
+        .expect("the change that lets the callers in was opened");
+    assert!(
+        !seen[..let_in]
+            .iter()
+            .any(|s| matches!(s, Status::Idle { .. })),
+        "a tick read as idle before the callers were let in: {seen:#?}"
+    );
+    let before_the_trial = &seen[..started_after.unwrap()];
+    assert!(
+        !before_the_trial
+            .iter()
+            .any(|s| matches!(s, Status::Materialising { why, .. }
+            if why.starts_with(&format!("{NOT_SERVING}: {BEING_TRIED}"))
+                || why.contains("it is tried before it serves"))),
+        "a status said the agent was being tried before its trial started: {seen:#?}"
+    );
+}
