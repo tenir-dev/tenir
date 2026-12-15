@@ -180,7 +180,14 @@ pub fn classify(changes: &[Change], packs: &dyn PackIndex) -> Vec<Classified> {
                     None,
                     None,
                 ),
-                Change::PlatformAdded { cluster } | Change::ComponentNoted { cluster, .. } => (
+                // An agent tried before it serves lets its callers in: no
+                // class of the charter's authority table, since nothing is
+                // placed that was not placed with the charter's approval;
+                // the entry loses its mark alone, which the placement rules
+                // hold it to.
+                Change::PlatformAdded { cluster }
+                | Change::ComponentNoted { cluster, .. }
+                | Change::AgentServes { cluster, .. } => (
                     Subject::PlatformNote {
                         cluster: cluster.clone(),
                     },

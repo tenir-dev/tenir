@@ -996,7 +996,7 @@ fn a_team_with_an_agent_may_reach_agent_substrate_s_api_and_a_task_team_may_not(
 }
 
 /// A trial's entry renders as a placed agent does, its file, its routes and
-/// its team's driver, except that its one caller is the team's scenario
+/// its team's driver, except that its one caller is the team's trial
 /// account, which the session driver refuses on the serving route: nothing
 /// reaches the draft version but the door's candidate route. Its draft version's template is the one the accepted agent's
 /// would be with the same image, limits, ready path and files.
@@ -1038,6 +1038,64 @@ fn a_trial_s_entry_admits_the_team_s_scenario_account_alone() {
         "{:#?}",
         agent_paths(&tree)
     );
+}
+
+/// An accepted agent tried before it serves renders as the accepted agent
+/// does, at its accepted size, with its reach and model, its template and
+/// its routes, except that its one caller is the team's trial account, so
+/// the session driver refuses every other caller on every route, and that it
+/// is tried per session, as the trial's Job asks. Once the mark goes, the
+/// same template serves the callers.
+#[test]
+fn an_agent_tried_before_it_serves_admits_the_team_s_trial_account_alone() {
+    let accepted = placed(&[RELEASE_HELPER]);
+    let serving_tree = rendered(&accepted);
+    let file_of = |tree: &Generated| {
+        let config: ConfigMap =
+            serde_json::from_value(only(tree, "platform/lab/apps/growth/release-helper.yaml"))
+                .unwrap();
+        AgentFile::read(&config.data.unwrap()["agent.yaml"]).expect("the file the gate reads")
+    };
+    let serving = file_of(&serving_tree);
+    let mut platform = accepted.platforms[&lab()].clone();
+    platform.agents[0].trying = true;
+    platform.agents[0].serve.per = tenir_record::agent::Per::Tenant;
+    let mut files = accepted.files.clone();
+    files.insert(
+        "platform/lab/platform.yaml".into(),
+        serde_saphyr::to_string(&platform).unwrap().into_bytes(),
+    );
+    let (tried, errors) = Snapshot::from_files(files);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let tree = rendered(&tried);
+    let file = file_of(&tree);
+    assert_eq!(
+        file.settings.callers,
+        [tenir_record::agent::trial_caller(&Name::new("growth").unwrap()).unwrap()]
+    );
+    assert!(file.settings.tenants_from.is_empty());
+    assert_eq!(file.settings.per, tenir_record::agent::Per::Session);
+    // Its size, its reach and its model, its template and its egress are
+    // the accepted agent's.
+    assert_eq!(file.settings.at_once, serving.settings.at_once);
+    assert_eq!(file.templates, serving.templates);
+    assert_eq!(file.egress, serving.egress);
+    assert!(!serving.settings.callers.is_empty());
+    assert!(
+        !serving
+            .settings
+            .callers
+            .contains(&tenir_record::agent::trial_caller(&Name::new("growth").unwrap()).unwrap())
+    );
+    // Its routes at the door are the serving agent's.
+    for (path, bytes) in &serving_tree.files {
+        if path
+            .to_string()
+            .starts_with("platform/lab/system/tenir-door/")
+        {
+            assert_eq!(tree.files.get(path), Some(bytes), "{path}");
+        }
+    }
 }
 
 /// The keeper's right to create Jobs in a team's runs namespace comes with

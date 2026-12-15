@@ -128,7 +128,16 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
             let was = before
                 .and_then(|b| b.agents.iter().find(|a| a.workload == *w))
                 .filter(|was| was.trial.is_none());
-            if let Some(was) = was.filter(|was| !was.same_version(&entry.form())) {
+            for why in trying_faults(entry, was) {
+                wrong(why);
+            }
+            // An agent still tried before it serves has served nobody, and
+            // its only sessions are its trial's: a new version is placed
+            // over it, and tried again.
+            if let Some(was) = was
+                .filter(|was| !(was.trying && entry.trying))
+                .filter(|was| !was.same_version(&entry.form()))
+            {
                 wrong(format!(
                     "places {w} again with another {} than it was placed with, which is a new version: until versions are built, a placed agent is placed again only for a change that is no new version, such as its callers, the hosts it reaches or its atOnce",
                     was.new_version(&entry.form()).join(", ")
@@ -145,7 +154,69 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
             }
         }
     }
+    // A placed agent comes off only while it is tried before it serves, or
+    // as a trial's draft version: one that serves stays until retiring is
+    // built, since taking it off would leave its sessions' actors and saves
+    // in Agent Substrate.
+    for (cluster, before) in &base.platforms {
+        let after = head.platforms.get(cluster);
+        for (i, was) in before.agents.iter().enumerate() {
+            let gone = !after.is_some_and(|a| a.agents.iter().any(|e| e.workload == was.workload));
+            if gone && was.trial.is_none() && !was.trying {
+                errors.push(RecordError {
+                    path: format!("platform/{cluster}/platform.yaml"),
+                    field: format!("agents[{i}]"),
+                    message: format!(
+                        "takes {} off, which serves its callers: until retiring is built, a placed agent comes off only while it is tried before it serves",
+                        was.workload
+                    ),
+                });
+            }
+        }
+    }
     errors
+}
+
+/// What an accepted agent's entry may not be as to the mark `trying`,
+/// against `was`, its entry in the base, if it was placed. The mark is on a
+/// first placement, and stays on an entry placed again over one that
+/// carries it; it never comes onto an agent that serves, which is not tried
+/// again. It goes only by itself: the entry that loses it is the entry that
+/// carried it, the mark aside, so that Tenir lets the callers in alone to
+/// exactly what was placed with the charter's approval and tried.
+fn trying_faults(
+    entry: &tenir_record::platform::PlacedAgent,
+    was: Option<&tenir_record::platform::PlacedAgent>,
+) -> Vec<String> {
+    let w = &entry.workload;
+    let mut faults = Vec::new();
+    match was {
+        Some(was) if entry.trying && !was.trying => faults.push(format!(
+            "places {w} to be tried again, and it serves its callers: an agent is tried before it serves, on its first placement, and not once it serves"
+        )),
+        Some(was) if was.trying && !entry.trying => {
+            let tried = tenir_record::platform::PlacedAgent {
+                trying: true,
+                ..entry.clone()
+            };
+            if tried != *was {
+                let mut differs = tried.differs(&was.form());
+                if tried.placed_at != was.placed_at {
+                    differs.push("placedAt");
+                }
+                faults.push(format!(
+                    "lets {w}'s callers in and changes its {} too: the change that lets an agent tried before it serves take its callers takes the mark trying off, and nothing else",
+                    if differs.is_empty() {
+                        "entry".to_owned()
+                    } else {
+                        differs.join(", ")
+                    }
+                ));
+            }
+        }
+        _ => {}
+    }
+    faults
 }
 
 /// What a trial's entry may not be. Tenir places one for an agent that is
@@ -670,6 +741,184 @@ mod tests {
             errors[0].message,
             "places growth/release-helper with another serve than its accepted file"
         );
+    }
+
+    fn marked(e: &mut PlacedAgent) {
+        e.trying = true;
+    }
+
+    /// `record` with release-helper's accepted file naming another image,
+    /// and its entries made by `edit` from that file.
+    fn new_image(agents: &[&str], edit: &dyn Fn(&mut PlacedAgent)) -> Snapshot {
+        let other = ImageRef::parse(&HELPER.replace("4be1", "5be1")).unwrap();
+        let mut record = record(&[], &same);
+        let w = WorkloadRef::parse("growth/release-helper").unwrap();
+        record.workloads.get_mut(&w).unwrap().workload.image = other;
+        let entries = agents
+            .iter()
+            .map(|name| {
+                let w = WorkloadRef::parse(name).unwrap();
+                let mut entry = PlacedAgent::of(&w, &record.workloads[&w].workload, None).unwrap();
+                edit(&mut entry);
+                entry
+            })
+            .collect();
+        record.platforms.get_mut(&lab()).unwrap().agents = entries;
+        record
+    }
+
+    /// The messages of `placements(base, head)`.
+    fn faults(base: &Snapshot, head: &Snapshot) -> Vec<String> {
+        placements(base, head)
+            .into_iter()
+            .map(|e| e.message)
+            .collect()
+    }
+
+    /// An agent tried before it serves carries the mark `trying` from its
+    /// first placement: held to its accepted file as any placement. The
+    /// mark goes alone, in a change that is Tenir's own, of no class of the
+    /// charter's; it never comes onto an agent that serves.
+    #[test]
+    fn the_mark_goes_alone_and_never_comes_onto_an_agent_that_serves() {
+        let none = record(&[], &same);
+        let tried = record(&["growth/release-helper"], &marked);
+        let serving = record(&["growth/release-helper"], &same);
+        assert!(placements(&none, &tried).is_empty());
+        assert!(
+            changes(&none, &tried)
+                .iter()
+                .any(|c| matches!(c, Change::WorkloadPlaced { new_team: true, .. })),
+            "a first placement with the mark is of the class it is without"
+        );
+        // Only the mark goes: allowed, and seen as the callers let in, not
+        // as a placement again.
+        assert!(placements(&tried, &serving).is_empty());
+        let seen = changes(&tried, &serving);
+        assert_eq!(
+            seen.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["agent growth/release-helper lets its callers in on lab"]
+        );
+        let classified = crate::classify::classify(&seen, &NoPacks);
+        assert_eq!(classified.len(), 1);
+        assert!(
+            matches!(
+                classified[0].subject,
+                crate::classify::Subject::PlatformNote { .. }
+            ) && classified[0].class.is_none(),
+            "{:?}",
+            classified[0].subject
+        );
+        // The mark and anything else: refused, the time of its placement
+        // included.
+        let later = record(&["growth/release-helper"], &|e| {
+            e.placed_at =
+                Some(tenir_record::values::Timestamp::parse("2026-12-16T00:00:00Z").unwrap());
+        });
+        assert_eq!(
+            faults(&tried, &later),
+            [
+                "lets growth/release-helper's callers in and changes its placedAt too: the change that lets an agent tried before it serves take its callers takes the mark trying off, and nothing else"
+            ]
+        );
+        // The mark onto an agent that serves: refused.
+        assert_eq!(
+            faults(&serving, &tried),
+            [
+                "places growth/release-helper to be tried again, and it serves its callers: an agent is tried before it serves, on its first placement, and not once it serves"
+            ]
+        );
+    }
+
+    /// A new version is placed over an agent tried before it serves, which
+    /// keeps the mark: nobody was served. Over an agent that serves, or as
+    /// the change that lets the callers in, it is refused.
+    #[test]
+    fn a_new_image_is_placed_over_an_entry_with_the_mark_and_keeps_it() {
+        let tried = record(&["growth/release-helper"], &marked);
+        let serving = record(&["growth/release-helper"], &same);
+        let again = new_image(&["growth/release-helper"], &marked);
+        assert!(
+            placements(&tried, &again).is_empty(),
+            "{:#?}",
+            placements(&tried, &again)
+        );
+        // Without the mark it would let the callers in to an image never
+        // tried.
+        let unmarked = new_image(&["growth/release-helper"], &same);
+        let errors = faults(&tried, &unmarked);
+        assert!(
+            errors.iter().any(|e| e.contains("which is a new version")),
+            "{errors:#?}"
+        );
+        assert!(
+            errors.iter().any(|e| e
+                .starts_with("lets growth/release-helper's callers in and changes its image too")),
+            "{errors:#?}"
+        );
+        // Over an agent that serves: a new version waits, as before.
+        let errors = faults(&serving, &unmarked);
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(errors[0].contains("which is a new version"), "{errors:#?}");
+    }
+
+    /// An agent tried before it serves, and a trial's entry, come off at
+    /// once; an agent that serves does not, until retiring is built.
+    #[test]
+    fn only_an_agent_that_never_served_comes_off() {
+        let none = record(&[], &same);
+        let tried = record(&["growth/release-helper"], &marked);
+        let serving = record(&["growth/release-helper"], &same);
+        assert!(placements(&tried, &none).is_empty());
+        assert_eq!(
+            faults(&serving, &none),
+            [
+                "takes growth/release-helper off, which serves its callers: until retiring is built, a placed agent comes off only while it is tried before it serves"
+            ]
+        );
+        let trial = declared_with(vec![trial_entry()]);
+        assert!(placements(&trial, &declared_with(Vec::new())).is_empty());
+    }
+
+    /// No pack is asked for an agent's change.
+    struct NoPacks;
+
+    impl crate::classify::PackIndex for NoPacks {
+        fn movement(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> (tenir_record::ChangeClass, tenir_record::UndoKind) {
+            unreachable!()
+        }
+        fn install_undo(&self, _: &str) -> tenir_record::UndoKind {
+            unreachable!()
+        }
+        fn removal_undo(&self, _: &str) -> tenir_record::UndoKind {
+            unreachable!()
+        }
+        fn reconfiguration(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> (tenir_record::ChangeClass, tenir_record::UndoKind) {
+            unreachable!()
+        }
+        fn step(
+            &self,
+            _: &str,
+            _: tenir_record::platform::Phase,
+            _: &str,
+        ) -> (tenir_record::ChangeClass, tenir_record::UndoKind) {
+            unreachable!()
+        }
+        fn steps(&self, _: &str, _: tenir_record::platform::Phase) -> Vec<tenir_record::Name> {
+            unreachable!()
+        }
+        fn settings_step(&self, _: &str) -> Option<tenir_record::Name> {
+            unreachable!()
+        }
     }
 
     /// A placed task of growth's, as the keeper places one.
