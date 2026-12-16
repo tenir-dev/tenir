@@ -2191,6 +2191,12 @@ expect_no_driver "door's answer without the driver, on a candidate route: no mar
 [[ -z "$(got_header tenir-door-agent)" ]] ||
   fail "none serves: the door's own 503 on a candidate route carried tenir-door-agent"
 nothing_routed "${before}" "none serves, on a candidate route"
+# A candidate session's suspend asks its team's driver with a service of
+# its own route (the same driver, a longer timeout): with no driver to
+# ask, it fails closed as every route does.
+expect_no_driver "door's answer without the driver, on a candidate session's suspend" "${auth[@]}" \
+  -H "x-test-answer: own" -X POST "${door}/claims/triage-helper/_candidate/v1a2b3c4d/_tenir/suspend"
+nothing_routed "${before}" "none serves, on a candidate session's suspend"
 
 echo "-- the one that serves stops answering at all"
 answer driver-claims-b SERVING
@@ -2990,6 +2996,25 @@ else
     fail "real driver: scenario suspend: the next request reached $(echoed '.headers["ate-target-actor"][0]')"
   wait_state ".placed[\"${suspending}\"][0] == \"running\"" 5 ||
     fail "real driver: scenario suspend: ${suspending} was not resumed by its next request"
+  # Another spelling of the call reaches the driver by the route of the
+  # other _tenir calls, whose 3 s the door keeps: with a 4.5 s save the
+  # caller reads the door's 503 at 3 s, never a 204, and the suspend goes on.
+  echo slower-suspend >"${work}/switch-growth"
+  fresh_state "real driver: scenario suspend, another spelling"
+  before=$(routed)
+  asked=$(date +%s.%N)
+  expect_no_driver "real driver: scenario suspend, another spelling of the call, its save past the door's 3 s" -X POST \
+    -H "Authorization: Bearer ${scenario_pod}" -H "Tenir-Session: susp" "${candidate}/_tenir/SUSPEND"
+  took=$(awk -v from="${asked}" -v to="$(date +%s.%N)" 'BEGIN { printf "%.3f", to - from }')
+  echo "real driver: scenario suspend, another spelling: the door's 503 in ${took} s"
+  awk -v took="${took}" 'BEGIN { exit !(took >= 2.9 && took < 4.4) }' ||
+    fail "real driver: scenario suspend, another spelling: answered after ${took} s, not at the door's 3 s"
+  nothing_routed "${before}" "real driver: scenario suspend, another spelling"
+  wait_state ".placed[\"${suspending}\"][0] == \"suspended\"" 5 ||
+    fail "real driver: scenario suspend, another spelling: the suspend did not go on after the door's 503"
+  echo normal >"${work}/switch-growth"
+  expect 409 "real driver: scenario suspend, another spelling, then the call again: suspended already" -X POST \
+    -H "Authorization: Bearer ${scenario_pod}" -H "Tenir-Session: susp" "${candidate}/_tenir/suspend"
   expect 204 "real driver: scenario suspend, the scenario account, DELETE _tenir/session of susp" -X DELETE \
     -H "Authorization: Bearer ${scenario_pod}" -H "Tenir-Session: susp" "${candidate}/_tenir/session"
 
@@ -3359,6 +3384,8 @@ else
   before=$(routed)
   expect_no_driver "real driver: door's answer without the driver: helpdesk, session one, no replica serves" \
     -H "Authorization: Bearer ${listed_pod}" -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  expect_no_driver "real driver: door's answer without the driver: a scenario's suspend, no replica serves" -X POST \
+    -H "Authorization: Bearer ${scenario_pod}" -H "Tenir-Session: susp" "${door}/growth/release-helper/_candidate/v7c1d09aa/_tenir/suspend"
   nothing_routed "${before}" "real driver: stopped"
   fresh_state "real driver: stopped"
   [[ "$(real_state '.checks')" == "${asked}" ]] || fail "real driver: a question reached the stopped server"
