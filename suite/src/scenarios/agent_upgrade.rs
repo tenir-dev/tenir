@@ -59,6 +59,11 @@
 //!      refused, any other answer, which fails. A call that is not answered
 //!      within [`CALL_WITHIN`] of tries fails. B must read its note at every
 //!      answer;
+//!    - that the sessions moved: Agent Substrate's worker of A, B and C is
+//!      read before the upgrade, with the pool's workers (the pods its
+//!      label names); after it, B and C each run on a worker that is new and
+//!      their old ones are gone, and A, once read, runs on a new one. The
+//!      longest call of B and of C that began during the roll is printed;
 //!    - after the last step: session A, still `SUSPENDED` under the same
 //!      actor, reads its note (a snapshot written before the upgrade,
 //!      resumed after it on the new workers); B reads its note; C
@@ -719,6 +724,107 @@ async fn opened(
     Ok(new[0].clone())
 }
 
+/// The worker pod each of `uids`, actors of notes' sessions, runs on, as
+/// Agent Substrate lists them: its state and its worker pod, empty when it
+/// has none. Kept in the trace as `substrate/workers-<when>.txt`.
+async fn workers_of(
+    cluster: &Cluster,
+    api: &Api,
+    trace: &Trace,
+    when: &str,
+    uids: &[(&str, &str)],
+) -> anyhow::Result<Vec<(String, String, String)>> {
+    let control = api.control(cluster).await?;
+    let listed = control.list_actors(TEAM).await?;
+    let mut out = Vec::new();
+    for (session, uid) in uids {
+        let (state, worker) = listed
+            .iter()
+            .find(|a| a.uid() == *uid)
+            .map(|a| {
+                let worker = a
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.worker_assignment.as_ref())
+                    .map(|w| w.worker_pod.clone())
+                    .unwrap_or_default();
+                (a.state().as_str_name().to_owned(), worker)
+            })
+            .unwrap_or_else(|| ("not listed".to_owned(), String::new()));
+        out.push(((*session).to_owned(), state, worker));
+    }
+    let text: Vec<String> = out
+        .iter()
+        .map(|(s, state, w)| format!("{s} {state} on {w:?}"))
+        .collect();
+    trace.write(
+        &format!(
+            "substrate/workers-{}.txt",
+            when.replace(|c: char| !c.is_ascii_alphanumeric(), "-")
+        ),
+        &(text.join("\n") + "\n"),
+    );
+    Ok(out)
+}
+
+/// The pool's worker pods, by the label of their pool, as the keeper's
+/// check of a roll selects them.
+fn pool_workers(cluster: &Cluster) -> anyhow::Result<Vec<String>> {
+    Ok(cluster
+        .kubectl(&[
+            "-n",
+            "tenir-workers",
+            "get",
+            "pods",
+            "-l",
+            substrate_upgrade::WORKER_LABEL,
+            "-o",
+            "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}",
+        ])?
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The longest call of `session` that began during the roll of the
+/// workers, from its first try to its last answer: the call, when it
+/// began, and its seconds.
+fn longest_during_roll(
+    tries: &[Try],
+    entry: &tenir_record::ChangelogEntry,
+    session: &str,
+) -> Option<(usize, jiff::Timestamp, f64)> {
+    let roll = entry
+        .steps
+        .iter()
+        .rfind(|s| s.id.as_str() == "worker-pools")?;
+    let (start, end) = (
+        roll.started_at.as_jiff(),
+        roll.finished_at.as_ref()?.as_jiff(),
+    );
+    let calls: std::collections::BTreeSet<usize> = tries
+        .iter()
+        .filter(|t| t.session == session)
+        .map(|t| t.call)
+        .collect();
+    calls
+        .into_iter()
+        .filter_map(|call| {
+            let of: Vec<&Try> = tries
+                .iter()
+                .filter(|t| t.session == session && t.call == call)
+                .collect();
+            let first = of.first()?;
+            let last = of.last()?;
+            if first.at < start || first.at > end {
+                return None;
+            }
+            let seconds = last.at.duration_since(first.at).as_secs_f64() + last.answer.seconds;
+            Some((call, first.at, seconds))
+        })
+        .max_by(|a, b| a.2.total_cmp(&b.2))
+}
+
 async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // 0. No Agent Substrate but the one the previous packs build.
     substrate_upgrade::take_substrate_away(cluster).await?;
@@ -861,6 +967,24 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         C_EVERY.as_secs()
     ));
 
+    // Where each session runs before the upgrade, and the pool's workers.
+    let pool_before = pool_workers(cluster)?;
+    let before = workers_of(
+        cluster,
+        &api,
+        trace,
+        "before the upgrade",
+        &[
+            ("A", &session_a.uid),
+            ("B", &session_b.uid),
+            ("C", &session_c.uid),
+        ],
+    )
+    .await?;
+    trace.say(format!(
+        "WORKERS before the upgrade: the pool's pods {pool_before:?}; the sessions {before:?}"
+    ));
+
     // B and C call from now on, through the whole upgrade, so that B is
     // still running when the workers roll.
     let stop = Arc::new(AtomicBool::new(false));
@@ -935,6 +1059,17 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let head = common::head_record(&bare)?;
     let entry = upgrade_entry(&head);
     trace.write("session-b-c.txt", &tries_text(&tries, entry));
+    // Where B and C run once the calls have stopped, a second later: both
+    // were called within the last suspendAfter, so both still run.
+    let pool_after = pool_workers(cluster);
+    let after = workers_of(
+        cluster,
+        &api,
+        trace,
+        "after the upgrade",
+        &[("B", &session_b.uid), ("C", &session_c.uid)],
+    )
+    .await;
     let opened_titles = drive?;
     for title in &opened_titles {
         trace.say(format!("the keeper opened: {title}"));
@@ -999,6 +1134,59 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         cut_bounds(),
         CUT_MARGIN.as_secs()
     ));
+    judged("B and C moved to new workers", {
+        let moved = || -> anyhow::Result<()> {
+            let pool_after = pool_after.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            let after = after.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            trace.say(format!(
+                "WORKERS after the upgrade: the pool's pods {pool_after:?}; B and C {after:?}"
+            ));
+            let mut wrong = Vec::new();
+            for session in ["B", "C"] {
+                let was = before
+                    .iter()
+                    .find(|(s, _, _)| s == session)
+                    .map(|(_, _, w)| w.as_str())
+                    .unwrap_or_default();
+                let (state, now) = after
+                    .iter()
+                    .find(|(s, _, _)| s == session)
+                    .map(|(_, state, w)| (state.as_str(), w.as_str()))
+                    .unwrap_or(("not read", ""));
+                let line = format!(
+                    "{session} ran on {was:?} before the upgrade, and reads {state} on {now:?} after it"
+                );
+                trace.say(format!("WORKERS: {line}"));
+                if was.is_empty() || !pool_before.iter().any(|p| p == was) {
+                    wrong.push(format!("{line}: no worker of the pool before the upgrade"));
+                } else if pool_after.iter().any(|p| p == was) {
+                    wrong.push(format!("{line}: its old worker is still in the pool"));
+                }
+                if now.is_empty() || !pool_after.iter().any(|p| p == now) {
+                    wrong.push(format!("{line}: no worker of the pool after the upgrade"));
+                } else if pool_before.iter().any(|p| p == now) {
+                    wrong.push(format!("{line}: it runs on a worker from before the roll"));
+                }
+            }
+            if let Some(entry) = entry {
+                for session in ["B", "C"] {
+                    let line = match longest_during_roll(&tries, entry, session) {
+                        Some((call, at, seconds)) => format!(
+                            "the longest call of {session} that began during the roll of the workers: call {call} at {at}, {seconds:.3} s from its first try to its answer"
+                        ),
+                        None => {
+                            format!("no call of {session} began during the roll of the workers")
+                        }
+                    };
+                    trace.say(format!("WORKERS: {line}"));
+                    super::sessions::notice("agent-upgrade", &line);
+                }
+            }
+            ensure!(wrong.is_empty(), "{}", wrong.join("; "));
+            Ok(())
+        };
+        moved()
+    });
     let (faults, said) = judge_tries(&tries, entry);
     let of = |session: &str| {
         let mine: Vec<&Try> = tries.iter().filter(|t| t.session == session).collect();
@@ -1082,6 +1270,15 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
                     && s.state == ate::ActorState::Running),
                 "session A's actor {} does not run after its read: {now:?}",
                 session_a.name
+            );
+            let a_now =
+                workers_of(cluster, &api, trace, "A after its read", &[("A", &session_a.uid)])
+                    .await?;
+            let worker = a_now.first().map(|(_, _, w)| w.clone()).unwrap_or_default();
+            trace.say(format!("WORKERS: A runs on {worker:?} after its read"));
+            ensure!(
+                !worker.is_empty() && !pool_before.contains(&worker),
+                "session A runs on {worker:?} after its read, not on a worker of the new pool"
             );
             trace.say(format!(
                 "A: still SUSPENDED as actor {} after the upgrade, it read its note in {took:.1} s: a snapshot written at Agent Substrate {older}, resumed at {newer} on the new workers; both releases apply the same sandbox configuration, so this shows a snapshot that survives the upgrade's rolls, not one read under a new configuration",
