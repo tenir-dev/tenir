@@ -196,7 +196,7 @@
       ]
     },
     "Step": {
-      "description": "One step of an agent's scenario: a request with the check on its answer,\nor a suspend. A suspend step suspends the session and resumes it on the\nnext request, which proves that what the agent keeps survives a suspend.\nTenir's proof of a placed agent runs them: a suspend step tells nothing\non a platform whose door does not suspend a session yet.",
+      "description": "One step of an agent's scenario: a request with the check on its answer,\nor a suspend. A suspend step suspends the session and resumes it on the\nnext request, which proves that what the agent keeps survives a suspend.\nTenir's proof of a placed agent runs them: a suspend step sends the\ndoor's suspend call, and passes once the session's save is in storage.",
       "type": "object",
       "properties": {
         "check": {

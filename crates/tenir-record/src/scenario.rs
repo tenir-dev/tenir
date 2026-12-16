@@ -133,8 +133,8 @@ pub enum Method {
 /// One step of an agent's scenario: a request with the check on its answer,
 /// or a suspend. A suspend step suspends the session and resumes it on the
 /// next request, which proves that what the agent keeps survives a suspend.
-/// Tenir's proof of a placed agent runs them: a suspend step tells nothing
-/// on a platform whose door does not suspend a session yet.
+/// Tenir's proof of a placed agent runs them: a suspend step sends the
+/// door's suspend call, and passes once the session's save is in storage.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Step {

@@ -703,7 +703,7 @@ pub fn judge_suspend(status: Option<u16>, said: &str) -> StepVerdict {
 /// What a suspend step says when the door answers that it does not suspend
 /// a session yet.
 pub const NO_SUSPEND: &str =
-    "the suspend was answered 501: this platform's door does not suspend a session yet";
+    "the suspend was answered 501: the session driver does not take a scenario's suspend call here";
 
 /// Why one run did not pass.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

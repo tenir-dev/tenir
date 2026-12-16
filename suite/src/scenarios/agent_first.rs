@@ -82,9 +82,10 @@
 //!   kept; the proof's actors, read from Agent Substrate while it runs, are
 //!   new, each its own, and none a caller's. notes-8080, which runs the
 //!   notes image too, gets a scenario that asks a fresh session's first note
-//!   to be numbered 2, and is said unmet with the run that failed. The door
-//!   does not suspend a session yet, so neither scenario has a `suspend`
-//!   step, and the proofs' resume checks measure nothing.
+//!   to be numbered 2, and is said unmet with the run that failed. notes'
+//!   scenario keeps a note, suspends the session through the door's
+//!   suspend call, and reads the note back, so its proof shows a suspend
+//!   and a measured resume.
 //!
 //! It also keeps what the findings register waits to see on a cluster: the
 //! template as Substrate holds it beside the one the driver sent, the
@@ -3297,14 +3298,17 @@ where
 /// done: so that no step before it runs a proof, and agent-sessions, which
 /// runs next, finds notes kept. Its first request in a fresh session is the
 /// session's first note, which the sample numbers 1: a session reused from
-/// another run, or a caller's, would answer a higher number.
+/// another run, or a caller's, would answer a higher number. Then the
+/// session is suspended through the door's suspend call, and the note is
+/// read back after its resume, from the kept directory.
 const NOTES_PROOF: &str = r#"kind: Scenario
 version: v1alpha1
-goal: Keep a note in a fresh session, and read it back
+goal: Keep a note in a fresh session, and read it back after a suspend
 runs: 3
 steps:
   - request: { method: POST, path: /notes, body: "a note of the proof" }
     check: { answer: { status: 201, body: '"n":1[,}]' } }
+  - suspend: true
   - request: { method: GET, path: /notes/1 }
     check: { answer: { status: 200, body: "a note of the proof" } }
 "#;
@@ -3504,6 +3508,19 @@ where
             "{}",
             view.because
         );
+        // Each run suspended its session through the door's suspend call
+        // and read its note back; the resume check measured a resume.
+        let resume = proof
+            .steps
+            .iter()
+            .find(|s| s.id.as_str() == tenir_keeper::agent_proof::RESUME_STEP)
+            .with_context(|| format!("{w}'s proof measured no resume: {}", view.because))?;
+        ensure!(
+            resume.result == Some(tenir_record::changelog::StepResult::Passed),
+            "{w}'s resume check: {}",
+            resume.summary
+        );
+        trace.say(format!("{w}'s proof measured a resume: {}", resume.summary));
     } else {
         ensure!(
             view.because
