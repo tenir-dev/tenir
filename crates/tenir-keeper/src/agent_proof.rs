@@ -700,8 +700,18 @@ pub fn judge_suspend(status: Option<u16>, said: &str) -> StepVerdict {
     }
 }
 
-/// What a suspend step says when the door answers that it does not suspend
-/// a session yet.
+/// Whether a suspend answered `status`, with a `Retry-After` header or not
+/// (`retry`), is asked again: the session driver answers 503 with
+/// `Retry-After` while another act on the session is under way or its save
+/// outlasts the door's wait, and the suspend has not happened then. A 503
+/// without it, a session Agent Substrate reads crashed, is not asked again.
+pub fn suspend_again(status: u16, retry: bool) -> bool {
+    status == 503 && retry
+}
+
+/// What a suspend step says when the session driver answers 501: it takes
+/// a scenario's suspend call from the team's scenario account on a
+/// candidate route alone.
 pub const NO_SUSPEND: &str =
     "the suspend was answered 501: the session driver does not take a scenario's suspend call here";
 
@@ -1637,6 +1647,17 @@ mod tests {
                 matches!(next_for(Method::Get, class), Next::Again(_)),
                 "{class:?}"
             );
+        }
+    }
+
+    /// A suspend is asked again only while the driver says another act is
+    /// under way.
+    #[test]
+    fn a_suspend_is_asked_again_only_while_another_act_is_under_way() {
+        assert!(suspend_again(503, true));
+        assert!(!suspend_again(503, false), "a crashed session");
+        for status in [204, 404, 409, 405, 501] {
+            assert!(!suspend_again(status, true), "{status}");
         }
     }
 

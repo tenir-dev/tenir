@@ -191,25 +191,45 @@ impl Door {
     }
 
     /// Suspends `session`: the status of the answer and its words, or none
-    /// when no answer came.
+    /// when no answer came. Asked again, within
+    /// [`agent_proof::SUSPEND_WITHIN_SECONDS`], while the session driver
+    /// answers that another act on the session is under way
+    /// ([`agent_proof::suspend_again`]).
     async fn suspend(&self, session: &str) -> (Option<u16>, String) {
-        let (Ok(url), Ok(token)) = (self.url("/_tenir/suspend"), self.token()) else {
+        let Ok(url) = self.url("/_tenir/suspend") else {
             return (None, String::new());
         };
-        match self
-            .client
-            .post(url)
-            .header(AUTHORIZATION, token)
-            .header(self.header, session)
-            .timeout(Duration::from_secs(agent_proof::SUSPEND_WITHIN_SECONDS))
-            .send()
-            .await
-        {
-            Ok(answer) => {
-                let status = answer.status().as_u16();
-                (Some(status), body_within(answer, 4096).await)
+        let end =
+            tokio::time::Instant::now() + Duration::from_secs(agent_proof::SUSPEND_WITHIN_SECONDS);
+        loop {
+            let Ok(token) = self.token() else {
+                return (None, String::new());
+            };
+            let left = end.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return (None, "no answer within the suspend's time".into());
             }
-            Err(e) => (None, chain(&e.without_url())),
+            match self
+                .client
+                .post(url.clone())
+                .header(AUTHORIZATION, token)
+                .header(self.header, session)
+                .timeout(left)
+                .send()
+                .await
+            {
+                Ok(answer) => {
+                    let status = answer.status().as_u16();
+                    let retry = answer.headers().get(reqwest::header::RETRY_AFTER).is_some();
+                    let said = body_within(answer, 4096).await;
+                    if agent_proof::suspend_again(status, retry) {
+                        tokio::time::sleep(Duration::from_secs(2).min(left)).await;
+                        continue;
+                    }
+                    return (Some(status), said);
+                }
+                Err(e) => return (None, chain(&e.without_url())),
+            }
         }
     }
 
