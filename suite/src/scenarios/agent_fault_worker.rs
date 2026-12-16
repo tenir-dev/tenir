@@ -970,6 +970,16 @@ async fn reverted_event(cluster: &Cluster, actor: &str) -> anyhow::Result<Option
     }
 }
 
+/// True when every state sampled before the first `Reverting` was
+/// `Running`. From `Reverting` on nothing counts: the revert begun is the
+/// driver's own act, and its log line comes only after the call returns.
+fn running_until_revert(states: &[Option<ate::ActorState>]) -> bool {
+    states
+        .iter()
+        .take_while(|s| !matches!(s, Some(ate::ActorState::Reverting)))
+        .all(|s| matches!(s, Some(ate::ActorState::Running)))
+}
+
 /// The lines of the driver's log that say it reverted `actor`, and why.
 fn reverts_of(log: &str, actor: &str) -> Vec<String> {
     let said = format!("reverted session {actor} for ");
@@ -1116,7 +1126,7 @@ async fn dead_process(
     // What Agent Substrate reads until the driver says it reverted.
     let mut states = Vec::new();
     let mut reverts = Vec::new();
-    let mut running_until_revert = true;
+    let mut judged = Vec::new();
     while asked.elapsed() < Duration::from_secs(40) {
         let now = session(cluster, api, &actor).await?;
         reverts = reverts_of(&driver_log(cluster)?, &actor);
@@ -1129,11 +1139,10 @@ async fn dead_process(
         if !reverts.is_empty() {
             break;
         }
-        if !matches!(now, Some((ate::ActorState::Running, _))) {
-            running_until_revert = false;
-        }
+        judged.push(now.map(|(s, _)| s));
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    let running_until_revert = running_until_revert(&judged);
     block.push(format!(
         "Agent Substrate reads the session: {}",
         states.join("; ")
@@ -1197,7 +1206,7 @@ async fn dead_process(
     );
     ensure!(
         running_until_revert,
-        "Agent Substrate read {actor} other than running before the revert: {states:?}"
+        "Agent Substrate read {actor} other than running before the revert began (Reverting): {states:?}"
     );
     ensure!(
         event
@@ -1493,6 +1502,30 @@ async fn crash(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A revert under way is the driver's own act: it writes its line only
+    /// after the revert call returns, so a pass may read `Reverting` first.
+    /// Run 49824320969 read Running four times, Reverting, then Suspended.
+    #[test]
+    fn running_until_the_revert_begins() {
+        use ate::ActorState::{Reverting, Running, Suspended};
+        let r = Some(Running);
+        assert!(running_until_revert(&[]));
+        assert!(running_until_revert(&[r, r, r]));
+        assert!(running_until_revert(&[
+            r,
+            r,
+            Some(Reverting),
+            Some(Suspended)
+        ]));
+        assert!(running_until_revert(&[Some(Reverting), None]));
+        assert!(!running_until_revert(&[
+            r,
+            Some(Suspended),
+            Some(Reverting)
+        ]));
+        assert!(!running_until_revert(&[r, None, r]));
+    }
 
     /// What the scenario sends passes the caller's helper, which a real
     /// run alone would show otherwise: no quote in a body, and session
