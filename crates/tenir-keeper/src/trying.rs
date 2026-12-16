@@ -567,6 +567,7 @@ where
                     tenir_image: &image,
                     version: &version,
                     ready: ready.as_str(),
+                    per_tenant: false,
                 });
                 match trials.start_agent_trial(&job, &hash).await {
                     Ok(()) => {

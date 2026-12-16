@@ -902,6 +902,10 @@ where
                         tenir_image: &image,
                         version: &version,
                         ready: ready.as_str(),
+                        // A first placement is tried per session; a new
+                        // version beside an agent keeps the agent's `per`.
+                        per_tenant: tried.beside()
+                            && tried.agent.serve.per == tenir_record::agent::Per::Tenant,
                     });
                     match trials.start_agent_trial(&job, &hash).await {
                         Ok(()) => {

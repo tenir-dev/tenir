@@ -6647,3 +6647,53 @@ async fn a_keeper_restarted_mid_flow_goes_on_from_the_record() {
         "v5ce1a3c5"
     );
 }
+
+/// A new version of an agent that serves per tenant keeps its `per`, and
+/// the session driver answers 400 to a per-tenant agent's request that
+/// names a session: so its trial's Job names none (`--per-tenant`), and
+/// the trial account is its own tenant on the candidate route. Its pass
+/// gives the version to new sessions. Fails when the Job names a session
+/// for such an agent, which would tell nothing for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_version_of_an_agent_that_serves_per_tenant_is_tried_as_its_own_tenant() {
+    let base = edited(&fixture(), |t| t.replace("per: session", "per: tenant"));
+    let record = with(
+        &base,
+        &build(
+            &base,
+            &["claims/intake", "growth/notes", "growth/release-helper"],
+        ),
+    );
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    assert_eq!(
+        helper_entry(&keeper).serve.per,
+        tenir_record::agent::Per::Tenant
+    );
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    assert_eq!(
+        helper_file(&keeper).settings.per,
+        tenir_record::agent::Per::Tenant,
+        "the file keeps the agent's per while a version is beside"
+    );
+    let (job, _) = tries.started.lock().unwrap()[0].clone();
+    let args = job.spec.unwrap().template.spec.unwrap().containers[0]
+        .args
+        .clone()
+        .unwrap();
+    assert_eq!(
+        args.last().map(String::as_str),
+        Some(tenir_packs::render::session_driver::TRIAL_PER_TENANT),
+        "{args:?}"
+    );
+    assert_eq!(args.len(), 8, "{args:?}");
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
+    assert_eq!(
+        helper_entry(&keeper).version_name().unwrap().as_str(),
+        "v5ce1a3c5"
+    );
+}

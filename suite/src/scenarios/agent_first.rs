@@ -2599,6 +2599,7 @@ where
         tenir_image: &image,
         version: &version,
         ready: "/healthz",
+        per_tenant: false,
     });
     let mut own = serde_json::to_value(&job)?;
     own["metadata"]
@@ -4559,6 +4560,7 @@ mod tests {
             tenir_image: "ghcr.io/tenir-dev/tenir:0.8.2",
             version: &version,
             ready: "/healthz",
+            per_tenant: false,
         }))
         .unwrap();
         let forged = forged_jobs();
