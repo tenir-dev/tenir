@@ -936,6 +936,10 @@ async fn suspend_and_read(
         running.state()
     );
 
+    // An Event's times are whole seconds: the call's, rounded down, is the
+    // earliest a Saved Event of this suspend can say.
+    let sent = jiff::Timestamp::now();
+    let sent_second = jiff::Timestamp::from_second(sent.as_second())?;
     let (suspended, _) = calls.make_in(
         session,
         "the scenario account suspends its candidate session",
@@ -964,7 +968,9 @@ async fn suspend_and_read(
         read.state()
     );
     // The save in storage, as the driver says it: its own Saved Event of
-    // that actor, for a scenario.
+    // that actor, for a scenario, last written no sooner than the call was
+    // sent: a Saved Event of an earlier suspend of the session says nothing
+    // of this one.
     let said = saved_said(&actor, SuspendFor::Scenario);
     let looked = Instant::now();
     let event = loop {
@@ -974,14 +980,21 @@ async fn suspend_and_read(
             .as_array()
             .into_iter()
             .flatten()
-            .find(|e| e["reason"] == "Saved" && e["message"].as_str() == Some(said.as_str()))
+            .find(|e| {
+                e["reason"] == "Saved"
+                    && e["message"].as_str() == Some(said.as_str())
+                    && e["lastTimestamp"]
+                        .as_str()
+                        .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+                        .is_some_and(|t| t >= sent_second)
+            })
             .cloned();
         if let Some(found) = found {
             break found;
         }
         ensure!(
             looked.elapsed() < SAVED_EVENT_WITHIN,
-            "no Saved Event of the driver's says {said:?} within {} s of the 204",
+            "no Saved Event of the driver's says {said:?}, written at or after {sent_second}, within {} s of the 204",
             SAVED_EVENT_WITHIN.as_secs()
         );
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -991,8 +1004,9 @@ async fn suspend_and_read(
         &format!("{}\n", serde_json::to_string_pretty(&event)?),
     );
     trace.say(format!(
-        "SCENARIO SUSPEND: the driver's Saved Event on {}: {said:?}, read {:.1} s after the 204",
+        "SCENARIO SUSPEND: the driver's Saved Event on {}: {said:?}, last written {} (the call was sent at {sent}), read {:.1} s after the 204",
         event["involvedObject"]["name"].as_str().unwrap_or("?"),
+        event["lastTimestamp"].as_str().unwrap_or("?"),
         looked.elapsed().as_secs_f64()
     ));
     let (back, resumed) = patiently(
