@@ -483,7 +483,7 @@ One of: `task` or `agent`.
 | `request` | `Request` | no | The request of an agent's scenario that has one request and no steps. |
 | `runs` | integer | no | How many times the scenario runs. Without it, the workload's pass rule gives the number. |
 | `settings` | map of string | no | Environment variables for the run of a task. |
-| `steps` | list of `Step` | no | The requests of an agent's scenario, and the suspends between them. Every run is a fresh session, and its steps go to that one session in order. Not run yet: Tenir's trial of an agent asks its ready path alone, and Tenir runs no proof of an agent, so its scenario's requests and suspend steps are accepted and not run. |
+| `steps` | list of `Step` | no | The requests of an agent's scenario, and the suspends between them. Every run is a fresh session, and its steps go to that one session in order. Tenir's proof of a placed agent runs them, through the door's candidate route of the version under proof. |
 | `version` | `Version` | yes |  |
 
 ### `AnswerCheck`
@@ -521,7 +521,7 @@ One of: `Scenario`.
 
 ### `Step`
 
-One step of an agent's scenario: a request with the check on its answer, or a suspend. A suspend step suspends the session and resumes it on the next request, which proves that what the agent keeps survives a suspend. Not run yet: Tenir's trial of an agent asks its ready path alone, and Tenir runs no proof of an agent, so an agent's scenario, its requests and its suspend steps are accepted and not run.
+One step of an agent's scenario: a request with the check on its answer, or a suspend. A suspend step suspends the session and resumes it on the next request, which proves that what the agent keeps survives a suspend. Tenir's proof of a placed agent runs them: a suspend step tells nothing on a platform whose door does not suspend a session yet.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
