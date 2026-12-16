@@ -25,8 +25,7 @@ use tenir_githost::{Files, Gate, GitHost};
 use tenir_keeper::branch::Closed;
 use tenir_keeper::declare::Declaration;
 use tenir_keeper::materialise::{
-    REMOVAL_WAITS, agent_change, agent_placed_as_accepted, agent_waits,
-    materialise, pending,
+    REMOVAL_WAITS, agent_change, agent_placed_as_accepted, agent_waits, materialise, pending,
 };
 use tenir_keeper::plan::{Inputs, plan};
 use tenir_keeper::trial::{Progress, Trials, Wrap};
@@ -412,7 +411,15 @@ async fn a_mixed_change_of_a_placed_agent_is_placed_beside_it_whole() {
         )
     });
     let helper = workload("growth/release-helper");
-    let words = agent_change(&record.platforms[&lab()].agents.iter().find(|a| a.workload == helper).unwrap().clone(), &record.workloads[&helper].workload);
+    let words = agent_change(
+        &record.platforms[&lab()]
+            .agents
+            .iter()
+            .find(|a| a.workload == helper)
+            .unwrap()
+            .clone(),
+        &record.workloads[&helper].workload,
+    );
     assert_eq!(
         words,
         format!(
@@ -428,9 +435,14 @@ async fn a_mixed_change_of_a_placed_agent_is_placed_beside_it_whole() {
         assert!(!title.contains("release-helper"), "{title}");
     }
     let (number, title) = opened(next(&host, &record).await);
-    assert_eq!(title, tenir_keeper::materialise::beside_title(&helper, &lab()));
+    assert_eq!(
+        title,
+        tenir_keeper::materialise::beside_title(&helper, &lab())
+    );
     assert!(
-        paths(&host, number).await.contains(&"platform/lab/platform.yaml".to_owned())
+        paths(&host, number)
+            .await
+            .contains(&"platform/lab/platform.yaml".to_owned())
     );
 }
 
@@ -1365,8 +1377,11 @@ struct Door {
         Arc<std::sync::Mutex<BTreeMap<String, Vec<tenir_keeper::checks::platform::Unscheduled>>>>,
     /// The template of each actor Agent Substrate holds in each atespace;
     /// none read when unset.
-    actors: Arc<std::sync::Mutex<Option<BTreeMap<String, Vec<String>>>>>,
+    actors: Arc<std::sync::Mutex<Option<ActorsByAtespace>>>,
 }
+
+/// The template of each actor, by atespace.
+type ActorsByAtespace = BTreeMap<String, Vec<String>>;
 
 impl Door {
     fn read(&self, namespace: &str) {
@@ -6333,7 +6348,10 @@ async fn a_new_version_is_placed_beside_tried_given_to_new_sessions_and_its_earl
     let keeper = trial_keeper(&dir, &record, &door, &tries);
     let first = helper_entry(&keeper);
     let v1 = first.version_name().unwrap().to_string();
-    assert!(idle(&ticks_for(&keeper, &door, 2).await), "nothing to do before");
+    assert!(
+        idle(&ticks_for(&keeper, &door, 2).await),
+        "nothing to do before"
+    );
     owner_edits(&keeper, helper_image("5ce1a3c5")).await;
 
     // Beside, then tried.
@@ -6343,10 +6361,17 @@ async fn a_new_version_is_placed_beside_tried_given_to_new_sessions_and_its_earl
     let next = beside.next.as_deref().expect("placed beside");
     let v2 = next.version_name().unwrap().to_string();
     assert_eq!(v2, "v5ce1a3c5");
-    assert_eq!(beside.without_next(), first, "the version that serves stays");
+    assert_eq!(
+        beside.without_next(),
+        first,
+        "the version that serves stays"
+    );
     assert_eq!(
         opened_titles(&statuses),
-        [tenir_keeper::materialise::beside_title(&workload("growth/release-helper"), &lab())]
+        [tenir_keeper::materialise::beside_title(
+            &workload("growth/release-helper"),
+            &lab()
+        )]
     );
     let file = helper_file(&keeper);
     assert_eq!(file.settings.new_sessions.as_str(), v1);
@@ -6393,7 +6418,11 @@ async fn a_new_version_is_placed_beside_tried_given_to_new_sessions_and_its_earl
     assert_eq!(serving, beside.switched().unwrap().unwrap());
     let file = helper_file(&keeper);
     assert_eq!(file.settings.new_sessions.as_str(), v2);
-    assert_eq!(file.templates.len(), 2, "v1's template stays for its sessions");
+    assert_eq!(
+        file.templates.len(),
+        2,
+        "v1's template stays for its sessions"
+    );
     assert!(
         file.settings
             .callers
@@ -6409,7 +6438,10 @@ async fn a_new_version_is_placed_beside_tried_given_to_new_sessions_and_its_earl
     let statuses = ticks_for(&keeper, &door, 2).await;
     assert!(opened_titles(&statuses).is_empty(), "{statuses:#?}");
     let said = keeper.agents_said()[&workload("growth/release-helper")].clone();
-    assert!(said.contains("cannot read Agent Substrate's actors"), "{said}");
+    assert!(
+        said.contains("cannot read Agent Substrate's actors"),
+        "{said}"
+    );
 
     // No actor left on v1: dropped by Tenir alone.
     *door.actors.lock().unwrap() = Some(BTreeMap::from([(
@@ -6476,7 +6508,11 @@ async fn a_refused_new_version_leaves_the_old_one_serving_and_a_new_image_is_pla
     assert_eq!(said.len(), 1, "{said:#?}");
     assert!(said[0].0 < placed_by, "on the owner's change: {said:#?}");
     let said: Vec<String> = said.into_iter().map(|(_, b)| b).collect();
-    assert!(said[0].contains("serves every caller as before"), "{}", said[0]);
+    assert!(
+        said[0].contains("serves every caller as before"),
+        "{}",
+        said[0]
+    );
     let statuses = ticks_for(&keeper, &door, 3).await;
     assert!(opened_titles(&statuses).is_empty(), "{statuses:#?}");
     assert_eq!(starts(&tries), 1);
@@ -6487,13 +6523,22 @@ async fn a_refused_new_version_leaves_the_old_one_serving_and_a_new_image_is_pla
     let statuses = tick_until(&keeper, &door, 20, |_| starts(&tries) == 2).await;
     assert_eq!(
         opened_titles(&statuses),
-        [tenir_keeper::materialise::beside_title(&workload("growth/release-helper"), &lab())]
+        [tenir_keeper::materialise::beside_title(
+            &workload("growth/release-helper"),
+            &lab()
+        )]
     );
     assert!(tries.ended.lock().unwrap().contains(&placed_by));
     let entry = helper_entry(&keeper);
     assert_eq!(entry.without_next(), first);
     assert_eq!(
-        entry.next.as_deref().unwrap().version_name().unwrap().as_str(),
+        entry
+            .next
+            .as_deref()
+            .unwrap()
+            .version_name()
+            .unwrap()
+            .as_str(),
         "v6de1a3c5"
     );
 }
@@ -6531,9 +6576,18 @@ async fn going_back_to_a_form_still_live_needs_no_trial() {
         )]
     );
     let back = helper_entry(&keeper);
-    assert_eq!(back.without_next(), PlacedAgent { earlier: back.earlier.clone(), ..first });
     assert_eq!(
-        back.earlier.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        back.without_next(),
+        PlacedAgent {
+            earlier: back.earlier.clone(),
+            ..first
+        }
+    );
+    assert_eq!(
+        back.earlier
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
         ["v5ce1a3c5"]
     );
     assert_eq!(helper_file(&keeper).settings.new_sessions.as_str(), v1);
@@ -6581,7 +6635,11 @@ async fn a_keeper_restarted_mid_flow_goes_on_from_the_record() {
     let keeper = reopened(&dir, &door, &tries);
     let statuses = ticks_for(&keeper, &door, 3).await;
     assert!(!idle(&statuses), "{statuses:#?}");
-    assert_eq!(starts(&tries), 1, "the trial that runs is read, not run again");
+    assert_eq!(
+        starts(&tries),
+        1,
+        "the trial that runs is read, not run again"
+    );
     *tries.seen.lock().unwrap() = Some(started_in(900));
     tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
     assert_eq!(

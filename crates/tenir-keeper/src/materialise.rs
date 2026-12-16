@@ -436,9 +436,7 @@ pub fn overtaken_again(
                 .filter(|dir| accepts_agent(dir))?
                 .workload;
             match place_again(placed, &workload, file) {
-                PlaceAgain::Place(Ok(entry), how) => {
-                    Some(place_branch(branch_prefix, &entry, how))
-                }
+                PlaceAgain::Place(Ok(entry), how) => Some(place_branch(branch_prefix, &entry, how)),
                 _ => None,
             }
         });
@@ -712,7 +710,8 @@ pub async fn materialise<H: GitHost + Sync>(
                     continue;
                 }
             };
-            let version = |e: &PlacedAgent| e.version_name().map(|n| n.to_string()).unwrap_or_default();
+            let version =
+                |e: &PlacedAgent| e.version_name().map(|n| n.to_string()).unwrap_or_default();
             let (title, body) = match &fields {
                 Some(_) if how == How::Beside => {
                     let next = entry.next.as_deref().unwrap_or(&entry);
@@ -730,7 +729,10 @@ pub async fn materialise<H: GitHost + Sync>(
                     )
                 }
                 Some(_) if how == How::Back => (
-                    format!("Give new sessions of {workload} its version {} again on {cluster}", version(&entry)),
+                    format!(
+                        "Give new sessions of {workload} its version {} again on {cluster}",
+                        version(&entry)
+                    ),
                     format!(
                         "The accepted file of `{workload}` is again its version {}, which served before and which sessions are still on, so Tenir makes it the version new sessions get again, as accepted, without a new trial. The version that served until now, {}, stays for its sessions; once Agent Substrate holds no actor on it, Tenir drops it. A next version placed beside, if any, goes: the accepted file is no longer it.",
                         version(&entry),

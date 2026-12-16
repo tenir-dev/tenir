@@ -377,7 +377,10 @@ impl fmt::Display for Change {
                 cluster,
                 workload,
                 version,
-            } => write!(f, "agent {workload} drops its version {version} on {cluster}"),
+            } => write!(
+                f,
+                "agent {workload} drops its version {version} on {cluster}"
+            ),
             Change::Generated { path, how } => write!(f, "generated {path} {how}"),
             Change::Patch { cluster, file, how } => write!(f, "patch {cluster}/{file} {how}"),
             Change::Gate { path, how } => write!(f, "gate {path} {how}"),
@@ -692,7 +695,8 @@ fn platform_changes(
                 out.push(Change::AgentVersionDropped {
                     cluster,
                     workload,
-                    version: dropped_version(before, after).unwrap_or_else(|| before.workload.name.clone()),
+                    version: dropped_version(before, after)
+                        .unwrap_or_else(|| before.workload.name.clone()),
                 });
             }
             (Some(before), Some(after)) if before != after => out.push(Change::WorkloadReplaced {

@@ -142,11 +142,7 @@ pub const BESIDE_NOT_SERVING: &str = "placed beside it, serves no caller yet";
 
 /// The title of the change that gives new sessions an agent's next
 /// version, which passed its trial.
-pub fn switch_title(
-    workload: &WorkloadRef,
-    version: &str,
-    cluster: &tenir_record::Name,
-) -> String {
+pub fn switch_title(workload: &WorkloadRef, version: &str, cluster: &tenir_record::Name) -> String {
     format!("Give new sessions of {workload} its new version {version} on {cluster}")
 }
 
@@ -526,7 +522,10 @@ where
                 if a.trying {
                     Some(Tried { agent: a, entry: a })
                 } else {
-                    a.next.as_deref().map(|next| Tried { agent: a, entry: next })
+                    a.next.as_deref().map(|next| Tried {
+                        agent: a,
+                        entry: next,
+                    })
                 }
             })
             .collect();
@@ -631,7 +630,11 @@ where
             // (`crate::materialise`); its next version's trial ends.
             if tried.beside() {
                 if let Branch::Open(open) = self.closed.branch(&self.host, &let_in).await? {
-                    self.close_let_in(&open, "the record no longer accepts the agent: its new version does not serve").await?;
+                    self.close_let_in(
+                        &open,
+                        "the record no longer accepts the agent: its new version does not serve",
+                    )
+                    .await?;
                 }
                 if !known.ended {
                     let form = entry.form();

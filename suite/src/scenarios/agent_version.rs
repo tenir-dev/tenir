@@ -98,7 +98,11 @@ pub(super) fn keep(
         .arg(dir.path())
         .arg(&to)
         .status()?;
-    ensure!(copied.success(), "the record's host was not copied to {}", to.display());
+    ensure!(
+        copied.success(),
+        "the record's host was not copied to {}",
+        to.display()
+    );
     std::fs::write(
         kept_settings(cluster),
         serde_json::json!({ "tenir": tenir, "inCluster": in_cluster }).to_string(),
@@ -266,7 +270,10 @@ async fn owner_change(
         tenir_record::from_yaml(&text).map_err(|e| anyhow::anyhow!("notes' file: {e:?}"))?;
     edit(&mut workload)?;
     let changed = serde_saphyr::to_string(&workload)?;
-    ensure!(changed != text, "{title}: the edit changes nothing in {text}");
+    ensure!(
+        changed != text,
+        "{title}: the edit changes nothing in {text}"
+    );
     trace.write(&format!("record/{branch}.yaml"), &changed);
     let owners = keeper.host.open_change_as(
         tenir_githost::NewChange {
@@ -312,10 +319,10 @@ async fn flow(
     for title in &opened {
         trace.say(format!("the keeper opened: {title}"));
     }
-    if let Some(said) = keeper
-        .agents_said()
-        .get(&tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{AGENT}")).map_err(anyhow::Error::msg)?)
-    {
+    if let Some(said) = keeper.agents_said().get(
+        &tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{AGENT}"))
+            .map_err(anyhow::Error::msg)?,
+    ) {
         trace.say(format!("the keeper says of notes: {said}"));
     }
     ensure!(
@@ -331,14 +338,15 @@ async fn flow(
 
 /// notes' file with the memory limit `to`, marked "move everyone" when
 /// `mark`, and not marked otherwise.
-fn memory(
-    w: &mut tenir_record::workload::Workload,
-    to: &str,
-    mark: bool,
-) -> anyhow::Result<()> {
-    w.allocation.as_mut().context("notes has no allocation")?.memory =
-        tenir_record::values::Quantity::parse(to).map_err(anyhow::Error::msg)?;
-    w.serve.as_mut().context("notes does not serve")?.move_everyone = mark;
+fn memory(w: &mut tenir_record::workload::Workload, to: &str, mark: bool) -> anyhow::Result<()> {
+    w.allocation
+        .as_mut()
+        .context("notes has no allocation")?
+        .memory = tenir_record::values::Quantity::parse(to).map_err(anyhow::Error::msg)?;
+    w.serve
+        .as_mut()
+        .context("notes does not serve")?
+        .move_everyone = mark;
     Ok(())
 }
 
@@ -352,7 +360,10 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     );
     let settings: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(kept_settings(cluster))?)?;
-    let tenir = settings["tenir"].as_str().context("Tenir's image")?.to_owned();
+    let tenir = settings["tenir"]
+        .as_str()
+        .context("Tenir's image")?
+        .to_owned();
     let in_cluster = settings["inCluster"]
         .as_str()
         .context("the registry's address")?
@@ -380,7 +391,8 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         settings: trial,
     }));
     let repo = keeper.host.repository().to_owned();
-    let w = tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{AGENT}")).map_err(anyhow::Error::msg)?;
+    let w = tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{AGENT}"))
+        .map_err(anyhow::Error::msg)?;
     let lab = super::common::lab();
 
     // 0. notes serves on one version, as agent-first leaves it.
@@ -389,7 +401,10 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         !first.trying && first.next.is_none() && first.earlier.is_empty(),
         "notes is not placed and serving on one version: {first:?}"
     );
-    let v1 = first.version_name().map_err(anyhow::Error::msg)?.to_string();
+    let v1 = first
+        .version_name()
+        .map_err(anyhow::Error::msg)?
+        .to_string();
     let file1 = file(cluster)?;
     let suspend_after = Duration::from_secs(file1.settings.suspend_after.seconds());
     ensure!(
@@ -467,7 +482,12 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         &format!("{base}/notes"),
         Some(NOTE),
     )?;
-    ensure!(wrote.status == 201, "caller-a's note in ver-old got {} {}", wrote.status, wrote.body);
+    ensure!(
+        wrote.status == 201,
+        "caller-a's note in ver-old got {} {}",
+        wrote.status,
+        wrote.body
+    );
     let (old, old_template) = actor_of(cluster, &api, &before).await?;
     let t1 = template_in(&repo, &v1)?;
     ensure!(
@@ -504,7 +524,10 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     )
     .await?;
     let second = entry(&repo)?;
-    trace.write("record/entry-after-v2.json", &serde_json::to_string_pretty(&second)?);
+    trace.write(
+        "record/entry-after-v2.json",
+        &serde_json::to_string_pretty(&second)?,
+    );
     ensure!(
         second.version_name().map_err(anyhow::Error::msg)?.as_str() == v2
             && second.earlier.iter().any(|e| e.name.as_str() == v1)
@@ -536,7 +559,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     );
     let (still, _) = template_of(cluster, &api, &old).await?;
     ensure!(still == t1, "ver-old's actor moved to {still} with no mark");
-    trace.say(format!("ver-old still runs on v1's template {t1}, and reads its note"));
+    trace.say(format!(
+        "ver-old still runs on v1's template {t1}, and reads its note"
+    ));
     let known: Vec<String> = actors(cluster, &api, trace, "after-v2")
         .await?
         .into_iter()
@@ -551,7 +576,12 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         &format!("{base}/notes"),
         Some("a note on the second version"),
     )?;
-    ensure!(opened.status == 201, "ver-new: {} {}", opened.status, opened.body);
+    ensure!(
+        opened.status == 201,
+        "ver-new: {} {}",
+        opened.status,
+        opened.body
+    );
     let (new, new_template) = actor_of(cluster, &api, &known).await?;
     ensure!(
         new_template == t2,
@@ -608,7 +638,11 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         trace.say(format!("the keeper opened: {title}"));
     }
     ensure!(
-        met && opened == [tenir_keeper::materialise::beside_title(&w, &lab), switch3.clone()],
+        met && opened
+            == [
+                tenir_keeper::materialise::beside_title(&w, &lab),
+                switch3.clone()
+            ],
         "after alice's resize to 224Mi, marked move everyone, the keeper opened {opened:?} and {} its switch",
         if met { "opened" } else { "went idle before" }
     );
@@ -682,7 +716,10 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         true,
     )
     .await?;
-    ensure!(opened.is_empty(), "after the switch, the keeper opened {opened:?}");
+    ensure!(
+        opened.is_empty(),
+        "after the switch, the keeper opened {opened:?}"
+    );
     let file3 = file(cluster)?;
     ensure!(
         file3.settings.move_everyone.as_ref().map(|m| m.as_str()) == Some(v3.as_str()),
@@ -718,11 +755,12 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // session a trial did not end goes after 10 idle minutes.
     let off = Instant::now();
     loop {
-        let on: Vec<(String, String, ate::ActorState)> = actors(cluster, &api, trace, "before-the-drops")
-            .await?
-            .into_iter()
-            .filter(|(_, t, s)| (*t == t1 || *t == t2) && *s != ate::ActorState::Deleting)
-            .collect();
+        let on: Vec<(String, String, ate::ActorState)> =
+            actors(cluster, &api, trace, "before-the-drops")
+                .await?
+                .into_iter()
+                .filter(|(_, t, s)| (*t == t1 || *t == t2) && *s != ate::ActorState::Deleting)
+                .collect();
         if on.is_empty() {
             trace.say(format!(
                 "no actor is left on v1 or v2 {:.0} s after the moves",
@@ -750,7 +788,10 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     )
     .await?;
     let last = entry(&repo)?;
-    ensure!(last.earlier.is_empty(), "notes keeps earlier versions: {last:?}");
+    ensure!(
+        last.earlier.is_empty(),
+        "notes keeps earlier versions: {last:?}"
+    );
     let gone_from = Instant::now();
     loop {
         let control = api.control(cluster).await?;

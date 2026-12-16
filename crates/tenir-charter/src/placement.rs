@@ -149,7 +149,8 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
             // over it, and tried again. Over an agent that serves, a new
             // version is placed beside it, its next version serves once it
             // passed, and an earlier version serves again.
-            let switched = was.is_some_and(|was| was.switched().and_then(Result::ok).as_ref() == Some(entry));
+            let switched =
+                was.is_some_and(|was| was.switched().and_then(Result::ok).as_ref() == Some(entry));
             if let Some(was) = was
                 .filter(|was| !(was.trying && entry.trying))
                 .filter(|_| !switched)
@@ -329,7 +330,10 @@ fn version_faults(
             .cloned()
             .collect();
         earlier.extend(was.as_version().ok());
-        if name(entry).as_ref() != Some(&back.name) || entry.earlier != earlier || entry.next.is_some() {
+        if name(entry).as_ref() != Some(&back.name)
+            || entry.earlier != earlier
+            || entry.next.is_some()
+        {
             faults.push(format!(
                 "places {w} back on its earlier version {} other than as it goes back: that version keeps its name, the version that served joins the earlier ones, and no next version is left",
                 back.name
@@ -1044,7 +1048,10 @@ mod tests {
         assert_eq!(faults(&base, &beside), Vec::<String>::new());
         assert_eq!(
             notes(&base, &beside),
-            [("workload growth/release-helper replaced on lab: next".to_owned(), false)],
+            [(
+                "workload growth/release-helper replaced on lab: next".to_owned(),
+                false
+            )],
             "placing beside is a placement again, of the charter's class"
         );
         // A next version that is not the accepted file.
@@ -1052,7 +1059,9 @@ mod tests {
         wrong.next.as_mut().unwrap().allocation.at_once = 3;
         let errors = faults(&base, &with(&accepted_new, wrong));
         assert!(
-            errors.iter().any(|e| e.contains("a next version with another allocation than its accepted file")),
+            errors.iter().any(
+                |e| e.contains("a next version with another allocation than its accepted file")
+            ),
             "{errors:#?}"
         );
         // A next version with another per.
@@ -1060,13 +1069,21 @@ mod tests {
         let tenant = &mut per.workloads.get_mut(&w).unwrap().workload;
         tenant.serve.as_mut().unwrap().per = tenir_record::agent::Per::Tenant;
         let tenant = tenant.clone();
-        let errors = faults(&with(&per, entry.clone()), &with(&per, entry.beside(&w, &tenant).unwrap()));
-        assert!(errors.iter().any(|e| e.contains("serve.per")), "{errors:#?}");
+        let errors = faults(
+            &with(&per, entry.clone()),
+            &with(&per, entry.beside(&w, &tenant).unwrap()),
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("serve.per")),
+            "{errors:#?}"
+        );
         // Swapped in place: refused, as before.
         let swapped = PlacedAgent::of(&w, &file, entry.placed_at).unwrap();
         let errors = faults(&base, &with(&accepted_new, swapped.clone()));
         assert!(
-            errors.iter().any(|e| e.contains("which is a new version: a new version is placed beside the one that serves")),
+            errors.iter().any(|e| e.contains(
+                "which is a new version: a new version is placed beside the one that serves"
+            )),
             "{errors:#?}"
         );
 
@@ -1085,8 +1102,14 @@ mod tests {
             )]
         );
         // A switch while the accepted file is no longer the next version.
-        let errors = faults(&with(&serving, beside_entry.clone()), &with(&serving, switched_entry.clone()));
-        assert!(errors.iter().any(|e| e.contains("than its accepted file")), "{errors:#?}");
+        let errors = faults(
+            &with(&serving, beside_entry.clone()),
+            &with(&serving, switched_entry.clone()),
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("than its accepted file")),
+            "{errors:#?}"
+        );
         // The switch with anything else: no switch, and refused.
         let mut more = switched_entry.clone();
         more.earlier.clear();
@@ -1099,7 +1122,10 @@ mod tests {
         assert_eq!(faults(&switched, &dropped), Vec::<String>::new());
         assert_eq!(
             notes(&switched, &dropped),
-            [(format!("agent growth/release-helper drops its version {old} on lab"), true)]
+            [(
+                format!("agent growth/release-helper drops its version {old} on lab"),
+                true
+            )]
         );
 
         // Back: the first form accepted again serves again, no trial.
@@ -1111,7 +1137,12 @@ mod tests {
         renamed.platforms.get_mut(&lab()).unwrap().agents[0].version =
             Some(tenir_record::Name::new("v00000000").unwrap());
         let errors = faults(&before_back, &renamed);
-        assert!(errors.iter().any(|e| e.contains("other than as it goes back")), "{errors:#?}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("other than as it goes back")),
+            "{errors:#?}"
+        );
     }
 
     /// An agent tried before it serves, and a trial's entry, come off at

@@ -944,14 +944,25 @@ fn a_placed_agent_s_file_names_each_live_version_and_one_version_renders_as_befo
     assert_eq!(file.validate(), vec![]);
     let text = serde_saphyr::to_string(&file).unwrap();
     let driver = AgentFile::read_for_driver(&text).unwrap();
-    let names: Vec<&str> = file.settings.versions.iter().map(|v| v.name.as_str()).collect();
+    let names: Vec<&str> = file
+        .settings
+        .versions
+        .iter()
+        .map(|v| v.name.as_str())
+        .collect();
     assert_eq!(names, [new.as_str(), "v9f8e7d6c"]);
     assert!(driver.usable(&name("v9f8e7d6c")).is_some());
     assert_eq!(file.settings.new_sessions, new);
     assert_eq!(file.settings.move_everyone, None);
     let trial = trial_caller(&w.team).unwrap();
     assert!(file.settings.callers.contains(&trial));
-    assert!(alone.settings.callers.iter().all(|c| file.settings.callers.contains(c)));
+    assert!(
+        alone
+            .settings
+            .callers
+            .iter()
+            .all(|c| file.settings.callers.contains(c))
+    );
     assert_eq!(
         file.templates[0], alone.templates[0],
         "the version that serves keeps its template"
@@ -963,20 +974,42 @@ fn a_placed_agent_s_file_names_each_live_version_and_one_version_renders_as_befo
             .map(|e| e.name.clone())
             .collect()
     };
-    assert!(env(1).contains(&"ANTHROPIC_API_KEY".to_owned()), "{:?}", env(1));
-    assert!(!env(0).contains(&"ANTHROPIC_API_KEY".to_owned()), "{:?}", env(0));
+    assert!(
+        env(1).contains(&"ANTHROPIC_API_KEY".to_owned()),
+        "{:?}",
+        env(1)
+    );
+    assert!(
+        !env(0).contains(&"ANTHROPIC_API_KEY".to_owned()),
+        "{:?}",
+        env(0)
+    );
     let hosts = serde_json::to_string(&file.egress).unwrap();
-    assert!(hosts.contains("api.openai.com") && hosts.contains("api.anthropic.com"), "{hosts}");
+    assert!(
+        hosts.contains("api.openai.com") && hosts.contains("api.anthropic.com"),
+        "{hosts}"
+    );
 
     let mut serving = beside.switched().unwrap().unwrap();
     serving.serve.move_everyone = true;
     let after = placed_agent_file(&serving, &charter).unwrap();
     assert_eq!(after.validate(), vec![]);
-    let names: Vec<&str> = after.settings.versions.iter().map(|v| v.name.as_str()).collect();
+    let names: Vec<&str> = after
+        .settings
+        .versions
+        .iter()
+        .map(|v| v.name.as_str())
+        .collect();
     assert_eq!(names, ["v9f8e7d6c", new.as_str()]);
     assert_eq!(after.settings.new_sessions.as_str(), "v9f8e7d6c");
     assert_eq!(after.settings.move_everyone, Some(name("v9f8e7d6c")));
     assert!(!after.settings.callers.contains(&trial));
-    assert_eq!(after.templates[1], alone.templates[0], "the earlier version's template stays");
-    assert_eq!(after.templates[0].name, file.templates[1].name, "the tried template serves");
+    assert_eq!(
+        after.templates[1], alone.templates[0],
+        "the earlier version's template stays"
+    );
+    assert_eq!(
+        after.templates[0].name, file.templates[1].name,
+        "the tried template serves"
+    );
 }

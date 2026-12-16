@@ -164,7 +164,12 @@ mod tests {
         let (run, left) = full_run(1);
         assert_eq!(
             left,
-            ["agent-first", "agent-sessions", "agent-fault-worker", "agent-version"]
+            [
+                "agent-first",
+                "agent-sessions",
+                "agent-fault-worker",
+                "agent-version"
+            ]
         );
         let before: Vec<&str> = ALL
             .iter()

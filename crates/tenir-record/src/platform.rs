@@ -37,10 +37,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::Version;
+use crate::agent::{KeptDir, UrlPath};
 use crate::charter::WorkloadType;
 use crate::name::{Id, Name};
 use crate::parse::{Errors, FieldError, Validate};
-use crate::agent::{KeptDir, UrlPath};
 use crate::values::{Date, Duration, ImageRef, Quantity, Timestamp, WorkloadRef};
 use crate::workload::{
     Keep, Run, Schedule, Serve, WhileOpen, Workload, WorkloadAllocation, WorkloadKind,
@@ -430,7 +430,11 @@ impl PlacedAgent {
             ready: self.serve.ready.clone(),
             cpu: self.allocation.cpu.clone(),
             memory: self.allocation.memory.clone(),
-            files: self.keep.as_ref().map(|k| k.files.clone()).unwrap_or_default(),
+            files: self
+                .keep
+                .as_ref()
+                .map(|k| k.files.clone())
+                .unwrap_or_default(),
             model: self.reach.model.clone(),
         })
     }
@@ -550,7 +554,11 @@ impl PlacedAgent {
     /// sessions get again, when it is one of the earlier live versions: no
     /// trial, since it served. This entry's version joins the earlier ones,
     /// and a next version, which the accepted file no longer is, goes.
-    pub fn back_to(&self, workload: &WorkloadRef, accepted: &Workload) -> Option<Result<Self, String>> {
+    pub fn back_to(
+        &self,
+        workload: &WorkloadRef,
+        accepted: &Workload,
+    ) -> Option<Result<Self, String>> {
         let back = self.earlier_of(accepted)?;
         Some(
             Self::of(workload, accepted, self.placed_at).and_then(|mut entry| {
@@ -958,7 +966,10 @@ impl Validate for Platform {
                 if next.workload != a.workload {
                     errors.push(
                         format!("{field}.next.workload"),
-                        format!("is {}, and the next version is {}'s", next.workload, a.workload),
+                        format!(
+                            "is {}, and the next version is {}'s",
+                            next.workload, a.workload
+                        ),
                     );
                 }
                 if next.image.digest().is_none() {

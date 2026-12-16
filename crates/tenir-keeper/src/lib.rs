@@ -3149,7 +3149,12 @@ where
                 // An earlier version of an agent that no session is on goes.
                 let mut versions_said = BTreeMap::new();
                 if let Some(status) = self
-                    .drop_versions(&record, &platform, &mut versions_said, &mut serving_found.waits)
+                    .drop_versions(
+                        &record,
+                        &platform,
+                        &mut versions_said,
+                        &mut serving_found.waits,
+                    )
                     .await?
                 {
                     return Ok(status);

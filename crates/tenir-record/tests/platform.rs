@@ -311,8 +311,7 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
     .unwrap()
 }
 
-const NEW_IMAGE: &str =
-    "ghcr.io/acme/agents/notes@sha256:9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0";
+const NEW_IMAGE: &str = "ghcr.io/acme/agents/notes@sha256:9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0";
 
 fn notes_ref() -> tenir_record::values::WorkloadRef {
     tenir_record::values::WorkloadRef::parse("growth/notes").unwrap()
@@ -334,16 +333,28 @@ fn a_new_version_is_placed_beside_switched_to_gone_back_from_and_dropped() {
     use tenir_record::values::Timestamp;
 
     let at = Timestamp::parse("2026-12-10T09:00:00Z").unwrap();
-    let v1 = PlacedAgent::of(&notes_ref(), &notes(|t| t.to_owned()), Some(at.clone())).unwrap();
+    let v1 = PlacedAgent::of(&notes_ref(), &notes(|t| t.to_owned()), Some(at)).unwrap();
     assert_eq!(v1.version_name().unwrap().as_str(), "v4be1a3c5");
     assert_eq!(v1.version, None, "a first version's name is its image's");
 
-    let image = notes(|t| t.replace(&t[t.find("ghcr").unwrap()..t.find("\nserve").unwrap()], NEW_IMAGE));
+    let image = notes(|t| {
+        t.replace(
+            &t[t.find("ghcr").unwrap()..t.find("\nserve").unwrap()],
+            NEW_IMAGE,
+        )
+    });
     let beside = v1.beside(&notes_ref(), &image).unwrap();
     let next = beside.next.as_deref().unwrap();
     assert_eq!(next.version_name().unwrap().as_str(), "v9f8e7d6c");
-    assert_eq!((next.version.as_ref(), next.placed_at.as_ref()), (None, None));
-    assert_eq!(beside.without_next(), v1, "the version that serves stays as it is");
+    assert_eq!(
+        (next.version.as_ref(), next.placed_at.as_ref()),
+        (None, None)
+    );
+    assert_eq!(
+        beside.without_next(),
+        v1,
+        "the version that serves stays as it is"
+    );
 
     let resized = notes(|t| t.replace("memory: 1Gi", "memory: 2Gi"));
     let resize = v1.beside(&notes_ref(), &resized).unwrap();
@@ -352,12 +363,15 @@ fn a_new_version_is_placed_beside_switched_to_gone_back_from_and_dropped() {
         name.as_str().starts_with("v4be1a3c5-") && name.as_str().len() == "v4be1a3c5-".len() + 6,
         "{name}"
     );
-    assert_eq!(resize.next.as_deref().unwrap().version.as_ref(), Some(&name));
+    assert_eq!(
+        resize.next.as_deref().unwrap().version.as_ref(),
+        Some(&name)
+    );
 
     let switched = beside.switched().unwrap().unwrap();
     assert_eq!(switched.image.as_str(), NEW_IMAGE);
     assert_eq!(switched.version_name().unwrap().as_str(), "v9f8e7d6c");
-    assert_eq!(switched.placed_at, Some(at.clone()));
+    assert_eq!(switched.placed_at, Some(at));
     assert_eq!(switched.next, None);
     assert_eq!(switched.earlier, vec![v1.as_version().unwrap()]);
     assert_eq!(switched.live_names().len(), 2);
@@ -367,28 +381,56 @@ fn a_new_version_is_placed_beside_switched_to_gone_back_from_and_dropped() {
     let resize_serves = resize.switched().unwrap().unwrap();
     assert_eq!(resize_serves.version_name().unwrap(), name);
     let then = resize_serves.beside(&notes_ref(), &image).unwrap();
-    assert_eq!(then.next.as_deref().unwrap().version_name().unwrap().as_str(), "v9f8e7d6c");
+    assert_eq!(
+        then.next
+            .as_deref()
+            .unwrap()
+            .version_name()
+            .unwrap()
+            .as_str(),
+        "v9f8e7d6c"
+    );
 
     // Going back to the first form, while a next version is beside.
-    let over = switched
-        .beside(&notes_ref(), &resized.clone())
-        .unwrap();
+    let over = switched.beside(&notes_ref(), &resized.clone()).unwrap();
     assert!(over.next.is_some());
-    let back = over.back_to(&notes_ref(), &notes(|t| t.to_owned())).unwrap().unwrap();
+    let back = over
+        .back_to(&notes_ref(), &notes(|t| t.to_owned()))
+        .unwrap()
+        .unwrap();
     assert_eq!(back.version_name().unwrap().as_str(), "v4be1a3c5");
     assert_eq!(back.version, None);
-    assert_eq!(back.next, None, "the accepted file is no longer the next version");
+    assert_eq!(
+        back.next, None,
+        "the accepted file is no longer the next version"
+    );
     assert_eq!(back.placed_at, Some(at));
     assert_eq!(
-        back.earlier.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        back.earlier
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
         ["v9f8e7d6c"]
     );
-    assert!(over.back_to(&notes_ref(), &resized).is_none(), "no earlier version is that form");
+    assert!(
+        over.back_to(&notes_ref(), &resized).is_none(),
+        "no earlier version is that form"
+    );
 
     // An earlier version goes alone; the one that serves never does.
     let dropped = switched.dropped(&v1.version_name().unwrap()).unwrap();
-    assert_eq!(dropped, PlacedAgent { earlier: Vec::new(), ..switched.clone() });
-    assert!(switched.dropped(&switched.version_name().unwrap()).is_none());
+    assert_eq!(
+        dropped,
+        PlacedAgent {
+            earlier: Vec::new(),
+            ..switched.clone()
+        }
+    );
+    assert!(
+        switched
+            .dropped(&switched.version_name().unwrap())
+            .is_none()
+    );
 }
 
 /// The record refuses an entry whose versions are not what Tenir writes: a
@@ -419,17 +461,26 @@ fn an_entry_s_versions_are_held_to_their_shape() {
             .collect::<Vec<String>>()
     };
     assert_eq!(errors(beside.clone()), Vec::<String>::new());
-    assert_eq!(errors(beside.switched().unwrap().unwrap()), Vec::<String>::new());
+    assert_eq!(
+        errors(beside.switched().unwrap().unwrap()),
+        Vec::<String>::new()
+    );
     let trying = PlacedAgent {
         trying: true,
         ..beside.clone()
     };
     assert!(
-        errors(trying).iter().any(|e| e.contains("agents[0].next") && e.contains("have one version")),
+        errors(trying)
+            .iter()
+            .any(|e| e.contains("agents[0].next") && e.contains("have one version")),
     );
     let mut twice = beside.switched().unwrap().unwrap();
     twice.earlier.push(twice.earlier[0].clone());
-    assert!(errors(twice).iter().any(|e| e.contains("named more than once")));
+    assert!(
+        errors(twice)
+            .iter()
+            .any(|e| e.contains("named more than once"))
+    );
     let mut nested = beside.clone();
     nested.next.as_mut().unwrap().trying = true;
     assert!(
@@ -437,4 +488,22 @@ fn an_entry_s_versions_are_held_to_their_shape() {
             .iter()
             .any(|e| e.contains("agents[0].next") && e.contains("the accepted file's entry alone")),
     );
+}
+
+/// The keeper's own resize of an agent is a new version, and the "move
+/// everyone" mark holds for the version it came with alone: the resize sets
+/// the memory and drops the mark, and nothing else changes. Fails when a
+/// resize keeps the mark, which the gate refuses on a later version.
+#[test]
+fn the_keeper_s_resize_drops_move_everyone() {
+    let marked = notes(|t| t.replace("  per: session\n", "  per: session\n  moveEveryone: true\n"));
+    assert!(marked.serve.as_ref().unwrap().move_everyone);
+    let memory = tenir_record::values::Quantity::parse("2Gi").unwrap();
+    let resized = marked.resized_memory(memory.clone());
+    assert_eq!(resized.allocation.as_ref().unwrap().memory, memory);
+    assert!(!resized.serve.as_ref().unwrap().move_everyone);
+    let mut back = resized.clone();
+    back.allocation = marked.allocation.clone();
+    back.serve.as_mut().unwrap().move_everyone = true;
+    assert_eq!(back, marked, "nothing else changes");
 }

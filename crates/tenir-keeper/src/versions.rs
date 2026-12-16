@@ -55,8 +55,8 @@ fn earlier_templates(
     entry: &PlacedAgent,
     charter: &tenir_record::Charter,
 ) -> Result<Vec<(String, String)>, String> {
-    let file = tenir_packs::render::agent::placed_agent_file(entry, charter)
-        .map_err(|e| e.join("; "))?;
+    let file =
+        tenir_packs::render::agent::placed_agent_file(entry, charter).map_err(|e| e.join("; "))?;
     Ok(entry
         .earlier
         .iter()
@@ -100,7 +100,9 @@ where
                 Err(why) => {
                     said.insert(
                         w.clone(),
-                        format!("it keeps its earlier versions: its file cannot be rendered: {why}"),
+                        format!(
+                            "it keeps its earlier versions: its file cannot be rendered: {why}"
+                        ),
                     );
                     continue;
                 }
