@@ -91,7 +91,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, ensure};
-use tenir_record::agent::AgentFile;
+use tenir_record::agent::{AgentFile, SessionSettings};
 use tenir_substrate::control::{ActorExt, ate};
 
 use super::{AGENT, CALLERS, Caller, Calls, LEASE, RUNS, SESSION, TEAM, Trace, notes_of};
