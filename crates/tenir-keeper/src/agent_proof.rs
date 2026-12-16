@@ -730,8 +730,19 @@ pub fn read(log: &str) -> Option<Seen> {
                     .collect();
                 s.why.truncate(100);
                 for w in &mut s.why {
-                    w.why = w.why.chars().take(WHY_CHARS_MAX).collect();
+                    // What the agent said may reach the record and the
+                    // team: through Tenir's secret filter first.
+                    w.why = tenir_secrets::filter(
+                        &w.why.chars().take(WHY_CHARS_MAX).collect::<String>(),
+                    )
+                    .text;
                 }
+            }
+            if let Some(why) = seen.resume.as_mut().and_then(|r| r.why.as_mut()) {
+                *why = tenir_secrets::filter(why).text;
+            }
+            if let Some(error) = seen.error.as_mut() {
+                *error = tenir_secrets::filter(error).text;
             }
             seen
         })
@@ -819,7 +830,11 @@ pub fn verdict(plan: &Plan, seen: &Seen) -> Verdict {
                 scenario.required,
                 got.why
                     .iter()
-                    .find(|w| got.runs.chars().nth(w.run as usize - 1) == Some('n'))
+                    .find(|w| w
+                        .run
+                        .checked_sub(1)
+                        .and_then(|i| got.runs.chars().nth(i as usize))
+                        == Some('n'))
                     .map(|w| format!(" (run {}, step {}: {})", w.run, w.step, w.why))
                     .unwrap_or_default()
             )),
@@ -1795,6 +1810,24 @@ mod tests {
         );
         let (entry, dir) = notes_entry(str::to_owned);
         assert_eq!(super::plan(&entry, &dir, "t").unwrap().answer_seconds, 60);
+    }
+
+    /// A line read back passes what the agent said through the secret
+    /// filter, and a run numbered 0 is read without a fault.
+    #[test]
+    fn a_line_read_back_hides_a_secret_and_takes_a_run_0() {
+        let mut s = seen(&["pfn"], None);
+        s.scenarios[0].why[0].why = "answered 500: ANTHROPIC_API_KEY=sk-ant-api03-Kx9mP2nQ8rT4vW7yZ3cF6hJ1lN5sA9bD2eG5kM8pR1tX4zB7".into();
+        s.scenarios[0].why[1].run = 0;
+        let back = read(&line(&s)).unwrap();
+        assert!(
+            !back.scenarios[0].why[0].why.contains("Kx9mP2nQ8rT4"),
+            "{back:?}"
+        );
+        assert!(matches!(
+            verdict(&plan(&[(3, 3)], None), &back),
+            Verdict::Unmet(_)
+        ));
     }
 
     #[test]
