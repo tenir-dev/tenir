@@ -256,16 +256,7 @@ pub trait Trials: Send + Sync {
     /// The proof Jobs that have not ended in the runs namespaces of
     /// `teams`: the agent and the version each proves. One proof's Job runs
     /// at a time for the whole platform.
-    fn running_proofs<'a>(
-        &'a self,
-        _teams: &'a [tenir_record::Name],
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Vec<(tenir_record::values::WorkloadRef, tenir_record::Name)>>
-                + Send
-                + 'a,
-        >,
-    > {
+    fn running_proofs<'a>(&'a self, _teams: &'a [tenir_record::Name]) -> RunningProofs<'a> {
         Box::pin(async { Vec::new() })
     }
     /// Starts the proof Job of a placed agent, annotated with its proof.
@@ -285,6 +276,16 @@ pub trait Trials: Send + Sync {
         Box::pin(async {})
     }
 }
+
+/// The proof Jobs that have not ended: the agent and the version each
+/// proves ([`Trials::running_proofs`]).
+pub type RunningProofs<'a> = Pin<
+    Box<
+        dyn Future<Output = Vec<(tenir_record::values::WorkloadRef, tenir_record::Name)>>
+            + Send
+            + 'a,
+    >,
+>;
 
 /// Where a placed agent's proof Job is.
 #[derive(Debug, Clone, PartialEq)]
@@ -1071,16 +1072,7 @@ impl Trials for ClusterTrials {
         )
     }
 
-    fn running_proofs<'a>(
-        &'a self,
-        teams: &'a [tenir_record::Name],
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Vec<(tenir_record::values::WorkloadRef, tenir_record::Name)>>
-                + Send
-                + 'a,
-        >,
-    > {
+    fn running_proofs<'a>(&'a self, teams: &'a [tenir_record::Name]) -> RunningProofs<'a> {
         Box::pin(async move {
             use tenir_packs::render::session_driver as sd;
             let mut running = Vec::new();
