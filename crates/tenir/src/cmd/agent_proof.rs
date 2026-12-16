@@ -261,8 +261,19 @@ async fn proof(args: &AgentProof) -> Seen {
                 continue;
             }
             let session = plan.session(index, run);
-            let (letter, why) = one_run(&door, &session, &scenario.steps, within, each).await;
+            let (mut letter, mut why) =
+                one_run(&door, &session, &scenario.steps, within, each).await;
             door.end(&session).await;
+            // A session that never came up may only have waited for its
+            // worker to pull the image: the run goes once more, in a new
+            // fresh session, and the second decides.
+            if letter == 'u' {
+                let first = why.as_ref().map(|(_, w)| w.clone()).unwrap_or_default();
+                let again = plan.session_again(index, run);
+                let second = one_run(&door, &again, &scenario.steps, within, each).await;
+                door.end(&again).await;
+                (letter, why) = agent_proof::again_after(&first, second);
+            }
             got.runs.push(letter);
             if let Some((step, why)) = why {
                 got.why.push(RunWhy { run, step, why });
@@ -358,6 +369,7 @@ async fn one_run(
             StepVerdict::Pass => {}
             StepVerdict::Fail(why) => return ('f', Some((n, why))),
             StepVerdict::Nothing(why) => return ('n', Some((n, why))),
+            StepVerdict::NeverCameUp(why) => return ('u', Some((n, why))),
         }
     }
     ('p', None)

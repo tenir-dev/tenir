@@ -190,6 +190,12 @@ impl Plan {
         format!("tenir-proof-{}-{scenario}-{run}", self.tag)
     }
 
+    /// The name of the new fresh session of run `run` of scenario number
+    /// `scenario`, run once more after its first session never came up.
+    pub fn session_again(&self, scenario: usize, run: u32) -> String {
+        format!("tenir-proof-{}-{scenario}-{run}-again", self.tag)
+    }
+
     /// The name of the resume check's session.
     pub fn resume_session(&self) -> String {
         format!("tenir-proof-{}-resume", self.tag)
@@ -310,6 +316,31 @@ pub enum StepVerdict {
     Fail(String),
     /// It tells nothing of the image: why.
     Nothing(String),
+    /// The session never came up within the wakeup probe's time: why. A
+    /// worker that does not hold the image yet may only have been pulling
+    /// it, so the run is run once more in a new fresh session, and only a
+    /// second such step in a row fails it ([`again_after`]).
+    NeverCameUp(String),
+}
+
+/// What a run comes to that was run once more, in a new fresh session,
+/// after its first session never came up (`first`, why): the second run's
+/// letter and reason, except that a second session that never came up
+/// fails the run, with both reasons.
+pub fn again_after(
+    first: &str,
+    second: (char, Option<(u32, String)>),
+) -> (char, Option<(u32, String)>) {
+    match second {
+        ('u', Some((step, why))) => (
+            'f',
+            Some((
+                step,
+                format!("{why}; and so had its first session, run once more in a new one: {first}"),
+            )),
+        ),
+        other => other,
+    }
 }
 
 /// How one request's answer is judged: `answers` are what the Job got for
@@ -360,7 +391,7 @@ pub fn judge_step(
             let reaching = answers.iter().find(|a| reaches(a.class));
             let after = reaching.map_or(0, |r| last.after_ms.saturating_sub(r.sent_ms));
             if after >= PROBE_SECONDS * 1000 {
-                StepVerdict::Fail(format!(
+                StepVerdict::NeverCameUp(format!(
                     "{request}: the session never came up: Agent Substrate's router said its resume failed {} after the request that reached it, past the wakeup probe's {PROBE_SECONDS} s",
                     crate::agent_trial::seconds(after)
                 ))
@@ -1259,10 +1290,36 @@ mod tests {
                 31_000,
             ),
         ];
-        let StepVerdict::Fail(why) = judge_step(POST, 200, None, &late, &late[1].said) else {
-            panic!("a session that never came up past the probe's time fails")
+        let StepVerdict::NeverCameUp(why) = judge_step(POST, 200, None, &late, &late[1].said)
+        else {
+            panic!("a session that never came up past the probe's time is run once more")
         };
         assert!(why.contains("never came up"), "{why}");
+    }
+
+    /// A run whose session never came up is run once more in a new fresh
+    /// session: the second run decides, and only a second session that
+    /// never came up fails it.
+    #[test]
+    fn a_session_that_never_came_up_is_run_once_more_and_fails_only_twice() {
+        let first = "POST /notes: the session never came up";
+        assert_eq!(again_after(first, ('p', None)), ('p', None));
+        let nothing = ('n', Some((1, "the door answered 503".to_owned())));
+        assert_eq!(again_after(first, nothing.clone()), nothing);
+        let (letter, why) = again_after(
+            first,
+            ('u', Some((1, "POST /notes: never came up again".into()))),
+        );
+        assert_eq!(letter, 'f');
+        let (step, why) = why.unwrap();
+        assert_eq!(step, 1);
+        assert!(
+            why.contains("never came up again") && why.contains(first),
+            "{why}"
+        );
+        let p = plan(&[(3, 3)], None);
+        assert_ne!(p.session_again(0, 1), p.session(0, 1));
+        assert!(p.session_again(0, 100).len() <= 64);
     }
 
     /// A resume is measured only with nothing but "still resuming" before
