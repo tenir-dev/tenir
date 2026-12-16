@@ -124,7 +124,7 @@ data:
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       connect_timeout: 2s
       load_assignment:
-        cluster_name: routes-e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
+        cluster_name: routes-229faec2bf690c23c7114bbb2117b94c20bd0f84631be83d89f1dcd1ab73fde5
         endpoints:
         - lb_endpoints:
           - endpoint:
@@ -132,7 +132,7 @@ data:
                 socket_address:
                   address: "127.0.0.1"
                   port_value: 8081
-      name: routes-e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
+      name: routes-229faec2bf690c23c7114bbb2117b94c20bd0f84631be83d89f1dcd1ab73fde5
       type: STATIC
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       cluster_type:
@@ -392,7 +392,7 @@ data:
           - name: envoy.filters.http.upstream_codec
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.upstream_codec.v3.UpstreamCodec
-    version_info: e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
+    version_info: 229faec2bf690c23c7114bbb2117b94c20bd0f84631be83d89f1dcd1ab73fde5
   lds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.listener.v3.Listener
@@ -890,7 +890,7 @@ data:
                     append_action: OVERWRITE_IF_EXISTS_OR_ADD
                     header:
                       key: tenir-door-status
-                      value: e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
+                      value: 229faec2bf690c23c7114bbb2117b94c20bd0f84631be83d89f1dcd1ab73fde5
             http_filters:
             - name: envoy.filters.http.router
               typed_config:
@@ -964,7 +964,7 @@ data:
             stat_prefix: stop
       ignore_global_conn_limit: true
       name: stop
-    version_info: e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
+    version_info: 229faec2bf690c23c7114bbb2117b94c20bd0f84631be83d89f1dcd1ab73fde5
   rds.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
@@ -982,10 +982,10 @@ data:
             headers:
             - name: tenir-door-status
               string_match:
-                exact: e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
-            path: /routes/e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
+                exact: 229faec2bf690c23c7114bbb2117b94c20bd0f84631be83d89f1dcd1ab73fde5
+            path: /routes/229faec2bf690c23c7114bbb2117b94c20bd0f84631be83d89f1dcd1ab73fde5
           route:
-            cluster: routes-e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
+            cluster: routes-229faec2bf690c23c7114bbb2117b94c20bd0f84631be83d89f1dcd1ab73fde5
             prefix_rewrite: /ready
             timeout: 5s
           typed_per_filter_config:
@@ -1047,6 +1047,47 @@ data:
           typed_per_filter_config:
             hold_to_team:
               "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+        - direct_response:
+            body:
+              inline_string: |
+                the session driver answers this call itself
+            status: 502
+          match:
+            safe_regex:
+              regex: /claims/triage-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/(_|%5[Ff])([tT]|%[75]4)([eE]|%[64]5)([nN]|%[64][Ee])([iI]|%[64]9)([rR]|%[75]2)/suspend/*
+          metadata:
+            filter_metadata:
+              tenir.door:
+                route: candidate
+                team: claims
+          name: claims/triage-helper/_candidate
+          typed_per_filter_config:
+            ext_authz_claims:
+              "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+              config:
+                "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                check_settings:
+                  context_extensions:
+                    route: claims/triage-helper/_candidate
+                  grpc_service:
+                    envoy_grpc:
+                      cluster_name: driver_claims
+                    timeout: 30s
+            hold_to_team:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+              rbac:
+                rules:
+                  action: ALLOW
+                  policies:
+                    own-team:
+                      permissions:
+                      - header:
+                          name: ate-target-actor
+                          string_match:
+                            safe_regex:
+                              regex: claims/[a-z0-9]([a-z0-9-]*[a-z0-9])?
+                      principals:
+                      - any: true
         - direct_response:
             body:
               inline_string: |
@@ -1216,6 +1257,47 @@ data:
                           string_match:
                             safe_regex:
                               regex: claims/[a-z0-9]([a-z0-9-]*[a-z0-9])?
+                      principals:
+                      - any: true
+        - direct_response:
+            body:
+              inline_string: |
+                the session driver answers this call itself
+            status: 502
+          match:
+            safe_regex:
+              regex: /growth/release-helper/_candidate/[a-z0-9]([a-z0-9-]*[a-z0-9])?/(_|%5[Ff])([tT]|%[75]4)([eE]|%[64]5)([nN]|%[64][Ee])([iI]|%[64]9)([rR]|%[75]2)/suspend/*
+          metadata:
+            filter_metadata:
+              tenir.door:
+                route: candidate
+                team: growth
+          name: growth/release-helper/_candidate
+          typed_per_filter_config:
+            ext_authz_growth:
+              "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+              config:
+                "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                check_settings:
+                  context_extensions:
+                    route: growth/release-helper/_candidate
+                  grpc_service:
+                    envoy_grpc:
+                      cluster_name: driver_growth
+                    timeout: 30s
+            hold_to_team:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
+              rbac:
+                rules:
+                  action: ALLOW
+                  policies:
+                    own-team:
+                      permissions:
+                      - header:
+                          name: ate-target-actor
+                          string_match:
+                            safe_regex:
+                              regex: growth/[a-z0-9]([a-z0-9-]*[a-z0-9])?
                       principals:
                       - any: true
         - direct_response:
@@ -1399,9 +1481,9 @@ data:
           typed_per_filter_config:
             hold_to_team:
               "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
-    version_info: e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
+    version_info: 229faec2bf690c23c7114bbb2117b94c20bd0f84631be83d89f1dcd1ab73fde5
   routes-version: |
-    e75f0bdb3bd1dd5cadd21e413e3a933e9dd357a75f7ff3a506fc6f2001d77c01
+    229faec2bf690c23c7114bbb2117b94c20bd0f84631be83d89f1dcd1ab73fde5
   sds-client.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret

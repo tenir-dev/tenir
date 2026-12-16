@@ -2527,12 +2527,13 @@ fn agent_routes(agent: &Agent) -> Vec<Value> {
         }
         route
     };
-    // `_tenir/suspend`, in any spelling, then `/`s or the end of the path.
-    let suspend = format!(
-        "{}/{}/*",
-        any_spelling(RESERVED),
-        any_spelling(SUSPEND_CALL)
-    );
+    // `_tenir` in any spelling, then `/suspend` as the call is written, then
+    // `/`s or the end of the path. Another spelling of `suspend` reaches
+    // the driver too, by the route of the other `_tenir` calls, whose 3 s
+    // may run out before a long save is done: its caller reads the door's
+    // 503, never a 204 before the save. Every spelling of `suspend` would
+    // take a pattern past the bound the longest names keep.
+    let suspend = format!("{}/{SUSPEND_CALL}/*", any_spelling(RESERVED));
     vec![
         // A candidate session's suspend: never passed on, and the driver's
         // answer waited for longer, since it comes once the save is in
@@ -2971,8 +2972,8 @@ mod tests {
                 format!("/{agent}/_candidate/v1/_tenir/suspend"),
                 format!("/{agent}/_candidate/v1/_tenir/suspend/"),
                 format!("/{agent}/_candidate/v1/_tenir/suspend?x=1"),
-                format!("/{agent}/_candidate/v1a2b3c4d/%5Ftenir/SUSPEND"),
-                format!("/{agent}/_candidate/v1/_TENIR/%73uspend"),
+                format!("/{agent}/_candidate/v1a2b3c4d/%5Ftenir/suspend"),
+                format!("/{agent}/_candidate/v1/_TENIR/suspend//"),
             ] {
                 let route = pick(&routes, &path);
                 assert!(route.get("route").is_none(), "{path} is passed on: {route}");
@@ -2987,9 +2988,12 @@ mod tests {
                     "{path}"
                 );
             }
-            // Every other call, and the serving route's, keeps the team's
-            // filter's 3 s.
+            // Every other call, the serving route's, and another spelling
+            // of the call, which the driver answers as the call by the
+            // route of the other calls, keeps the team's filter's 3 s.
             for path in [
+                format!("/{agent}/_candidate/v1/_tenir/SUSPEND"),
+                format!("/{agent}/_candidate/v1/_tenir/%73uspend"),
                 format!("/{agent}/_tenir/suspend"),
                 format!("/{agent}/_candidate/v1/_tenir/session"),
                 format!("/{agent}/_candidate/v1/_tenir/suspendx"),
@@ -3076,7 +3080,7 @@ mod tests {
                 serde_json::json!([{ "any": true }])
             );
         }
-        assert_eq!(asked, 3 * 4, "four routes of each agent ask its driver");
+        assert_eq!(asked, 3 * 5, "five routes of each agent ask its driver");
         // Without a route's own policy, the filter refuses.
         let filters = http_filters(&config);
         let team = named(&filters, TEAM_FILTER);
@@ -4637,8 +4641,8 @@ mod tests {
             .collect();
         assert_eq!(
             patterns.len(),
-            4 + 1 + 4,
-            "four matches, one rewrite, four team checks"
+            5 + 1 + 5,
+            "five matches, one rewrite, five team checks"
         );
         for pattern in patterns {
             // RE2 compiles a literal character to one instruction and each
