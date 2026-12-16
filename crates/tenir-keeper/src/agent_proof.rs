@@ -232,11 +232,13 @@ pub fn plan(entry: &PlacedAgent, dir: &WorkloadDir, tag: &str) -> Result<Plan, S
             steps: steps(name, scenario)?,
         });
     }
+    // Without its own answerWithin, an agent is given what the session
+    // driver gives it.
     let answer_seconds = entry
         .serve
         .answer_within
         .as_ref()
-        .map_or(60, |a| a.seconds());
+        .map_or(tenir_record::agent::ANSWER_LIMIT_SECONDS, |a| a.seconds());
     let resume = entry.serve.ready.as_ref().map(|ready| ResumePlan {
         ready: ready.as_str().to_owned(),
         within_ms: entry
@@ -1417,6 +1419,37 @@ mod tests {
             assert_eq!(placed_by(&proof), Some(12));
             assert!(proves(&proof, Some(12)) && !proves(&proof, Some(13)) && proves(&proof, None));
         }
+    }
+
+    /// The fixture's notes, placed as accepted, with `edit` made to its file.
+    fn notes_entry(edit: impl Fn(&str) -> String) -> (PlacedAgent, WorkloadDir) {
+        let text = edit(include_str!(
+            "../../../fixtures/records/trees/agents-placed/workloads/growth/notes/workload.yaml"
+        ));
+        let file: tenir_record::workload::Workload = tenir_record::from_yaml(&text).unwrap();
+        let w = WorkloadRef::parse("growth/notes").unwrap();
+        let entry = PlacedAgent::of(&w, &file, None).unwrap();
+        let scenario: Scenario = tenir_record::from_yaml(
+            "kind: Scenario\nversion: v1alpha1\ngoal: Keep a note\nruns: 2\nrequest: { method: POST, path: /notes, body: hi }\ncheck: { answer: { status: 201 } }\n",
+        )
+        .unwrap();
+        let dir = WorkloadDir {
+            workload: file,
+            scenarios: [(Name::new("keep").unwrap(), scenario)].into(),
+        };
+        (entry, dir)
+    }
+
+    /// An agent without its own answerWithin is given the session driver's.
+    #[test]
+    fn the_answer_time_defaults_to_the_driver_s() {
+        let (entry, dir) = notes_entry(|t| t.replace("  answerWithin: 1m\n", ""));
+        assert_eq!(
+            super::plan(&entry, &dir, "t").unwrap().answer_seconds,
+            tenir_record::agent::ANSWER_LIMIT_SECONDS
+        );
+        let (entry, dir) = notes_entry(str::to_owned);
+        assert_eq!(super::plan(&entry, &dir, "t").unwrap().answer_seconds, 60);
     }
 
     #[test]
