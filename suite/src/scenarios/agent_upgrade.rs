@@ -46,16 +46,24 @@
 //!      changelog's start and finish of each step). What an owner may see
 //!      during an upgrade is an extra resume, and a request cut once while
 //!      its worker or the router was replaced. So a try is judged as:
-//!      answered; resuming (the router's 503 that says the session is still
-//!      resuming, its 503 or 504 that names why the actor could not be
-//!      resumed yet, such as no worker with room while the workers roll, or
-//!      the door's or the driver's "try later" in full, with its
-//!      `Retry-After`), retried: each is an extra resume; cut (curl's request
-//!      reset with no answer, or Envoy's 502 or 503 for a connection reset
-//!      or refused, the router's towards the actor or the door's towards the
-//!      router), allowed once in a call and only from the start of the step
-//!      that rolls the workers or of the one that moves the router until
-//!      that step's drain time and a margin after it is done, and retried; or
+//!      answered; a retry asked (the router's 503 that says the session is
+//!      still resuming; its 503 "actor … unavailable" or 504 "… request
+//!      timed out", which name why it could not resume the actor yet, such
+//!      as no worker with room while the workers roll; or the driver's own
+//!      "try later" in full while a session opens or makes room), retried,
+//!      with no bound but the call's; no leading driver (the door's "try
+//!      later" for no replica that serves, or the driver's from a replica
+//!      that does not lead), retried, and failed from the start of the pause
+//!      to the end of the roll when such answers span more than one change
+//!      of leader, [`NO_LEADER_MOST`]; cut (curl's request reset with no
+//!      answer, or Envoy's 502 or 503 for a connection reset or refused, the
+//!      router's towards the actor or the door's towards the router),
+//!      allowed once in a call and only from the start of the step that
+//!      rolls the workers or of the one that moves the router until that
+//!      step's drain time and a margin after it is done, and retried; a
+//!      failed exec of the suite's own into the caller's pod, which is the
+//!      suite's and not the door's, retried and failed past
+//!      [`SUITE_EXEC_MOST`]; or
 //!      refused, any other answer, which fails. A call that is not answered
 //!      within [`CALL_WITHIN`] of tries fails. B must read its note at every
 //!      answer;
@@ -149,6 +157,39 @@ const RESET: &str = "upstream connect error or disconnect/reset before headers";
 /// says if the router's address answers with none.
 const NO_HOST: &str = "no healthy upstream";
 
+/// The answers of `try_later_of` that say the team's session driver does
+/// not lead.
+const NO_LEADER: [&str; 2] = [
+    "the door's try later",
+    "the driver's try later: a replica that does not lead",
+];
+/// How long, between the pause and the end of the roll, answers may say
+/// that no driver leads: one change of leader. A replica that stops hands
+/// its lease back and the other takes it at its next look; one that dies
+/// leaves the lease to run out, one lease duration, and the other takes it
+/// at its next look, within one more. Two durations of the driver's lease.
+const NO_LEADER_MOST: Duration =
+    Duration::from_secs(2 * tenir_packs::render::session_driver::LEASE_SECONDS);
+/// How many of the suite's own execs into a caller's pod may fail before
+/// what the sessions saw is not known well enough.
+const SUITE_EXEC_MOST: usize = 3;
+
+/// From the start of the pause step, its pull request's opening, which
+/// comes before its merge, to the end of the roll of the workers.
+fn roll_window(entry: &tenir_record::ChangelogEntry) -> Option<(jiff::Timestamp, jiff::Timestamp)> {
+    let pause = entry.steps.iter().find(|s| s.id.as_str() == "pause")?;
+    let roll = entry
+        .steps
+        .iter()
+        .rfind(|s| s.id.as_str() == "worker-pools")?;
+    Some((
+        pause.started_at.as_jiff(),
+        roll.finished_at
+            .as_ref()
+            .map_or_else(jiff::Timestamp::now, |t| t.as_jiff()),
+    ))
+}
+
 const NOTE_A: &str = "a note of session A kept before the upgrade";
 const NOTE_B: &str = "a note of session B kept before the upgrade";
 const NOTE_D: &str = "a note of session D kept after the upgrade";
@@ -181,10 +222,20 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
 #[derive(Debug, Clone, PartialEq)]
 enum Kind {
     Answered,
-    /// A "still resuming" or a "try later" in full, and which.
-    Resuming(String),
+    /// An answer that asks the caller to try again and names why, while a
+    /// session resumes or makes room: the router's "still resuming", its
+    /// "unavailable" or "timed out" for an actor it could not resume yet,
+    /// or the driver's own "try later" in full. Which.
+    RetryAsked(String),
+    /// A "try later" because the team's session driver does not lead: the
+    /// door's for no replica that serves, or the driver's from a replica
+    /// that does not lead. Which.
+    NoLeader(String),
     /// Cut before its answer, and how.
     Cut(String),
+    /// The suite's own exec into the caller's pod failed: no answer of the
+    /// door at all. Why.
+    SuiteExec(String),
     /// Anything else, and what it was.
     Refused(String),
 }
@@ -216,10 +267,14 @@ fn kind_of(rc: i32, answer: &Answer, at_once: u32) -> Kind {
         return Kind::Answered;
     }
     if answer.status == 503 && answer.body.contains(STILL_RESUMING) {
-        return Kind::Resuming("the router's still resuming".into());
+        return Kind::RetryAsked("the router's still resuming".into());
     }
     if let Some(later) = try_later_of(answer, at_once) {
-        return Kind::Resuming(later.into());
+        return if NO_LEADER.contains(&later) {
+            Kind::NoLeader(later.into())
+        } else {
+            Kind::RetryAsked(later.into())
+        };
     }
     // The router's own answers about the actor's resume, each with its
     // reason: unavailable (no worker has room, the router at capacity, a
@@ -229,7 +284,7 @@ fn kind_of(rc: i32, answer: &Answer, at_once: u32) -> Kind {
         && ((answer.status == 503 && body.contains(" unavailable"))
             || (answer.status == 504 && body.ends_with("request timed out")))
     {
-        return Kind::Resuming(format!("the router's {}: {body}", answer.status));
+        return Kind::RetryAsked(format!("the router's {}: {body}", answer.status));
     }
     if matches!(answer.status, 502 | 503)
         && (answer.body.starts_with(RESET) || answer.body.trim() == NO_HOST)
@@ -390,7 +445,7 @@ impl Watch {
                 };
             let kind = if rc == -1 {
                 // The suite's own exec into the caller's pod, not the door.
-                Kind::Resuming("the suite's exec into the caller's pod failed".into())
+                Kind::SuiteExec(answer.body.chars().take(300).collect())
             } else {
                 kind_of(rc, &answer, self.at_once)
             };
@@ -544,6 +599,8 @@ fn judge_tries(
 ) -> (Vec<String>, Vec<String>) {
     let mut faults = Vec::new();
     let mut said = Vec::new();
+    let mut no_leader: Vec<&Try> = Vec::new();
+    let mut suite_exec = 0;
     let step = |t: &Try| entry.map_or_else(|| "unknown".to_owned(), |e| step_at(e, t.at));
     for t in tries {
         let line = format!(
@@ -565,7 +622,15 @@ fn judge_tries(
                     }
                 }
             }
-            Kind::Resuming(_) => said.push(line),
+            Kind::RetryAsked(_) => said.push(line),
+            Kind::NoLeader(_) => {
+                said.push(line);
+                no_leader.push(t);
+            }
+            Kind::SuiteExec(_) => {
+                said.push(format!("{line}: the suite's own, not the door's"));
+                suite_exec += 1;
+            }
             Kind::Cut(_) => match entry.and_then(|e| cut_by(e, t.at)) {
                 Some(by) => said.push(format!("{line}: cut by the {by} step")),
                 None => faults.push(format!(
@@ -574,6 +639,32 @@ fn judge_tries(
                 )),
             },
             Kind::Refused(_) => faults.push(format!("{line}: an answer the design does not allow")),
+        }
+    }
+    if suite_exec > SUITE_EXEC_MOST {
+        faults.push(format!(
+            "the suite's own exec into a caller's pod failed {suite_exec} times, more than {SUITE_EXEC_MOST}: what the sessions saw is not known"
+        ));
+    }
+    // From the pause to the end of the roll every team's driver leads: no
+    // leader is allowed then only as long as one change of leader takes.
+    if let Some(window) = entry.and_then(roll_window) {
+        let within: Vec<&&Try> = no_leader
+            .iter()
+            .filter(|t| t.at >= window.0 && t.at <= window.1)
+            .collect();
+        if let (Some(first), Some(last)) = (within.first(), within.last()) {
+            let span = last.at.duration_since(first.at).unsigned_abs();
+            if span > NO_LEADER_MOST {
+                faults.push(format!(
+                    "{} answers said no driver leads between the pause and the end of the roll, from {} to {}, {:.0} s: longer than one change of leader, {} s",
+                    within.len(),
+                    first.at,
+                    last.at,
+                    span.as_secs_f64(),
+                    NO_LEADER_MOST.as_secs()
+                ));
+            }
         }
     }
     // A call cut more than once, or never answered.
@@ -1188,17 +1279,23 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             .filter(|t| t.kind != Kind::Answered)
             .collect();
         format!(
-            "{calls} calls, {} tries, {} answers that were not a plain one ({} resuming, {} cut, {} refused)",
+            "{calls} calls, {} tries, {} answers that were not a plain one: {} retries asked, {} without a leading driver, {} cut, {} refused, {} failed execs of the suite's own; a resume that the router holds inside the answer's time reads as a plain answer",
             mine.len(),
             not.len(),
             not.iter()
-                .filter(|t| matches!(t.kind, Kind::Resuming(_)))
+                .filter(|t| matches!(t.kind, Kind::RetryAsked(_)))
+                .count(),
+            not.iter()
+                .filter(|t| matches!(t.kind, Kind::NoLeader(_)))
                 .count(),
             not.iter()
                 .filter(|t| matches!(t.kind, Kind::Cut(_)))
                 .count(),
             not.iter()
                 .filter(|t| matches!(t.kind, Kind::Refused(_)))
+                .count(),
+            not.iter()
+                .filter(|t| matches!(t.kind, Kind::SuiteExec(_)))
                 .count(),
         )
     };
@@ -1479,11 +1576,11 @@ mod tests {
         assert_eq!(kind_of(0, &answer(201, "", "kept"), 2), Kind::Answered);
         assert!(matches!(
             kind_of(0, &answer(503, "", resuming), 2),
-            Kind::Resuming(_)
+            Kind::RetryAsked(_)
         ));
         assert!(matches!(
             kind_of(0, &answer(503, "retry-after: 2\n", &later), 2),
-            Kind::Resuming(_)
+            Kind::RetryAsked(_)
         ));
         for (status, body) in [
             (
@@ -1494,9 +1591,26 @@ mod tests {
             (504, "actor notes--0123 request timed out"),
         ] {
             assert!(
-                matches!(kind_of(0, &answer(status, "", body), 2), Kind::Resuming(_)),
+                matches!(
+                    kind_of(0, &answer(status, "", body), 2),
+                    Kind::RetryAsked(_)
+                ),
                 "{status} {body}"
             );
+        }
+        // A driver that does not lead is no resume.
+        let door = format!("{}{ID}\n", tenir_packs::render::door::NO_DRIVER_SENTENCE);
+        let not_leading =
+            format!("this replica of {TEAM}'s session driver does not lead now: try again\n");
+        for got in [
+            answer(
+                503,
+                "tenir-door-refusal: no-driver\r\nretry-after: 2\r\n",
+                &door,
+            ),
+            answer(503, "retry-after: 2\r\n", &not_leading),
+        ] {
+            assert!(matches!(kind_of(0, &got, 2), Kind::NoLeader(_)), "{got:?}");
         }
         assert!(matches!(kind_of(56, &answer(0, "", ""), 2), Kind::Cut(_)));
         // The door's own, for a router it cannot reach.
@@ -1588,7 +1702,7 @@ mod tests {
                 "B",
                 1,
                 "2026-12-15T10:03:00Z",
-                Kind::Resuming("x".into()),
+                Kind::RetryAsked("x".into()),
                 "",
             ),
         ];
@@ -1607,5 +1721,66 @@ mod tests {
         let tries = [a_try("B", 1, "2026-12-15T10:03:00Z", Kind::Answered, "[]")];
         let (faults, _) = judge_tries(&tries, Some(&entry));
         assert!(faults[0].contains("not its note"), "{faults:?}");
+    }
+
+    #[test]
+    fn no_leader_is_allowed_through_the_roll_only_as_long_as_one_change_of_leader() {
+        let entry: tenir_record::ChangelogEntry = serde_saphyr::from_str(
+            "kind: ChangelogEntry\nversion: v1alpha1\nsummary: Move agent-substrate\nreason: r\nclass: platform-upgrade\nundo: restore\nrule: { field: authority.platform-upgrade, authority: ask }\nopenedAt: 2026-12-15T10:00:00Z\nsteps:\n  - { id: node-agent, summary: s, startedAt: 2026-12-15T09:50:00Z, finishedAt: 2026-12-15T10:00:00Z }\n  - { id: pause, summary: s, startedAt: 2026-12-15T10:00:00Z, finishedAt: 2026-12-15T10:01:00Z }\n  - { id: worker-pools, summary: s, startedAt: 2026-12-15T10:01:00Z, finishedAt: 2026-12-15T10:05:00Z }\n",
+        )
+        .unwrap();
+        let none = || Kind::NoLeader("the door's try later".into());
+        // Within 30 s during the roll, and any time before the pause: one
+        // change of leader, and a driver that need not lead yet.
+        let tries = [
+            a_try("C", 1, "2026-12-15T09:55:00Z", none(), ""),
+            a_try("C", 1, "2026-12-15T09:58:00Z", Kind::Answered, ""),
+            a_try("C", 2, "2026-12-15T10:02:00Z", none(), ""),
+            a_try("C", 2, "2026-12-15T10:02:20Z", none(), ""),
+            a_try("C", 2, "2026-12-15T10:02:21Z", Kind::Answered, ""),
+        ];
+        let (faults, said) = judge_tries(&tries, Some(&entry));
+        assert!(faults.is_empty(), "{faults:?}");
+        assert_eq!(said.len(), 3, "{said:?}");
+        // Over a minute without a leading driver during the roll.
+        let tries = [
+            a_try("C", 1, "2026-12-15T10:02:00Z", none(), ""),
+            a_try("C", 1, "2026-12-15T10:02:59Z", Kind::Answered, ""),
+            a_try("C", 2, "2026-12-15T10:03:05Z", none(), ""),
+            a_try("C", 2, "2026-12-15T10:03:06Z", Kind::Answered, ""),
+        ];
+        let (faults, _) = judge_tries(&tries, Some(&entry));
+        assert!(
+            faults
+                .iter()
+                .any(|f| f.contains("longer than one change of leader")),
+            "{faults:?}"
+        );
+        // The suite's own failed execs are its own, and fail past a few.
+        let exec = || Kind::SuiteExec("kubectl exec: no end within 90 s, stopped".into());
+        let mut tries = vec![a_try("B", 1, "2026-12-15T09:40:00Z", exec(), "")];
+        tries.push(a_try(
+            "B",
+            1,
+            "2026-12-15T09:40:05Z",
+            Kind::Answered,
+            "[\"a note of session B kept before the upgrade\"]",
+        ));
+        let (faults, said) = judge_tries(&tries, Some(&entry));
+        assert!(faults.is_empty(), "{faults:?}");
+        assert!(said[0].contains("the suite's own"), "{said:?}");
+        let tries: Vec<Try> = (1..=4)
+            .flat_map(|call| {
+                [
+                    a_try("C", call, "2026-12-15T09:40:00Z", exec(), ""),
+                    a_try("C", call, "2026-12-15T09:40:01Z", Kind::Answered, ""),
+                ]
+            })
+            .collect();
+        let (faults, _) = judge_tries(&tries, Some(&entry));
+        assert!(
+            faults.iter().any(|f| f.contains("failed 4 times")),
+            "{faults:?}"
+        );
     }
 }
