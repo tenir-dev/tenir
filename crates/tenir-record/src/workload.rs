@@ -293,7 +293,30 @@ impl Run {
 /// a session driver that began to lead had led for `answerWithin` and 5
 /// seconds, does not count towards the two. Candidate sessions do not count towards
 /// `sessions.max` and have a cap of their own, as many, and each is deleted
-/// after 10 minutes without a request, whatever `expireAfter` says. After a
+/// after 10 minutes without a request, whatever `expireAfter` says. The
+/// team's scenario account ends a candidate session it opened with `DELETE
+/// …/_candidate/<version>/_tenir/session`, naming it as it opened it: by its
+/// `Tenir-Session`, or by its `Tenir-Tenant` where the agent serves per
+/// tenant, which ends its own candidate actor and never the serving tenant
+/// of that name, which no caller ends. The
+/// team's scenario account, `tenir-scenario` in `tenir-runs-<team>`, and no
+/// other caller, suspends its own candidate session with `POST
+/// …/_candidate/<version>/_tenir/suspend` and its `Tenir-Session` (and
+/// `Tenir-Tenant` where the agent serves per tenant): the session driver
+/// suspends the session synchronously and answers 204 once its save is in
+/// storage, and the session's next request resumes it. A session that does
+/// not run is answered in words that say why: 404 when there is no such
+/// session (a version the agent's file does not hold is 404 too, told apart
+/// by its words, which name the version), 409 when it is suspended already
+/// or its end is under way, which says nothing of storage: only a 204 says
+/// the save is in storage, and
+/// 503 with no `Retry-After` when Agent Substrate reads it crashed. While
+/// another suspend of it is under way, or its save goes on past 27 seconds,
+/// the answer is 503 with `Retry-After: 2`, and a retry reads 204 or 409.
+/// The door waits 30 seconds for the session driver's answer to that call,
+/// and 3 seconds for every other. Any other caller, and that call on the
+/// serving route, gets 501, as for a call the session driver does not
+/// offer. After a
 /// change of the leading session driver, an agent that runs `atOnce`
 /// sessions refuses to resume a suspended one, 503 with `Retry-After: 5`,
 /// for up to `answerWithin` and 5 seconds, since the new leader cannot yet

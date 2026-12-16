@@ -47,7 +47,18 @@
 //!    once it has had no request for `expireAfter`: it is gone from Agent
 //!    Substrate between 5 s before and 30 s after `expireAfter` from the
 //!    answer to its last request, by the scenario's clock.
-//! 6. A change of the leading session driver: the second caller ends its
+//! 6. A scenario's suspend: a pod running as the team's scenario account in
+//!    its runs namespace, as a scenario's Job does, opens a candidate
+//!    session of notes, keeps a note, and sends `POST
+//!    …/_candidate/<version>/_tenir/suspend`: 204, Agent Substrate reads
+//!    the actor `SUSPENDED` at once after it, and the driver's `Saved`
+//!    Event says, in the product's words, that it saved that actor to
+//!    storage synchronously for a scenario; the next read resumes the
+//!    session and gives the note back. Caller-a's suspend call on the
+//!    serving route is refused, 501, in the driver's words that say who may
+//!    send it. The candidate session is ended, and the pod deleted, with a
+//!    bounded wait, before the next step: on a failure too.
+//! 7. A change of the leading session driver: the second caller ends its
 //!    sessions, caller-a writes a note in a new session, and the pod that holds
 //!    the driver's lease is deleted. Caller-a reads that session until the
 //!    lease names another pod, and the session's answer is the first 200 after
@@ -69,8 +80,9 @@
 //! What it adds to the job: about 4 minutes, mostly waiting: up to
 //! `suspendAfter` and a margin for the idle suspend, and `expireAfter` for
 //! the expiry; up to `expireAfter` more when a session of agent-first's
-//! cannot be ended by its caller; a few seconds for the change of leader,
-//! 30 s at most.
+//! cannot be ended by its caller; the start of the scenario account's pod
+//! and a few seconds for its suspend; a few seconds for the change of
+//! leader, 30 s at most.
 //!
 //! A call that the driver answers 503 with `Retry-After` (a place being
 //! made, a suspend under way) is tried again after the wait it asks, five
@@ -759,7 +771,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         gone.as_secs_f64(),
         expire_after.as_secs()
     );
-    // 6. A change of the leading driver while a session exists.
+    // 6. A scenario suspends its own candidate session.
+    scenario_suspend(cluster, &api, trace, &mut calls, &a, &base, settings).await?;
+    // 7. A change of the leading driver while a session exists.
     // The second caller's sessions of step 2 hold places of sessions.max:
     // it ends them, so that lead-1 opens.
     for n in 1..=max {
@@ -794,6 +808,315 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         "agent-sessions took {:.0} s",
         began.elapsed().as_secs_f64()
     ));
+    Ok(())
+}
+
+/// The pod that plays a scenario's Job in step 6: the team's scenario
+/// account, in the team's runs namespace.
+const SCENARIO_POD: &str = "scenario-suspend";
+
+/// Step 6: a pod running as the team's scenario account, as a scenario's
+/// Job does, opens a candidate session of notes on the version new
+/// sessions get, keeps a note, and sends `POST …/_tenir/suspend`: 204, and
+/// Agent Substrate reads the actor `SUSPENDED` at once, with no wait; the
+/// driver's own `Saved` Event says it saved that actor to storage for a
+/// scenario; the next read resumes it and gives the note back. Caller-a's
+/// suspend call on the serving route is refused, 501, in the driver's words
+/// that say who may send it. The candidate session is ended at the end, and
+/// the pod deleted with a bounded wait, whatever came before.
+async fn scenario_suspend(
+    cluster: &Cluster,
+    api: &Api,
+    trace: &Trace,
+    calls: &mut Calls<'_>,
+    a: &Caller<'_>,
+    base: &str,
+    settings: &SessionSettings,
+) -> anyhow::Result<()> {
+    use tenir_record::agent::SCENARIO_ACCOUNT;
+
+    // The callers' own image, with curl and the trust bundle's path.
+    let image = cluster.kubectl(&[
+        "-n",
+        CALLERS,
+        "get",
+        "pod",
+        a.pod,
+        "-o",
+        "jsonpath={.spec.containers[0].image}",
+    ])?;
+    let manifest = format!(
+        "apiVersion: v1
+kind: Pod
+metadata: {{ name: {SCENARIO_POD}, namespace: {RUNS}, labels: {{ app: door-caller }} }}
+spec:
+  serviceAccountName: {SCENARIO_ACCOUNT}
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 1
+  securityContext: {{ runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {{ type: RuntimeDefault }} }}
+  containers:
+  - name: caller
+    image: {image}
+    command: [sleep, \"3600\"]
+    resources: {{ requests: {{ cpu: 10m, memory: 16Mi }}, limits: {{ memory: 32Mi }} }}
+    securityContext: {{ allowPrivilegeEscalation: false, readOnlyRootFilesystem: false, capabilities: {{ drop: [ALL] }} }}
+    volumeMounts: [{{ name: door, mountPath: /run/door, readOnly: true }}]
+  volumes:
+  - name: door
+    projected:
+      sources:
+      - serviceAccountToken: {{ audience: \"{audience}\", expirationSeconds: 3600, path: token }}
+      - clusterTrustBundle:
+          signerName: {signer}
+          labelSelector: {{ matchLabels: {{ podcert.ate.dev/canarying: live }} }}
+          path: ca.pem
+",
+        image = image.trim(),
+        audience = super::DOOR_AUDIENCE,
+        signer = crate::substrate::SERVICEDNS_SIGNER,
+    );
+    trace.write("scenario-suspend/pod.yaml", &manifest);
+    let job = Caller {
+        cluster,
+        namespace: RUNS,
+        pod: SCENARIO_POD,
+    };
+    let outcome = async {
+        cluster.kubectl_with(&super::APPLY, Some(manifest.as_bytes()))?;
+        cluster.kubectl(&[
+            "-n",
+            RUNS,
+            "wait",
+            "--for=condition=Ready",
+            "pod",
+            SCENARIO_POD,
+            "--timeout=3m",
+        ])?;
+        suspend_and_read(cluster, api, trace, calls, a, &job, base, settings).await
+    }
+    .await;
+    // Gone before the next step: it holds a place of the namespace's quota,
+    // which the leading driver's new pod needs, and the scenario account's
+    // token. On a failure too.
+    let deleted = cluster.kubectl(&[
+        "-n",
+        RUNS,
+        "delete",
+        "pod",
+        SCENARIO_POD,
+        "--ignore-not-found",
+        "--wait=true",
+        "--timeout=60s",
+    ]);
+    outcome?;
+    deleted.context("the scenario account's pod was not gone within 60 s")?;
+    Ok(())
+}
+
+/// How long the driver's `Saved` Event of a scenario's save may take to be
+/// read after the suspend's 204: it is written at once, in a task of its
+/// own; the rest is the API server and `kubectl`.
+const SAVED_EVENT_WITHIN: Duration = Duration::from_secs(15);
+
+/// Step 6, in the scenario account's pod `job`: the session, the suspend,
+/// the driver's Event of the save, the read after it, caller-a's refused
+/// call, and the session's end.
+#[allow(clippy::too_many_arguments)]
+async fn suspend_and_read(
+    cluster: &Cluster,
+    api: &Api,
+    trace: &Trace,
+    calls: &mut Calls<'_>,
+    a: &Caller<'_>,
+    job: &Caller<'_>,
+    base: &str,
+    settings: &SessionSettings,
+) -> anyhow::Result<()> {
+    use tenir_record::agent::scenario_caller;
+    use tenir_sessions::door::{RESERVED, SUSPEND_CALL, not_offered};
+    use tenir_sessions::driver::{SuspendFor, saved_said};
+
+    let candidate = format!("{base}/_candidate/{}", settings.new_sessions);
+    let session = "suspend-1";
+    let candidates = |listed: &[ate::Actor]| -> Vec<String> {
+        listed
+            .iter()
+            .filter(|x| x.name().starts_with(&format!("{AGENT}--p")))
+            .filter(|x| x.state() != ate::ActorState::Deleting)
+            .map(|x| x.name().to_owned())
+            .collect()
+    };
+    let before = candidates(&api.control(cluster).await?.list_actors(TEAM).await?);
+
+    // No quote: the pods' call helper sends a body in single quotes.
+    let note = "a note kept across the suspend its scenario asked";
+    let (wrote, _) = patiently(
+        calls,
+        session,
+        "the scenario account writes a note in its candidate session",
+        job,
+        "POST",
+        &format!("{candidate}/notes"),
+        Some(note),
+    )?;
+    ensure!(
+        wrote.status == 201,
+        "the scenario account's note in its candidate session: {} {}",
+        wrote.status,
+        wrote.body
+    );
+    let after = candidates(&api.control(cluster).await?.list_actors(TEAM).await?);
+    let opened: Vec<&String> = after.iter().filter(|n| !before.contains(n)).collect();
+    ensure!(
+        opened.len() == 1,
+        "the candidate session {session} made {} new candidate actors: {opened:?}",
+        opened.len()
+    );
+    let actor = opened[0].clone();
+    let control = api.control(cluster).await?;
+    let running = control.get_actor(TEAM, &actor).await?;
+    ensure!(
+        running.state() == ate::ActorState::Running,
+        "the candidate session {actor} reads {:?} after its write, not RUNNING",
+        running.state()
+    );
+
+    // An Event's times are whole seconds: the call's, rounded down, is the
+    // earliest a Saved Event of this suspend can say.
+    let sent = jiff::Timestamp::now();
+    let sent_second = jiff::Timestamp::from_second(sent.as_second())?;
+    let (suspended, _) = calls.make_in(
+        session,
+        "the scenario account suspends its candidate session",
+        job,
+        "POST",
+        &format!("{candidate}/{RESERVED}/{SUSPEND_CALL}"),
+        None,
+        true,
+    )?;
+    // At once: the 204 comes once the suspend is done.
+    let read = control.get_actor(TEAM, &actor).await?;
+    trace.write(
+        "scenario-suspend/actor-after-the-204.txt",
+        &format!("{read:#?}\n"),
+    );
+    ensure!(
+        suspended.status == 204,
+        "the scenario's suspend of {actor}: {} {} {}",
+        suspended.status,
+        suspended.headers,
+        suspended.body
+    );
+    ensure!(
+        read.state() == ate::ActorState::Suspended,
+        "the scenario's suspend answered 204 and Agent Substrate then read {actor} {:?}, not SUSPENDED",
+        read.state()
+    );
+    // The save in storage, as the driver says it: its own Saved Event of
+    // that actor, for a scenario, last written no sooner than the call was
+    // sent: a Saved Event of an earlier suspend of the session says nothing
+    // of this one.
+    let said = saved_said(&actor, SuspendFor::Scenario);
+    let looked = Instant::now();
+    let event = loop {
+        let events: serde_json::Value =
+            serde_json::from_str(&cluster.kubectl(&["-n", RUNS, "get", "events", "-o", "json"])?)?;
+        let found = events["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|e| {
+                e["reason"] == "Saved"
+                    && e["message"].as_str() == Some(said.as_str())
+                    && e["lastTimestamp"]
+                        .as_str()
+                        .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+                        .is_some_and(|t| t >= sent_second)
+            })
+            .cloned();
+        if let Some(found) = found {
+            break found;
+        }
+        ensure!(
+            looked.elapsed() < SAVED_EVENT_WITHIN,
+            "no Saved Event of the driver's says {said:?}, written at or after {sent_second}, within {} s of the 204",
+            SAVED_EVENT_WITHIN.as_secs()
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    trace.write(
+        "scenario-suspend/saved-event.json",
+        &format!("{}\n", serde_json::to_string_pretty(&event)?),
+    );
+    trace.say(format!(
+        "SCENARIO SUSPEND: the driver's Saved Event on {}: {said:?}, last written {} (the call was sent at {sent}), read {:.1} s after the 204",
+        event["involvedObject"]["name"].as_str().unwrap_or("?"),
+        event["lastTimestamp"].as_str().unwrap_or("?"),
+        looked.elapsed().as_secs_f64()
+    ));
+    let (back, resumed) = patiently(
+        calls,
+        session,
+        "the scenario account reads its note after the suspend",
+        job,
+        "GET",
+        &format!("{candidate}/notes"),
+        None,
+    )?;
+    ensure!(
+        back.status == 200 && notes_of(&back.body)? == [note],
+        "after the scenario's suspend, the candidate session read {} {:?}",
+        back.status,
+        back.body
+    );
+    let now = control.get_actor(TEAM, &actor).await?;
+    ensure!(
+        now.state() == ate::ActorState::Running,
+        "the read after the scenario's suspend left {actor} {:?}, not RUNNING",
+        now.state()
+    );
+
+    // No listed caller suspends its session: the call is the scenario
+    // account's, on the candidate route alone.
+    let (refused, _) = calls.make_in(
+        SESSION,
+        "caller-a sends the suspend call on the serving route",
+        a,
+        "POST",
+        &format!("{base}/{RESERVED}/{SUSPEND_CALL}"),
+        None,
+        true,
+    )?;
+    let scenario = scenario_caller(&tenir_record::Name::new(TEAM)?);
+    let words = not_offered(TEAM, scenario.as_ref());
+    ensure!(
+        refused.status == 501 && refused.body.trim_end() == words,
+        "caller-a's suspend call on the serving route: {} {:?}, not 501 {words:?}",
+        refused.status,
+        refused.body
+    );
+
+    let (ended, _) = patiently(
+        calls,
+        session,
+        "the scenario account ends its candidate session",
+        job,
+        "DELETE",
+        &format!("{candidate}/{RESERVED}/session"),
+        None,
+    )?;
+    ensure!(
+        ended.status == 204,
+        "the scenario account's end of its candidate session: {} {}",
+        ended.status,
+        ended.body
+    );
+    let line = format!(
+        "the scenario account's suspend of its candidate session {actor} answered 204 in {:.3} s (curl's time), Agent Substrate read the actor SUSPENDED at once after it, and the driver's Saved Event said it saved the actor to storage synchronously for a scenario; the next read gave the note back in {resumed:.3} s with its tries, the actor RUNNING again; caller-a's suspend call on the serving route read 501 with the driver's words",
+        suspended.seconds
+    );
+    trace.say(format!("SCENARIO SUSPEND: {line}"));
+    notice("agent-sessions scenario suspend", &line);
     Ok(())
 }
 

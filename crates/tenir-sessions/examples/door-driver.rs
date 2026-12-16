@@ -33,7 +33,10 @@
 //!   `CRASHED`, as a memory kill leaves one, and the next list tells
 //!   the server. While it holds `slow-suspend`, every `SuspendActor` of the
 //!   stand-in takes 2.6 s, longer than the server waits for a suspend
-//!   (`WAIT_MOST`, 2 s) and shorter than the door's 3 s. While it holds
+//!   (`WAIT_MOST`, 2 s) and shorter than the door's 3 s; while it holds
+//!   `slower-suspend`, 4.5 s, longer than the door's 3 s and shorter than
+//!   its deadline for a scenario's suspend (`SUSPEND_ANSWER_TIMEOUT`, 30 s).
+//!   While it holds
 //!   `unread`, the agent is one the driver serves no file of and a
 //!   ConfigMap names, as after a restart with a file it cannot read
 //!   ([`Missing::NotRead`]); while it holds `gone`, one that no ConfigMap
@@ -308,7 +311,7 @@ async fn run() -> Result<(), String> {
     let mut stopped = false;
     let mut busy = false;
     let mut crashed = false;
-    let mut slow = false;
+    let mut suspend_takes = 0_u64;
     let mut slow_reads = false;
     let mut acted = String::new();
     loop {
@@ -392,18 +395,15 @@ async fn run() -> Result<(), String> {
             fake.delay("GetActor", get);
             fake.delay("GetActorEgressPolicy", policy);
         }
-        if slow != (said.trim() == "slow-suspend") {
-            slow = !slow;
-            let by = if slow {
-                Duration::from_millis(2600)
-            } else {
-                Duration::ZERO
-            };
-            eprintln!(
-                "door-driver: SuspendActor takes {} ms, as the switch says",
-                by.as_millis()
-            );
-            fake.delay("SuspendActor", by);
+        let takes = match said.trim() {
+            "slow-suspend" => 2600,
+            "slower-suspend" => 4500,
+            _ => 0,
+        };
+        if suspend_takes != takes {
+            suspend_takes = takes;
+            eprintln!("door-driver: SuspendActor takes {takes} ms, as the switch says");
+            fake.delay("SuspendActor", Duration::from_millis(takes));
         }
         if !stopped && said.trim() == "stop" {
             eprintln!("door-driver: stopping, as the switch says");

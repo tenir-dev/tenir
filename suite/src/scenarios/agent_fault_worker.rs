@@ -93,10 +93,11 @@
 //!    instead, a pod killed without warning, and the block says which and
 //!    why. Agent Substrate reads the session `CRASHED`. The first request
 //!    after it reads the router's 503 with Agent Substrate's words for a
-//!    crashed session; the driver's read of the session for that 503
-//!    starts its revert for the crash (its line says so), once, within
-//!    10 s of that request,
-//!    with no wait for its pass; its `Reverted` Event carries Agent
+//!    crashed session; the driver reverts the session for the crash, once,
+//!    within 10 s of that request: by its read of the session for that
+//!    503, whose line then says it starts the revert, or by its pass's
+//!    list, when that list read the crash first and the read found the
+//!    revert under way or done. The block says which. Its `Reverted` Event carries Agent
 //!    Substrate's crash message; the next request reads the first note and
 //!    not the second, with `Tenir-Session-Restored`. All of it goes into `crash.txt`
 //!    and the job's log. Caller-a ends the session.
@@ -1408,6 +1409,21 @@ async fn crash(
         "the driver's reverts of it, {:.1} s after that request: {reverts:?}",
         reverted_after.as_secs_f64()
     ));
+    // Either of the driver's two paths counts: its read for the router's
+    // 503 says when it starts the revert; otherwise its pass's list, which
+    // can read the crash before the door's line for that 503 comes, started
+    // it, and the read found the session being reverted or back at its save.
+    let by_read = looked
+        .iter()
+        .any(|l| l.contains("reverting it for the crash"));
+    block.push(format!(
+        "the revert was started by {}",
+        if by_read {
+            "the driver's read of the session for the router's 503"
+        } else {
+            "the driver once its pass's list had read the crash, before its read for the router's 503 did"
+        }
+    ));
     // The next request gets the session as of its last save.
     let (next, _) = patiently(
         calls,
@@ -1459,12 +1475,6 @@ async fn crash(
         "the first request after the crash read {} {:?}, not the router's 503 with Agent Substrate's words for a crashed session",
         first.status,
         first.body.trim()
-    );
-    ensure!(
-        looked
-            .iter()
-            .any(|l| l.contains("reverting it for the crash")),
-        "the driver's read after the router's 503 did not start the revert of {actor}: {looked:?}"
     );
     ensure!(
         !reverts.is_empty() && reverted_after < CRASH_REVERTED_WITHIN,

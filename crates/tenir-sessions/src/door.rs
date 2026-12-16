@@ -42,10 +42,16 @@
 //!    [`Ask`].
 //! 5. **Paths under `_tenir/`**, the driver's own calls, never get
 //!    `ate-target-actor`; the driver answers them itself. `DELETE` on
-//!    `_tenir/session` ends the caller's own session; the
-//!    scenario's suspend (`_tenir/suspend`) is not built yet: 501, with
-//!    words that say so. The path's segments are compared in any case and
-//!    with `%XX` decoded, as the door's own route matches `_tenir`.
+//!    `_tenir/session` ends the caller's own session. `POST` on
+//!    `_candidate/<version>/_tenir/suspend`, from the team's scenario account
+//!    alone, suspends its candidate session synchronously and answers 204
+//!    once the save is in storage (`Door::scenario_suspend`); the door waits
+//!    for that answer longer than for any other ([`SUSPEND_CALL_WAIT`]).
+//!    Any other call, and the suspend from any other caller or on the
+//!    serving route, is a call the driver does not offer: 501, in words
+//!    that say which calls there are and who may send each. The path's
+//!    segments are compared in any case and with `%XX` decoded, as the
+//!    door's own route matches `_tenir`.
 //! 6. **May it call, and the actor.** [`Driver::admit`]. A session Agent
 //!    Substrate reads crashed is refused with a fixed sentence, and one with
 //!    an end under way is "try again later"; one with a suspend under way,
@@ -84,8 +90,13 @@
 //! | A caller refused: both keys, neither, no `sub`, not a subject, not listed, the candidate route | 403 ([`Answer::Refuse`]) | the rule | `content-type` |
 //! | No `Tenir-Session`, a header the agent does not take, a bad name | 400 ([`Answer::BadRequest`]) | why | `content-type` |
 //! | `DELETE …/_tenir/session`: the session ended | 204 | | |
-//! | `DELETE …/_tenir/session`: no such session of the caller's; a tenant named in `Tenir-Tenant`; another method | 404, 403, 405 | a fixed sentence ([`Sentence`]) | `content-type` |
-//! | Another call under `_tenir/` | 501 | not built yet | `content-type` |
+//! | `DELETE …/_tenir/session`: no such session of the caller's; a tenant named in `Tenir-Tenant` on the serving route; another method | 404, 403, 405 | a fixed sentence ([`Sentence`]) | `content-type` |
+//! | `DELETE …/_candidate/<version>/_tenir/session` from the team's scenario account, with `Tenir-Session` or, for an agent that serves per tenant, `Tenir-Tenant`: its own candidate session or tenant ended | 204 | | |
+//! | `POST …/_candidate/<version>/_tenir/suspend` from the team's scenario account: the session suspended by this call, synchronously, its save in storage; only a 204 says the save is in storage | 204 | | |
+//! | The same: no such session, or a version the agent's file does not hold, both 404 and told apart by their words; suspended already, or its end under way, which says nothing of storage; another method | 404, 409, 405 | why ([`Sentence::OnlyPost`] for 405) | `content-type` |
+//! | The same: Agent Substrate reads the session crashed | 503 | why | `content-type` |
+//! | The same: a suspend, a move or a revert of it under way, a state between two, a suspend that failed, or a save still under way past [`SUSPEND_CALL_WAIT`] | 503 ([`Sentence::Later`]) | a fixed sentence | `Retry-After`, `content-type` |
+//! | Another call under `_tenir/`; `_tenir/suspend` from another caller or on the serving route | 501 | the calls there are, and who may send each | `content-type` |
 //! | A session Agent Substrate reads crashed with no durable save, or crashed again after three reverts in ten minutes | 503 | a fixed sentence ([`Sentence::Crashed`], [`Sentence::CrashedOften`]) | `content-type` |
 //! | A session that crashed again after one revert by a replica that has not led alone for ten minutes: reverted when it has, or sooner, once that revert is ten minutes old | 503 | a fixed sentence ([`Sentence::RestoredLater`]) | `Retry-After` (the seconds until then), `content-type` |
 //! | A session with an end under way; one with a suspend under way, or a place being made for it, past [`WAIT_MOST`] | 503 ([`Answer::TryLater`]) | a fixed sentence | `Retry-After`, `content-type` |
@@ -320,6 +331,21 @@ pub const ROUTE_CONTEXT: &str = "route";
 pub const CANDIDATE: &str = "_candidate";
 /// The path segment of the driver's own calls.
 pub const RESERVED: &str = "_tenir";
+/// The driver's call, under [`RESERVED`], that suspends a candidate session
+/// for its scenario: `POST …/_candidate/<version>/_tenir/suspend`.
+pub const SUSPEND_CALL: &str = "suspend";
+/// What the driver answers, 501, to a call under [`RESERVED`] that it does
+/// not offer to this caller on this route: which calls there are, and who
+/// may send each. `scenario` is the team's scenario account.
+pub fn not_offered(team: &str, scenario: Option<&tenir_record::agent::Caller>) -> String {
+    let scenario = scenario.map_or_else(
+        || "the team's scenario account".to_owned(),
+        |c| format!("the team's scenario account, {c}"),
+    );
+    format!(
+        "{team}'s session driver offers no such call to this caller on this route: DELETE on {RESERVED}/session ends the caller's own session, and POST on {RESERVED}/{SUSPEND_CALL} suspends a candidate session, sent by {scenario} alone, on the candidate route {CANDIDATE}/<version>/ alone"
+    )
+}
 /// The one header an allowed answer sets.
 pub const TARGET_HEADER: &str = "ate-target-actor";
 /// The headers that name a session and a tenant.
@@ -360,6 +386,18 @@ pub const AT_ONCE_RETRY_AFTER_SECONDS: u64 = 5;
 /// under the door's 3-second deadline for the driver's answer
 /// (`DRIVER_ANSWER_TIMEOUT`), which leaves the rest of the answer a second.
 pub const WAIT_MOST: Duration = Duration::from_secs(2);
+/// How long a scenario's suspend (`POST …/_tenir/suspend`) waits for the
+/// suspend's answer before it answers 503 with `Retry-After`: three seconds
+/// under the door's deadline for the driver's answer on that route alone,
+/// 30 s (`SUSPEND_ANSWER_TIMEOUT` in the door's render), as [`WAIT_MOST`]
+/// is under the 3 s of every other route. A synchronous suspend answers
+/// once the session's save is in storage, and a save takes longer the more
+/// the session keeps: on a real Agent Substrate, synchronous suspends took
+/// 0.05 to 0.26 s with a few files, 1.3 to 1.6 s with 100 MB kept, and
+/// 3.3 s when one cut a request in flight, past the 3 s of the other routes.
+/// The suspend goes on past the wait, and is never answered 204 before it
+/// is done.
+pub const SUSPEND_CALL_WAIT: Duration = Duration::from_secs(27);
 /// How long a place a suspend frees is held for the session it was freed
 /// for, from the suspend's answer: the question's wait ([`WAIT_MOST`]), the
 /// `Retry-After` it is answered with ([`RETRY_AFTER_SECONDS`]) and a margin
@@ -1090,12 +1128,16 @@ pub enum Sentence {
     /// `DELETE …/_tenir/session` for a session of the caller's that does
     /// not exist: 404.
     NoSession,
-    /// `DELETE …/_tenir/session` with a tenant named in `Tenir-Tenant`: a
-    /// tenant is shared by every caller trusted to name it, so none ends it:
-    /// 403.
+    /// `DELETE …/_tenir/session` with a tenant named in `Tenir-Tenant`, on
+    /// the serving route: a tenant is shared by every caller trusted to name
+    /// it, so none ends it: 403. On the candidate route the tenant is the
+    /// scenario account's own candidate actor, which it ends.
     SharedTenant,
     /// Another method than `DELETE` on `…/_tenir/session`: 405.
     OnlyDelete,
+    /// Another method than `POST` on `…/_tenir/suspend`, from the team's
+    /// scenario account on the candidate route: 405.
+    OnlyPost,
 }
 
 impl Sentence {
@@ -1134,6 +1176,9 @@ impl Sentence {
             ),
             Sentence::OnlyDelete => format!(
                 "a session's _tenir/session path takes DELETE alone, which ends the session{id}"
+            ),
+            Sentence::OnlyPost => format!(
+                "a candidate session's _tenir/suspend path takes POST alone, which suspends the session{id}"
             ),
         }
     }
@@ -1175,7 +1220,7 @@ impl Refused {
             Sentence::VersionUnusable | Sentence::Crashed | Sentence::CrashedOften => (503, None),
             Sentence::NoSession => (404, None),
             Sentence::SharedTenant => (403, None),
-            Sentence::OnlyDelete => (405, None),
+            Sentence::OnlyDelete | Sentence::OnlyPost => (405, None),
         };
         Self {
             status,
@@ -1265,6 +1310,8 @@ struct Inner<L> {
     candidate_idle: Mutex<Duration>,
     /// [`HOLD_FOR`], or less in a test.
     hold: Mutex<Duration>,
+    /// [`SUSPEND_CALL_WAIT`], or less in a test.
+    suspend_call_wait: Mutex<Duration>,
     /// Where the server learns which workers drain, if it does.
     workers: Mutex<Option<Arc<dyn crate::workers::Workers>>>,
     /// [`DRAIN_WAIT`], or less in a test.
@@ -1451,6 +1498,7 @@ impl<L: Lease> Door<L> {
             slack: Mutex::new(LOG_SLACK),
             candidate_idle: Mutex::new(crate::driver::CANDIDATE_IDLE),
             hold: Mutex::new(HOLD_FOR),
+            suspend_call_wait: Mutex::new(SUSPEND_CALL_WAIT),
             workers: Mutex::new(None),
             drain_wait: Mutex::new(DRAIN_WAIT),
             said_503: Mutex::new(Said503::default()),
@@ -1520,6 +1568,13 @@ impl<L: Lease> Door<L> {
     #[cfg(test)]
     pub(crate) fn set_hold(&self, hold: Duration) {
         *lock(&self.inner.hold) = hold;
+    }
+
+    /// Another wait for a scenario's suspend than [`SUSPEND_CALL_WAIT`], for
+    /// the tests that run in real time.
+    #[cfg(test)]
+    pub(crate) fn set_suspend_call_wait(&self, wait: Duration) {
+        *lock(&self.inner.suspend_call_wait) = wait;
     }
 
     /// Another wait for a draining worker than [`DRAIN_WAIT`], for the tests

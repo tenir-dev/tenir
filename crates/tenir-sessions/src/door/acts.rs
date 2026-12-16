@@ -90,6 +90,28 @@ pub(super) struct Marked<L> {
     released: bool,
 }
 
+/// What came of a suspend the server asked ([`Door::suspend_marked_said`]).
+#[derive(Debug)]
+pub(super) enum SuspendSaid {
+    /// Agent Substrate reads the session in this state after the suspend:
+    /// suspended by this call, or read suspended already, when no call was
+    /// made.
+    Done(ate::ActorState),
+    /// Agent Substrate reads the session crashed.
+    Crashed,
+    /// No suspend: the session is between two states. It keeps its place.
+    Later,
+    /// No suspend: the call failed, with this error. It keeps its place.
+    Failed(crate::Error),
+}
+
+impl SuspendSaid {
+    /// Whether the session's place is free now.
+    fn freed(&self) -> bool {
+        !matches!(self, SuspendSaid::Later | SuspendSaid::Failed(_))
+    }
+}
+
 impl<L> Marked<L> {
     /// Drops the marks, with the lock held: in the same step as what came
     /// of the work is kept, so that no question finds the one without the
@@ -789,14 +811,28 @@ impl<L: Lease> Door<L> {
         file: &DriverFile,
         actor: &str,
         why: SuspendFor,
-        mut marked: Marked<L>,
+        marked: Marked<L>,
     ) -> bool {
+        self.suspend_marked_said(file, actor, why, marked)
+            .await
+            .freed()
+    }
+
+    /// [`Door::suspend_marked`], saying what came of the suspend: the state
+    /// Agent Substrate answered it with, a crash, or no suspend.
+    pub(super) async fn suspend_marked_said(
+        &self,
+        file: &DriverFile,
+        actor: &str,
+        why: SuspendFor,
+        mut marked: Marked<L>,
+    ) -> SuspendSaid {
         let started = Instant::now();
         let done = self.driver().suspend(file, actor, why).await;
         let took = started.elapsed();
         // What came of the suspend, the place it frees given, and the marks
         // dropped, in one step: no question finds the place free between.
-        let freed = match &done {
+        let freed = match done {
             Ok(Suspended::Done(suspended)) => {
                 let saved = self.driver().last_save(actor);
                 let mut flight = lock(&self.inner.flight);
@@ -832,7 +868,7 @@ impl<L: Lease> Door<L> {
                         took.as_millis()
                     ),
                 }
-                true
+                SuspendSaid::Done(suspended.state())
             }
             Ok(Suspended::Crashed { .. }) => {
                 let mut flight = lock(&self.inner.flight);
@@ -843,7 +879,7 @@ impl<L: Lease> Door<L> {
                 drop(flight);
                 lock(&self.inner.known).sessions.remove(actor);
                 eprintln!("tenir session-driver: session {actor} is crashed ({why:?})");
-                true
+                SuspendSaid::Crashed
             }
             Ok(Suspended::Later { state }) => {
                 let mut flight = lock(&self.inner.flight);
@@ -853,7 +889,7 @@ impl<L: Lease> Door<L> {
                 eprintln!(
                     "tenir session-driver: session {actor} is {state}: its suspend ({why:?}) waits for a later look"
                 );
-                false
+                SuspendSaid::Later
             }
             Err(e) => {
                 let mut flight = lock(&self.inner.flight);
@@ -861,7 +897,7 @@ impl<L: Lease> Door<L> {
                 marked.release(&mut flight);
                 drop(flight);
                 eprintln!("tenir session-driver: suspending session {actor} ({why:?}): {e}");
-                false
+                SuspendSaid::Failed(e)
             }
         };
         drop(marked);
@@ -1617,23 +1653,27 @@ impl<L: Lease> Door<L> {
 
     /// The driver's answer to a path under `_tenir/`:
     /// `DELETE …/_tenir/session` ends the caller's own session, the one the
-    /// same request would reach; nothing else is built yet.
+    /// same request would reach; `POST …/_candidate/<version>/_tenir/suspend`
+    /// from the team's scenario account suspends its candidate session
+    /// ([`Door::scenario_suspend`]). Any other call, and the suspend from
+    /// any other caller or on the serving route, is a call the driver does
+    /// not offer: 501, in words that say what it offers and to whom.
     pub(super) async fn reserved(
         &self,
         file: &Arc<DriverFile>,
         ask: &Ask<'_>,
         question: &super::Question<'_>,
     ) -> Refused {
-        let team = self.driver().atespace();
         let call = question.call.trim_end_matches('/');
+        if call.eq_ignore_ascii_case(super::SUSPEND_CALL) {
+            let scenario = self.driver().scenario();
+            if scenario != Some(ask.caller.caller()) || !matches!(ask.route, Route::Candidate(_)) {
+                return self.not_offered();
+            }
+            return self.scenario_suspend(file, ask, question).await;
+        }
         if !call.eq_ignore_ascii_case("session") {
-            return Refused::new(
-                501,
-                format!(
-                    "{team}'s session driver does not answer this {RESERVED}/ call yet: a scenario's suspend ({RESERVED}/suspend) comes in a later release",
-                    RESERVED = super::RESERVED
-                ),
-            );
+            return self.not_offered();
         }
         if !question.method.eq_ignore_ascii_case("DELETE") {
             return Refused::fixed(
@@ -1692,6 +1732,172 @@ impl<L: Lease> Door<L> {
             Err(e) => Refused::fixed(Sentence::Fault, format!("ending the session failed: {e}")),
         }
     }
+
+    /// The refusal of a call under `_tenir/` that the driver does not
+    /// offer to this caller on this route: 501, in words that say which
+    /// calls there are and who may send each.
+    fn not_offered(&self) -> Refused {
+        let driver = self.driver();
+        Refused::new(
+            501,
+            super::not_offered(driver.atespace(), driver.scenario()),
+        )
+    }
+
+    /// A scenario's suspend of its own candidate session, `POST
+    /// …/_candidate/<version>/_tenir/suspend` from the team's scenario
+    /// account (the caller and the route are checked by
+    /// [`Door::reserved`]). The session is the one the same request would
+    /// reach. It is suspended synchronously, by the act an idle suspend
+    /// is ([`Door::suspend_marked`], [`SuspendFor::Scenario`]), and the
+    /// answer is 204 only once Agent Substrate has answered the suspend and
+    /// reads the session `SUSPENDED`: a synchronous suspend answers once the
+    /// save is in storage. The next request resumes it through the router,
+    /// as any request does.
+    ///
+    /// | When | Status | Why that status |
+    /// | --- | --- | --- |
+    /// | Suspended, its save in storage | 204 | |
+    /// | No such session of the caller's | 404 | nothing to suspend: the Job opened none, or it was ended |
+    /// | A version the agent's file does not hold | 404 | as on any candidate request; its words name the version, where the session's 404 says there is no session to suspend |
+    /// | Suspended already | 409 | nothing to do; it says nothing of storage, which only a 204 says |
+    /// | Its end under way | 409 | nothing to do: it is going |
+    /// | Another method | 405 | |
+    /// | A suspend, a move or a revert of it under way; a state between two; the suspend failed; still saving past [`super::SUSPEND_CALL_WAIT`] | 503, `Retry-After` | a passing condition: the retry reads 204 or 409 |
+    /// | Agent Substrate reads it crashed | 503 | a failure of the agent's session: the Job fails |
+    ///
+    /// A 409 and a 404 are no failure of the driver's or of the agent's: the
+    /// Job tells them from a failure by their status and reads why in their
+    /// words. No request of the session is let in while the suspend is under
+    /// way: each waits for it as for an idle suspend.
+    async fn scenario_suspend(
+        &self,
+        file: &Arc<DriverFile>,
+        ask: &Ask<'_>,
+        question: &super::Question<'_>,
+    ) -> Refused {
+        if !question.method.eq_ignore_ascii_case("POST") {
+            return Refused::fixed(
+                Sentence::OnlyPost,
+                format!("{} on {}/suspend", question.method, super::RESERVED),
+            );
+        }
+        let actor = match self.driver().admit(file, ask) {
+            Ok(admitted) => admitted.actor,
+            Err(e) => return Refused::from(e),
+        };
+        if let Err(refused) = self.ensure_listed().await {
+            return refused;
+        }
+        let marked = {
+            let mut flight = lock(&self.inner.flight);
+            match flight.life.busy.get(&actor) {
+                Some(Busy::Ending) => {
+                    return Refused::new(
+                        409,
+                        format!(
+                            "session {actor} is not running: its end is under way, so there is nothing to suspend"
+                        ),
+                    );
+                }
+                Some(_) => {
+                    return Refused::fixed(
+                        Sentence::Later,
+                        format!("session {actor} has a suspend, a move or a revert under way"),
+                    );
+                }
+                None => {}
+            }
+            self.mark(&mut flight, &actor, Busy::Suspending)
+        };
+        // Marked: no idle suspend, end or room is made of it from here, and
+        // its requests wait. What Agent Substrate reads it in decides.
+        match self.driver().state_of(&actor).await {
+            Ok(Some(ate::ActorState::Running)) => {}
+            Ok(None) => {
+                return Refused::new(
+                    404,
+                    format!(
+                        "there is no session {actor} of yours to suspend: none was opened under this name, or it was ended"
+                    ),
+                );
+            }
+            Ok(Some(ate::ActorState::Suspended)) => return suspended_already(&actor),
+            Ok(Some(ate::ActorState::Crashed)) => return crashed_said(&actor),
+            Ok(Some(state)) => {
+                return Refused::fixed(
+                    Sentence::Later,
+                    format!("session {actor} is between two states ({state:?})"),
+                );
+            }
+            Err(e) => return Refused::from(OpenError::from(e)),
+        }
+        // The time of the driver's last synchronous save of the session: it
+        // changes only when a `SuspendActor` call made here waited for
+        // storage, so a 204 comes from this call's own save and never from a
+        // session read suspended already.
+        let saved_before = self.driver().last_save(&actor);
+        let door = self.clone();
+        let file = file.clone();
+        let suspending = actor.clone();
+        // In a task of its own: Envoy giving up the question drops the wait,
+        // not the suspend, and the place and marks are kept as for any.
+        let suspend = tokio::spawn(async move {
+            door.suspend_marked_said(&file, &suspending, SuspendFor::Scenario, marked)
+                .await
+        });
+        let wait = *lock(&self.inner.suspend_call_wait);
+        match tokio::time::timeout(wait, suspend).await {
+            Ok(Ok(SuspendSaid::Done(ate::ActorState::Suspended))) => {
+                let saved = self.driver().last_save(&actor);
+                if saved.is_some() && saved != saved_before {
+                    Refused::done(204)
+                } else {
+                    suspended_already(&actor)
+                }
+            }
+            Ok(Ok(SuspendSaid::Crashed)) => crashed_said(&actor),
+            Ok(Ok(SuspendSaid::Failed(e))) => Refused::from(OpenError::from(e)),
+            Ok(Ok(said)) => Refused::fixed(
+                Sentence::Later,
+                format!("the suspend of session {actor} did not leave it suspended: {said:?}"),
+            ),
+            Ok(Err(e)) => Refused::fixed(
+                Sentence::Fault,
+                format!("suspending the session failed: {e}"),
+            ),
+            Err(_) => Refused::fixed(
+                Sentence::Later,
+                format!(
+                    "session {actor} was still being saved {} ms after the suspend was asked; the suspend goes on, and a retry reads 409, suspended already, once it is suspended",
+                    wait.as_millis()
+                ),
+            ),
+        }
+    }
+}
+
+/// The answer to a scenario's suspend of a session that is suspended
+/// already: 409. It says nothing of storage, which only a 204 says: the
+/// session may have been suspended asynchronously, for room or when idle.
+fn suspended_already(actor: &str) -> Refused {
+    Refused::new(
+        409,
+        format!(
+            "session {actor} is not running: it is suspended already, so there is nothing to suspend"
+        ),
+    )
+}
+
+/// The answer to a scenario's suspend of a session Agent Substrate reads
+/// crashed: 503 with no `Retry-After`, a failure of the agent's session.
+fn crashed_said(actor: &str) -> Refused {
+    Refused::new(
+        503,
+        format!(
+            "session {actor} is not running: Agent Substrate reads it crashed, so it was not suspended, and its next request is answered as a crashed session's"
+        ),
+    )
 }
 
 /// How long `actor`, listed as `seen`, has had no request, for its expiry
