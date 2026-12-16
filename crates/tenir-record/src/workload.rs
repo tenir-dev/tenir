@@ -789,6 +789,21 @@ impl Workload {
             && files(self) == files(other)
     }
 
+    /// This file with its memory limit set to `memory`, as the keeper's own
+    /// resize writes it. A resize of an agent is a new version, and the
+    /// "move everyone" mark holds for the version it came with alone, so the
+    /// resize drops it: a resize that kept it would be refused.
+    pub fn resized_memory(&self, memory: Quantity) -> Self {
+        let mut resized = self.clone();
+        if let Some(allocation) = resized.allocation.as_mut() {
+            allocation.memory = memory;
+        }
+        if let Some(serve) = resized.serve.as_mut() {
+            serve.move_everyone = false;
+        }
+        resized
+    }
+
     /// The directories the workload keeps, in the order written.
     pub fn kept_files(&self) -> &[KeptDir] {
         self.keep.as_ref().map_or(&[], |k| k.files.as_slice())

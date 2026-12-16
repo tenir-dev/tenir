@@ -1053,6 +1053,19 @@ impl Probe for KubeProbe {
         }))
     }
 
+    async fn actor_templates(&self, atespace: &str) -> Result<Vec<String>, String> {
+        use tenir_substrate::control::ActorExt;
+        let config = self
+            .substrate
+            .as_ref()
+            .ok_or_else(|| "the keeper has no access to Agent Substrate's API".to_owned())?;
+        let control = tenir_substrate::Control::connect(config)
+            .await
+            .map_err(text)?;
+        let actors = control.list_actors(atespace).await.map_err(text)?;
+        Ok(actors.iter().map(|a| a.template().to_owned()).collect())
+    }
+
     async fn access_policy(&self, atespace: Option<&str>) -> Result<PolicyRead, String> {
         let config = self
             .substrate

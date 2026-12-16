@@ -120,6 +120,18 @@ pub trait Checker {
         async { None }
     }
 
+    /// The template of each actor in an Agent Substrate atespace, every
+    /// actor in any state; an error when they could not be read, which
+    /// this default always is: a checker made for tests alone reads no
+    /// actors, and the keeper then drops no version.
+    fn actor_templates(
+        &self,
+        atespace: &str,
+    ) -> impl Future<Output = Result<Vec<String>, String>> + Send {
+        let _ = atespace;
+        async { Err("this checker reads no actors of Agent Substrate".to_owned()) }
+    }
+
     /// The teams among `teams` whose session driver has no replica that
     /// leads: its Lease has no holder, its holder is no ready pod of the
     /// driver's Deployment, or the keeper has not seen it renewed within its

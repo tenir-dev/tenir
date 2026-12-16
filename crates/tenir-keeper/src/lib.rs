@@ -47,6 +47,7 @@ pub mod state;
 pub mod trial;
 mod trying;
 pub mod upgrade;
+pub mod versions;
 pub mod wrap;
 
 use crate::branch::Branch;
@@ -1786,9 +1787,9 @@ where
                     }
                     let mut file_record = record.clone();
                     if let Some(dir) = file_record.workloads.get_mut(&check.workload)
-                        && let Some(allocation) = dir.workload.allocation.as_mut()
+                        && dir.workload.allocation.is_some()
                     {
-                        allocation.memory = memory;
+                        dir.workload = dir.workload.resized_memory(memory);
                         files.insert(
                             format!(
                                 "workloads/{}/{}/workload.yaml",
@@ -3145,6 +3146,15 @@ where
                 {
                     return Ok(status);
                 }
+                // An earlier version of an agent that no session is on goes.
+                let mut versions_said = BTreeMap::new();
+                if let Some(status) = self
+                    .drop_versions(&record, &platform, &mut versions_said, &mut serving_found.waits)
+                    .await?
+                {
+                    return Ok(status);
+                }
+                serving_found.said.extend(versions_said);
                 let placing = match &self.trials {
                     Some(trials) => {
                         let plan =

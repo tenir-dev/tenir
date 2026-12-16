@@ -129,6 +129,42 @@ pub fn unplaced_words(looked: &str) -> String {
     )
 }
 
+/// What the status of an agent says while its new version, `next`, placed
+/// beside its version `serving`, serves nobody: the first words of every
+/// status of a next version's trial, which a reader such as the suite
+/// waits on.
+pub fn next_not_serving(serving: &str, next: &str) -> String {
+    format!("it serves on its version {serving}, and its new version {next}, {BESIDE_NOT_SERVING}")
+}
+
+/// What [`next_not_serving`] says of the next version itself.
+pub const BESIDE_NOT_SERVING: &str = "placed beside it, serves no caller yet";
+
+/// The title of the change that gives new sessions an agent's next
+/// version, which passed its trial.
+pub fn switch_title(
+    workload: &WorkloadRef,
+    version: &str,
+    cluster: &tenir_record::Name,
+) -> String {
+    format!("Give new sessions of {workload} its new version {version} on {cluster}")
+}
+
+/// What the change that gives new sessions an agent's next version says.
+pub fn switch_body(workload: &WorkloadRef, version: &str, serving: &str) -> String {
+    format!(
+        "The trial of `{workload}`'s new version {version}, placed beside its version {serving}, passed: through the door's candidate route, at its accepted size, its ready path answered 200. Tenir makes {version} the version new sessions get, and nothing else changes: {serving} joins the earlier versions, and every session on it stays on it, until it ends or expires, or moves at its next suspend if {version} is marked to move everyone. Once Agent Substrate holds no actor on {serving}'s template, Tenir drops it. The gate checks that only this moves and that the entry is the accepted file, whose new version was placed beside with the charter's approval: this change is Tenir's own."
+    )
+}
+
+/// What a refused next version's owner can do, and what stays meanwhile:
+/// `next` is when Tenir tries it again by itself.
+pub fn next_what_next(serving: &str, next: &Timestamp) -> String {
+    format!(
+        "Meanwhile the agent's version {serving} serves every caller as before, and the new version stays beside it, serving nobody. Tenir tries it again by itself once a day, next at {next}, and at once when an accepted change of the agent is placed over it. To mend it, change the image so that it listens on `$PORT`, which Agent Substrate sets to 80, and answers 200 on its ready path within the wakeup probe's 30 seconds of starting, and have the change of the workload's file accepted. Or accept the agent's form of {serving} again, and Tenir takes the new version off. No decision is opened: no answer of ops' mends an image."
+    )
+}
+
 /// The title of the change that lets an agent's callers in.
 pub fn let_in_title(workload: &WorkloadRef, cluster: &tenir_record::Name) -> String {
     format!("Let the callers of {workload} in on {cluster}")
@@ -278,6 +314,7 @@ pub(crate) fn is_let_in(prefix: &str, branch: &str) -> bool {
     branch
         .strip_prefix(prefix)
         .is_some_and(|b| b.starts_with("serve/"))
+        || crate::versions::is_drop(prefix, branch)
 }
 
 /// The branch of the change that takes off an agent that never served.
@@ -382,6 +419,71 @@ struct Entry {
     ended: bool,
 }
 
+/// What is tried before it serves: an accepted agent's entry placed with
+/// the mark `trying`, or the next version placed beside an agent that
+/// serves.
+#[derive(Clone, Copy)]
+struct Tried<'a> {
+    /// The agent's entry on the platform.
+    agent: &'a PlacedAgent,
+    /// What is tried: the agent's entry itself, or its next version's.
+    entry: &'a PlacedAgent,
+}
+
+impl Tried<'_> {
+    fn beside(&self) -> bool {
+        !std::ptr::eq(self.agent, self.entry)
+    }
+
+    fn name(e: &PlacedAgent) -> String {
+        e.version_name().map(|n| n.to_string()).unwrap_or_default()
+    }
+
+    /// The first words of what its status says while it serves nobody.
+    fn not_serving(&self) -> String {
+        if self.beside() {
+            next_not_serving(&Self::name(self.agent), &Self::name(self.entry))
+        } else {
+            NOT_SERVING.to_owned()
+        }
+    }
+
+    /// What its status says once its trial refused it.
+    fn refused_words(&self, why: &str, next: &Timestamp) -> String {
+        if self.beside() {
+            format!(
+                "{}: its trial before it serves refused the image: {}; Tenir tries it again by itself at {next}, and at once when an accepted change of the agent is placed over it",
+                self.not_serving(),
+                why.trim_end_matches('.')
+            )
+        } else {
+            refused_words(why, next)
+        }
+    }
+
+    /// What its status says once its trial passed, while the change it
+    /// leads to is open.
+    fn passed_words(&self, number: u64) -> String {
+        if self.beside() {
+            format!(
+                "{}: its trial passed, and Tenir gives it to new sessions in #{number}, a change of its own that it merges alone",
+                self.not_serving()
+            )
+        } else {
+            passed_words(number)
+        }
+    }
+
+    /// What the change it leads to once it passed does.
+    fn leads_to(&self) -> &'static str {
+        if self.beside() {
+            "gives it to new sessions"
+        } else {
+            "lets its callers in"
+        }
+    }
+}
+
 /// What this keeper knows of the agents tried before they serve, in
 /// memory: a restart empties it, reads a refusal back from its comment and
 /// counts the times of the trials from the record.
@@ -417,15 +519,25 @@ where
         trials: &dyn Trials,
         found: &mut Found,
     ) -> Result<Option<Status>, Error> {
-        let trying: Vec<&PlacedAgent> = platform.agents.iter().filter(|a| a.trying).collect();
+        let trying: Vec<Tried<'_>> = platform
+            .agents
+            .iter()
+            .filter_map(|a| {
+                if a.trying {
+                    Some(Tried { agent: a, entry: a })
+                } else {
+                    a.next.as_deref().map(|next| Tried { agent: a, entry: next })
+                }
+            })
+            .collect();
         if let Ok(mut serving) = self.serving_trial.lock() {
             serving
                 .by
-                .retain(|w, _| trying.iter().any(|a| &a.workload == w));
+                .retain(|w, _| trying.iter().any(|t| &t.agent.workload == w));
         }
-        for entry in trying {
+        for tried in trying {
             if let Some(status) = self
-                .serving_trial(record, platform, trials, entry, found)
+                .serving_trial(record, platform, trials, tried, found)
                 .await?
             {
                 return Ok(Some(status));
@@ -495,10 +607,12 @@ where
         record: &Snapshot,
         platform: &Platform,
         trials: &dyn Trials,
-        entry: &PlacedAgent,
+        tried: Tried<'_>,
         found: &mut Found,
     ) -> Result<Option<Status>, Error> {
+        let entry = tried.entry;
         let w = &entry.workload;
+        let not_serving = tried.not_serving();
         let cluster = &self.cluster;
         let hash = crate::trying::entry_hash(entry);
         let mut known = self.known(w, &hash);
@@ -512,6 +626,21 @@ where
         // Its file taken away: it never served, so it comes off at once,
         // its entry and everything of it.
         let Some(file) = file else {
+            // A next version beside an agent that serves: the agent stays
+            // placed until retiring is built, and says so
+            // (`crate::materialise`); its next version's trial ends.
+            if tried.beside() {
+                if let Branch::Open(open) = self.closed.branch(&self.host, &let_in).await? {
+                    self.close_let_in(&open, "the record no longer accepts the agent: its new version does not serve").await?;
+                }
+                if !known.ended {
+                    let form = entry.form();
+                    end_trial(&self.host, trials, &self.branch_prefix, entry, &form).await;
+                    known.ended = true;
+                    self.keep(w, known);
+                }
+                return Ok(None);
+            }
             if let Branch::Open(open) = self.closed.branch(&self.host, &let_in).await? {
                 self.close_let_in(&open, "the record no longer accepts the agent, which never served: Tenir takes it off instead").await?;
             }
@@ -572,7 +701,12 @@ where
         // trial waits for that placement, and its Job ends now.
         if !materialise::agent_placed_as_accepted(entry, file) {
             if let Branch::Open(open) = self.closed.branch(&self.host, &let_in).await? {
-                self.close_let_in(&open, "the agent's accepted file changed since its trial passed, so the change it would let the callers in to is no longer the accepted one: Tenir places the file as it is now over the entry, which keeps the mark, and tries it before it serves").await?;
+                let why = if tried.beside() {
+                    "the agent's accepted file changed since its new version's trial passed, so the version it would give to new sessions is no longer the accepted one: Tenir places the file as it is now, and tries a new version before it serves"
+                } else {
+                    "the agent's accepted file changed since its trial passed, so the change it would let the callers in to is no longer the accepted one: Tenir places the file as it is now over the entry, which keeps the mark, and tries it before it serves"
+                };
+                self.close_let_in(&open, why).await?;
             }
             if !known.ended {
                 end_trial(&self.host, trials, &self.branch_prefix, entry, file).await;
@@ -591,15 +725,16 @@ where
             Branch::Open(open) => {
                 found
                     .said
-                    .insert(w.clone(), passed_words(open.change.number));
+                    .insert(w.clone(), tried.passed_words(open.change.number));
                 return Ok(None);
             }
             Branch::Closed(closed) => {
                 found.said.insert(
                     w.clone(),
                     format!(
-                        "{NOT_SERVING}: its trial passed, and #{0}, which lets its callers in, was closed without a merge; reopen #{0} to let them in",
-                        closed.change.number
+                        "{not_serving}: its trial passed, and #{0}, which {1}, was closed without a merge; reopen #{0} for it",
+                        closed.change.number,
+                        tried.leads_to()
                     ),
                 );
                 return Ok(None);
@@ -607,7 +742,7 @@ where
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
         }
         if known.passed {
-            return self.let_in(record, platform, entry, let_in).await.map(Some);
+            return self.let_in(record, platform, tried, let_in).await.map(Some);
         }
         if known.placed.is_none() {
             // A placing change the host gives no merge time for counts the
@@ -627,7 +762,7 @@ where
                 materialise::branch(&self.branch_prefix, w, file),
                 materialise::again_branch(&self.branch_prefix, entry)
             );
-            let mut words = format!("{NOT_SERVING}: {}", unplaced_words(&looked));
+            let mut words = format!("{not_serving}: {}", unplaced_words(&looked));
             if known.told_unplaced.is_none() {
                 let line = format!(
                     "{w} is placed on {cluster} with the mark that it is tried before it serves, and serves no caller: {}",
@@ -679,7 +814,7 @@ where
             if !past(&at, self.serving_tried_again_after, &now) {
                 found.said.insert(
                     w.clone(),
-                    refused_words(&crate::draft::hold_line(&why), &next),
+                    tried.refused_words(&crate::draft::hold_line(&why), &next),
                 );
                 self.keep(w, known);
                 return Ok(None);
@@ -695,7 +830,7 @@ where
         if !self.seen_served(record, w) {
             found.waits.get_or_insert(Status::Materialising {
                 workload: w.to_string(),
-                why: format!("{NOT_SERVING}: {TRIED_ONCE_SERVED}"),
+                why: format!("{not_serving}: {TRIED_ONCE_SERVED}"),
             });
             self.keep(w, known);
             return Ok(None);
@@ -705,7 +840,7 @@ where
             .as_ref()
             .filter(|n| now.as_jiff() < n.next.as_jiff() && known.started.is_none())
         {
-            let words = self.nothing_words(nothing, &known);
+            let words = self.nothing_words(&not_serving, nothing, &known);
             found.said.insert(w.clone(), words.clone());
             found.waits.get_or_insert(Status::Materialising {
                 workload: w.to_string(),
@@ -725,14 +860,14 @@ where
         let Some(run) = trials.agent_trial(&declaration, &hash).await else {
             found.said.insert(
                 w.clone(),
-                format!("{NOT_SERVING}: this keeper runs no agent's trial"),
+                format!("{not_serving}: this keeper runs no agent's trial"),
             );
             self.keep(w, known);
             return Ok(None);
         };
         let running = |known: &Entry| {
             format!(
-                "{NOT_SERVING}: {BEING_TRIED} of {} CPU and {}, through the door's candidate route{}",
+                "{not_serving}: {BEING_TRIED} of {} CPU and {}, through the door's candidate route{}",
                 size.cpu,
                 size.memory,
                 known
@@ -756,8 +891,7 @@ where
                         tried: false,
                     }
                 } else {
-                    let version =
-                        tenir_packs::render::version_name(&entry.image).map_err(Error::Change)?;
+                    let version = entry.version_name().map_err(Error::Change)?;
                     let image = tenir_packs::render::door::tenir_image(platform, &self.packs);
                     let job = agent_trial::job(&agent_trial::TrialJob {
                         workload: w,
@@ -856,19 +990,19 @@ where
                 known.passed = true;
                 known.nothing = None;
                 self.keep(w, known);
-                self.let_in(record, platform, entry, let_in).await.map(Some)
+                self.let_in(record, platform, tried, let_in).await.map(Some)
             }
             Verdict::Refused(why) => {
                 let why = tenir_secrets::filter(&why).text;
                 let next = later(&now, self.serving_tried_again_after);
                 if !known.told_refused {
-                    self.refuse_serving(record, entry, number, &hash, &why, &now, &next)
+                    self.refuse_serving(record, tried, number, &hash, &why, &now, &next)
                         .await?;
                     known.told_refused = true;
                 }
                 found.said.insert(
                     w.clone(),
-                    refused_words(&crate::draft::hold_line(&why), &next),
+                    tried.refused_words(&crate::draft::hold_line(&why), &next),
                 );
                 known.refused = Some((why, now));
                 known.nothing = None;
@@ -909,7 +1043,7 @@ where
                         }
                     });
                 }
-                let words = self.nothing_words(&nothing, &known);
+                let words = self.nothing_words(&not_serving, &nothing, &known);
                 eprintln!("tenir keeper: {w}: {words}");
                 found.said.insert(w.clone(), words.clone());
                 found.waits.get_or_insert(Status::Materialising {
@@ -924,9 +1058,9 @@ where
     }
 
     /// What the status says of an agent whose trials told nothing.
-    fn nothing_words(&self, nothing: &Nothing, known: &Entry) -> String {
+    fn nothing_words(&self, not_serving: &str, nothing: &Nothing, known: &Entry) -> String {
         let mut words = format!(
-            "{NOT_SERVING}: its {} trial before it serves, {}; the next runs at {}",
+            "{not_serving}: its {} trial before it serves, {}; the next runs at {}",
             nth(nothing.tries),
             nothing.last.trim_end_matches('.'),
             nothing.next
@@ -999,16 +1133,17 @@ where
     async fn refuse_serving(
         &self,
         record: &Snapshot,
-        entry: &PlacedAgent,
+        tried: Tried<'_>,
         number: u64,
         hash: &str,
         why: &str,
         at: &Timestamp,
         next: &Timestamp,
     ) -> Result<(), Error> {
-        let w = &entry.workload;
+        let w = &tried.entry.workload;
         self.say_once(format!(
-            "{w}: placed, and serves no caller: its trial refused the image: {}",
+            "{w}: {}: its trial refused the image: {}",
+            tried.not_serving(),
             crate::draft::hold_line(why)
         ));
         let why = crate::draft::held_reason(why);
@@ -1022,20 +1157,38 @@ where
         } else {
             format!("{NO_DECLARATION_FOUND}\n\n")
         };
+        let (opening, then) = if tried.beside() {
+            let serving = Tried::name(tried.agent);
+            (
+                format!(
+                    "`{w}`'s new version {}, placed beside its version {serving} on {}, does not serve: Tenir tried it before it serves, at its accepted size, through the door's candidate route, and the trial refused the image:",
+                    Tried::name(tried.entry),
+                    self.cluster
+                ),
+                next_what_next(&serving, next),
+            )
+        } else {
+            (
+                format!(
+                    "`{w}` is placed on {}, and does not serve its callers: Tenir tried it before it serves, at its accepted size, through the door's candidate route, and the trial refused the image:",
+                    self.cluster
+                ),
+                what_next(next),
+            )
+        };
         self.host
             .comment(
                 &target,
                 &format!(
-                    "`{w}` is placed on {}, and does not serve its callers: Tenir tried it before it serves, at its accepted size, through the door's candidate route, and the trial refused the image:\n\n{why}\n\n{}\n\n{found}{}",
-                    self.cluster,
-                    what_next(next),
+                    "{opening}\n\n{why}\n\n{then}\n\n{found}{}",
                     refused_mark(hash, at)
                 ),
             )
             .await?;
         let line = format!(
-            "{w} is placed on {} and serves no caller: its trial before it serves refused its image: {} It holds its share of the worker pool, and Tenir tries it again by itself at {next}, and at once when an accepted change of it is placed over its entry.",
+            "{w} on {}: {}: its trial before it serves refused its image: {} Tenir tries it again by itself at {next}, and at once when an accepted change of it is placed over its entry.",
             self.cluster,
+            tried.not_serving(),
             crate::draft::hold_line(&why)
         );
         let link = self
@@ -1053,26 +1206,42 @@ where
         &self,
         record: &Snapshot,
         platform: &Platform,
-        entry: &PlacedAgent,
+        tried: Tried<'_>,
         branch: String,
     ) -> Result<Status, Error> {
-        let w = &entry.workload;
+        let w = &tried.agent.workload;
         let cluster = &self.cluster;
         let mut next = platform.clone();
         for placed in &mut next.agents {
-            if placed == entry {
-                placed.trying = false;
+            if placed == tried.agent {
+                if tried.beside() {
+                    *placed = tried
+                        .agent
+                        .switched()
+                        .unwrap_or_else(|| Ok(tried.agent.clone()))
+                        .map_err(Error::Change)?;
+                } else {
+                    placed.trying = false;
+                }
             }
         }
         let files =
             execute::platform_files(record, cluster, &self.packs, &next).map_err(Error::Change)?;
-        let title = let_in_title(w, cluster);
+        let (title, body) = if tried.beside() {
+            let version = Tried::name(tried.entry);
+            (
+                switch_title(w, &version, cluster),
+                switch_body(w, &version, &Tried::name(tried.agent)),
+            )
+        } else {
+            (let_in_title(w, cluster), let_in_body(w))
+        };
         let change = crate::branch::open(
             &self.host,
             NewChange {
                 branch,
                 title: title.clone(),
-                body: let_in_body(w),
+                body,
                 files,
             },
         )

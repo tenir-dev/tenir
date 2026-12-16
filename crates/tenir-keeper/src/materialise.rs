@@ -38,19 +38,37 @@ pub fn accepts_agent(dir: &WorkloadDir) -> bool {
         && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
 }
 
-/// What the status of a placed agent says when its owner made a new version
-/// of it: until versions are built, the change waits in the record.
+/// What a change that places a new version beside an agent that serves
+/// says of what comes next.
+pub const BESIDE_WORDS: &str = "The new version serves no caller yet: the file under `apps/` names its template beside the one that serves, and lists the team's trial account among the callers, which the team's session driver admits on a candidate route alone. Once this merges and the door serves the file, Tenir tries the new version through its candidate route, as an agent is tried before it first serves, and once its trial passes it makes the new version the one new sessions get, by a change of its own that it merges alone.";
+
+/// The title of the change that places a new version beside an agent.
+pub fn beside_title(workload: &WorkloadRef, cluster: &Name) -> String {
+    format!("Place {workload}'s new version beside it on {cluster}")
+}
+
+/// What the status of a placed agent says of a new version until it serves:
 /// [`agent_change`] says which part of the change makes it one.
-pub const NEW_VERSION_WAITS: &str = "a new version waits for versions to be built, so the agent stays placed as it was accepted before";
+pub const NEW_VERSION_BESIDE: &str = "Tenir places it beside the version that serves and tries it before it serves anyone, then gives it to new sessions by a change of its own; until then new sessions get the version that serves, and every session stays on the version it runs";
 
 /// What the status of a placed agent says of the accepted file that differs
 /// from its entry, by the record's own rule ([`PlacedAgent::same_version`]):
-/// a change that is no new version is placed again; one that is, or that
-/// holds one, waits whole, and the words name the part that makes it a new
-/// version and what waits with it.
+/// a change that is no new version is placed again; a new version is placed
+/// beside the one that serves, or, when it is an earlier version, serves
+/// again; one that changes what every version shares waits whole.
 pub fn agent_change(placed: &PlacedAgent, accepted: &Workload) -> String {
     let version = placed.new_version(accepted);
     let rest = placed.besides_new_version(accepted);
+    let shared = placed.shared_differs(accepted);
+    if !shared.is_empty() {
+        return shared_waits(&shared);
+    }
+    if let Some(back) = placed.earlier_of(accepted) {
+        return format!(
+            "its accepted file is again its earlier version {}, which served and which sessions are still on: Tenir makes it the version new sessions get again, without a new trial",
+            back.name
+        );
+    }
     match (version.is_empty(), rest.is_empty()) {
         (true, _) => format!(
             "its change of {} is no new version, so Tenir places it again; until that placement merges and the door serves it, the agent serves as it was placed before, with the callers, reach and atOnce placed then{}",
@@ -58,11 +76,11 @@ pub fn agent_change(placed: &PlacedAgent, accepted: &Workload) -> String {
             lowered_at_once(placed, accepted)
         ),
         (false, true) => format!(
-            "its change of {} is a new version: {NEW_VERSION_WAITS}",
+            "its change of {} is a new version: {NEW_VERSION_BESIDE}",
             version.join(", ")
         ),
         (false, false) => format!(
-            "its change of {} is a new version, and its change of {}, which alone would be none, waits with it, since no half of an accepted file is placed: {NEW_VERSION_WAITS}, with the callers, reach and atOnce placed then",
+            "its change of {} is a new version, and its change of {}, which alone would be none, comes with it, since no half of an accepted file is placed: {NEW_VERSION_BESIDE}, with the callers, reach and atOnce placed then",
             version.join(", "),
             rest.join(", ")
         ),
@@ -282,10 +300,37 @@ pub(crate) fn again_branch(branch_prefix: &str, entry: &PlacedAgent) -> String {
 pub enum PlaceAgain {
     /// The entry is the accepted file: nothing to place.
     AsAccepted,
-    /// The change makes a new version: it waits whole.
-    NewVersion,
-    /// The entry to place again, or why none can be made.
-    Place(Result<Box<PlacedAgent>, String>),
+    /// The accepted file is the next version placed beside the one that
+    /// serves: its trial decides (`crate::serving_trial`).
+    Beside,
+    /// The change cannot be placed beside the version that serves: it waits
+    /// whole, and the words say why.
+    Waits(String),
+    /// The entry to place, or why none can be made, and how it is placed.
+    Place(Result<Box<PlacedAgent>, String>, How),
+}
+
+/// How an entry is placed over a placed agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// As its accepted file, which is no new version of it: its sessions
+    /// stay on the version they run.
+    Again,
+    /// With the accepted file, a new version, beside the version that
+    /// serves, to be tried before it serves anyone.
+    Beside,
+    /// With the accepted file, an earlier version that served, as the one
+    /// new sessions get again, without a trial.
+    Back,
+}
+
+/// What a status says of a change of a placed agent that every version of
+/// it shares, `fields`.
+pub fn shared_waits(fields: &[&str]) -> String {
+    format!(
+        "its change of {} cannot be placed beside the version that serves: every version of an agent shares them, and its running sessions are keyed by them, so the agent stays placed as it was accepted before; it waits for retiring to be built",
+        fields.join(", ")
+    )
 }
 
 /// The one place that says which change places a placed agent again, and
@@ -294,24 +339,69 @@ pub enum PlaceAgain {
 /// two rules, the keeper opens a change and closes it as overtaken on every
 /// tick, as it did on a real cluster before #311 was fixed (a change it
 /// closed itself reads as free, so it opens again at once).
+///
+/// An agent that serves gets a new version beside it, as its next version,
+/// over any next version it had; the next version's own change of anything
+/// else is placed over it again. A file that is the version that serves, or
+/// one of its earlier versions, takes the next version off. An earlier
+/// version comes back as the version new sessions get without a trial.
 pub fn place_again(placed: &PlacedAgent, workload: &WorkloadRef, file: &Workload) -> PlaceAgain {
-    if agent_placed_as_accepted(placed, file) {
-        PlaceAgain::AsAccepted
-    } else if !placed.same_version(file) && !placed.trying {
-        PlaceAgain::NewVersion
-    } else {
-        // An agent placed again keeps the time it was first placed: its
-        // sessions run on as they were. One still tried before it serves
-        // has served nobody, so any change of it is placed over its entry,
-        // a new version too, and it is tried again: it keeps the mark.
-        PlaceAgain::Place(
+    if agent_placed_as_accepted(placed, file) && placed.next.is_none() {
+        return PlaceAgain::AsAccepted;
+    }
+    // An agent placed again keeps the time it was first placed: its
+    // sessions run on as they were. One still tried before it serves has
+    // served nobody, so any change of it is placed over its entry, a new
+    // version too, and it is tried again: it keeps the mark.
+    if placed.trying {
+        return PlaceAgain::Place(
             PlacedAgent::of(workload, file, placed.placed_at).map(|entry| {
                 Box::new(PlacedAgent {
-                    trying: placed.trying,
+                    trying: true,
                     ..entry
                 })
             }),
-        )
+            How::Again,
+        );
+    }
+    if placed.same_version(file) {
+        return PlaceAgain::Place(
+            PlacedAgent::of(workload, file, placed.placed_at).map(|entry| {
+                Box::new(PlacedAgent {
+                    version: placed.version.clone(),
+                    earlier: placed.earlier.clone(),
+                    ..entry
+                })
+            }),
+            How::Again,
+        );
+    }
+    if let Some(next) = placed.next.as_deref()
+        && next.same_version(file)
+    {
+        if agent_placed_as_accepted(next, file) {
+            return PlaceAgain::Beside;
+        }
+        return PlaceAgain::Place(placed.beside(workload, file).map(Box::new), How::Beside);
+    }
+    let shared = placed.shared_differs(file);
+    if !shared.is_empty() {
+        return PlaceAgain::Waits(shared_waits(&shared));
+    }
+    if let Some(back) = placed.back_to(workload, file) {
+        return PlaceAgain::Place(back.map(Box::new), How::Back);
+    }
+    PlaceAgain::Place(placed.beside(workload, file).map(Box::new), How::Beside)
+}
+
+/// The branch of the change that places `entry` over a placed agent, `how`:
+/// for a next version placed beside, the branch of the next version's own
+/// entry, which stays while the earlier versions change; for the others,
+/// the entry's.
+pub(crate) fn place_branch(branch_prefix: &str, entry: &PlacedAgent, how: How) -> String {
+    match (how, entry.next.as_deref()) {
+        (How::Beside, Some(next)) => again_branch(branch_prefix, next),
+        _ => again_branch(branch_prefix, entry),
     }
 }
 
@@ -346,7 +436,9 @@ pub fn overtaken_again(
                 .filter(|dir| accepts_agent(dir))?
                 .workload;
             match place_again(placed, &workload, file) {
-                PlaceAgain::Place(Ok(entry)) => Some(again_branch(branch_prefix, &entry)),
+                PlaceAgain::Place(Ok(entry), how) => {
+                    Some(place_branch(branch_prefix, &entry, how))
+                }
                 _ => None,
             }
         });
@@ -449,12 +541,17 @@ pub async fn materialise<H: GitHost + Sync>(
                 .iter()
                 .find(|p| &p.workload == *workload && p.trial.is_none());
             let mut again_entry = None;
+            let mut how = How::Again;
             if let Some(placed) = again {
                 match place_again(placed, workload, file) {
-                    PlaceAgain::AsAccepted => continue,
-                    PlaceAgain::Place(entry) => again_entry = Some(entry),
-                    PlaceAgain::NewVersion => {
-                        let why = agent_change(placed, file);
+                    // Its next version beside: its trial decides, and says
+                    // what it does (`crate::serving_trial`).
+                    PlaceAgain::AsAccepted | PlaceAgain::Beside => continue,
+                    PlaceAgain::Place(entry, placed_how) => {
+                        again_entry = Some(entry);
+                        how = placed_how;
+                    }
+                    PlaceAgain::Waits(why) => {
                         // What another agent's trial found of this one stays.
                         said.entry((*workload).clone())
                             .or_insert_with(|| why.clone());
@@ -465,8 +562,8 @@ pub async fn materialise<H: GitHost + Sync>(
                         continue;
                     }
                 }
-                // No new version: placed again below, as a first placement
-                // is, by the same rules.
+                // Placed again below, as a first placement is, by the same
+                // rules: as the file, beside, or back.
             }
             // The draft version of its trial comes off first, in a change of
             // its own: the accepted agent is placed after it.
@@ -545,7 +642,7 @@ pub async fn materialise<H: GitHost + Sync>(
                 }
             };
             let branch = match again {
-                Some(_) => again_branch(branch_prefix, &entry),
+                Some(_) => place_branch(branch_prefix, &entry, how),
                 None => branch(branch_prefix, workload, file),
             };
             match closed.placement(host, &branch, workload).await? {
@@ -576,9 +673,9 @@ pub async fn materialise<H: GitHost + Sync>(
             let fields = again.map(|placed| placed.differs(file).join(", "));
             let trying_again = again.is_some_and(|p| p.trying);
             match next.agents.iter_mut().find(|p| &p.workload == *workload) {
-                Some(placed) => *placed = *entry,
+                Some(placed) => *placed = (*entry).clone(),
                 None => {
-                    next.agents.push(*entry);
+                    next.agents.push((*entry).clone());
                     next.agents.sort_by(|a, b| a.workload.cmp(&b.workload));
                 }
             }
@@ -613,7 +710,31 @@ pub async fn materialise<H: GitHost + Sync>(
                     continue;
                 }
             };
+            let version = |e: &PlacedAgent| e.version_name().map(|n| n.to_string()).unwrap_or_default();
             let (title, body) = match &fields {
+                Some(_) if how == How::Beside => {
+                    let next = entry.next.as_deref().unwrap_or(&entry);
+                    (
+                        beside_title(workload, cluster),
+                        format!(
+                            "Tenir places the agent `{workload}`'s new version {}, as it is now accepted, beside its version {}, which serves: `{}`, at {} CPU and {}. New sessions still get {}, and its sessions stay on the version they run. {BESIDE_WORDS}",
+                            version(next),
+                            version(&entry),
+                            file.image,
+                            next.allocation.cpu,
+                            next.allocation.memory,
+                            version(&entry),
+                        ),
+                    )
+                }
+                Some(_) if how == How::Back => (
+                    format!("Give new sessions of {workload} its version {} again on {cluster}", version(&entry)),
+                    format!(
+                        "The accepted file of `{workload}` is again its version {}, which served before and which sessions are still on, so Tenir makes it the version new sessions get again, as accepted, without a new trial. The version that served until now, {}, stays for its sessions; once Agent Substrate holds no actor on it, Tenir drops it. A next version placed beside, if any, goes: the accepted file is no longer it.",
+                        version(&entry),
+                        again.map(version).unwrap_or_default(),
+                    ),
+                ),
                 Some(fields) if trying_again => (
                     format!("Place {workload} again on {cluster}"),
                     format!(
