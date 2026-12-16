@@ -25,7 +25,7 @@ use tenir_githost::{Files, Gate, GitHost};
 use tenir_keeper::branch::Closed;
 use tenir_keeper::declare::Declaration;
 use tenir_keeper::materialise::{
-    NEW_VERSION_WAITS, REMOVAL_WAITS, agent_change, agent_placed_as_accepted, agent_waits,
+    REMOVAL_WAITS, agent_change, agent_placed_as_accepted, agent_waits,
     materialise, pending,
 };
 use tenir_keeper::plan::{Inputs, plan};
@@ -396,10 +396,11 @@ fn edited(record: &Snapshot, edit: impl Fn(&str) -> String) -> Snapshot {
 }
 
 /// A change that holds a new version and a change that alone would be none
-/// waits whole: nothing is placed again, and the status
-/// names the part that makes it a new version and what waits with it.
+/// is placed beside the version that serves whole, as its next version:
+/// no half of an accepted file is placed, and the version that serves
+/// stays as it was placed.
 #[tokio::test]
-async fn a_mixed_change_of_a_placed_agent_waits_whole_and_says_which_part_is_a_new_version() {
+async fn a_mixed_change_of_a_placed_agent_is_placed_beside_it_whole() {
     let record = edited(&fixture(), |t| {
         t.replace(
             "callers: [\"pod:helpdesk/web\"]",
@@ -410,31 +411,27 @@ async fn a_mixed_change_of_a_placed_agent_waits_whole_and_says_which_part_is_a_n
             "@sha256:5be1a3c5d7e9f0b2c4d6e8f1a3b5c7d9e0f2a4b6c8d0e1f3a5b7c9d1e3f5a7b9",
         )
     });
+    let helper = workload("growth/release-helper");
+    let words = agent_change(&record.platforms[&lab()].agents.iter().find(|a| a.workload == helper).unwrap().clone(), &record.workloads[&helper].workload);
+    assert_eq!(
+        words,
+        format!(
+            "its change of image is a new version, and its change of serve, which alone would be none, comes with it, since no half of an accepted file is placed: {}, with the callers, reach and atOnce placed then",
+            tenir_keeper::materialise::NEW_VERSION_BESIDE
+        )
+    );
     let dir = TempDir::new().unwrap();
     let host = host(&dir, &record);
-    // The other two agents are placed; release-helper is not placed again.
+    // The other two agents are placed first.
     for _ in 0..2 {
         let (_, title) = opened(next(&host, &record).await);
         assert!(!title.contains("release-helper"), "{title}");
     }
-    let (status, said) = next_said(&host, &record).await;
-    let words = format!(
-        "its change of image is a new version, and its change of serve, which alone would be none, waits with it, since no half of an accepted file is placed: {NEW_VERSION_WAITS}, with the callers, reach and atOnce placed then"
-    );
+    let (number, title) = opened(next(&host, &record).await);
+    assert_eq!(title, tenir_keeper::materialise::beside_title(&helper, &lab()));
     assert!(
-        matches!(&status, Some(Status::Materialising { workload, why })
-            if workload == "growth/release-helper" && *why == words),
-        "{status:?}"
+        paths(&host, number).await.contains(&"platform/lab/platform.yaml".to_owned())
     );
-    assert_eq!(said.get(&workload("growth/release-helper")), Some(&words));
-    assert!(NEW_VERSION_WAITS.contains("a new version waits for versions to be built"));
-    // Nothing places it again, over several looks.
-    assert!(
-        next(&host, &record)
-            .await
-            .is_some_and(|s| !matches!(s, Status::Opened { .. }))
-    );
-    assert_eq!(pulls(&dir), 2, "only the other two agents' placements");
 }
 
 #[tokio::test]
@@ -666,12 +663,12 @@ async fn ticks(record: &Snapshot, n: usize) -> (TempDir, String, Option<String>)
 }
 
 #[tokio::test]
-async fn over_several_ticks_a_changed_placed_agent_is_left_as_placed() {
+async fn over_several_ticks_a_change_every_version_shares_is_left_as_placed() {
     let all = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
-    let record = edited(&all, |t| t.replace("cpu: 500m", "cpu: 750m"));
+    let record = edited(&all, |t| t.replace("per: session", "per: tenant"));
     let (dir, because, said) = ticks(&record, 4).await;
     assert_eq!(pulls(&dir), 0, "no pull request opened or closed");
-    let words = format!("its change of allocation.cpu is a new version: {NEW_VERSION_WAITS}");
+    let words = tenir_keeper::materialise::shared_waits(&["serve.per"]);
     assert!(
         because.contains(&format!("changed since it was placed on lab: {words};")),
         "{because}"
@@ -873,7 +870,7 @@ impl Trials for TaskWrapsFail {
 #[tokio::test]
 async fn a_waiting_placed_agent_does_not_hide_a_task_s_failure() {
     let all = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
-    let changed = edited(&all, |t| t.replace("cpu: 500m", "cpu: 750m"));
+    let changed = edited(&all, |t| t.replace("per: session", "per: tenant"));
     let mut files = Files::new();
     files.insert(
         "workloads/growth/triage/workload.yaml".into(),
@@ -922,9 +919,7 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
     );
     assert_eq!(
         said.get(&workload("growth/release-helper")).cloned(),
-        Some(format!(
-            "its change of allocation.cpu is a new version: {NEW_VERSION_WAITS}"
-        ))
+        Some(tenir_keeper::materialise::shared_waits(&["serve.per"]))
     );
 }
 
@@ -3319,14 +3314,13 @@ async fn a_placement_again_that_a_person_closed_is_said_and_a_later_change_opens
     assert_eq!(title, "Place growth/release-helper again on lab");
 }
 
-/// A new version placed again by hand, over a placed agent, is refused by
-/// the gate though the entry is the accepted file: until
-/// versions are built, a placed agent is placed again only for a change
-/// that is no new version. A new image is one; so is a changed model,
-/// since another credential can set another variable in the actor
-/// template, whose name is a hash of it, under the same version's name.
+/// A new version placed by hand over the version that serves, in its
+/// place, is refused by the gate though the entry is the accepted file:
+/// its sessions run on that version. The keeper places it beside instead.
+/// A new image is one; so is a changed model, since another credential can
+/// set another variable in the actor template.
 #[tokio::test]
-async fn a_new_version_placed_again_by_hand_is_refused_by_the_gate() {
+async fn a_new_version_swapped_in_place_by_hand_is_refused_by_the_gate() {
     type Case = (fn(&str) -> String, &'static str, &'static str);
     let cases: [Case; 2] = [
         (
@@ -3335,30 +3329,27 @@ async fn a_new_version_placed_again_by_hand_is_refused_by_the_gate() {
                     .replace(", \"pod:helpdesk/bot\"", "")
             },
             "image",
-            "its change of image is a new version, and its change of serve, which alone would be none, waits with it",
+            "",
         ),
         (
             |t| t.replace("  model: growth-openai\n", ""),
             "reach.model",
-            "its change of reach.model is a new version: a new version waits",
+            "",
         ),
     ];
-    for (edit, field, keeper_says) in cases {
+    for (edit, field, _) in cases {
         let base = placed_with_two_callers();
         let record = edited(&base, edit);
         let helper = workload("growth/release-helper");
         let dir = TempDir::new().unwrap();
         let host = host(&dir, &record);
-        // The keeper does not: it says the change waits whole, and opens
-        // nothing.
-        let (status, said) = next_said(&host, &record).await;
-        assert!(
-            matches!(&status, Some(Status::Materialising { workload, why })
-                if workload == "growth/release-helper" && why.starts_with(keeper_says)),
-            "{field}: {status:?}"
+        // The keeper places it beside the version that serves.
+        let (_, title) = opened(next(&host, &record).await);
+        assert_eq!(
+            title,
+            tenir_keeper::materialise::beside_title(&helper, &lab()),
+            "{field}"
         );
-        assert!(said[&helper].starts_with(keeper_says), "{field}: {said:?}");
-        assert_eq!(pulls(&dir), 0, "{field}");
         // A person does it by hand, as Tenir would.
         let mut platform = record.platforms[&lab()].clone();
         platform.agents[2] = PlacedAgent::of(
@@ -3397,7 +3388,7 @@ async fn a_new_version_placed_again_by_hand_is_refused_by_the_gate() {
         .unwrap();
         assert!(!report.passed, "{field}: {}", report.to_text());
         let refusal = format!(
-            "places growth/release-helper again with another {field} than it was placed with, which is a new version: until versions are built, a placed agent is placed again only for a change that is no new version, such as its callers, the hosts it reaches or its atOnce"
+            "places growth/release-helper again with another {field} than it was placed with, which is a new version: a new version is placed beside the one that serves, as its next version, and serves new sessions once its trial passes"
         );
         assert!(
             report.errors.iter().any(|e| e.message == refusal),

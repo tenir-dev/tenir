@@ -479,8 +479,10 @@ fn ax_waits(platform: &Platform, packs: &tenir_packs::Index) -> Option<String> {
 /// makes a new version, by [`PlacedAgent::same_version`], is placed again
 /// as the file is now, as a first placement is: its callers, its reach and
 /// its `atOnce` then take effect. A new version, or a change that holds one,
-/// waits whole until versions are built, and a placed agent
-/// is not taken off until retiring is built.
+/// is placed beside the version that serves, whole, as its next version,
+/// and an earlier version's form accepted again serves again
+/// ([`place_again`]). A placed agent is not taken off until retiring is
+/// built.
 #[allow(clippy::too_many_arguments)]
 pub async fn materialise<H: GitHost + Sync>(
     host: &H,
