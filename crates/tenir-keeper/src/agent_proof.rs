@@ -417,7 +417,10 @@ pub fn judge_step(
     let Some(last) = answers.last() else {
         return StepVerdict::Nothing(format!("{request}: no answer came"));
     };
-    let quoted = |text: &str| shown_within(text.trim(), QUOTED_CHARS_MAX);
+    // What the agent said goes through Tenir's secret filter whole, before
+    // it is cut: a secret cut short could escape the filter's patterns.
+    let quoted =
+        |text: &str| shown_within(&tenir_secrets::filter(text.trim()).text, QUOTED_CHARS_MAX);
     match last.class {
         Class::Agent => {
             if last.status != status {
@@ -566,7 +569,7 @@ pub fn judge_suspend(status: Option<u16>, said: &str) -> StepVerdict {
         Some(501) => StepVerdict::Nothing(NO_SUSPEND.to_owned()),
         Some(status) => StepVerdict::Nothing(format!(
             "the suspend was answered {status}: {}",
-            shown_within(said.trim(), QUOTED_CHARS_MAX)
+            shown_within(&tenir_secrets::filter(said.trim()).text, QUOTED_CHARS_MAX)
         )),
         None => StepVerdict::Nothing(format!(
             "the suspend got no answer within {SUSPEND_WITHIN_SECONDS} s"
@@ -1827,6 +1830,24 @@ mod tests {
         );
         let (entry, dir) = notes_entry(str::to_owned);
         assert_eq!(super::plan(&entry, &dir, "t").unwrap().answer_seconds, 60);
+    }
+
+    /// What the agent said goes through the secret filter whole, before it
+    /// is cut: a key that the cut would end short is still hidden.
+    #[test]
+    fn the_secret_filter_runs_on_the_whole_answer_before_it_is_cut() {
+        let key = "sk-ant-api03-Kx9mP2nQ8rT4vW7yZ3cF6hJ1lN5sA9bD2eG5kM8pR1tX4zB7";
+        let body = format!(
+            "{}ANTHROPIC_API_KEY={key}",
+            "x".repeat(QUOTED_CHARS_MAX - 30)
+        );
+        let StepVerdict::Fail(why) =
+            judge_step(POST, 200, None, &[answer(500, &body, true, 0, 9)], &body)
+        else {
+            panic!("a 500 of the agent's fails")
+        };
+        assert!(!why.contains("sk-ant-api03"), "{why}");
+        assert!(!why.contains(&key[..20]), "{why}");
     }
 
     /// A line read back passes what the agent said through the secret
