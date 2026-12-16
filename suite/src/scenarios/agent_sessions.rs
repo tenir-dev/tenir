@@ -903,7 +903,8 @@ async fn suspend_and_read(
     };
     let before = candidates(&api.control(cluster).await?.list_actors(TEAM).await?);
 
-    let note = "a note kept across a scenario's suspend";
+    // No quote: the pods' call helper sends a body in single quotes.
+    let note = "a note kept across the suspend its scenario asked";
     let (wrote, _) = patiently(
         calls,
         session,
