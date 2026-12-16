@@ -945,7 +945,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     );
 
     judged.said(
-        "what is left is what the uninstall's text and the guide say stays",
+        "what is left is the scenario's list of what Tenir made for agents, which the guide names and the uninstall's text names by kind",
         left_on_the_cluster(cluster, trace, &steps),
     );
 
@@ -1245,11 +1245,14 @@ fn secrets(cluster: &Cluster, namespace: &str) -> anyhow::Result<Vec<(String, St
         .collect())
 }
 
-/// What is left of the door and the driver, compared with what the
-/// uninstall's text and the guide's removal by hand name: each object they
-/// say stays is there, and nothing else of [`KINDS`] is, but the namespace's
-/// own `default` account and root CA, a copy of the pull Secret ops made,
-/// and a task's schedule.
+/// What is left of the door and the driver, against the scenario's own
+/// list of what Tenir makes for agents, by the product's names (the
+/// renderer's constants), which the guide's list of what stays and its
+/// removal by hand name one by one: each object of the list is there, and
+/// nothing else of [`KINDS`] is, but the namespace's own `default` account
+/// and root CA, a copy of the pull Secret ops made, and a task's schedule.
+/// The guide is not read here; the uninstall's text is, for the kinds of
+/// object it says stay.
 fn left_on_the_cluster(
     cluster: &Cluster,
     trace: &Trace,
@@ -1257,6 +1260,9 @@ fn left_on_the_cluster(
 ) -> anyhow::Result<String> {
     use session_driver::{LEASE_NAME, NAME, QUOTA, TRIAL_ROLE, trial_guard, workers_reader};
     let team = tenir_record::Name::new(TEAM).map_err(|e| anyhow::anyhow!("{e}"))?;
+    trace.say(
+        "LEFT: comparing the cluster with the scenario's own list of what Tenir made for agents, by the renderer's names, which the guide's removal by hand names one by one; the guide itself is not read",
+    );
     // The text's lines, joined, as a reader reads them.
     let text = uninstall.replace("\n#   ", " ");
     for said in [
@@ -1425,10 +1431,10 @@ fn left_on_the_cluster(
     trace.write("left-after-tenir.txt", &report);
     ensure!(
         missing.is_empty() && unnamed.is_empty(),
-        "what is left differs from what the uninstall's text and the guide say stays: missing {missing:?}; left and not named in the guide's removal {unnamed:?}\n{report}"
+        "what is left differs from the scenario's list of what Tenir made for agents, which the guide's removal by hand names: missing {missing:?}; left and not in the list {unnamed:?}\n{report}"
     );
     Ok(format!(
-        "the namespaces {DOOR} and {RUNS}; in {DOOR}: {door_expected:?}; in {RUNS}: {runs_expected:?}; in {WORKERS}: the driver's reader {reader}; cluster-wide: the guard {guard}, policy and binding; copies of the pull Secret: {copies:?}; nothing else of {KINDS}, each named by the uninstall's text and the guide's removal by hand"
+        "the namespaces {DOOR} and {RUNS}; in {DOOR}: {door_expected:?}; in {RUNS}: {runs_expected:?}; in {WORKERS}: the driver's reader {reader}; cluster-wide: the guard {guard}, policy and binding; copies of the pull Secret: {copies:?}; nothing else of {KINDS}. This is the scenario's own list of what Tenir made for agents, by the renderer's names, against the cluster; the guide's removal by hand names each of them, and the uninstall's text names each kind (the door, the driver with its lease and accounts, the agents' files, the keeper's trial right, the driver's reader and the guard), the runs namespace's quota aside"
     ))
 }
 
