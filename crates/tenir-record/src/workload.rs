@@ -213,18 +213,22 @@ impl Run {
 /// 8 seconds at its declared CPU is said on the card and proposed all the
 /// same, since it may include the image's pull, and the draft proposes
 /// `resumeWithin` from a measured start. It does not yet
-/// run an agent's scenarios, place a new version over a placed agent, take
-/// one off, or measure a resume. So `resumeWithin` and `moveEveryone` are
-/// accepted and not acted on yet. A change of a placed
+/// run an agent's scenarios, take a placed agent off, or measure a resume:
+/// so `resumeWithin` is accepted and not acted on yet. A change of a placed
 /// agent's `callers`, `resumeWithin`, `answerWithin`, `suspendAfter`,
 /// `sessions` or `moveEveryone`, here, of `keep.saveEvery`, of the hosts,
 /// repositories and agents it reaches, or of its `atOnce` is no new
 /// version: once it is accepted, Tenir places the agent again, and the
 /// change holds once the door serves the new placement and the team's
-/// session driver has read it. A change of `per`, `tenantsFrom` or `ready`
-/// here, or of its image, its limits, its kept directories or its model is
-/// a new version, and a change that holds one waits whole, the placed
-/// callers and reach staying in force.
+/// session driver has read it. A change of `ready` here, or of its image,
+/// its limits, its kept directories or its model is a new version: Tenir
+/// places the accepted file beside the version that serves, whole, tries it
+/// through its candidate route before it serves anyone, and once it passes
+/// gives it to new sessions; the sessions on the version that served stay
+/// on it, or move to the new one at their next suspend when it is marked
+/// `moveEveryone`, and Tenir drops that version once no session is on it.
+/// A change of `per` or `tenantsFrom`, which every version shares, waits
+/// whole, the placed callers and reach staying in force.
 ///
 /// What a caller sees. A request that comes while its session is being
 /// suspended waits for the suspend, up to 2 seconds, and is then let in, and
@@ -351,9 +355,9 @@ pub struct Serve {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<Sessions>,
     /// Marks this version "move everyone": each session is to move to it at
-    /// its next suspend, instead of finishing on the version it started on.
-    /// Accepted and not acted on yet: no new version is placed over a placed
-    /// agent. It keeps the same files as the version it replaces. The mark
+    /// its next suspend, instead of finishing on the version it started on,
+    /// once it serves new sessions. It keeps the same files as the version
+    /// it replaces. The mark
     /// holds for the version it came with and for no later one: a later
     /// version that carries it still is refused, and one without it moves
     /// nobody.
