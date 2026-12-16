@@ -7080,3 +7080,71 @@ async fn told_count(server: &wiremock::MockServer, before: usize) -> usize {
         .filter(|b| b.contains("keeps telling nothing"))
         .count()
 }
+
+/// A proof change that its gate refuses is said for its agent, and holds no
+/// other agent's proof back: release-helper's proof change fails its gate,
+/// and notes is proven and kept all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_change_its_gate_refuses_holds_no_other_agent_s_proof_back() {
+    let record = with(
+        &notes_to_place(),
+        &Files::from([(
+            "workloads/growth/notes/scenarios/keep-a-note/scenario.yaml".to_owned(),
+            Some(NOTES_SCENARIO.as_bytes().to_vec()),
+        )]),
+    );
+    let files: Files = record
+        .files
+        .iter()
+        .map(|(path, bytes)| (path.clone(), Some(bytes.clone())))
+        .collect();
+    let dir = TempDir::new().unwrap();
+    let host = LocalHost::create(
+        dir.path(),
+        &files,
+        "tenir[bot]",
+        Identity {
+            name: "tenir[bot]".into(),
+            email: "tenir@example.test".into(),
+        },
+        Box::new(|input: &tenir_githost::local::GateInput<'_>| {
+            let changed = tenir_githost::repo::run(
+                input.repository,
+                &["diff", "--name-only", &input.base.0, &input.head.0],
+            )
+            .unwrap_or_default();
+            if changed.contains("prove-growth-release-helper") {
+                Gate::Failed {
+                    summary: "the proof's entry is refused here".into(),
+                }
+            } else {
+                Gate::Passed
+            }
+        }),
+    )
+    .unwrap();
+    let door = Door::default();
+    let tries = proving_tries();
+    let mut checks = tenir_keeper::checks::platform::PlatformChecks::new(door.clone());
+    checks.attempts = 1;
+    checks.pause = std::time::Duration::ZERO;
+    let source = GitDir(host.repository().to_owned());
+    let mut keeper = Keeper::new(lab(), host, source, packs())
+        .with_trials(tries.clone())
+        .with(tenir_keeper::NoEngine, checks, inputs());
+    keeper.driver_pass = std::time::Duration::ZERO;
+    prove_as(
+        &tries,
+        "release-helper",
+        Some(proved_named("remember", "ppppp", Ok(900))),
+    );
+    prove_as(&tries, "notes", Some(proved("ppppp", Ok(900))));
+    notes_tried(&keeper, &door, &tries).await;
+    *tries.seen.lock().unwrap() = Some(started_in(1_300));
+    tick_until(&keeper, &door, 40, |k| !notes_proofs(k).is_empty()).await;
+    ticks_for(&keeper, &door, 2).await;
+    let (state, because) = notes_view(&keeper);
+    assert_eq!(state, tenir_keeper::state::WorkloadState::Kept, "{because}");
+    let helper = keeper.agents_said()[&workload("growth/release-helper")].clone();
+    assert!(helper.contains("failed its gate"), "{helper}");
+}

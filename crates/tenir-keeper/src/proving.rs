@@ -416,6 +416,9 @@ where
                 why: format!("{PROVING}: its Job proves {version}"),
             });
         }
+        // The first proof change that waits for its gate, said when the
+        // step opens nothing else.
+        let mut waiting: Option<Status> = None;
         let mut say = |w: &WorkloadRef, words: String| {
             said.entry(w.clone())
                 .and_modify(|s| {
@@ -463,15 +466,24 @@ where
                             revision: revision.0,
                         }));
                     }
-                    say(
-                        w,
-                        format!("its proof waits in #{} for the gate", found.change.number),
-                    );
-                    return Ok(Some(Status::Waiting {
+                    // A change that waits for its gate, or that the gate
+                    // refused, is said for its agent; the other agents'
+                    // proofs go on.
+                    let words = match &found.gate {
+                        Gate::Failed { summary } => format!(
+                            "#{}, which brings its proof, failed its gate: {}",
+                            found.change.number,
+                            crate::draft::shown_within(summary, 300)
+                        ),
+                        _ => format!("its proof waits in #{} for the gate", found.change.number),
+                    };
+                    say(w, words);
+                    waiting.get_or_insert(Status::Waiting {
                         change: found.change.number,
                         title: found.title,
                         gate: found.gate,
-                    }));
+                    });
+                    continue;
                 }
                 // What a person closed stays closed.
                 crate::branch::Branch::Closed(closed) => {
@@ -520,7 +532,7 @@ where
                 }
             }
         }
-        Ok(None)
+        Ok(waiting)
     }
 
     /// The number of the change that placed `entry`, whose accepted file is
