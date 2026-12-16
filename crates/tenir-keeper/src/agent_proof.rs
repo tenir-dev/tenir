@@ -14,7 +14,7 @@
 //! and on no serving route. So a proof reaches the version it names alone,
 //! and no caller's session. The Job runs `tenir agent-proof` with its
 //! [`Plan`] as one argument: for each run of each scenario a session of its
-//! own, named from the proof's nonce, the scenario and the run, its steps
+//! own, named from the proof's tag, the scenario and the run, its steps
 //! sent in order, and the session ended with `DELETE` on its
 //! `_tenir/session` path; then the resume check. Each request is asked
 //! again while Agent Substrate's router says the session is still resuming,
@@ -118,7 +118,7 @@ pub struct Plan {
     /// `Tenir-Tenant` for one per tenant.
     pub per: Per,
     /// What the proof's sessions are named from, fresh for each proof.
-    pub nonce: String,
+    pub tag: String,
     /// How long the agent may take to answer one request, in seconds.
     pub answer_seconds: u64,
     /// How long the Job may go on starting runs, in seconds.
@@ -167,12 +167,12 @@ pub struct ResumePlan {
 }
 
 impl Plan {
-    /// What identifies the proof, besides its nonce: the same plan of the
+    /// What identifies the proof, besides its tag: the same plan of the
     /// same version, placed at the same time, is the same proof, which a
     /// keeper that restarts reads back rather than starts again.
     pub fn key(&self, version: &Name, placed: &str) -> String {
         let mut plan = self.clone();
-        plan.nonce = String::new();
+        plan.tag = String::new();
         let text = format!(
             "{version} {placed} {}",
             serde_json::to_string(&plan).unwrap_or_default()
@@ -187,12 +187,12 @@ impl Plan {
     /// The name of the session of run `run` (from 1) of scenario number
     /// `scenario` (from 0): fresh for each run of each proof.
     pub fn session(&self, scenario: usize, run: u32) -> String {
-        format!("tenir-proof-{}-{scenario}-{run}", self.nonce)
+        format!("tenir-proof-{}-{scenario}-{run}", self.tag)
     }
 
     /// The name of the resume check's session.
     pub fn resume_session(&self) -> String {
-        format!("tenir-proof-{}-resume", self.nonce)
+        format!("tenir-proof-{}-resume", self.tag)
     }
 
     /// The header that names a session or a tenant for this agent.
@@ -211,11 +211,11 @@ impl Plan {
 }
 
 /// The plan of the proof of `entry`, the placed version of the agent whose
-/// directory in the record is `dir`, with `nonce` for its sessions' names.
+/// directory in the record is `dir`, with `tag` for its sessions' names.
 /// Every scenario of the agent's, with its runs and its required share as a
 /// task's are counted ([`crate::checks::scenario::counts`]), and the resume
 /// check on its ready path.
-pub fn plan(entry: &PlacedAgent, dir: &WorkloadDir, nonce: &str) -> Result<Plan, String> {
+pub fn plan(entry: &PlacedAgent, dir: &WorkloadDir, tag: &str) -> Result<Plan, String> {
     let w = &entry.workload;
     let mut scenarios = Vec::new();
     for (name, scenario) in &dir.scenarios {
@@ -248,7 +248,7 @@ pub fn plan(entry: &PlacedAgent, dir: &WorkloadDir, nonce: &str) -> Result<Plan,
     });
     let plan = Plan {
         per: entry.serve.per,
-        nonce: nonce.to_owned(),
+        tag: tag.to_owned(),
         answer_seconds,
         within_seconds: JOB_DEADLINE_SECONDS - PRINT_MARGIN_SECONDS,
         scenarios,
@@ -294,9 +294,9 @@ fn steps(name: &Name, scenario: &Scenario) -> Result<Vec<PlanStep>, String> {
         .collect()
 }
 
-/// A nonce for a proof's sessions: the time, in seconds since the epoch,
-/// in hexadecimal.
-pub fn nonce(now: jiff::Timestamp) -> String {
+/// The tag a proof's sessions are named with: the time, in seconds since
+/// the epoch, in hexadecimal. It only keeps two proofs' session names apart.
+pub fn tag(now: jiff::Timestamp) -> String {
     format!("{:x}", now.as_second())
 }
 
@@ -1222,7 +1222,7 @@ mod tests {
     fn plan(runs: &[(u32, u32)], resume: Option<u64>) -> Plan {
         Plan {
             per: Per::Session,
-            nonce: "abc".into(),
+            tag: "abc".into(),
             answer_seconds: 60,
             within_seconds: 3000,
             scenarios: runs
@@ -1490,7 +1490,7 @@ mod tests {
         assert!(names.iter().all(|n| n.len() <= 64
             && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')));
         let mut other = p.clone();
-        other.nonce = nonce("2026-12-15T10:00:00Z".parse().unwrap());
+        other.tag = tag("2026-12-15T10:00:00Z".parse().unwrap());
         assert_ne!(other.session(0, 1), p.session(0, 1));
         assert_eq!(
             other.key(&Name::new("v1").unwrap(), "t"),

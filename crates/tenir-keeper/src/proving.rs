@@ -88,7 +88,7 @@ pub enum ProofStep {
 #[derive(Debug, Clone, Default)]
 struct Memory {
     key: String,
-    nonce: String,
+    tag: String,
     started: Option<Timestamp>,
     /// The proofs that told nothing: how many, when the next runs, and what
     /// the last saw.
@@ -151,7 +151,7 @@ where
             .filter(|m| m.key == key)
             .unwrap_or_else(|| Memory {
                 key: key.to_owned(),
-                nonce: agent_proof::nonce(self.serving_now().as_jiff()),
+                tag: agent_proof::tag(self.serving_now().as_jiff()),
                 ..Memory::default()
             })
     }
@@ -194,7 +194,7 @@ where
             return Ok(ended.clone());
         }
         let plan = Plan {
-            nonce: memory.nonce.clone(),
+            tag: memory.tag.clone(),
             ..plan
         };
         if let Some((_, next, last)) = &memory.nothing
@@ -296,7 +296,7 @@ where
         memory.nothing = Some((tries, next, told_nothing));
         memory.started = None;
         // A new proof gets new sessions.
-        memory.nonce = agent_proof::nonce(now.as_jiff());
+        memory.tag = agent_proof::tag(now.as_jiff());
         self.keep_proof(w, version, memory);
         Ok(ProofStep::Going(words))
     }

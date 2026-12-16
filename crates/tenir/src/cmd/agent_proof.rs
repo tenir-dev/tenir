@@ -432,7 +432,7 @@ mod tests {
         }
         let plan = tenir_keeper::agent_proof::Plan {
             per: tenir_record::agent::Per::Session,
-            nonce: "6762a1b0".into(),
+            tag: "6762a1b0".into(),
             answer_seconds: 60,
             within_seconds: 3480,
             scenarios: vec![tenir_keeper::agent_proof::PlanScenario {
