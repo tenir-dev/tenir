@@ -7103,17 +7103,12 @@ async fn told_count(server: &wiremock::MockServer, before: usize) -> usize {
 }
 
 /// A proof change that its gate refuses is said for its agent, and holds no
-/// other agent's proof back: release-helper's proof change fails its gate,
-/// and notes is proven and kept all the same.
+/// other agent's proof back: notes' proof change, the first in the
+/// platform's order, fails its gate, and release-helper, after it, is
+/// proven all the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_proof_change_its_gate_refuses_holds_no_other_agent_s_proof_back() {
-    let record = with(
-        &notes_to_place(),
-        &Files::from([(
-            "workloads/growth/notes/scenarios/keep-a-note/scenario.yaml".to_owned(),
-            Some(NOTES_SCENARIO.as_bytes().to_vec()),
-        )]),
-    );
+    let record = with_notes_scenario(&notes_to_place());
     let files: Files = record
         .files
         .iter()
@@ -7134,7 +7129,7 @@ async fn a_proof_change_its_gate_refuses_holds_no_other_agent_s_proof_back() {
                 &["diff", "--name-only", &input.base.0, &input.head.0],
             )
             .unwrap_or_default();
-            if changed.contains("prove-growth-release-helper") {
+            if changed.contains("prove-growth-notes") {
                 Gate::Failed {
                     summary: "the proof's entry is refused here".into(),
                 }
@@ -7154,20 +7149,43 @@ async fn a_proof_change_its_gate_refuses_holds_no_other_agent_s_proof_back() {
         .with_trials(tries.clone())
         .with(tenir_keeper::NoEngine, checks, inputs());
     keeper.driver_pass = std::time::Duration::ZERO;
+    // notes is proven first, and its proof change is refused and stays open.
+    notes_let_in(&keeper, &door, &tries).await;
+    prove_as(&tries, "notes", Some(proved("ppppp", Ok(900))));
+    tick_until(&keeper, &door, 20, |k| {
+        said_of_notes(k).contains("failed its gate")
+    })
+    .await;
+    // Then alice gives release-helper its scenario: it is proven all the
+    // same.
+    owner_changes(
+        &keeper.host,
+        Files::from([(
+            "workloads/growth/release-helper/scenarios/remember/scenario.yaml".to_owned(),
+            Some(
+                fixture().files["workloads/growth/release-helper/scenarios/remember/scenario.yaml"]
+                    .clone(),
+            ),
+        )]),
+    )
+    .await;
     prove_as(
         &tries,
         "release-helper",
         Some(proved_named("remember", "ppppp", Ok(900))),
     );
-    prove_as(&tries, "notes", Some(proved("ppppp", Ok(900))));
-    notes_tried(&keeper, &door, &tries).await;
-    *tries.seen.lock().unwrap() = Some(started_in(1_300));
-    tick_until(&keeper, &door, 40, |k| !notes_proofs(k).is_empty()).await;
-    ticks_for(&keeper, &door, 2).await;
-    let (state, because) = notes_view(&keeper);
-    assert_eq!(state, tenir_keeper::state::WorkloadState::Kept, "{because}");
-    let helper = keeper.agents_said()[&workload("growth/release-helper")].clone();
-    assert!(helper.contains("failed its gate"), "{helper}");
+    tick_until(&keeper, &door, 20, |k| {
+        main_now(k)
+            .changelog
+            .keys()
+            .any(|(_, id)| id.as_str().starts_with("prove-growth-release-helper-"))
+    })
+    .await;
+    assert!(
+        notes_proofs(&keeper).is_empty(),
+        "notes' proof change was refused"
+    );
+    assert!(said_of_notes(&keeper).contains("failed its gate"));
 }
 
 /// Only an annotated proof Job of a placed version holds the platform's one
