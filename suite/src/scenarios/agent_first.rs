@@ -130,6 +130,8 @@ use super::common::{self, lab};
 
 #[path = "agent_fault_worker.rs"]
 pub(super) mod fault_worker;
+#[path = "agent_remove_tenir.rs"]
+pub(super) mod remove_tenir;
 #[path = "agent_sessions.rs"]
 pub(super) mod sessions;
 #[path = "agent_upgrade.rs"]
@@ -523,7 +525,7 @@ impl Caller<'_> {
         body: Option<&str>,
         token: bool,
     ) -> anyhow::Result<Answer> {
-        let (rc, answer) = self.exchange(session, method, path, body, token)?;
+        let (rc, answer) = self.exchange_to(pod_ip, session, method, path, body, token, None)?;
         ensure!(
             rc == 0,
             "curl from {} ended with {rc}: {}{}",
@@ -534,24 +536,28 @@ impl Caller<'_> {
         Ok(answer)
     }
 
-    /// [`Caller::call_in`], with curl's exit code beside what it read,
-    /// whatever that code: a request cut before its answer reads as a code
-    /// that is not 0.
-    fn exchange(
+    /// [`Caller::call_at`] through the door's Service, with curl's exit
+    /// code beside what it read, whatever that code: a request cut before
+    /// its answer reads as a code that is not 0. Its exec into the pod is
+    /// stopped once `limit` has passed, when there is one.
+    fn exchange_within(
         &self,
         session: &str,
         method: &str,
         path: &str,
         body: Option<&str>,
         token: bool,
+        limit: Option<Duration>,
     ) -> anyhow::Result<(i32, Answer)> {
-        self.exchange_within(session, method, path, body, token, None)
+        self.exchange_to(None, session, method, path, body, token, limit)
     }
 
-    /// [`Caller::exchange`], its exec into the pod stopped once `limit` has
-    /// passed, when there is one.
-    fn exchange_within(
+    /// [`Caller::exchange_within`], to the door's pod at `pod_ip` when one
+    /// is given ([`Caller::call_at`]).
+    #[allow(clippy::too_many_arguments)]
+    fn exchange_to(
         &self,
+        pod_ip: Option<&str>,
         session: &str,
         method: &str,
         path: &str,

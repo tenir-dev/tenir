@@ -125,7 +125,9 @@ impl Api {
                         "3600s",
                     ])
                     .with_context(|| {
-                        format!("a token of the account {namespace}/{account} for Agent Substrate's API")
+                        format!(
+                            "a token of the account {namespace}/{account} for Agent Substrate's API"
+                        )
                     })?;
                 write_private(&token, value.trim().as_bytes())?;
                 *minted = Some(Instant::now());

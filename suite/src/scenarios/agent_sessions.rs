@@ -79,7 +79,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, ensure};
-use tenir_record::agent::{AgentFile, SessionSettings};
+use tenir_record::agent::AgentFile;
 use tenir_substrate::control::{ActorExt, ate};
 
 use super::{AGENT, CALLERS, Caller, Calls, LEASE, RUNS, SESSION, TEAM, Trace, notes_of};
@@ -155,8 +155,7 @@ pub(super) fn patiently_at(
     let mut tries = 0;
     loop {
         tries += 1;
-        let (answer, _) =
-            calls.make_at(pod_ip, session, what, caller, method, path, body, true)?;
+        let (answer, _) = calls.make_at(pod_ip, session, what, caller, method, path, body, true)?;
         let wait = (answer.status == 503)
             .then(|| retry_after(&answer.headers))
             .flatten();
