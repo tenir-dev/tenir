@@ -140,6 +140,10 @@ pub fn next_not_serving(serving: &str, next: &str) -> String {
 /// What [`next_not_serving`] says of the next version itself.
 pub const BESIDE_NOT_SERVING: &str = "placed beside it, serves no caller yet";
 
+/// How the title of every change that gives new sessions an agent's next
+/// version starts.
+const SWITCH_TITLE_START: &str = "Give new sessions of ";
+
 /// The title of the change that gives new sessions an agent's next
 /// version, which passed its trial.
 pub fn switch_title(workload: &WorkloadRef, version: &str, cluster: &tenir_record::Name) -> String {
@@ -593,11 +597,14 @@ where
         {
             return Ok(false);
         }
-        self.close_let_in(
-            change,
-            "main moved past it, and a change that lets an agent's callers in merges only on main as it is: Tenir opens it again from main if the agent's entry is still the accepted file",
-        )
-        .await?;
+        let why = if crate::versions::is_drop(&self.branch_prefix, &change.change.branch) {
+            "main moved past it, and a change that drops an agent's earlier version merges only on main as it is: Tenir opens it again from main if no session is still on that version"
+        } else if change.title.starts_with(SWITCH_TITLE_START) {
+            "main moved past it, and a change that gives an agent's new version to new sessions merges only on main as it is: Tenir opens it again from main if the new version is still the accepted file"
+        } else {
+            "main moved past it, and a change that lets an agent's callers in merges only on main as it is: Tenir opens it again from main if the agent's entry is still the accepted file"
+        };
+        self.close_let_in(change, why).await?;
         Ok(true)
     }
 
