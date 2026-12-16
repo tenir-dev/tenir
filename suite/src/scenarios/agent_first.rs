@@ -70,10 +70,21 @@
 //!   refused throughout. alice's change to the notes image, merged, is
 //!   placed over it, tried, and let in by Tenir alone, and caller-a's call
 //!   is answered. notes-8080 stays placed and serving, beside notes;
-//! - last, growth's change of notes' `expireAfter` from the fixture's hour to
+//! - growth's change of notes' `expireAfter` from the fixture's hour to
 //!   2 minutes is placed again the same way, for agent-sessions, which runs
 //!   next on this platform. Until then no session of agent-first's can
-//!   expire, however long its steps take.
+//!   expire, however long its steps take;
+//! - last, alice gives notes a scenario, with the pass rule 3 of 3, in a
+//!   change of her own after everything else, so that no step before runs
+//!   a proof: Tenir proves notes with one Job as the team's scenario
+//!   account through its candidate route, each run a fresh session whose
+//!   first note the sample numbers 1, merges the proof alone, and says notes
+//!   kept; the proof's actors, read from Agent Substrate while it runs, are
+//!   new, each its own, and none a caller's. notes-8080, which runs the
+//!   notes image too, gets a scenario that asks a fresh session's first note
+//!   to be numbered 2, and is said unmet with the run that failed. The door
+//!   does not suspend a session yet, so neither scenario has a `suspend`
+//!   step, and the proofs' resume checks measure nothing.
 //!
 //! It also keeps what the findings register waits to see on a cluster: the
 //! template as Substrate holds it beside the one the driver sent, the
