@@ -308,7 +308,8 @@ impl Run {
 /// not run is answered in words that say why: 404 when there is no such
 /// session (a version the agent's file does not hold is 404 too, told apart
 /// by its words, which name the version), 409 when it is suspended already
-/// or its end is under way, and
+/// or its end is under way, which says nothing of storage: only a 204 says
+/// the save is in storage, and
 /// 503 with no `Retry-After` when Agent Substrate reads it crashed. While
 /// another suspend of it is under way, or its save goes on past 27 seconds,
 /// the answer is 503 with `Retry-After: 2`, and a retry reads 204 or 409.

@@ -1758,7 +1758,7 @@ impl<L: Lease> Door<L> {
     /// | Suspended, its save in storage | 204 | |
     /// | No such session of the caller's | 404 | nothing to suspend: the Job opened none, or it was ended |
     /// | A version the agent's file does not hold | 404 | as on any candidate request; its words name the version, where the session's 404 says there is no session to suspend |
-    /// | Suspended already | 409 | nothing to do: its last suspend's save is in storage |
+    /// | Suspended already | 409 | nothing to do; it says nothing of storage, which only a 204 says |
     /// | Its end under way | 409 | nothing to do: it is going |
     /// | Another method | 405 | |
     /// | A suspend, a move or a revert of it under way; a state between two; the suspend failed; still saving past [`super::SUSPEND_CALL_WAIT`] | 503, `Retry-After` | a passing condition: the retry reads 204 or 409 |
@@ -1824,7 +1824,7 @@ impl<L: Lease> Door<L> {
                 return Refused::new(
                     409,
                     format!(
-                        "session {actor} is not running: it is suspended already, and its last suspend's save is in storage"
+                        "session {actor} is not running: it is suspended already, so there is nothing to suspend"
                     ),
                 );
             }
