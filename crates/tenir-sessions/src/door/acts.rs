@@ -91,22 +91,24 @@ pub(super) struct Marked<L> {
 }
 
 /// What came of a suspend the server asked ([`Door::suspend_marked_said`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) enum SuspendSaid {
-    /// Agent Substrate answered the suspend, and reads the session in this
-    /// state: `SUSPENDED` after a synchronous suspend, its save in storage.
+    /// Agent Substrate reads the session in this state after the suspend:
+    /// suspended by this call, or read suspended already, when no call was
+    /// made.
     Done(ate::ActorState),
     /// Agent Substrate reads the session crashed.
     Crashed,
-    /// No suspend: the session is between two states, or the call failed.
-    /// It keeps its place.
-    NotDone,
+    /// No suspend: the session is between two states. It keeps its place.
+    Later,
+    /// No suspend: the call failed, with this error. It keeps its place.
+    Failed(crate::Error),
 }
 
 impl SuspendSaid {
     /// Whether the session's place is free now.
-    fn freed(self) -> bool {
-        !matches!(self, SuspendSaid::NotDone)
+    fn freed(&self) -> bool {
+        !matches!(self, SuspendSaid::Later | SuspendSaid::Failed(_))
     }
 }
 
@@ -830,7 +832,7 @@ impl<L: Lease> Door<L> {
         let took = started.elapsed();
         // What came of the suspend, the place it frees given, and the marks
         // dropped, in one step: no question finds the place free between.
-        let freed = match &done {
+        let freed = match done {
             Ok(Suspended::Done(suspended)) => {
                 let saved = self.driver().last_save(actor);
                 let mut flight = lock(&self.inner.flight);
@@ -887,7 +889,7 @@ impl<L: Lease> Door<L> {
                 eprintln!(
                     "tenir session-driver: session {actor} is {state}: its suspend ({why:?}) waits for a later look"
                 );
-                SuspendSaid::NotDone
+                SuspendSaid::Later
             }
             Err(e) => {
                 let mut flight = lock(&self.inner.flight);
@@ -895,7 +897,7 @@ impl<L: Lease> Door<L> {
                 marked.release(&mut flight);
                 drop(flight);
                 eprintln!("tenir session-driver: suspending session {actor} ({why:?}): {e}");
-                SuspendSaid::NotDone
+                SuspendSaid::Failed(e)
             }
         };
         drop(marked);
@@ -1820,14 +1822,7 @@ impl<L: Lease> Door<L> {
                     ),
                 );
             }
-            Ok(Some(ate::ActorState::Suspended)) => {
-                return Refused::new(
-                    409,
-                    format!(
-                        "session {actor} is not running: it is suspended already, so there is nothing to suspend"
-                    ),
-                );
-            }
+            Ok(Some(ate::ActorState::Suspended)) => return suspended_already(&actor),
             Ok(Some(ate::ActorState::Crashed)) => return crashed_said(&actor),
             Ok(Some(state)) => {
                 return Refused::fixed(
@@ -1837,6 +1832,11 @@ impl<L: Lease> Door<L> {
             }
             Err(e) => return Refused::from(OpenError::from(e)),
         }
+        // The time of the driver's last synchronous save of the session: it
+        // changes only when a `SuspendActor` call made here waited for
+        // storage, so a 204 comes from this call's own save and never from a
+        // session read suspended already.
+        let saved_before = self.driver().last_save(&actor);
         let door = self.clone();
         let file = file.clone();
         let suspending = actor.clone();
@@ -1848,8 +1848,16 @@ impl<L: Lease> Door<L> {
         });
         let wait = *lock(&self.inner.suspend_call_wait);
         match tokio::time::timeout(wait, suspend).await {
-            Ok(Ok(SuspendSaid::Done(ate::ActorState::Suspended))) => Refused::done(204),
+            Ok(Ok(SuspendSaid::Done(ate::ActorState::Suspended))) => {
+                let saved = self.driver().last_save(&actor);
+                if saved.is_some() && saved != saved_before {
+                    Refused::done(204)
+                } else {
+                    suspended_already(&actor)
+                }
+            }
             Ok(Ok(SuspendSaid::Crashed)) => crashed_said(&actor),
+            Ok(Ok(SuspendSaid::Failed(e))) => Refused::from(OpenError::from(e)),
             Ok(Ok(said)) => Refused::fixed(
                 Sentence::Later,
                 format!("the suspend of session {actor} did not leave it suspended: {said:?}"),
@@ -1861,12 +1869,24 @@ impl<L: Lease> Door<L> {
             Err(_) => Refused::fixed(
                 Sentence::Later,
                 format!(
-                    "session {actor} was still being saved {} ms after the suspend was asked; the suspend goes on, and a retry reads 409 once it is suspended",
+                    "session {actor} was still being saved {} ms after the suspend was asked; the suspend goes on, and a retry reads 409, suspended already, once it is suspended",
                     wait.as_millis()
                 ),
             ),
         }
     }
+}
+
+/// The answer to a scenario's suspend of a session that is suspended
+/// already: 409. It says nothing of storage, which only a 204 says: the
+/// session may have been suspended asynchronously, for room or when idle.
+fn suspended_already(actor: &str) -> Refused {
+    Refused::new(
+        409,
+        format!(
+            "session {actor} is not running: it is suspended already, so there is nothing to suspend"
+        ),
+    )
 }
 
 /// The answer to a scenario's suspend of a session Agent Substrate reads

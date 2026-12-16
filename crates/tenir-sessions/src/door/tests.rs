@@ -3995,3 +3995,61 @@ async fn the_scenario_account_ends_its_candidate_tenant_and_nothing_else() {
     assert_eq!(status, 403);
     assert!(r.fake.actor("growth", &serving).is_some());
 }
+
+/// A candidate session of an agent that keeps no files, suspended
+/// asynchronously to make room for a serving caller's session: the
+/// scenario's suspend call then reads 409, which says nothing of storage,
+/// and never 204, which only its own synchronous suspend gives.
+#[tokio::test]
+async fn a_candidate_suspended_asynchronously_for_room_reads_409_and_never_204() {
+    let mut f = crate::testing::agent_file("notes", &[("v1", &[]), ("v2", &[])], "v1", 200);
+    f.settings.at_once = 1;
+    f.settings.answer_within = every("1s");
+    let r = settled_rig(read(&f)).await;
+    let q = on_candidate("whoami", Claims::Pod(SCENARIO), "p");
+    let id = request_id(&q);
+    let actor = target(&r.ask(q).await)
+        .unwrap()
+        .strip_prefix("growth/")
+        .unwrap()
+        .to_owned();
+    assert_eq!(r.fake.request("growth", &actor).status, 200);
+    r.door.logged(&line(&id, 200));
+    // A serving caller's new session makes room: the candidate is suspended
+    // as a serving session of this agent would be, asynchronously.
+    let (serving, _) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    assert_ne!(serving, actor);
+    assert_eq!(state(&r, &actor), ActorState::Suspended);
+    assert_eq!(r.fake.suspend_modes(), [DurabilityMode::Asynchronous]);
+    let (status, body, _) = refusal(&r.ask(suspend_of(Claims::Pod(SCENARIO), "p", true)).await);
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body.contains("suspended already") && !body.contains("storage"),
+        "{body}"
+    );
+    assert_eq!(r.fake.count("SuspendActor"), 1, "no suspend asked again");
+}
+
+/// A session that reads running at the call's first read and suspended at
+/// the suspend's own read, so that no `SuspendActor` is asked: 409, never
+/// 204, since a 204 comes only from a synchronous suspend this call made.
+#[tokio::test]
+async fn a_scenario_s_suspend_that_made_no_call_reads_409() {
+    let r = rig_with(notes()).await;
+    let actor = candidate_running(&r, "p").await;
+    // Each read answers what it read 400 ms before.
+    r.fake.delay_answer("GetActor", Duration::from_millis(400));
+    let asking = tokio::spawn({
+        let mut client = AuthorizationClient::new(r.channel().await);
+        let q = suspend_of(Claims::Pod(SCENARIO), "p", true);
+        async move { client.check(q).await.unwrap().into_inner() }
+    });
+    // Inside the call's own read, which has read RUNNING and answers it
+    // 400 ms later; the session is suspended now.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    r.fake.set_state("growth", &actor, ActorState::Suspended);
+    let (status, body, _) = refusal(&asking.await.unwrap());
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("suspended already"), "{body}");
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+}

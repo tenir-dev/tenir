@@ -845,7 +845,7 @@ impl Fake {
 
     /// Every call of `method` reads the state and then waits `by` before it
     /// answers, so that what it answers may be stale by then. Only
-    /// `ListActors` takes it so far.
+    /// `ListActors` and `GetActor` take it so far.
     pub fn delay_answer(&self, method: &str, by: Duration) {
         self.lock().answer_delays.insert(method.to_owned(), by);
     }
@@ -1523,18 +1523,24 @@ impl Service for Fake {
     ) -> Result<Response<ate::Actor>, Status> {
         self.enter("GetActor", &request).await?;
         let k = reference(&request.get_ref().actor)?;
-        let mut s = self.lock();
-        let mut actor = s
-            .actors
-            .get(&k)
-            .cloned()
-            .ok_or_else(|| not_found("actor", &k))?;
-        if let Some(left) = s.reads_reverting.get_mut(&k) {
-            *left = left.saturating_sub(1);
-            if *left == 0 {
-                s.reads_reverting.remove(&k);
+        let (actor, late) = {
+            let mut s = self.lock();
+            let mut actor = s
+                .actors
+                .get(&k)
+                .cloned()
+                .ok_or_else(|| not_found("actor", &k))?;
+            if let Some(left) = s.reads_reverting.get_mut(&k) {
+                *left = left.saturating_sub(1);
+                if *left == 0 {
+                    s.reads_reverting.remove(&k);
+                }
+                set_state(&mut actor, ate::ActorState::Reverting);
             }
-            set_state(&mut actor, ate::ActorState::Reverting);
+            (actor, s.answer_delays.get("GetActor").copied())
+        };
+        if let Some(late) = late {
+            tokio::time::sleep(late).await;
         }
         Ok(Response::new(actor))
     }
