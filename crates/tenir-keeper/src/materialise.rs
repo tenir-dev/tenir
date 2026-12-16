@@ -802,9 +802,13 @@ pub async fn materialise<H: GitHost + Sync>(
             let files = match execute::platform_files(record, cluster, packs, &next) {
                 Ok(files) => files,
                 Err(why) => {
-                    // The failure may be an agent's already placed: it is
-                    // that agent's, and this one waits for it.
-                    if let Some(broken) = execute::unrendered_agent(record, cluster, packs, &next) {
+                    // The failure may be an agent's already placed, which
+                    // `main` does not render either: it is that agent's, and
+                    // this one waits for it. Where `main` renders, it is the
+                    // entry being placed, and this agent's alone.
+                    if let Some(broken) =
+                        execute::unrendered_agent(record, cluster, packs, platform)
+                    {
                         said.insert(
                             (*workload).clone(),
                             format!("it waits until the placed agent {broken} renders again: every change of the platform waits on it"),

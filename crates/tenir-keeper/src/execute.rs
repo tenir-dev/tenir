@@ -284,6 +284,9 @@ pub fn unrendered_agent(
     platform: &Platform,
 ) -> Option<tenir_record::values::WorkloadRef> {
     let placed = record.platforms.get(cluster)?;
+    if files_of(record, cluster, packs, platform).is_ok() {
+        return None;
+    }
     platform
         .agents
         .iter()

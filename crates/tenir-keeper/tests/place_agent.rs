@@ -7075,3 +7075,108 @@ async fn going_back_to_a_form_the_charter_now_renders_otherwise_is_a_new_version
         "a name of its own"
     );
 }
+
+/// A trial runner that records which images it was asked to wrap, and wraps
+/// none.
+#[derive(Default)]
+struct WrapsSeen(std::sync::Mutex<Vec<String>>);
+
+impl Trials for WrapsSeen {
+    fn wrap<'a>(
+        &'a self,
+        key: &'a str,
+        _image: &'a str,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Wrap> + Send + 'a>> {
+        self.0.lock().unwrap().push(key.to_owned());
+        Box::pin(async { Wrap::Failed("its image cannot be wrapped: no such manifest".into()) })
+    }
+
+    fn clean_wrap<'a>(&'a self, _key: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+
+    fn advance<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Progress> + Send + 'a>> {
+        Box::pin(async { Progress::Running })
+    }
+
+    fn clean<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+}
+
+/// An accepted new version that reaches a model credential the charter no
+/// longer defines cannot be rendered beside the version that serves; main,
+/// which does not hold it, renders. The failure is that agent's alone: it
+/// is said as its placement's, and an agent later in the record's order is
+/// still placed, and a task still asked to be wrapped. Fails when the
+/// failure is taken for a placed agent that no longer renders, which made
+/// every later agent and task wait.
+#[tokio::test]
+async fn a_new_version_that_cannot_be_rendered_beside_is_that_agent_s_failure_alone() {
+    let base = a_task_beside_a_placed_agent();
+    let base = with(
+        &base,
+        &build(&base, &["claims/intake", "growth/release-helper"]),
+    );
+    let notes =
+        String::from_utf8(base.files["workloads/growth/notes/workload.yaml"].clone()).unwrap();
+    let wiki = notes.replace("sha256:7a1c3e5f", "sha256:9c1c3e5f");
+    let record = with(
+        &base,
+        &Files::from([
+            ("workloads/growth/notes/workload.yaml".to_owned(), None),
+            (
+                "workloads/growth/wiki/workload.yaml".to_owned(),
+                Some(wiki.into_bytes()),
+            ),
+        ]),
+    );
+    let record = edited(&record, |t| {
+        t.replace("sha256:4be1a3c5", "sha256:5ce1a3c5")
+            .replace("model: growth-openai", "model: growth-gone")
+    });
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let packs = packs();
+    let planned = plan(&record, &lab(), &packs, &inputs());
+    let pending = pending(&record, &lab(), &planned);
+    let mut said = BTreeMap::new();
+    let wraps = WrapsSeen::default();
+    let status = materialise(
+        &host,
+        &wraps,
+        &record,
+        &lab(),
+        &record.platforms[&lab()],
+        &packs,
+        "tenir/",
+        &Closed::default(),
+        &pending,
+        &mut said,
+    )
+    .await
+    .unwrap();
+    let own = said
+        .get(&workload("growth/release-helper"))
+        .unwrap_or_else(|| panic!("{status:?} {said:#?}"));
+    assert!(
+        own.starts_with("its placement cannot be rendered") && own.contains("growth-gone"),
+        "{own}"
+    );
+    assert!(
+        matches!(&status, Some(Status::Opened { title, .. }) if title == "Place growth/wiki on lab"),
+        "an agent later in the order is placed: {status:?} {said:?}"
+    );
+    // The task after it in the record's order was asked to be wrapped.
+    assert_eq!(*wraps.0.lock().unwrap(), ["growth.triage"]);
+}
