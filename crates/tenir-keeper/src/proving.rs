@@ -103,6 +103,9 @@ struct Memory {
     nothing: Option<(u32, Timestamp, String)>,
     /// Its end, kept until the version is no longer placed.
     ended: Option<ProofStep>,
+    /// Whether the team was told that the proof keeps telling nothing, once
+    /// its pause reached its longest.
+    told: bool,
 }
 
 /// What this keeper knows of the proofs under way, by agent and version,
@@ -111,6 +114,16 @@ struct Memory {
 pub struct Proving {
     by: BTreeMap<(WorkloadRef, Name), Memory>,
     placed: BTreeMap<WorkloadRef, (String, Option<u64>)>,
+}
+
+/// A pause as words: hours, or minutes under an hour.
+fn hours(pause: Duration) -> String {
+    let minutes = pause.as_secs() / 60;
+    match minutes {
+        60 => "hour".to_owned(),
+        m if m % 60 == 0 => format!("{} hours", m / 60),
+        m => format!("{m} minutes"),
+    }
 }
 
 /// The teams with an agent placed, each once.
@@ -332,12 +345,32 @@ where
             }
         };
         let tries = memory.nothing.as_ref().map_or(0, |(t, _, _)| *t) + 1;
-        let next = later(
-            &now,
-            pause(tries, self.proof_first_pause, self.proof_pause_cap),
-        );
+        let paused = pause(tries, self.proof_first_pause, self.proof_pause_cap);
+        let next = later(&now, paused);
         eprintln!("tenir keeper: {w}: {TOLD_NOTHING} {told_nothing}; the next runs at {next}");
-        let words = format!("{TOLD_NOTHING} {told_nothing}; the next runs at {next}");
+        let mut words = format!("{TOLD_NOTHING} {told_nothing}; the next runs at {next}");
+        // Once its pause is at its longest, the team is told, once: the
+        // proof keeps telling nothing, and Tenir keeps trying.
+        if paused >= self.proof_pause_cap && !memory.told {
+            memory.told = true;
+            let line = format!(
+                "{w}'s proof keeps telling nothing of its image, {tries} times in a row: the last, {told_nothing}. Tenir keeps trying it every {}",
+                hours(self.proof_pause_cap)
+            );
+            let link = self
+                .notifier
+                .as_ref()
+                .map(|n| n.workload(w))
+                .unwrap_or_default();
+            self.tell(
+                record,
+                &tenir_record::Crew::Team(w.team.clone()),
+                &line,
+                link,
+            )
+            .await;
+            words.push_str("; its team is told");
+        }
         memory.nothing = Some((tries, next, told_nothing));
         memory.started = None;
         // A new proof gets new sessions.

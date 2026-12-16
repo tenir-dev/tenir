@@ -6996,3 +6996,84 @@ async fn two_versions_of_an_agent_are_proven_one_after_the_other() {
 fn futures_lite_block_ok<T>(f: impl Future<Output = Result<T, tenir_keeper::Error>>) -> T {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f)).unwrap()
 }
+
+/// A proof that keeps telling nothing tells the team once, when its pause
+/// reaches its longest: what the last try saw, and that Tenir keeps trying.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_that_keeps_telling_nothing_tells_the_team_once_at_its_longest_pause() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let charter = with_charter(&notes_to_place(), |c| {
+        format!("{c}notify:\n  teams:\n    growth: tenir-notify-growth\n")
+    });
+    let record = with_notes_scenario(&charter);
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = proving_tries();
+    let mut keeper = trial_keeper(&dir, &record, &door, &tries).with_notifier(Arc::new(
+        tenir_keeper::notify::Notifier {
+            webhooks: Box::new(Hook(server.uri())),
+            http: reqwest::Client::new(),
+            record_url: "https://github.com/acme/record".into(),
+        },
+    ));
+    // Two pauses: the first, then the longest.
+    keeper.proof_first_pause = std::time::Duration::from_secs(60);
+    keeper.proof_pause_cap = std::time::Duration::from_secs(120);
+    notes_let_in(&keeper, &door, &tries).await;
+    tick_until(&keeper, &door, 10, |_| proof_starts(&tries) == 1).await;
+    let before = posts(&server).await;
+    let nothing = || Some(proved("nnnnn", Err(tenir_keeper::agent_proof::NO_SUSPEND)));
+    prove_as(&tries, "notes", nothing());
+    // The first proof told nothing: a pause of one minute, nobody told.
+    tick_until(&keeper, &door, 10, |k| {
+        said_of_notes(k).contains(tenir_keeper::proving::TOLD_NOTHING)
+    })
+    .await;
+    assert_eq!(told_count(&server, before).await, 0);
+    // Each next proof tells nothing too; the second's pause is the longest.
+    for n in 2..=4 {
+        prove_as(&tries, "notes", None);
+        keeper.move_serving_clock(std::time::Duration::from_secs(150));
+        tick_until(&keeper, &door, 10, |_| proof_starts(&tries) == n).await;
+        prove_as(&tries, "notes", nothing());
+        tick_until(&keeper, &door, 10, |k| {
+            said_of_notes(k).contains(tenir_keeper::proving::TOLD_NOTHING)
+        })
+        .await;
+    }
+    assert_eq!(told_count(&server, before).await, 1, "told once");
+    let body: String = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .find(|b| b.contains("keeps telling nothing"))
+        .unwrap();
+    assert!(
+        body.contains("growth/notes's proof keeps telling nothing of its image, 2 times in a row")
+            && body.contains("does not suspend a session yet")
+            && body.contains("Tenir keeps trying it every 2 minutes"),
+        "{body}"
+    );
+}
+
+/// How many posts since the first `before` say that a proof keeps telling
+/// nothing.
+async fn told_count(server: &wiremock::MockServer, before: usize) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .skip(before)
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .filter(|b| b.contains("keeps telling nothing"))
+        .count()
+}
