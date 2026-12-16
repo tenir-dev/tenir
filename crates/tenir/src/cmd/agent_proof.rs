@@ -140,7 +140,10 @@ impl Door {
             Method::Patch => reqwest::Method::PATCH,
             Method::Delete => reqwest::Method::DELETE,
         };
-        Ok(ask_until_each(within, each, next, |timeout| {
+        // A start's time for the request to reach the agent, and `within`
+        // from the request that reached it.
+        let before = Duration::from_secs(agent_proof::START_WITHIN_SECONDS);
+        Ok(ask_until_each(before, within, each, next, |timeout| {
             let mut request = self
                 .client
                 .request(method.clone(), url.clone())
@@ -215,7 +218,7 @@ impl Door {
                 .delete(url)
                 .header(AUTHORIZATION, token)
                 .header(self.header, session)
-                .timeout(Duration::from_secs(30))
+                .timeout(Duration::from_secs(agent_proof::END_WITHIN_SECONDS))
                 .send()
                 .await;
         }
@@ -251,12 +254,16 @@ async fn proof(args: &AgentProof) -> Seen {
             ..ScenarioSeen::default()
         };
         for run in 1..=scenario.runs {
-            if tokio::time::Instant::now() >= end_at {
+            // A run starts only when its worst fits before the Job's end.
+            let worst = agent_proof::run_worst(&scenario.steps, plan.answer_seconds);
+            if !fits(end_at, worst) {
                 got.runs.push('n');
                 got.why.push(RunWhy {
                     run,
                     step: 1,
-                    why: "not run: the proof's time ran out".into(),
+                    why: format!(
+                        "not run: its worst, {worst} s, does not fit in what is left of the proof's time"
+                    ),
                 });
                 continue;
             }
@@ -267,6 +274,14 @@ async fn proof(args: &AgentProof) -> Seen {
             // A session that never came up may only have waited for its
             // worker to pull the image: the run goes once more, in a new
             // fresh session, and the second decides.
+            if letter == 'u' && !fits(end_at, worst) {
+                letter = 'n';
+                if let Some((_, why)) = why.as_mut() {
+                    *why = format!(
+                        "{why}; what is left of the proof's time does not fit the run once more"
+                    );
+                }
+            }
             if letter == 'u' {
                 let first = why.as_ref().map(|(_, w)| w.clone()).unwrap_or_default();
                 let again = plan.session_again(index, run);
@@ -282,19 +297,26 @@ async fn proof(args: &AgentProof) -> Seen {
         seen.scenarios.push(got);
     }
     if let Some(resume) = &plan.resume {
-        seen.resume = Some(if tokio::time::Instant::now() >= end_at {
-            ResumeSeen {
-                why: Some("the proof's time ran out".into()),
-                ..ResumeSeen::default()
-            }
-        } else {
-            let session = plan.resume_session();
-            let seen = resume_check(&door, &session, &resume.ready, within, each).await;
-            door.end(&session).await;
-            seen
-        });
+        seen.resume = Some(
+            if !fits(end_at, agent_proof::resume_worst(plan.answer_seconds)) {
+                ResumeSeen {
+                    why: Some("its worst does not fit in what is left of the proof's time".into()),
+                    ..ResumeSeen::default()
+                }
+            } else {
+                let session = plan.resume_session();
+                let seen = resume_check(&door, &session, &resume.ready, within, each).await;
+                door.end(&session).await;
+                seen
+            },
+        );
     }
     seen
+}
+
+/// Whether `worst` seconds fit before `end_at`.
+fn fits(end_at: tokio::time::Instant, worst: u64) -> bool {
+    tokio::time::Instant::now() + Duration::from_secs(worst) <= end_at
 }
 
 /// What follows an answer of each class to a request of `method`

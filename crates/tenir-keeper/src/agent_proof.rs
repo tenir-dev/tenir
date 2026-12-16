@@ -85,8 +85,53 @@ pub const LINE_CHARS_MAX: usize = 32 << 10;
 pub const START_WITHIN_SECONDS: u64 = crate::agent_trial::START_WITHIN_SECONDS;
 
 /// How long the Job waits for a suspend's answer: the driver answers once
-/// the session's save is in storage.
-pub const SUSPEND_WITHIN_SECONDS: u64 = 120;
+/// the session's save is in storage, which takes seconds.
+pub const SUSPEND_WITHIN_SECONDS: u64 = 60;
+
+/// How long the Job waits for the answer to the end of a session.
+pub const END_WITHIN_SECONDS: u64 = 30;
+
+/// The longest one request of a step may take the Job: a start's time for
+/// the request to reach the agent, through the door, the session driver
+/// and a pool's room; then a start's time and the agent's answer time from
+/// the request that reached it.
+pub fn request_worst(answer_seconds: u64) -> u64 {
+    2 * START_WITHIN_SECONDS + answer_seconds
+}
+
+/// The longest one run of `steps` may take the Job: each request's worst
+/// ([`request_worst`]), each suspend's [`SUSPEND_WITHIN_SECONDS`], and the
+/// end of its session, [`END_WITHIN_SECONDS`].
+pub fn run_worst(steps: &[PlanStep], answer_seconds: u64) -> u64 {
+    steps
+        .iter()
+        .map(|step| match step {
+            PlanStep::Request { .. } => request_worst(answer_seconds),
+            PlanStep::Suspend => SUSPEND_WITHIN_SECONDS,
+        })
+        .sum::<u64>()
+        + END_WITHIN_SECONDS
+}
+
+/// The longest the resume check may take the Job: two requests, a suspend
+/// and the end of its session.
+pub fn resume_worst(answer_seconds: u64) -> u64 {
+    2 * request_worst(answer_seconds) + SUSPEND_WITHIN_SECONDS + END_WITHIN_SECONDS
+}
+
+/// The longest `plan` may take the Job, each run and the resume check at
+/// its worst, a run that goes once more after a session that never came up
+/// not counted: the Job starts that one only if it fits.
+pub fn worst(plan: &Plan) -> u64 {
+    plan.scenarios
+        .iter()
+        .map(|s| u64::from(s.runs) * run_worst(&s.steps, plan.answer_seconds))
+        .sum::<u64>()
+        + plan
+            .resume
+            .as_ref()
+            .map_or(0, |_| resume_worst(plan.answer_seconds))
+}
 
 /// How long a proof's Job may run in all: the guard refuses a longer one.
 pub const JOB_DEADLINE_SECONDS: u64 = tenir_packs::render::session_driver::PROOF_DEADLINE_SECONDS;
@@ -262,6 +307,18 @@ pub fn plan(entry: &PlacedAgent, dir: &WorkloadDir, tag: &str) -> Result<Plan, S
         scenarios,
         resume,
     };
+    let worst = worst(&plan);
+    if worst > plan.within_seconds {
+        return Err(format!(
+            "the runs of the scenarios of {w} may take up to {worst} s at their worst, more than the {} s a proof's Job has for them: each request up to {} s (a start's {START_WITHIN_SECONDS} s to reach the agent, then {START_WITHIN_SECONDS} s and its answerWithin of {} s), each suspend {SUSPEND_WITHIN_SECONDS} s, each end of a session {END_WITHIN_SECONDS} s, and the resume check {} s. Fewer runs, fewer steps or a shorter answerWithin fit",
+            plan.within_seconds,
+            request_worst(plan.answer_seconds),
+            plan.answer_seconds,
+            plan.resume
+                .as_ref()
+                .map_or(0, |_| resume_worst(plan.answer_seconds)),
+        ));
+    }
     let text = serde_json::to_string(&plan).map_err(|e| e.to_string())?;
     let max = tenir_packs::render::session_driver::PROOF_PLAN_CHARS_MAX;
     if text.chars().count() > max {
@@ -1655,6 +1712,53 @@ mod tests {
             scenarios: [(Name::new("keep").unwrap(), scenario)].into(),
         };
         (entry, dir)
+    }
+
+    /// A plan whose runs cannot fit in the Job's time at their worst is
+    /// refused, in words that say the count; the fixture's and the design's
+    /// own example fit.
+    #[test]
+    fn a_plan_that_cannot_fit_in_the_job_s_time_is_refused() {
+        // notes: answerWithin 1m, one request, two runs, and the resume.
+        let (entry, dir) = notes_entry(str::to_owned);
+        let p = super::plan(&entry, &dir, "t").unwrap();
+        assert_eq!(request_worst(60), 150);
+        assert_eq!(worst(&p), 2 * (150 + 30) + (2 * 150 + 60 + 30));
+        // A request, a suspend and a request, five runs, at 2 minutes.
+        let steps = [
+            PlanStep::Request {
+                method: Method::Post,
+                path: "/x".into(),
+                body: None,
+                status: 200,
+                pattern: None,
+            },
+            PlanStep::Suspend,
+            PlanStep::Request {
+                method: Method::Get,
+                path: "/x".into(),
+                body: None,
+                status: 200,
+                pattern: None,
+            },
+        ];
+        assert_eq!(run_worst(&steps, 120), 210 + 60 + 210 + 30);
+        assert!(
+            5 * run_worst(&steps, 120) + resume_worst(120)
+                <= JOB_DEADLINE_SECONDS - PRINT_MARGIN_SECONDS
+        );
+        // At the driver's 5 minutes, 40 runs of one request do not fit.
+        let (entry, mut dir) = notes_entry(|t| t.replace("  answerWithin: 1m\n", ""));
+        for s in dir.scenarios.values_mut() {
+            s.runs = Some(40);
+        }
+        let why = super::plan(&entry, &dir, "t").unwrap_err();
+        assert!(
+            why.contains("may take up to")
+                && why.contains("each request up to 390 s")
+                && why.contains("Fewer runs"),
+            "{why}"
+        );
     }
 
     /// An agent without its own answerWithin is given the session driver's.

@@ -203,13 +203,16 @@ where
 {
     // The router itself waits 9 seconds for a resume and 5 for room: each
     // request may last that long and a little more.
-    ask_until_each(within, Duration::from_secs(20), next, ask).await
+    ask_until_each(within, within, Duration::from_secs(20), next, ask).await
 }
 
-/// [`ask_until`], each request given at most `each`, and `next` saying
-/// what follows an answer of each class.
+/// [`ask_until`], with `before` for a request to reach the agent and
+/// `after` from the request that reached it, never more than the two in
+/// all; each request given at most `each`, and `next` saying what follows
+/// an answer of each class.
 pub(crate) async fn ask_until_each<F, Fut>(
-    within: Duration,
+    before: Duration,
+    after: Duration,
     each: Duration,
     next: fn(Class) -> Next,
     mut ask: F,
@@ -228,10 +231,10 @@ where
         |at: Instant| u64::try_from(at.duration_since(started).as_millis()).unwrap_or(u64::MAX);
     while asking.answers.len() < ANSWERS_MAX {
         let left = match reached {
-            Some(at) => within.saturating_sub(at.elapsed()),
-            None => within.saturating_sub(started.elapsed()),
+            Some(at) => after.saturating_sub(at.elapsed()),
+            None => before.saturating_sub(started.elapsed()),
         }
-        .min((within * 2).saturating_sub(started.elapsed()));
+        .min((before + after).saturating_sub(started.elapsed()));
         if left.is_zero() {
             break;
         }
