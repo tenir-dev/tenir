@@ -12,7 +12,7 @@
 //! | `VersionUnusable` | Warning | the agent's ConfigMap | a pass found a version it cannot use, and why |
 //! | `FileNotTaken` | Warning | the ConfigMap not taken | a pass could not take a ConfigMap's file (unreadable, or another names the agent); repeated while it lasts, so a stale last file is reminded |
 //! | `SessionRefused` | Warning | the agent's ConfigMap | a new session was refused because the agent has `sessions.max` |
-//! | `Saved` | Normal | the agent's ConfigMap | a synchronous suspend put a session's files in storage; a scenario's suspend in a series of its own for each session, written at once |
+//! | `Saved` | Normal | the agent's ConfigMap | a synchronous suspend put a session's files in storage: one series for the agent, and for a scenario's suspend one series for each session, written at once the first time in a window, up to 16 open at once for the agent, then counted in the agent's shared series; a second suspend of one session inside a window is counted and written at the window's end |
 //! | `Crashed` | Warning | the agent's ConfigMap | a suspend found the session crashed, with Substrate's message |
 //! | `Reverted` | Warning | the agent's ConfigMap | a session was reverted to its last durable save, with why: Substrate's crash message, or that its process answered nothing; one series for each session and cause, up to 16 open at once, then one series for the rest |
 //! | `SessionRemoved` | Normal | the agent's ConfigMap | a session was deleted (an idle candidate, a half-made one, one of a retiring agent) |

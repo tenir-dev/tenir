@@ -417,7 +417,11 @@ pub enum SuspendFor {
 
 /// The words of the agent's `Saved` Event for a synchronous suspend of
 /// `actor` for `why`: its files are in storage. A scenario's suspend
-/// writes its own series of that Event, at once.
+/// records them in a series of the session's own, written at once the
+/// first time in a window, up to 16 such series open at once for the
+/// agent, past which it is counted in the agent's shared series; a second
+/// suspend of one session inside a window is counted and written at the
+/// window's end ([`crate::events`]).
 pub fn saved_said(actor: &str, why: SuspendFor) -> String {
     format!("saved session {actor} to storage, synchronously ({why:?})")
 }
@@ -2418,8 +2422,10 @@ impl<L: Lease> Driver<L> {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(actor.to_owned(), began);
-                // A scenario's save is a series of its own, written at once,
-                // which the scenario reads; the others share one series.
+                // A scenario's save is a series of the session's own, which
+                // the scenario reads: written at once the first time in a
+                // window, while the agent has fewer than 16 such series
+                // open; the other saves share the agent's one series.
                 let subject = if why == SuspendFor::Scenario {
                     actor
                 } else {

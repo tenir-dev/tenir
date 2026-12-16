@@ -1645,11 +1645,11 @@ async fn a_dead_process_is_reverted_and_the_event_says_why() {
     );
 }
 
-/// A scenario's suspend writes a `Saved` Event of its own, at once, in the
-/// words [`saved_said`] gives, even while an earlier save of the agent
-/// holds the agent's one series open: the scenario reads it. Fails when the
-/// scenario's save shares that series, whose next words wait for the
-/// window.
+/// A scenario's first suspend of a session in a window writes a `Saved`
+/// Event in the session's own series, at once, in the words [`saved_said`]
+/// gives, even while an earlier save of the agent holds the agent's shared
+/// series open: the scenario reads it. Fails when the scenario's save
+/// shares that series, whose next words wait for the window.
 #[tokio::test]
 async fn a_scenario_s_save_writes_its_own_saved_event_at_once() {
     let mut r = rig().await;
