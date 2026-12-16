@@ -50,8 +50,10 @@
 //! 6. A scenario's suspend: a pod running as the team's scenario account in
 //!    its runs namespace, as a scenario's Job does, opens a candidate
 //!    session of notes, keeps a note, and sends `POST
-//!    …/_candidate/<version>/_tenir/suspend`: 204, and Agent Substrate reads
-//!    the actor `SUSPENDED` at once after it; the next read resumes the
+//!    …/_candidate/<version>/_tenir/suspend`: 204, Agent Substrate reads
+//!    the actor `SUSPENDED` at once after it, and the driver's `Saved`
+//!    Event says, in the product's words, that it saved that actor to
+//!    storage synchronously for a scenario; the next read resumes the
 //!    session and gives the note back. Caller-a's suspend call on the
 //!    serving route is refused, 501, in the driver's words that say who may
 //!    send it. The candidate session is ended, and the pod deleted, with a
@@ -772,7 +774,8 @@ const SCENARIO_POD: &str = "scenario-suspend";
 /// Job does, opens a candidate session of notes on the version new
 /// sessions get, keeps a note, and sends `POST …/_tenir/suspend`: 204, and
 /// Agent Substrate reads the actor `SUSPENDED` at once, with no wait; the
-/// next read resumes it and gives the note back. Caller-a's
+/// driver's own `Saved` Event says it saved that actor to storage for a
+/// scenario; the next read resumes it and gives the note back. Caller-a's
 /// suspend call on the serving route is refused, 501, in the driver's words
 /// that say who may send it. The candidate session is ended at the end, and
 /// the pod deleted with a bounded wait, whatever came before.
@@ -865,8 +868,13 @@ spec:
     Ok(())
 }
 
+/// How long the driver's `Saved` Event of a scenario's save may take to be
+/// read after the suspend's 204: it is written at once, in a task of its
+/// own; the rest is the API server and `kubectl`.
+const SAVED_EVENT_WITHIN: Duration = Duration::from_secs(15);
+
 /// Step 6, in the scenario account's pod `job`: the session, the suspend,
-/// the read after it, caller-a's refused
+/// the driver's Event of the save, the read after it, caller-a's refused
 /// call, and the session's end.
 #[allow(clippy::too_many_arguments)]
 async fn suspend_and_read(
@@ -881,6 +889,7 @@ async fn suspend_and_read(
 ) -> anyhow::Result<()> {
     use tenir_record::agent::scenario_caller;
     use tenir_sessions::door::{RESERVED, SUSPEND_CALL, not_offered};
+    use tenir_sessions::driver::{SuspendFor, saved_said};
 
     let candidate = format!("{base}/_candidate/{}", settings.new_sessions);
     let session = "suspend-1";
@@ -953,6 +962,38 @@ async fn suspend_and_read(
         "the scenario's suspend answered 204 and Agent Substrate then read {actor} {:?}, not SUSPENDED",
         read.state()
     );
+    // The save in storage, as the driver says it: its own Saved Event of
+    // that actor, for a scenario.
+    let said = saved_said(&actor, SuspendFor::Scenario);
+    let looked = Instant::now();
+    let event = loop {
+        let events: serde_json::Value =
+            serde_json::from_str(&cluster.kubectl(&["-n", RUNS, "get", "events", "-o", "json"])?)?;
+        let found = events["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|e| e["reason"] == "Saved" && e["message"].as_str() == Some(said.as_str()))
+            .cloned();
+        if let Some(found) = found {
+            break found;
+        }
+        ensure!(
+            looked.elapsed() < SAVED_EVENT_WITHIN,
+            "no Saved Event of the driver's says {said:?} within {} s of the 204",
+            SAVED_EVENT_WITHIN.as_secs()
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    trace.write(
+        "scenario-suspend/saved-event.json",
+        &format!("{}\n", serde_json::to_string_pretty(&event)?),
+    );
+    trace.say(format!(
+        "SCENARIO SUSPEND: the driver's Saved Event on {}: {said:?}, read {:.1} s after the 204",
+        event["involvedObject"]["name"].as_str().unwrap_or("?"),
+        looked.elapsed().as_secs_f64()
+    ));
     let (back, resumed) = patiently(
         calls,
         session,
@@ -1011,7 +1052,7 @@ async fn suspend_and_read(
         ended.body
     );
     let line = format!(
-        "the scenario account's suspend of its candidate session {actor} answered 204 in {:.3} s (curl's time), and Agent Substrate read the actor SUSPENDED at once after it; the next read gave the note back in {resumed:.3} s with its tries, the actor RUNNING again; caller-a's suspend call on the serving route read 501 with the driver's words",
+        "the scenario account's suspend of its candidate session {actor} answered 204 in {:.3} s (curl's time), Agent Substrate read the actor SUSPENDED at once after it, and the driver's Saved Event said it saved the actor to storage synchronously for a scenario; the next read gave the note back in {resumed:.3} s with its tries, the actor RUNNING again; caller-a's suspend call on the serving route read 501 with the driver's words",
         suspended.seconds
     );
     trace.say(format!("SCENARIO SUSPEND: {line}"));

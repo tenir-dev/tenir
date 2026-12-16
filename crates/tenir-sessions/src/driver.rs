@@ -415,6 +415,13 @@ pub enum SuspendFor {
     Scenario,
 }
 
+/// The words of the agent's `Saved` Event for a synchronous suspend of
+/// `actor` for `why`: its files are in storage. A scenario's suspend
+/// writes its own series of that Event, at once.
+pub fn saved_said(actor: &str, why: SuspendFor) -> String {
+    format!("saved session {actor} to storage, synchronously ({why:?})")
+}
+
 /// Why the driver reverts a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevertFor {
@@ -1123,8 +1130,13 @@ impl<L: Lease> Driver<L> {
 
     /// Records an Event about `agent`, on its ConfigMap.
     fn note(&self, agent: &str, reason: Reason, message: String) {
+        self.note_of(agent, reason, "", message);
+    }
+
+    /// [`Driver::note`], in the series of `subject`.
+    fn note_of(&self, agent: &str, reason: Reason, subject: &str, message: String) {
         if let Some(events) = &self.events {
-            events.record(events.agent(agent), reason, message);
+            events.record_of(events.agent(agent), reason, subject, message);
         }
     }
 
@@ -2407,10 +2419,18 @@ impl<L: Lease> Driver<L> {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(actor.to_owned(), began);
-                self.note(
+                // A scenario's save is a series of its own, written at once,
+                // which the scenario reads; the others share one series.
+                let subject = if why == SuspendFor::Scenario {
+                    actor
+                } else {
+                    ""
+                };
+                self.note_of(
                     agent.agent.as_str(),
                     Reason::Saved,
-                    format!("saved session {actor} to storage, synchronously ({why:?})"),
+                    subject,
+                    saved_said(actor, why),
                 );
             }
             Ok(Suspended::Crashed { message, .. }) => self.note(

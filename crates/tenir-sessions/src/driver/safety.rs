@@ -1518,9 +1518,8 @@ async fn the_suspend_s_reason_chooses_how_for_each_kind_of_agent() {
         };
         for why in reasons {
             let session = r.control.get_actor(TEAM, &live).await.unwrap();
-            let asynchronous = !keeps_files
-                && !candidate
-                && matches!(why, SuspendFor::Idle | SuspendFor::Room);
+            let asynchronous =
+                !keeps_files && !candidate && matches!(why, SuspendFor::Idle | SuspendFor::Room);
             let want = if !asynchronous {
                 Durability::Synchronous
             } else {
@@ -1644,6 +1643,40 @@ async fn a_dead_process_is_reverted_and_the_event_says_why() {
         said.contains(&other) && said.contains("Agent Substrate's crash message"),
         "{said}"
     );
+}
+
+/// A scenario's suspend writes a `Saved` Event of its own, at once, in the
+/// words [`saved_said`] gives, even while an earlier save of the agent
+/// holds the agent's one series open: the scenario reads it. Fails when the
+/// scenario's save shares that series, whose next words wait for the
+/// window.
+#[tokio::test]
+async fn a_scenario_s_save_writes_its_own_saved_event_at_once() {
+    let mut r = rig().await;
+    let written = super::tests::add_events(&mut r.driver, Duration::from_secs(60));
+    let events = r.driver.events().unwrap().clone();
+    let agent = notes();
+    let idle = running(&r, &agent, "idle").await;
+    r.driver
+        .suspend(&agent, &idle, SuspendFor::Idle)
+        .await
+        .unwrap();
+    let version = agent.settings.new_sessions.as_str();
+    let candidate = open(&r, &agent, &session(&scenario(), "proof").on(version))
+        .await
+        .unwrap()
+        .actor
+        .name()
+        .to_owned();
+    r.control.resume_actor(TEAM, &candidate).await.unwrap();
+    r.driver
+        .suspend(&agent, &candidate, SuspendFor::Scenario)
+        .await
+        .unwrap();
+    events.settled().await;
+    assert_eq!(written.reasons(), ["Saved", "Saved"]);
+    let said = written.creates()[1].message.clone().unwrap();
+    assert_eq!(said, saved_said(&candidate, SuspendFor::Scenario));
 }
 
 /// The guard's rule on the driver's own cuts: a suspend of the session
