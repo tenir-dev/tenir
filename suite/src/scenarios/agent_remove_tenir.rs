@@ -105,6 +105,11 @@ const IDLE_MARGIN: Duration = Duration::from_secs(45);
 /// list: agent-sessions' bound.
 const ENDED_WITHIN: Duration = Duration::from_secs(30);
 
+/// What is kept of kept-suspended's `expireAfter` for the checks after the
+/// uninstall and its read: the uninstall's commands must end before only
+/// this is left.
+const READ_MARGIN: Duration = Duration::from_secs(20);
+
 /// The pause between two reads of `after-door` while a door pod is
 /// replaced.
 const DOOR_READ_EVERY: Duration = Duration::from_secs(3);
@@ -534,6 +539,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let one = sessions(cluster, &api, trace, "after kept-suspended's write").await?;
     let kept_suspended = new_session(&none, &one, "the write in kept-suspended")?;
     write_note(&mut calls, &a, &base, "kept-running", note_running)?;
+    // kept-running's last request: it stays RUNNING while it is quieter
+    // than suspendAfter.
+    let mut running_last = Instant::now();
     let two = sessions(cluster, &api, trace, "after kept-running's write").await?;
     let kept_running = new_session(&one, &two, "the write in kept-running")?;
     // A third session makes room under atOnce 2 by suspending the quietest,
@@ -568,6 +576,14 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     )
     .await?;
     let before = sessions(cluster, &api, trace, "before Tenir leaves").await?;
+    let quiet = running_last.elapsed();
+    ensure!(
+        quiet < platform.suspend_after
+            || state_of(&before, &kept_running.uid) == Some(ate::ActorState::Running),
+        "the runner's margin was used up, not a fault seen: kept-running had been quiet {:.0} s when Agent Substrate was read, past suspendAfter {} s, so the driver may have suspended it for being idle before Tenir left",
+        quiet.as_secs_f64(),
+        platform.suspend_after.as_secs()
+    );
     ensure!(
         state_of(&before, &kept_suspended.uid) == Some(ate::ActorState::Suspended)
             && state_of(&before, &kept_running.uid) == Some(ate::ActorState::Running),
@@ -575,6 +591,18 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         said_state(state_of(&before, &kept_suspended.uid)),
         said_state(state_of(&before, &kept_running.uid))
     );
+    trace.say(format!(
+        "MARGINS before Tenir leaves: kept-running quiet {:.0} s, {:.0} s of suspendAfter {} s left; kept-suspended quiet {:.0} s, {:.0} s of expireAfter {} s left",
+        quiet.as_secs_f64(),
+        platform.suspend_after.saturating_sub(quiet).as_secs_f64(),
+        platform.suspend_after.as_secs(),
+        suspended_written.elapsed().as_secs_f64(),
+        platform
+            .expire_after
+            .saturating_sub(suspended_written.elapsed())
+            .as_secs_f64(),
+        platform.expire_after.as_secs()
+    ));
     trace.say(format!(
         "BEFORE: kept-suspended ({}) reads SUSPENDED, suspended for room by kept-room's open {:.0} s after its write, and kept-running ({}) reads RUNNING; kept-room was ended",
         kept_suspended.name,
@@ -637,15 +665,43 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let cluster_name = lab();
     let steps = command_tenir(&["install", "--cluster", cluster_name.as_str(), "--uninstall"])?;
     trace.write("uninstall.txt", &steps);
+    // Each command, the namespace's deletion among them, must end while
+    // kept-suspended can still be read: before its expireAfter, less
+    // READ_MARGIN for the checks and the reads after.
+    let uninstall_by = suspended_written + platform.expire_after.saturating_sub(READ_MARGIN);
+    trace.say(format!(
+        "UNINSTALL: its commands have {:.0} s to end, until {} s of kept-suspended's expireAfter {} s are left",
+        uninstall_by
+            .saturating_duration_since(Instant::now())
+            .as_secs_f64(),
+        READ_MARGIN.as_secs(),
+        platform.expire_after.as_secs()
+    ));
     let mut during = Vec::new();
     for line in steps.lines().filter(|l| l.starts_with("kubectl ")) {
         let args: Vec<&str> = line["kubectl ".len()..].split_whitespace().collect();
         let started = Instant::now();
-        let out = cluster.kubectl(&args)?;
+        let limit = uninstall_by.saturating_duration_since(started);
+        ensure!(
+            !limit.is_zero(),
+            "the runner's margin was used up, not a fault seen: the uninstall's commands before `kubectl {}` took until less than {} s of kept-suspended's expireAfter {} s was left",
+            args.join(" "),
+            READ_MARGIN.as_secs(),
+            platform.expire_after.as_secs()
+        );
+        let out = cluster.kubectl_within(&args, limit).with_context(|| {
+            format!(
+                "`kubectl {}`, given {:.0} s, the rest of kept-suspended's expireAfter but {} s: if it ran out, the runner's margin was used up",
+                args.join(" "),
+                limit.as_secs_f64(),
+                READ_MARGIN.as_secs()
+            )
+        })?;
         trace.say(format!(
-            "UNINSTALL: kubectl {} ({:.1} s): {}",
+            "UNINSTALL: kubectl {} ({:.1} s, {:.0} s given): {}",
             args.join(" "),
             started.elapsed().as_secs_f64(),
+            limit.as_secs_f64(),
             out.trim().replace('\n', "; ")
         ));
         let read = read_note(
@@ -657,6 +713,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             "caller-a reads kept-running while Tenir leaves",
             note_running,
         );
+        running_last = Instant::now();
         during.push(match read {
             Ok(_) => format!("after `{}`: its note", args.join(" ")),
             Err(e) => format!("after `{}`: FAILED {e:#}", args.join(" ")),
@@ -727,7 +784,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         let quiet = suspended_written.elapsed();
         ensure!(
             quiet < platform.expire_after,
-            "kept-suspended's last request was {:.0} s ago, past expireAfter {} s: the uninstall took {:.0} s, and the session may have expired",
+            "the runner's margin was used up, not a fault seen: kept-suspended's last request was {:.0} s ago, past expireAfter {} s, so the driver may have ended it (the uninstall took {:.0} s)",
             quiet.as_secs_f64(),
             platform.expire_after.as_secs(),
             (left_at - suspended_written).as_secs_f64()
@@ -756,7 +813,10 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             said_state(is)
         );
         Ok::<String, anyhow::Error>(format!(
-            "SUSPENDED before, resumed by the read under the same actor {}, which answered its note in {took:.1} s with its tries, and reads RUNNING",
+            "SUSPENDED before, read {:.0} s after its last request with {:.0} s of expireAfter {} s left, resumed by the read under the same actor {}, which answered its note in {took:.1} s with its tries, and reads RUNNING",
+            quiet.as_secs_f64(),
+            platform.expire_after.saturating_sub(quiet).as_secs_f64(),
+            platform.expire_after.as_secs(),
             kept_suspended.name
         ))
     }
@@ -764,8 +824,15 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     judged.said("the suspended session resumes and reads its note", outcome);
 
     let outcome = async {
+        let quiet = running_last.elapsed();
         let now = sessions(cluster, &api, trace, "kept-running before its read").await?;
         let was = state_of(&now, &kept_running.uid);
+        ensure!(
+            was.is_some() || quiet < platform.expire_after,
+            "the runner's margin was used up, not a fault seen: kept-running is gone, quiet {:.0} s, past expireAfter {} s",
+            quiet.as_secs_f64(),
+            platform.expire_after.as_secs()
+        );
         ensure!(was.is_some(), "kept-running is gone from Agent Substrate");
         let took = read_note(
             &mut calls,
@@ -777,9 +844,14 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             note_running,
         )?;
         Ok::<String, anyhow::Error>(format!(
-            "the actor {} read {} before the read and answered its note in {took:.1} s with its tries",
+            "the actor {} read {} before the read, quiet {:.0} s ({:.0} s of suspendAfter {} s left, {:.0} s of expireAfter {} s), and answered its note in {took:.1} s with its tries",
             kept_running.name,
-            said_state(was)
+            said_state(was),
+            quiet.as_secs_f64(),
+            platform.suspend_after.saturating_sub(quiet).as_secs_f64(),
+            platform.suspend_after.as_secs(),
+            platform.expire_after.saturating_sub(quiet).as_secs_f64(),
+            platform.expire_after.as_secs()
         ))
     }
     .await;
