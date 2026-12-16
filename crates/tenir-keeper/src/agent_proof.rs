@@ -411,6 +411,29 @@ pub fn request_words(method: Method, path: &str) -> String {
     format!("{method} {}", shown_within(path, 80))
 }
 
+/// What the Job does after an answer of `class` to a request: for a `GET`,
+/// what the trial's Job does ([`crate::agent_trial::next`]). Any other
+/// method may change what the agent keeps, so it is sent again only after
+/// an answer that shows the request never reached the agent: the router's
+/// "still resuming" or "no worker has room", or a refusal of the door's or
+/// the session driver's own. After a request held past its time, a
+/// connection reset or terminated before any answer, or Envoy's words that
+/// another Envoy may say too, the request may have reached the agent: the
+/// Job stops, and the step tells nothing.
+pub fn next_for(method: Method, class: Class) -> crate::agent_trial::Next {
+    use crate::agent_trial::Next;
+    if method == Method::Get {
+        return crate::agent_trial::next(class);
+    }
+    match class {
+        Class::Resuming | Class::NoRoom => Next::Again(std::time::Duration::ZERO),
+        Class::Door | Class::Driver => Next::Again(std::time::Duration::from_secs(
+            crate::agent_trial::ASK_AGAIN_AFTER_SECONDS,
+        )),
+        _ => Next::Stop,
+    }
+}
+
 /// How a suspend step is judged, from the status of the answer to `POST
 /// …/_tenir/suspend`, or none when no answer came: 204 is the session's
 /// save in storage; anything else tells nothing.
@@ -1205,6 +1228,43 @@ mod tests {
             panic!("a session that never came up past the probe's time fails")
         };
         assert!(why.contains("never came up"), "{why}");
+    }
+
+    /// A request that is not a `GET` is sent again only after an answer
+    /// that shows it never reached the agent.
+    #[test]
+    fn a_request_that_may_have_reached_the_agent_is_not_sent_again() {
+        use crate::agent_trial::Next;
+        for class in [Class::Resuming, Class::NoRoom, Class::Door, Class::Driver] {
+            assert!(
+                matches!(next_for(Method::Post, class), Next::Again(_)),
+                "{class:?}"
+            );
+        }
+        for class in [
+            Class::TimedOut,
+            Class::Terminated,
+            Class::Envoy,
+            Class::Transport,
+            Class::Unknown,
+            Class::Agent,
+            Class::Crashed,
+            Class::ResumeFailed,
+        ] {
+            assert_eq!(next_for(Method::Post, class), Next::Stop, "{class:?}");
+            assert_eq!(next_for(Method::Delete, class), Next::Stop, "{class:?}");
+        }
+        // A GET is asked again as the trial asks its ready path.
+        for class in [Class::TimedOut, Class::Terminated, Class::Envoy] {
+            assert_eq!(
+                next_for(Method::Get, class),
+                crate::agent_trial::next(class)
+            );
+            assert!(
+                matches!(next_for(Method::Get, class), Next::Again(_)),
+                "{class:?}"
+            );
+        }
     }
 
     #[test]

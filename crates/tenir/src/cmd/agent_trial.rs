@@ -203,11 +203,17 @@ where
 {
     // The router itself waits 9 seconds for a resume and 5 for room: each
     // request may last that long and a little more.
-    ask_until_each(within, Duration::from_secs(20), ask).await
+    ask_until_each(within, Duration::from_secs(20), next, ask).await
 }
 
-/// [`ask_until`], each request given at most `each`.
-pub(crate) async fn ask_until_each<F, Fut>(within: Duration, each: Duration, mut ask: F) -> Asking
+/// [`ask_until`], each request given at most `each`, and `next` saying
+/// what follows an answer of each class.
+pub(crate) async fn ask_until_each<F, Fut>(
+    within: Duration,
+    each: Duration,
+    next: fn(Class) -> Next,
+    mut ask: F,
+) -> Asking
 where
     F: FnMut(Duration) -> Fut,
     Fut: std::future::Future<Output = Asked>,

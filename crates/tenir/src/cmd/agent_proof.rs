@@ -41,7 +41,7 @@ use reqwest::header::AUTHORIZATION;
 use tenir_keeper::agent_proof::{
     self, BODY_BYTES_MAX, Plan, PlanStep, ResumeSeen, RunWhy, ScenarioSeen, Seen, StepVerdict,
 };
-use tenir_keeper::agent_trial::Class;
+use tenir_keeper::agent_trial::{Class, Next};
 use tenir_record::scenario::Method;
 
 use super::agent_trial::{Asked, ask_until_each, body_within, chain, client_from, token_from};
@@ -132,6 +132,7 @@ impl Door {
     ) -> Result<super::agent_trial::Asking, String> {
         let url = self.url(path)?;
         let token = self.token()?;
+        let next = next_of(method);
         let method = match method {
             Method::Get => reqwest::Method::GET,
             Method::Post => reqwest::Method::POST,
@@ -139,7 +140,7 @@ impl Door {
             Method::Patch => reqwest::Method::PATCH,
             Method::Delete => reqwest::Method::DELETE,
         };
-        Ok(ask_until_each(within, each, |timeout| {
+        Ok(ask_until_each(within, each, next, |timeout| {
             let mut request = self
                 .client
                 .request(method.clone(), url.clone())
@@ -283,6 +284,15 @@ async fn proof(args: &AgentProof) -> Seen {
         });
     }
     seen
+}
+
+/// What follows an answer of each class to a request of `method`
+/// ([`agent_proof::next_for`]), as the asking loop takes it.
+fn next_of(method: Method) -> fn(Class) -> Next {
+    match method {
+        Method::Get => |class| agent_proof::next_for(Method::Get, class),
+        _ => |class| agent_proof::next_for(Method::Post, class),
+    }
 }
 
 fn door(args: &AgentProof, plan: &Plan) -> Result<Door, String> {
