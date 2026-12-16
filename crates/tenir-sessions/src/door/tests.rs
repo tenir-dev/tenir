@@ -3677,7 +3677,10 @@ async fn a_scenario_s_suspend_answers_204_once_its_candidate_session_is_saved() 
     let took = asked.elapsed();
     assert_eq!(refusal(&answer), (204, String::new(), None));
     assert!(target(&answer).is_none());
-    assert!(took >= Duration::from_millis(800), "answered after {took:?}");
+    assert!(
+        took >= Duration::from_millis(800),
+        "answered after {took:?}"
+    );
     // At the answer: suspended, synchronously, the save made.
     assert_eq!(state(&r, &actor), ActorState::Suspended);
     assert_eq!(r.fake.suspend_modes(), [DurabilityMode::Synchronous]);
@@ -3712,12 +3715,30 @@ async fn only_the_scenario_account_on_the_candidate_route_may_suspend_a_session(
     let candidate_actor = candidate_running(&r, "p").await;
     let trial = "system:serviceaccount:tenir-runs-growth:tenir-trial";
     for (q, what) in [
-        (suspend_of(Claims::Pod(LISTED_POD), "p", false), "a listed caller, serving"),
-        (suspend_of(Claims::Actor(LISTED_ACTOR), "p", false), "a listed actor, serving"),
-        (suspend_of(Claims::Pod(SCENARIO), "p", false), "the scenario account, serving"),
-        (suspend_of(Claims::Pod(LISTED_POD), "p", true), "a listed caller, candidate"),
-        (suspend_of(Claims::Pod(UNLISTED_POD), "p", true), "an unlisted caller, candidate"),
-        (suspend_of(Claims::Pod(trial), "p", true), "the trial account, candidate"),
+        (
+            suspend_of(Claims::Pod(LISTED_POD), "p", false),
+            "a listed caller, serving",
+        ),
+        (
+            suspend_of(Claims::Actor(LISTED_ACTOR), "p", false),
+            "a listed actor, serving",
+        ),
+        (
+            suspend_of(Claims::Pod(SCENARIO), "p", false),
+            "the scenario account, serving",
+        ),
+        (
+            suspend_of(Claims::Pod(LISTED_POD), "p", true),
+            "a listed caller, candidate",
+        ),
+        (
+            suspend_of(Claims::Pod(UNLISTED_POD), "p", true),
+            "an unlisted caller, candidate",
+        ),
+        (
+            suspend_of(Claims::Pod(trial), "p", true),
+            "the trial account, candidate",
+        ),
         (
             with_method(
                 question(
@@ -3788,8 +3809,10 @@ async fn a_scenario_s_suspend_of_a_session_that_does_not_run_says_why() {
     // Crashed: a failure of the agent's session.
     let crashing = candidate_running(&r, "crash").await;
     r.fake.kill_sandbox("growth", &crashing);
-    let (status, body, retry) =
-        refusal(&r.ask(suspend_of(Claims::Pod(SCENARIO), "crash", true)).await);
+    let (status, body, retry) = refusal(
+        &r.ask(suspend_of(Claims::Pod(SCENARIO), "crash", true))
+            .await,
+    );
     assert_eq!((status, retry), (503, None), "{body}");
     assert!(body.contains("crashed"), "{body}");
     // Another method.

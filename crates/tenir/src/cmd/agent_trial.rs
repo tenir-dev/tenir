@@ -612,7 +612,8 @@ mod tests {
         ] {
             answers.push((status, said.to_owned()));
         }
-        let scenario = tenir_record::agent::scenario_caller(&tenir_record::Name::new("growth").unwrap());
+        let scenario =
+            tenir_record::agent::scenario_caller(&tenir_record::Name::new("growth").unwrap());
         answers.push((
             501,
             tenir_sessions::door::not_offered("growth", scenario.as_ref()),

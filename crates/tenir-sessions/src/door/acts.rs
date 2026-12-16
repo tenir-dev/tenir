@@ -1665,9 +1665,7 @@ impl<L: Lease> Door<L> {
         let call = question.call.trim_end_matches('/');
         if call.eq_ignore_ascii_case(super::SUSPEND_CALL) {
             let scenario = self.driver().scenario();
-            if scenario != Some(ask.caller.caller())
-                || !matches!(ask.route, Route::Candidate(_))
-            {
+            if scenario != Some(ask.caller.caller()) || !matches!(ask.route, Route::Candidate(_)) {
                 return self.not_offered();
             }
             return self.scenario_suspend(file, ask, question).await;
@@ -1794,7 +1792,9 @@ impl<L: Lease> Door<L> {
                 Some(Busy::Ending) => {
                     return Refused::new(
                         409,
-                        format!("session {actor} is not running: its end is under way, so there is nothing to suspend"),
+                        format!(
+                            "session {actor} is not running: its end is under way, so there is nothing to suspend"
+                        ),
                     );
                 }
                 Some(_) => {
@@ -1814,13 +1814,17 @@ impl<L: Lease> Door<L> {
             Ok(None) => {
                 return Refused::new(
                     404,
-                    format!("there is no session {actor} of yours to suspend: none was opened under this name, or it was ended"),
+                    format!(
+                        "there is no session {actor} of yours to suspend: none was opened under this name, or it was ended"
+                    ),
                 );
             }
             Ok(Some(ate::ActorState::Suspended)) => {
                 return Refused::new(
                     409,
-                    format!("session {actor} is not running: it is suspended already, and its last suspend's save is in storage"),
+                    format!(
+                        "session {actor} is not running: it is suspended already, and its last suspend's save is in storage"
+                    ),
                 );
             }
             Ok(Some(ate::ActorState::Crashed)) => return crashed_said(&actor),
@@ -1849,7 +1853,10 @@ impl<L: Lease> Door<L> {
                 Sentence::Later,
                 format!("the suspend of session {actor} did not leave it suspended: {said:?}"),
             ),
-            Ok(Err(e)) => Refused::fixed(Sentence::Fault, format!("suspending the session failed: {e}")),
+            Ok(Err(e)) => Refused::fixed(
+                Sentence::Fault,
+                format!("suspending the session failed: {e}"),
+            ),
             Err(_) => Refused::fixed(
                 Sentence::Later,
                 format!(
@@ -1866,7 +1873,9 @@ impl<L: Lease> Door<L> {
 fn crashed_said(actor: &str) -> Refused {
     Refused::new(
         503,
-        format!("session {actor} is not running: Agent Substrate reads it crashed, so it was not suspended, and its next request is answered as a crashed session's"),
+        format!(
+            "session {actor} is not running: Agent Substrate reads it crashed, so it was not suspended, and its next request is answered as a crashed session's"
+        ),
     )
 }
 
