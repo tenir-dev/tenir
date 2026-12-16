@@ -236,6 +236,45 @@ pub trait Trials: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async {})
     }
+    /// Where the proof Job of `workload`, a placed agent, is, for the proof
+    /// `proof` ([`crate::agent_proof::Plan::key`]): a proof Job of the same
+    /// agent for another proof is deleted, and reads as not started. `None`
+    /// for trials that run no agent's proof.
+    fn agent_proof<'a>(
+        &'a self,
+        _workload: &'a tenir_record::values::WorkloadRef,
+        _proof: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<ProofRun>> + Send + 'a>> {
+        Box::pin(async { None })
+    }
+    /// Starts the proof Job of a placed agent, annotated with its proof.
+    fn start_agent_proof<'a>(
+        &'a self,
+        _job: &'a Job,
+        _proof: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Err("these trials run no agent's proof".to_owned()) })
+    }
+    /// Deletes the proof Jobs of `workload`, with their pods.
+    fn clean_agent_proof<'a>(
+        &'a self,
+        _workload: &'a tenir_record::values::WorkloadRef,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+}
+
+/// Where a placed agent's proof Job is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProofRun {
+    /// No Job of this proof's.
+    NotStarted,
+    /// Its Job is there, and its pod has started no container yet.
+    Pending,
+    Running,
+    /// The Job ended: what it printed, when its line reads, or why nothing
+    /// can be read of it.
+    Ended(Result<crate::agent_proof::Seen, String>),
 }
 
 /// Where a declared agent's trial Job is.
@@ -250,6 +289,19 @@ pub enum AgentRun {
     /// The Job ended: what it printed, when its line reads, or why nothing
     /// can be read of it.
     Ended(Result<crate::agent_trial::Seen, String>),
+}
+
+/// Where a Job the keeper reads the termination message of is.
+enum JobRead {
+    /// Its pod has started no container yet.
+    Pending,
+    Running,
+    /// It ended: its containers' termination messages, and Kubernetes'
+    /// reason and message when the Job failed.
+    Ended {
+        log: String,
+        failed: Option<(String, String)>,
+    },
 }
 
 /// The annotation that names the draft an agent's trial Job tries.
@@ -981,6 +1033,47 @@ impl Trials for ClusterTrials {
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(self.delete_agent_jobs(team, number))
     }
+
+    fn agent_proof<'a>(
+        &'a self,
+        workload: &'a tenir_record::values::WorkloadRef,
+        proof: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<ProofRun>> + Send + 'a>> {
+        Box::pin(async move { Some(ClusterTrials::agent_proof(self, workload, proof).await) })
+    }
+
+    fn start_agent_proof<'a>(
+        &'a self,
+        job: &'a Job,
+        proof: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut job = job.clone();
+            job.metadata
+                .annotations
+                .get_or_insert_with(Default::default)
+                .insert(crate::agent_proof::PROOF_ANNOTATION.into(), proof.to_owned());
+            let namespace = job.metadata.namespace.clone().unwrap_or_default();
+            self.writer
+                .start_job(&namespace, &job)
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn clean_agent_proof<'a>(
+        &'a self,
+        workload: &'a tenir_record::values::WorkloadRef,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let namespace = tenir_record::agent::runs_namespace(&workload.team);
+            for job in self.proof_jobs(workload).await.unwrap_or_default() {
+                let name = job.metadata.name.unwrap_or_default();
+                let _ = self.writer.delete_job(&namespace, &name).await;
+            }
+        })
+    }
 }
 
 impl ClusterTrials {
@@ -1055,6 +1148,116 @@ impl ClusterTrials {
             .await
             .map(|list| list.items)
             .map_err(|e| e.to_string())
+    }
+
+    /// The proof Jobs of `workload`, in its team's runs namespace.
+    async fn proof_jobs(
+        &self,
+        workload: &tenir_record::values::WorkloadRef,
+    ) -> Result<Vec<Job>, String> {
+        use tenir_packs::render::session_driver as sd;
+        let namespace = tenir_record::agent::runs_namespace(&workload.team);
+        let params = ListParams::default().labels(&format!(
+            "{}={},{}={}",
+            sd::PROOF_JOB_LABEL.0,
+            sd::PROOF_JOB_LABEL.1,
+            sd::PROOF_AGENT_LABEL,
+            workload.name
+        ));
+        self.reader
+            .list_in::<Job>(&namespace, &params)
+            .await
+            .map(|list| list.items)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn agent_proof(
+        &self,
+        workload: &tenir_record::values::WorkloadRef,
+        proof: &str,
+    ) -> ProofRun {
+        let namespace = tenir_record::agent::runs_namespace(&workload.team);
+        let jobs = match self.proof_jobs(workload).await {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                return ProofRun::Ended(Err(format!(
+                    "Tenir could not read the proof's Jobs in {namespace}: {e}"
+                )));
+            }
+        };
+        let of = |job: &Job| {
+            job.metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(crate::agent_proof::PROOF_ANNOTATION))
+                .is_some_and(|t| t == proof)
+        };
+        // A Job of another proof of the same agent is stale.
+        for stale in jobs.iter().filter(|j| !of(j)) {
+            let name = stale.metadata.name.clone().unwrap_or_default();
+            let _ = self.writer.delete_job(&namespace, &name).await;
+        }
+        let Some(job) = jobs.iter().find(|j| of(j)) else {
+            return ProofRun::NotStarted;
+        };
+        match self.job_read(&namespace, job).await {
+            Err(e) => ProofRun::Ended(Err(format!("Tenir could not read the proof's pod: {e}"))),
+            Ok(JobRead::Pending) => ProofRun::Pending,
+            Ok(JobRead::Running) => ProofRun::Running,
+            Ok(JobRead::Ended { log, failed }) => match crate::agent_proof::read(&log) {
+                Some(seen) => ProofRun::Ended(Ok(seen)),
+                None => ProofRun::Ended(Err(match failed {
+                    Some((reason, message)) => format!(
+                        "the proof's Job ended without a result: {} {}, within its {} s",
+                        crate::draft::shown_within(&reason, 60),
+                        crate::draft::shown_within(&message, 200),
+                        crate::agent_proof::JOB_DEADLINE_SECONDS
+                    ),
+                    None => "the proof's Job ended, and its termination message holds no result Tenir can read".into(),
+                })),
+            },
+        }
+    }
+
+    /// Where `job`, in `namespace`, is: its pod's container not started,
+    /// running, or ended, with its container's termination message, and
+    /// Kubernetes' reason when the Job failed.
+    async fn job_read(&self, namespace: &str, job: &Job) -> Result<JobRead, String> {
+        let found = result_of(job);
+        let name = job.metadata.name.clone().unwrap_or_default();
+        let params = ListParams::default().labels(&format!("job-name={name}"));
+        let pods = self
+            .reader
+            .list_in::<Pod>(namespace, &params)
+            .await
+            .map_err(|e| e.to_string())?
+            .items;
+        let statuses = || {
+            pods.iter()
+                .filter_map(|p| p.status.as_ref())
+                .flat_map(|s| s.container_statuses.clone().unwrap_or_default())
+        };
+        if found.state == JobState::Running {
+            let started = statuses().any(|c| {
+                c.state
+                    .as_ref()
+                    .is_some_and(|s| s.running.is_some() || s.terminated.is_some())
+            });
+            return Ok(if started {
+                JobRead::Running
+            } else {
+                JobRead::Pending
+            });
+        }
+        let log = statuses()
+            .filter_map(|c| c.state.and_then(|s| s.terminated).and_then(|t| t.message))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let failed = match found.state {
+            JobState::Failed { reason, message } => Some((reason, message)),
+            _ => None,
+        };
+        Ok(JobRead::Ended { log, failed })
     }
 
     async fn agent_trial(&self, declaration: &Declaration, trial: &str) -> AgentRun {

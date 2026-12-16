@@ -163,7 +163,7 @@ async fn trial(args: &AgentTrial) -> Seen {
 
 /// What one request of the ready path came to.
 #[derive(Debug, Clone)]
-enum Asked {
+pub(crate) enum Asked {
     Answer {
         status: u16,
         said: String,
@@ -179,10 +179,12 @@ enum Asked {
     Failed(String),
 }
 
-/// What the requests came to: the answers, each with its class.
+/// What the requests came to: the answers, each with its class, and the
+/// whole body of the last, as it was read.
 #[derive(Debug, Default)]
-struct Asking {
-    answers: Vec<Answer>,
+pub(crate) struct Asking {
+    pub(crate) answers: Vec<Answer>,
+    pub(crate) last_body: String,
 }
 
 /// Asks the ready path with `ask`, given the time each request may take,
@@ -194,7 +196,18 @@ struct Asking {
 /// from it. A "no room" answer never reaches the agent. A request held
 /// past its time, and the transport's error, are written as answers too. Never more than twice
 /// `within` in all, nor [`ANSWERS_MAX`] answers.
-async fn ask_until<F, Fut>(within: Duration, mut ask: F) -> Asking
+async fn ask_until<F, Fut>(within: Duration, ask: F) -> Asking
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: std::future::Future<Output = Asked>,
+{
+    // The router itself waits 9 seconds for a resume and 5 for room: each
+    // request may last that long and a little more.
+    ask_until_each(within, Duration::from_secs(20), ask).await
+}
+
+/// [`ask_until`], each request given at most `each`.
+pub(crate) async fn ask_until_each<F, Fut>(within: Duration, each: Duration, mut ask: F) -> Asking
 where
     F: FnMut(Duration) -> Fut,
     Fut: std::future::Future<Output = Asked>,
@@ -217,9 +230,7 @@ where
             break;
         }
         let sent = Instant::now();
-        // The router itself waits 9 seconds for a resume and 5 for room:
-        // each request may last that long and a little more.
-        let asked = ask(left.min(Duration::from_secs(20))).await;
+        let asked = ask(left.min(each)).await;
         let (after_ms, status, said, door, class) = match asked {
             Asked::Answer {
                 status,
@@ -242,6 +253,7 @@ where
             door,
             class,
         });
+        asking.last_body = said;
         match class {
             Class::NoRoom => reached = None,
             class if reaches(class) => {
@@ -294,15 +306,20 @@ fn urls(args: &AgentTrial) -> Result<(Url, Url), String> {
 
 /// The start of an answer's body, as text, at most [`SAID_CHARS_MAX`]
 /// characters, from at most [`BODY_BYTES_MAX`] bytes.
-async fn body(mut answer: reqwest::Response) -> String {
+async fn body(answer: reqwest::Response) -> String {
+    body_within(answer, BODY_BYTES_MAX).await
+}
+
+/// The start of an answer's body, as text, from at most `max` bytes.
+pub(crate) async fn body_within(mut answer: reqwest::Response, max: usize) -> String {
     let mut bytes = Vec::new();
-    while bytes.len() < BODY_BYTES_MAX {
+    while bytes.len() < max {
         match answer.chunk().await {
             Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
             _ => break,
         }
     }
-    bytes.truncate(BODY_BYTES_MAX);
+    bytes.truncate(max);
     // Whole, up to the bytes read: the answer is classified from all of it,
     // and only an excerpt goes into the line.
     String::from_utf8_lossy(&bytes).into_owned()
@@ -311,8 +328,13 @@ async fn body(mut answer: reqwest::Response) -> String {
 /// A client that trusts the CA file and nothing else, follows no redirect
 /// and uses no proxy.
 fn client(args: &AgentTrial) -> Result<reqwest::Client, String> {
-    let file = args.ca_file.display();
-    let pem = std::fs::read(&args.ca_file).map_err(|e| format!("reading the CA {file}: {e}"))?;
+    client_from(&args.ca_file)
+}
+
+/// [`client`], trusting the CA file `ca_file`.
+pub(crate) fn client_from(ca_file: &std::path::Path) -> Result<reqwest::Client, String> {
+    let file = ca_file.display();
+    let pem = std::fs::read(ca_file).map_err(|e| format!("reading the CA {file}: {e}"))?;
     let mut roots = rustls::RootCertStore::empty();
     for certificate in CertificateDer::pem_slice_iter(&pem) {
         let certificate = certificate.map_err(|e| format!("the CA {file}: {e}"))?;
@@ -343,8 +365,13 @@ fn client(args: &AgentTrial) -> Result<reqwest::Client, String> {
 /// The token as the value of `Authorization`, marked sensitive. An error
 /// names the file, never what is in it.
 fn token(args: &AgentTrial) -> Result<HeaderValue, String> {
-    let file = args.token_file.display();
-    let text = std::fs::read_to_string(&args.token_file)
+    token_from(&args.token_file)
+}
+
+/// [`token`], from the file `token_file`.
+pub(crate) fn token_from(token_file: &std::path::Path) -> Result<HeaderValue, String> {
+    let file = token_file.display();
+    let text = std::fs::read_to_string(token_file)
         .map_err(|e| format!("reading the token {file}: {e}"))?;
     let token = text.trim();
     if token.is_empty() {
@@ -356,7 +383,7 @@ fn token(args: &AgentTrial) -> Result<HeaderValue, String> {
     Ok(value)
 }
 
-fn chain(e: &dyn std::error::Error) -> String {
+pub(crate) fn chain(e: &dyn std::error::Error) -> String {
     let mut text = e.to_string();
     let mut source = e.source();
     while let Some(cause) = source {

@@ -1,0 +1,490 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! `tenir agent-proof`: the proof of a placed agent, run by the keeper's
+//! Job in the team's runs namespace as the team's scenario account, which
+//! holds no right in Kubernetes and which the session driver admits on the
+//! candidate route alone. It calls the door as any caller does, on the
+//! candidate route of the version under proof, with the pod's projected
+//! token for the door's audience, and the door's certificate is checked
+//! against the cluster's trust bundle.
+//!
+//! For each run of each scenario of its plan
+//! ([`tenir_keeper::agent_proof::Plan`]), in turn, it names a session of its
+//! own and sends the run's steps to it in order: a request, asked again
+//! while Agent Substrate's router says the session is still resuming, or the
+//! door, the session driver or a pool with no room answers in the agent's
+//! stead, as the trial's Job asks; or a suspend, `POST
+//! …/_tenir/suspend`. Each step is judged as it comes
+//! ([`tenir_keeper::agent_proof::judge_step`],
+//! [`tenir_keeper::agent_proof::judge_suspend`]), and a run stops at its
+//! first step that does not pass. Then it ends the session with `DELETE`
+//! on its `_tenir/session` path; an agent per tenant takes no `DELETE` of a
+//! tenant a caller names, and the session driver ends such a candidate
+//! session once it has been idle for ten minutes. Last, the resume check:
+//! a fresh session's ready path, a suspend, and the ready path again, timed
+//! from its sending to the agent's answer.
+//!
+//! It prints one line, [`tenir_keeper::agent_proof::line_within`], to its
+//! output and to its container's termination message, and exits 0 whatever
+//! the agent answered: what the runs mean is the keeper's to say. It follows
+//! no redirect and uses no proxy, and the token goes to the door alone. It
+//! starts no run once its plan's time is up; such runs tell nothing.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::Context;
+use reqwest::Url;
+use reqwest::header::AUTHORIZATION;
+use tenir_keeper::agent_proof::{
+    self, BODY_BYTES_MAX, Plan, PlanStep, ResumeSeen, RunWhy, ScenarioSeen, Seen, StepVerdict,
+};
+use tenir_keeper::agent_trial::Class;
+use tenir_record::agent::Per;
+use tenir_record::scenario::Method;
+
+use super::agent_trial::{Asked, ask_until_each, body_within, chain, client_from, token_from};
+
+/// The door's own refusals carry it.
+const REFUSAL_HEADER: &str = tenir_packs::render::door::REFUSAL_HEADER;
+/// The door's mark of an agent's own answer on a candidate route.
+const AGENT_ANSWER_HEADER: &str = tenir_packs::render::door::AGENT_ANSWER_HEADER;
+/// Where Kubernetes takes a container's termination message from.
+const TERMINATION_LOG: &str = "/dev/termination-log";
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct AgentProof {
+    /// The version's candidate route on the door:
+    /// `https://agents.tenir-door.svc/<team>/<agent>/_candidate/<version>`.
+    #[arg(long)]
+    pub url: String,
+    /// The proof's plan, as the keeper writes it: JSON.
+    #[arg(long)]
+    pub plan: String,
+    /// The pod's projected token for the door's audience.
+    #[arg(long, default_value = "/var/run/secrets/tenir-door/token")]
+    pub token_file: PathBuf,
+    /// The trust bundle that the door's certificate is checked against.
+    #[arg(long, default_value = "/run/tenir-door-ca/ca.crt")]
+    pub ca_file: PathBuf,
+}
+
+pub fn run(args: &AgentProof) -> anyhow::Result<ExitCode> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
+    let seen = runtime.block_on(proof(args));
+    let line = agent_proof::line_within(&seen);
+    let _ = std::fs::write(TERMINATION_LOG, &line);
+    println!("{line}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The door as the Job calls it: the client, the candidate route, and the
+/// header that names a session.
+struct Door {
+    client: reqwest::Client,
+    base: Url,
+    token_file: PathBuf,
+    header: &'static str,
+    per: Per,
+}
+
+impl Door {
+    /// The address of `path` on the candidate route, which must stay under
+    /// it.
+    fn url(&self, path: &str) -> Result<Url, String> {
+        if !path.starts_with('/') {
+            return Err(format!("{path:?}: a path starts with /"));
+        }
+        tenir_record::agent::UrlPath::parse(path).map_err(|e| format!("{path:?}: {e}"))?;
+        let url = Url::parse(&format!("{}{path}", self.base))
+            .map_err(|e| format!("{path:?}: not a path: {e}"))?;
+        let under = format!("{}/", self.base.path().trim_end_matches('/'));
+        if url.scheme() != "https"
+            || url.host_str() != self.base.host_str()
+            || !url.path().starts_with(&under)
+        {
+            return Err(format!(
+                "the proof's requests stay under {under} on the door, and {path:?} does not"
+            ));
+        }
+        Ok(url)
+    }
+
+    /// The token, read again for each request: the kubelet renews it.
+    fn token(&self) -> Result<reqwest::header::HeaderValue, String> {
+        token_from(&self.token_file)
+    }
+
+    /// Asks `method` of `path` with `body` in the session `session`, again
+    /// while the session is not yet the agent's to answer, for at most
+    /// `within`, each request given `each`.
+    async fn ask(
+        &self,
+        session: &str,
+        method: Method,
+        path: &str,
+        body: Option<&str>,
+        within: Duration,
+        each: Duration,
+    ) -> Result<super::agent_trial::Asking, String> {
+        let url = self.url(path)?;
+        let token = self.token()?;
+        let method = match method {
+            Method::Get => reqwest::Method::GET,
+            Method::Post => reqwest::Method::POST,
+            Method::Put => reqwest::Method::PUT,
+            Method::Patch => reqwest::Method::PATCH,
+            Method::Delete => reqwest::Method::DELETE,
+        };
+        Ok(ask_until_each(within, each, |timeout| {
+            let mut request = self
+                .client
+                .request(method.clone(), url.clone())
+                .header(AUTHORIZATION, token.clone())
+                .header(self.header, session)
+                .timeout(timeout);
+            if let Some(body) = body {
+                request = request.body(body.to_owned());
+            }
+            async move {
+                match request.send().await {
+                    Ok(answer) => {
+                        let at = tokio::time::Instant::now();
+                        let status = answer.status().as_u16();
+                        let door = answer
+                            .headers()
+                            .get(REFUSAL_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|v| v.chars().take(40).collect::<String>());
+                        let own = answer.headers().get(AGENT_ANSWER_HEADER).is_some_and(|v| {
+                            !v.is_empty() && v.as_bytes().iter().all(u8::is_ascii_digit)
+                        });
+                        Asked::Answer {
+                            status,
+                            said: body_within(answer, BODY_BYTES_MAX).await,
+                            door,
+                            own,
+                            at,
+                        }
+                    }
+                    Err(e) if e.is_timeout() => Asked::TimedOut,
+                    Err(e) => Asked::Failed(format!("asking the door: {}", chain(&e.without_url()))),
+                }
+            }
+        })
+        .await)
+    }
+
+    /// Suspends `session`: the status of the answer and its words, or none
+    /// when no answer came.
+    async fn suspend(&self, session: &str) -> (Option<u16>, String) {
+        let (Ok(url), Ok(token)) = (self.url("/_tenir/suspend"), self.token()) else {
+            return (None, String::new());
+        };
+        match self
+            .client
+            .post(url)
+            .header(AUTHORIZATION, token)
+            .header(self.header, session)
+            .timeout(Duration::from_secs(agent_proof::SUSPEND_WITHIN_SECONDS))
+            .send()
+            .await
+        {
+            Ok(answer) => {
+                let status = answer.status().as_u16();
+                (Some(status), body_within(answer, 4096).await)
+            }
+            Err(e) => (None, chain(&e.without_url())),
+        }
+    }
+
+    /// Ends `session`, for an agent per session: a tenant a caller names is
+    /// not ended by `DELETE`, and the driver ends it once idle.
+    async fn end(&self, session: &str) {
+        if self.per != Per::Session {
+            return;
+        }
+        if let (Ok(url), Ok(token)) = (self.url("/_tenir/session"), self.token()) {
+            let _ = self
+                .client
+                .delete(url)
+                .header(AUTHORIZATION, token)
+                .header(self.header, session)
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await;
+        }
+    }
+}
+
+async fn proof(args: &AgentProof) -> Seen {
+    let started = tokio::time::Instant::now();
+    let mut seen = Seen::default();
+    let plan: Plan = match serde_json::from_str(&args.plan) {
+        Ok(plan) => plan,
+        Err(e) => {
+            seen.error = Some(format!("--plan: not a proof's plan: {e}"));
+            return seen;
+        }
+    };
+    let door = match door(args, &plan) {
+        Ok(door) => door,
+        Err(e) => {
+            seen.error = Some(e);
+            return seen;
+        }
+    };
+    let end_at = started + Duration::from_secs(plan.within_seconds);
+    let answer = Duration::from_secs(plan.answer_seconds);
+    // A request is asked for as long as a fresh session's start and one
+    // answer may take, and each request is given its answer's time.
+    let within = Duration::from_secs(agent_proof::START_WITHIN_SECONDS) + answer;
+    let each = (answer + Duration::from_secs(5)).max(Duration::from_secs(20));
+    for (index, scenario) in plan.scenarios.iter().enumerate() {
+        let mut got = ScenarioSeen {
+            name: scenario.name.clone(),
+            ..ScenarioSeen::default()
+        };
+        for run in 1..=scenario.runs {
+            if tokio::time::Instant::now() >= end_at {
+                got.runs.push('n');
+                got.why.push(RunWhy {
+                    run,
+                    step: 1,
+                    why: "not run: the proof's time ran out".into(),
+                });
+                continue;
+            }
+            let session = plan.session(index, run);
+            let (letter, why) = one_run(&door, &session, &scenario.steps, within, each).await;
+            door.end(&session).await;
+            got.runs.push(letter);
+            if let Some((step, why)) = why {
+                got.why.push(RunWhy { run, step, why });
+            }
+        }
+        seen.scenarios.push(got);
+    }
+    if let Some(resume) = &plan.resume {
+        seen.resume = Some(if tokio::time::Instant::now() >= end_at {
+            ResumeSeen {
+                why: Some("the proof's time ran out".into()),
+                ..ResumeSeen::default()
+            }
+        } else {
+            let session = plan.resume_session();
+            let seen = resume_check(&door, &session, &resume.ready, within, each).await;
+            door.end(&session).await;
+            seen
+        });
+    }
+    seen
+}
+
+fn door(args: &AgentProof, plan: &Plan) -> Result<Door, String> {
+    let client = client_from(&args.ca_file)?;
+    let base =
+        Url::parse(args.url.trim_end_matches('/')).map_err(|e| format!("--url: not a URL: {e}"))?;
+    if base.scheme() != "https" {
+        return Err("--url: not https; the proof sends its token over TLS alone".into());
+    }
+    if !base.username().is_empty() || base.password().is_some() || base.host_str().is_none() {
+        return Err("--url: a URL with credentials in it or no host".into());
+    }
+    // The token is read once here to say early when it is missing.
+    token_from(&args.token_file)?;
+    Ok(Door {
+        client,
+        base,
+        token_file: args.token_file.clone(),
+        header: plan.header(),
+        per: plan.per,
+    })
+}
+
+/// One run of a scenario in `session`: its letter, and for a run that did
+/// not pass, the step it stopped at and why.
+async fn one_run(
+    door: &Door,
+    session: &str,
+    steps: &[PlanStep],
+    within: Duration,
+    each: Duration,
+) -> (char, Option<(u32, String)>) {
+    for (i, step) in steps.iter().enumerate() {
+        let n = i as u32 + 1;
+        let verdict = match step {
+            PlanStep::Request {
+                method,
+                path,
+                body,
+                status,
+                pattern,
+            } => {
+                let request = agent_proof::request_words(*method, path);
+                match door
+                    .ask(session, *method, path, body.as_deref(), within, each)
+                    .await
+                {
+                    Ok(asked) => agent_proof::judge_step(
+                        &request,
+                        *status,
+                        pattern.as_deref(),
+                        &asked.answers,
+                        &asked.last_body,
+                    ),
+                    Err(e) => StepVerdict::Nothing(format!("{request}: {e}")),
+                }
+            }
+            PlanStep::Suspend => {
+                let (status, said) = door.suspend(session).await;
+                agent_proof::judge_suspend(status, &said)
+            }
+        };
+        match verdict {
+            StepVerdict::Pass => {}
+            StepVerdict::Fail(why) => return ('f', Some((n, why))),
+            StepVerdict::Nothing(why) => return ('n', Some((n, why))),
+        }
+    }
+    ('p', None)
+}
+
+/// The resume check in `session`: the ready path asked until the agent
+/// answers, a suspend, and the ready path again, timed from its sending to
+/// the agent's answer, through the router's resume.
+async fn resume_check(
+    door: &Door,
+    session: &str,
+    ready: &str,
+    within: Duration,
+    each: Duration,
+) -> ResumeSeen {
+    let not = |why: String| ResumeSeen {
+        why: Some(why),
+        ..ResumeSeen::default()
+    };
+    let first = match door
+        .ask(session, Method::Get, ready, None, within, each)
+        .await
+    {
+        Ok(asked) => asked,
+        Err(e) => return not(e),
+    };
+    match first.answers.last() {
+        Some(a) if a.class == Class::Agent && a.status == 200 => {}
+        Some(a) => {
+            return not(format!(
+                "the fresh session's first request did not get the agent's 200 on its ready path (last answer {})",
+                a.status
+            ));
+        }
+        None => return not("the fresh session's first request got no answer".into()),
+    }
+    let (status, said) = door.suspend(session).await;
+    if let StepVerdict::Nothing(why) = agent_proof::judge_suspend(status, &said) {
+        return not(why);
+    }
+    let again = match door
+        .ask(session, Method::Get, ready, None, within, each)
+        .await
+    {
+        Ok(asked) => asked,
+        Err(e) => return not(e),
+    };
+    match again.answers.last() {
+        Some(a) if a.class == Class::Agent => ResumeSeen {
+            ms: Some(a.after_ms),
+            status: Some(a.status),
+            why: None,
+        },
+        Some(a) => not(format!(
+            "the request after the suspend got no answer of the agent's own (last answer {}, the {:?} class)",
+            a.status, a.class
+        )),
+        None => not("the request after the suspend got no answer".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    /// The arguments the keeper's Job writes parse with the command's own
+    /// parser, and the plan reads back whole.
+    #[test]
+    fn the_job_s_arguments_parse() {
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(subcommand)]
+            command: Command,
+        }
+        #[derive(clap::Subcommand)]
+        enum Command {
+            AgentProof(super::AgentProof),
+        }
+        let plan = tenir_keeper::agent_proof::Plan {
+            per: tenir_record::agent::Per::Session,
+            nonce: "6762a1b0".into(),
+            answer_seconds: 60,
+            within_seconds: 3480,
+            scenarios: vec![tenir_keeper::agent_proof::PlanScenario {
+                name: "write-and-read".into(),
+                runs: 3,
+                required: 3,
+                steps: vec![
+                    tenir_keeper::agent_proof::PlanStep::Request {
+                        method: tenir_record::scenario::Method::Post,
+                        path: "/notes".into(),
+                        body: Some("{\"text\":\"hi --plan\"}".into()),
+                        status: 201,
+                        pattern: None,
+                    },
+                    tenir_keeper::agent_proof::PlanStep::Suspend,
+                ],
+            }],
+            resume: None,
+        };
+        let job = tenir_keeper::agent_proof::job_args(
+            "https://agents.tenir-door.svc/growth/notes/_candidate/v1a2b3c4d",
+            &plan,
+        );
+        let line = Line::try_parse_from(std::iter::once("tenir".to_owned()).chain(job)).unwrap();
+        let Command::AgentProof(args) = line.command;
+        let back: tenir_keeper::agent_proof::Plan = serde_json::from_str(&args.plan).unwrap();
+        assert_eq!(back, plan);
+    }
+
+    /// Every request stays under the candidate route, on the door's address.
+    #[test]
+    fn the_proof_asks_under_the_candidate_route_alone() {
+        let base = "https://agents.tenir-door.svc/growth/notes/_candidate/v1a2b3c4d";
+        let door = super::Door {
+            client: reqwest::Client::new(),
+            base: reqwest::Url::parse(base).unwrap(),
+            token_file: "/t".into(),
+            header: "tenir-session",
+            per: tenir_record::agent::Per::Session,
+        };
+        assert_eq!(door.url("/notes").unwrap().as_str(), format!("{base}/notes"));
+        assert_eq!(
+            door.url("/_tenir/suspend").unwrap().as_str(),
+            format!("{base}/_tenir/suspend")
+        );
+        for bad in [
+            "notes",
+            "@elsewhere.example/x",
+            "/../../../growth/helper/_candidate/v1/x",
+            "/%2e%2e/%2E%2E/growth/helper",
+            "/./healthz",
+            "/a%2f..%2fb",
+        ] {
+            assert!(door.url(bad).is_err(), "{bad}");
+        }
+    }
+}

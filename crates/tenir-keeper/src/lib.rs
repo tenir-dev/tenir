@@ -11,6 +11,7 @@
 pub mod accepted;
 pub mod addressed;
 pub mod adopt;
+pub mod agent_proof;
 pub mod agent_trial;
 pub mod asked;
 pub mod ax_sync;
@@ -36,6 +37,7 @@ pub mod materialise;
 pub mod matters;
 pub mod notify;
 pub mod plan;
+pub mod proving;
 pub mod repair;
 pub mod run;
 pub mod runs;
@@ -299,6 +301,15 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// How far ahead of the wall clock the trials before serving count:
     /// moved by tests alone ([`Self::move_serving_clock`]).
     serving_ahead: Mutex<std::time::Duration>,
+    /// What this keeper knows of the agents' proofs under way
+    /// ([`proving`]): a cache that a restart empties, which reads a proof's
+    /// Job back from the cluster.
+    proving: Mutex<proving::Proving>,
+    /// The first pause before an agent's proof that told nothing runs again
+    /// ([`proving::FIRST_PAUSE`]).
+    pub proof_first_pause: std::time::Duration,
+    /// The longest such pause ([`proving::PAUSE_CAP`]).
+    pub proof_pause_cap: std::time::Duration,
     pub checker: C,
     pub inputs: Inputs,
     /// Brings AX's objects to the record after each merge, when set.
@@ -456,6 +467,9 @@ impl<H, S> Keeper<H, S> {
             serving_told_after: serving_trial::TOLD_AFTER,
             serving_tried_again_after: serving_trial::TRIED_AGAIN_AFTER,
             serving_ahead: Mutex::new(std::time::Duration::ZERO),
+            proving: Mutex::new(proving::Proving::default()),
+            proof_first_pause: proving::FIRST_PAUSE,
+            proof_pause_cap: proving::PAUSE_CAP,
             checker: NoChecks,
             inputs: Inputs {
                 keeper_image: format!("ghcr.io/tenir-dev/tenir:{}", env!("CARGO_PKG_VERSION")),
@@ -597,6 +611,9 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             serving_told_after: self.serving_told_after,
             serving_tried_again_after: self.serving_tried_again_after,
             serving_ahead: self.serving_ahead,
+            proving: self.proving,
+            proof_first_pause: self.proof_first_pause,
+            proof_pause_cap: self.proof_pause_cap,
             checker,
             inputs,
             ax: self.ax,
@@ -3145,6 +3162,9 @@ where
                 {
                     return Ok(status);
                 }
+                // A placed agent's proof that runs or waits keeps the
+                // keeper from idling, and lets the steps after this one go on.
+                let mut agent_going: Option<Status> = None;
                 let placing = match &self.trials {
                     Some(trials) => {
                         let plan =
@@ -3181,6 +3201,23 @@ where
                         // more than that the door serves it.
                         said.extend(std::mem::take(&mut serving_found.said));
                         let serving = serving.or(serving_found.waits.take());
+                        // A placed agent is proven once the door serves it,
+                        // when no placement went out in this tick.
+                        let mut proof_change = None;
+                        if placing
+                            .as_ref()
+                            .is_none_or(|s| matches!(s, Status::Materialising { .. }))
+                        {
+                            proof_change = self
+                                .agent_proofs(
+                                    &record,
+                                    &platform,
+                                    trials.as_ref(),
+                                    &mut said,
+                                    &mut agent_going,
+                                )
+                                .await?;
+                        }
                         if let Ok(mut agents) = self.agents_said.lock() {
                             if let Ok(mut views) = self.views.lock()
                                 && let Some(views) = views.as_mut()
@@ -3190,7 +3227,9 @@ where
                             }
                             *agents = said;
                         }
-                        placing.or(serving)
+                        // A placement that waits for the door is no change:
+                        // the proof's change goes before it.
+                        proof_change.or(placing).or(serving)
                     }
                     None => None,
                 };
@@ -3262,7 +3301,9 @@ where
                 if let Some(status) = self.expire(&record, &platform).await? {
                     return Ok(status);
                 }
-                Ok(placing.unwrap_or(Status::Idle { revision: head.0 }))
+                Ok(placing
+                    .or(agent_going)
+                    .unwrap_or(Status::Idle { revision: head.0 }))
             }
             Some(planned) => {
                 let copies =

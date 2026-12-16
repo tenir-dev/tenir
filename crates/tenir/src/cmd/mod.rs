@@ -3,6 +3,7 @@
 
 pub mod accept;
 pub mod agent;
+pub mod agent_proof;
 pub mod agent_trial;
 pub mod apply;
 pub mod console;

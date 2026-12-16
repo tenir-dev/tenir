@@ -2887,7 +2887,10 @@ async fn a_change_that_is_no_new_version_is_placed_again() {
         );
         assert_eq!(
             helper_says(&merged),
-            "accepted; placed on lab; no check of it has passed yet",
+            format!(
+                "accepted; placed on lab; {} 4be1a3c5d7e9",
+                tenir_keeper::agent_proof::NOT_RUN_YET
+            ),
             "{what}"
         );
     }
@@ -3480,7 +3483,10 @@ async fn an_agent_placed_again_waits_for_the_door_again_and_then_says_placed() {
         );
         assert_eq!(
             because(&keeper, "growth/release-helper"),
-            format!("accepted; placed on lab; no check of it has passed yet: {why}"),
+            format!(
+                "accepted; placed on lab; {} 4be1a3c5d7e9: {why}",
+                tenir_keeper::agent_proof::NOT_RUN_YET
+            ),
             "{what}"
         );
         assert_eq!(
@@ -3498,7 +3504,10 @@ async fn an_agent_placed_again_waits_for_the_door_again_and_then_says_placed() {
         assert!(seen_served(said, &after), "{what}: {said}");
         assert_eq!(
             because(&keeper, "growth/release-helper"),
-            format!("accepted; placed on lab; no check of it has passed yet: {said}"),
+            format!(
+                "accepted; placed on lab; {} 4be1a3c5d7e9: {said}",
+                tenir_keeper::agent_proof::NOT_RUN_YET
+            ),
             "{what}"
         );
     }
@@ -3531,6 +3540,16 @@ struct Tries {
     ended: std::sync::Mutex<Vec<u64>>,
     /// Whether a started Job's pod is held back, its container not started.
     pending: std::sync::atomic::AtomicBool,
+    /// The proof Jobs the keeper started and that are on the cluster, each
+    /// with its proof's key.
+    proofs: std::sync::Mutex<Vec<(k8s_openapi::api::batch::v1::Job, String)>>,
+    /// What a proof's Job saw, once the test lets it end.
+    proof_seen: std::sync::Mutex<Option<tenir_keeper::agent_proof::Seen>>,
+    /// How many proof Jobs the keeper started in all.
+    proof_starts: std::sync::atomic::AtomicUsize,
+    /// Whether these trials run agents' proofs: off, as a keeper's trials
+    /// that run none, unless a test turns it on.
+    proving: std::sync::atomic::AtomicBool,
 }
 
 impl Trials for Tries {
@@ -3642,6 +3661,47 @@ impl Trials for Tries {
         _declaration: &'a Declaration,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         self.started.lock().unwrap().clear();
+        Box::pin(async {})
+    }
+
+    fn agent_proof<'a>(
+        &'a self,
+        _workload: &'a WorkloadRef,
+        proof: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<tenir_keeper::trial::ProofRun>> + Send + 'a>> {
+        use tenir_keeper::trial::ProofRun;
+        Box::pin(async move {
+            if !self.proving.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
+            let started = self.proofs.lock().unwrap().iter().any(|(_, k)| k == proof);
+            Some(match (started, self.proof_seen.lock().unwrap().clone()) {
+                (false, _) => ProofRun::NotStarted,
+                (true, None) => ProofRun::Running,
+                (true, Some(seen)) => ProofRun::Ended(Ok(seen)),
+            })
+        })
+    }
+
+    fn start_agent_proof<'a>(
+        &'a self,
+        job: &'a k8s_openapi::api::batch::v1::Job,
+        proof: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        self.proofs
+            .lock()
+            .unwrap()
+            .push((job.clone(), proof.to_owned()));
+        self.proof_starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn clean_agent_proof<'a>(
+        &'a self,
+        _workload: &'a WorkloadRef,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        self.proofs.lock().unwrap().clear();
         Box::pin(async {})
     }
 }
@@ -6250,4 +6310,406 @@ async fn no_tick_reads_as_idle_between_an_entry_placed_again_over_a_refused_one_
                 || why.contains("it is tried before it serves"))),
         "a status said the agent was being tried before its trial started: {seen:#?}"
     );
+}
+
+/// The scenario growth/notes is proven with in these tests: one request,
+/// five runs of which four must pass (its workload's `pass: 4 of 5`).
+const NOTES_SCENARIO: &str = "kind: Scenario\nversion: v1alpha1\ngoal: Keep a note\nrequest: { method: POST, path: /notes, body: '{\"text\":\"hi\"}' }\ncheck: { answer: { status: 201, body: '\"id\"' } }\n";
+
+/// `record` with growth/notes' scenario, and release-helper's taken away,
+/// so that notes' proof is the only one.
+fn with_notes_scenario(record: &Snapshot) -> Snapshot {
+    with(
+        record,
+        &Files::from([
+            (
+                "workloads/growth/notes/scenarios/keep-a-note/scenario.yaml".to_owned(),
+                Some(NOTES_SCENARIO.as_bytes().to_vec()),
+            ),
+            (
+                "workloads/growth/release-helper/scenarios/remember/scenario.yaml".to_owned(),
+                None,
+            ),
+        ]),
+    )
+}
+
+/// Trials that run agents' proofs.
+fn proving_tries() -> Arc<Tries> {
+    let tries = Tries::default();
+    tries
+        .proving
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    Arc::new(tries)
+}
+
+/// What a proof's Job saw: the scenario's runs, one letter each, and the
+/// resume check's time, or why it measured none.
+fn proved(runs: &str, resume: Result<u64, &str>) -> tenir_keeper::agent_proof::Seen {
+    use tenir_keeper::agent_proof::{ResumeSeen, RunWhy, ScenarioSeen, Seen};
+    Seen {
+        scenarios: vec![ScenarioSeen {
+            name: "keep-a-note".into(),
+            runs: runs.into(),
+            why: runs
+                .chars()
+                .enumerate()
+                .filter(|(_, c)| *c != 'p')
+                .map(|(i, c)| RunWhy {
+                    run: i as u32 + 1,
+                    step: 1,
+                    why: if c == 'f' {
+                        "POST /notes answered 500, and the scenario wants 201: boom".into()
+                    } else {
+                        tenir_keeper::agent_proof::NO_SUSPEND.into()
+                    },
+                })
+                .collect(),
+        }],
+        resume: Some(match resume {
+            Ok(ms) => ResumeSeen {
+                ms: Some(ms),
+                status: Some(200),
+                why: None,
+            },
+            Err(why) => ResumeSeen {
+                why: Some(why.into()),
+                ..ResumeSeen::default()
+            },
+        }),
+        ..Seen::default()
+    }
+}
+
+/// What the keeper's last views say of growth/notes: its state and why.
+fn notes_view(keeper: &DoorKeeper) -> (tenir_keeper::state::WorkloadState, String) {
+    let view = keeper
+        .last_views()
+        .expect("the tick's views")
+        .workloads
+        .into_iter()
+        .find(|v| v.workload == "growth/notes")
+        .expect("notes has a view");
+    (view.state, view.because)
+}
+
+fn proof_starts(tries: &Tries) -> usize {
+    tries.proof_starts.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// growth/notes' proof entries on main now.
+fn notes_proofs(keeper: &DoorKeeper) -> Vec<ChangelogEntry> {
+    main_now(keeper)
+        .changelog
+        .iter()
+        .filter(|((_, id), _)| id.as_str().starts_with("prove-growth-notes-"))
+        .map(|(_, e)| e.clone())
+        .collect()
+}
+
+/// notes, with its scenario, placed with the mark, tried, and let in: the
+/// keeper, and the statuses from its trial's pass on.
+async fn notes_let_in(
+    keeper: &DoorKeeper,
+    door: &Door,
+    tries: &Tries,
+) -> Vec<Status> {
+    notes_tried(keeper, door, tries).await;
+    assert_eq!(proof_starts(tries), 0, "no proof while it is tried");
+    *tries.seen.lock().unwrap() = Some(started_in(1_300));
+    tick_until(keeper, door, 20, |k| {
+        notes_entry(k).is_some_and(|e| !e.trying)
+    })
+    .await
+}
+
+/// After its callers are let in, an agent's scenarios prove it: one Job, as
+/// the team's scenario account, through the candidate route of the version
+/// that serves, with the scenario's five runs and the resume check in its
+/// plan. No tick reads as idle while it runs. Its pass is a changelog entry
+/// that Tenir opens and merges alone, which the gate passes, and the agent
+/// is kept. A later tick runs no proof again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_s_scenarios_prove_it_after_its_callers_are_let_in_and_it_is_kept() {
+    let record = with_notes_scenario(&notes_to_place());
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = proving_tries();
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    notes_let_in(&keeper, &door, &tries).await;
+    let statuses = tick_until(&keeper, &door, 10, |_| proof_starts(&tries) == 1).await;
+    assert!(
+        !statuses.iter().any(|s| matches!(s, Status::Idle { .. })),
+        "{statuses:#?}"
+    );
+    let entry = notes_entry(&keeper).unwrap();
+    let version = tenir_packs::render::version_name(&entry.image).unwrap();
+    let (job, _) = tries.proofs.lock().unwrap()[0].clone();
+    let pod = job.spec.clone().unwrap().template.spec.unwrap();
+    assert_eq!(pod.service_account_name.as_deref(), Some("tenir-scenario"));
+    let args = pod.containers[0].args.clone().unwrap();
+    assert!(
+        args[2].ends_with(&format!("/growth/notes/_candidate/{version}")),
+        "{args:?}"
+    );
+    let plan: tenir_keeper::agent_proof::Plan = serde_json::from_str(&args[4]).unwrap();
+    assert_eq!(plan.scenarios.len(), 1);
+    assert_eq!((plan.scenarios[0].runs, plan.scenarios[0].required), (5, 4));
+    assert_eq!(plan.resume.as_ref().unwrap().within_ms, 5_000);
+    assert_eq!(plan.sessions(), 6);
+    // While it runs: proving, never idle, and said.
+    for status in ticks_for(&keeper, &door, 3).await {
+        assert!(matches!(status, Status::Proving { .. }), "{status:?}");
+    }
+    assert!(
+        said_of_notes(&keeper).contains(tenir_keeper::proving::PROVING),
+        "{}",
+        said_of_notes(&keeper)
+    );
+    assert_eq!(notes_view(&keeper).0, tenir_keeper::state::WorkloadState::Unmet);
+    // Four of five pass, and its resume is within its time: kept.
+    *tries.proof_seen.lock().unwrap() = Some(proved("ppppf", Ok(1_900)));
+    let title = "growth/notes passes its scenarios on lab";
+    let open = |k: &DoorKeeper| {
+        futures_lite_block(k.host.all_open_changes())
+            .into_iter()
+            .find(|c| c.title == title)
+    };
+    let statuses = tick_until(&keeper, &door, 10, |k| open(k).is_some()).await;
+    assert_eq!(opened_titles(&statuses), [title]);
+    // The gate, as `tenir verify` runs it on Tenir's change.
+    let change = open(&keeper).unwrap();
+    let report = tenir_packs::gate::judge(
+        keeper.host.repository(),
+        &change.base.0,
+        &change.head.0,
+        tenir_packs::gate::Asked {
+            actor: "tenir[bot]",
+            pushers: Some(&["tenir[bot]".to_owned()]),
+            approvals: &[],
+            now: Timestamp::parse("2026-12-15T09:00:00Z").unwrap(),
+        },
+        &packs(),
+        &|_, _| Vec::new(),
+    )
+    .unwrap();
+    assert!(report.passed, "{}", report.to_text());
+    tick_until(&keeper, &door, 10, |k| !notes_proofs(k).is_empty()).await;
+    let proofs = notes_proofs(&keeper);
+    assert_eq!(proofs.len(), 1);
+    assert_eq!(proofs[0].outcome, Some(Outcome::Done));
+    assert_eq!(proofs[0].steps.len(), 2, "the scenario and the resume check");
+    assert_eq!(proofs[0].steps[0].checks.len(), 5);
+    let statuses = ticks_for(&keeper, &door, 3).await;
+    assert!(
+        matches!(statuses.last(), Some(Status::Idle { .. })),
+        "{statuses:#?}"
+    );
+    let (state, because) = notes_view(&keeper);
+    assert_eq!(state, tenir_keeper::state::WorkloadState::Kept, "{because}");
+    assert!(
+        because.contains(tenir_keeper::agent_proof::PASSED)
+            && because.contains("keep-a-note: 4 of 5 runs passed, 4 needed")
+            && because.contains("resume: its ready path answered 1.9 s after a suspend, within its resumeWithin of 5.0 s"),
+        "{because}"
+    );
+    assert_eq!(proof_starts(&tries), 1, "no proof again");
+    assert!(tries.proofs.lock().unwrap().is_empty(), "its Job is gone");
+}
+
+/// A run that fails below the required share leaves the agent unmet: the
+/// entry says which run and why, Tenir merges it alone, the team is told,
+/// and no decision is opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_run_below_the_required_share_leaves_the_agent_unmet_and_tells_the_team() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let charter = with_charter(&notes_to_place(), |c| {
+        format!("{c}notify:\n  teams:\n    growth: tenir-notify-growth\n")
+    });
+    let record = with_notes_scenario(&charter);
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = proving_tries();
+    let keeper = trial_keeper(&dir, &record, &door, &tries).with_notifier(Arc::new(
+        tenir_keeper::notify::Notifier {
+            webhooks: Box::new(Hook(server.uri())),
+            http: reqwest::Client::new(),
+            record_url: "https://github.com/acme/record".into(),
+        },
+    ));
+    notes_let_in(&keeper, &door, &tries).await;
+    tick_until(&keeper, &door, 10, |_| proof_starts(&tries) == 1).await;
+    let before = posts(&server).await;
+    *tries.proof_seen.lock().unwrap() = Some(proved("pppff", Ok(1_900)));
+    let statuses = tick_until(&keeper, &door, 10, |k| !notes_proofs(k).is_empty()).await;
+    assert_eq!(
+        opened_titles(&statuses),
+        ["growth/notes fails its scenarios on lab"]
+    );
+    let proof = &notes_proofs(&keeper)[0];
+    assert_eq!(proof.outcome, Some(Outcome::Failed));
+    ticks_for(&keeper, &door, 2).await;
+    let (state, because) = notes_view(&keeper);
+    assert_eq!(state, tenir_keeper::state::WorkloadState::Unmet, "{because}");
+    assert!(
+        because.contains(tenir_keeper::agent_proof::FAILED)
+            && because.contains("keep-a-note: 3 of 5 runs passed, 4 needed")
+            && because.contains("POST /notes answered 500, and the scenario wants 201"),
+        "{because}"
+    );
+    let told: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .skip(before)
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("growth/notes is unmet: its scenarios failed at"),
+        "{told:?}"
+    );
+    assert!(main_now(&keeper).decisions.is_empty(), "no decision is opened");
+    assert_eq!(proof_starts(&tries), 1);
+}
+
+/// A run whose suspend got 501, a door that does not suspend a session
+/// yet, tells nothing: a proof whose runs could still make up the share
+/// either way writes no entry, says why, keeps the keeper from idling, and
+/// runs again after its pause. A resume check that measured nothing does
+/// not make the agent unmet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_whose_suspend_got_501_tells_nothing_and_the_proof_runs_again_after_its_pause() {
+    let record = with_notes_scenario(&notes_to_place());
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = proving_tries();
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    notes_let_in(&keeper, &door, &tries).await;
+    tick_until(&keeper, &door, 10, |_| proof_starts(&tries) == 1).await;
+    *tries.proof_seen.lock().unwrap() = Some(proved("pppnn", Err(tenir_keeper::agent_proof::NO_SUSPEND)));
+    let statuses = tick_until(&keeper, &door, 10, |k| {
+        said_of_notes(k).contains(tenir_keeper::proving::TOLD_NOTHING)
+    })
+    .await;
+    assert!(notes_proofs(&keeper).is_empty());
+    let said = said_of_notes(&keeper);
+    assert!(
+        said.contains("keep-a-note: 3 of 5 runs passed and 2 told nothing, 4 needed")
+            && said.contains("does not suspend a session yet")
+            && said.contains("the next runs at"),
+        "{said}"
+    );
+    for status in statuses.iter().chain(&ticks_for(&keeper, &door, 3).await) {
+        assert!(!matches!(status, Status::Idle { .. }), "{status:?}");
+    }
+    assert_eq!(proof_starts(&tries), 1, "not again before its pause");
+    // After its pause, it runs again, with sessions of new names; this
+    // time it passes, with its resume not measured.
+    *tries.proof_seen.lock().unwrap() = None;
+    keeper.move_serving_clock(std::time::Duration::from_secs(3 * 60));
+    tick_until(&keeper, &door, 10, |_| proof_starts(&tries) == 2).await;
+    *tries.proof_seen.lock().unwrap() = Some(proved("ppppp", Err(tenir_keeper::agent_proof::NO_SUSPEND)));
+    tick_until(&keeper, &door, 10, |k| !notes_proofs(k).is_empty()).await;
+    ticks_for(&keeper, &door, 2).await;
+    let (state, because) = notes_view(&keeper);
+    assert_eq!(state, tenir_keeper::state::WorkloadState::Kept, "{because}");
+    assert!(because.contains("resume: not measured, since"), "{because}");
+}
+
+/// A keeper that restarts while a proof's Job runs starts no second one: it
+/// finds the Job by its proof and reads its result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keeper_that_restarts_during_a_proof_reads_its_job_back() {
+    let record = with_notes_scenario(&notes_to_place());
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = proving_tries();
+    {
+        let keeper = trial_keeper(&dir, &record, &door, &tries);
+        notes_let_in(&keeper, &door, &tries).await;
+        tick_until(&keeper, &door, 10, |_| proof_starts(&tries) == 1).await;
+    }
+    let keeper = reopened(&dir, &door, &tries);
+    let statuses = ticks_for(&keeper, &door, 4).await;
+    assert!(
+        statuses.iter().any(|s| matches!(s, Status::Proving { .. })),
+        "{statuses:#?}"
+    );
+    assert_eq!(proof_starts(&tries), 1, "the restarted keeper starts no second Job");
+    *tries.proof_seen.lock().unwrap() = Some(proved("ppppp", Ok(800)));
+    tick_until(&keeper, &door, 10, |k| !notes_proofs(k).is_empty()).await;
+    assert_eq!(notes_proofs(&keeper)[0].outcome, Some(Outcome::Done));
+    assert_eq!(proof_starts(&tries), 1);
+}
+
+/// An agent without scenarios runs no proof: let in, it stays a draft, and
+/// the keeper goes idle.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_without_scenarios_runs_no_proof_and_stays_a_draft() {
+    let record = with(
+        &notes_to_place(),
+        &Files::from([(
+            "workloads/growth/release-helper/scenarios/remember/scenario.yaml".to_owned(),
+            None,
+        )]),
+    );
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = proving_tries();
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    notes_let_in(&keeper, &door, &tries).await;
+    let statuses = ticks_for(&keeper, &door, 3).await;
+    assert!(
+        matches!(statuses.last(), Some(Status::Idle { .. })),
+        "{statuses:#?}"
+    );
+    assert_eq!(proof_starts(&tries), 0);
+    let (state, because) = notes_view(&keeper);
+    assert_eq!(state, tenir_keeper::state::WorkloadState::Draft, "{because}");
+}
+
+/// An agent placed again, here with the same image and a new size, is
+/// proven again: a proof counts for the placement it was made after.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_placed_again_is_proven_again() {
+    let record = with_notes_scenario(&notes_to_place());
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = proving_tries();
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    notes_let_in(&keeper, &door, &tries).await;
+    tick_until(&keeper, &door, 10, |_| proof_starts(&tries) == 1).await;
+    *tries.proof_seen.lock().unwrap() = Some(proved("ppppp", Ok(800)));
+    tick_until(&keeper, &door, 10, |k| !notes_proofs(k).is_empty()).await;
+    *tries.proof_seen.lock().unwrap() = None;
+    let placed_before = notes_entry(&keeper).unwrap().placed_at;
+    let path = "workloads/growth/notes/workload.yaml";
+    let text = String::from_utf8(main_now(&keeper).files[path].clone()).unwrap();
+    let changed = text.replace("suspendAfter: 10m", "suspendAfter: 9m");
+    assert_ne!(changed, text);
+    owner_changes(
+        &keeper.host,
+        Files::from([(path.to_owned(), Some(changed.into_bytes()))]),
+    )
+    .await;
+    tick_until(&keeper, &door, 20, |k| {
+        notes_entry(k).is_some_and(|e| e.placed_at != placed_before)
+    })
+    .await;
+    // Placed again a second later at least, so that its placement's time
+    // differs from the first proof's.
+    tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 2).await;
+    let (state, because) = notes_view(&keeper);
+    assert_eq!(state, tenir_keeper::state::WorkloadState::Unmet, "{because}");
+    assert!(because.contains(tenir_keeper::agent_proof::NOT_RUN_YET), "{because}");
+    *tries.proof_seen.lock().unwrap() = Some(proved("ppppp", Ok(800)));
+    tick_until(&keeper, &door, 10, |k| notes_proofs(k).len() == 2).await;
 }

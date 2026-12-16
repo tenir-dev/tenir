@@ -228,6 +228,36 @@ const TRIAL_LABELS: [&str; 8] = [
 /// longer one. The keeper's Job asks for this.
 pub const TRIAL_DEADLINE_SECONDS: u64 = 180;
 
+/// The label of the Job that proves a placed agent with its scenarios, as
+/// the team's scenario account, which the keeper may delete.
+pub const PROOF_JOB_LABEL: (&str, &str) = ("tenir.dev/job", "agent-proof");
+
+/// The label that names the agent a proof's Job proves: the keeper's own.
+pub const PROOF_AGENT_LABEL: &str = "tenir.dev/agent";
+
+/// The labels a proof's Job and its pod may carry: the four the keeper
+/// sets, and those Kubernetes adds to a Job's pod template.
+const PROOF_LABELS: [&str; 8] = [
+    "app.kubernetes.io/managed-by",
+    PROOF_AGENT_LABEL,
+    PROOF_JOB_LABEL.0,
+    "tenir.dev/team",
+    "batch.kubernetes.io/controller-uid",
+    "batch.kubernetes.io/job-name",
+    "controller-uid",
+    "job-name",
+];
+
+/// How long a proof's Job may run in all, at most: an hour. Each run of a
+/// scenario is a fresh session, whose start alone may take the wakeup
+/// probe's 30 seconds, and a scenario may ask for up to 100 runs. The Job
+/// stops starting runs before its time is up, and prints what it saw.
+pub const PROOF_DEADLINE_SECONDS: u64 = 3600;
+
+/// The most characters of the plan a proof's Job is given as its last
+/// argument: the scenarios' requests, bodies included, and their checks.
+pub const PROOF_PLAN_CHARS_MAX: usize = 32 << 10;
+
 /// The signer of the door's serving certificate, whose trust bundle the
 /// trial's pod mounts: the only bundle the guard lets it mount.
 pub const TRIAL_CA_SIGNER: &str = "servicedns.podcert.ate.dev/identity";
@@ -291,20 +321,20 @@ pub fn guard_words(rule: GuardRule, team: &Name) -> String {
             "a task's run in {namespace} and its pod carry no label of Agent Substrate's and none of the session driver's selector"
         ),
         GuardRule::Account => format!(
-            "the keeper's Job in {namespace} runs as {TRIAL_ACCOUNT}, or as {RUN_DRIVER_ACCOUNT} for a task's run"
+            "the keeper's Job in {namespace} runs as {TRIAL_ACCOUNT}, as {SCENARIO_ACCOUNT} for an agent's proof, or as {RUN_DRIVER_ACCOUNT} for a task's run"
         ),
         GuardRule::Token => "the trial's Job mounts no token of its account's".into(),
         GuardRule::Container => "the trial's Job runs Tenir's own image, one container, with no command, working directory, hook, probe or port of its own, no environment and no privilege, and a security context of its own that only drops what the pod's allows: no escalation, a read-only root, capabilities dropped".into(),
         GuardRule::Arguments => format!(
-            "the trial's Job runs tenir agent-trial against a candidate route of {team}'s on the door, with a ready path of no dot segment, query or encoded form, and nothing else"
+            "the trial's Job runs tenir agent-trial against a candidate route of {team}'s on the door, with a ready path of no dot segment, query or encoded form, and nothing else; a proof's Job runs tenir agent-proof against a candidate route of {team}'s on the door, with its plan of at most {PROOF_PLAN_CHARS_MAX} characters, and nothing else"
         ),
         GuardRule::Once => format!(
-            "the trial's Job runs once, within {TRIAL_DEADLINE_SECONDS} seconds, with no selector, manager, suspension or failure policy of its own"
+            "the trial's Job runs once, within {TRIAL_DEADLINE_SECONDS} seconds, and a proof's within {PROOF_DEADLINE_SECONDS}, with no selector, manager, suspension or failure policy of its own"
         ),
         GuardRule::Pod => "the trial's Job has no other container, no access to its node, and no node, node selector, affinity, toleration, priority or runtime class, host alias, DNS or user namespace of its own, and runs as the keeper sets it, as user 10001 with the runtime's default seccomp profile".into(),
         GuardRule::Volumes => "the trial's Job mounts nothing but a short-lived token for the door and the trust bundle of the door's signer".into(),
         GuardRule::Labels => "the trial's Job and its pod carry the labels the keeper sets and no other, and its pod no annotation".into(),
-        GuardRule::Delete => "the keeper deletes a trial's Job alone".into(),
+        GuardRule::Delete => "the keeper deletes a trial's or a proof's Job alone".into(),
     }
 }
 
@@ -324,8 +354,16 @@ pub fn guard_words(rule: GuardRule, team: &Name) -> String {
 ///   no command, hook or probe of its own; no environment, privilege,
 ///   Secret, node, toleration, priority or runtime class of its own; once,
 ///   within [`TRIAL_DEADLINE_SECONDS`]; and only the labels the keeper sets.
+/// - **An agent's proof**, a Job labelled [`PROOF_JOB_LABEL`], is held to
+///   the same rules with three differences: it runs as the team's scenario
+///   account, which the session driver admits on the candidate route of the
+///   team's agents alone and on no serving route; it runs `tenir
+///   agent-proof` against a candidate route of the team's, with its plan, at
+///   most [`PROOF_PLAN_CHARS_MAX`] characters, as its one other argument;
+///   and it may run for [`PROOF_DEADLINE_SECONDS`]. Its labels name the
+///   agent it proves in place of a declaration.
 ///
-/// The keeper deletes a trial's Job alone. A pod of Agent Substrate's access
+/// The keeper deletes a trial's or a proof's Job alone. A pod of Agent Substrate's access
 /// label gets the session driver's identity, editor of the team's
 /// atespace, and one of the driver's selector labels joins its Service, so
 /// a Job of any other shape would make the keeper's right a way into the
@@ -344,17 +382,30 @@ pub fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
     let run = format!(
         "(has({spec}.serviceAccountName) && {spec}.serviceAccountName == '{RUN_DRIVER_ACCOUNT}' && (!has({spec}.serviceAccount) || {spec}.serviceAccount == '{RUN_DRIVER_ACCOUNT}'))"
     );
+    // A proof's Job is told apart by its own label; any other Job of the
+    // keeper's that is not a task's run is held to the trial's rules.
+    let proof = format!(
+        "(has(object.metadata.labels) && '{0}' in object.metadata.labels && object.metadata.labels['{0}'] == '{1}')",
+        PROOF_JOB_LABEL.0, PROOF_JOB_LABEL.1
+    );
     let trial = |rule: String| format!("request.operation == 'DELETE' || {run} || ({rule})");
+    // The rule of a trial's Job and the rule of a proof's, by its label.
+    let either = |trial_rule: String, proof_rule: String| {
+        format!("request.operation == 'DELETE' || {run} || ({proof} ? ({proof_rule}) : ({trial_rule}))")
+    };
     let of_run = |rule: String| format!("request.operation == 'DELETE' || !{run} || ({rule})");
-    let allowed = TRIAL_LABELS
-        .iter()
-        .map(|k| format!("'{k}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let listed = |keys: &[&str]| keys.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(", ");
+    let (trial_keys, proof_keys) = (listed(&TRIAL_LABELS), listed(&PROOF_LABELS));
     let labels_only = |at: &str| {
         format!(
-            "has({at}.labels) && {at}.labels.all(k, k in [{allowed}]) && {at}.labels['app.kubernetes.io/managed-by'] == 'tenir' && {at}.labels['{}'] == '{}' && {at}.labels['tenir.dev/team'] == '{team}' && {at}.labels['{TRIAL_DECLARATION_LABEL}'].matches('^[0-9]+$')",
+            "has({at}.labels) && {at}.labels.all(k, k in [{trial_keys}]) && {at}.labels['app.kubernetes.io/managed-by'] == 'tenir' && {at}.labels['{}'] == '{}' && {at}.labels['tenir.dev/team'] == '{team}' && {at}.labels['{TRIAL_DECLARATION_LABEL}'].matches('^[0-9]+$')",
             TRIAL_JOB_LABEL.0, TRIAL_JOB_LABEL.1
+        )
+    };
+    let proof_labels_only = |at: &str| {
+        format!(
+            "has({at}.labels) && {at}.labels.all(k, k in [{proof_keys}]) && {at}.labels['app.kubernetes.io/managed-by'] == 'tenir' && {at}.labels['{}'] == '{}' && {at}.labels['tenir.dev/team'] == '{team}' && {at}.labels['{PROOF_AGENT_LABEL}'].matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')",
+            PROOF_JOB_LABEL.0, PROOF_JOB_LABEL.1
         )
     };
     let not_driver = |at: &str| {
@@ -364,6 +415,17 @@ pub fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
     };
     let url = trial_url_pattern(team);
     let arg = |i: usize| format!("{spec}.containers[0].args[{i}]");
+    let account = |name: &str| {
+        format!(
+            "{spec}.serviceAccountName == '{name}' && (!has({spec}.serviceAccount) || {spec}.serviceAccount == '{name}')"
+        )
+    };
+    let once = |deadline: u64| {
+        format!(
+            "{spec}.restartPolicy == 'Never' && has(object.spec.backoffLimit) && object.spec.backoffLimit == 0 && has(object.spec.activeDeadlineSeconds) && object.spec.activeDeadlineSeconds <= {deadline} && (!has(object.spec.parallelism) || object.spec.parallelism == 1) && (!has(object.spec.completions) || object.spec.completions == 1) && (!has(object.spec.manualSelector) || object.spec.manualSelector == false) && !has(object.spec.managedBy) && (!has(object.spec.suspend) || object.spec.suspend == false) && !has(object.spec.podFailurePolicy)"
+        )
+    };
+    let no_annotations = format!("(!has({meta}.annotations) || size({meta}.annotations) == 0)");
     vec![
         (
             of_run(format!(
@@ -374,9 +436,7 @@ pub fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
             guard_words(GuardRule::Run, team),
         ),
         (
-            trial(format!(
-                "{spec}.serviceAccountName == '{TRIAL_ACCOUNT}' && (!has({spec}.serviceAccount) || {spec}.serviceAccount == '{TRIAL_ACCOUNT}')"
-            )),
+            either(account(TRIAL_ACCOUNT), account(SCENARIO_ACCOUNT)),
             guard_words(GuardRule::Account, team),
         ),
         (
@@ -392,23 +452,31 @@ pub fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
             guard_words(GuardRule::Container, team),
         ),
         (
-            trial(format!(
-                "has({spec}.containers[0].args) && size({spec}.containers[0].args) == 7 && {} == 'agent-trial' && {} == '--url' && {}.matches('{url}') && {} == '--ready' && {}.matches('{TRIAL_READY_PATTERN}') && !{}.matches('{TRIAL_DOT_SEGMENT}') && {} == '--within-seconds' && {}.matches('^[0-9]{{1,3}}$')",
-                arg(0),
-                arg(1),
-                arg(2),
-                arg(3),
-                arg(4),
-                arg(4),
-                arg(5),
-                arg(6)
-            )),
+            either(
+                format!(
+                    "has({spec}.containers[0].args) && size({spec}.containers[0].args) == 7 && {} == 'agent-trial' && {} == '--url' && {}.matches('{url}') && {} == '--ready' && {}.matches('{TRIAL_READY_PATTERN}') && !{}.matches('{TRIAL_DOT_SEGMENT}') && {} == '--within-seconds' && {}.matches('^[0-9]{{1,3}}$')",
+                    arg(0),
+                    arg(1),
+                    arg(2),
+                    arg(3),
+                    arg(4),
+                    arg(4),
+                    arg(5),
+                    arg(6)
+                ),
+                format!(
+                    "has({spec}.containers[0].args) && size({spec}.containers[0].args) == 5 && {} == 'agent-proof' && {} == '--url' && {}.matches('{url}') && {} == '--plan' && size({}) <= {PROOF_PLAN_CHARS_MAX}",
+                    arg(0),
+                    arg(1),
+                    arg(2),
+                    arg(3),
+                    arg(4)
+                ),
+            ),
             guard_words(GuardRule::Arguments, team),
         ),
         (
-            trial(format!(
-                "{spec}.restartPolicy == 'Never' && has(object.spec.backoffLimit) && object.spec.backoffLimit == 0 && has(object.spec.activeDeadlineSeconds) && object.spec.activeDeadlineSeconds <= {TRIAL_DEADLINE_SECONDS} && (!has(object.spec.parallelism) || object.spec.parallelism == 1) && (!has(object.spec.completions) || object.spec.completions == 1) && (!has(object.spec.manualSelector) || object.spec.manualSelector == false) && !has(object.spec.managedBy) && (!has(object.spec.suspend) || object.spec.suspend == false) && !has(object.spec.podFailurePolicy)"
-            )),
+            either(once(TRIAL_DEADLINE_SECONDS), once(PROOF_DEADLINE_SECONDS)),
             guard_words(GuardRule::Once, team),
         ),
         (
@@ -425,17 +493,24 @@ pub fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
             guard_words(GuardRule::Volumes, team),
         ),
         (
-            trial(format!(
-                "({}) && has({meta}) && ({}) && (!has({meta}.annotations) || size({meta}.annotations) == 0)",
-                labels_only("object.metadata"),
-                labels_only(meta)
-            )),
+            either(
+                format!(
+                    "({}) && has({meta}) && ({}) && {no_annotations}",
+                    labels_only("object.metadata"),
+                    labels_only(meta)
+                ),
+                format!(
+                    "({}) && has({meta}) && ({}) && {no_annotations}",
+                    proof_labels_only("object.metadata"),
+                    proof_labels_only(meta)
+                ),
+            ),
             guard_words(GuardRule::Labels, team),
         ),
         (
             format!(
-                "request.operation != 'DELETE' || (has(oldObject.metadata.labels) && '{0}' in oldObject.metadata.labels && oldObject.metadata.labels['{0}'] == '{1}')",
-                TRIAL_JOB_LABEL.0, TRIAL_JOB_LABEL.1
+                "request.operation != 'DELETE' || (has(oldObject.metadata.labels) && '{0}' in oldObject.metadata.labels && (oldObject.metadata.labels['{0}'] == '{1}' || oldObject.metadata.labels['{0}'] == '{2}'))",
+                TRIAL_JOB_LABEL.0, TRIAL_JOB_LABEL.1, PROOF_JOB_LABEL.1
             ),
             guard_words(GuardRule::Delete, team),
         ),
