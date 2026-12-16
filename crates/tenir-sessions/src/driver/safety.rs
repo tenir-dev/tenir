@@ -1478,8 +1478,10 @@ async fn every_failure_says_its_answer() {
 // ---- The suspend's reason chooses how ----
 
 /// The choice of a synchronous suspend, for each reason and each kind of agent:
-/// only an idle session of an agent that keeps no files is suspended
-/// asynchronously. Through the stand-in, as Substrate is asked.
+/// only a session suspended when idle or for room, of an agent that keeps no
+/// files, is suspended asynchronously; a candidate session as a serving one
+/// of the same agent, its scenario's own suspend synchronously. Through the
+/// stand-in, as Substrate is asked.
 #[tokio::test]
 async fn the_suspend_s_reason_chooses_how_for_each_kind_of_agent() {
     let r = rig().await;
@@ -1487,15 +1489,38 @@ async fn the_suspend_s_reason_chooses_how_for_each_kind_of_agent() {
     let bare = crate::testing::file("bare", &[("v1", &[])], "v1", 10);
     let reasons = [
         SuspendFor::Idle,
+        SuspendFor::Room,
         SuspendFor::Save,
         SuspendFor::Draining,
         SuspendFor::Scenario,
     ];
-    for (agent, keeps_files) in [(&keeps, true), (&bare, false)] {
-        let live = running(&r, agent, &format!("reasons-{keeps_files}")).await;
+    let scenario = crate::testing::scenario();
+    for (agent, keeps_files, candidate) in [
+        (&keeps, true, false),
+        (&bare, false, false),
+        (&keeps, true, true),
+        (&bare, false, true),
+    ] {
+        let name = format!("reasons-{keeps_files}-{candidate}");
+        let live = if candidate {
+            let version = agent.settings.new_sessions.as_str();
+            let actor = open(&r, agent, &session(&scenario, &name).on(version))
+                .await
+                .unwrap()
+                .actor
+                .name()
+                .to_owned();
+            assert!(actor.contains("--p"), "{actor}");
+            r.control.resume_actor(TEAM, &actor).await.unwrap();
+            actor
+        } else {
+            running(&r, agent, &name).await
+        };
         for why in reasons {
             let session = r.control.get_actor(TEAM, &live).await.unwrap();
-            let want = if keeps_files || why != SuspendFor::Idle {
+            // A candidate session as a serving one.
+            let asynchronous = !keeps_files && matches!(why, SuspendFor::Idle | SuspendFor::Room);
+            let want = if !asynchronous {
                 Durability::Synchronous
             } else {
                 Durability::Asynchronous
@@ -1513,7 +1538,10 @@ async fn the_suspend_s_reason_chooses_how_for_each_kind_of_agent() {
                 Durability::Synchronous => ate::DurabilityMode::Synchronous,
                 Durability::Asynchronous => ate::DurabilityMode::Asynchronous,
             };
-            assert_eq!(asked, mode, "{why:?}, keeps files: {keeps_files}");
+            assert_eq!(
+                asked, mode,
+                "{why:?}, keeps files: {keeps_files}, candidate: {candidate}"
+            );
             r.control.resume_actor(TEAM, &live).await.unwrap();
         }
     }
@@ -1615,6 +1643,40 @@ async fn a_dead_process_is_reverted_and_the_event_says_why() {
         said.contains(&other) && said.contains("Agent Substrate's crash message"),
         "{said}"
     );
+}
+
+/// A scenario's first suspend of a session in a window writes a `Saved`
+/// Event in the session's own series, at once, in the words [`saved_said`]
+/// gives, even while an earlier save of the agent holds the agent's shared
+/// series open: the scenario reads it. Fails when the scenario's save
+/// shares that series, whose next words wait for the window.
+#[tokio::test]
+async fn a_scenario_s_save_writes_its_own_saved_event_at_once() {
+    let mut r = rig().await;
+    let written = super::tests::add_events(&mut r.driver, Duration::from_secs(60));
+    let events = r.driver.events().unwrap().clone();
+    let agent = notes();
+    let idle = running(&r, &agent, "idle").await;
+    r.driver
+        .suspend(&agent, &idle, SuspendFor::Idle)
+        .await
+        .unwrap();
+    let version = agent.settings.new_sessions.as_str();
+    let candidate = open(&r, &agent, &session(&scenario(), "proof").on(version))
+        .await
+        .unwrap()
+        .actor
+        .name()
+        .to_owned();
+    r.control.resume_actor(TEAM, &candidate).await.unwrap();
+    r.driver
+        .suspend(&agent, &candidate, SuspendFor::Scenario)
+        .await
+        .unwrap();
+    events.settled().await;
+    assert_eq!(written.reasons(), ["Saved", "Saved"]);
+    let said = written.creates()[1].message.clone().unwrap();
+    assert_eq!(said, saved_said(&candidate, SuspendFor::Scenario));
 }
 
 /// The guard's rule on the driver's own cuts: a suspend of the session
