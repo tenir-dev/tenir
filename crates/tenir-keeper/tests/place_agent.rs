@@ -4,8 +4,10 @@
 //! The keeper places an accepted agent: one change for each agent, with its
 //! file and its team's session driver, and no image wrapped.
 //! It places an agent only on a platform that can serve it, an agent that
-//! cannot be rendered costs itself alone, and a placed agent stays as placed
-//! until versions and retiring are built. Nothing here
+//! cannot be rendered costs itself alone, a new version of a placed agent is
+//! placed beside the version that serves, tried, then given to new
+//! sessions, and a placed agent is not taken off until retiring is built.
+//! Nothing here
 //! runs on a cluster.
 //!
 //! The record of `fixtures/records/trees/agents-placed` is a platform the
@@ -839,6 +841,73 @@ fn the_worker_pool_keeps_the_placed_entry_s_larger_cpu_and_memory() {
         let planned = plan(&lowered, &lab(), &packs(), &inputs());
         assert!(planned.is_empty(), "{parameter} lowered: {planned:#?}");
     }
+}
+
+/// Sessions on an earlier version run at its size: after a switch to a
+/// resize down, the workers keep the room of the larger earlier version
+/// until it is dropped, and a next version's size counts as well. Fails
+/// when the pool counts the version that serves and the file alone.
+#[test]
+fn the_worker_pool_keeps_room_for_an_earlier_and_a_next_version() {
+    let helper = workload("growth/release-helper");
+    let asking = edited(&fixture(), |t| t.replace("memory: 1Gi", "memory: 6Gi"));
+    let placed = with(&asking, &build(&asking, &["growth/release-helper"]));
+    let lowered = edited(&placed, |t| t.replace("memory: 6Gi", "memory: 1Gi"));
+    let entry = |r: &Snapshot| {
+        r.platforms[&lab()]
+            .agents
+            .iter()
+            .find(|a| a.workload == helper)
+            .cloned()
+            .unwrap()
+    };
+    let with_entry = |r: &Snapshot, e: PlacedAgent| {
+        let mut r = r.clone();
+        for a in &mut r.platforms.get_mut(&lab()).unwrap().agents {
+            if a.workload == helper {
+                *a = e.clone();
+            }
+        }
+        r
+    };
+    let file = lowered.workloads[&helper].workload.clone();
+    let beside = entry(&lowered).beside(&helper, &file).unwrap();
+    let switched = beside.switched().unwrap().unwrap();
+    assert_eq!(switched.allocation.memory.as_str(), "1Gi");
+    let planned = plan(&with_entry(&lowered, switched.clone()), &lab(), &packs(), &inputs());
+    assert!(planned.is_empty(), "the earlier version keeps its room: {planned:#?}");
+    // Once it is dropped, the pool shrinks.
+    let dropped = switched.dropped(&switched.earlier[0].name).unwrap();
+    let planned = plan(&with_entry(&lowered, dropped), &lab(), &packs(), &inputs());
+    assert!(
+        planned
+            .settings
+            .iter()
+            .any(|s| s.component.pack.as_str() == "worker-pool"),
+        "the pool shrinks once no earlier version is left: {planned:#?}"
+    );
+    // A next version larger than the version that serves counts too.
+    let larger = edited(&placed, |t| t.replace("memory: 6Gi", "memory: 7Gi"));
+    let next_file = larger.workloads[&helper].workload.clone();
+    let with_next = entry(&placed).beside(&helper, &next_file).unwrap();
+    let mut serving_file = with_entry(&larger, with_next);
+    serving_file
+        .workloads
+        .get_mut(&helper)
+        .unwrap()
+        .workload
+        .allocation
+        .as_mut()
+        .unwrap()
+        .memory = tenir_record::values::Quantity::parse("6Gi").unwrap();
+    let planned = plan(&serving_file, &lab(), &packs(), &inputs());
+    assert!(
+        planned
+            .settings
+            .iter()
+            .any(|s| s.component.pack.as_str() == "worker-pool"),
+        "the next version's size grows the pool: {planned:#?}"
+    );
 }
 
 /// A trial runner that cannot wrap a task's image.
