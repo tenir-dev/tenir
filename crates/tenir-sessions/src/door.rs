@@ -90,7 +90,8 @@
 //! | A caller refused: both keys, neither, no `sub`, not a subject, not listed, the candidate route | 403 ([`Answer::Refuse`]) | the rule | `content-type` |
 //! | No `Tenir-Session`, a header the agent does not take, a bad name | 400 ([`Answer::BadRequest`]) | why | `content-type` |
 //! | `DELETE …/_tenir/session`: the session ended | 204 | | |
-//! | `DELETE …/_tenir/session`: no such session of the caller's; a tenant named in `Tenir-Tenant`; another method | 404, 403, 405 | a fixed sentence ([`Sentence`]) | `content-type` |
+//! | `DELETE …/_tenir/session`: no such session of the caller's; a tenant named in `Tenir-Tenant` on the serving route; another method | 404, 403, 405 | a fixed sentence ([`Sentence`]) | `content-type` |
+//! | `DELETE …/_candidate/<version>/_tenir/session` from the team's scenario account, with `Tenir-Session` or, for an agent that serves per tenant, `Tenir-Tenant`: its own candidate session or tenant ended | 204 | | |
 //! | `POST …/_candidate/<version>/_tenir/suspend` from the team's scenario account: the session suspended, its save in storage | 204 | | |
 //! | The same: no such session, or a version the agent's file does not hold, both 404 and told apart by their words; suspended already, or its end under way; another method | 404, 409, 405 | why ([`Sentence::OnlyPost`] for 405) | `content-type` |
 //! | The same: Agent Substrate reads the session crashed | 503 | why | `content-type` |
@@ -1127,9 +1128,10 @@ pub enum Sentence {
     /// `DELETE …/_tenir/session` for a session of the caller's that does
     /// not exist: 404.
     NoSession,
-    /// `DELETE …/_tenir/session` with a tenant named in `Tenir-Tenant`: a
-    /// tenant is shared by every caller trusted to name it, so none ends it:
-    /// 403.
+    /// `DELETE …/_tenir/session` with a tenant named in `Tenir-Tenant`, on
+    /// the serving route: a tenant is shared by every caller trusted to name
+    /// it, so none ends it: 403. On the candidate route the tenant is the
+    /// scenario account's own candidate actor, which it ends.
     SharedTenant,
     /// Another method than `DELETE` on `…/_tenir/session`: 405.
     OnlyDelete,

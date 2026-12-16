@@ -294,6 +294,11 @@ impl Run {
 /// seconds, does not count towards the two. Candidate sessions do not count towards
 /// `sessions.max` and have a cap of their own, as many, and each is deleted
 /// after 10 minutes without a request, whatever `expireAfter` says. The
+/// team's scenario account ends a candidate session it opened with `DELETE
+/// …/_candidate/<version>/_tenir/session`, naming it as it opened it: by its
+/// `Tenir-Session`, or by its `Tenir-Tenant` where the agent serves per
+/// tenant, which ends its own candidate actor and never the serving tenant
+/// of that name, which no caller ends. The
 /// team's scenario account, `tenir-scenario` in `tenir-runs-<team>`, and no
 /// other caller, suspends its own candidate session with `POST
 /// …/_candidate/<version>/_tenir/suspend` and its `Tenir-Session` (and

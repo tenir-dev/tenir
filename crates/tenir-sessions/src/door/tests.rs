@@ -3901,3 +3901,97 @@ async fn another_team_s_scenario_account_is_refused_on_this_team_s_candidate_rou
     assert_eq!(r.fake.count("CreateActor"), 1);
     assert_eq!(state(&r, &actor), ActorState::Running);
 }
+
+/// `notes`, serving per tenant, with tenants named by its listed callers.
+fn notes_per_tenant() -> DriverFile {
+    let mut f = crate::driver::tests::notes_file();
+    f.settings.per = tenir_record::agent::Per::Tenant;
+    f.settings.tenants_from = f.settings.callers.clone();
+    read(&f)
+}
+
+/// A question of `who` on `notes`' candidate route for `v2`, at `rest`,
+/// naming `tenant` in `Tenir-Tenant`.
+fn on_candidate_as(rest: &str, who: Claims<'_>, tenant: &str) -> CheckRequest {
+    question(
+        "growth/notes/_candidate",
+        &format!("/growth/notes/_candidate/v2/{rest}"),
+        who,
+        &[(TENANT_HEADER, tenant)],
+    )
+}
+
+/// A proof of an agent that serves per tenant runs as a tenant of its own
+/// on the candidate route and ends it with `DELETE …/_tenir/session` and
+/// `Tenir-Tenant`: the scenario account's own candidate actor goes, and the
+/// serving tenant of the same name, which a listed caller reaches, stays.
+#[tokio::test]
+async fn the_scenario_account_ends_its_candidate_tenant_and_nothing_else() {
+    let r = rig_with(notes_per_tenant()).await;
+    // A serving tenant "t1", named by a caller trusted to name it.
+    let serving = r
+        .ask(question(
+            "growth/notes",
+            "/growth/notes/x",
+            Claims::Pod(LISTED_POD),
+            &[(TENANT_HEADER, "t1")],
+        ))
+        .await;
+    let serving = target(&serving)
+        .unwrap()
+        .strip_prefix("growth/")
+        .unwrap()
+        .to_owned();
+    // The scenario account's candidate tenant "t1".
+    let answer = r
+        .ask(on_candidate_as("whoami", Claims::Pod(SCENARIO), "t1"))
+        .await;
+    let candidate = target(&answer)
+        .unwrap_or_else(|| panic!("{answer:?}"))
+        .strip_prefix("growth/")
+        .unwrap()
+        .to_owned();
+    assert!(candidate.starts_with("notes--p"), "{candidate}");
+    assert_ne!(candidate, serving);
+    // The end.
+    let end = with_method(
+        on_candidate_as("_tenir/session", Claims::Pod(SCENARIO), "t1"),
+        "DELETE",
+    );
+    let (status, body, _) = refusal(&r.ask(end.clone()).await);
+    assert_eq!(status, 204, "{body}");
+    assert!(
+        r.fake.actor("growth", &candidate).is_none(),
+        "its own candidate actor goes"
+    );
+    assert!(
+        r.fake.actor("growth", &serving).is_some(),
+        "the serving tenant stays"
+    );
+    // Again: nothing of its own is left to end.
+    assert_eq!(refusal(&r.ask(end).await).0, 404);
+    // A listed caller cannot end the candidate tenant: the candidate route is
+    // not its own; nor the serving tenant, which is shared.
+    let (status, _, _) = refusal(
+        &r.ask(with_method(
+            on_candidate_as("_tenir/session", Claims::Pod(LISTED_POD), "t1"),
+            "DELETE",
+        ))
+        .await,
+    );
+    assert_eq!(status, 403);
+    let (status, _, _) = refusal(
+        &r.ask(with_method(
+            question(
+                "growth/notes",
+                "/growth/notes/_tenir/session",
+                Claims::Pod(LISTED_POD),
+                &[(TENANT_HEADER, "t1")],
+            ),
+            "DELETE",
+        ))
+        .await,
+    );
+    assert_eq!(status, 403);
+    assert!(r.fake.actor("growth", &serving).is_some());
+}
