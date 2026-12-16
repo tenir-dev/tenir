@@ -92,7 +92,7 @@
 //! | `DELETE …/_tenir/session`: the session ended | 204 | | |
 //! | `DELETE …/_tenir/session`: no such session of the caller's; a tenant named in `Tenir-Tenant`; another method | 404, 403, 405 | a fixed sentence ([`Sentence`]) | `content-type` |
 //! | `POST …/_candidate/<version>/_tenir/suspend` from the team's scenario account: the session suspended, its save in storage | 204 | | |
-//! | The same: no such session; suspended already, or its end under way; another method | 404, 409, 405 | why ([`Sentence::OnlyPost`] for 405) | `content-type` |
+//! | The same: no such session, or a version the agent's file does not hold, both 404 and told apart by their words; suspended already, or its end under way; another method | 404, 409, 405 | why ([`Sentence::OnlyPost`] for 405) | `content-type` |
 //! | The same: Agent Substrate reads the session crashed | 503 | why | `content-type` |
 //! | The same: a suspend, a move or a revert of it under way, a state between two, a suspend that failed, or a save still under way past [`SUSPEND_CALL_WAIT`] | 503 ([`Sentence::Later`]) | a fixed sentence | `Retry-After`, `content-type` |
 //! | Another call under `_tenir/`; `_tenir/suspend` from another caller or on the serving route | 501 | the calls there are, and who may send each | `content-type` |

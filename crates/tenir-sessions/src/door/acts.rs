@@ -1757,6 +1757,7 @@ impl<L: Lease> Door<L> {
     /// | --- | --- | --- |
     /// | Suspended, its save in storage | 204 | |
     /// | No such session of the caller's | 404 | nothing to suspend: the Job opened none, or it was ended |
+    /// | A version the agent's file does not hold | 404 | as on any candidate request; its words name the version, where the session's 404 says there is no session to suspend |
     /// | Suspended already | 409 | nothing to do: its last suspend's save is in storage |
     /// | Its end under way | 409 | nothing to do: it is going |
     /// | Another method | 405 | |
