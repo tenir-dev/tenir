@@ -21,10 +21,12 @@ use super::common::{self, lab};
 use super::task::{Setup, echo};
 use crate::cluster::Cluster;
 
-const PACKS: [&str; 2] = ["agent-substrate", "worker-pool"];
+/// The packs whose previous release the platform is built with.
+pub(super) const PACKS: [&str; 2] = ["agent-substrate", "worker-pool"];
 /// The namespace and the name of the Job that takes Agent Substrate away.
 const REMOVER: (&str, &str) = ("tenir-suite", "agent-substrate-away");
-const STEPS: &[&str] = &[
+/// Agent Substrate's upgrade steps, in upstream's order.
+pub(super) const STEPS: &[&str] = &[
     "certificates",
     "node-agent",
     "pause",
@@ -38,8 +40,53 @@ const STEPS: &[&str] = &[
     "installer",
 ];
 
+/// The label that names a worker's pool on each of its pods: Agent
+/// Substrate's, which the keeper's check of a roll selects the workers by.
+pub(super) const WORKER_LABEL: &str = "ate.dev/worker-pool";
+
+/// The pool's workers that stay, each with its containers' images: the pods
+/// labelled with their pool, as the keeper's own check of a roll selects
+/// them, but those marked for deletion, which are leaving. The namespace
+/// holds other pods too: on a platform with agents, the Job
+/// `tenir-workers-hook` of the worker-pool pack, which gives the workers
+/// their preStop hook. An old worker whose preStop still holds its end is
+/// marked for deletion, so it is left out rather than waited for.
+pub(super) fn pool_workers(cluster: &Cluster) -> anyhow::Result<Vec<(String, String)>> {
+    let pods: Value = serde_json::from_str(&cluster.kubectl(&[
+        "-n",
+        "tenir-workers",
+        "get",
+        "pods",
+        "-l",
+        WORKER_LABEL,
+        "-o",
+        "json",
+    ])?)?;
+    Ok(pods["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|pod| pod["metadata"]["deletionTimestamp"].is_null())
+        .map(|pod| {
+            let images: Vec<&str> = pod["spec"]["containers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["image"].as_str())
+                .collect();
+            (
+                pod["metadata"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                images.join(" "),
+            )
+        })
+        .collect())
+}
+
 /// When the install's Job was made: a changed Job is made again.
-const INSTALL_JOB: &[&str] = &[
+pub(super) const INSTALL_JOB: &[&str] = &[
     "-n",
     "tenir-install",
     "get",
@@ -50,7 +97,7 @@ const INSTALL_JOB: &[&str] = &[
 ];
 
 /// The versions that the record has Agent Substrate and its workers at.
-fn versions(record: &tenir_record::Snapshot) -> anyhow::Result<[&str; 2]> {
+pub(super) fn versions(record: &tenir_record::Snapshot) -> anyhow::Result<[&str; 2]> {
     let of = |name: &str| {
         let found = record.platforms[&lab()].component(name);
         Ok::<_, anyhow::Error>(found.with_context(|| name.to_owned())?.version.as_str())
@@ -62,7 +109,7 @@ fn versions(record: &tenir_record::Snapshot) -> anyhow::Result<[&str; 2]> {
 /// installer, since Tenir takes over no release but the one it pins. The
 /// installer runs in the suite's own namespace, where Argo CD prunes nothing,
 /// with the image and the settings of the install's Job.
-async fn take_substrate_away(cluster: &Cluster) -> anyhow::Result<()> {
+pub(super) async fn take_substrate_away(cluster: &Cluster) -> anyhow::Result<()> {
     let reader = cluster.reader().await?;
     if reader
         .get_in::<Deployment>("ate-system", "ate-api-server")
@@ -136,6 +183,39 @@ async fn take_substrate_away(cluster: &Cluster) -> anyhow::Result<()> {
     common::put_snapshot_keys(cluster)
 }
 
+/// Copies every image the release of `packs` pins into the mirror that
+/// `record`'s charter names.
+pub(super) fn copy_release(
+    packs: &tenir_packs::Index,
+    record: &tenir_record::Snapshot,
+) -> anyhow::Result<()> {
+    let registry = record.charters[&lab()].registry();
+    let registry = registry
+        .and_then(|registry| registry.mirror())
+        .context("the charter's mirror")?;
+    crate::images::copy_all(&tenir_packs::mirror::release_copies(packs, registry))
+}
+
+/// The version of Agent Substrate that `packs` pin, and the digests of the
+/// images of its API server and of the worker pool's workers.
+pub(super) fn release_of(packs: &tenir_packs::Index) -> anyhow::Result<(String, [String; 2])> {
+    let pack = |name: &str| packs.get(name).context("the new packs");
+    let substrate = pack("agent-substrate")?;
+    let image = |key: &str, pack: &tenir_packs::Pack| -> anyhow::Result<String> {
+        let image = pack.images.get(key).context("an image of the pack")?;
+        let image = image.to_string();
+        let (_, digest) = image.rsplit_once('@').context("an image by digest")?;
+        Ok(digest.to_owned())
+    };
+    Ok((
+        substrate.pin.version().to_owned(),
+        [
+            image("apiServer", substrate)?,
+            image("worker", pack("worker-pool")?)?,
+        ],
+    ))
+}
+
 pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     let mut setup = Setup::start(cluster).await?;
     take_substrate_away(cluster).await?;
@@ -149,14 +229,7 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         .pin
         .version()
         .to_owned();
-    let copies = |packs: &tenir_packs::Index, record: &tenir_record::Snapshot| {
-        let registry = record.charters[&lab()].registry();
-        let registry = registry
-            .and_then(|registry| registry.mirror())
-            .context("the charter's mirror")?;
-        crate::images::copy_all(&tenir_packs::mirror::release_copies(packs, registry))
-    };
-    copies(&setup.keeper.packs, &setup.head()?)?;
+    copy_release(&setup.keeper.packs, &setup.head()?)?;
     let echo = echo()?;
     setup.kept(&[("echo", &echo)]).await?;
     setup.check_runs();
@@ -175,30 +248,54 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         crate::packs::forget(name);
     }
     setup.keeper.packs = common::packs()?;
-    let (newer, images) = {
-        let pack = |name: &str| setup.keeper.packs.get(name).context("the new packs");
-        let substrate = pack("agent-substrate")?;
-        let image = |key: &str, pack: &tenir_packs::Pack| -> anyhow::Result<String> {
-            let image = pack.images.get(key).context("an image of the pack")?;
-            let image = image.to_string();
-            let (_, digest) = image.rsplit_once('@').context("an image by digest")?;
-            Ok(digest.to_owned())
-        };
-        (
-            substrate.pin.version().to_owned(),
-            [
-                image("apiServer", substrate)?,
-                image("worker", pack("worker-pool")?)?,
-            ],
-        )
-    };
+    let (newer, images) = release_of(&setup.keeper.packs)?;
     ensure!(newer != older, "the new release moves Agent Substrate");
-    copies(&setup.keeper.packs, &built)?;
+    copy_release(&setup.keeper.packs, &built)?;
     println!("  the new release is available: Agent Substrate moves from {older} to {newer}");
     let installed = cluster.kubectl(INSTALL_JOB)?;
 
     let opened =
         crate::keeper::drive(&setup.keeper, cluster, "avery", Duration::from_secs(5400)).await?;
+    moved(
+        cluster,
+        &setup.head()?,
+        &opened,
+        &newer,
+        &images,
+        &installed,
+    )?;
+
+    let run = setup.run_once("echo").await?;
+    ensure!(
+        run["result"]["exitCode"] == 0,
+        "echo still runs after the upgrade: {run}"
+    );
+    println!("  echo still runs: exit 0");
+    // Ops approve the build's steps, echo's placement, which brings
+    // growth's team, and every step of Agent Substrate's move, each
+    // platform-upgrade. Its end, a move within one minor release, is
+    // platform-patch, which Tenir merges alone.
+    crate::keeper::waited_for_ops(&|title| {
+        super::common::a_build_step_for_ops(title)
+            || title == "Place growth/echo on lab"
+            || (title.starts_with("Move agent-substrate ") && !title.ends_with(": done"))
+    })
+}
+
+/// What Agent Substrate's move to `newer` must leave, once the keeper that
+/// opened `opened` is idle, the install's Job having been made at
+/// `installed` before it: the steps in upstream's order, the record at
+/// `newer` with the upgrade's entry done and its evidence, the install's Job
+/// and the new API server, whose image's digest is `images[0]`, after the
+/// backup, and every worker on the new image, `images[1]`.
+pub(super) fn moved(
+    cluster: &Cluster,
+    record: &tenir_record::Snapshot,
+    opened: &[String],
+    newer: &str,
+    images: &[String; 2],
+    installed: &str,
+) -> anyhow::Result<()> {
     let steps: Vec<&str> = opened
         .iter()
         .filter(|t| t.contains("agent-substrate"))
@@ -208,12 +305,11 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     ensure!(steps == STEPS, "the steps: {opened:#?}");
     println!("  the steps, in upstream's order: {}", steps.join(", "));
 
-    let record = setup.head()?;
     let substrate = record.platforms[&lab()]
         .component("agent-substrate")
         .context("Agent Substrate")?;
     ensure!(
-        versions(&record)? == [newer.as_str(), newer.as_str()] && substrate.change.is_none(),
+        versions(record)? == [newer, newer] && substrate.change.is_none(),
         "Agent Substrate and its workers end at {newer}: {substrate:?}"
     );
     let upgrade = record
@@ -272,7 +368,7 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     ])?;
     let moved: Vec<&str> = servers
         .lines()
-        .filter(|l| l.contains(&server))
+        .filter(|l| l.contains(server.as_str()))
         .filter_map(|l| l.split(' ').next())
         .collect();
     ensure!(
@@ -280,33 +376,14 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         "the new API server came after the backup step of {backup}: {servers}"
     );
     println!("  the API server moved only after the backup: {moved:?}");
-    let workers = cluster.kubectl(&[
-        "-n",
-        "tenir-workers",
-        "get",
-        "pods",
-        "-o",
-        "jsonpath={range .items[*]}{.metadata.name} {.spec.containers[*].image}{\"\\n\"}{end}",
-    ])?;
+    let workers = pool_workers(cluster)?;
     ensure!(
-        workers.lines().count() > 0 && workers.lines().all(|l| l.contains(&worker)),
-        "every worker runs the new image {worker}: {workers}"
+        !workers.is_empty()
+            && workers
+                .iter()
+                .all(|(_, images)| images.contains(worker.as_str())),
+        "every worker runs the new image {worker}: {workers:?}"
     );
     println!("  every worker runs the new image");
-
-    let run = setup.run_once("echo").await?;
-    ensure!(
-        run["result"]["exitCode"] == 0,
-        "echo still runs after the upgrade: {run}"
-    );
-    println!("  echo still runs: exit 0");
-    // Ops approve the build's steps, echo's placement, which brings
-    // growth's team, and every step of Agent Substrate's move, each
-    // platform-upgrade. Its end, a move within one minor release, is
-    // platform-patch, which Tenir merges alone.
-    crate::keeper::waited_for_ops(&|title| {
-        super::common::a_build_step_for_ops(title)
-            || title == "Place growth/echo on lab"
-            || (title.starts_with("Move agent-substrate ") && !title.ends_with(": done"))
-    })
+    Ok(())
 }

@@ -60,6 +60,7 @@ pub const ALL: &[&str] = &[
     "agent-sessions",
     "agent-fault-worker",
     "agent-version",
+    "agent-upgrade",
 ];
 
 /// The scenarios whose platform needs more nodes than one, and how many.
@@ -72,12 +73,15 @@ pub const ALL: &[&str] = &[
 ///
 /// `agent-sessions` runs on the platform `agent-first` leaves, after it, in
 /// the same job, `agent-fault-worker` after `agent-sessions`, and
-/// `agent-version` after `agent-fault-worker`.
+/// `agent-version` after `agent-fault-worker`. `agent-upgrade` builds a
+/// platform of its own with an agent, at the previous release of Agent
+/// Substrate.
 const NODES: &[(&str, usize)] = &[
     ("agent-first", 2),
     ("agent-sessions", 2),
     ("agent-fault-worker", 2),
     ("agent-version", 2),
+    ("agent-upgrade", 2),
 ];
 
 /// How many nodes the scenario's cluster needs: one for all but those of
@@ -131,6 +135,7 @@ pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
         "agent-sessions" => agent_first::sessions::run(cluster).await,
         "agent-fault-worker" => agent_first::fault_worker::run(cluster).await,
         "agent-version" => agent_first::version::run(cluster).await,
+        "agent-upgrade" => agent_first::upgrade::run(cluster).await,
         // Not among ALL: it needs a person in a Slack channel.
         "slack-live" => slack_live::run(cluster).await,
         // Not among ALL, so that a full run needs no Chrome: a release's
@@ -153,6 +158,7 @@ mod tests {
         assert_eq!(nodes_needed("agent-sessions"), 2);
         assert_eq!(nodes_needed("agent-fault-worker"), 2);
         assert_eq!(nodes_needed("agent-version"), 2);
+        assert_eq!(nodes_needed("agent-upgrade"), 2);
         for name in ALL.iter().filter(|n| !n.starts_with("agent-")) {
             assert_eq!(nodes_needed(name), 1, "{name}");
         }
@@ -168,7 +174,8 @@ mod tests {
                 "agent-first",
                 "agent-sessions",
                 "agent-fault-worker",
-                "agent-version"
+                "agent-version",
+                "agent-upgrade"
             ]
         );
         let before: Vec<&str> = ALL
