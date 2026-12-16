@@ -726,6 +726,8 @@ struct Placed<'c> {
     user: String,
     /// When the keeper went idle after notes' placement.
     idle: Instant,
+    /// How many calls through the door were made and kept.
+    calls: usize,
 }
 
 /// From nothing to notes placed and taking callers, by the product's own
@@ -944,16 +946,6 @@ async fn place_notes<'c>(
         namespace: CALLERS,
         pod: "caller-a",
     };
-    let b = Caller {
-        cluster,
-        namespace: CALLERS,
-        pod: "caller-b",
-    };
-    let stranger = Caller {
-        cluster,
-        namespace: CALLERS,
-        pod: "stranger",
-    };
     let mut calls = Calls { trace, n: 0 };
     let base = format!("/{TEAM}/{AGENT}");
     // While it is tried, a caller it lists is refused, in the driver's words
@@ -1022,6 +1014,7 @@ async fn place_notes<'c>(
         staged,
         user,
         idle,
+        calls: calls.n,
     })
 }
 
@@ -1036,7 +1029,28 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         staged,
         user,
         idle,
+        calls: made,
     } = place_notes(cluster, trace, Ok).await?;
+    let notes_ref =
+        tenir_record::values::WorkloadRef::parse("growth/notes").map_err(|e| anyhow::anyhow!(e))?;
+    let a = Caller {
+        cluster,
+        namespace: CALLERS,
+        pod: "caller-a",
+    };
+    let b = Caller {
+        cluster,
+        namespace: CALLERS,
+        pod: "caller-b",
+    };
+    let stranger = Caller {
+        cluster,
+        namespace: CALLERS,
+        pod: "stranger",
+    };
+    // The calls go on being numbered after those place_notes made.
+    let mut calls = Calls { trace, n: made };
+    let base = format!("/{TEAM}/{AGENT}");
 
     // The platform: Agent Substrate, the worker pool and the door, and no AX.
     let head = common::head_record(&bare)?;
