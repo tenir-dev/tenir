@@ -1,0 +1,8 @@
+# A person who is not in ops removes a declined entry: ops must still approve.
+base: lab-answered
+remove: [changelog/lab/20261121t080000-release-notes.yaml]
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: changelog lab/20261121t080000-release-notes removed, outcome: needs, from: [ops], why: "a decline is taken back by ops" }

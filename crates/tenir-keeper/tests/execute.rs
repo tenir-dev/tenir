@@ -425,7 +425,33 @@ async fn a_recorded_decline_is_taken_back_by_its_file_and_reopening() {
         keeper.host.close(&open.change).unwrap();
     }
 
+    let before = main_record(&keeper.host).await;
     remove_from_main(&keeper.host, entry).await;
+    let after = main_record(&keeper.host).await;
+    // The gate lets ops take the decline back by removing its file, and
+    // Tenir does not take it back itself.
+    for (actor, passes) in [("avery", true), ("tenir[bot]", false)] {
+        let pushers = [actor.to_owned()];
+        let report = tenir_charter::verdict(
+            tenir_charter::Revision {
+                snapshot: &before,
+                errors: &[],
+            },
+            tenir_charter::Revision {
+                snapshot: &after,
+                errors: &[],
+            },
+            tenir_charter::Request {
+                actor,
+                pushers: Some(&pushers),
+                approvals: &[],
+                rendered: true,
+                now: now(),
+            },
+            &Index::builtin().unwrap(),
+        );
+        assert_eq!(report.passed, passes, "{actor}: {}", report.to_text());
+    }
     keeper.host.reopen(&first).unwrap();
     all.store(true, Ordering::SeqCst);
     let next = keeper.tick().await;
