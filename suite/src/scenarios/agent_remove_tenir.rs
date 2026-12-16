@@ -73,10 +73,11 @@ use anyhow::{Context, ensure};
 use serde_json::Value;
 use tenir_packs::render::{door, session_driver};
 use tenir_record::agent::{AgentFile, SCENARIO_ACCOUNT, TRIAL_ACCOUNT};
+use tenir_sessions::SuspendFor;
 use tenir_substrate::control::ate;
 
 use super::common::{self, lab};
-use super::fault_worker::WORKERS;
+use super::fault_worker::{WORKERS, driver_log, suspends_of};
 use super::sessions::{
     LEADER_CHANGE_WITHIN, Session, leader_change, notice, patiently, patiently_at,
     serving_of_notes, sessions, wait_for,
@@ -403,6 +404,61 @@ fn end_session(
     Ok(ended.status)
 }
 
+/// The driver's own line that it suspended the actor `actor` for `want`,
+/// and for nothing else: its log, both replicas, read as
+/// agent-fault-worker reads it, and kept. Gives the line.
+fn suspended_for(
+    cluster: &Cluster,
+    trace: &Trace,
+    actor: &str,
+    want: SuspendFor,
+) -> anyhow::Result<String> {
+    let want = format!("{want:?}");
+    let log = driver_log(cluster)?;
+    trace.write(&format!("driver-after-the-suspend-of-{actor}.log"), &log);
+    let suspends = suspends_of(&log, actor);
+    let line = suspends
+        .iter()
+        .find(|(why, _)| *why == want)
+        .map(|(_, line)| line.trim().to_owned())
+        .with_context(|| {
+            format!("the driver's log says no suspend of {actor} for {want}: {suspends:?}")
+        })?;
+    let other: Vec<&&str> = suspends
+        .iter()
+        .filter(|(why, _)| *why != want)
+        .map(|(why, _)| why)
+        .collect();
+    ensure!(
+        other.is_empty(),
+        "the driver's log says other suspends of {actor} than for {want}: {other:?}"
+    );
+    Ok(line)
+}
+
+/// caller-a ends each of `sessions`, 204 or 404, and the trace says how
+/// each end answered: a failure here is said, and judged by the step that
+/// needs the room.
+fn end_quietly(
+    trace: &Trace,
+    calls: &mut Calls<'_>,
+    a: &Caller<'_>,
+    base: &str,
+    sessions: &[&str],
+) {
+    let said: Vec<String> = sessions
+        .iter()
+        .map(|session| match end_session(calls, a, base, session) {
+            Ok(status) => format!("{session} {status}"),
+            Err(e) => format!("{session}: {e:#}"),
+        })
+        .collect();
+    trace.say(format!(
+        "the scenario's sessions ended before the next step: {}",
+        said.join("; ")
+    ));
+}
+
 fn state_of(list: &[Session], uid: &str) -> Option<ate::ActorState> {
     list.iter().find(|s| s.uid == uid).map(|s| s.state)
 }
@@ -497,6 +553,10 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         },
     )
     .await?;
+    let why = suspended_for(cluster, trace, &kept_suspended.name, SuspendFor::Room)?;
+    trace.say(format!(
+        "BEFORE: the driver's log for kept-suspended: {why}"
+    ));
     end_session(&mut calls, &a, &base, "kept-room")?;
     wait_for(
         cluster,
@@ -749,6 +809,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             idle.as_secs_f64(),
             platform.suspend_after.as_secs()
         );
+        let why = suspended_for(cluster, trace, &new.name, SuspendFor::Idle)?;
         let took = read_note(
             &mut calls,
             &a,
@@ -770,7 +831,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         )
         .await?;
         Ok::<String, anyhow::Error>(format!(
-            "the new session {} kept its note, read SUSPENDED {:.1} s after its write (suspendAfter {} s, looked for {} s at most), and read its note back in {took:.1} s with its tries; then caller-a's DELETE answered 204 and the actor was gone within {} s",
+            "the new session {} kept its note, read SUSPENDED {:.1} s after its write (suspendAfter {} s, looked for {} s at most), the driver's log saying {why}, and read its note back in {took:.1} s with its tries; then caller-a's DELETE answered 204 and the actor was gone within {} s",
             new.name,
             idle.as_secs_f64(),
             platform.suspend_after.as_secs(),
@@ -809,6 +870,16 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     })();
     judged.said("a caller the agent does not list is refused", outcome);
 
+    // The sessions of the judgements before, ended whether those passed or
+    // not, so that a fault part-way does not show again as a refusal for
+    // sessions.max in the next step.
+    end_quietly(
+        trace,
+        &mut calls,
+        &a,
+        &base,
+        &["kept-suspended", "kept-running", "after-1"],
+    );
     let outcome = (|| {
         let (deleted, leads) = leader_change(
             cluster,
@@ -851,7 +922,6 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             "the driver's new pod {} runs {runs}, not {ran}, the image of {deleted} it replaced",
             new[0].name
         );
-        end_session(&mut calls, &a, &base, "after-lead")?;
         Ok::<String, anyhow::Error>(format!(
             "{leads} leads after the delete of {deleted} and answered within {} s; the Deployment's new pod {} on {} was ready {:.0} s after the delete (at most {} s), running {runs}, the image {deleted} ran",
             LEADER_CHANGE_WITHIN.as_secs(),
@@ -866,7 +936,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         outcome,
     );
 
+    end_quietly(trace, &mut calls, &a, &base, &["after-lead"]);
     let outcome = door_replaced(cluster, trace, &mut calls, &a, &base, &doors_before);
+    end_quietly(trace, &mut calls, &a, &base, &["after-door"]);
     judged.said(
         "callers are answered through the other door pod, and the new door pod serves",
         outcome,
@@ -1078,7 +1150,6 @@ fn door_replaced(
         "caller-a reads after-door through the new door pod",
         note,
     )?;
-    end_session(calls, a, base, "after-door")?;
     Ok(format!(
         "after the delete of {}, {reads} reads through the Service, every {} s, each answered with the note, until the new pod {} on {} was ready {:.0} s after the delete (at most {} s); its key relay runs {runs}, the image of the pod it replaced; a read sent to the new pod at {} answered with the note in {took:.1} s with its tries: its key relay fetched the API server's keys, which verified caller-a's token, and its certificates were issued, with Tenir gone",
         old.name,
