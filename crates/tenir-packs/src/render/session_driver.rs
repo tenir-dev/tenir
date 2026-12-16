@@ -252,11 +252,13 @@ const PROOF_LABELS: [&str; 9] = [
     "job-name",
 ];
 
-/// How long a proof's Job may run in all, at most: an hour. Each run of a
+/// How long a proof's Job may run in all, at most: two hours. Each run of a
 /// scenario is a fresh session, whose start alone may take the wakeup
-/// probe's 30 seconds, and a scenario may ask for up to 100 runs. The Job
-/// stops starting runs before its time is up, and prints what it saw.
-pub const PROOF_DEADLINE_SECONDS: u64 = 3600;
+/// probe's 30 seconds, and each answer the agent's answer time, five
+/// minutes unless it says: five runs of a request, a suspend and a request
+/// take up to 80 minutes at their worst. The Job starts a run only when its
+/// worst still fits, and prints what it saw.
+pub const PROOF_DEADLINE_SECONDS: u64 = 2 * 60 * 60;
 
 /// The most characters of the plan a proof's Job is given as its last
 /// argument: the scenarios' requests, bodies included, and their checks.

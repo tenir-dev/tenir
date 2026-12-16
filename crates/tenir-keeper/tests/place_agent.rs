@@ -7206,3 +7206,64 @@ async fn only_a_proof_job_of_a_placed_version_holds_the_place_and_an_unread_list
     prove_as(&tries, "notes", Some(proved("ppppp", Ok(900))));
     tick_until(&keeper, &door, 10, |k| !notes_proofs(k).is_empty()).await;
 }
+
+/// A plan whose runs cannot fit in the Job's time is refused: the status
+/// says why and what would fit, no Job starts, and the team is told once,
+/// however many ticks it stays so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_that_cannot_fit_is_said_and_told_to_the_team_once() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let charter = with_charter(&notes_to_place(), |c| {
+        format!("{c}notify:\n  teams:\n    growth: tenir-notify-growth\n")
+    });
+    let record = with(
+        &with_notes_scenario(&charter),
+        &Files::from([(
+            "workloads/growth/notes/scenarios/keep-a-note/scenario.yaml".to_owned(),
+            Some(
+                NOTES_SCENARIO
+                    .replace("goal: Keep a note\n", "goal: Keep a note\nruns: 100\n")
+                    .into_bytes(),
+            ),
+        )]),
+    );
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = proving_tries();
+    let keeper = trial_keeper(&dir, &record, &door, &tries).with_notifier(Arc::new(
+        tenir_keeper::notify::Notifier {
+            webhooks: Box::new(Hook(server.uri())),
+            http: reqwest::Client::new(),
+            record_url: "https://github.com/acme/record".into(),
+        },
+    ));
+    notes_let_in(&keeper, &door, &tries).await;
+    let before = posts(&server).await;
+    ticks_for(&keeper, &door, 4).await;
+    assert_eq!(proof_starts(&tries), 0);
+    let said = said_of_notes(&keeper);
+    assert!(
+        said.contains(tenir_keeper::agent_proof::DOES_NOT_FIT)
+            && said.contains("What fits: at most"),
+        "{said}"
+    );
+    let told: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .skip(before)
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .filter(|b| b.contains("proof cannot run"))
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("What fits: at most"), "{told:?}");
+    let (state, _) = notes_view(&keeper);
+    assert_eq!(state, tenir_keeper::state::WorkloadState::Unmet);
+}

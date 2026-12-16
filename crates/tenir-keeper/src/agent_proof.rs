@@ -91,32 +91,110 @@ pub const SUSPEND_WITHIN_SECONDS: u64 = 60;
 /// How long the Job waits for the answer to the end of a session.
 pub const END_WITHIN_SECONDS: u64 = 30;
 
-/// The longest one request of a step may take the Job: a start's time for
-/// the request to reach the agent, through the door, the session driver
-/// and a pool's room; then a start's time and the agent's answer time from
-/// the request that reached it.
-pub fn request_worst(answer_seconds: u64) -> u64 {
-    2 * START_WITHIN_SECONDS + answer_seconds
+/// The first words of a plan refused because its runs cannot fit in the
+/// Job's time.
+pub const DOES_NOT_FIT: &str = "a proof's Job cannot fit the runs of the scenarios of";
+
+/// How long a request to a session that runs may wait to reach the agent:
+/// the door's and the session driver's refusals of a passing condition,
+/// asked again after their pause.
+pub const REACH_RUNNING_SECONDS: u64 = 10;
+
+/// What a request meets on its way to the agent, which says how long the
+/// Job asks for it ([`window`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// The run's opening `GET` of the ready path, in a fresh session: the
+    /// session starts.
+    Open,
+    /// A run's first request in a fresh session, where the agent has no
+    /// ready path to open it with: the session starts, then the agent
+    /// answers.
+    Fresh,
+    /// The request after a suspend: the session resumes, then the agent
+    /// answers.
+    AfterSuspend,
+    /// A request to the session that runs: the agent answers.
+    Running,
 }
 
-/// The longest one run of `steps` may take the Job: each request's worst
-/// ([`request_worst`]), each suspend's [`SUSPEND_WITHIN_SECONDS`], and the
-/// end of its session, [`END_WITHIN_SECONDS`].
-pub fn run_worst(steps: &[PlanStep], answer_seconds: u64) -> u64 {
+/// How long the Job asks for a request that meets `reach`, as seconds
+/// before it reaches the agent and seconds from the request that reached
+/// it, for an agent of `answer_seconds`: a start's
+/// [`START_WITHIN_SECONDS`] where the session starts or resumes, the
+/// agent's answer time where it answers, and [`REACH_RUNNING_SECONDS`] to
+/// reach a session that runs or resumes.
+pub fn window(reach: Reach, answer_seconds: u64) -> (u64, u64) {
+    match reach {
+        Reach::Open => (START_WITHIN_SECONDS, START_WITHIN_SECONDS),
+        Reach::Fresh => (START_WITHIN_SECONDS, START_WITHIN_SECONDS + answer_seconds),
+        Reach::AfterSuspend => (REACH_RUNNING_SECONDS, START_WITHIN_SECONDS + answer_seconds),
+        Reach::Running => (REACH_RUNNING_SECONDS, answer_seconds),
+    }
+}
+
+/// The longest a request that meets `reach` may take the Job.
+pub fn request_worst(reach: Reach, answer_seconds: u64) -> u64 {
+    let (before, after) = window(reach, answer_seconds);
+    before + after
+}
+
+/// What each request of `steps` meets, in order, when the run opens its
+/// session with the ready path (`opens`) or not.
+pub fn reaches_of(steps: &[PlanStep], opens: bool) -> Vec<Option<Reach>> {
+    let mut started = opens;
+    let mut suspended = false;
     steps
         .iter()
         .map(|step| match step {
-            PlanStep::Request { .. } => request_worst(answer_seconds),
-            PlanStep::Suspend => SUSPEND_WITHIN_SECONDS,
+            PlanStep::Suspend => {
+                suspended = true;
+                None
+            }
+            PlanStep::Request { .. } => {
+                let reach = if suspended {
+                    Reach::AfterSuspend
+                } else if started {
+                    Reach::Running
+                } else {
+                    Reach::Fresh
+                };
+                started = true;
+                suspended = false;
+                Some(reach)
+            }
+        })
+        .collect()
+}
+
+/// The longest one run of `steps` may take the Job: its opening, when it
+/// opens its session with the ready path, each request at its worst
+/// ([`request_worst`]), each suspend's [`SUSPEND_WITHIN_SECONDS`], and the
+/// end of its session, [`END_WITHIN_SECONDS`].
+pub fn run_worst(steps: &[PlanStep], answer_seconds: u64, opens: bool) -> u64 {
+    let open = if opens {
+        request_worst(Reach::Open, answer_seconds)
+    } else {
+        0
+    };
+    open + steps
+        .iter()
+        .zip(reaches_of(steps, opens))
+        .map(|(step, reach)| match (step, reach) {
+            (PlanStep::Request { .. }, Some(reach)) => request_worst(reach, answer_seconds),
+            _ => SUSPEND_WITHIN_SECONDS,
         })
         .sum::<u64>()
         + END_WITHIN_SECONDS
 }
 
-/// The longest the resume check may take the Job: two requests, a suspend
-/// and the end of its session.
+/// The longest the resume check may take the Job: its opening, a suspend,
+/// the ready path after it, and the end of its session.
 pub fn resume_worst(answer_seconds: u64) -> u64 {
-    2 * request_worst(answer_seconds) + SUSPEND_WITHIN_SECONDS + END_WITHIN_SECONDS
+    request_worst(Reach::Open, answer_seconds)
+        + SUSPEND_WITHIN_SECONDS
+        + request_worst(Reach::AfterSuspend, answer_seconds)
+        + END_WITHIN_SECONDS
 }
 
 /// The longest `plan` may take the Job, each run and the resume check at
@@ -125,12 +203,28 @@ pub fn resume_worst(answer_seconds: u64) -> u64 {
 pub fn worst(plan: &Plan) -> u64 {
     plan.scenarios
         .iter()
-        .map(|s| u64::from(s.runs) * run_worst(&s.steps, plan.answer_seconds))
+        .map(|s| u64::from(s.runs) * run_worst(&s.steps, plan.answer_seconds, plan.open.is_some()))
         .sum::<u64>()
         + plan
             .resume
             .as_ref()
             .map_or(0, |_| resume_worst(plan.answer_seconds))
+}
+
+/// What a run whose session did not come up comes to: run once more in a
+/// new fresh session when that was the run's start (`at_start`), since a
+/// worker that does not hold the image yet may only have been pulling it;
+/// a failed run otherwise, since a session that does not come back after a
+/// suspend is what a `suspend` step is there to find.
+pub fn not_up(at_start: bool, why: String) -> (char, String) {
+    if at_start {
+        ('u', why)
+    } else {
+        (
+            'f',
+            format!("{why}; the session did not come back after the suspend"),
+        )
+    }
 }
 
 /// How long a proof's Job may run in all: the guard refuses a longer one.
@@ -172,6 +266,12 @@ pub struct Plan {
     /// The resume check, when the agent has a ready path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<ResumePlan>,
+    /// The ready path each run opens its session with, before its first
+    /// step, when the agent has one: so that a first step never meets a
+    /// session still starting, and a session that never comes up is read
+    /// on a `GET`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<String>,
 }
 
 /// One scenario, as the Job runs it.
@@ -300,6 +400,7 @@ pub fn plan(entry: &PlacedAgent, dir: &WorkloadDir, tag: &str) -> Result<Plan, S
             * 1000,
     });
     let plan = Plan {
+        open: entry.serve.ready.as_ref().map(|r| r.as_str().to_owned()),
         per: entry.serve.per,
         tag: tag.to_owned(),
         answer_seconds,
@@ -309,14 +410,36 @@ pub fn plan(entry: &PlacedAgent, dir: &WorkloadDir, tag: &str) -> Result<Plan, S
     };
     let worst = worst(&plan);
     if worst > plan.within_seconds {
+        let resume = plan
+            .resume
+            .as_ref()
+            .map_or(0, |_| resume_worst(plan.answer_seconds));
+        let longest = plan
+            .scenarios
+            .iter()
+            .map(|s| run_worst(&s.steps, plan.answer_seconds, plan.open.is_some()))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let runs = plan.within_seconds.saturating_sub(resume) / longest;
+        let answer = (1..plan.answer_seconds).rev().find(|a| {
+            self::worst(&Plan {
+                answer_seconds: *a,
+                ..plan.clone()
+            }) <= plan.within_seconds
+        });
         return Err(format!(
-            "the runs of the scenarios of {w} may take up to {worst} s at their worst, more than the {} s a proof's Job has for them: each request up to {} s (a start's {START_WITHIN_SECONDS} s to reach the agent, then {START_WITHIN_SECONDS} s and its answerWithin of {} s), each suspend {SUSPEND_WITHIN_SECONDS} s, each end of a session {END_WITHIN_SECONDS} s, and the resume check {} s. Fewer runs, fewer steps or a shorter answerWithin fit",
+            "{DOES_NOT_FIT} {w}: they may take up to {worst} s at their worst, more than the {} s it has for them: each run's opening up to {} s, a run's first request or one after a suspend up to {} s, any other request {} s (its answerWithin of {} s, and {REACH_RUNNING_SECONDS} s to reach the session), each suspend {SUSPEND_WITHIN_SECONDS} s, each end of a session {END_WITHIN_SECONDS} s, and the resume check {resume} s. What fits: at most {runs} runs in all at this answerWithin{}",
             plan.within_seconds,
-            request_worst(plan.answer_seconds),
+            request_worst(Reach::Open, plan.answer_seconds),
+            request_worst(Reach::AfterSuspend, plan.answer_seconds),
+            request_worst(Reach::Running, plan.answer_seconds),
             plan.answer_seconds,
-            plan.resume
-                .as_ref()
-                .map_or(0, |_| resume_worst(plan.answer_seconds)),
+            answer
+                .map(|a| format!(
+                    ", or an answerWithin of its own of at most {a} s with these runs"
+                ))
+                .unwrap_or_default(),
         ));
     }
     let text = serde_json::to_string(&plan).map_err(|e| e.to_string())?;
@@ -1547,6 +1670,7 @@ mod tests {
                     steps: vec![PlanStep::Suspend],
                 })
                 .collect(),
+            open: None,
             resume: resume.map(|ms| ResumePlan {
                 ready: "/healthz".into(),
                 within_ms: ms,
@@ -1750,50 +1874,103 @@ mod tests {
         (entry, dir)
     }
 
-    /// A plan whose runs cannot fit in the Job's time at their worst is
-    /// refused, in words that say the count; the fixture's and the design's
-    /// own example fit.
-    #[test]
-    fn a_plan_that_cannot_fit_in_the_job_s_time_is_refused() {
-        // notes: answerWithin 1m, one request, two runs, and the resume.
-        let (entry, dir) = notes_entry(str::to_owned);
-        let p = super::plan(&entry, &dir, "t").unwrap();
-        assert_eq!(request_worst(60), 150);
-        assert_eq!(worst(&p), 2 * (150 + 30) + (2 * 150 + 60 + 30));
-        // A request, a suspend and a request, five runs, at 2 minutes.
-        let steps = [
-            PlanStep::Request {
-                method: Method::Post,
-                path: "/x".into(),
-                body: None,
-                status: 200,
-                pattern: None,
-            },
+    /// The steps of the design's own example: a request, a suspend, and a
+    /// request.
+    fn request_suspend_request() -> Vec<PlanStep> {
+        let request = |method| PlanStep::Request {
+            method,
+            path: "/x".into(),
+            body: None,
+            status: 200,
+            pattern: None,
+        };
+        vec![
+            request(Method::Post),
             PlanStep::Suspend,
-            PlanStep::Request {
-                method: Method::Get,
-                path: "/x".into(),
-                body: None,
-                status: 200,
-                pattern: None,
-            },
-        ];
-        assert_eq!(run_worst(&steps, 120), 210 + 60 + 210 + 30);
-        assert!(
-            5 * run_worst(&steps, 120) + resume_worst(120)
-                <= JOB_DEADLINE_SECONDS - PRINT_MARGIN_SECONDS
+            request(Method::Get),
+        ]
+    }
+
+    /// A run's time is counted as each of its requests meets the session: a
+    /// start for its opening and after a suspend, the answer time alone for
+    /// a session that runs. The design's own example, 5 runs of request,
+    /// suspend and request, and a scenario of 3 runs of 3 requests fit at
+    /// the session driver's default answer time; a plan that cannot fit is
+    /// refused, in words that say the count.
+    #[test]
+    fn a_run_s_time_is_counted_as_its_requests_meet_the_session_and_a_plan_that_cannot_fit_is_refused()
+     {
+        let budget = JOB_DEADLINE_SECONDS - PRINT_MARGIN_SECONDS;
+        let answer = tenir_record::agent::ANSWER_LIMIT_SECONDS;
+        // Opened with the ready path: running, suspend, after the suspend.
+        let design = request_suspend_request();
+        assert_eq!(
+            reaches_of(&design, true),
+            [Some(Reach::Running), None, Some(Reach::AfterSuspend)]
         );
+        assert_eq!(run_worst(&design, answer, true), 90 + 310 + 60 + 355 + 30);
+        assert_eq!(resume_worst(answer), 90 + 60 + 355 + 30);
+        assert_eq!(5 * 845 + 535, 4760);
+        assert!(5 * run_worst(&design, answer, true) + resume_worst(answer) <= budget);
+        let three = vec![request_suspend_request()[0].clone(); 3];
+        assert_eq!(run_worst(&three, answer, true), 90 + 3 * 310 + 30);
+        assert_eq!(3 * 1050 + 535, 3685);
+        assert!(3 * run_worst(&three, answer, true) + resume_worst(answer) <= budget);
+        // Without a ready path, a run's first request meets a fresh session.
+        assert_eq!(reaches_of(&three, false)[0], Some(Reach::Fresh));
         // At the driver's 5 minutes, 40 runs of one request do not fit.
         let (entry, mut dir) = notes_entry(|t| t.replace("  answerWithin: 1m\n", ""));
         for s in dir.scenarios.values_mut() {
             s.runs = Some(40);
         }
         let why = super::plan(&entry, &dir, "t").unwrap_err();
+        assert!(why.starts_with(DOES_NOT_FIT), "{why}");
         assert!(
-            why.contains("may take up to")
-                && why.contains("each request up to 390 s")
-                && why.contains("Fewer runs"),
+            why.contains("may take up to") && why.contains("any other request 310 s"),
             "{why}"
+        );
+        let most = (budget - resume_worst(answer))
+            / run_worst(
+                &dir.scenarios
+                    .values()
+                    .next()
+                    .map(|s| steps(&Name::new("keep").unwrap(), s).unwrap())
+                    .unwrap(),
+                answer,
+                true,
+            );
+        assert!(
+            why.contains(&format!("at most {most} runs in all at this answerWithin")),
+            "{why}"
+        );
+        assert!(
+            why.contains("or an answerWithin of its own of at most"),
+            "{why}"
+        );
+    }
+
+    /// A session that does not come up at a run's start is run once more;
+    /// one that does not come back after a suspend fails the run.
+    #[test]
+    fn only_a_run_s_start_is_run_once_more_and_a_session_that_does_not_come_back_fails_it() {
+        assert_eq!(not_up(true, "never came up".into()).0, 'u');
+        let (letter, why) = not_up(false, "never came up".into());
+        assert_eq!(letter, 'f');
+        assert!(why.contains("did not come back after the suspend"), "{why}");
+    }
+
+    /// Each run opens its session with the agent's ready path, counted in
+    /// its time.
+    #[test]
+    fn each_run_opens_its_session_with_the_ready_path() {
+        let (entry, dir) = notes_entry(str::to_owned);
+        let p = super::plan(&entry, &dir, "t").unwrap();
+        assert_eq!(p.open.as_deref(), Some("/healthz"));
+        let steps = &p.scenarios[0].steps;
+        assert_eq!(
+            run_worst(steps, 60, true) - run_worst(steps, 60, false),
+            request_worst(Reach::Open, 60)
+                - (request_worst(Reach::Fresh, 60) - request_worst(Reach::Running, 60))
         );
     }
 

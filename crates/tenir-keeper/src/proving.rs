@@ -118,6 +118,9 @@ struct Memory {
 pub struct Proving {
     by: BTreeMap<(WorkloadRef, Name), Memory>,
     placed: BTreeMap<WorkloadRef, (String, Option<u64>)>,
+    /// The refusal of each agent's plan the team was told of, so that it is
+    /// told once.
+    refused: BTreeMap<WorkloadRef, String>,
 }
 
 /// A pause as words: hours, or minutes under an hour.
@@ -521,7 +524,37 @@ where
                 // A keeper whose trials run no proof, as in tests, says
                 // nothing of it.
                 ProofStep::NotRun(why) if why == NO_PROOFS => {}
-                ProofStep::NotRun(why) => say(w, format!("its proof cannot run: {why}")),
+                ProofStep::NotRun(why) => {
+                    // A plan its Job cannot fit leaves the agent unmet until
+                    // its file changes: its team is told, once, with what
+                    // would fit.
+                    if why.starts_with(agent_proof::DOES_NOT_FIT) {
+                        let told = self
+                            .proving
+                            .lock()
+                            .ok()
+                            .and_then(|p| p.refused.get(w).cloned());
+                        if told.as_deref() != Some(why.as_str()) {
+                            let line = format!("{w}'s proof cannot run, so it stays unmet: {why}");
+                            let link = self
+                                .notifier
+                                .as_ref()
+                                .map(|n| n.workload(w))
+                                .unwrap_or_default();
+                            self.tell(
+                                record,
+                                &tenir_record::Crew::Team(w.team.clone()),
+                                &line,
+                                link,
+                            )
+                            .await;
+                            if let Ok(mut p) = self.proving.lock() {
+                                p.refused.insert(w.clone(), why.clone());
+                            }
+                        }
+                    }
+                    say(w, format!("its proof cannot run: {why}"));
+                }
                 ProofStep::Going(words) => {
                     say(w, words.clone());
                     *going = Some(Status::Proving {

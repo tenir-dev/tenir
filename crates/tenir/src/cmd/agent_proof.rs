@@ -39,7 +39,8 @@ use anyhow::Context;
 use reqwest::Url;
 use reqwest::header::AUTHORIZATION;
 use tenir_keeper::agent_proof::{
-    self, BODY_BYTES_MAX, Plan, PlanStep, ResumeSeen, RunWhy, ScenarioSeen, Seen, StepVerdict,
+    self, BODY_BYTES_MAX, Plan, PlanStep, Reach, ResumeSeen, RunWhy, ScenarioSeen, Seen,
+    StepVerdict,
 };
 use tenir_keeper::agent_trial::{Class, Next};
 use tenir_record::scenario::Method;
@@ -121,15 +122,19 @@ impl Door {
     }
 
     /// Asks `method` of `path` with `body` in the session `session`, again
-    /// while the session is not yet the agent's to answer, for at most
-    /// `within`, each request given `each`.
+    /// while the session is not yet the agent's to answer, for as long as
+    /// what the request meets, `reach`, gives it at the agent's answer time
+    /// of `answer` seconds ([`agent_proof::window`]), each request given
+    /// `each`.
+    #[allow(clippy::too_many_arguments)]
     async fn ask(
         &self,
         session: &str,
         method: Method,
         path: &str,
         body: Option<&str>,
-        within: Duration,
+        reach: Reach,
+        answer: u64,
         each: Duration,
     ) -> Result<super::agent_trial::Asking, String> {
         let url = self.url(path)?;
@@ -142,10 +147,9 @@ impl Door {
             Method::Patch => reqwest::Method::PATCH,
             Method::Delete => reqwest::Method::DELETE,
         };
-        // A start's time for the request to reach the agent, and `within`
-        // from the request that reached it.
-        let before = Duration::from_secs(agent_proof::START_WITHIN_SECONDS);
-        Ok(ask_until_each(before, within, each, next, |timeout| {
+        let (before, after) = agent_proof::window(reach, answer);
+        let (before, after) = (Duration::from_secs(before), Duration::from_secs(after));
+        Ok(ask_until_each(before, after, each, next, |timeout| {
             let mut request = self
                 .client
                 .request(method.clone(), url.clone())
@@ -269,11 +273,10 @@ async fn proof(args: &AgentProof) -> Seen {
         }
     };
     let end_at = started + Duration::from_secs(plan.within_seconds);
-    let answer = Duration::from_secs(plan.answer_seconds);
-    // A request is asked for as long as a fresh session's start and one
-    // answer may take, and each request is given its answer's time.
-    let within = Duration::from_secs(agent_proof::START_WITHIN_SECONDS) + answer;
-    let each = (answer + Duration::from_secs(5)).max(Duration::from_secs(20));
+    let answer = plan.answer_seconds;
+    // Each request is given its answer's time.
+    let each = (Duration::from_secs(answer) + Duration::from_secs(5)).max(Duration::from_secs(20));
+    let open = plan.open.as_deref();
     for (index, scenario) in plan.scenarios.iter().enumerate() {
         let mut got = ScenarioSeen {
             name: scenario.name.clone(),
@@ -281,7 +284,7 @@ async fn proof(args: &AgentProof) -> Seen {
         };
         for run in 1..=scenario.runs {
             // A run starts only when its worst fits before the Job's end.
-            let worst = agent_proof::run_worst(&scenario.steps, plan.answer_seconds);
+            let worst = agent_proof::run_worst(&scenario.steps, answer, open.is_some());
             if !fits(end_at, worst) {
                 got.runs.push('n');
                 got.why.push(RunWhy {
@@ -295,11 +298,11 @@ async fn proof(args: &AgentProof) -> Seen {
             }
             let session = plan.session(index, run);
             let (mut letter, mut why) =
-                one_run(&door, &session, &scenario.steps, within, each).await;
+                one_run(&door, &session, open, &scenario.steps, answer, each).await;
             door.end(&session).await;
-            // A session that never came up may only have waited for its
-            // worker to pull the image: the run goes once more, in a new
-            // fresh session, and the second decides.
+            // A session that never came up at the run's start may only have
+            // waited for its worker to pull the image: the run goes once
+            // more, in a new fresh session, and the second decides.
             if letter == 'u' && !fits(end_at, worst) {
                 letter = 'n';
                 if let Some((_, why)) = why.as_mut() {
@@ -311,7 +314,7 @@ async fn proof(args: &AgentProof) -> Seen {
             if letter == 'u' {
                 let first = why.as_ref().map(|(_, w)| w.clone()).unwrap_or_default();
                 let again = plan.session_again(index, run);
-                let second = one_run(&door, &again, &scenario.steps, within, each).await;
+                let second = one_run(&door, &again, open, &scenario.steps, answer, each).await;
                 door.end(&again).await;
                 (letter, why) = agent_proof::again_after(&first, second);
             }
@@ -331,7 +334,7 @@ async fn proof(args: &AgentProof) -> Seen {
                 }
             } else {
                 let session = plan.resume_session();
-                let seen = resume_check(&door, &session, &resume.ready, within, each).await;
+                let seen = resume_check(&door, &session, &resume.ready, answer, each).await;
                 door.end(&session).await;
                 seen
             },
@@ -377,27 +380,61 @@ fn door(args: &AgentProof, plan: &Plan) -> Result<Door, String> {
 }
 
 /// One run of a scenario in `session`: its letter, and for a run that did
-/// not pass, the step it stopped at and why.
+/// not pass, the step it stopped at and why, the opening being step 0. The
+/// run opens its fresh session with the ready path, `open`, when the agent
+/// has one, asked as the trial asks it: so its first step never meets a
+/// session still starting. A session that does not come up at the run's
+/// start reads `u`, to be run once more; one that does not come back after
+/// a suspend fails the run ([`agent_proof::not_up`]).
 async fn one_run(
     door: &Door,
     session: &str,
+    open: Option<&str>,
     steps: &[PlanStep],
-    within: Duration,
+    answer: u64,
     each: Duration,
 ) -> (char, Option<(u32, String)>) {
-    for (i, step) in steps.iter().enumerate() {
+    if let Some(ready) = open {
+        let request = format!(
+            "opening the session, {}",
+            agent_proof::request_words(Method::Get, ready)
+        );
+        let verdict = match door
+            .ask(session, Method::Get, ready, None, Reach::Open, answer, each)
+            .await
+        {
+            Ok(asked) => {
+                agent_proof::judge_step(&request, 200, None, &asked.answers, &asked.last_body)
+            }
+            Err(e) => StepVerdict::Nothing(format!("{request}: {e}")),
+        };
+        match verdict {
+            StepVerdict::Pass => {}
+            StepVerdict::Fail(why) => return ('f', Some((0, why))),
+            StepVerdict::Nothing(why) => return ('n', Some((0, why))),
+            StepVerdict::NeverCameUp(why) => {
+                let (letter, why) = agent_proof::not_up(true, why);
+                return (letter, Some((0, why)));
+            }
+        }
+    }
+    let reaches = agent_proof::reaches_of(steps, open.is_some());
+    for (i, (step, reach)) in steps.iter().zip(reaches).enumerate() {
         let n = i as u32 + 1;
-        let verdict = match step {
-            PlanStep::Request {
-                method,
-                path,
-                body,
-                status,
-                pattern,
-            } => {
+        let verdict = match (step, reach) {
+            (
+                PlanStep::Request {
+                    method,
+                    path,
+                    body,
+                    status,
+                    pattern,
+                },
+                Some(reach),
+            ) => {
                 let request = agent_proof::request_words(*method, path);
                 match door
-                    .ask(session, *method, path, body.as_deref(), within, each)
+                    .ask(session, *method, path, body.as_deref(), reach, answer, each)
                     .await
                 {
                     Ok(asked) => agent_proof::judge_step(
@@ -410,7 +447,7 @@ async fn one_run(
                     Err(e) => StepVerdict::Nothing(format!("{request}: {e}")),
                 }
             }
-            PlanStep::Suspend => {
+            _ => {
                 let (status, said) = door.suspend(session).await;
                 agent_proof::judge_suspend(status, &said)
             }
@@ -419,7 +456,11 @@ async fn one_run(
             StepVerdict::Pass => {}
             StepVerdict::Fail(why) => return ('f', Some((n, why))),
             StepVerdict::Nothing(why) => return ('n', Some((n, why))),
-            StepVerdict::NeverCameUp(why) => return ('u', Some((n, why))),
+            StepVerdict::NeverCameUp(why) => {
+                let (letter, why) =
+                    agent_proof::not_up(reach == Some(agent_proof::Reach::Fresh), why);
+                return (letter, Some((n, why)));
+            }
         }
     }
     ('p', None)
@@ -433,7 +474,7 @@ async fn resume_check(
     door: &Door,
     session: &str,
     ready: &str,
-    within: Duration,
+    answer: u64,
     each: Duration,
 ) -> ResumeSeen {
     let not = |why: String| ResumeSeen {
@@ -441,7 +482,7 @@ async fn resume_check(
         ..ResumeSeen::default()
     };
     let first = match door
-        .ask(session, Method::Get, ready, None, within, each)
+        .ask(session, Method::Get, ready, None, Reach::Open, answer, each)
         .await
     {
         Ok(asked) => asked,
@@ -462,7 +503,15 @@ async fn resume_check(
         return not(why);
     }
     let again = match door
-        .ask(session, Method::Get, ready, None, within, each)
+        .ask(
+            session,
+            Method::Get,
+            ready,
+            None,
+            Reach::AfterSuspend,
+            answer,
+            each,
+        )
         .await
     {
         Ok(asked) => asked,
@@ -509,6 +558,7 @@ mod tests {
                 ],
             }],
             resume: None,
+            open: Some("/healthz".into()),
         };
         let job = tenir_keeper::agent_proof::job_args(
             "https://agents.tenir-door.svc/growth/notes/_candidate/v1a2b3c4d",
