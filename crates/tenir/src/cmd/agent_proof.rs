@@ -19,9 +19,9 @@
 //! ([`tenir_keeper::agent_proof::judge_step`],
 //! [`tenir_keeper::agent_proof::judge_suspend`]), and a run stops at its
 //! first step that does not pass. Then it ends the session with `DELETE`
-//! on its `_tenir/session` path; an agent per tenant takes no `DELETE` of a
-//! tenant a caller names, and the session driver ends such a candidate
-//! session once it has been idle for ten minutes. Last, the resume check:
+//! on its `_tenir/session` path, the tenant's for an agent per tenant: on
+//! the candidate route the session driver ends a tenant the scenario account
+//! named. Last, the resume check:
 //! a fresh session's ready path, a suspend, and the ready path again, timed
 //! from its sending to the agent's answer.
 //!
@@ -42,7 +42,6 @@ use tenir_keeper::agent_proof::{
     self, BODY_BYTES_MAX, Plan, PlanStep, ResumeSeen, RunWhy, ScenarioSeen, Seen, StepVerdict,
 };
 use tenir_keeper::agent_trial::Class;
-use tenir_record::agent::Per;
 use tenir_record::scenario::Method;
 
 use super::agent_trial::{Asked, ask_until_each, body_within, chain, client_from, token_from};
@@ -90,7 +89,6 @@ struct Door {
     base: Url,
     token_file: PathBuf,
     header: &'static str,
-    per: Per,
 }
 
 impl Door {
@@ -205,12 +203,11 @@ impl Door {
         }
     }
 
-    /// Ends `session`, for an agent per session: a tenant a caller names is
-    /// not ended by `DELETE`, and the driver ends it once idle.
+    /// Ends `session`, or the tenant of that name for an agent per tenant:
+    /// on the candidate route the session driver ends a tenant the scenario
+    /// account named, so that a proof's runs never reach the cap of its
+    /// candidate sessions.
     async fn end(&self, session: &str) {
-        if self.per != Per::Session {
-            return;
-        }
         if let (Ok(url), Ok(token)) = (self.url("/_tenir/session"), self.token()) {
             let _ = self
                 .client
@@ -305,7 +302,6 @@ fn door(args: &AgentProof, plan: &Plan) -> Result<Door, String> {
         base,
         token_file: args.token_file.clone(),
         header: plan.header(),
-        per: plan.per,
     })
 }
 
@@ -471,7 +467,6 @@ mod tests {
             base: reqwest::Url::parse(base).unwrap(),
             token_file: "/t".into(),
             header: "tenir-session",
-            per: tenir_record::agent::Per::Session,
         };
         assert_eq!(
             door.url("/notes").unwrap().as_str(),

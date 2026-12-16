@@ -2725,6 +2725,39 @@ async fn a_tenant_named_in_tenir_tenant_is_ended_by_no_caller() {
     assert_eq!(r.fake.count("DeleteActor"), 0);
 }
 
+/// The team's scenario account ends a candidate tenant's session that it
+/// named in `Tenir-Tenant`, as it ends a candidate session: a proof of an
+/// agent per tenant ends each of its runs, so that its candidate sessions
+/// never reach their cap. The same end on the serving route is refused
+/// (above).
+#[tokio::test]
+async fn the_scenario_account_ends_a_candidate_tenant_it_named() {
+    let mut f = notes_file();
+    f.settings.per = tenir_record::agent::Per::Tenant;
+    let r = settled_rig(read(&f)).await;
+    let open = question(
+        "growth/notes/_candidate",
+        "/growth/notes/_candidate/v2/x",
+        Claims::Pod(SCENARIO_POD),
+        &[(TENANT_HEADER, "tenir-proof-1")],
+    );
+    let target = target(&r.ask(open).await).expect("the candidate tenant's session");
+    let actor = target.strip_prefix("growth/").unwrap().to_owned();
+    assert!(actor.starts_with("notes--p"), "{actor}");
+    assert!(r.fake.actor("growth", &actor).is_some());
+    let end = with_method(
+        question(
+            "growth/notes/_candidate",
+            "/growth/notes/_candidate/v2/_tenir/session",
+            Claims::Pod(SCENARIO_POD),
+            &[(TENANT_HEADER, "tenir-proof-1")],
+        ),
+        "DELETE",
+    );
+    assert_eq!(refusal(&r.ask(end).await).0, 204);
+    assert!(r.fake.actor("growth", &actor).is_none());
+}
+
 #[tokio::test]
 async fn a_request_past_at_once_suspends_the_quietest_idle_session_and_gets_in() {
     let r = settled_rig(quick(|f| {
