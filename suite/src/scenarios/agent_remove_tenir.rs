@@ -1097,12 +1097,17 @@ fn left_on_the_cluster(
 ) -> anyhow::Result<String> {
     use session_driver::{LEASE_NAME, NAME, QUOTA, TRIAL_ROLE, trial_guard, workers_reader};
     let team = tenir_record::Name::new(TEAM).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // The text's lines, joined, as a reader reads them.
+    let text = uninstall.replace("\n#   ", " ");
     for said in [
         "the door, in tenir-door",
-        "tenir-runs-<team> the team's session driver",
+        "in tenir-runs-<team>, the team's session driver",
+        "the keeper's right to try agents there (tenir-keeper-trial)",
+        "the driver's reader in the worker pool's namespace",
+        "cluster-wide, the guard on that right",
     ] {
         ensure!(
-            uninstall.contains(said),
+            text.contains(said),
             "the uninstall's text does not say {said:?} stays"
         );
     }

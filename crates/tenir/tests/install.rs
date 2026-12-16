@@ -221,11 +221,15 @@ fn uninstalling_says_what_to_delete_in_order_and_what_stays() {
     let stays = text
         .split("# What stays")
         .nth(1)
-        .expect("the text says what stays");
+        .expect("the text says what stays")
+        .replace("\n#   ", " ");
     for said in [
         "the door, in tenir-door",
-        "tenir-runs-<team> the team's session driver",
-        "agents' files",
+        "in tenir-runs-<team>, the team's session driver",
+        "the agents' files",
+        "the keeper's right to try agents there (tenir-keeper-trial)",
+        "the driver's reader in the worker pool's namespace",
+        "cluster-wide, the guard on that right",
         "keep answering their callers",
         "no longer reach them",
         "serves nobody",
