@@ -1478,9 +1478,9 @@ async fn every_failure_says_its_answer() {
 // ---- The suspend's reason chooses how ----
 
 /// The choice of a synchronous suspend, for each reason and each kind of agent:
-/// only an idle serving session, or one suspended for room, of an agent
-/// that keeps no files is suspended asynchronously; a candidate session of
-/// the same agent is suspended synchronously for every reason. Through the
+/// only a session suspended when idle or for room, of an agent that keeps no
+/// files, is suspended asynchronously; a candidate session as a serving one
+/// of the same agent, its scenario's own suspend synchronously. Through the
 /// stand-in, as Substrate is asked.
 #[tokio::test]
 async fn the_suspend_s_reason_chooses_how_for_each_kind_of_agent() {
@@ -1518,8 +1518,8 @@ async fn the_suspend_s_reason_chooses_how_for_each_kind_of_agent() {
         };
         for why in reasons {
             let session = r.control.get_actor(TEAM, &live).await.unwrap();
-            let asynchronous =
-                !keeps_files && !candidate && matches!(why, SuspendFor::Idle | SuspendFor::Room);
+            // A candidate session as a serving one.
+            let asynchronous = !keeps_files && matches!(why, SuspendFor::Idle | SuspendFor::Room);
             let want = if !asynchronous {
                 Durability::Synchronous
             } else {
