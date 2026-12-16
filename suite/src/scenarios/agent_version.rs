@@ -132,10 +132,11 @@ const NOTE: &str = "a note kept across new versions";
 /// what agent-first's placement again allows.
 const FLOW_WITHIN: Duration = Duration::from_secs(1800);
 
-/// The session driver's pass, as its file's reader runs it, with a margin
-/// for the clocks: a move of a suspended session and a template's delete
-/// each come at the driver's next pass.
-const DRIVER_PASSES: Duration = Duration::from_secs(2 * 15 + 30);
+/// Two of the session driver's passes, with a margin for the clocks: a
+/// move of a suspended session and a template's delete each come at the
+/// driver's next pass once it has read the file.
+const DRIVER_PASSES: Duration =
+    Duration::from_secs(2 * tenir_packs::render::session_driver::PASS_SECONDS + 30);
 
 /// notes' entry in the record at main's head.
 fn entry(keeper_repo: &std::path::Path) -> anyhow::Result<PlacedAgent> {
@@ -422,6 +423,35 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         );
     }
 
+    // Room for its three sessions: sessions the scenarios before left
+    // count towards sessions.max until they expire.
+    let max = usize::try_from(file1.settings.sessions.max)?;
+    let expire = Duration::from_secs(file1.settings.sessions.expire_after.seconds());
+    let room_from = Instant::now();
+    loop {
+        let others: Vec<(String, String, ate::ActorState)> = actors(cluster, &api, trace, "room")
+            .await?
+            .into_iter()
+            .filter(|(n, _, s)| {
+                n.starts_with(&format!("{AGENT}--"))
+                    && !n.starts_with(&format!("{AGENT}--p"))
+                    && *s != ate::ActorState::Deleting
+            })
+            .collect();
+        if others.len() + 3 <= max {
+            break;
+        }
+        ensure!(
+            room_from.elapsed() < expire + Duration::from_secs(60),
+            "sessions the scenarios before left still fill sessions.max {max} after expireAfter and a minute: {others:?}"
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    trace.say(format!(
+        "room for three sessions under sessions.max {max} after {:.0} s",
+        room_from.elapsed().as_secs_f64()
+    ));
+
     // 1. A session on v1, with a note.
     let before: Vec<String> = actors(cluster, &api, trace, "before")
         .await?
@@ -561,43 +591,58 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         .new_version_name(&super::common::head_record(&repo)?.workloads[&w].workload)
         .map_err(anyhow::Error::msg)?
         .to_string();
-    flow(
-        cluster,
-        trace,
+    // Up to the switch's change, with no idle tick: the keeper's run of
+    // ticks ends as soon as it opens it.
+    let switch3 = tenir_keeper::serving_trial::switch_title(&w, &v3, &lab);
+    let (opened, met) = drive_until(
         &keeper,
-        merged,
-        &[
-            tenir_keeper::materialise::beside_title(&w, &lab),
-            tenir_keeper::serving_trial::switch_title(&w, &v3, &lab),
-        ],
-        "alice's resize to 224Mi, marked move everyone",
+        cluster,
+        "avery",
+        FLOW_WITHIN,
+        Some(ONE_STATUS),
+        &|s| matches!(s, tenir_keeper::Status::Opened { title, .. } if *title == switch3),
+        false,
     )
     .await?;
-    let t3 = template_in(&repo, &v3)?;
-    let file3 = file(cluster)?;
+    for title in &opened {
+        trace.say(format!("the keeper opened: {title}"));
+    }
     ensure!(
-        file3.settings.move_everyone.as_ref().map(|m| m.as_str()) == Some(v3.as_str()),
-        "notes' file marks {:?} move everyone, not {v3}",
-        file3.settings.move_everyone
+        met && opened == [tenir_keeper::materialise::beside_title(&w, &lab), switch3.clone()],
+        "after alice's resize to 224Mi, marked move everyone, the keeper opened {opened:?} and {} its switch",
+        if met { "opened" } else { "went idle before" }
     );
-    // Opens while the moves are due: each open, and its session ended.
+    trace.say(format!(
+        "alice's resize to 224Mi, marked move everyone: from the merge to the switch's change, {:.0} s",
+        merged.elapsed().as_secs_f64()
+    ));
+    let t3 = template_in(&repo, &v3)?;
+    // From the switch's merge, the keeper ticks on, and between its ticks
+    // caller-a opens a session and ends it, again and again, until both
+    // sessions are on v3: the opens that the driver's moves hold behind
+    // the agent's lock take longer.
     let moving = Instant::now();
     let mut opens: Vec<f64> = Vec::new();
     let mut n = 0;
     loop {
+        let (status, _) = crate::keeper::tick_once(&keeper, cluster, "avery").await?;
+        ensure!(
+            !matches!(status, tenir_keeper::Status::Opened { .. }),
+            "the keeper opened another change while the moves were due: {status:?}"
+        );
         let (t_old, _) = template_of(cluster, &api, &old).await?;
         let (t_new, _) = template_of(cluster, &api, &new).await?;
         if t_old == t3 && t_new == t3 {
             trace.say(format!(
-                "MOVED: ver-old and ver-new read v3's template {t3} {:.1} s after the keeper went idle",
+                "MOVED: ver-old and ver-new read v3's template {t3} {:.1} s after the switch's change opened",
                 moving.elapsed().as_secs_f64()
             ));
             break;
         }
         ensure!(
-            moving.elapsed() < DRIVER_PASSES,
-            "the sessions did not move to v3 within {} s: ver-old on {t_old}, ver-new on {t_new}",
-            DRIVER_PASSES.as_secs()
+            moving.elapsed() < ONE_STATUS + DRIVER_PASSES,
+            "the sessions did not move to v3 within {} s of the switch's change: ver-old on {t_old}, ver-new on {t_new}",
+            (ONE_STATUS + DRIVER_PASSES).as_secs()
         );
         n += 1;
         let name = format!("ver-open-{n}");
@@ -610,7 +655,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             &format!("{base}/notes"),
             None,
         )?;
-        opens.push(took);
+        if answer.status == 200 {
+            opens.push(took);
+        }
         trace.say(format!(
             "an open while the moves are due: {} in {took:.3} s",
             answer.status
@@ -625,6 +672,23 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             None,
         );
     }
+    let (opened, _) = drive_until(
+        &keeper,
+        cluster,
+        "avery",
+        FLOW_WITHIN,
+        Some(ONE_STATUS),
+        &|_| false,
+        true,
+    )
+    .await?;
+    ensure!(opened.is_empty(), "after the switch, the keeper opened {opened:?}");
+    let file3 = file(cluster)?;
+    ensure!(
+        file3.settings.move_everyone.as_ref().map(|m| m.as_str()) == Some(v3.as_str()),
+        "notes' file marks {:?} move everyone, not {v3}",
+        file3.settings.move_everyone
+    );
     let longest = opens.iter().copied().fold(0.0_f64, f64::max);
     let line = format!(
         "an open behind the moves on the agent's lock: {} opens while the moves were due, the longest {longest:.3} s (kubectl exec included)",
@@ -649,7 +713,29 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     );
     trace.say("ver-old reads its note on v3: the kept files moved with the session");
 
-    // 4. v1 and v2 dropped, and their templates gone.
+    // 4. v1 and v2 dropped, and their templates gone. Sessions left by the
+    // scenarios before move too, at their idle suspend; a candidate
+    // session a trial did not end goes after 10 idle minutes.
+    let off = Instant::now();
+    loop {
+        let on: Vec<(String, String, ate::ActorState)> = actors(cluster, &api, trace, "before-the-drops")
+            .await?
+            .into_iter()
+            .filter(|(_, t, s)| (*t == t1 || *t == t2) && *s != ate::ActorState::Deleting)
+            .collect();
+        if on.is_empty() {
+            trace.say(format!(
+                "no actor is left on v1 or v2 {:.0} s after the moves",
+                off.elapsed().as_secs_f64()
+            ));
+            break;
+        }
+        ensure!(
+            off.elapsed() < suspend_after + Duration::from_secs(45) + DRIVER_PASSES,
+            "actors are still on v1 or v2: {on:?}"
+        );
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
     let merged = Instant::now();
     flow(
         cluster,
