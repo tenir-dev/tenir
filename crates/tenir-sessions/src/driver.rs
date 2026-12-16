@@ -2327,8 +2327,9 @@ impl<L: Lease> Driver<L> {
 
     /// Suspends a session, for `why`, synchronously or not as
     /// [`durability_for`] decides: synchronously for every reason but an
-    /// idle session's, and for an idle one when its template keeps files, so
-    /// that they are in storage when it returns. A
+    /// idle session's or a room's, and for those when its template keeps
+    /// files or it is a candidate session, so that what it keeps is in
+    /// storage when it returns. A
     /// session whose template the file no longer names is suspended
     /// synchronously too, and so is one whose template Substrate holds with
     /// other content than the file's: what it keeps is what Substrate holds.
@@ -3692,20 +3693,27 @@ pub fn version_of<'a>(agent: &'a DriverFile, session: &ate::Actor) -> Option<&'a
 /// How `session` is suspended for `why`, from the file alone: the one
 /// place that decides.
 ///
-/// | Why | Keeps files | Keeps none |
-/// | --- | --- | --- |
-/// | [`SuspendFor::Idle`] | synchronously | asynchronously |
-/// | [`SuspendFor::Room`] | synchronously | asynchronously |
-/// | [`SuspendFor::Save`] | synchronously | synchronously |
-/// | [`SuspendFor::Draining`] | synchronously | synchronously |
-/// | [`SuspendFor::Scenario`] | synchronously | synchronously |
+/// | Why | Keeps files | Keeps none, a serving session | Keeps none, a candidate session |
+/// | --- | --- | --- | --- |
+/// | [`SuspendFor::Idle`] | synchronously | asynchronously | synchronously |
+/// | [`SuspendFor::Room`] | synchronously | asynchronously | synchronously |
+/// | [`SuspendFor::Save`] | synchronously | synchronously | synchronously |
+/// | [`SuspendFor::Draining`] | synchronously | synchronously | synchronously |
+/// | [`SuspendFor::Scenario`] | synchronously | synchronously | synchronously |
 ///
-/// A session whose version is not known is suspended synchronously. The
-/// driver also asks Substrate what it holds before it suspends
-/// asynchronously.
+/// A candidate session is suspended synchronously for every reason: a
+/// scenario's suspend call answers that a candidate session suspended
+/// already has its last save in storage, and that is true only when every
+/// suspend of it waited for storage. Candidate sessions are few and short
+/// lived, so the wait costs little. A session whose version is not known
+/// is suspended synchronously. The driver also asks Substrate what it
+/// holds before it suspends asynchronously.
 pub fn durability_for(agent: &DriverFile, session: &ate::Actor, why: SuspendFor) -> Durability {
+    let candidate = crate::names::agent_of(session.name())
+        .is_some_and(|(_, kind)| kind == crate::names::Kind::Candidate);
     match why {
         SuspendFor::Save | SuspendFor::Draining | SuspendFor::Scenario => Durability::Synchronous,
+        SuspendFor::Idle | SuspendFor::Room if candidate => Durability::Synchronous,
         SuspendFor::Idle | SuspendFor::Room => match version_of(agent, session) {
             Some(t) if !keeps_files(&t.template) => Durability::Asynchronous,
             _ => Durability::Synchronous,

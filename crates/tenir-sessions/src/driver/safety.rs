@@ -1478,8 +1478,10 @@ async fn every_failure_says_its_answer() {
 // ---- The suspend's reason chooses how ----
 
 /// The choice of a synchronous suspend, for each reason and each kind of agent:
-/// only an idle session of an agent that keeps no files is suspended
-/// asynchronously. Through the stand-in, as Substrate is asked.
+/// only an idle serving session, or one suspended for room, of an agent
+/// that keeps no files is suspended asynchronously; a candidate session of
+/// the same agent is suspended synchronously for every reason. Through the
+/// stand-in, as Substrate is asked.
 #[tokio::test]
 async fn the_suspend_s_reason_chooses_how_for_each_kind_of_agent() {
     let r = rig().await;
@@ -1487,15 +1489,39 @@ async fn the_suspend_s_reason_chooses_how_for_each_kind_of_agent() {
     let bare = crate::testing::file("bare", &[("v1", &[])], "v1", 10);
     let reasons = [
         SuspendFor::Idle,
+        SuspendFor::Room,
         SuspendFor::Save,
         SuspendFor::Draining,
         SuspendFor::Scenario,
     ];
-    for (agent, keeps_files) in [(&keeps, true), (&bare, false)] {
-        let live = running(&r, agent, &format!("reasons-{keeps_files}")).await;
+    let scenario = crate::testing::scenario();
+    for (agent, keeps_files, candidate) in [
+        (&keeps, true, false),
+        (&bare, false, false),
+        (&keeps, true, true),
+        (&bare, false, true),
+    ] {
+        let name = format!("reasons-{keeps_files}-{candidate}");
+        let live = if candidate {
+            let version = agent.settings.new_sessions.as_str();
+            let actor = open(&r, agent, &session(&scenario, &name).on(version))
+                .await
+                .unwrap()
+                .actor
+                .name()
+                .to_owned();
+            assert!(actor.contains("--p"), "{actor}");
+            r.control.resume_actor(TEAM, &actor).await.unwrap();
+            actor
+        } else {
+            running(&r, agent, &name).await
+        };
         for why in reasons {
             let session = r.control.get_actor(TEAM, &live).await.unwrap();
-            let want = if keeps_files || why != SuspendFor::Idle {
+            let asynchronous = !keeps_files
+                && !candidate
+                && matches!(why, SuspendFor::Idle | SuspendFor::Room);
+            let want = if !asynchronous {
                 Durability::Synchronous
             } else {
                 Durability::Asynchronous
@@ -1513,7 +1539,10 @@ async fn the_suspend_s_reason_chooses_how_for_each_kind_of_agent() {
                 Durability::Synchronous => ate::DurabilityMode::Synchronous,
                 Durability::Asynchronous => ate::DurabilityMode::Asynchronous,
             };
-            assert_eq!(asked, mode, "{why:?}, keeps files: {keeps_files}");
+            assert_eq!(
+                asked, mode,
+                "{why:?}, keeps files: {keeps_files}, candidate: {candidate}"
+            );
             r.control.resume_actor(TEAM, &live).await.unwrap();
         }
     }
