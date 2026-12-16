@@ -70,8 +70,11 @@
 //!    - that the sessions moved: Agent Substrate's worker of A, B and C is
 //!      read before the upgrade, with the pool's workers (the pods its
 //!      label names); after it, B and C each run on a worker that is new and
-//!      their old ones are gone, and A, once read, runs on a new one. The
-//!      longest call of B and of C that began during the roll is printed;
+//!      their old ones are gone, A, once read, runs on a new one, and the
+//!      session driver's log says it suspended B and C for a draining
+//!      worker. A resume that the router holds inside the answer's time
+//!      reads to the caller as a plain answer, so the longest call of B and
+//!      of C that began during the roll is printed beside those lines;
 //!    - after the last step: session A, still `SUSPENDED` under the same
 //!      actor, reads its note (a snapshot written before the upgrade,
 //!      resumed after it on the new workers); B reads its note; C
@@ -1234,6 +1237,28 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
                     wrong.push(format!("{line}: no worker of the pool after the upgrade"));
                 } else if pool_before.iter().any(|p| p == now) {
                     wrong.push(format!("{line}: it runs on a worker from before the roll"));
+                }
+            }
+            // The driver's own lines that it suspended B and C for a
+            // draining worker: the resume the router then held inside a
+            // plain answer.
+            let log = super::fault_worker::driver_log(cluster)?;
+            trace.write("driver-after-the-upgrade.log", &log);
+            for (session, actor) in [("B", &session_b.name), ("C", &session_c.name)] {
+                let suspends = super::fault_worker::suspends_of(&log, actor);
+                let draining: Vec<&str> = suspends
+                    .iter()
+                    .filter(|(why, _)| *why == "Draining")
+                    .map(|(_, line)| line.trim())
+                    .collect();
+                trace.say(format!(
+                    "WORKERS: the driver's log says it suspended {session} ({actor}) for a draining worker {} times: {draining:?}",
+                    draining.len()
+                ));
+                if draining.is_empty() {
+                    wrong.push(format!(
+                        "the driver's log says no suspend of {session} ({actor}) for a draining worker: its move was not the drain's"
+                    ));
                 }
             }
             if let Some(entry) = entry {
