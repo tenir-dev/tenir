@@ -421,6 +421,67 @@ pub fn placed_agent_file(
     file_of(&placed.workload, &form, versions, live, charter, false)
 }
 
+/// The going back of a placed agent, in `head`, to an earlier version of
+/// `base` whose form `head`'s charter no longer renders as the template the
+/// version recorded when it stopped serving new sessions: that template
+/// never served, so such a form is a new version, placed beside and tried,
+/// never served again at once. The gate's rules cannot render, so this one
+/// lives with the renderer, and the gate's callers run it beside them.
+pub fn back_faults(
+    base: &tenir_record::Snapshot,
+    head: &tenir_record::Snapshot,
+) -> Vec<tenir_record::RecordError> {
+    let mut faults = Vec::new();
+    for (cluster, platform) in &head.platforms {
+        let (Some(before), Some(charter)) =
+            (base.platforms.get(cluster), head.charters.get(cluster))
+        else {
+            continue;
+        };
+        for (i, entry) in platform.agents.iter().enumerate() {
+            let Some(was) = before.agents.iter().find(|a| a.workload == entry.workload) else {
+                continue;
+            };
+            let Ok(name) = entry.version_name() else {
+                continue;
+            };
+            if was.version_name().ok().as_ref() == Some(&name) {
+                continue;
+            }
+            let Some(back) = was
+                .earlier
+                .iter()
+                .find(|e| e.name == name && e.is_of(&entry.form()))
+            else {
+                continue;
+            };
+            let Some(recorded) = &back.template else {
+                continue;
+            };
+            let alone = PlacedAgent {
+                earlier: Vec::new(),
+                next: None,
+                ..entry.clone()
+            };
+            let rendered = placed_agent_file(&alone, charter)
+                .ok()
+                .and_then(|f| f.template_of(&name).map(|t| t.name.clone()));
+            if rendered.as_ref() != Some(recorded) {
+                faults.push(tenir_record::RecordError {
+                    path: format!("platform/{cluster}/platform.yaml"),
+                    field: format!("agents[{i}]"),
+                    message: format!(
+                        "places {} back on its earlier version {name}, whose form the charter now renders as {}, not as {recorded}, the template it served with: that template never served, so the form is a new version, placed beside and tried",
+                        entry.workload,
+                        rendered.unwrap_or_else(|| "no template".to_owned())
+                    ),
+                });
+            }
+        }
+    }
+    faults
+}
+
 /// A team's name that `tenir-runs-<team>` can be made of: a task's render
 /// holds to the same limit.
 fn team_fits(team: &Name) -> Result<(), String> {

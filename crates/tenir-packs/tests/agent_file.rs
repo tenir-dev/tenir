@@ -1013,3 +1013,62 @@ fn a_placed_agent_s_file_names_each_live_version_and_one_version_renders_as_befo
         "the tried template serves"
     );
 }
+
+/// Going back to an earlier version is refused when the head's charter no
+/// longer renders its form as the template the version recorded when it
+/// stopped serving new sessions: that template never served. With the
+/// same charter it passes. Fails when the gate takes field equality alone.
+#[test]
+fn going_back_is_refused_when_the_charter_renders_the_earlier_form_otherwise() {
+    use tenir_packs::render::agent::back_faults;
+    use tenir_record::platform::PlacedAgent;
+
+    let mut snapshot = tree();
+    let charter = charter_with_credential(&snapshot);
+    snapshot.charters.insert(name("lab"), charter.clone());
+    let (w, workload) = release_helper(&snapshot);
+    let first = PlacedAgent::of(&w, &workload, None).unwrap();
+    let recorded = tenir_packs::render::agent::placed_agent_file(&first, &charter)
+        .unwrap()
+        .templates[0]
+        .name
+        .clone();
+    let mut next = workload.clone();
+    next.image = ImageRef::parse(
+        "ghcr.io/acme/agents/release-helper@sha256:9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0",
+    )
+    .unwrap();
+    let serving = first
+        .beside(&w, &next)
+        .unwrap()
+        .switched()
+        .unwrap()
+        .unwrap()
+        .recording(Some(recorded));
+    let back = serving.back_to(&w, &workload).unwrap().unwrap();
+    let platform = |entry: PlacedAgent| {
+        let mut s = snapshot.clone();
+        let p = s.platforms.values_mut().next().unwrap();
+        p.agents = vec![entry];
+        s
+    };
+    let base = platform(serving);
+    let head = platform(back);
+    assert_eq!(back_faults(&base, &head), Vec::new(), "the same charter");
+    let mut changed = head.clone();
+    let mut credential = changed.charters[&name("lab")].credentials[&name("growth-openai")].clone();
+    credential.env = Some("LLM_API_KEY".into());
+    changed
+        .charters
+        .get_mut(&name("lab"))
+        .unwrap()
+        .credentials
+        .insert(name("growth-openai"), credential);
+    let faults = back_faults(&base, &changed);
+    assert_eq!(faults.len(), 1, "{faults:#?}");
+    assert!(
+        faults[0].message.contains("that template never served"),
+        "{}",
+        faults[0].message
+    );
+}
