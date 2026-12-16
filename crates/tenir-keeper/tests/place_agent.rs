@@ -6363,7 +6363,7 @@ async fn a_new_version_is_placed_beside_tried_given_to_new_sessions_and_its_earl
         .clone()
         .unwrap();
     assert!(
-        args[2].ends_with(&format!("/growth/release-helper/_candidate/{v2}/")),
+        args[2].ends_with(&format!("/growth/release-helper/_candidate/{v2}")),
         "{args:?}"
     );
     let said = keeper.agents_said()[&workload("growth/release-helper")].clone();
@@ -6460,15 +6460,22 @@ async fn a_refused_new_version_leaves_the_old_one_serving_and_a_new_image_is_pla
     let entry = helper_entry(&keeper);
     assert_eq!(entry.without_next(), first, "the old version serves on");
     assert!(entry.next.is_some(), "the refused one stays beside");
-    let on = tenir_githost::ChangeRef {
-        number: placed_by,
-        branch: String::new(),
-    };
-    let said: Vec<String> = bodies(&keeper, &on)
-        .into_iter()
-        .filter(|b| b.contains("<!-- tenir:serving-trial refused "))
+    // Said once, on the owner's pull request that brought the change.
+    let said: Vec<(u64, String)> = (1..=placed_by)
+        .flat_map(|number| {
+            let on = tenir_githost::ChangeRef {
+                number,
+                branch: String::new(),
+            };
+            bodies(&keeper, &on)
+                .into_iter()
+                .filter(|b| b.contains("<!-- tenir:serving-trial refused "))
+                .map(move |b| (number, b))
+        })
         .collect();
     assert_eq!(said.len(), 1, "{said:#?}");
+    assert!(said[0].0 < placed_by, "on the owner's change: {said:#?}");
+    let said: Vec<String> = said.into_iter().map(|(_, b)| b).collect();
     assert!(said[0].contains("serves every caller as before"), "{}", said[0]);
     let statuses = ticks_for(&keeper, &door, 3).await;
     assert!(opened_titles(&statuses).is_empty(), "{statuses:#?}");
