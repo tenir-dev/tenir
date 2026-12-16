@@ -645,6 +645,10 @@ pub struct Seen {
     /// What stopped the Job before it could ask, when something did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The first end of a session the session driver did not take, said
+    /// once: it tells nothing of the runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
     /// Whether reasons were cut to fit the termination message.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut: bool,
@@ -665,7 +669,7 @@ pub fn line(seen: &Seen) -> String {
 /// alone do not fit, the line holds none, and says why.
 pub fn line_within(seen: &Seen) -> String {
     let mut seen = seen.clone();
-    for error in seen.error.iter_mut() {
+    for error in seen.error.iter_mut().chain(seen.end.iter_mut()) {
         *error = shown_within(error, WHY_CHARS_MAX);
     }
     if let Some(why) = seen.resume.as_mut().and_then(|r| r.why.as_mut()) {
@@ -743,6 +747,9 @@ pub fn read(log: &str) -> Option<Seen> {
             }
             if let Some(error) = seen.error.as_mut() {
                 *error = tenir_secrets::filter(error).text;
+            }
+            if let Some(end) = seen.end.as_mut() {
+                *end = tenir_secrets::filter(&shown_within(end, WHY_CHARS_MAX)).text;
             }
             seen
         })
@@ -1096,6 +1103,16 @@ pub fn evidence(
                 Share::Undecided => Some(StepResult::Failed),
             },
             checks,
+        });
+    }
+    // An end of a session that the driver did not take tells nothing of
+    // the runs: said once, as a check that could not be run.
+    if let (Some(end), Some(first)) = (&seen.end, steps.first_mut()) {
+        first.checks.push(CheckRecord {
+            name: "ends".into(),
+            result: CheckResult::Unknown,
+            at: finished,
+            evidence: end.clone(),
         });
     }
     if plan.resume.is_some() {

@@ -89,6 +89,8 @@ struct Door {
     base: Url,
     token_file: PathBuf,
     header: &'static str,
+    /// The first end of a session not taken, to be said once.
+    odd_end: std::sync::Mutex<Option<String>>,
 }
 
 impl Door {
@@ -211,16 +213,40 @@ impl Door {
     /// on the candidate route the session driver ends a tenant the scenario
     /// account named, so that a proof's runs never reach the cap of its
     /// candidate sessions.
+    ///
+    /// The first end answered other than 204, or 404 for a session that
+    /// was never opened, is kept to be said once in the proof's result: it
+    /// tells nothing of the runs.
     async fn end(&self, session: &str) {
-        if let (Ok(url), Ok(token)) = (self.url("/_tenir/session"), self.token()) {
-            let _ = self
-                .client
-                .delete(url)
-                .header(AUTHORIZATION, token)
-                .header(self.header, session)
-                .timeout(Duration::from_secs(agent_proof::END_WITHIN_SECONDS))
-                .send()
-                .await;
+        let (Ok(url), Ok(token)) = (self.url("/_tenir/session"), self.token()) else {
+            return;
+        };
+        let odd = match self
+            .client
+            .delete(url)
+            .header(AUTHORIZATION, token)
+            .header(self.header, session)
+            .timeout(Duration::from_secs(agent_proof::END_WITHIN_SECONDS))
+            .send()
+            .await
+        {
+            Ok(answer) if matches!(answer.status().as_u16(), 204 | 404) => None,
+            Ok(answer) => {
+                let status = answer.status().as_u16();
+                Some(format!(
+                    "the end of the session {session} was answered {status}: {}",
+                    body_within(answer, 4096).await.trim()
+                ))
+            }
+            Err(e) => Some(format!(
+                "the end of the session {session} got no answer: {}",
+                chain(&e.without_url())
+            )),
+        };
+        if let (Some(odd), Ok(mut first)) = (odd, self.odd_end.lock())
+            && first.is_none()
+        {
+            *first = Some(odd);
         }
     }
 }
@@ -311,6 +337,7 @@ async fn proof(args: &AgentProof) -> Seen {
             },
         );
     }
+    seen.end = door.odd_end.lock().ok().and_then(|mut e| e.take());
     seen
 }
 
@@ -345,6 +372,7 @@ fn door(args: &AgentProof, plan: &Plan) -> Result<Door, String> {
         base,
         token_file: args.token_file.clone(),
         header: plan.header(),
+        odd_end: std::sync::Mutex::default(),
     })
 }
 
@@ -501,6 +529,7 @@ mod tests {
             base: reqwest::Url::parse(base).unwrap(),
             token_file: "/t".into(),
             header: "tenir-session",
+            odd_end: std::sync::Mutex::default(),
         };
         assert_eq!(
             door.url("/notes").unwrap().as_str(),
