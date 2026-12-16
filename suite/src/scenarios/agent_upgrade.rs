@@ -102,8 +102,8 @@ use tenir_substrate::control::{ActorExt, ate};
 
 use super::sessions::{Session, patiently, sessions, try_later_of, wait_for};
 use super::{
-    AGENT, Answer, CALLERS, Caller, Calls, LEASE, RUNS, STILL_RESUMING, TEAM, Trace, callers,
-    notes_of, place_notes,
+    AGENT, Answer, CALLERS, Caller, Calls, LEASE, RUNS, STILL_RESUMING, TEAM, Trace, notes_of,
+    place_notes,
 };
 use crate::cluster::Cluster;
 use crate::scenarios::common::{self, lab};
@@ -863,7 +863,8 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     trace.say(format!(
         "notes is placed and the platform built at Agent Substrate {older}, by the keeper with the previous packs"
     ));
-    callers(cluster, &placed.client)?;
+    // place_notes made the callers, and returned once Tenir let them in,
+    // after notes' trial.
     let text = cluster.kubectl(&[
         "-n",
         RUNS,
