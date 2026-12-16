@@ -415,6 +415,17 @@ pub enum SuspendFor {
     Scenario,
 }
 
+/// The words of the agent's `Saved` Event for a synchronous suspend of
+/// `actor` for `why`: its files are in storage. A scenario's suspend
+/// records them in a series of the session's own, written at once the
+/// first time in a window, up to 16 such series open at once for the
+/// agent, past which it is counted in the agent's shared series; a second
+/// suspend of one session inside a window is counted and written at the
+/// window's end ([`crate::events`]).
+pub fn saved_said(actor: &str, why: SuspendFor) -> String {
+    format!("saved session {actor} to storage, synchronously ({why:?})")
+}
+
 /// Why the driver reverts a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevertFor {
@@ -1123,8 +1134,13 @@ impl<L: Lease> Driver<L> {
 
     /// Records an Event about `agent`, on its ConfigMap.
     fn note(&self, agent: &str, reason: Reason, message: String) {
+        self.note_of(agent, reason, "", message);
+    }
+
+    /// [`Driver::note`], in the series of `subject`.
+    fn note_of(&self, agent: &str, reason: Reason, subject: &str, message: String) {
         if let Some(events) = &self.events {
-            events.record(events.agent(agent), reason, message);
+            events.record_of(events.agent(agent), reason, subject, message);
         }
     }
 
@@ -1427,6 +1443,13 @@ impl<L: Lease> Driver<L> {
 
     pub fn atespace(&self) -> &str {
         &self.atespace
+    }
+
+    /// The team's scenario account, the one caller of the candidate route
+    /// and of a candidate session's suspend. `None` for a team whose runs
+    /// namespace would not be a name.
+    pub fn scenario(&self) -> Option<&Caller> {
+        self.scenario.as_ref()
     }
 
     pub fn leadership(&self) -> &Arc<Leadership<L>> {
@@ -2148,6 +2171,16 @@ impl<L: Lease> Driver<L> {
         ))
     }
 
+    /// The state Agent Substrate reads `actor` in now: `None` when it does
+    /// not hold the actor. One `GetActor`.
+    pub async fn state_of(&self, actor: &str) -> Result<Option<ate::ActorState>, Error> {
+        match self.control.get_actor(&self.atespace, actor).await {
+            Ok(found) => Ok(Some(found.state())),
+            Err(ControlError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Whether Agent Substrate holds `actor`, in any state: one read, with
     /// no lock, for an end asked of a session that may not exist
     /// (`DELETE …/_tenir/session`), so that a caller sending fresh names
@@ -2389,10 +2422,20 @@ impl<L: Lease> Driver<L> {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(actor.to_owned(), began);
-                self.note(
+                // A scenario's save is a series of the session's own, which
+                // the scenario reads: written at once the first time in a
+                // window, while the agent has fewer than 16 such series
+                // open; the other saves share the agent's one series.
+                let subject = if why == SuspendFor::Scenario {
+                    actor
+                } else {
+                    ""
+                };
+                self.note_of(
                     agent.agent.as_str(),
                     Reason::Saved,
-                    format!("saved session {actor} to storage, synchronously ({why:?})"),
+                    subject,
+                    saved_said(actor, why),
                 );
             }
             Ok(Suspended::Crashed { message, .. }) => self.note(
@@ -3683,9 +3726,12 @@ pub fn version_of<'a>(agent: &'a DriverFile, session: &ate::Actor) -> Option<&'a
 /// | [`SuspendFor::Draining`] | synchronously | synchronously |
 /// | [`SuspendFor::Scenario`] | synchronously | synchronously |
 ///
-/// A session whose version is not known is suspended synchronously. The
-/// driver also asks Substrate what it holds before it suspends
-/// asynchronously.
+/// A candidate session is suspended as a serving session of the same
+/// agent is: only a scenario's own suspend call waits for storage, so that
+/// a proof neither makes a serving caller wait for a candidate's save when
+/// room is made nor holds the sweep. A session whose version is not known
+/// is suspended synchronously. The driver also asks Substrate what it
+/// holds before it suspends asynchronously.
 pub fn durability_for(agent: &DriverFile, session: &ate::Actor, why: SuspendFor) -> Durability {
     match why {
         SuspendFor::Save | SuspendFor::Draining | SuspendFor::Scenario => Durability::Synchronous,

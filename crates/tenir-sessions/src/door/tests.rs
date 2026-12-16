@@ -993,14 +993,22 @@ async fn a_route_of_another_team_or_an_agent_not_held_is_refused() {
 #[tokio::test]
 async fn the_driver_s_own_paths_are_answered_by_the_driver_and_get_no_target() {
     let r = rig().await;
-    // The scenario's suspend, and any other call: not built.
+    // Any other call, and the scenario's suspend from a listed caller on
+    // the serving route: not offered, in words that say what is.
     for path in ["_tenir", "_TeNiR/suspend", "%5ftEnIr", "_t%65nir/x"] {
         let (status, body, _) = refusal(
             &r.ask(serving(path, Claims::Pod(LISTED_POD), Some("s1")))
                 .await,
         );
         assert_eq!(status, 501, "{path}: {body}");
-        assert!(body.contains("_tenir/suspend"), "{body}");
+        assert_eq!(
+            body,
+            format!(
+                "{}\n",
+                not_offered("growth", Some(&crate::testing::scenario()))
+            ),
+            "{path}"
+        );
     }
     // The session's path takes DELETE alone, in any spelling.
     for path in ["_tenir/session", "%5Ftenir/session", "_TENIR/Session"] {
@@ -2621,7 +2629,8 @@ async fn delete_on_the_session_path_ends_the_caller_s_own_session_and_no_other()
             None
         )
     );
-    // Another method on the path, and the scenario's suspend, not built.
+    // Another method on the path, and the scenario's suspend from a
+    // listed caller, not offered.
     let q = with_method(end_of(Claims::Pod(LISTED_POD), "s1"), "GET");
     let id = request_id(&q);
     assert_eq!(
@@ -3637,3 +3646,443 @@ async fn a_list_read_before_a_session_opened_keeps_when_its_last_answer_ended() 
 mod faults;
 mod names;
 mod versions;
+
+/// The team's scenario account, the one caller of a candidate session's
+/// suspend.
+const SCENARIO: &str = "system:serviceaccount:tenir-runs-growth:tenir-scenario";
+
+/// A question on `notes`' candidate route for version `v2`, at `rest`.
+fn on_candidate(rest: &str, who: Claims<'_>, session: &str) -> CheckRequest {
+    question(
+        "growth/notes/_candidate",
+        &format!("/growth/notes/_candidate/v2/{rest}"),
+        who,
+        &[(SESSION_HEADER, session)],
+    )
+}
+
+/// `POST …/_tenir/suspend` of `who`'s `session`: on the candidate route
+/// when `candidate_route`, else on the serving route.
+fn suspend_of(who: Claims<'_>, session: &str, candidate_route: bool) -> CheckRequest {
+    let q = if candidate_route {
+        on_candidate("_tenir/suspend", who, session)
+    } else {
+        question(
+            "growth/notes",
+            "/growth/notes/_tenir/suspend",
+            who,
+            &[(SESSION_HEADER, session)],
+        )
+    };
+    with_method(q, "POST")
+}
+
+/// The scenario account's candidate session `session` of `notes`, opened
+/// by one request and resumed by the stand-in router as the real one does:
+/// its actor.
+async fn candidate_running(r: &Rig, session: &str) -> String {
+    let answer = r
+        .ask(on_candidate("whoami", Claims::Pod(SCENARIO), session))
+        .await;
+    let actor = target(&answer)
+        .unwrap_or_else(|| panic!("{session}: {answer:?}"))
+        .strip_prefix("growth/")
+        .unwrap()
+        .to_owned();
+    assert!(actor.starts_with("notes--p"), "{actor}");
+    assert_eq!(r.fake.request("growth", &actor).status, 200, "{session}");
+    assert_eq!(state(r, &actor), ActorState::Running);
+    actor
+}
+
+/// A scenario's suspend of its candidate session: synchronous, through the
+/// act an idle suspend is, and answered 204 only once Agent Substrate has
+/// answered the suspend, the save in storage; the next request resumes the
+/// session through the router, as any request does.
+#[tokio::test]
+async fn a_scenario_s_suspend_answers_204_once_its_candidate_session_is_saved() {
+    let r = rig_with(notes()).await;
+    let actor = candidate_running(&r, "p").await;
+    r.fake.write_file("growth", &actor, "/data/note", b"kept");
+    r.fake.delay("SuspendActor", Duration::from_millis(800));
+    let asked = std::time::Instant::now();
+    let answer = r.ask(suspend_of(Claims::Pod(SCENARIO), "p", true)).await;
+    let took = asked.elapsed();
+    assert_eq!(refusal(&answer), (204, String::new(), None));
+    assert!(target(&answer).is_none());
+    assert!(
+        took >= Duration::from_millis(800),
+        "answered after {took:?}"
+    );
+    // At the answer: suspended, synchronously, the save made.
+    assert_eq!(state(&r, &actor), ActorState::Suspended);
+    assert_eq!(r.fake.suspend_modes(), [DurabilityMode::Synchronous]);
+    assert!(r.fake.last_save("growth", &actor).is_some());
+    assert!(!r.fake.upload_pending("growth", &actor));
+    // The next request resumes it, with what it kept.
+    let again = r
+        .ask(on_candidate("whoami", Claims::Pod(SCENARIO), "p"))
+        .await;
+    assert_eq!(target(&again), Some(format!("growth/{actor}")));
+    assert_eq!(r.fake.request("growth", &actor).status, 200);
+    assert_eq!(state(&r, &actor), ActorState::Running);
+    assert!(
+        r.fake
+            .files("growth", &actor)
+            .get("/data/note")
+            .is_some_and(|kept| kept.as_slice() == b"kept"),
+        "the note did not survive the suspend"
+    );
+    assert_eq!(r.fake.count("CreateActor"), 1);
+    assert_eq!(r.fake.count("SuspendActor"), 1);
+}
+
+/// No caller but the team's scenario account, and no route but the
+/// candidate one, has a call that suspends a session: each gets the
+/// driver's 501 for a call it does not offer, in words that say who may
+/// send it, and nothing is suspended.
+#[tokio::test]
+async fn only_the_scenario_account_on_the_candidate_route_may_suspend_a_session() {
+    let r = rig_with(notes()).await;
+    let (serving_actor, _) = let_in(&r, Claims::Pod(LISTED_POD), "p").await;
+    let candidate_actor = candidate_running(&r, "p").await;
+    let trial = "system:serviceaccount:tenir-runs-growth:tenir-trial";
+    for (q, what) in [
+        (
+            suspend_of(Claims::Pod(LISTED_POD), "p", false),
+            "a listed caller, serving",
+        ),
+        (
+            suspend_of(Claims::Actor(LISTED_ACTOR), "p", false),
+            "a listed actor, serving",
+        ),
+        (
+            suspend_of(Claims::Pod(SCENARIO), "p", false),
+            "the scenario account, serving",
+        ),
+        (
+            suspend_of(Claims::Pod(LISTED_POD), "p", true),
+            "a listed caller, candidate",
+        ),
+        (
+            suspend_of(Claims::Pod(UNLISTED_POD), "p", true),
+            "an unlisted caller, candidate",
+        ),
+        (
+            suspend_of(Claims::Pod(trial), "p", true),
+            "the trial account, candidate",
+        ),
+        (
+            with_method(
+                question(
+                    "growth/notes",
+                    "/growth/notes/%5FTenir/Suspend/",
+                    Claims::Pod(LISTED_POD),
+                    &[(SESSION_HEADER, "p")],
+                ),
+                "POST",
+            ),
+            "a listed caller, serving, another spelling",
+        ),
+    ] {
+        let answer = r.ask(q).await;
+        let (status, body, retry) = refusal(&answer);
+        assert_eq!((status, retry), (501, None), "{what}: {body}");
+        assert!(target(&answer).is_none(), "{what}");
+        assert!(
+            body.contains("_tenir/suspend")
+                && body.contains("pod:tenir-runs-growth/tenir-scenario")
+                && body.contains("_candidate/<version>/"),
+            "{what}: {body}"
+        );
+    }
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+    assert_eq!(state(&r, &serving_actor), ActorState::Running);
+    assert_eq!(state(&r, &candidate_actor), ActorState::Running);
+}
+
+/// A scenario's suspend of a session that is not running says so, with a
+/// status the Job tells from a failure: 404 for no such session, 409 for
+/// one suspended already or being ended; a crashed one is a failure, 503
+/// with no `Retry-After`; another method than `POST`, 405.
+#[tokio::test]
+async fn a_scenario_s_suspend_of_a_session_that_does_not_run_says_why() {
+    let r = rig_with(notes()).await;
+    // None under this name.
+    let (status, body, retry) =
+        refusal(&r.ask(suspend_of(Claims::Pod(SCENARIO), "none", true)).await);
+    assert_eq!((status, retry), (404, None), "{body}");
+    assert!(body.contains("no session"), "{body}");
+    // Suspended already, after its own suspend.
+    let actor = candidate_running(&r, "p").await;
+    let q = suspend_of(Claims::Pod(SCENARIO), "p", true);
+    assert_eq!(refusal(&r.ask(q.clone()).await).0, 204);
+    let (status, body, retry) = refusal(&r.ask(q).await);
+    assert_eq!((status, retry), (409, None), "{body}");
+    assert!(body.contains("suspended already"), "{body}");
+    assert_eq!(r.fake.count("SuspendActor"), 1, "nothing asked again");
+    // Being ended: its end waits on a slow delete.
+    let ending = candidate_running(&r, "end").await;
+    r.fake.delay("DeleteActor", Duration::from_millis(800));
+    let end = tokio::spawn({
+        let mut client = AuthorizationClient::new(r.channel().await);
+        let q = with_method(
+            on_candidate("_tenir/session", Claims::Pod(SCENARIO), "end"),
+            "DELETE",
+        );
+        async move { client.check(q).await.unwrap().into_inner() }
+    });
+    under_way(&r, "DeleteActor").await;
+    let (status, body, retry) =
+        refusal(&r.ask(suspend_of(Claims::Pod(SCENARIO), "end", true)).await);
+    assert_eq!((status, retry), (409, None), "{body}");
+    assert!(body.contains("end is under way"), "{body}");
+    assert_eq!(refusal(&end.await.unwrap()).0, 204);
+    assert!(r.fake.actor("growth", &ending).is_none());
+    // Crashed: a failure of the agent's session.
+    let crashing = candidate_running(&r, "crash").await;
+    r.fake.kill_sandbox("growth", &crashing);
+    let (status, body, retry) = refusal(
+        &r.ask(suspend_of(Claims::Pod(SCENARIO), "crash", true))
+            .await,
+    );
+    assert_eq!((status, retry), (503, None), "{body}");
+    assert!(body.contains("crashed"), "{body}");
+    // Another method.
+    let q = with_method(
+        on_candidate("_tenir/suspend", Claims::Pod(SCENARIO), "p"),
+        "GET",
+    );
+    let id = request_id(&q);
+    assert_eq!(
+        refusal(&r.ask(q).await),
+        (
+            405,
+            format!("{}\n", Sentence::OnlyPost.sentence("growth", &id)),
+            None
+        )
+    );
+    assert_eq!(state(&r, &actor), ActorState::Suspended);
+    assert_eq!(r.fake.count("SuspendActor"), 1);
+}
+
+/// A scenario's suspend whose save outlasts the driver's wait is answered
+/// 503 with `Retry-After`, never 204 before the save; the suspend goes on,
+/// and the retry reads 409, suspended already.
+#[tokio::test]
+async fn a_scenario_s_suspend_that_outlasts_its_wait_is_503_and_the_save_goes_on() {
+    let r = rig_with(notes()).await;
+    r.door.set_suspend_call_wait(Duration::from_millis(400));
+    let actor = candidate_running(&r, "p").await;
+    r.fake.delay("SuspendActor", Duration::from_millis(1200));
+    let q = suspend_of(Claims::Pod(SCENARIO), "p", true);
+    let id = request_id(&q);
+    let (status, body, retry) = refusal(&r.ask(q.clone()).await);
+    assert_eq!((status, retry.as_deref()), (503, Some("2")), "{body}");
+    assert_eq!(
+        body,
+        format!("{}\n", Sentence::Later.sentence("growth", &id))
+    );
+    assert_ne!(state(&r, &actor), ActorState::Suspended);
+    // A second suspend while the first runs: try later, and none more.
+    let (status, _, retry) = refusal(&r.ask(q.clone()).await);
+    assert_eq!((status, retry.as_deref()), (503, Some("2")));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(state(&r, &actor), ActorState::Suspended);
+    let (status, body, _) = refusal(&r.ask(q).await);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(r.fake.count("SuspendActor"), 1);
+}
+
+/// The driver gives up its wait for a scenario's suspend three seconds
+/// before the door gives up its question, on that route alone: one number
+/// in two crates.
+#[test]
+fn the_driver_waits_for_a_scenario_s_suspend_less_than_the_door_does() {
+    use tenir_packs::render::door as render;
+    let door: u64 = render::SUSPEND_ANSWER_TIMEOUT
+        .strip_suffix('s')
+        .and_then(|s| s.parse().ok())
+        .unwrap();
+    assert_eq!(SUSPEND_CALL_WAIT.as_secs() + 3, door);
+    assert_eq!(render::SUSPEND_CALL, SUSPEND_CALL);
+    assert_eq!(render::RESERVED, RESERVED);
+}
+
+/// Another team's scenario account is no caller of this team's candidate
+/// route: its suspend call gets the 501 of a call not offered, and its
+/// request on the route the refusal of the candidate route; nothing is
+/// opened or suspended.
+#[tokio::test]
+async fn another_team_s_scenario_account_is_refused_on_this_team_s_candidate_route() {
+    let r = rig_with(notes()).await;
+    let actor = candidate_running(&r, "p").await;
+    let theirs = "system:serviceaccount:tenir-runs-claims:tenir-scenario";
+    let (status, body, _) = refusal(&r.ask(suspend_of(Claims::Pod(theirs), "p", true)).await);
+    assert_eq!(status, 501, "{body}");
+    assert!(
+        body.contains("pod:tenir-runs-growth/tenir-scenario alone"),
+        "{body}"
+    );
+    let (status, body, _) = refusal(
+        &r.ask(on_candidate("whoami", Claims::Pod(theirs), "p"))
+            .await,
+    );
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("the candidate route of notes"), "{body}");
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+    assert_eq!(r.fake.count("CreateActor"), 1);
+    assert_eq!(state(&r, &actor), ActorState::Running);
+}
+
+/// `notes`, serving per tenant, with tenants named by its listed callers.
+fn notes_per_tenant() -> DriverFile {
+    let mut f = crate::driver::tests::notes_file();
+    f.settings.per = tenir_record::agent::Per::Tenant;
+    f.settings.tenants_from = f.settings.callers.clone();
+    read(&f)
+}
+
+/// A question of `who` on `notes`' candidate route for `v2`, at `rest`,
+/// naming `tenant` in `Tenir-Tenant`.
+fn on_candidate_as(rest: &str, who: Claims<'_>, tenant: &str) -> CheckRequest {
+    question(
+        "growth/notes/_candidate",
+        &format!("/growth/notes/_candidate/v2/{rest}"),
+        who,
+        &[(TENANT_HEADER, tenant)],
+    )
+}
+
+/// A proof of an agent that serves per tenant runs as a tenant of its own
+/// on the candidate route and ends it with `DELETE …/_tenir/session` and
+/// `Tenir-Tenant`: the scenario account's own candidate actor goes, and the
+/// serving tenant of the same name, which a listed caller reaches, stays.
+#[tokio::test]
+async fn the_scenario_account_ends_its_candidate_tenant_and_nothing_else() {
+    let r = rig_with(notes_per_tenant()).await;
+    // A serving tenant "t1", named by a caller trusted to name it.
+    let serving = r
+        .ask(question(
+            "growth/notes",
+            "/growth/notes/x",
+            Claims::Pod(LISTED_POD),
+            &[(TENANT_HEADER, "t1")],
+        ))
+        .await;
+    let serving = target(&serving)
+        .unwrap()
+        .strip_prefix("growth/")
+        .unwrap()
+        .to_owned();
+    // The scenario account's candidate tenant "t1".
+    let answer = r
+        .ask(on_candidate_as("whoami", Claims::Pod(SCENARIO), "t1"))
+        .await;
+    let candidate = target(&answer)
+        .unwrap_or_else(|| panic!("{answer:?}"))
+        .strip_prefix("growth/")
+        .unwrap()
+        .to_owned();
+    assert!(candidate.starts_with("notes--p"), "{candidate}");
+    assert_ne!(candidate, serving);
+    // The end.
+    let end = with_method(
+        on_candidate_as("_tenir/session", Claims::Pod(SCENARIO), "t1"),
+        "DELETE",
+    );
+    let (status, body, _) = refusal(&r.ask(end.clone()).await);
+    assert_eq!(status, 204, "{body}");
+    assert!(
+        r.fake.actor("growth", &candidate).is_none(),
+        "its own candidate actor goes"
+    );
+    assert!(
+        r.fake.actor("growth", &serving).is_some(),
+        "the serving tenant stays"
+    );
+    // Again: nothing of its own is left to end.
+    assert_eq!(refusal(&r.ask(end).await).0, 404);
+    // A listed caller cannot end the candidate tenant: the candidate route is
+    // not its own; nor the serving tenant, which is shared.
+    let (status, _, _) = refusal(
+        &r.ask(with_method(
+            on_candidate_as("_tenir/session", Claims::Pod(LISTED_POD), "t1"),
+            "DELETE",
+        ))
+        .await,
+    );
+    assert_eq!(status, 403);
+    let (status, _, _) = refusal(
+        &r.ask(with_method(
+            question(
+                "growth/notes",
+                "/growth/notes/_tenir/session",
+                Claims::Pod(LISTED_POD),
+                &[(TENANT_HEADER, "t1")],
+            ),
+            "DELETE",
+        ))
+        .await,
+    );
+    assert_eq!(status, 403);
+    assert!(r.fake.actor("growth", &serving).is_some());
+}
+
+/// A candidate session of an agent that keeps no files, suspended
+/// asynchronously to make room for a serving caller's session: the
+/// scenario's suspend call then reads 409, which says nothing of storage,
+/// and never 204, which only its own synchronous suspend gives.
+#[tokio::test]
+async fn a_candidate_suspended_asynchronously_for_room_reads_409_and_never_204() {
+    let mut f = crate::testing::agent_file("notes", &[("v1", &[]), ("v2", &[])], "v1", 200);
+    f.settings.at_once = 1;
+    f.settings.answer_within = every("1s");
+    let r = settled_rig(read(&f)).await;
+    let q = on_candidate("whoami", Claims::Pod(SCENARIO), "p");
+    let id = request_id(&q);
+    let actor = target(&r.ask(q).await)
+        .unwrap()
+        .strip_prefix("growth/")
+        .unwrap()
+        .to_owned();
+    assert_eq!(r.fake.request("growth", &actor).status, 200);
+    r.door.logged(&line(&id, 200));
+    // A serving caller's new session makes room: the candidate is suspended
+    // as a serving session of this agent would be, asynchronously.
+    let (serving, _) = let_in(&r, Claims::Pod(LISTED_POD), "s1").await;
+    assert_ne!(serving, actor);
+    assert_eq!(state(&r, &actor), ActorState::Suspended);
+    assert_eq!(r.fake.suspend_modes(), [DurabilityMode::Asynchronous]);
+    let (status, body, _) = refusal(&r.ask(suspend_of(Claims::Pod(SCENARIO), "p", true)).await);
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body.contains("suspended already") && !body.contains("storage"),
+        "{body}"
+    );
+    assert_eq!(r.fake.count("SuspendActor"), 1, "no suspend asked again");
+}
+
+/// A session that reads running at the call's first read and suspended at
+/// the suspend's own read, so that no `SuspendActor` is asked: 409, never
+/// 204, since a 204 comes only from a synchronous suspend this call made.
+#[tokio::test]
+async fn a_scenario_s_suspend_that_made_no_call_reads_409() {
+    let r = rig_with(notes()).await;
+    let actor = candidate_running(&r, "p").await;
+    // Each read answers what it read 400 ms before.
+    r.fake.delay_answer("GetActor", Duration::from_millis(400));
+    let asking = tokio::spawn({
+        let mut client = AuthorizationClient::new(r.channel().await);
+        let q = suspend_of(Claims::Pod(SCENARIO), "p", true);
+        async move { client.check(q).await.unwrap().into_inner() }
+    });
+    // Inside the call's own read, which has read RUNNING and answers it
+    // 400 ms later; the session is suspended now.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    r.fake.set_state("growth", &actor, ActorState::Suspended);
+    let (status, body, _) = refusal(&asking.await.unwrap());
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("suspended already"), "{body}");
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+}
