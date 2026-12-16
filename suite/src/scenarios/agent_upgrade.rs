@@ -1152,17 +1152,22 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         &[("B", &session_b.uid), ("C", &session_c.uid)],
     )
     .await;
-    let opened_titles = drive?;
+    // A drive that failed still has what the sessions saw judged and said
+    // below, before its error ends the scenario.
+    let (opened_titles, drive_error) = match drive {
+        Ok(titles) => (titles, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
     for title in &opened_titles {
         trace.say(format!("the keeper opened: {title}"));
     }
 
     // 4. Each judged on its own.
-    let mut failed = Vec::new();
-    let mut judged = |step: &str, outcome: anyhow::Result<()>| {
+    let failed = std::cell::RefCell::new(Vec::new());
+    let judged = |step: &str, outcome: anyhow::Result<()>| {
         if let Err(e) = outcome {
             trace.say(format!("FAILED, {step}: {e:#}"));
-            failed.push(format!("{step}: {e:#}"));
+            failed.borrow_mut().push(format!("{step}: {e:#}"));
         }
     };
     let held = crate::keeper::held_for_drivers();
@@ -1177,25 +1182,6 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         entry
             .context("the upgrade's changelog entry")
             .and_then(|e| drivers_led(e, trace)),
-    );
-    judged(
-        "Agent Substrate's move",
-        substrate_upgrade::moved(cluster, &head, &opened_titles, &newer, &images, &installed),
-    );
-    judged(
-        "every step of the upgrade passed",
-        entry
-            .context("the upgrade's changelog entry")
-            .and_then(|e| {
-                let not: Vec<String> = e
-                    .steps
-                    .iter()
-                    .filter(|s| s.result != Some(StepResult::Passed))
-                    .map(|s| format!("{} {:?}", s.id, s.result))
-                    .collect();
-                ensure!(not.is_empty(), "steps that did not pass: {not:?}");
-                Ok(())
-            }),
     );
     judged("session B running as the workers rolled", {
         let said = match &b_at_roll {
@@ -1322,6 +1308,36 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             Err(anyhow::anyhow!("{}", faults.join("; ")))
         }
     });
+
+    // A failed drive leaves the platform not as the judgements after this
+    // need: its error ends the scenario, with the failures judged above.
+    if let Some(e) = drive_error {
+        let failed = failed.borrow();
+        return Err(if failed.is_empty() {
+            e
+        } else {
+            e.context(format!("and, judged before: {}", failed.join("; ")))
+        });
+    }
+    judged(
+        "Agent Substrate's move",
+        substrate_upgrade::moved(cluster, &head, &opened_titles, &newer, &images, &installed),
+    );
+    judged(
+        "every step of the upgrade passed",
+        entry
+            .context("the upgrade's changelog entry")
+            .and_then(|e| {
+                let not: Vec<String> = e
+                    .steps
+                    .iter()
+                    .filter(|s| s.result != Some(StepResult::Passed))
+                    .map(|s| format!("{} {:?}", s.id, s.result))
+                    .collect();
+                ensure!(not.is_empty(), "steps that did not pass: {not:?}");
+                Ok(())
+            }),
+    );
 
     // After the last step: A, B, C, then a new session.
     judged(
@@ -1542,6 +1558,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             title.starts_with("Move agent-substrate ") && !title.ends_with(": done")
         }),
     );
+    let failed = failed.into_inner();
     ensure!(failed.is_empty(), "{}", failed.join("; "));
     Ok(())
 }
