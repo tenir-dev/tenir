@@ -1099,22 +1099,10 @@ fn door_replaced(
         "DOOR: deleted the door pod {} on {}, whose key relay ran {relay}",
         old.name, old.node
     ));
+    // A read first, then a look for the new pod: at least one read is made
+    // while the pod is replaced.
     let mut reads = 0;
     let new = loop {
-        let now = pods(cluster, DOOR, &door_selector())?;
-        let fresh = now
-            .iter()
-            .find(|p| p.ready && !p.deleting && !before.iter().any(|b| b.name == p.name));
-        if let Some(fresh) = fresh {
-            break fresh.clone();
-        }
-        ensure!(
-            deleted.elapsed() < BACK_WITHIN,
-            "no new door pod is ready {} s after the delete of {}, so the door is left with one pod: {now:?}\n{}",
-            BACK_WITHIN.as_secs(),
-            old.name,
-            pods_said(cluster, DOOR)
-        );
         read_note(
             calls,
             a,
@@ -1132,8 +1120,27 @@ fn door_replaced(
             )
         })?;
         reads += 1;
+        let now = pods(cluster, DOOR, &door_selector())?;
+        let fresh = now
+            .iter()
+            .find(|p| p.ready && !p.deleting && !before.iter().any(|b| b.name == p.name));
+        if let Some(fresh) = fresh {
+            break fresh.clone();
+        }
+        ensure!(
+            deleted.elapsed() < BACK_WITHIN,
+            "no new door pod is ready {} s after the delete of {}, so the door is left with one pod: {now:?}\n{}",
+            BACK_WITHIN.as_secs(),
+            old.name,
+            pods_said(cluster, DOOR)
+        );
         std::thread::sleep(DOOR_READ_EVERY);
     };
+    ensure!(
+        reads >= 1,
+        "no read was made while the door pod {} was replaced",
+        old.name
+    );
     let ready_after = deleted.elapsed();
     let runs = new.images.get("key-relay").cloned().unwrap_or_default();
     ensure!(
@@ -1141,24 +1148,58 @@ fn door_replaced(
         "the new door pod {}'s key relay runs {runs}, not {relay}, the image of the pod it replaced",
         new.name
     );
-    let took = read_note(
-        calls,
-        a,
-        base,
-        Some(&new.ip),
-        "after-door",
-        "caller-a reads after-door through the new door pod",
-        note,
-    )?;
+    // The new pod is ready while Envoy serves, which may be before its key
+    // relay's first fetch of the API server's keys has reached Envoy: a
+    // read it refuses 401 then is tried again, every 3 s, for one of the
+    // relay's fetch periods and half a minute.
+    let keys_within = Duration::from_secs(u64::from(door::KEY_RELAY_EVERY_SECONDS) + 30);
+    let started = Instant::now();
+    let mut refused = 0;
+    let through_new = loop {
+        let (answer, _) = patiently_at(
+            calls,
+            Some(&new.ip),
+            "after-door",
+            "caller-a reads after-door through the new door pod",
+            a,
+            "GET",
+            &format!("{base}/notes"),
+            None,
+        )?;
+        if answer.status == 401 && started.elapsed() < keys_within {
+            refused += 1;
+            std::thread::sleep(Duration::from_secs(3));
+            continue;
+        }
+        break answer;
+    };
+    let took = started.elapsed();
+    ensure!(
+        through_new.status == 200,
+        "the read through the new door pod {} at {}: {} {} after {:.1} s, {refused} reads refused 401 before it (tried again on 401 for {} s at most)",
+        new.name,
+        new.ip,
+        through_new.status,
+        through_new.body,
+        took.as_secs_f64(),
+        keys_within.as_secs()
+    );
+    ensure!(
+        notes_of(&through_new.body)? == [note],
+        "the read through the new door pod read {:?}, not its note",
+        through_new.body
+    );
     Ok(format!(
-        "after the delete of {}, {reads} reads through the Service, every {} s, each answered with the note, until the new pod {} on {} was ready {:.0} s after the delete (at most {} s); its key relay runs {runs}, the image of the pod it replaced; a read sent to the new pod at {} answered with the note in {took:.1} s with its tries: its key relay fetched the API server's keys, which verified caller-a's token, and its certificates were issued, with Tenir gone",
+        "after the delete of {}, {reads} reads through the Service, every {} s, each answered with the note, until the new pod {} on {} was ready {:.0} s after the delete (at most {} s); its key relay runs {runs}, the image of the pod it replaced; a read sent to the new pod at {} answered with the note {:.1} s after the first try, {refused} tries refused 401 before it (tried again on 401 for {} s at most): its key relay fetched the API server's keys, which verified caller-a's token, and its certificates were issued, with Tenir gone",
         old.name,
         DOOR_READ_EVERY.as_secs(),
         new.name,
         new.node,
         ready_after.as_secs_f64(),
         BACK_WITHIN.as_secs(),
-        new.ip
+        new.ip,
+        took.as_secs_f64(),
+        keys_within.as_secs()
     ))
 }
 
