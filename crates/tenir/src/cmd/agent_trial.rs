@@ -500,6 +500,7 @@ mod tests {
             Sentence::NoSession => "SentenceNoSession",
             Sentence::SharedTenant => "SharedTenant",
             Sentence::OnlyDelete => "OnlyDelete",
+            Sentence::OnlyPost => "OnlyPost",
         };
         for issuer in [Issuer::ApiServer, Issuer::Substrate] {
             for refusal in [
@@ -580,6 +581,7 @@ mod tests {
             (404, Sentence::NoSession),
             (403, Sentence::SharedTenant),
             (405, Sentence::OnlyDelete),
+            (405, Sentence::OnlyPost),
         ] {
             kinds.insert(sentence_kind(sentence));
             for id in ["", "7a384ead"] {
@@ -607,13 +609,14 @@ mod tests {
             ),
             (503, "this session driver does not hold the lease"),
             (500, "the door's question carries no HTTP request"),
-            (
-                501,
-                "growth's session driver does not answer this _tenir/ call yet",
-            ),
         ] {
             answers.push((status, said.to_owned()));
         }
+        let scenario = tenir_record::agent::scenario_caller(&tenir_record::Name::new("growth").unwrap());
+        answers.push((
+            501,
+            tenir_sessions::door::not_offered("growth", scenario.as_ref()),
+        ));
         for (status, said) in &answers {
             assert_eq!(
                 classify(*status, said, None, false),
@@ -634,8 +637,8 @@ mod tests {
             assert_eq!(classify(503, &said, None, false), Class::Crashed, "{said}");
         }
         // Every kind has an example: 13 refusals, 3 bad requests, 4
-        // failures of their own and 10 fixed sentences.
-        assert_eq!(kinds.len(), 13 + 3 + 4 + 10, "{kinds:?}");
+        // failures of their own and 11 fixed sentences.
+        assert_eq!(kinds.len(), 13 + 3 + 4 + 11, "{kinds:?}");
     }
 
     /// A stand-in door: each request takes the next step's time, then

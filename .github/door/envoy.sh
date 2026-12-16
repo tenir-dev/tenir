@@ -2986,7 +2986,7 @@ else
   grep -qF 'suspended already' "${work}/body" || fail "real driver: scenario suspend: the 409 does not say why"
   expect 200 "real driver: scenario suspend, the scenario account, susp after its suspend" \
     -H "Authorization: Bearer ${scenario_pod}" -H "Tenir-Session: susp" "${candidate}/whoami"
-  [[ "$(echoed '.headers["ate-target-actor"][0]')" == "growth/${suspending}" ]] ||
+  [[ "$(jq -r '.headers["ate-target-actor"][0] // empty' "${work}/body" 2>/dev/null)" == "growth/${suspending}" ]] ||
     fail "real driver: scenario suspend: the next request reached $(echoed '.headers["ate-target-actor"][0]')"
   wait_state ".placed[\"${suspending}\"][0] == \"running\"" 5 ||
     fail "real driver: scenario suspend: ${suspending} was not resumed by its next request"

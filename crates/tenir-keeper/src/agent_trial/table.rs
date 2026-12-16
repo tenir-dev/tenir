@@ -232,7 +232,7 @@ const ROUTER_RESUME_FAILED: &str = "error resuming actor ";
 /// a test of the `tenir` crate lists through an exhaustive match on each
 /// type. An agent's ready path says none of them; one that does is read as
 /// the driver's, and the trial tells nothing.
-const DRIVER_WORDS: [&str; 26] = [
+const DRIVER_WORDS: [&str; 27] = [
     // Every fixed sentence, a lease, a route of another team's, and an
     // agent the driver serves no file of.
     "session driver",
@@ -261,6 +261,7 @@ const DRIVER_WORDS: [&str; 26] = [
     "there is no session of yours under this name to end",
     "is shared by every caller trusted to name it",
     "_tenir/session path takes DELETE alone",
+    "_tenir/suspend path takes POST alone",
 ];
 
 /// Whether a measured start was taken, and if not, why.
