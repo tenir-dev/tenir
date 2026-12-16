@@ -1241,7 +1241,14 @@ where
                         self.held_switch(record, tried, &switched, found).await;
                         return Ok(None);
                     }
-                    *placed = switched;
+                    // The version that served records its template, which
+                    // its sessions stay on whatever a later charter renders.
+                    *placed = switched.recording(
+                        record
+                            .charters
+                            .get(cluster)
+                            .and_then(|c| materialise::serving_template(tried.agent, c)),
+                    );
                 } else {
                     placed.trying = false;
                 }

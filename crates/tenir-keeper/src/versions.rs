@@ -85,8 +85,13 @@ fn earlier_templates(
         .earlier
         .iter()
         .filter_map(|e| {
-            file.template_of(&e.name)
-                .map(|t| (e.name.to_string(), t.name.clone()))
+            // The template it recorded when it stopped serving new
+            // sessions, which its sessions are on, whatever the charter
+            // renders today.
+            e.template
+                .clone()
+                .or_else(|| file.template_of(&e.name).map(|t| t.name.clone()))
+                .map(|t| (e.name.to_string(), t))
         })
         .collect())
 }
@@ -315,7 +320,7 @@ where
                 continue;
             };
             if let crate::materialise::PlaceAgain::Place(Ok(entry), _) =
-                crate::materialise::place_again(placed, w, file)
+                crate::materialise::place_again(placed, w, file, record.charters.get(&self.cluster))
                 && !entry.kept_apart().is_empty()
             {
                 let words = crate::materialise::held_beside_words(&entry);

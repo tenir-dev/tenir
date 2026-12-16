@@ -403,7 +403,12 @@ pub fn shared_waits(fields: &[&str]) -> String {
 /// else is placed over it again. A file that is the version that serves, or
 /// one of its earlier versions, takes the next version off. An earlier
 /// version comes back as the version new sessions get without a trial.
-pub fn place_again(placed: &PlacedAgent, workload: &WorkloadRef, file: &Workload) -> PlaceAgain {
+pub fn place_again(
+    placed: &PlacedAgent,
+    workload: &WorkloadRef,
+    file: &Workload,
+    charter: Option<&tenir_record::Charter>,
+) -> PlaceAgain {
     if agent_placed_as_accepted(placed, file) && placed.next.is_none() {
         return PlaceAgain::AsAccepted;
     }
@@ -446,10 +451,52 @@ pub fn place_again(placed: &PlacedAgent, workload: &WorkloadRef, file: &Workload
     if !shared.is_empty() {
         return PlaceAgain::Waits(shared_waits(&shared));
     }
-    if let Some(back) = placed.back_to(workload, file) {
-        return PlaceAgain::Place(back.map(Box::new), How::Back);
+    // An earlier version serves again without a trial only while its form
+    // still renders the template it served with: a charter change can
+    // render it otherwise, and that template never served.
+    if let Some(back) = placed.back_to(workload, file)
+        && still_renders(placed, file, charter)
+    {
+        return PlaceAgain::Place(
+            back.map(|entry| {
+                Box::new(entry.recording(charter.and_then(|c| serving_template(placed, c))))
+            }),
+            How::Back,
+        );
     }
     PlaceAgain::Place(placed.beside(workload, file).map(Box::new), How::Beside)
+}
+
+/// The name of the template that `placed`'s own version renders with
+/// `charter`: what a version records when it stops serving new sessions.
+pub fn serving_template(placed: &PlacedAgent, charter: &tenir_record::Charter) -> Option<String> {
+    let name = placed.version_name().ok()?;
+    let file = tenir_packs::render::agent::placed_agent_file(placed, charter).ok()?;
+    file.template_of(&name).map(|t| t.name.clone())
+}
+
+/// Whether the earlier version of `placed` that `file` is still renders the
+/// template it recorded when it stopped serving new sessions. A version that
+/// recorded none, or a charter that is not there, is taken as it is.
+fn still_renders(
+    placed: &PlacedAgent,
+    file: &Workload,
+    charter: Option<&tenir_record::Charter>,
+) -> bool {
+    let (Some(back), Some(charter)) = (placed.earlier_of(file), charter) else {
+        return true;
+    };
+    let Some(recorded) = &back.template else {
+        return true;
+    };
+    let Ok(entry) = PlacedAgent::of(&placed.workload, file, None) else {
+        return false;
+    };
+    let entry = PlacedAgent {
+        version: Some(back.name.clone()),
+        ..entry
+    };
+    serving_template(&entry, charter).as_ref() == Some(recorded)
 }
 
 /// The branch of the change that places `entry` over a placed agent, `how`:
@@ -493,7 +540,7 @@ pub fn overtaken_again(
                 .get(&workload)
                 .filter(|dir| accepts_agent(dir))?
                 .workload;
-            match place_again(placed, &workload, file) {
+            match place_again(placed, &workload, file, record.charters.get(cluster)) {
                 PlaceAgain::Place(Ok(entry), how) => Some(place_branch(branch_prefix, &entry, how)),
                 _ => None,
             }
@@ -601,7 +648,7 @@ pub async fn materialise<H: GitHost + Sync>(
             let mut again_entry = None;
             let mut how = How::Again;
             if let Some(placed) = again {
-                match place_again(placed, workload, file) {
+                match place_again(placed, workload, file, charter) {
                     // Its next version beside: its trial decides, and says
                     // what it does (`crate::serving_trial`).
                     PlaceAgain::AsAccepted | PlaceAgain::Beside => continue,

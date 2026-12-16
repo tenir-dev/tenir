@@ -186,6 +186,15 @@ pub struct AgentVersion {
     /// credential's host while the version is live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<Name>,
+    /// The name of the actor template the version served with, recorded
+    /// when it stopped serving new sessions. A charter change, such as the
+    /// variable of the model's credential, can render the same fields as
+    /// another template; the sessions on the version stay on this one. So
+    /// Tenir looks for actors on this name before it drops the version, and
+    /// serves new sessions with the version again only while its fields
+    /// still render this name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
 }
 
 impl AgentVersion {
@@ -436,6 +445,7 @@ impl PlacedAgent {
                 .map(|k| k.files.clone())
                 .unwrap_or_default(),
             model: self.reach.model.clone(),
+            template: None,
         })
     }
 
@@ -624,6 +634,21 @@ impl PlacedAgent {
         dirs.sort();
         dirs.dedup();
         dirs
+    }
+
+    /// This entry with `template` recorded on its last earlier version, the
+    /// one that served until the change that makes this entry.
+    pub fn recording(mut self, template: Option<String>) -> Self {
+        if let Some(last) = self.earlier.last_mut() {
+            last.template = template;
+        }
+        self
+    }
+
+    /// This entry with nothing recorded on its last earlier version, so
+    /// that it compares with [`Self::switched`] and [`Self::back_to`].
+    pub fn unrecorded(&self) -> Self {
+        self.clone().recording(None)
     }
 
     /// This entry without its earlier version `name`, if it has one.

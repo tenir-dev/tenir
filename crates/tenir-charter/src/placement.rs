@@ -149,8 +149,9 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
             // over it, and tried again. Over an agent that serves, a new
             // version is placed beside it, its next version serves once it
             // passed, and an earlier version serves again.
-            let switched =
-                was.is_some_and(|was| was.switched().and_then(Result::ok).as_ref() == Some(entry));
+            let switched = was.is_some_and(|was| {
+                was.switched().and_then(Result::ok).as_ref() == Some(&entry.unrecorded())
+            });
             if let Some(was) = was
                 .filter(|was| !(was.trying && entry.trying))
                 .filter(|_| !switched)
@@ -292,12 +293,11 @@ fn version_faults(
             faults.push(format!(
                 "places beside {w} a next version that is the version it serves"
             ));
-        } else if let Some(earlier) = entry.earlier_of(&form) {
-            faults.push(format!(
-                "places beside {w} its earlier version {} as a next version: an earlier version served, and serves again as the version new sessions get, without a trial",
-                earlier.name
-            ));
         }
+        // A next version in the form of an earlier one is placed beside,
+        // and tried, only when that form no longer renders the template it
+        // served with, as after a charter change: only the keeper, which
+        // renders, can tell, and a version beside serves nobody untried.
         let shared = entry.shared_differs(&form);
         if !shared.is_empty() {
             faults.push(format!(
@@ -331,7 +331,7 @@ fn version_faults(
             .collect();
         earlier.extend(was.as_version().ok());
         if name(entry).as_ref() != Some(&back.name)
-            || entry.earlier != earlier
+            || entry.unrecorded().earlier != earlier
             || entry.next.is_some()
         {
             faults.push(format!(

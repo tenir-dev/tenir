@@ -105,6 +105,13 @@
               "type": "null"
             }
           ]
+        },
+        "template": {
+          "description": "The name of the actor template the version served with, recorded\nwhen it stopped serving new sessions. A charter change, such as the\nvariable of the model's credential, can render the same fields as\nanother template; the sessions on the version stay on this one. So\nTenir looks for actors on this name before it drops the version, and\nserves new sessions with the version again only while its fields\nstill render this name.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false,

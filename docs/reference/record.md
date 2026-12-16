@@ -767,6 +767,7 @@ One live version of a placed agent that new sessions no longer get: everything o
 | `model` | `Name` | no | The model credential the version reaches, by name: its template sets the credential's variable, and the agent's egress keeps the credential's host while the version is live. |
 | `name` | `Name` | yes | The version's name, which the agent's file and its candidate route carry. |
 | `ready` | `UrlPath` | no | The path that answers 200 when the agent can take requests. |
+| `template` | string | no | The name of the actor template the version served with, recorded when it stopped serving new sessions. A charter change, such as the variable of the model's credential, can render the same fields as another template; the sessions on the version stay on this one. So Tenir looks for actors on this name before it drops the version, and serves new sessions with the version again only while its fields still render this name. |
 
 ### `Build`
 

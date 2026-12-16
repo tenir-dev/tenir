@@ -680,7 +680,7 @@ fn platform_changes(
             }
             // Only the next version became the version new sessions get.
             (Some(before), Some(after))
-                if before.switched().and_then(Result::ok).as_ref() == Some(after) =>
+                if before.switched().and_then(Result::ok).as_ref() == Some(&after.unrecorded()) =>
             {
                 out.push(Change::AgentVersionServes {
                     cluster,

@@ -6492,7 +6492,12 @@ async fn a_new_version_is_placed_beside_tried_given_to_new_sessions_and_its_earl
         )]
     );
     let serving = helper_entry(&keeper);
-    assert_eq!(serving, beside.switched().unwrap().unwrap());
+    assert_eq!(serving.unrecorded(), beside.switched().unwrap().unwrap());
+    assert_eq!(
+        serving.earlier[0].template.as_deref(),
+        Some(helper_template_of(&first, &main_now(&keeper)).as_str()),
+        "v1 records the template it served with"
+    );
     let file = helper_file(&keeper);
     assert_eq!(file.settings.new_sessions.as_str(), v2);
     assert_eq!(
@@ -6951,4 +6956,122 @@ async fn a_new_version_beside_a_marked_one_that_keeps_other_directories_is_held_
         held_comments(&keeper)
     );
     assert_eq!(starts(&tries), 0, "nothing tried");
+}
+
+/// The template `entry`'s own version renders with `record`'s charter.
+fn helper_template_of(entry: &PlacedAgent, record: &Snapshot) -> String {
+    tenir_keeper::materialise::serving_template(entry, &record.charters[&lab()]).unwrap()
+}
+
+/// The ops' change of the model credential's variable merges.
+async fn credential_env_changes(keeper: &DoorKeeper) {
+    let path = "charter/lab.yaml";
+    let text = String::from_utf8(main_now(keeper).files[path].clone()).unwrap();
+    let changed = text.replace("env: OPENAI_API_KEY", "env: LLM_API_KEY");
+    assert_ne!(changed, text);
+    owner_changes(
+        &keeper.host,
+        Files::from([(path.to_owned(), Some(changed.into_bytes()))]),
+    )
+    .await;
+}
+
+/// release-helper switched from v1 to a new image, a session left on v1's
+/// template: the keeper and its record, ready for a charter change.
+async fn switched_with_a_session_on_v1(
+    keeper: &DoorKeeper,
+    door: &Door,
+    tries: &Tries,
+) -> (String, String) {
+    let v1 = helper_entry(keeper).version_name().unwrap().to_string();
+    let t1 = helper_template(keeper, &v1);
+    *door.actors.lock().unwrap() = Some(BTreeMap::from([("growth".to_owned(), vec![t1.clone()])]));
+    owner_edits(keeper, helper_image("5ce1a3c5")).await;
+    tick_until(keeper, door, 20, |_| starts(tries) == 1).await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(keeper, door, 20, |k| helper_entry(k).next.is_none()).await;
+    assert_eq!(
+        helper_entry(keeper).earlier[0].template.as_deref(),
+        Some(t1.as_str())
+    );
+    (v1, t1)
+}
+
+/// A charter change of the model credential's variable renders v1's
+/// fields as another template; the session on v1 stays on the template it
+/// started on, which v1 recorded when it stopped serving new sessions. The
+/// keeper looks for actors on that name, finds the session, and keeps v1.
+/// Fails when the keeper looks for actors on what the charter renders
+/// today, which no actor is on, and drops a version a session is on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_with_a_session_on_it_is_kept_after_a_charter_change() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let (v1, t1) = switched_with_a_session_on_v1(&keeper, &door, &tries).await;
+    credential_env_changes(&keeper).await;
+    let mut entry = helper_entry(&keeper);
+    entry.earlier.clear();
+    assert_ne!(
+        tenir_keeper::materialise::serving_template(
+            &PlacedAgent {
+                version: Some(tenir_record::Name::new(v1.clone()).unwrap()),
+                ..PlacedAgent::of(
+                    &workload("growth/release-helper"),
+                    &record.workloads[&workload("growth/release-helper")].workload,
+                    None
+                )
+                .unwrap()
+            },
+            &main_now(&keeper).charters[&lab()]
+        ),
+        Some(t1.clone()),
+        "the charter now renders v1's fields as another template"
+    );
+    let statuses = ticks_for(&keeper, &door, 4).await;
+    let drop = tenir_keeper::versions::drop_title(&workload("growth/release-helper"), &v1, &lab());
+    assert!(!opened_titles(&statuses).contains(&drop), "{statuses:#?}");
+    assert_eq!(helper_entry(&keeper).earlier.len(), 1, "v1 is kept");
+}
+
+/// After a charter change of the model credential's variable, the form of
+/// v1 renders another template than the one v1 served with: accepting it
+/// again is no going back, but a new version, placed beside and tried like
+/// any other. Fails when going back serves new sessions a template that
+/// never served.
+#[tokio::test(flavor = "multi_thread")]
+async fn going_back_to_a_form_the_charter_now_renders_otherwise_is_a_new_version() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let (v1, _) = switched_with_a_session_on_v1(&keeper, &door, &tries).await;
+    credential_env_changes(&keeper).await;
+    *tries.seen.lock().unwrap() = None;
+    owner_edits(&keeper, |t| t.replace("sha256:5ce1a3c5", "sha256:4be1a3c5")).await;
+    let statuses = tick_until(&keeper, &door, 20, |_| starts(&tries) == 2).await;
+    // The charter change here comes round the renderer, so the keeper also
+    // opens its decision about the generated files; the agent's own change
+    // is the one that counts.
+    let titles: Vec<String> = opened_titles(&statuses)
+        .into_iter()
+        .filter(|t| t.starts_with("Place ") || t.starts_with("Give "))
+        .collect();
+    assert_eq!(
+        titles,
+        [tenir_keeper::materialise::beside_title(
+            &workload("growth/release-helper"),
+            &lab()
+        )],
+        "placed beside and tried, not served again at once"
+    );
+    let next = helper_entry(&keeper).next.unwrap();
+    assert_ne!(
+        next.version_name().unwrap().as_str(),
+        v1,
+        "a name of its own"
+    );
 }
