@@ -47,7 +47,7 @@ pub const BESIDE_WORDS: &str = "The new version serves no caller yet: the file u
 /// "move everyone" mark beside live versions that keep other directories:
 /// the agent's file cannot hold both, so Tenir places nothing. `entry` is
 /// the entry Tenir would place.
-pub fn held_beside_words(entry: &PlacedAgent) -> String {
+pub fn held_beside_words(entry: &PlacedAgent, how: How) -> String {
     let serving = entry
         .version_name()
         .map(|n| n.to_string())
@@ -82,7 +82,12 @@ pub fn held_beside_words(entry: &PlacedAgent) -> String {
         ));
     }
     format!(
-        "{HELD}: {serving}, the version that serves, is marked moveEveryone and keeps {own}, and the agent's file holds a version marked to move everyone only beside versions that keep the same directories, while {} would be live beside it, so Tenir places nothing. Ways on: {}",
+        "{HELD}: {serving}, {}, is marked moveEveryone and keeps {own}, and the agent's file holds a version marked to move everyone only beside versions that keep the same directories, while {} would be live beside it, so Tenir places nothing. Ways on: {}",
+        match how {
+            How::Beside => "the version that serves",
+            How::Again => "the version that serves, as Tenir would place it again",
+            How::Back => "the earlier version that would serve new sessions again",
+        },
         apart.join(" and "),
         ways.join("; ")
     )
@@ -751,7 +756,7 @@ pub async fn materialise<H: GitHost + Sync>(
             // ways on; `crate::versions` says it once on the pull request
             // that brought the change.
             if !entry.kept_apart().is_empty() {
-                let why = held_beside_words(&entry);
+                let why = held_beside_words(&entry, how);
                 said.insert((*workload).clone(), why.clone());
                 waits.get_or_insert(Status::Materialising {
                     workload: workload.to_string(),

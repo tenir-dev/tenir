@@ -340,11 +340,11 @@ where
             else {
                 continue;
             };
-            if let crate::materialise::PlaceAgain::Place(Ok(entry), _) =
+            if let crate::materialise::PlaceAgain::Place(Ok(entry), how) =
                 crate::materialise::place_again(placed, w, file, record.charters.get(&self.cluster))
                 && !entry.kept_apart().is_empty()
             {
-                let words = crate::materialise::held_beside_words(&entry);
+                let words = crate::materialise::held_beside_words(&entry, how);
                 let key = crate::trying::entry_hash(&entry);
                 self.say_held_once(record, w, &key, &words).await;
             }
