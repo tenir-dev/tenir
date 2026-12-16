@@ -44,6 +44,44 @@ pub(super) const STEPS: &[&str] = &[
 /// Substrate's, which the keeper's check of a roll selects the workers by.
 pub(super) const WORKER_LABEL: &str = "ate.dev/worker-pool";
 
+/// The pool's workers that stay, each with its containers' images: the pods
+/// labelled with their pool, as the keeper's own check of a roll selects
+/// them, but those marked for deletion, which are leaving. The namespace
+/// holds other pods too: on a platform with agents, the Job
+/// `tenir-workers-hook` of the worker-pool pack, which gives the workers
+/// their preStop hook. An old worker whose preStop still holds its end is
+/// marked for deletion, so it is left out rather than waited for.
+pub(super) fn pool_workers(cluster: &Cluster) -> anyhow::Result<Vec<(String, String)>> {
+    let pods: Value = serde_json::from_str(&cluster.kubectl(&[
+        "-n",
+        "tenir-workers",
+        "get",
+        "pods",
+        "-l",
+        WORKER_LABEL,
+        "-o",
+        "json",
+    ])?)?;
+    Ok(pods["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|pod| pod["metadata"]["deletionTimestamp"].is_null())
+        .map(|pod| {
+            let images: Vec<&str> = pod["spec"]["containers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["image"].as_str())
+                .collect();
+            (
+                pod["metadata"]["name"].as_str().unwrap_or_default().to_owned(),
+                images.join(" "),
+            )
+        })
+        .collect())
+}
+
 /// When the install's Job was made: a changed Job is made again.
 pub(super) const INSTALL_JOB: &[&str] = &[
     "-n",
@@ -335,23 +373,10 @@ pub(super) fn moved(
         "the new API server came after the backup step of {backup}: {servers}"
     );
     println!("  the API server moved only after the backup: {moved:?}");
-    // The pool's workers, as the keeper's own check of a roll tells them:
-    // the pods labelled with their pool. The namespace holds other pods too:
-    // on a platform with agents, the Job `tenir-workers-hook` of the
-    // worker-pool pack, which gives the workers their preStop hook.
-    let workers = cluster.kubectl(&[
-        "-n",
-        "tenir-workers",
-        "get",
-        "pods",
-        "-l",
-        WORKER_LABEL,
-        "-o",
-        "jsonpath={range .items[*]}{.metadata.name} {.spec.containers[*].image}{\"\\n\"}{end}",
-    ])?;
+    let workers = pool_workers(cluster)?;
     ensure!(
-        workers.lines().count() > 0 && workers.lines().all(|l| l.contains(worker.as_str())),
-        "every worker runs the new image {worker}: {workers}"
+        !workers.is_empty() && workers.iter().all(|(_, images)| images.contains(worker.as_str())),
+        "every worker runs the new image {worker}: {workers:?}"
     );
     println!("  every worker runs the new image");
     Ok(())

@@ -767,22 +767,12 @@ async fn workers_of(
     Ok(out)
 }
 
-/// The pool's worker pods, by the label of their pool, as the keeper's
-/// check of a roll selects them.
+/// The names of the pool's workers that stay, as `substrate_upgrade`
+/// reads them: those marked for deletion are left out.
 fn pool_workers(cluster: &Cluster) -> anyhow::Result<Vec<String>> {
-    Ok(cluster
-        .kubectl(&[
-            "-n",
-            "tenir-workers",
-            "get",
-            "pods",
-            "-l",
-            substrate_upgrade::WORKER_LABEL,
-            "-o",
-            "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}",
-        ])?
-        .lines()
-        .map(str::to_owned)
+    Ok(substrate_upgrade::pool_workers(cluster)?
+        .into_iter()
+        .map(|(name, _)| name)
         .collect())
 }
 
