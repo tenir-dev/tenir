@@ -207,6 +207,22 @@ pub const DRIVER_PORT: u16 = 9001;
 /// longer than this to create one gets its caller a 503, and the caller's
 /// retry finds the actor made.
 pub const DRIVER_ANSWER_TIMEOUT: &str = "3s";
+/// How long the door waits for a driver's answer on one route alone: a
+/// candidate session's suspend, `POST …/_candidate/<version>/_tenir/suspend`,
+/// which the team's scenario account sends between two steps of a
+/// scenario. The driver answers it 204 only once the session's save is in
+/// storage, and a save takes longer the more the session keeps (on a real
+/// Agent Substrate, 0.05 to 0.26 s with a few files, 1.3 to 1.6 s with
+/// 100 MB kept, 3.3 s when it cut a request in flight): past
+/// [`DRIVER_ANSWER_TIMEOUT`], the door would refuse a suspend the driver
+/// was still saving. The route overrides its team's filter's service with
+/// the same driver and this timeout; the driver itself answers 503 with
+/// `Retry-After` three seconds before it (`SUSPEND_CALL_WAIT` in the
+/// session driver), and the suspend goes on. Every other route keeps
+/// [`DRIVER_ANSWER_TIMEOUT`].
+pub const SUSPEND_ANSWER_TIMEOUT: &str = "30s";
+/// The driver's call, under [`RESERVED`], that suspends a candidate session.
+pub const SUSPEND_CALL: &str = "suspend";
 /// How often the door asks each replica of a team's driver whether it leads,
 /// and how long it waits for the answer.
 ///
@@ -2450,6 +2466,19 @@ fn agent_route_filters(team: &Name, mark: &str) -> Value {
     })
 }
 
+/// What the route of a candidate session's suspend turns on: an agent's
+/// route's filters, its team's question asked with
+/// [`SUSPEND_ANSWER_TIMEOUT`] in place of [`DRIVER_ANSWER_TIMEOUT`], of the
+/// same driver.
+fn suspend_route_filters(team: &Name, mark: &str) -> Value {
+    let mut filters = agent_route_filters(team, mark);
+    filters[authz_filter(team)]["config"]["check_settings"]["grpc_service"] = json!({
+        "envoy_grpc": { "cluster_name": driver_cluster(team) },
+        "timeout": SUSPEND_ANSWER_TIMEOUT,
+    });
+    filters
+}
+
 /// What a candidate route turns on: an agent's route's filters, and the
 /// mark of the agent's own answer ([`mark_agent_filter`]).
 fn candidate_route_filters(team: &Name, mark: &str) -> Value {
@@ -2498,7 +2527,23 @@ fn agent_routes(agent: &Agent) -> Vec<Value> {
         }
         route
     };
+    // `_tenir/suspend`, in any spelling, then `/`s or the end of the path.
+    let suspend = format!(
+        "{}/{}/*",
+        any_spelling(RESERVED),
+        any_spelling(SUSPEND_CALL)
+    );
     vec![
+        // A candidate session's suspend: never passed on, and the driver's
+        // answer waited for longer, since it comes once the save is in
+        // storage.
+        json!({
+            "name": candidate,
+            "match": regex_match(format!("{version}{suspend}")),
+            "direct_response": refused,
+            "metadata": route_metadata(team, "candidate"),
+            "typed_per_filter_config": suspend_route_filters(team, &candidate),
+        }),
         // The driver's own calls on a candidate session: never passed on.
         json!({
             "name": candidate,
@@ -2793,7 +2838,7 @@ mod tests {
                 "/"
             ]
         );
-        assert_eq!(routes.len(), 3 * 5 + 1, "five routes for each agent");
+        assert_eq!(routes.len(), 3 * 6 + 1, "six routes for each agent");
         for (path, timeout) in [
             ("/claims/triage-helper/x", "60s"),
             ("/growth/release-helper/x", "300s"),
@@ -2909,6 +2954,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_candidate_session_s_suspend_alone_waits_longer_for_the_same_driver() {
+        let routes = route_list(&config(&two(), "ate-system", DEFAULT_ISSUER));
+        let service = |route: &Value, team: &str| {
+            route["typed_per_filter_config"][format!("ext_authz_{team}")]["config"]
+                ["check_settings"]
+                .get("grpc_service")
+                .cloned()
+        };
+        for agent in ["claims/triage-helper", "growth/release-helper"] {
+            let team = agent.split('/').next().unwrap();
+            for path in [
+                format!("/{agent}/_candidate/v1/_tenir/suspend"),
+                format!("/{agent}/_candidate/v1/_tenir/suspend/"),
+                format!("/{agent}/_candidate/v1/_tenir/suspend?x=1"),
+                format!("/{agent}/_candidate/v1a2b3c4d/%5Ftenir/SUSPEND"),
+                format!("/{agent}/_candidate/v1/_TENIR/%73uspend"),
+            ] {
+                let route = pick(&routes, &path);
+                assert!(route.get("route").is_none(), "{path} is passed on: {route}");
+                assert_eq!(route["direct_response"]["status"], 502, "{path}");
+                assert_eq!(mark(route), format!("{agent}/_candidate"), "{path}");
+                assert_eq!(
+                    service(route, team),
+                    Some(serde_json::json!({
+                        "envoy_grpc": { "cluster_name": format!("driver_{team}") },
+                        "timeout": SUSPEND_ANSWER_TIMEOUT,
+                    })),
+                    "{path}"
+                );
+            }
+            // Every other call, and the serving route's, keeps the team's
+            // filter's 3 s.
+            for path in [
+                format!("/{agent}/_tenir/suspend"),
+                format!("/{agent}/_candidate/v1/_tenir/session"),
+                format!("/{agent}/_candidate/v1/_tenir/suspendx"),
+                format!("/{agent}/_candidate/v1/_tenir/suspend/x"),
+                format!("/{agent}/_candidate/v1/_tenir"),
+                format!("/{agent}/_candidate/v1/suspend"),
+                format!("/{agent}/x"),
+            ] {
+                let route = pick(&routes, &path);
+                assert_eq!(service(route, team), None, "{path}: {route}");
+            }
+        }
+        // One route of each agent waits longer: its candidate sessions'
+        // suspend.
+        let longer = routes
+            .iter()
+            .filter(|r| {
+                ["claims", "growth"]
+                    .iter()
+                    .any(|team| service(r, team).is_some())
+            })
+            .count();
+        assert_eq!(longer, 3, "one for each agent");
     }
 
     #[test]

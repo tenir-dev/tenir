@@ -1429,6 +1429,13 @@ impl<L: Lease> Driver<L> {
         &self.atespace
     }
 
+    /// The team's scenario account, the one caller of the candidate route
+    /// and of a candidate session's suspend. `None` for a team whose runs
+    /// namespace would not be a name.
+    pub fn scenario(&self) -> Option<&Caller> {
+        self.scenario.as_ref()
+    }
+
     pub fn leadership(&self) -> &Arc<Leadership<L>> {
         &self.leadership
     }
@@ -2146,6 +2153,16 @@ impl<L: Lease> Driver<L> {
         Ok(Ended::Deleted(
             self.delete_session_said(&session, said).await?,
         ))
+    }
+
+    /// The state Agent Substrate reads `actor` in now: `None` when it does
+    /// not hold the actor. One `GetActor`.
+    pub async fn state_of(&self, actor: &str) -> Result<Option<ate::ActorState>, Error> {
+        match self.control.get_actor(&self.atespace, actor).await {
+            Ok(found) => Ok(Some(found.state())),
+            Err(ControlError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Whether Agent Substrate holds `actor`, in any state: one read, with
