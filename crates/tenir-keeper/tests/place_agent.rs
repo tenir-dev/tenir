@@ -874,8 +874,16 @@ fn the_worker_pool_keeps_room_for_an_earlier_and_a_next_version() {
     let beside = entry(&lowered).beside(&helper, &file).unwrap();
     let switched = beside.switched().unwrap().unwrap();
     assert_eq!(switched.allocation.memory.as_str(), "1Gi");
-    let planned = plan(&with_entry(&lowered, switched.clone()), &lab(), &packs(), &inputs());
-    assert!(planned.is_empty(), "the earlier version keeps its room: {planned:#?}");
+    let planned = plan(
+        &with_entry(&lowered, switched.clone()),
+        &lab(),
+        &packs(),
+        &inputs(),
+    );
+    assert!(
+        planned.is_empty(),
+        "the earlier version keeps its room: {planned:#?}"
+    );
     // Once it is dropped, the pool shrinks.
     let dropped = switched.dropped(&switched.earlier[0].name).unwrap();
     let planned = plan(&with_entry(&lowered, dropped), &lab(), &packs(), &inputs());
@@ -6501,6 +6509,14 @@ async fn a_new_version_is_placed_beside_tried_given_to_new_sessions_and_its_earl
     let statuses = ticks_for(&keeper, &door, 3).await;
     assert!(opened_titles(&statuses).is_empty(), "{statuses:#?}");
     assert_eq!(helper_entry(&keeper).earlier.len(), 1);
+    let said = keeper.agents_said()[&workload("growth/release-helper")].clone();
+    assert!(
+        said.contains(&format!(
+            "{}: {v1} (1 session)",
+            tenir_keeper::versions::KEPT
+        )),
+        "the status says why v1 stays: {said}"
+    );
 
     // The actors cannot be read: nothing is dropped, and it is said.
     *door.actors.lock().unwrap() = None;

@@ -44,6 +44,30 @@ pub(crate) fn is_drop(prefix: &str, branch: &str) -> bool {
         .is_some_and(|b| b.starts_with("drop-version/"))
 }
 
+/// What an agent's status adds while it keeps earlier versions that
+/// sessions are on: each version, and how many sessions are on it, as
+/// Agent Substrate lists them.
+pub fn kept_words(templates: &[(String, String)], on: &[String]) -> String {
+    let versions: Vec<String> = templates
+        .iter()
+        .map(|(version, template)| {
+            let n = on.iter().filter(|t| *t == template).count();
+            format!(
+                "{version} ({n} {})",
+                if n == 1 { "session" } else { "sessions" }
+            )
+        })
+        .collect();
+    format!(
+        "{KEPT}: {}; Tenir drops each once no session is left on it",
+        versions.join(", ")
+    )
+}
+
+/// The first words of what an agent's status adds while it keeps an earlier
+/// version for the sessions on it.
+pub const KEPT: &str = "it keeps its earlier versions for the sessions on them";
+
 /// The title of the change that drops an agent's earlier version.
 pub fn drop_title(workload: &WorkloadRef, version: &str, cluster: &tenir_record::Name) -> String {
     format!("Drop {workload}'s version {version} on {cluster}")
@@ -76,13 +100,15 @@ where
 {
     /// Drops the first earlier version of a placed agent that no actor is
     /// on, in a change of its own; one change at a time. `said` gets what
-    /// each agent with earlier versions waits on, and `waits` a status that
-    /// keeps the keeper from idling while a drop is open.
+    /// each agent with earlier versions waits on, `kept` why each agent
+    /// keeps the earlier versions that sessions are on, and `waits` a status
+    /// that keeps the keeper from idling while a drop is open.
     pub(crate) async fn drop_versions(
         &self,
         record: &Snapshot,
         platform: &Platform,
         said: &mut BTreeMap<WorkloadRef, String>,
+        kept: &mut BTreeMap<WorkloadRef, String>,
         waits: &mut Option<Status>,
     ) -> Result<Option<Status>, Error> {
         let Some(charter) = record.charters.get(&self.cluster) else {
@@ -133,6 +159,7 @@ where
                 .iter()
                 .find(|(_, template)| !on.iter().any(|t| t == template))
             else {
+                kept.insert(w.clone(), kept_words(&templates, on));
                 continue;
             };
             let Ok(name) = tenir_record::Name::new(version.as_str()) else {

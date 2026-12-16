@@ -3148,11 +3148,13 @@ where
                 }
                 // An earlier version of an agent that no session is on goes.
                 let mut versions_said = BTreeMap::new();
+                let mut versions_kept = BTreeMap::new();
                 if let Some(status) = self
                     .drop_versions(
                         &record,
                         &platform,
                         &mut versions_said,
+                        &mut versions_kept,
                         &mut serving_found.waits,
                     )
                     .await?
@@ -3196,6 +3198,13 @@ where
                         // What an agent tried before it serves is at says
                         // more than that the door serves it.
                         said.extend(std::mem::take(&mut serving_found.said));
+                        // Why an agent keeps an earlier version comes after
+                        // what else its status says.
+                        for (w, kept) in std::mem::take(&mut versions_kept) {
+                            said.entry(w)
+                                .and_modify(|s: &mut String| *s = format!("{s}; {kept}"))
+                                .or_insert(kept);
+                        }
                         let serving = serving.or(serving_found.waits.take());
                         if let Ok(mut agents) = self.agents_said.lock() {
                             if let Ok(mut views) = self.views.lock()
