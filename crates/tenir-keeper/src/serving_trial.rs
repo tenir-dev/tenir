@@ -745,7 +745,7 @@ where
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
         }
         if known.passed {
-            return self.let_in(record, platform, tried, let_in).await.map(Some);
+            return self.let_in(record, platform, tried, let_in, found).await;
         }
         if known.placed.is_none() {
             // A placing change the host gives no merge time for counts the
@@ -997,7 +997,7 @@ where
                 known.passed = true;
                 known.nothing = None;
                 self.keep(w, known);
-                self.let_in(record, platform, tried, let_in).await.map(Some)
+                self.let_in(record, platform, tried, let_in, found).await
             }
             Verdict::Refused(why) => {
                 let why = tenir_secrets::filter(&why).text;
@@ -1085,7 +1085,11 @@ where
     /// as the host says of the commit of main's own history that last
     /// changed it, and the change that placed it, `placed`; and whether the
     /// first was found with certainty.
-    async fn refusal_targets(&self, w: &WorkloadRef, placed: u64) -> (Vec<ChangeRef>, bool) {
+    pub(crate) async fn refusal_targets(
+        &self,
+        w: &WorkloadRef,
+        placed: u64,
+    ) -> (Vec<ChangeRef>, bool) {
         let placing = ChangeRef {
             number: placed,
             branch: String::new(),
@@ -1215,25 +1219,43 @@ where
         platform: &Platform,
         tried: Tried<'_>,
         branch: String,
-    ) -> Result<Status, Error> {
+        found: &mut Found,
+    ) -> Result<Option<Status>, Error> {
         let w = &tried.agent.workload;
         let cluster = &self.cluster;
+        // A next version's own proof, once it is built, runs here, between
+        // its trial's pass and the switch: the switch waits for it.
         let mut next = platform.clone();
         for placed in &mut next.agents {
             if placed == tried.agent {
                 if tried.beside() {
-                    *placed = tried
-                        .agent
-                        .switched()
-                        .unwrap_or_else(|| Ok(tried.agent.clone()))
-                        .map_err(Error::Change)?;
+                    let switched = match tried.agent.switched() {
+                        Some(Ok(switched)) => switched,
+                        Some(Err(why)) => {
+                            self.not_switched(tried, &why, found);
+                            return Ok(None);
+                        }
+                        None => tried.agent.clone(),
+                    };
+                    if !switched.kept_apart().is_empty() {
+                        self.held_switch(record, tried, &switched, found).await;
+                        return Ok(None);
+                    }
+                    *placed = switched;
                 } else {
                     placed.trying = false;
                 }
             }
         }
-        let files =
-            execute::platform_files(record, cluster, &self.packs, &next).map_err(Error::Change)?;
+        // A change that cannot be rendered is this agent's alone: said for
+        // it, and every other agent and task goes on.
+        let files = match execute::platform_files(record, cluster, &self.packs, &next) {
+            Ok(files) => files,
+            Err(why) => {
+                self.not_switched(tried, &why, found);
+                return Ok(None);
+            }
+        };
         let (title, body) = if tried.beside() {
             let version = Tried::name(tried.entry);
             (
@@ -1253,10 +1275,98 @@ where
             },
         )
         .await?;
-        Ok(Status::Opened {
+        Ok(Some(Status::Opened {
             change: change.number,
             title,
-        })
+        }))
+    }
+
+    /// Says for the agent of `tried`, whose trial passed, that the change
+    /// it leads to cannot be rendered, and why; the keeper is not idle.
+    fn not_switched(&self, tried: Tried<'_>, why: &str, found: &mut Found) {
+        let w = &tried.agent.workload;
+        let words = format!(
+            "{}: its trial passed, and the change that {} cannot be rendered: {why}",
+            tried.not_serving(),
+            tried.leads_to()
+        );
+        eprintln!("tenir keeper: {w}: {words}");
+        found.said.insert(w.clone(), words.clone());
+        found.waits.get_or_insert(Status::Materialising {
+            workload: w.to_string(),
+            why: words,
+        });
+    }
+
+    /// Holds the switch to `switched`, a version marked "move everyone",
+    /// while a live version keeps other directories: says why in the
+    /// agent's status, with the sessions on each such version, and once on
+    /// the pull request that brought the change.
+    async fn held_switch(
+        &self,
+        record: &Snapshot,
+        tried: Tried<'_>,
+        switched: &PlacedAgent,
+        found: &mut Found,
+    ) {
+        let w = &tried.agent.workload;
+        let serving = Tried::name(tried.agent);
+        let next = Tried::name(tried.entry);
+        let apart = switched.kept_apart();
+        let sessions = self.sessions_on(record, tried.agent).await;
+        let listed: Vec<String> = apart
+            .iter()
+            .map(|(name, dirs)| {
+                let dirs = if dirs.is_empty() {
+                    "no directory".to_owned()
+                } else {
+                    dirs.join(", ")
+                };
+                let on = match &sessions {
+                    Ok(on) => format!(
+                        "{} sessions on it",
+                        on.get(name.as_str()).copied().unwrap_or(0)
+                    ),
+                    Err(why) => format!("its sessions cannot be counted: {why}"),
+                };
+                format!("{name}, which keeps {dirs} ({on})")
+            })
+            .collect();
+        let serving_apart = apart.iter().any(|(n, _)| n.as_str() == serving);
+        let wait = if serving_apart {
+            format!(
+                "Waiting does not help while {serving}, the version that serves, is among them: new sessions still get it"
+            )
+        } else {
+            format!(
+                "Or wait until the last session of {} ends: Tenir then drops that version and gives {next} to new sessions",
+                apart
+                    .iter()
+                    .map(|(n, _)| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            )
+        };
+        let words = format!(
+            "{}: its trial passed, and Tenir does not give it to new sessions yet: {next} is marked moveEveryone and keeps {}, and the agent's file holds a version marked to move everyone only beside versions that keep the same directories, while {} still live. Accept the change without moveEveryone, and Tenir places it beside again and gives it to new sessions once it is tried. {wait}",
+            tried.not_serving(),
+            {
+                let own = switched.kept_dirs();
+                if own.is_empty() {
+                    "no directory".to_owned()
+                } else {
+                    own.join(", ")
+                }
+            },
+            listed.join(" and ")
+        );
+        found.said.insert(w.clone(), words.clone());
+        found.waits.get_or_insert(Status::Materialising {
+            workload: w.to_string(),
+            why: words.clone(),
+        });
+        let key = crate::trying::entry_hash(tried.entry);
+        self.say_held_once(record, w, &key, &words).await;
     }
 }
 

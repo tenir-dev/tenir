@@ -3160,6 +3160,7 @@ where
                     return Ok(status);
                 }
                 serving_found.said.extend(versions_said);
+                self.say_held_beside(&record, &platform).await;
                 let placing = match &self.trials {
                     Some(trials) => {
                         let plan =

@@ -576,6 +576,56 @@ impl PlacedAgent {
         )
     }
 
+    /// The live versions that keep other directories than this entry's
+    /// own, when this entry's own is marked "move everyone": each version's
+    /// name and its kept directories, sorted. The agent's file holds a
+    /// version marked to move everyone only beside versions that keep the
+    /// same directories (the session driver moves a session only between
+    /// such versions), so an entry with any cannot be rendered: Tenir
+    /// neither places such a next version beside a marked one nor switches
+    /// to a marked one while an earlier version keeps other directories.
+    pub fn kept_apart(&self) -> Vec<(Name, Vec<String>)> {
+        if !self.serve.move_everyone {
+            return Vec::new();
+        }
+        let set = |files: &[KeptDir]| {
+            let mut dirs: Vec<String> = files.iter().map(|f| f.as_str().to_owned()).collect();
+            dirs.sort();
+            dirs.dedup();
+            dirs
+        };
+        let own = set(self.keep.as_ref().map_or(&[][..], |k| k.files.as_slice()));
+        let mut apart: Vec<(Name, Vec<String>)> = self
+            .earlier
+            .iter()
+            .map(|e| (e.name.clone(), set(&e.files)))
+            .collect();
+        if let Some(next) = self.next.as_deref()
+            && let Ok(name) = next.version_name()
+        {
+            apart.push((
+                name,
+                set(next.keep.as_ref().map_or(&[][..], |k| k.files.as_slice())),
+            ));
+        }
+        apart.retain(|(_, dirs)| *dirs != own);
+        apart
+    }
+
+    /// The directories this entry's own version keeps, sorted.
+    pub fn kept_dirs(&self) -> Vec<String> {
+        let mut dirs: Vec<String> = self
+            .keep
+            .as_ref()
+            .map_or(&[][..], |k| k.files.as_slice())
+            .iter()
+            .map(|f| f.as_str().to_owned())
+            .collect();
+        dirs.sort();
+        dirs.dedup();
+        dirs
+    }
+
     /// This entry without its earlier version `name`, if it has one.
     pub fn dropped(&self, name: &Name) -> Option<Self> {
         self.earlier.iter().any(|e| &e.name == name).then(|| Self {

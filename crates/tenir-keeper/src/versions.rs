@@ -173,8 +173,19 @@ where
                     *placed = dropped.clone();
                 }
             }
-            let files = execute::platform_files(record, &self.cluster, &self.packs, &next)
-                .map_err(Error::Change)?;
+            // A drop that cannot be rendered is this agent's alone.
+            let files = match execute::platform_files(record, &self.cluster, &self.packs, &next) {
+                Ok(files) => files,
+                Err(why) => {
+                    said.insert(
+                        w.clone(),
+                        format!(
+                            "no session is left on its earlier version {version}, and the change that drops it cannot be rendered: {why}"
+                        ),
+                    );
+                    continue;
+                }
+            };
             let title = drop_title(w, version, &self.cluster);
             eprintln!(
                 "tenir keeper: {w}: no actor is on its earlier version {version} (template {template}): Tenir drops it"
@@ -197,5 +208,93 @@ where
             }));
         }
         Ok(None)
+    }
+
+    /// How many actors, of any state, are on each version of `entry`'s
+    /// file, by the version's name; an error when the file cannot be
+    /// rendered or Agent Substrate's actors cannot be read.
+    pub(crate) async fn sessions_on(
+        &self,
+        record: &Snapshot,
+        entry: &PlacedAgent,
+    ) -> Result<BTreeMap<String, usize>, String> {
+        let charter = record
+            .charters
+            .get(&self.cluster)
+            .ok_or("the cluster has no charter")?;
+        let file = tenir_packs::render::agent::placed_agent_file(entry, charter)
+            .map_err(|e| e.join("; "))?;
+        let on = self
+            .checker
+            .actor_templates(entry.workload.team.as_str())
+            .await?;
+        Ok(file
+            .templates
+            .iter()
+            .map(|t| {
+                (
+                    t.version.to_string(),
+                    on.iter().filter(|a| **a == t.name).count(),
+                )
+            })
+            .collect())
+    }
+
+    /// Says `words` once on the pull request that brought `w`'s accepted
+    /// file, when the host says which with certainty, marked with `key`: a
+    /// keeper that restarts reads the mark back and says it no more.
+    pub(crate) async fn say_held_once(
+        &self,
+        record: &Snapshot,
+        w: &WorkloadRef,
+        key: &str,
+        words: &str,
+    ) {
+        let (targets, certain) = self.refusal_targets(w, 0).await;
+        let Some(target) = targets.into_iter().next().filter(|_| certain) else {
+            return;
+        };
+        let mark = format!("<!-- tenir:version-held {key} -->");
+        let bot = record.charters.get(&self.cluster).map(|c| &c.bot);
+        let comments = self.host.comments(&target).await.unwrap_or_default();
+        if comments
+            .iter()
+            .any(|c| bot.is_some_and(|b| b.matches(&c.author)) && c.body.contains(&mark))
+        {
+            return;
+        }
+        let _ = self
+            .host
+            .comment(&target, &format!("`{w}`: {words}\n\n{mark}"))
+            .await;
+    }
+
+    /// Says once, on the pull request that brought it, why a new version
+    /// of each agent is held back by a "move everyone" mark
+    /// ([`crate::materialise::held_beside_words`]).
+    pub(crate) async fn say_held_beside(&self, record: &Snapshot, platform: &Platform) {
+        for placed in platform
+            .agents
+            .iter()
+            .filter(|a| a.trial.is_none() && !a.trying)
+        {
+            let w = &placed.workload;
+            let Some(file) = record
+                .workloads
+                .get(w)
+                .filter(|dir| crate::materialise::accepts_agent(dir))
+                .map(|dir| &dir.workload)
+            else {
+                continue;
+            };
+            if let crate::materialise::PlaceAgain::Place(Ok(entry), _) =
+                crate::materialise::place_again(placed, w, file)
+                && !entry.kept_apart().is_empty()
+            {
+                let words = crate::materialise::held_beside_words(&entry);
+                let key = crate::trying::entry_hash(&entry);
+                self.say_held_once(record, w, &key, &words).await;
+            }
+        }
     }
 }

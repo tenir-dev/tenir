@@ -42,6 +42,64 @@ pub fn accepts_agent(dir: &WorkloadDir) -> bool {
 /// says of what comes next.
 pub const BESIDE_WORDS: &str = "The new version serves no caller yet: the file under `apps/` names its template beside the one that serves, and lists the team's trial account among the callers, which the team's session driver admits on a candidate route alone. Once this merges and the door serves the file, Tenir tries the new version through its candidate route, as an agent is tried before it first serves, and once its trial passes it makes the new version the one new sessions get, by a change of its own that it merges alone.";
 
+/// What the status of an agent says, and the comment on the pull request
+/// that brought the change, when the version that serves would carry the
+/// "move everyone" mark beside live versions that keep other directories:
+/// the agent's file cannot hold both, so Tenir places nothing. `entry` is
+/// the entry Tenir would place.
+pub fn held_beside_words(entry: &PlacedAgent) -> String {
+    let serving = entry
+        .version_name()
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+    let next = entry
+        .next
+        .as_deref()
+        .and_then(|n| n.version_name().ok())
+        .map(|n| n.to_string());
+    let apart: Vec<String> = entry
+        .kept_apart()
+        .iter()
+        .map(|(name, dirs)| format!("{name}, which keeps {}", none_or(&dirs.join(", "))))
+        .collect();
+    let earlier: Vec<String> = entry
+        .kept_apart()
+        .iter()
+        .filter(|(name, _)| Some(name.to_string()) != next)
+        .map(|(name, _)| name.to_string())
+        .collect();
+    let own = none_or(&entry.kept_dirs().join(", "));
+    let mut ways = vec![match &next {
+        Some(_) => format!(
+            "accept first a change of the agent's file that is {serving} without moveEveryone, which Tenir places again at once, then the new version; or accept the new version keeping {own}"
+        ),
+        None => "accept the change without moveEveryone".to_owned(),
+    }];
+    if !earlier.is_empty() {
+        ways.push(format!(
+            "or wait until the last session of {} ends: Tenir then drops that version and goes on",
+            earlier.join(" and ")
+        ));
+    }
+    format!(
+        "{HELD}: {serving}, the version that serves, is marked moveEveryone and keeps {own}, and the agent's file holds a version marked to move everyone only beside versions that keep the same directories, while {} would be live beside it, so Tenir places nothing. Ways on: {}",
+        apart.join(" and "),
+        ways.join("; ")
+    )
+}
+
+/// The first words of the status of an agent whose new version Tenir holds
+/// back because of a "move everyone" mark.
+pub const HELD: &str = "its change is held back";
+
+fn none_or(dirs: &str) -> String {
+    if dirs.is_empty() {
+        "no directory".to_owned()
+    } else {
+        dirs.to_owned()
+    }
+}
+
 /// The title of the change that places a new version beside an agent.
 pub fn beside_title(workload: &WorkloadRef, cluster: &Name) -> String {
     format!("Place {workload}'s new version beside it on {cluster}")
@@ -641,6 +699,19 @@ pub async fn materialise<H: GitHost + Sync>(
                     continue;
                 }
             };
+            // A marked version that serves and a new version that keeps other
+            // directories cannot be in one file: held, and said, with the
+            // ways on; `crate::versions` says it once on the pull request
+            // that brought the change.
+            if !entry.kept_apart().is_empty() {
+                let why = held_beside_words(&entry);
+                said.insert((*workload).clone(), why.clone());
+                waits.get_or_insert(Status::Materialising {
+                    workload: workload.to_string(),
+                    why,
+                });
+                continue;
+            }
             let branch = match again {
                 Some(_) => place_branch(branch_prefix, &entry, how),
                 None => branch(branch_prefix, workload, file),
