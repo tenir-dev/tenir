@@ -52,9 +52,9 @@ jobs:
   # a job of its own on two, "two nodes, agent-first", whenever the input
   # names it as a word of the list or names nothing (a full run); on one
   # node, the suite leaves it out of a full run, and says so, or reports it
-  # NOT RUN when it is named. agent-sessions and agent-fault-worker run on
-  # the platform agent-first leaves, so the job on two nodes runs the three,
-  # in that order, whenever the list names any of them. The one-node job is not started when
+  # NOT RUN when it is named. agent-sessions, agent-fault-worker and
+  # agent-version run on the platform agent-first leaves, so the job on two
+  # nodes runs the four, in that order, whenever the list names any of them. The one-node job is not started when
   # the list names nothing else. A candidate's acceptance runs on one node,
   # as before. The workflow is green when every job it started is.
   plan:
@@ -77,14 +77,14 @@ jobs:
             else
               others=0
               for name in "${chosen[@]}"; do
-                if [[ "${name}" == agent-first || "${name}" == agent-sessions || "${name}" == agent-fault-worker ]]; then two=true; else others=$((others + 1)); fi
+                if [[ "${name}" == agent-first || "${name}" == agent-sessions || "${name}" == agent-fault-worker || "${name}" == agent-version ]]; then two=true; else others=$((others + 1)); fi
               done
               ((others > 0)) || one=false
             fi
           fi
           clusters="$(jq -cn --arg scenarios "${SCENARIOS}" --argjson one "${one}" --argjson two "${two}" '
             [ (if $one then {name: "one node", nodes: 1, scenarios: $scenarios} else empty end),
-              (if $two then {name: "two nodes, agent-first", nodes: 2, scenarios: "agent-first agent-sessions agent-fault-worker"} else empty end) ]')"
+              (if $two then {name: "two nodes, agent-first", nodes: 2, scenarios: "agent-first agent-sessions agent-fault-worker agent-version"} else empty end) ]')"
           echo "clusters=${clusters}" >> "${GITHUB_OUTPUT}"
           echo "the clusters: ${clusters}"
 
@@ -152,7 +152,7 @@ jobs:
           suite/run.sh "${chosen[@]}" 2>&1 | tee "${RUNNER_TEMP}/suite.log" || code=$?
           if [[ "${code}" == 3 && "${TENIR_SUITE_NODES}" == 1 ]] \
             && ! grep '^NOT RUN ' "${RUNNER_TEMP}/suite.log" | grep -qvE '^NOT RUN agent-(first|sessions|fault-worker): it needs a cluster of 2 nodes'; then
-            echo "::notice title=agent-first::not run on one node; the job on two nodes runs agent-first, agent-sessions and agent-fault-worker"
+            echo "::notice title=agent-first::not run on one node; the job on two nodes runs agent-first, agent-sessions, agent-fault-worker and agent-version"
             exit 0
           fi
           exit "${code}"

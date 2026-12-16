@@ -132,6 +132,8 @@ use super::common::{self, lab};
 pub(super) mod fault_worker;
 #[path = "agent_sessions.rs"]
 pub(super) mod sessions;
+#[path = "agent_version.rs"]
+pub(super) mod version;
 use super::task::{image, image_from, root, run as command, tenir as command_tenir};
 use crate::cluster::Cluster;
 use crate::keeper::{drive_watched, tick_once};
@@ -1396,7 +1398,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         short_expiry(cluster, trace, &keeper).await,
     );
     ensure!(failed.is_empty(), "{}", failed.join("; "));
-    Ok(())
+    // agent-version, later on this platform, goes on with this record and
+    // the keeper's settings for trials.
+    version::keep(cluster, trace, &tenir, &in_cluster)
 }
 
 /// Whether the keeper's status is that `agent`'s trial before it serves

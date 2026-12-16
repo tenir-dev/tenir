@@ -59,6 +59,7 @@ pub const ALL: &[&str] = &[
     "agent-first",
     "agent-sessions",
     "agent-fault-worker",
+    "agent-version",
 ];
 
 /// The scenarios whose platform needs more nodes than one, and how many.
@@ -70,11 +71,13 @@ pub const ALL: &[&str] = &[
 /// longer compare with those of runs before.
 ///
 /// `agent-sessions` runs on the platform `agent-first` leaves, after it, in
-/// the same job, and `agent-fault-worker` after `agent-sessions`.
+/// the same job, `agent-fault-worker` after `agent-sessions`, and
+/// `agent-version` after `agent-fault-worker`.
 const NODES: &[(&str, usize)] = &[
     ("agent-first", 2),
     ("agent-sessions", 2),
     ("agent-fault-worker", 2),
+    ("agent-version", 2),
 ];
 
 /// How many nodes the scenario's cluster needs: one for all but those of
@@ -127,6 +130,7 @@ pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
         "agent-first" => agent_first::run(cluster).await,
         "agent-sessions" => agent_first::sessions::run(cluster).await,
         "agent-fault-worker" => agent_first::fault_worker::run(cluster).await,
+        "agent-version" => agent_first::version::run(cluster).await,
         // Not among ALL: it needs a person in a Slack channel.
         "slack-live" => slack_live::run(cluster).await,
         // Not among ALL, so that a full run needs no Chrome: a release's
@@ -148,6 +152,7 @@ mod tests {
         assert_eq!(nodes_needed("agent-first"), 2);
         assert_eq!(nodes_needed("agent-sessions"), 2);
         assert_eq!(nodes_needed("agent-fault-worker"), 2);
+        assert_eq!(nodes_needed("agent-version"), 2);
         for name in ALL.iter().filter(|n| !n.starts_with("agent-")) {
             assert_eq!(nodes_needed(name), 1, "{name}");
         }
@@ -159,7 +164,7 @@ mod tests {
         let (run, left) = full_run(1);
         assert_eq!(
             left,
-            ["agent-first", "agent-sessions", "agent-fault-worker"]
+            ["agent-first", "agent-sessions", "agent-fault-worker", "agent-version"]
         );
         let before: Vec<&str> = ALL
             .iter()

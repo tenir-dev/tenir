@@ -1,0 +1,715 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A new version of an agent that serves, on a real Agent Substrate. It runs
+//! on the platform agent-first leaves, after agent-fault-worker, in the same
+//! job, with the record and the keeper's settings for trials that agent-first
+//! keeps for it ([`keep`]): the notes sample, which keeps its notes in a kept
+//! directory, its team's session driver, and caller-a, which notes lists. Run
+//! alone on a cluster without that platform, it says so and fails.
+//!
+//! Each new version is a resize inside the allocation, a version that
+//! differs only in its memory limit: the image stays the sample's, which the
+//! charter's registry already holds, so no image is built or staged on the
+//! runner, and a lower memory limit leaves the worker pool's size as it is,
+//! so no settings change waits for ops. A version is a new template all the
+//! same, and goes through the whole flow.
+//!
+//! What it shows, from caller-a's pod through the door, from the record and
+//! from Agent Substrate's own lists:
+//!
+//! 1. caller-a writes a note in session `ver-old`; Agent Substrate holds its
+//!    actor on the template of the version notes' file gives new sessions,
+//!    v1.
+//! 2. alice's change of notes' memory, 256Mi to 240Mi, merges. The keeper
+//!    places it beside v1, as its next version, tries it through its
+//!    candidate route, and gives it to new sessions by a change of its own;
+//!    it opens exactly those two changes and reads as idle on no tick
+//!    between them (the run of ticks ends only on two idle ticks in a row).
+//!    The record then holds v2 as the version new sessions get and v1 among
+//!    the earlier ones, and the agent's file names both templates. caller-a
+//!    reads its note in `ver-old`, whose actor is still on v1's template,
+//!    and a new session, `ver-new`, runs on v2's.
+//! 3. Both sessions are left to the driver's idle suspend (`suspendAfter`
+//!    and 45 s at most). Then alice's change to 224Mi, marked "move
+//!    everyone", with the same kept directory, merges and goes through the
+//!    same flow, v3. The driver's sweep moves each suspended session to v3:
+//!    both actors read v3's template within two of the driver's passes and
+//!    a margin. While the moves are due, caller-a opens a session and ends
+//!    it, again and again: each open's time is printed, the longest among
+//!    them, which is how long an open waits behind moves on the agent's
+//!    lock. caller-a then reads its note in `ver-old`, from v3: the kept
+//!    files moved with the session.
+//! 4. No actor is left on v1 and v2: the keeper drops each from the record
+//!    in a change of its own, and the driver deletes their templates, which
+//!    Agent Substrate no longer lists within two of the driver's passes and
+//!    a margin.
+//!
+//! Each wait is bounded by the product's own times and said in the trace,
+//! under `agent-first/agent-version`, with the keeper's words for each
+//! agent, the record's entry at each step and Agent Substrate's lists. It
+//! adds about eight minutes to the job: two trials, two idle suspends, and
+//! the keeper's waits for the door and the driver after each change.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, ensure};
+use tenir_cluster::Scope;
+use tenir_keeper::trial::{ClusterTrials, TrialSettings};
+use tenir_record::agent::AgentFile;
+use tenir_record::platform::PlacedAgent;
+use tenir_substrate::control::{ActorExt, ate};
+
+use super::sessions::patiently;
+use super::{AGENT, CALLERS, Caller, Calls, ONE_STATUS, RUNS, TEAM, Trace, notes_of};
+use crate::cluster::Cluster;
+use crate::keeper::drive_until;
+use crate::substrate::Api;
+
+/// Where agent-first keeps the record's host for agent-version, outside its
+/// artifact.
+fn kept_record(cluster: &Cluster) -> PathBuf {
+    cluster.work.join("agent-version-record")
+}
+
+/// Where agent-first keeps the keeper's settings for trials: Tenir's image
+/// as the nodes hold it, and the registry's address on the cluster's
+/// network.
+fn kept_settings(cluster: &Cluster) -> PathBuf {
+    cluster.work.join("agent-version-settings.json")
+}
+
+/// Keeps agent-first's record and the keeper's settings for trials, for
+/// agent-version: a copy of the record's host, and a small file.
+pub(super) fn keep(
+    cluster: &Cluster,
+    trace: &Trace,
+    tenir: &str,
+    in_cluster: &str,
+) -> anyhow::Result<()> {
+    let record = trace.record.lock().unwrap_or_else(|p| p.into_inner());
+    let (_, dir) = record.as_ref().context("agent-first holds no record")?;
+    let to = kept_record(cluster);
+    let _ = std::fs::remove_dir_all(&to);
+    let copied = std::process::Command::new("cp")
+        .arg("-R")
+        .arg(dir.path())
+        .arg(&to)
+        .status()?;
+    ensure!(copied.success(), "the record's host was not copied to {}", to.display());
+    std::fs::write(
+        kept_settings(cluster),
+        serde_json::json!({ "tenir": tenir, "inCluster": in_cluster }).to_string(),
+    )?;
+    trace.say(format!(
+        "kept the record and the keeper's settings for agent-version under {}",
+        cluster.work.display()
+    ));
+    Ok(())
+}
+
+pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
+    let trace = Trace::under(cluster, "agent-version")?;
+    let outcome = scenario(cluster, &trace).await;
+    if let Err(e) = &outcome {
+        trace.say(format!("FAILED: {e:#}"));
+    }
+    trace.collect(cluster);
+    let clean = trace.check_secrets();
+    outcome?;
+    clean
+}
+
+/// The note caller-a writes in `ver-old` on v1, and reads on v2's day and
+/// after its move to v3.
+const NOTE: &str = "a note kept across new versions";
+
+/// How long the keeper may take from an owner's merge to two idle ticks in
+/// a row: the door's and the driver's waits after the placement beside, the
+/// trial's Job (its own deadline), the same waits after the switch. Twice
+/// what agent-first's placement again allows.
+const FLOW_WITHIN: Duration = Duration::from_secs(1800);
+
+/// The session driver's pass, as its file's reader runs it, with a margin
+/// for the clocks: a move of a suspended session and a template's delete
+/// each come at the driver's next pass.
+const DRIVER_PASSES: Duration = Duration::from_secs(2 * 15 + 30);
+
+/// notes' entry in the record at main's head.
+fn entry(keeper_repo: &std::path::Path) -> anyhow::Result<PlacedAgent> {
+    let head = super::common::head_record(keeper_repo)?;
+    head.platforms
+        .get(&super::common::lab())
+        .and_then(|p| {
+            p.agents
+                .iter()
+                .find(|a| a.workload.to_string() == format!("{TEAM}/{AGENT}"))
+        })
+        .cloned()
+        .context("notes is not placed in the record agent-first left")
+}
+
+/// notes' file as its ConfigMap holds it.
+fn file(cluster: &Cluster) -> anyhow::Result<AgentFile> {
+    let text = cluster.kubectl(&[
+        "-n",
+        RUNS,
+        "get",
+        "configmap",
+        AGENT,
+        "-o",
+        "jsonpath={.data.agent\\.yaml}",
+    ])?;
+    AgentFile::read(&text).map_err(|e| anyhow::anyhow!("notes' file: {e:?}"))
+}
+
+/// The template of `version` in notes' file as the record renders it.
+fn template_in(keeper_repo: &std::path::Path, version: &str) -> anyhow::Result<String> {
+    let head = super::common::head_record(keeper_repo)?;
+    let text = std::str::from_utf8(
+        head.files
+            .get(&format!("platform/lab/apps/{TEAM}/{AGENT}.yaml"))
+            .context("notes' file in the record")?,
+    )?
+    .to_owned();
+    let documents: Vec<serde_json::Value> = serde_saphyr::from_multiple(&text)?;
+    let data = documents
+        .iter()
+        .find_map(|d| d["data"]["agent.yaml"].as_str())
+        .context("notes' ConfigMap")?;
+    let file = AgentFile::read(data).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    file.templates
+        .iter()
+        .find(|t| t.version.as_str() == version)
+        .map(|t| t.name.clone())
+        .with_context(|| format!("notes' file names no template of {version}"))
+}
+
+/// The actor of `name` and its template: the newest serving session of
+/// notes that was not there before `known`.
+async fn actor_of(
+    cluster: &Cluster,
+    api: &Api,
+    known: &[String],
+) -> anyhow::Result<(String, String)> {
+    let control = api.control(cluster).await?;
+    let actor = control
+        .list_actors(TEAM)
+        .await?
+        .into_iter()
+        .filter(|a| a.name().starts_with(&format!("{AGENT}--")))
+        .filter(|a| !a.name().starts_with(&format!("{AGENT}--p")))
+        .filter(|a| !known.iter().any(|k| k == a.name()))
+        .max_by_key(|a| {
+            a.metadata
+                .as_ref()
+                .and_then(|m| m.create_time.as_ref())
+                .map_or(0, |t| t.seconds)
+        })
+        .context("no new session of notes in Agent Substrate")?;
+    Ok((actor.name().to_owned(), actor.template().to_owned()))
+}
+
+/// Every actor of the team, with its template and state, kept in the trace.
+async fn actors(
+    cluster: &Cluster,
+    api: &Api,
+    trace: &Trace,
+    when: &str,
+) -> anyhow::Result<Vec<(String, String, ate::ActorState)>> {
+    let control = api.control(cluster).await?;
+    let listed: Vec<(String, String, ate::ActorState)> = control
+        .list_actors(TEAM)
+        .await?
+        .iter()
+        .map(|a| (a.name().to_owned(), a.template().to_owned(), a.state()))
+        .collect();
+    trace.write(
+        &format!("substrate/actors-{when}.txt"),
+        &listed
+            .iter()
+            .map(|(n, t, s)| format!("{n} {t} {s:?}\n"))
+            .collect::<String>(),
+    );
+    Ok(listed)
+}
+
+/// The template of the actor `name`, and its state.
+async fn template_of(
+    cluster: &Cluster,
+    api: &Api,
+    name: &str,
+) -> anyhow::Result<(String, ate::ActorState)> {
+    let control = api.control(cluster).await?;
+    let actor = control.get_actor(TEAM, name).await?;
+    Ok((actor.template().to_owned(), actor.state()))
+}
+
+/// alice's change of notes' file, as `edit` makes it from main's, through
+/// the gate, merged and published: when it merged.
+async fn owner_change(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &super::common::SuiteKeeper<'_, '_>,
+    branch: &str,
+    title: &str,
+    edit: impl Fn(&mut tenir_record::workload::Workload) -> anyhow::Result<()>,
+) -> anyhow::Result<Instant> {
+    use tenir_githost::GitHost;
+    let path = format!("workloads/{TEAM}/{AGENT}/workload.yaml");
+    let head = super::common::head_record(keeper.host.repository())?;
+    let text = String::from_utf8(head.files.get(&path).cloned().context("notes' file")?)?;
+    let mut workload: tenir_record::workload::Workload =
+        tenir_record::from_yaml(&text).map_err(|e| anyhow::anyhow!("notes' file: {e:?}"))?;
+    edit(&mut workload)?;
+    let changed = serde_saphyr::to_string(&workload)?;
+    ensure!(changed != text, "{title}: the edit changes nothing in {text}");
+    trace.write(&format!("record/{branch}.yaml"), &changed);
+    let owners = keeper.host.open_change_as(
+        tenir_githost::NewChange {
+            branch: format!("growth/{branch}"),
+            title: title.into(),
+            body: String::new(),
+            files: tenir_githost::Files::from([(path, Some(changed.into_bytes()))]),
+        },
+        "alice",
+    )?;
+    let gate = keeper.host.change(&owners).await?.gate;
+    ensure!(
+        gate == tenir_githost::Gate::Passed,
+        "the gate on {title}: {gate:?}"
+    );
+    keeper.host.merge(&owners).await?;
+    crate::record::publish(keeper.host.repository(), cluster)?;
+    trace.say(format!("{title}: passed the gate and merged"));
+    Ok(Instant::now())
+}
+
+/// Drives the keeper from an owner's merge until it reads as idle on two
+/// ticks in a row, within [`FLOW_WITHIN`]: the titles it opened, which must
+/// be `want`, and what it said of notes on its last tick.
+async fn flow(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &super::common::SuiteKeeper<'_, '_>,
+    merged: Instant,
+    want: &[String],
+    what: &str,
+) -> anyhow::Result<()> {
+    let (opened, _) = drive_until(
+        keeper,
+        cluster,
+        "avery",
+        FLOW_WITHIN,
+        Some(ONE_STATUS),
+        &|_| false,
+        true,
+    )
+    .await?;
+    for title in &opened {
+        trace.say(format!("the keeper opened: {title}"));
+    }
+    if let Some(said) = keeper
+        .agents_said()
+        .get(&tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{AGENT}")).map_err(anyhow::Error::msg)?)
+    {
+        trace.say(format!("the keeper says of notes: {said}"));
+    }
+    ensure!(
+        opened == want,
+        "after {what}, the keeper opened {opened:?}, not {want:?}"
+    );
+    trace.say(format!(
+        "{what}: from the merge to the keeper idle on two ticks in a row, {:.0} s (the runner's clock)",
+        merged.elapsed().as_secs_f64()
+    ));
+    Ok(())
+}
+
+/// notes' file with the memory limit `to`, marked "move everyone" when
+/// `mark`, and not marked otherwise.
+fn memory(
+    w: &mut tenir_record::workload::Workload,
+    to: &str,
+    mark: bool,
+) -> anyhow::Result<()> {
+    w.allocation.as_mut().context("notes has no allocation")?.memory =
+        tenir_record::values::Quantity::parse(to).map_err(anyhow::Error::msg)?;
+    w.serve.as_mut().context("notes does not serve")?.move_everyone = mark;
+    Ok(())
+}
+
+async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
+    let began = Instant::now();
+    let record = kept_record(cluster);
+    ensure!(
+        record.join("record.git").exists(),
+        "agent-version runs on the platform and record agent-first leaves: run agent-first first, in the same run ({} is not there)",
+        record.display()
+    );
+    let settings: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(kept_settings(cluster))?)?;
+    let tenir = settings["tenir"].as_str().context("Tenir's image")?.to_owned();
+    let in_cluster = settings["inCluster"]
+        .as_str()
+        .context("the registry's address")?
+        .to_owned();
+    let host = tenir_githost::local::LocalHost::open(
+        &record,
+        "tenir[bot]",
+        crate::record::identity(),
+        crate::record::gate(),
+    )?;
+    let reader: &'static tenir_cluster::Reader =
+        Box::leak(Box::new(cluster.keeper_reader().await?));
+    let mut keeper = super::common::keeper_on(cluster, reader, host, super::common::inputs()?)?;
+    let mut trial = TrialSettings::new(tenir.clone(), "http://ax-server.ax-system.svc:8080");
+    trial.job_endpoints = [
+        format!("{}=http://kind-registry:5000", crate::images::registry()),
+        format!("{in_cluster}=http://{in_cluster}"),
+    ]
+    .iter()
+    .map(|e| e.parse().map_err(|e| anyhow::anyhow!("{e}")))
+    .collect::<anyhow::Result<_>>()?;
+    keeper.trials = Some(Arc::new(ClusterTrials {
+        reader: reader.clone(),
+        writer: cluster.keeper_writer(Scope::tenir()).await?,
+        settings: trial,
+    }));
+    let repo = keeper.host.repository().to_owned();
+    let w = tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{AGENT}")).map_err(anyhow::Error::msg)?;
+    let lab = super::common::lab();
+
+    // 0. notes serves on one version, as agent-first leaves it.
+    let first = entry(&repo)?;
+    ensure!(
+        !first.trying && first.next.is_none() && first.earlier.is_empty(),
+        "notes is not placed and serving on one version: {first:?}"
+    );
+    let v1 = first.version_name().map_err(anyhow::Error::msg)?.to_string();
+    let file1 = file(cluster)?;
+    let suspend_after = Duration::from_secs(file1.settings.suspend_after.seconds());
+    ensure!(
+        file1.settings.new_sessions.as_str() == v1,
+        "notes' file gives new sessions {}, and its entry is {v1}",
+        file1.settings.new_sessions
+    );
+    trace.say(format!(
+        "notes serves on its version {v1}, memory {}, suspendAfter {} s",
+        first.allocation.memory.as_str(),
+        suspend_after.as_secs()
+    ));
+    let a = Caller {
+        cluster,
+        namespace: CALLERS,
+        pod: "caller-a",
+    };
+    let api = Api::default();
+    let mut calls = Calls { trace, n: 0 };
+    let base = format!("/{TEAM}/{AGENT}");
+    // Sessions agent-fault-worker may have left count towards sessions.max.
+    for name in ["ver-old", "ver-new"] {
+        let _ = patiently(
+            &mut calls,
+            name,
+            &format!("caller-a ends any session {name} left"),
+            &a,
+            "DELETE",
+            &format!("{base}/_tenir/session"),
+            None,
+        );
+    }
+
+    // 1. A session on v1, with a note.
+    let before: Vec<String> = actors(cluster, &api, trace, "before")
+        .await?
+        .into_iter()
+        .map(|(n, _, _)| n)
+        .collect();
+    let (wrote, _) = patiently(
+        &mut calls,
+        "ver-old",
+        "caller-a writes a note in ver-old",
+        &a,
+        "POST",
+        &format!("{base}/notes"),
+        Some(NOTE),
+    )?;
+    ensure!(wrote.status == 201, "caller-a's note in ver-old got {} {}", wrote.status, wrote.body);
+    let (old, old_template) = actor_of(cluster, &api, &before).await?;
+    let t1 = template_in(&repo, &v1)?;
+    ensure!(
+        old_template == t1,
+        "ver-old's actor {old} is on {old_template}, not on v1's template {t1}"
+    );
+    trace.say(format!("ver-old is the actor {old}, on v1's template {t1}"));
+
+    // 2. A resize, placed beside, tried, given to new sessions.
+    let merged = owner_change(
+        cluster,
+        trace,
+        &keeper,
+        "notes-version-2",
+        "notes: 240Mi a session",
+        |w| memory(w, "240Mi", false),
+    )
+    .await?;
+    let v2 = entry(&repo)?
+        .without_next()
+        .new_version_name(&super::common::head_record(&repo)?.workloads[&w].workload)
+        .map_err(anyhow::Error::msg)?
+        .to_string();
+    flow(
+        cluster,
+        trace,
+        &keeper,
+        merged,
+        &[
+            tenir_keeper::materialise::beside_title(&w, &lab),
+            tenir_keeper::serving_trial::switch_title(&w, &v2, &lab),
+        ],
+        "alice's resize to 240Mi",
+    )
+    .await?;
+    let second = entry(&repo)?;
+    trace.write("record/entry-after-v2.json", &serde_json::to_string_pretty(&second)?);
+    ensure!(
+        second.version_name().map_err(anyhow::Error::msg)?.as_str() == v2
+            && second.earlier.iter().any(|e| e.name.as_str() == v1)
+            && second.next.is_none(),
+        "notes' entry after the switch: {second:?}"
+    );
+    let file2 = file(cluster)?;
+    ensure!(
+        file2.settings.new_sessions.as_str() == v2 && file2.templates.len() == 2,
+        "notes' file after the switch gives new sessions {} and names {} templates",
+        file2.settings.new_sessions,
+        file2.templates.len()
+    );
+    let t2 = template_in(&repo, &v2)?;
+    let (read, _) = patiently(
+        &mut calls,
+        "ver-old",
+        "caller-a reads ver-old after v2 serves new sessions",
+        &a,
+        "GET",
+        &format!("{base}/notes"),
+        None,
+    )?;
+    ensure!(
+        read.status == 200 && notes_of(&read.body)?.iter().any(|n| n == NOTE),
+        "ver-old after the switch: {} {}",
+        read.status,
+        read.body
+    );
+    let (still, _) = template_of(cluster, &api, &old).await?;
+    ensure!(still == t1, "ver-old's actor moved to {still} with no mark");
+    trace.say(format!("ver-old still runs on v1's template {t1}, and reads its note"));
+    let known: Vec<String> = actors(cluster, &api, trace, "after-v2")
+        .await?
+        .into_iter()
+        .map(|(n, _, _)| n)
+        .collect();
+    let (opened, _) = patiently(
+        &mut calls,
+        "ver-new",
+        "caller-a opens ver-new",
+        &a,
+        "POST",
+        &format!("{base}/notes"),
+        Some("a note on the second version"),
+    )?;
+    ensure!(opened.status == 201, "ver-new: {} {}", opened.status, opened.body);
+    let (new, new_template) = actor_of(cluster, &api, &known).await?;
+    ensure!(
+        new_template == t2,
+        "ver-new's actor {new} is on {new_template}, not on v2's template {t2}"
+    );
+    trace.say(format!("ver-new is the actor {new}, on v2's template {t2}"));
+
+    // 3. Both suspended by the driver, then a version marked move everyone.
+    let waited = Instant::now();
+    loop {
+        let s_old = template_of(cluster, &api, &old).await?.1;
+        let s_new = template_of(cluster, &api, &new).await?.1;
+        if s_old == ate::ActorState::Suspended && s_new == ate::ActorState::Suspended {
+            trace.say(format!(
+                "both sessions read SUSPENDED {:.0} s after the last request, by the driver's idle suspend",
+                waited.elapsed().as_secs_f64()
+            ));
+            break;
+        }
+        ensure!(
+            waited.elapsed() < suspend_after + Duration::from_secs(45),
+            "the sessions were not suspended within suspendAfter and 45 s: {s_old:?} {s_new:?}"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let merged = owner_change(
+        cluster,
+        trace,
+        &keeper,
+        "notes-version-3",
+        "notes: 224Mi a session, and move everyone",
+        |w| memory(w, "224Mi", true),
+    )
+    .await?;
+    let v3 = entry(&repo)?
+        .without_next()
+        .new_version_name(&super::common::head_record(&repo)?.workloads[&w].workload)
+        .map_err(anyhow::Error::msg)?
+        .to_string();
+    flow(
+        cluster,
+        trace,
+        &keeper,
+        merged,
+        &[
+            tenir_keeper::materialise::beside_title(&w, &lab),
+            tenir_keeper::serving_trial::switch_title(&w, &v3, &lab),
+        ],
+        "alice's resize to 224Mi, marked move everyone",
+    )
+    .await?;
+    let t3 = template_in(&repo, &v3)?;
+    let file3 = file(cluster)?;
+    ensure!(
+        file3.settings.move_everyone.as_ref().map(|m| m.as_str()) == Some(v3.as_str()),
+        "notes' file marks {:?} move everyone, not {v3}",
+        file3.settings.move_everyone
+    );
+    // Opens while the moves are due: each open, and its session ended.
+    let moving = Instant::now();
+    let mut opens: Vec<f64> = Vec::new();
+    let mut n = 0;
+    loop {
+        let (t_old, _) = template_of(cluster, &api, &old).await?;
+        let (t_new, _) = template_of(cluster, &api, &new).await?;
+        if t_old == t3 && t_new == t3 {
+            trace.say(format!(
+                "MOVED: ver-old and ver-new read v3's template {t3} {:.1} s after the keeper went idle",
+                moving.elapsed().as_secs_f64()
+            ));
+            break;
+        }
+        ensure!(
+            moving.elapsed() < DRIVER_PASSES,
+            "the sessions did not move to v3 within {} s: ver-old on {t_old}, ver-new on {t_new}",
+            DRIVER_PASSES.as_secs()
+        );
+        n += 1;
+        let name = format!("ver-open-{n}");
+        let (answer, took) = patiently(
+            &mut calls,
+            &name,
+            &format!("caller-a opens {name} while the moves are due"),
+            &a,
+            "GET",
+            &format!("{base}/notes"),
+            None,
+        )?;
+        opens.push(took);
+        trace.say(format!(
+            "an open while the moves are due: {} in {took:.3} s",
+            answer.status
+        ));
+        let _ = patiently(
+            &mut calls,
+            &name,
+            &format!("caller-a ends {name}"),
+            &a,
+            "DELETE",
+            &format!("{base}/_tenir/session"),
+            None,
+        );
+    }
+    let longest = opens.iter().copied().fold(0.0_f64, f64::max);
+    let line = format!(
+        "an open behind the moves on the agent's lock: {} opens while the moves were due, the longest {longest:.3} s (kubectl exec included)",
+        opens.len()
+    );
+    trace.say(line.clone());
+    super::sessions::notice("agent-version", &line);
+    let (read, _) = patiently(
+        &mut calls,
+        "ver-old",
+        "caller-a reads ver-old on v3",
+        &a,
+        "GET",
+        &format!("{base}/notes"),
+        None,
+    )?;
+    ensure!(
+        read.status == 200 && notes_of(&read.body)?.iter().any(|n| n == NOTE),
+        "ver-old after its move: {} {}",
+        read.status,
+        read.body
+    );
+    trace.say("ver-old reads its note on v3: the kept files moved with the session");
+
+    // 4. v1 and v2 dropped, and their templates gone.
+    let merged = Instant::now();
+    flow(
+        cluster,
+        trace,
+        &keeper,
+        merged,
+        &[
+            tenir_keeper::versions::drop_title(&w, &v1, &lab),
+            tenir_keeper::versions::drop_title(&w, &v2, &lab),
+        ],
+        "no actor left on v1 and v2",
+    )
+    .await?;
+    let last = entry(&repo)?;
+    ensure!(last.earlier.is_empty(), "notes keeps earlier versions: {last:?}");
+    let gone_from = Instant::now();
+    loop {
+        let control = api.control(cluster).await?;
+        let templates: Vec<String> = control
+            .list_templates(TEAM)
+            .await?
+            .iter()
+            .filter_map(|t| t.metadata.as_ref().map(|m| m.name.clone()))
+            .collect();
+        if !templates.contains(&t1) && !templates.contains(&t2) {
+            trace.write("substrate/templates-at-the-end.txt", &templates.join("\n"));
+            trace.say(format!(
+                "GONE: v1's and v2's templates are no longer in Agent Substrate {:.0} s after the keeper went idle",
+                gone_from.elapsed().as_secs_f64()
+            ));
+            break;
+        }
+        ensure!(
+            gone_from.elapsed() < DRIVER_PASSES,
+            "v1's or v2's template is still in Agent Substrate after {} s: {templates:?}",
+            DRIVER_PASSES.as_secs()
+        );
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    let _ = patiently(
+        &mut calls,
+        "ver-old",
+        "caller-a ends ver-old",
+        &a,
+        "DELETE",
+        &format!("{base}/_tenir/session"),
+        None,
+    );
+    let _ = patiently(
+        &mut calls,
+        "ver-new",
+        "caller-a ends ver-new",
+        &a,
+        "DELETE",
+        &format!("{base}/_tenir/session"),
+        None,
+    );
+    trace.say(format!(
+        "agent-version took {:.0} s",
+        began.elapsed().as_secs_f64()
+    ));
+    Ok(())
+}
