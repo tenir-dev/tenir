@@ -2313,6 +2313,10 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
         self.pull_waiting(cluster, component, pack, step).await
     }
 
+    fn reads_drivers(&self) -> bool {
+        true
+    }
+
     async fn drivers_down(&self, teams: &[Name]) -> Vec<crate::execute::DriverDown> {
         let mut down = Vec::new();
         for team in teams {
