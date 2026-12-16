@@ -26,6 +26,9 @@
 //!    candidate route, and gives it to new sessions by a change of its own;
 //!    it opens exactly those two changes and reads as idle on no tick
 //!    between them (the run of ticks ends only on two idle ticks in a row).
+//!    Between the merge of the first and the second, once notes' ConfigMap
+//!    names both templates and the driver has had a pass, a new session,
+//!    `ver-between`, runs on v1's template, as Agent Substrate lists it.
 //!    The record then holds v2 as the version new sessions get and v1 among
 //!    the earlier ones, and the agent's file names both templates. caller-a
 //!    reads its note in `ver-old`, whose actor is still on v1's template,
@@ -44,6 +47,12 @@
 //!    in a change of its own, and the driver deletes their templates, which
 //!    Agent Substrate no longer lists within two of the driver's passes and
 //!    a margin.
+//!
+//! What two resizes do not show: a new image, with its version named by
+//! its digest, its staging and its first pull on a worker inside the
+//! wakeup probe's time; a changed ready path; a refusal; going back to an
+//! earlier version. The keeper's tests show those against an in-process
+//! stand-in of the cluster.
 //!
 //! Each wait is bounded by the product's own times and said in the trace,
 //! under `agent-first/agent-version`, with the keeper's words for each
@@ -516,15 +525,101 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         .new_version_name(&super::common::head_record(&repo)?.workloads[&w].workload)
         .map_err(anyhow::Error::msg)?
         .to_string();
+    // Up to the beside change, with no idle tick, then until it merges.
+    let beside = tenir_keeper::materialise::beside_title(&w, &lab);
+    let (opened, met) = drive_until(
+        &keeper,
+        cluster,
+        "avery",
+        FLOW_WITHIN,
+        Some(ONE_STATUS),
+        &|s| matches!(s, tenir_keeper::Status::Opened { title, .. } if *title == beside),
+        false,
+    )
+    .await?;
+    ensure!(
+        met && opened == [beside.clone()],
+        "after alice's resize to 240Mi, the keeper opened {opened:?} and {} the change that places it beside",
+        if met { "opened" } else { "went idle before" }
+    );
+    let ticking = Instant::now();
+    loop {
+        let (status, _) = crate::keeper::tick_once(&keeper, cluster, "avery").await?;
+        ensure!(
+            !matches!(
+                status,
+                tenir_keeper::Status::Opened { .. } | tenir_keeper::Status::Idle { .. }
+            ),
+            "between the change that places v2 beside and its merge: {status:?}"
+        );
+        if matches!(status, tenir_keeper::Status::Merged { .. }) {
+            break;
+        }
+        ensure!(
+            ticking.elapsed() < ONE_STATUS,
+            "the change that places v2 beside did not merge within {} s",
+            ONE_STATUS.as_secs()
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    // Once notes' ConfigMap names both templates, and the driver has had a
+    // pass to read it, a new session still runs on v1's template.
+    let named = Instant::now();
+    while file(cluster)?.templates.len() != 2 {
+        ensure!(
+            named.elapsed() < ONE_STATUS,
+            "notes' ConfigMap does not name two templates {} s after the merge",
+            ONE_STATUS.as_secs()
+        );
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(
+        tenir_packs::render::session_driver::PASS_SECONDS + 5,
+    ))
+    .await;
+    let known: Vec<String> = actors(cluster, &api, trace, "beside")
+        .await?
+        .into_iter()
+        .map(|(n, _, _)| n)
+        .collect();
+    let (opened_between, _) = patiently(
+        &mut calls,
+        "ver-between",
+        "caller-a opens ver-between while v2 is beside",
+        &a,
+        "POST",
+        &format!("{base}/notes"),
+        Some("a note while v2 is beside"),
+    )?;
+    ensure!(
+        opened_between.status == 201,
+        "ver-between: {} {}",
+        opened_between.status,
+        opened_between.body
+    );
+    let (between, between_template) = actor_of(cluster, &api, &known).await?;
+    ensure!(
+        between_template == t1,
+        "ver-between's actor {between} is on {between_template}, and new sessions get v1's template {t1} while v2 is beside"
+    );
+    trace.say(format!(
+        "while v2 is beside, the new session ver-between runs on v1's template {t1}"
+    ));
+    let _ = patiently(
+        &mut calls,
+        "ver-between",
+        "caller-a ends ver-between",
+        &a,
+        "DELETE",
+        &format!("{base}/_tenir/session"),
+        None,
+    );
     flow(
         cluster,
         trace,
         &keeper,
         merged,
-        &[
-            tenir_keeper::materialise::beside_title(&w, &lab),
-            tenir_keeper::serving_trial::switch_title(&w, &v2, &lab),
-        ],
+        &[tenir_keeper::serving_trial::switch_title(&w, &v2, &lab)],
         "alice's resize to 240Mi",
     )
     .await?;
