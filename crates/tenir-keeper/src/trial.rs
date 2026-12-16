@@ -253,11 +253,13 @@ pub trait Trials: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Option<ProofRun>> + Send + 'a>> {
         Box::pin(async { None })
     }
-    /// The proof Jobs that have not ended in the runs namespaces of
-    /// `teams`: the agent and the version each proves. One proof's Job runs
-    /// at a time for the whole platform.
+    /// The Jobs labelled as proofs that have not ended in the runs
+    /// namespaces of `teams`: the agent and the version each names, and the
+    /// proof it carries, when it carries the proof's annotation; or why they
+    /// cannot be read. One proof's Job runs at a time for the whole
+    /// platform.
     fn running_proofs<'a>(&'a self, _teams: &'a [tenir_record::Name]) -> RunningProofs<'a> {
-        Box::pin(async { Vec::new() })
+        Box::pin(async { Ok(Vec::new()) })
     }
     /// Starts the proof Job of a placed agent, annotated with its proof.
     fn start_agent_proof<'a>(
@@ -277,15 +279,21 @@ pub trait Trials: Send + Sync {
     }
 }
 
-/// The proof Jobs that have not ended: the agent and the version each
-/// proves ([`Trials::running_proofs`]).
-pub type RunningProofs<'a> = Pin<
-    Box<
-        dyn Future<Output = Vec<(tenir_record::values::WorkloadRef, tenir_record::Name)>>
-            + Send
-            + 'a,
-    >,
->;
+/// A Job labelled as a proof that has not ended ([`Trials::running_proofs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningProof {
+    pub workload: tenir_record::values::WorkloadRef,
+    pub version: tenir_record::Name,
+    /// The proof it carries in its annotation
+    /// ([`crate::agent_proof::PROOF_ANNOTATION`]): a Job without it is no
+    /// proof of the keeper's.
+    pub proof: Option<String>,
+}
+
+/// The Jobs labelled as proofs that have not ended, or why they cannot be
+/// read.
+pub type RunningProofs<'a> =
+    Pin<Box<dyn Future<Output = Result<Vec<RunningProof>, String>> + Send + 'a>>;
 
 /// Where a placed agent's proof Job is.
 #[derive(Debug, Clone, PartialEq)]
@@ -1088,7 +1096,7 @@ impl Trials for ClusterTrials {
                     .list_in::<Job>(&namespace, &params)
                     .await
                     .map(|l| l.items)
-                    .unwrap_or_default();
+                    .map_err(|e| format!("Tenir could not read the Jobs in {namespace}: {e}"))?;
                 for job in jobs {
                     if result_of(&job).state != JobState::Running {
                         continue;
@@ -1102,17 +1110,24 @@ impl Trials for ClusterTrials {
                     if let (Some(agent), Some(version)) =
                         (named(sd::PROOF_AGENT_LABEL), named(sd::PROOF_VERSION_LABEL))
                     {
-                        running.push((
-                            tenir_record::values::WorkloadRef {
+                        let proof = job
+                            .metadata
+                            .annotations
+                            .as_ref()
+                            .and_then(|a| a.get(crate::agent_proof::PROOF_ANNOTATION))
+                            .cloned();
+                        running.push(RunningProof {
+                            workload: tenir_record::values::WorkloadRef {
                                 team: team.clone(),
                                 name: agent,
                             },
                             version,
-                        ));
+                            proof,
+                        });
                     }
                 }
             }
-            running
+            Ok(running)
         })
     }
 

@@ -3549,6 +3549,11 @@ struct Tries {
     proof_seen: std::sync::Mutex<BTreeMap<String, tenir_keeper::agent_proof::Seen>>,
     /// The most proof Jobs that ran at once.
     proofs_at_once: std::sync::atomic::AtomicUsize,
+    /// Jobs labelled as proofs that the keeper did not start: the agent, the
+    /// version, and whether they carry the proof's annotation.
+    foreign: std::sync::Mutex<Vec<(String, String, bool)>>,
+    /// Why the list of proof Jobs cannot be read, when it cannot.
+    list_fails: std::sync::Mutex<Option<String>>,
     /// How many proof Jobs the keeper started in all.
     proof_starts: std::sync::atomic::AtomicUsize,
     /// Whether these trials run agents' proofs: off, as a keeper's trials
@@ -3706,26 +3711,39 @@ impl Trials for Tries {
         })
     }
 
-    fn running_proofs<'a>(
-        &'a self,
-        _teams: &'a [Name],
-    ) -> Pin<Box<dyn Future<Output = Vec<(WorkloadRef, Name)>> + Send + 'a>> {
+    fn running_proofs<'a>(&'a self, _teams: &'a [Name]) -> tenir_keeper::trial::RunningProofs<'a> {
+        use tenir_keeper::trial::RunningProof;
+        if let Some(why) = self.list_fails.lock().unwrap().clone() {
+            return Box::pin(async move { Err(why) });
+        }
         let seen = self.proof_seen.lock().unwrap().clone();
-        let running: Vec<(WorkloadRef, Name)> = self
+        let mut running: Vec<RunningProof> = self
             .proofs
             .lock()
             .unwrap()
             .iter()
-            .map(|(job, _)| proof_of(job))
-            .filter(|(agent, _)| !seen.contains_key(agent))
-            .map(|(agent, version)| {
-                (
-                    workload(&format!("growth/{agent}")),
-                    Name::new(version).unwrap(),
-                )
+            .filter(|(job, _)| !seen.contains_key(&proof_of(job).0))
+            .map(|(job, key)| {
+                let (agent, version) = proof_of(job);
+                RunningProof {
+                    workload: workload(&format!("growth/{agent}")),
+                    version: Name::new(version).unwrap(),
+                    proof: Some(key.clone()),
+                }
             })
             .collect();
-        Box::pin(async move { running })
+        running.extend(
+            self.foreign
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(agent, version, annotated)| RunningProof {
+                    workload: workload(&format!("growth/{agent}")),
+                    version: Name::new(version.clone()).unwrap(),
+                    proof: annotated.then(|| "someone's".to_owned()),
+                }),
+        );
+        Box::pin(async move { Ok(running) })
     }
 
     fn start_agent_proof<'a>(
@@ -3758,6 +3776,9 @@ impl Trials for Tries {
             .lock()
             .unwrap()
             .retain(|(job, _)| proof_of(job) != (workload.name.to_string(), version.to_string()));
+        self.foreign.lock().unwrap().retain(|(a, v, _)| {
+            (a.as_str(), v.as_str()) != (workload.name.as_str(), version.as_str())
+        });
         Box::pin(async {})
     }
 }
@@ -7147,4 +7168,41 @@ async fn a_proof_change_its_gate_refuses_holds_no_other_agent_s_proof_back() {
     assert_eq!(state, tenir_keeper::state::WorkloadState::Kept, "{because}");
     let helper = keeper.agents_said()[&workload("growth/release-helper")].clone();
     assert!(helper.contains("failed its gate"), "{helper}");
+}
+
+/// Only an annotated proof Job of a placed version holds the platform's one
+/// place: a Job that only bears the label is no proof and holds nothing; a
+/// proof Job of a version no longer placed is deleted, not waited for; and
+/// a list of Jobs that cannot be read starts nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_proof_job_of_a_placed_version_holds_the_place_and_an_unread_list_starts_nothing() {
+    let record = with_notes_scenario(&notes_to_place());
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = proving_tries();
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    tries.foreign.lock().unwrap().extend([
+        ("release-helper".to_owned(), "v4be1a3c5".to_owned(), false),
+        ("notes".to_owned(), "v0ld0ld0".to_owned(), true),
+    ]);
+    *tries.list_fails.lock().unwrap() = Some("the API server did not answer".into());
+    notes_let_in(&keeper, &door, &tries).await;
+    ticks_for(&keeper, &door, 2).await;
+    assert_eq!(
+        proof_starts(&tries),
+        0,
+        "nothing starts while the list cannot be read"
+    );
+    let said = said_of_notes(&keeper);
+    assert!(said.contains(tenir_keeper::proving::CANNOT_TELL), "{said}");
+    *tries.list_fails.lock().unwrap() = None;
+    tick_until(&keeper, &door, 10, |_| proof_starts(&tries) == 1).await;
+    // The old version's Job was deleted; the unannotated Job is no proof.
+    let foreign = tries.foreign.lock().unwrap().clone();
+    assert_eq!(
+        foreign,
+        [("release-helper".to_owned(), "v4be1a3c5".to_owned(), false)]
+    );
+    prove_as(&tries, "notes", Some(proved("ppppp", Ok(900))));
+    tick_until(&keeper, &door, 10, |k| !notes_proofs(k).is_empty()).await;
 }

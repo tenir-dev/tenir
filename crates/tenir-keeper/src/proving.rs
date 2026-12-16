@@ -66,6 +66,10 @@ pub const PROVING: &str = "its proof runs";
 /// proof's Job to end.
 pub const WAITS_FOR: &str = "its proof waits for the proof of";
 
+/// The first words of what the status says when the keeper cannot read
+/// whether a proof's Job runs.
+pub const CANNOT_TELL: &str = "Tenir cannot tell whether a proof's Job runs";
+
 /// The first words of the status of an agent whose last proof told nothing.
 pub const TOLD_NOTHING: &str = "its proof told nothing of the image";
 
@@ -271,8 +275,14 @@ where
             ProofRun::NotStarted => {
                 // One proof's Job at a time, for the whole platform: the
                 // team's quota keeps room for one pod beside its driver's.
-                let teams = teams(platform);
-                let others = trials.running_proofs(&teams).await;
+                let others = match self.slot_holders(platform, trials).await {
+                    Ok(others) => others,
+                    Err(why) => {
+                        return Ok(ProofStep::Waits(format!(
+                            "{CANNOT_TELL}, so none starts now: {why}"
+                        )));
+                    }
+                };
                 if let Some((other, at)) = others.iter().find(|(o, v)| !(o == w && v == version)) {
                     return Ok(ProofStep::Waits(format!(
                         "{WAITS_FOR} {other} at {at} to end: one proof's Job runs at a time"
@@ -410,7 +420,12 @@ where
         }
         // A proof's Job that runs keeps the keeper from idling, whichever
         // version it proves.
-        if let Some((w, version)) = trials.running_proofs(&teams(platform)).await.first() {
+        if let Some((w, version)) = self
+            .slot_holders(platform, trials)
+            .await
+            .unwrap_or_default()
+            .first()
+        {
             *going = Some(Status::Proving {
                 workload: w.to_string(),
                 why: format!("{PROVING}: its Job proves {version}"),
@@ -533,6 +548,44 @@ where
             }
         }
         Ok(waiting)
+    }
+
+    /// The proof Jobs that hold the platform's one place: those that have
+    /// not ended, carry the proof's annotation, and prove a version that is
+    /// placed or one this keeper proves through
+    /// [`Self::prove_agent_version`]. A labelled Job without the annotation
+    /// is no proof of the keeper's, and holds nothing; a proof Job of a
+    /// version no longer placed nor proven is deleted, not waited for. Why
+    /// the Jobs cannot be read, when they cannot: then no proof starts.
+    async fn slot_holders(
+        &self,
+        platform: &Platform,
+        trials: &dyn Trials,
+    ) -> Result<Vec<(WorkloadRef, Name)>, String> {
+        let jobs = trials.running_proofs(&teams(platform)).await?;
+        let proven: Vec<(WorkloadRef, Name)> = self
+            .proving
+            .lock()
+            .map(|p| p.by.keys().cloned().collect())
+            .unwrap_or_default();
+        let mut holders = Vec::new();
+        for job in jobs.into_iter().filter(|j| j.proof.is_some()) {
+            let placed = platform.agents.iter().any(|a| {
+                a.workload == job.workload
+                    && tenir_packs::render::version_name(&a.image).is_ok_and(|v| v == job.version)
+            });
+            let pair = (job.workload, job.version);
+            if placed || proven.contains(&pair) {
+                holders.push(pair);
+            } else {
+                eprintln!(
+                    "tenir keeper: {}: the proof's Job of {}, a version no longer placed, is deleted",
+                    pair.0, pair.1
+                );
+                trials.clean_agent_proof(&pair.0, &pair.1).await;
+            }
+        }
+        Ok(holders)
     }
 
     /// The number of the change that placed `entry`, whose accepted file is
