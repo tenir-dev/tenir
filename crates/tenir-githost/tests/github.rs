@@ -1079,6 +1079,76 @@ async fn accept_commits_tenir_s_draft_in_the_person_s_name() {
     );
 }
 
+/// What is accepted is what Tenir's card tried: a workload file that alice
+/// changed after the card to name another image is hers, and `tenir accept`
+/// on GitHub commits nothing over it and merges nothing: it stops, and says
+/// that Tenir posts a new card for the image at the head.
+#[tokio::test]
+async fn accept_stops_when_the_image_at_the_head_is_not_the_card_s() {
+    use base64::Engine as _;
+    let server = MockServer::start().await;
+    declarations(&server, json!([])).await;
+    declared(&server).await;
+    let file = |digest: char| {
+        format!(
+            "kind: Workload\nversion: v1alpha1\ntype: agent\nteam: growth\nimage: ghcr.io/acme/agents/notes@sha256:{}\nserve:\n  per: session\n  ready: /healthz\n",
+            digest.to_string().repeat(64)
+        )
+    };
+    let draft = tenir_githost::drafted::Draft {
+        on: Revision("a".repeat(40)),
+        files: [(
+            "workloads/growth/notes/workload.yaml".to_owned(),
+            file('1').into_bytes(),
+        )]
+        .into(),
+    };
+    let at = "2026-11-21T09:00:00Z";
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/issues/7/comments")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "user": { "login": "tenir-dev[bot]" },
+            "body": format!("The card.\n\n{}", draft.section().unwrap()),
+            "created_at": at, "updated_at": at }])))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    // Alice's file at the head names another image than the card's draft.
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "{REPO}/contents/workloads/growth/notes/workload.yaml"
+        )))
+        .and(query_param("ref", "draft123"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "content": base64::engine::general_purpose::STANDARD.encode(file('2')),
+            "sha": "alices-blob" })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(0)
+        .named("committing a draft")
+        .mount(&server)
+        .await;
+    no_merge(&server, "PR_seven", "merging pull request #7").await;
+    let error = accept(&server, &notes(Some(424242)))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!(
+            "names the image ghcr.io/acme/agents/notes@sha256:{}",
+            "2".repeat(64)
+        )),
+        "{error}"
+    );
+    assert!(
+        error.contains("Tenir posts a new card for the image at the head"),
+        "{error}"
+    );
+}
+
 /// A card that only someone other than the charter's bot wrote gives
 /// nothing to commit, and neither does a card of Tenir's edited since.
 #[tokio::test]

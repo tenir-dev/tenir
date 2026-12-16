@@ -125,9 +125,11 @@ async fn trial(args: &AgentTrial) -> Seen {
                         .get(REFUSAL_HEADER)
                         .and_then(|v| v.to_str().ok())
                         .map(|v| v.chars().take(40).collect::<String>());
-                    // The door's mark of the agent's own answer, which no
-                    // agent or driver can write: present, with the router's
-                    // time in milliseconds.
+                    // The door's mark of the agent's own answer, present
+                    // with the router's time in milliseconds. No agent or
+                    // driver can write it; a driver that put the router's
+                    // time on its own answer could cause it, so the door's
+                    // refusal header is read before it (`classify`).
                     let own = answer.headers().get(AGENT_ANSWER_HEADER).is_some_and(|v| {
                         !v.is_empty() && v.as_bytes().iter().all(u8::is_ascii_digit)
                     });

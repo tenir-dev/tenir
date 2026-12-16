@@ -104,7 +104,7 @@ pub struct Serving {
 }
 
 /// Why ops were not told.
-enum Untold {
+pub(crate) enum Untold {
     /// Nothing was posted: no notifier, charter or webhook.
     Not(String),
     /// The post failed.
@@ -441,7 +441,12 @@ where
     }
 
     /// Posts `line` to ops: `Ok` once a message went out, else why not.
-    async fn tell_ops(&self, record: &Snapshot, line: &str, link: String) -> Result<(), Untold> {
+    pub(crate) async fn tell_ops(
+        &self,
+        record: &Snapshot,
+        line: &str,
+        link: String,
+    ) -> Result<(), Untold> {
         let Some(notifier) = &self.notifier else {
             return Err(Untold::Not("the keeper has no notifier".to_owned()));
         };

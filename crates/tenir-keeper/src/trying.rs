@@ -106,6 +106,14 @@ pub(crate) struct Trying {
 const READ_KEPT: usize = 20;
 
 impl Trying {
+    /// Keeps what a trial's Job printed, by the number its Job carries, for
+    /// the keeper's readers: the last [`READ_KEPT`].
+    pub fn keep_read(&mut self, number: u64, seen: agent_trial::Seen) {
+        self.read.push((number, seen));
+        let over = self.read.len().saturating_sub(READ_KEPT);
+        self.read.drain(..over);
+    }
+
     pub fn start_tick(&mut self) {
         self.open.clear();
         self.wants.clear();
@@ -477,9 +485,7 @@ where
                     Err(why) => return card(Outcome::TellsNothing(why), None),
                 };
                 if let Ok(mut trying) = self.trying.lock() {
-                    trying.read.push((number, seen.clone()));
-                    let over = trying.read.len().saturating_sub(READ_KEPT);
-                    trying.read.drain(..over);
+                    trying.keep_read(number, seen.clone());
                 }
                 let verdict = agent_trial::judge(&seen, ready.as_str(), &ran, &declared, &exposed);
                 // The run of a pass with a measured start, for its card's

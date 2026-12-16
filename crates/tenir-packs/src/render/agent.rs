@@ -307,12 +307,16 @@ pub fn placed_agent_file(
     charter: &Charter,
 ) -> Result<AgentFile, Vec<String>> {
     let mut form = placed.form();
-    // A trial's entry serves nobody: its one caller is the team's trial
+    // A trial's entry, and an accepted agent's entry while it is tried
+    // before it serves, serve nobody: the one caller is the team's trial
     // account, which the session driver admits on the candidate route of a
-    // file that names it, and refuses on every serving route: so its draft
-    // version is reached on the candidate route alone, by the trial's Job,
-    // and the trial's Job reaches no other agent.
-    if placed.trial.is_some()
+    // file that names it, and refuses on every serving route: so the version
+    // is reached on the candidate route alone, by the trial's Job, and the
+    // trial's Job reaches no other agent. Every other caller, the tenants'
+    // sources among them, is refused on every route. The trial's Job names a
+    // session, so an agent that serves per tenant is tried per session:
+    // `per` reaches no template, so the version tried is the version served.
+    if (placed.trial.is_some() || placed.trying)
         && let Some(serve) = form.serve.as_mut()
     {
         let trial = trial_caller(&placed.workload.team).ok_or_else(|| {
@@ -323,6 +327,7 @@ pub fn placed_agent_file(
         })?;
         serve.callers = vec![trial];
         serve.tenants_from = Vec::new();
+        serve.per = tenir_record::agent::Per::Session;
     }
     let version = version_name(&placed.image)
         .and_then(|v| SessionVersion::of(&form, v, placed.image.clone()))

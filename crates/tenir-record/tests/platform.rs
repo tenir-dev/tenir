@@ -235,3 +235,59 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 3 }
     // A directory dropped is still a change.
     assert_eq!(placed_two.differs(&file(&|t| t.to_owned())), ["keep"]);
 }
+
+/// An entry is a trial's draft version or an accepted agent being tried
+/// before it serves, never both: the record refuses an entry with both
+/// marks, and takes either alone.
+#[test]
+fn an_entry_with_both_marks_is_refused() {
+    use tenir_record::Validate;
+    use tenir_record::platform::PlacedAgent;
+    use tenir_record::values::WorkloadRef;
+
+    let loaded = common::assert_all_load::<Platform>("platforms/valid");
+    let mut platform = loaded
+        .iter()
+        .find(|(path, _)| path.ends_with("built.yaml"))
+        .unwrap()
+        .1
+        .clone();
+    let file: tenir_record::workload::Workload = tenir_record::from_yaml(
+        "kind: Workload
+version: v1alpha1
+type: agent
+team: growth
+image: ghcr.io/acme/agents/notes@sha256:4be1a3c5d7e9f0b2c4d6e8f1a3b5c7d9e0f2a4b6c8d0e1f3a5b7c9d1e3f5a7b9
+serve:
+  per: session
+  ready: /healthz
+  callers: [\"pod:helpdesk/web\"]
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+",
+    )
+    .unwrap();
+    let entry = PlacedAgent::of(&WorkloadRef::parse("growth/notes").unwrap(), &file, None).unwrap();
+    for (trial, trying, refused) in [
+        (None, false, false),
+        (Some(7), false, false),
+        (None, true, false),
+        (Some(7), true, true),
+    ] {
+        platform.agents = vec![PlacedAgent {
+            trial,
+            trying,
+            ..entry.clone()
+        }];
+        let errors: Vec<String> = platform
+            .validate()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            errors.iter().any(|e| e.contains("agents[0].trying")
+                && e.contains("never an accepted agent being tried")),
+            refused,
+            "{trial:?} {trying}: {errors:?}"
+        );
+    }
+}

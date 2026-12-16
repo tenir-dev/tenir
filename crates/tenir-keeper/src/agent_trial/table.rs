@@ -108,15 +108,21 @@ pub enum Class {
 /// own replies. An answer with no mark is the door's, the driver's or the
 /// router's by the door's header and their known words, for the sentences a
 /// person reads, or unknown: never the agent's.
+///
+/// The door's own refusal header is read before the mark: the door works
+/// its mark out after a driver's headers are on the answer, so a driver's
+/// answer can carry both (one that set the mark on its allow keeps it on the
+/// door's own refusal for a full budget, which the door does not strip), and
+/// the door's refusal is the door's whatever else it carries.
 pub fn classify(status: u16, said: &str, door: Option<&str>, own: bool) -> Class {
     use tenir_packs::render::door as d;
+    if door.is_some() {
+        return Class::Door;
+    }
     if own {
         return Class::Agent;
     }
     let text = said.trim();
-    if door.is_some() {
-        return Class::Door;
-    }
     let own = [
         d::NO_SUCH_AGENT_BODY,
         d::NO_SUCH_VERSION_BODY,
@@ -285,7 +291,10 @@ pub enum Reading<'a> {
     /// No request reached the agent; every answer was "no room".
     NoRoom(&'a Answer),
     /// No answer reached a decision, and a request was held past its time:
-    /// one the router held, so the image ran. The last such answer.
+    /// most likely by the router while the image started, but the last
+    /// request before the time ran out had only what was left of it, so a
+    /// slow answer of the door's or the driver's is held past its time too.
+    /// The last such answer.
     HeldOnly(&'a Answer),
     /// No request reached the agent; the last answer was this one.
     NotReached(&'a Answer),
@@ -482,7 +491,7 @@ pub fn judge(seen: &Seen, ready: &str, ran: &Size, declared: &Size, exposed: &[S
             said(last)
         )),
         Reading::HeldOnly(held) => nothing(format!(
-            "No answer decided anything, and a request was held past its time ({}, {} after the first request): a request held so was one Agent Substrate's router held, so the image ran, but no answer of the agent's came to tell of it. The trial tells nothing of the image.",
+            "No answer decided anything, and a request was held past its time ({}, {} after the first request): the router may have held it while the image started, or, for the last request before the time ran out, which had only what was left of it, the door or the session driver may have been slower than that. The trial tells nothing of the image.",
             said(held),
             seconds(held.after_ms)
         )),
@@ -722,10 +731,10 @@ mod tests {
                 vec![a(Door, 404, "no such agent\n", 0, 31), a(Door, 404, "no such agent\n", 3_031, 3_040)], one(), one(), Expect::TellsNothing("did not reach the agent", false)),
             ("the door's overload answer alone: not tried",
                 vec![a(Envoy, 503, "envoy overloaded", 0, 3)], one(), one(), Expect::TellsNothing("did not reach the agent", false)),
-            ("only requests held past their time: the router held them, so the trial ran, and tells nothing",
+            ("only requests held past their time: tried, and tells nothing",
                 vec![a(TimedOut, 504, "upstream request timeout", 0, 2_000), a(TimedOut, 504, "upstream request timeout", 2_000, 4_000)], one(), one(), Expect::TellsNothing("held past its time", true)),
             ("the door's answer, then a request held past its time: tried, and tells nothing",
-                vec![a(Door, 404, "no such agent\n", 0, 31), a(TimedOut, 0, "", 3_031, 23_031)], one(), one(), Expect::TellsNothing("so the image ran", true)),
+                vec![a(Door, 404, "no such agent\n", 0, 31), a(TimedOut, 0, "", 3_031, 23_031)], one(), one(), Expect::TellsNothing("the router may have held it while the image started", true)),
             ("the transport's error",
                 vec![a(Transport, 0, "asking the door: connection refused", 0, 3)], one(), one(), Expect::TellsNothing("could not ask the door", true)),
             ("Envoy's answer inside the start, then the agent's own 500: tells nothing, and says the answer it ended on",
@@ -849,7 +858,14 @@ mod tests {
             &tenir_record::Name::new("growth").unwrap(),
             "/healthz",
         );
-        assert!(line.ends_with(crate::agent_trial::RUN_AGAIN), "{line}");
+        assert!(
+            line.ends_with(&format!(
+                "{} · {}",
+                crate::agent_trial::RUN_AGAIN,
+                crate::agent_trial::TRIED_ONCE_MORE
+            )),
+            "{line}"
+        );
     }
 
     /// What the Job writes for each answer: whose it is, from its status,
@@ -861,7 +877,7 @@ mod tests {
         let protocol = "upstream connect error or disconnect/reset before headers. reset reason: protocol error";
         // Status, words, the door's header, the door's mark, and the class.
         #[rustfmt::skip]
-        let rows: [(u16, &str, Option<&str>, bool, Class); 27] = [
+        let rows: [(u16, &str, Option<&str>, bool, Class); 29] = [
             // The agent's own: the door's mark, whatever the words.
             (200, "ok", None, true, Agent),
             (404, "not found", None, true, Agent),
@@ -880,6 +896,10 @@ mod tests {
             (404, "no such agent\n", None, false, Door),
             (404, "no such version\n", None, false, Door),
             (503, "the door could not reach growth's session driver", Some("no-driver"), false, Door),
+            // The door's own refusal is the door's, whatever mark a
+            // driver's answer brought onto it.
+            (503, "growth's budget at the door is full", Some("team-full"), true, Door),
+            (200, "ok", Some("team-full"), true, Door),
             (503, "no healthy upstream", None, false, Envoy),
             (503, "upstream connect error or disconnect/reset before headers. reset reason: connection failure", None, false, Envoy),
             (502, protocol, None, false, Envoy),
@@ -942,7 +962,10 @@ mod tests {
         );
         assert_eq!(
             line,
-            "not tried: the trial's Job did not reach the agent; the next card of this declaration runs the trial again"
+            format!(
+                "not tried: the trial's Job did not reach the agent; the next card of this declaration runs the trial again; {}",
+                crate::agent_trial::TRIED_AFTER
+            )
         );
     }
 }

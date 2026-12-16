@@ -191,6 +191,15 @@ pub enum Change {
         cluster: Name,
         workload: WorkloadRef,
     },
+    /// An accepted agent tried before it serves passed its trial: its entry
+    /// loses the mark `trying`, and nothing else of it changes, so its
+    /// callers are let in. Tenir's own, as its notes in `platform.yaml` are:
+    /// the entry stays the accepted file that was placed with the charter's
+    /// approval, which [`crate::placement::placements`] checks.
+    AgentServes {
+        cluster: Name,
+        workload: WorkloadRef,
+    },
 
     /// A file under `system/`, `apps/` or `ax/`, or `REBUILD.md`.
     Generated {
@@ -332,6 +341,9 @@ impl fmt::Display for Change {
             ),
             Change::WorkloadUnplaced { cluster, workload } => {
                 write!(f, "workload {workload} taken off {cluster}")
+            }
+            Change::AgentServes { cluster, workload } => {
+                write!(f, "agent {workload} lets its callers in on {cluster}")
             }
             Change::Generated { path, how } => write!(f, "generated {path} {how}"),
             Change::Patch { cluster, file, how } => write!(f, "patch {cluster}/{file} {how}"),
@@ -609,6 +621,18 @@ fn platform_changes(
                 workload,
             }),
             (Some(_), None) => out.push(Change::WorkloadUnplaced { cluster, workload }),
+            // Only the mark went: the agent tried before it serves lets its
+            // callers in.
+            (Some(before), Some(after))
+                if before.trying
+                    && !after.trying
+                    && PlacedAgent {
+                        trying: true,
+                        ..after.clone()
+                    } == *before =>
+            {
+                out.push(Change::AgentServes { cluster, workload });
+            }
             (Some(before), Some(after)) if before != after => out.push(Change::WorkloadReplaced {
                 cluster,
                 workload,
