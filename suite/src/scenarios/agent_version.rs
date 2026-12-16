@@ -103,6 +103,11 @@ pub(super) fn keep(
         "the record's host was not copied to {}",
         to.display()
     );
+    // The host's working clone names the bare repository it was cloned from,
+    // in agent-first's temporary directory, which goes when agent-first
+    // ends: without it, the host opened on the copy clones the copy's own.
+    std::fs::remove_dir_all(to.join("work"))
+        .with_context(|| format!("the working clone under {}", to.display()))?;
     std::fs::write(
         kept_settings(cluster),
         serde_json::json!({ "tenir": tenir, "inCluster": in_cluster }).to_string(),
