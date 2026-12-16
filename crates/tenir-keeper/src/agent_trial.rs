@@ -597,6 +597,14 @@ pub fn over_the_limit() -> String {
     format!("over the {RESUME_LIMIT_SECONDS} s a resume of a session may take")
 }
 
+/// What a card that says "not tried" says of when the image is tried.
+pub const TRIED_AFTER: &str =
+    "the image is tried after its acceptance, at its accepted size, before it serves callers";
+
+/// What a card with a trial says of the trial after its acceptance.
+pub const TRIED_ONCE_MORE: &str =
+    "once accepted, it is tried once more, at its accepted size, before it serves callers";
+
 /// What the card says of the trial, on its `Trial run:` line.
 pub fn card_line(trial: &crate::draft::Trialled, team: &Name, ready: &str) -> String {
     let (ran, declared) = (&trial.ran, &trial.declared);
@@ -607,11 +615,11 @@ pub fn card_line(trial: &crate::draft::Trialled, team: &Name, ready: &str) -> St
     let mut out = match &trial.outcome {
         Outcome::NotTried(why) => {
             return format!(
-                "{NOT_TRIED}: {why}. {NOT_TRIED_RULE}: the platform for agents built, the team's objects on the cluster, the charter letting Tenir place the trial alone, and room for one session in the worker pool as it is"
+                "{NOT_TRIED}: {why}. {NOT_TRIED_RULE}: the platform for agents built, the team's objects on the cluster, the charter letting Tenir place the trial alone, and room for one session in the worker pool as it is. Instead, {TRIED_AFTER}"
             );
         }
         Outcome::NotReached(why) => {
-            return format!("{NOT_TRIED}: {why}; {RUN_AGAIN}");
+            return format!("{NOT_TRIED}: {why}; {RUN_AGAIN}; {TRIED_AFTER}");
         }
         Outcome::TellsNothing(why) => format!(
             "tried once, {at}, and it tells nothing of the image: {}; {RUN_AGAIN}",
@@ -673,6 +681,7 @@ pub fn card_line(trial: &crate::draft::Trialled, team: &Name, ready: &str) -> St
     if let Some(run) = trial.run.as_ref().filter(|r| r.carried) {
         let _ = write!(out, " · {}", carried_words(&run.at));
     }
+    let _ = write!(out, " · {TRIED_ONCE_MORE}");
     if !trial.outside.is_empty() {
         let hosts: Vec<String> = trial.outside.iter().map(|h| shown(h.as_str())).collect();
         let _ = write!(

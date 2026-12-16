@@ -251,7 +251,7 @@ pub fn branch(branch_prefix: &str, workload: &WorkloadRef, accepted: &Workload) 
 /// `serve.tenantsFrom` sorted and without repeats. The name reads as every branch about one
 /// workload does, `<kind>/<team>/<workload>-<suffix>`, so the keeper's
 /// clean-up of its leftover changes finds the agent it places.
-fn again_branch(branch_prefix: &str, entry: &PlacedAgent) -> String {
+pub(crate) fn again_branch(branch_prefix: &str, entry: &PlacedAgent) -> String {
     use sha2::{Digest, Sha256};
     // The lists the record compares as sets are hashed as sets: a file that
     // only lists them in another order keeps the branch of a change that is
@@ -297,12 +297,21 @@ pub enum PlaceAgain {
 pub fn place_again(placed: &PlacedAgent, workload: &WorkloadRef, file: &Workload) -> PlaceAgain {
     if agent_placed_as_accepted(placed, file) {
         PlaceAgain::AsAccepted
-    } else if !placed.same_version(file) {
+    } else if !placed.same_version(file) && !placed.trying {
         PlaceAgain::NewVersion
     } else {
         // An agent placed again keeps the time it was first placed: its
-        // sessions run on as they were.
-        PlaceAgain::Place(PlacedAgent::of(workload, file, placed.placed_at).map(Box::new))
+        // sessions run on as they were. One still tried before it serves
+        // has served nobody, so any change of it is placed over its entry,
+        // a new version too, and it is tried again: it keeps the mark.
+        PlaceAgain::Place(
+            PlacedAgent::of(workload, file, placed.placed_at).map(|entry| {
+                Box::new(PlacedAgent {
+                    trying: placed.trying,
+                    ..entry
+                })
+            }),
+        )
     }
 }
 
@@ -407,7 +416,13 @@ pub async fn materialise<H: GitHost + Sync>(
     // A placed agent that the record no longer accepts as an agent stays.
     // A trial's entry is no accepted agent: it comes off once its trial is
     // read, or its declaration is closed or accepted (`crate::agent_trial`).
-    for placed in platform.agents.iter().filter(|p| p.trial.is_none()) {
+    // One still tried before it serves comes off at once
+    // (`crate::serving_trial`).
+    for placed in platform
+        .agents
+        .iter()
+        .filter(|p| p.trial.is_none() && !p.trying)
+    {
         if !accepted
             .iter()
             .any(|(w, f)| **w == placed.workload && f.is_agent())
@@ -509,8 +524,15 @@ pub async fn materialise<H: GitHost + Sync>(
             }
             // An agent placed again keeps the time it was first placed: its
             // sessions run on as they were.
+            // A first placement is tried before it serves: its entry
+            // carries the mark until its trial passes.
             let entry = match again_entry.unwrap_or_else(|| {
-                PlacedAgent::of(workload, file, Some(crate::now())).map(Box::new)
+                PlacedAgent::of(workload, file, Some(crate::now())).map(|entry| {
+                    Box::new(PlacedAgent {
+                        trying: true,
+                        ..entry
+                    })
+                })
             }) {
                 Ok(entry) => entry,
                 Err(why) => {
@@ -547,8 +569,12 @@ pub async fn materialise<H: GitHost + Sync>(
                 Branch::Closed(_) | Branch::Open(_) => continue,
                 Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
             }
+            // Over an agent tried before it serves, its trial's Job was
+            // ended first (`crate::serving_trial`): its sessions are the
+            // trial's alone.
             let mut next = platform.clone();
             let fields = again.map(|placed| placed.differs(file).join(", "));
+            let trying_again = again.is_some_and(|p| p.trying);
             match next.agents.iter_mut().find(|p| &p.workload == *workload) {
                 Some(placed) => *placed = *entry,
                 None => {
@@ -588,6 +614,14 @@ pub async fn materialise<H: GitHost + Sync>(
                 }
             };
             let (title, body) = match &fields {
+                Some(fields) if trying_again => (
+                    format!("Place {workload} again on {cluster}"),
+                    format!(
+                        "Tenir places the agent `{workload}` again, as it is now accepted, over its entry, which is still tried before it serves: its change of {fields} is placed whole, a new version too, since it has served no caller, and its only sessions were its trial's. Its image is `{}`. {}",
+                        file.image,
+                        crate::serving_trial::PLACED_WORDS
+                    ),
+                ),
                 Some(fields) => (
                     format!("Place {workload} again on {cluster}"),
                     format!(
@@ -598,8 +632,9 @@ pub async fn materialise<H: GitHost + Sync>(
                 None => (
                     format!("Place {workload} on {cluster}"),
                     format!(
-                        "Tenir places the agent `{workload}` as it was accepted: `{}`, which Agent Substrate runs as it is, one copy for each session. Its file under `apps/` and its team's session driver under `system/` come with it.",
-                        file.image
+                        "Tenir places the agent `{workload}` as it was accepted: `{}`, which Agent Substrate runs as it is, one copy for each session. Its file under `apps/` and its team's session driver under `system/` come with it. {}",
+                        file.image,
+                        crate::serving_trial::PLACED_WORDS
                     ),
                 ),
             };

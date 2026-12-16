@@ -117,6 +117,13 @@
 // answer 302, `location: https://elsewhere.example/from-the-agent`, with its
 // echo as the body.
 //
+// A request with the header `x-test-driver-service-time` has the driver's
+// answer, an allow and a refusal alike, add the router's own header
+// `x-envoy-upstream-service-time: 3`, with the marker
+// `x-test-service-time-sent-by-driver: 1`: a driver that does so causes the
+// door's mark of an agent's own answer on a candidate route, since the mark
+// is worked out after the driver's headers are on the answer.
+//
 // A request with the header `x-test-forge-refusal` forges the door's
 // refusal for a full budget: with `agent`, the router answers 503 with
 // `tenir-door-refusal: team-full`, `retry-after: 1` and the marker
@@ -465,6 +472,11 @@ func (s *authServer) Check(ctx context.Context, req *auth.CheckRequest) (*auth.C
 			header("tenir-door-refusal", value, core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
 			header("tenir-door-from-the-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
 			header("x-test-refusal-sent-by-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD))
+	}
+	if req.GetAttributes().GetRequest().GetHttp().GetHeaders()["x-test-driver-service-time"] != "" {
+		added = append(added,
+			header("x-envoy-upstream-service-time", "3", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
+			header("x-test-service-time-sent-by-driver", "1", core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD))
 	}
 	if req.GetAttributes().GetRequest().GetHttp().GetHeaders()["x-test-set-cookie"] != "" {
 		added = append(added,

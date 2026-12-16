@@ -2,7 +2,7 @@
 
 This guide takes Tenir off a cluster, and says what stays and what stops. It is for ops: the people who installed Tenir and may delete namespaces and cluster roles.
 
-Tenir keeps a cluster's agent platform; it does not run the work. Removing it stops the keeping and leaves the work running. Scheduled runs go on, the agents that Tenir placed keep answering their callers, and the record repository holds enough to rebuild the platform without Tenir.
+Tenir keeps a cluster's agent platform; it does not run the work. Removing it stops the keeping and leaves the work running. Scheduled runs go on, the agents that Tenir placed and let in keep answering their callers, and the record repository holds enough to rebuild the platform without Tenir. An agent still tried before it serves when the keeper goes, its entry in `platform.yaml` marked `trying: true`, serves nobody for good: its file lists only the team's trial account as its caller, and only the keeper lets the callers in.
 
 ## With one command
 
@@ -62,7 +62,7 @@ What each step deletes:
   - each team's session driver, in the team's runs namespace: the Deployment `session-driver` of two pods, its headless Service, account, Role, RoleBinding, disruption budget and network policy, its Lease `tenir-session-driver`, the team's scenario account `tenir-scenario` and one ConfigMap for each agent, labelled `tenir.dev/agent`, which holds the agent's file. For a team that has no task, Tenir also made the runs namespace itself and its quota `tenir-runs`;
   - each team's atespace in Agent Substrate, with its access policy and the actors of the agents' sessions.
 
-  The door and the drivers need Agent Substrate and the worker pool, not the keeper. Argo CD no longer applies the record, so a change to an agent that is merged after the keeper is gone does not reach them.
+  The door and the drivers need Agent Substrate and the worker pool, not the keeper. An agent whose entry is still marked `trying: true` stays as it is: its driver refuses every caller but the team's trial account. Argo CD no longer applies the record, so a change to an agent that is merged after the keeper is gone does not reach them.
 - **One cluster-wide grant.** The ClusterRoleBinding `tenir-agent-substrate-installer` binds `cluster-admin` to the service account `agent-substrate-installer` in the namespace `tenir-install`. Agent Substrate's install and upgrade Jobs run under it, and it does not go when they end. Delete it, and the `tenir-install` namespace, once nothing will install or upgrade Agent Substrate again:
 
   ```bash

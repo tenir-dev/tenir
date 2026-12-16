@@ -464,6 +464,10 @@
           "format": "uint64",
           "minimum": 0
         },
+        "trying": {
+          "description": "Set on an accepted agent's entry from its first placement until its\ntrial passes: the agent is being tried, and serves no caller yet.\nSuch an entry is the accepted file, at its accepted size, with its\naccepted reach and model, and renders as such with a single\ndifference: its file lists the team's trial account alone as its\ncaller, as a trial's entry's does, so that the session driver refuses\nevery other caller on every route, and the keeper's trial reaches it\non its candidate route alone. Once the trial passes, Tenir lets the\ncallers in by a change that takes this off and nothing else. Until\nthen an accepted change of the agent, a new image included, is placed\nover the entry and tried again, since no caller was ever served, and\nan agent whose file is taken away comes off at once. An entry placed\nbefore this field existed has none, and serves as it did.",
+          "type": "boolean"
+        },
         "workload": {
           "$ref": "#/$defs/WorkloadRef"
         }

@@ -119,6 +119,21 @@ pub struct PlacedAgent {
     /// it off as soon as the trial's result is read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<u64>,
+    /// Set on an accepted agent's entry from its first placement until its
+    /// trial passes: the agent is being tried, and serves no caller yet.
+    /// Such an entry is the accepted file, at its accepted size, with its
+    /// accepted reach and model, and renders as such with a single
+    /// difference: its file lists the team's trial account alone as its
+    /// caller, as a trial's entry's does, so that the session driver refuses
+    /// every other caller on every route, and the keeper's trial reaches it
+    /// on its candidate route alone. Once the trial passes, Tenir lets the
+    /// callers in by a change that takes this off and nothing else. Until
+    /// then an accepted change of the agent, a new image included, is placed
+    /// over the entry and tried again, since no caller was ever served, and
+    /// an agent whose file is taken away comes off at once. An entry placed
+    /// before this field existed has none, and serves as it did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trying: bool,
 }
 
 /// The fields of an agent's file that make a new version of a placed agent,
@@ -160,6 +175,7 @@ impl PlacedAgent {
                 .ok_or_else(|| format!("{workload} has no allocation"))?,
             placed_at: at,
             trial: None,
+            trying: false,
         })
     }
 
@@ -655,6 +671,12 @@ impl Validate for Platform {
             }
             if a.image.digest().is_none() {
                 errors.push(format!("{field}.image"), "must be pinned by digest");
+            }
+            if a.trying && a.trial.is_some() {
+                errors.push(
+                    format!("{field}.trying"),
+                    "a trial's entry is a draft version, never an accepted agent being tried",
+                );
             }
         }
         errors.into_vec()

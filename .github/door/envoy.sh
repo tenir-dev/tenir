@@ -900,6 +900,29 @@ expect 503 "mark: the router's own 503 for a connection terminated" "${auth[@]}"
 marked "mark: the router's own 503 for a connection terminated" ""
 expect 403 "mark: the driver's refusal" "${auth[@]}" -H "x-test-answer: deny" "${candidate}"
 marked "mark: the driver's refusal" ""
+# The door's own answers on a candidate route carry no mark: `expect` does
+# not look for one under _candidate/, so each is looked at here.
+expect 401 "mark: the door's 401 for no token" -H "x-test-answer: own" "${candidate}"
+marked "mark: the door's 401 for no token" ""
+expect 403 "mark: the team check's 403 for another team's actor" "${auth[@]}" -H "x-test-answer: other" \
+  "${candidate}"
+marked "mark: the team check's 403 for another team's actor" ""
+# A driver cannot write the mark, but it can cause it: the door works the
+# mark out after a driver's headers are on the answer, so a driver that puts
+# the router's x-envoy-upstream-service-time on its refusal, or on the
+# router's own reply through its allow, has that answer marked. A team's
+# driver already names the actor that answers, so this gives it nothing new,
+# and Tenir's driver sets no such header.
+expect 403 "mark: the driver's refusal with the router's time on it" "${auth[@]}" -H "x-test-answer: deny" \
+  -H "x-test-driver-service-time: 1" "${candidate}"
+[[ -n "$(got_header x-test-service-time-sent-by-driver)" ]] ||
+  fail "mark: the driver's refusal with the router's time: the driver did not send it"
+marked "mark: the driver's refusal with the router's time on it" own
+expect 503 "mark: the router's still resuming through a driver's allow with the router's time on it" "${auth[@]}" \
+  -H "x-test-answer: own" -H "x-test-router-says: resuming" -H "x-test-driver-service-time: 1" "${candidate}"
+[[ -n "$(got_header x-test-service-time-sent-by-driver)" ]] ||
+  fail "mark: the driver's allow with the router's time: the driver did not send it"
+marked "mark: the router's still resuming through a driver's allow with the router's time on it" own
 expect 200 "mark: the agent writes the mark itself, on the candidate route" "${auth[@]}" -H "x-test-answer: own" \
   -H "x-test-forge-mark: 1" "${candidate}"
 [[ -n "$(got_header x-test-mark-sent-by-agent)" ]] || fail "mark: the agent's forged mark was not sent"
