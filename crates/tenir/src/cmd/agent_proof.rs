@@ -173,7 +173,9 @@ impl Door {
                         }
                     }
                     Err(e) if e.is_timeout() => Asked::TimedOut,
-                    Err(e) => Asked::Failed(format!("asking the door: {}", chain(&e.without_url()))),
+                    Err(e) => {
+                        Asked::Failed(format!("asking the door: {}", chain(&e.without_url())))
+                    }
                 }
             }
         })
@@ -471,7 +473,10 @@ mod tests {
             header: "tenir-session",
             per: tenir_record::agent::Per::Session,
         };
-        assert_eq!(door.url("/notes").unwrap().as_str(), format!("{base}/notes"));
+        assert_eq!(
+            door.url("/notes").unwrap().as_str(),
+            format!("{base}/notes")
+        );
         assert_eq!(
             door.url("/_tenir/suspend").unwrap().as_str(),
             format!("{base}/_tenir/suspend")

@@ -1052,7 +1052,10 @@ impl Trials for ClusterTrials {
             job.metadata
                 .annotations
                 .get_or_insert_with(Default::default)
-                .insert(crate::agent_proof::PROOF_ANNOTATION.into(), proof.to_owned());
+                .insert(
+                    crate::agent_proof::PROOF_ANNOTATION.into(),
+                    proof.to_owned(),
+                );
             let namespace = job.metadata.namespace.clone().unwrap_or_default();
             self.writer
                 .start_job(&namespace, &job)

@@ -89,8 +89,7 @@ pub const START_WITHIN_SECONDS: u64 = crate::agent_trial::START_WITHIN_SECONDS;
 pub const SUSPEND_WITHIN_SECONDS: u64 = 120;
 
 /// How long a proof's Job may run in all: the guard refuses a longer one.
-pub const JOB_DEADLINE_SECONDS: u64 =
-    tenir_packs::render::session_driver::PROOF_DEADLINE_SECONDS;
+pub const JOB_DEADLINE_SECONDS: u64 = tenir_packs::render::session_driver::PROOF_DEADLINE_SECONDS;
 
 /// How long before its deadline the Job stops starting runs, so that it
 /// ends its last session and prints its line in time.
@@ -340,10 +339,7 @@ pub fn judge_step(
             }
             match pattern {
                 None => StepVerdict::Pass,
-                Some(pattern) => match regex::RegexBuilder::new(pattern)
-                    .multi_line(true)
-                    .build()
-                {
+                Some(pattern) => match regex::RegexBuilder::new(pattern).multi_line(true).build() {
                     Ok(re) if re.is_match(body) => StepVerdict::Pass,
                     Ok(_) => StepVerdict::Fail(format!(
                         "{request} answered {status}, and its body does not match {pattern:?}: {}",
@@ -1127,11 +1123,15 @@ mod tests {
             StepVerdict::Pass
         );
         // Its own other status fails, and says both.
-        let StepVerdict::Fail(why) = judge_step(POST, 200, None, &[answer(500, "boom", true, 0, 9)], "boom")
+        let StepVerdict::Fail(why) =
+            judge_step(POST, 200, None, &[answer(500, "boom", true, 0, 9)], "boom")
         else {
             panic!("a 500 of the agent's fails")
         };
-        assert!(why.contains("answered 500, and the scenario wants 200: `boom`"), "{why}");
+        assert!(
+            why.contains("answered 500, and the scenario wants 200: `boom`"),
+            "{why}"
+        );
         // Its body that does not match fails.
         let StepVerdict::Fail(why) = judge_step(POST, 200, Some("acme"), &own, "noted") else {
             panic!("a body that does not match fails")
@@ -1156,7 +1156,10 @@ mod tests {
         else {
             panic!("the driver's answer tells nothing")
         };
-        assert!(why.starts_with("POST /v1/notes: the team's session driver answered 403"), "{why}");
+        assert!(
+            why.starts_with("POST /v1/notes: the team's session driver answered 403"),
+            "{why}"
+        );
         // No answer at all tells nothing.
         assert!(matches!(
             judge_step(POST, 200, None, &[], ""),
@@ -1174,7 +1177,13 @@ mod tests {
         let resuming = answer(503, "actor is still resuming", false, 0, 9_000);
         let soon = [
             resuming.clone(),
-            answer(500, "error resuming actor growth/notes--p1", false, 9_000, 12_000),
+            answer(
+                500,
+                "error resuming actor growth/notes--p1",
+                false,
+                9_000,
+                12_000,
+            ),
         ];
         assert!(matches!(
             judge_step(POST, 200, None, &soon, &soon[1].said),
@@ -1182,7 +1191,13 @@ mod tests {
         ));
         let late = [
             resuming,
-            answer(500, "error resuming actor growth/notes--p1", false, 9_000, 31_000),
+            answer(
+                500,
+                "error resuming actor growth/notes--p1",
+                false,
+                9_000,
+                31_000,
+            ),
         ];
         let StepVerdict::Fail(why) = judge_step(POST, 200, None, &late, &late[1].said) else {
             panic!("a session that never came up past the probe's time fails")
@@ -1197,7 +1212,10 @@ mod tests {
             judge_suspend(Some(501), "not built yet"),
             StepVerdict::Nothing(NO_SUSPEND.into())
         );
-        assert!(matches!(judge_suspend(Some(403), "no"), StepVerdict::Nothing(_)));
+        assert!(matches!(
+            judge_suspend(Some(403), "no"),
+            StepVerdict::Nothing(_)
+        ));
         assert!(matches!(judge_suspend(None, ""), StepVerdict::Nothing(_)));
     }
 
@@ -1239,7 +1257,11 @@ mod tests {
                         .map(|(n, c)| RunWhy {
                             run: n as u32 + 1,
                             step: 1,
-                            why: if c == 'n' { NO_SUSPEND.into() } else { "answered 500".into() },
+                            why: if c == 'n' {
+                                NO_SUSPEND.into()
+                            } else {
+                                "answered 500".into()
+                            },
                         })
                         .collect(),
                 })
@@ -1256,30 +1278,59 @@ mod tests {
         let Verdict::Unmet(why) = verdict(&p, &seen(&["pppff"], None)) else {
             panic!("two failures of five, four needed, is unmet")
         };
-        assert!(why.contains("s0: 3 of 5 runs passed, 4 needed (run 4, step 1: answered 500)"), "{why}");
+        assert!(
+            why.contains("s0: 3 of 5 runs passed, 4 needed (run 4, step 1: answered 500)"),
+            "{why}"
+        );
         // Three passed and two told nothing: could go either way.
         let Verdict::TellsNothing(why) = verdict(&p, &seen(&["pppnn"], None)) else {
             panic!("undecided")
         };
-        assert!(why.contains("2 told nothing") && why.contains("501"), "{why}");
+        assert!(
+            why.contains("2 told nothing") && why.contains("501"),
+            "{why}"
+        );
         // Every run told nothing: no verdict.
-        assert!(matches!(verdict(&p, &seen(&["nnnnn"], None)), Verdict::TellsNothing(_)));
+        assert!(matches!(
+            verdict(&p, &seen(&["nnnnn"], None)),
+            Verdict::TellsNothing(_)
+        ));
         // Two told nothing and two failed: four can no longer pass.
-        assert!(matches!(verdict(&p, &seen(&["pnnff"], None)), Verdict::Unmet(_)));
+        assert!(matches!(
+            verdict(&p, &seen(&["pnnff"], None)),
+            Verdict::Unmet(_)
+        ));
         // A line that misses a scenario tells nothing.
-        assert!(matches!(verdict(&p, &Seen::default()), Verdict::TellsNothing(_)));
+        assert!(matches!(
+            verdict(&p, &Seen::default()),
+            Verdict::TellsNothing(_)
+        ));
     }
 
     #[test]
     fn a_resume_over_resume_within_fails_and_one_not_measured_does_not() {
         let p = plan(&[(1, 1)], Some(5_000));
-        let measured = |ms| ResumeSeen { ms: Some(ms), status: Some(200), why: None };
-        assert_eq!(verdict(&p, &seen(&["p"], Some(measured(1_200)))), Verdict::Kept);
+        let measured = |ms| ResumeSeen {
+            ms: Some(ms),
+            status: Some(200),
+            why: None,
+        };
+        assert_eq!(
+            verdict(&p, &seen(&["p"], Some(measured(1_200)))),
+            Verdict::Kept
+        );
         let Verdict::Unmet(why) = verdict(&p, &seen(&["p"], Some(measured(7_300)))) else {
             panic!("a resume over its time is unmet")
         };
-        assert!(why.contains("answered 7.3 s after a suspend, over its resumeWithin of 5.0 s"), "{why}");
-        let not = ResumeSeen { ms: None, status: None, why: Some(NO_SUSPEND.into()) };
+        assert!(
+            why.contains("answered 7.3 s after a suspend, over its resumeWithin of 5.0 s"),
+            "{why}"
+        );
+        let not = ResumeSeen {
+            ms: None,
+            status: None,
+            why: Some(NO_SUSPEND.into()),
+        };
         assert_eq!(verdict(&p, &seen(&["p"], Some(not.clone()))), Verdict::Kept);
         assert!(resume_words(Some(&not), &p).starts_with("resume: not measured, since"));
     }
@@ -1329,19 +1380,34 @@ mod tests {
         .unwrap();
         let w = WorkloadRef::parse("growth/notes").unwrap();
         let entry = PlacedAgent::of(&w, &file, None).unwrap();
-        let at: tenir_record::values::Timestamp = tenir_record::values::Timestamp::parse("2026-12-15T09:00:00Z").unwrap();
-        let measured = Some(ResumeSeen { ms: Some(900), status: Some(200), why: None });
-        let not = Some(ResumeSeen { why: Some(NO_SUSPEND.into()), ..ResumeSeen::default() });
+        let at = tenir_record::values::Timestamp::parse("2026-12-15T09:00:00Z").unwrap();
+        let measured = Some(ResumeSeen {
+            ms: Some(900),
+            status: Some(200),
+            why: None,
+        });
+        let not = Some(ResumeSeen {
+            why: Some(NO_SUSPEND.into()),
+            ..ResumeSeen::default()
+        });
         for (runs, resume, kept) in [
             (vec!["ppppp"], measured.clone(), true),
             (vec!["ppppp"], not.clone(), true),
             (vec!["pppff"], measured.clone(), false),
             (vec!["fffff", "ppnnn"], not, false),
-            (vec!["ppppp"], Some(ResumeSeen { ms: Some(9_000), status: Some(200), why: None }), false),
+            (
+                vec!["ppppp"],
+                Some(ResumeSeen {
+                    ms: Some(9_000),
+                    status: Some(200),
+                    why: None,
+                }),
+                false,
+            ),
         ] {
             let p = plan(&vec![(5, 4); runs.len()], Some(5_000));
             let seen = seen(&runs, resume);
-            let proof = evidence(&entry, Some(12), &charter, &p, &seen, at.clone(), at.clone());
+            let proof = evidence(&entry, Some(12), &charter, &p, &seen, at, at);
             assert_eq!(proof.validate(), Vec::new(), "{runs:?}");
             assert_eq!(
                 proof.outcome == Some(tenir_record::changelog::Outcome::Done),
@@ -1368,7 +1434,10 @@ mod tests {
         .unwrap();
         let spec = &job["spec"];
         let pod = &spec["template"]["spec"];
-        assert_eq!(pod["serviceAccountName"], tenir_record::agent::SCENARIO_ACCOUNT);
+        assert_eq!(
+            pod["serviceAccountName"],
+            tenir_record::agent::SCENARIO_ACCOUNT
+        );
         assert_eq!(pod["automountServiceAccountToken"], false);
         assert_eq!(spec["backoffLimit"], 0);
         assert_eq!(
@@ -1387,10 +1456,17 @@ mod tests {
             .iter()
             .map(|a| a.as_str().unwrap())
             .collect();
-        assert_eq!([args[0], args[1], args[3]], ["agent-proof", "--url", "--plan"]);
+        assert_eq!(
+            [args[0], args[1], args[3]],
+            ["agent-proof", "--url", "--plan"]
+        );
         let url = regex::Regex::new(&sd::trial_url_pattern(&workload.team)).unwrap();
         assert!(url.is_match(args[2]), "{}", args[2]);
-        assert!(args[2].ends_with("/growth/notes/_candidate/v4be1a3c5"), "{}", args[2]);
+        assert!(
+            args[2].ends_with("/growth/notes/_candidate/v4be1a3c5"),
+            "{}",
+            args[2]
+        );
         assert_eq!(serde_json::from_str::<Plan>(args[4]).unwrap(), p);
         assert!(args[4].chars().count() <= sd::PROOF_PLAN_CHARS_MAX);
         let token = &pod["volumes"][0]["projected"]["sources"][0]["serviceAccountToken"];
@@ -1416,8 +1492,14 @@ mod tests {
         let mut other = p.clone();
         other.nonce = nonce("2026-12-15T10:00:00Z".parse().unwrap());
         assert_ne!(other.session(0, 1), p.session(0, 1));
-        assert_eq!(other.key(&Name::new("v1").unwrap(), "t"), p.key(&Name::new("v1").unwrap(), "t"));
-        assert_ne!(p.key(&Name::new("v2").unwrap(), "t"), p.key(&Name::new("v1").unwrap(), "t"));
+        assert_eq!(
+            other.key(&Name::new("v1").unwrap(), "t"),
+            p.key(&Name::new("v1").unwrap(), "t")
+        );
+        assert_ne!(
+            p.key(&Name::new("v2").unwrap(), "t"),
+            p.key(&Name::new("v1").unwrap(), "t")
+        );
         assert_eq!(p.sessions(), 6);
     }
 }

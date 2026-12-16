@@ -391,10 +391,17 @@ pub fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
     let trial = |rule: String| format!("request.operation == 'DELETE' || {run} || ({rule})");
     // The rule of a trial's Job and the rule of a proof's, by its label.
     let either = |trial_rule: String, proof_rule: String| {
-        format!("request.operation == 'DELETE' || {run} || ({proof} ? ({proof_rule}) : ({trial_rule}))")
+        format!(
+            "request.operation == 'DELETE' || {run} || ({proof} ? ({proof_rule}) : ({trial_rule}))"
+        )
     };
     let of_run = |rule: String| format!("request.operation == 'DELETE' || !{run} || ({rule})");
-    let listed = |keys: &[&str]| keys.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(", ");
+    let listed = |keys: &[&str]| {
+        keys.iter()
+            .map(|k| format!("'{k}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let (trial_keys, proof_keys) = (listed(&TRIAL_LABELS), listed(&PROOF_LABELS));
     let labels_only = |at: &str| {
         format!(

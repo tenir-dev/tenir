@@ -73,8 +73,8 @@ pub enum ProofStep {
     /// It ended with a verdict that keeps the agent or leaves it unmet:
     /// the plan, what its Job saw, and when it started and ended.
     Ended {
-        plan: Plan,
-        seen: Seen,
+        plan: Box<Plan>,
+        seen: Box<Seen>,
         opened: Timestamp,
         finished: Timestamp,
         verdict: Verdict,
@@ -111,7 +111,7 @@ fn later(at: &Timestamp, by: Duration) -> Timestamp {
         .ok()
         .and_then(|by| at.as_jiff().checked_add(by).ok())
         .map(|t| Timestamp::from_jiff(jiff::Timestamp::from_second(t.as_second()).unwrap_or(t)))
-        .unwrap_or_else(|| at.clone())
+        .unwrap_or(*at)
 }
 
 /// The pause after the `tries`th proof that told nothing.
@@ -188,7 +188,7 @@ where
             Ok(plan) => plan,
             Err(why) => return Ok(ProofStep::NotRun(why)),
         };
-        let key = plan.key(version, &placed);
+        let key = plan.key(version, placed);
         let mut memory = self.proof_memory(w, version, &key);
         if let Some(ended) = &memory.ended {
             return Ok(ended.clone());
@@ -270,10 +270,10 @@ where
                 match verdict {
                     Verdict::TellsNothing(why) => format!("at {now}: {why}"),
                     verdict => {
-                        let opened = memory.started.clone().unwrap_or_else(|| now.clone());
+                        let opened = memory.started.unwrap_or(now);
                         let ended = ProofStep::Ended {
-                            plan,
-                            seen,
+                            plan: Box::new(plan),
+                            seen: Box::new(seen),
                             opened,
                             finished: now,
                             verdict,
@@ -357,7 +357,8 @@ where
                 continue;
             }
             let placed = self.placed_by(entry, &dir.workload).await;
-            if agent_proof::proof(record, cluster, entry).is_some_and(|p| agent_proof::proves(p, placed))
+            if agent_proof::proof(record, cluster, entry)
+                .is_some_and(|p| agent_proof::proves(p, placed))
             {
                 continue;
             }
@@ -376,10 +377,7 @@ where
                     }
                     say(
                         w,
-                        format!(
-                            "its proof waits in #{} for the gate",
-                            found.change.number
-                        ),
+                        format!("its proof waits in #{} for the gate", found.change.number),
                     );
                     return Ok(Some(Status::Waiting {
                         change: found.change.number,
@@ -444,14 +442,18 @@ where
     /// `file`: the change that placed it again, or its first placement.
     /// Asked of the host once for each entry, and kept; `None` for an entry
     /// that came onto main by no change of this keeper's.
-    async fn placed_by(&self, entry: &PlacedAgent, file: &tenir_record::workload::Workload) -> Option<u64> {
+    async fn placed_by(
+        &self,
+        entry: &PlacedAgent,
+        file: &tenir_record::workload::Workload,
+    ) -> Option<u64> {
         let hash = crate::trying::entry_hash(entry);
-        if let Some(found) = self
-            .proving
-            .lock()
-            .ok()
-            .and_then(|p| p.placed.get(&entry.workload).filter(|(h, _)| *h == hash).map(|(_, n)| *n))
-        {
+        if let Some(found) = self.proving.lock().ok().and_then(|p| {
+            p.placed
+                .get(&entry.workload)
+                .filter(|(h, _)| *h == hash)
+                .map(|(_, n)| *n)
+        }) {
             return found;
         }
         let number = crate::serving_trial::placement(&self.host, &self.branch_prefix, entry, file)
@@ -515,8 +517,13 @@ where
                 .as_ref()
                 .map(|n| n.workload(w))
                 .unwrap_or_default();
-            self.tell(record, &tenir_record::Crew::Team(w.team.clone()), &line, link)
-                .await;
+            self.tell(
+                record,
+                &tenir_record::Crew::Team(w.team.clone()),
+                &line,
+                link,
+            )
+            .await;
         }
         Ok(Status::Opened {
             change: change.number,
@@ -532,6 +539,9 @@ mod tests {
     #[test]
     fn the_pauses_double_from_two_minutes_to_two_hours() {
         let p = |n| pause(n, FIRST_PAUSE, PAUSE_CAP).as_secs() / 60;
-        assert_eq!([p(1), p(2), p(3), p(6), p(7), p(30)], [2, 4, 8, 64, 120, 120]);
+        assert_eq!(
+            [p(1), p(2), p(3), p(6), p(7), p(30)],
+            [2, 4, 8, 64, 120, 120]
+        );
     }
 }

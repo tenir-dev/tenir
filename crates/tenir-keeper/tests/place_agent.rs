@@ -6409,11 +6409,7 @@ fn notes_proofs(keeper: &DoorKeeper) -> Vec<ChangelogEntry> {
 
 /// notes, with its scenario, placed with the mark, tried, and let in: the
 /// keeper, and the statuses from its trial's pass on.
-async fn notes_let_in(
-    keeper: &DoorKeeper,
-    door: &Door,
-    tries: &Tries,
-) -> Vec<Status> {
+async fn notes_let_in(keeper: &DoorKeeper, door: &Door, tries: &Tries) -> Vec<Status> {
     notes_tried(keeper, door, tries).await;
     assert_eq!(proof_starts(tries), 0, "no proof while it is tried");
     *tries.seen.lock().unwrap() = Some(started_in(1_300));
@@ -6466,7 +6462,10 @@ async fn an_agent_s_scenarios_prove_it_after_its_callers_are_let_in_and_it_is_ke
         "{}",
         said_of_notes(&keeper)
     );
-    assert_eq!(notes_view(&keeper).0, tenir_keeper::state::WorkloadState::Unmet);
+    assert_eq!(
+        notes_view(&keeper).0,
+        tenir_keeper::state::WorkloadState::Unmet
+    );
     // Four of five pass, and its resume is within its time: kept.
     *tries.proof_seen.lock().unwrap() = Some(proved("ppppf", Ok(1_900)));
     let title = "growth/notes passes its scenarios on lab";
@@ -6498,7 +6497,11 @@ async fn an_agent_s_scenarios_prove_it_after_its_callers_are_let_in_and_it_is_ke
     let proofs = notes_proofs(&keeper);
     assert_eq!(proofs.len(), 1);
     assert_eq!(proofs[0].outcome, Some(Outcome::Done));
-    assert_eq!(proofs[0].steps.len(), 2, "the scenario and the resume check");
+    assert_eq!(
+        proofs[0].steps.len(),
+        2,
+        "the scenario and the resume check"
+    );
     assert_eq!(proofs[0].steps[0].checks.len(), 5);
     let statuses = ticks_for(&keeper, &door, 3).await;
     assert!(
@@ -6556,7 +6559,11 @@ async fn a_failed_run_below_the_required_share_leaves_the_agent_unmet_and_tells_
     assert_eq!(proof.outcome, Some(Outcome::Failed));
     ticks_for(&keeper, &door, 2).await;
     let (state, because) = notes_view(&keeper);
-    assert_eq!(state, tenir_keeper::state::WorkloadState::Unmet, "{because}");
+    assert_eq!(
+        state,
+        tenir_keeper::state::WorkloadState::Unmet,
+        "{because}"
+    );
     assert!(
         because.contains(tenir_keeper::agent_proof::FAILED)
             && because.contains("keep-a-note: 3 of 5 runs passed, 4 needed")
@@ -6600,7 +6607,8 @@ async fn a_run_whose_suspend_got_501_tells_nothing_and_the_proof_runs_again_afte
     let keeper = trial_keeper(&dir, &record, &door, &tries);
     notes_let_in(&keeper, &door, &tries).await;
     tick_until(&keeper, &door, 10, |_| proof_starts(&tries) == 1).await;
-    *tries.proof_seen.lock().unwrap() = Some(proved("pppnn", Err(tenir_keeper::agent_proof::NO_SUSPEND)));
+    *tries.proof_seen.lock().unwrap() =
+        Some(proved("pppnn", Err(tenir_keeper::agent_proof::NO_SUSPEND)));
     let statuses = tick_until(&keeper, &door, 10, |k| {
         said_of_notes(k).contains(tenir_keeper::proving::TOLD_NOTHING)
     })
@@ -6622,7 +6630,8 @@ async fn a_run_whose_suspend_got_501_tells_nothing_and_the_proof_runs_again_afte
     *tries.proof_seen.lock().unwrap() = None;
     keeper.move_serving_clock(std::time::Duration::from_secs(3 * 60));
     tick_until(&keeper, &door, 10, |_| proof_starts(&tries) == 2).await;
-    *tries.proof_seen.lock().unwrap() = Some(proved("ppppp", Err(tenir_keeper::agent_proof::NO_SUSPEND)));
+    *tries.proof_seen.lock().unwrap() =
+        Some(proved("ppppp", Err(tenir_keeper::agent_proof::NO_SUSPEND)));
     tick_until(&keeper, &door, 10, |k| !notes_proofs(k).is_empty()).await;
     ticks_for(&keeper, &door, 2).await;
     let (state, because) = notes_view(&keeper);
@@ -6649,7 +6658,11 @@ async fn a_keeper_that_restarts_during_a_proof_reads_its_job_back() {
         statuses.iter().any(|s| matches!(s, Status::Proving { .. })),
         "{statuses:#?}"
     );
-    assert_eq!(proof_starts(&tries), 1, "the restarted keeper starts no second Job");
+    assert_eq!(
+        proof_starts(&tries),
+        1,
+        "the restarted keeper starts no second Job"
+    );
     *tries.proof_seen.lock().unwrap() = Some(proved("ppppp", Ok(800)));
     tick_until(&keeper, &door, 10, |k| !notes_proofs(k).is_empty()).await;
     assert_eq!(notes_proofs(&keeper)[0].outcome, Some(Outcome::Done));
@@ -6679,7 +6692,11 @@ async fn an_agent_without_scenarios_runs_no_proof_and_stays_a_draft() {
     );
     assert_eq!(proof_starts(&tries), 0);
     let (state, because) = notes_view(&keeper);
-    assert_eq!(state, tenir_keeper::state::WorkloadState::Draft, "{because}");
+    assert_eq!(
+        state,
+        tenir_keeper::state::WorkloadState::Draft,
+        "{because}"
+    );
 }
 
 /// An agent placed again, here with the same image and a new size, is
@@ -6712,17 +6729,27 @@ async fn an_agent_placed_again_is_proven_again() {
         notes_entry(k).is_some_and(|e| e != placed_before)
     })
     .await;
-    assert_eq!(notes_entry(&keeper).unwrap().placed_at, placed_before.placed_at);
+    assert_eq!(
+        notes_entry(&keeper).unwrap().placed_at,
+        placed_before.placed_at
+    );
     tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 2).await;
     // Meanwhile it stays kept by the latest proof of its version, the image
     // that serves, and says its new proof runs.
     let (state, because) = notes_view(&keeper);
     assert_eq!(state, tenir_keeper::state::WorkloadState::Kept, "{because}");
-    assert!(because.contains(tenir_keeper::proving::PROVING), "{because}");
+    assert!(
+        because.contains(tenir_keeper::proving::PROVING),
+        "{because}"
+    );
     *tries.proof_seen.lock().unwrap() = Some(proved("ppfff", Ok(800)));
     tick_until(&keeper, &door, 10, |k| notes_proofs(k).len() == 2).await;
     ticks_for(&keeper, &door, 2).await;
     let (state, because) = notes_view(&keeper);
-    assert_eq!(state, tenir_keeper::state::WorkloadState::Unmet, "{because}");
+    assert_eq!(
+        state,
+        tenir_keeper::state::WorkloadState::Unmet,
+        "{because}"
+    );
     assert_eq!(proof_starts(&tries), 2);
 }
