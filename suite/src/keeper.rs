@@ -468,7 +468,10 @@ where
             println!("  merged #{change} at {revision} and published it");
             false
         }
-        Status::Applying { .. } | Status::Checking { .. } | Status::Materialising { .. } => true,
+        Status::Applying { .. }
+        | Status::Checking { .. }
+        | Status::Materialising { .. }
+        | Status::Proving { .. } => true,
         Status::Failed { .. } => true,
         Status::HeldBack { component } => bail!("{component} is held back by a decision"),
         Status::Declined { title, .. } => bail!("\"{title}\" was declined"),

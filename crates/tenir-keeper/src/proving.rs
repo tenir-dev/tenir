@@ -208,11 +208,24 @@ where
         let Some(run) = trials.agent_proof(w, &key).await else {
             return Ok(ProofStep::NotRun(NO_PROOFS.to_owned()));
         };
-        let running = format!(
-            "{PROVING}: {} of its scenarios' runs, each in a fresh session of {version} through the door's candidate route, as {}",
-            plan.scenarios.iter().map(|s| s.runs).sum::<u32>(),
-            tenir_record::agent::SCENARIO_ACCOUNT
-        );
+        // What the status says while the Job runs: its sessions, and how
+        // long it has run, so that the words move on while it runs.
+        let running = |started: &Timestamp| {
+            let runs: u32 = plan.scenarios.iter().map(|s| s.runs).sum();
+            let resume = if plan.resume.is_some() {
+                " and the resume check"
+            } else {
+                ""
+            };
+            let ran = now.as_jiff().as_second() - started.as_jiff().as_second();
+            format!(
+                "{PROVING}: {runs} runs of its scenarios{resume}, {} fresh sessions of {version} opened one at a time through the door's candidate route as {}; it has run {} s, and its Job stops after {} s",
+                plan.sessions(),
+                tenir_record::agent::SCENARIO_ACCOUNT,
+                ran.max(0),
+                agent_proof::JOB_DEADLINE_SECONDS
+            )
+        };
         let overdue = |memory: &Memory| {
             memory.started.as_ref().is_some_and(|at| {
                 now.as_jiff() > later(at, agent_proof::PROOF_READ_WITHIN).as_jiff()
@@ -231,13 +244,11 @@ where
                     });
                     match trials.start_agent_proof(&job, &key).await {
                         Ok(()) => {
-                            eprintln!(
-                                "tenir keeper: {w}: its proof's Job runs {} sessions of {version} through the door's candidate route",
-                                plan.sessions()
-                            );
+                            let words = running(&now);
+                            eprintln!("tenir keeper: {w}: {words}");
                             memory.started = Some(now);
                             self.keep_proof(w, version, memory);
-                            return Ok(ProofStep::Going(running));
+                            return Ok(ProofStep::Going(words));
                         }
                         Err(e) => format!(
                             "at {now}, the cluster refused its Job in {}: {}",
@@ -248,9 +259,9 @@ where
                 }
             },
             ProofRun::Pending | ProofRun::Running if !overdue(&memory) => {
-                memory.started.get_or_insert(now);
+                let words = running(memory.started.get_or_insert(now));
                 self.keep_proof(w, version, memory);
-                return Ok(ProofStep::Going(running));
+                return Ok(ProofStep::Going(words));
             }
             ProofRun::Pending | ProofRun::Running => {
                 trials.clean_agent_proof(w).await;
