@@ -973,7 +973,7 @@ fn header_of<'h>(headers: &'h str, name: &str) -> Option<&'h str> {
 /// id), or the driver's (503, its `Retry-After`, no door's header, and one
 /// of its sentences for a passing condition). Anything else, a bare 503 or
 /// a 404 among them, is none.
-fn try_later_of(got: &super::Answer, at_once: u32) -> Option<&'static str> {
+pub(super) fn try_later_of(got: &super::Answer, at_once: u32) -> Option<&'static str> {
     use tenir_packs::render::door::{
         DRIVER_RETRY_AFTER_SECONDS, NO_DRIVER_SENTENCE, REFUSAL_HEADER, REFUSAL_NO_DRIVER,
     };
