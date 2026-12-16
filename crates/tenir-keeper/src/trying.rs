@@ -241,7 +241,8 @@ pub(crate) fn run_key(entry: &PlacedAgent, declared_image: &str) -> String {
 }
 
 /// What the card of an agent drafted with no trial says of it, when the
-/// agent is placed already: a new version's trial waits for versions.
+/// agent is placed already: its new version, once accepted, is placed beside
+/// the version that serves and tried there.
 pub(crate) fn no_trial_note(
     main: &Snapshot,
     cluster: &Name,
@@ -255,7 +256,7 @@ pub(crate) fn no_trial_note(
                 .any(|a| &a.workload == workload && a.trial.is_none())
         })
         .then(|| {
-            format!("Tenir runs no trial of `{workload}`: it is placed already, and a new version's trial waits for versions to be built.")
+            format!("Tenir runs no trial of `{workload}` before its card: it is placed already, and once accepted its new version is placed beside the version that serves and tried there before it serves anyone.")
         })
 }
 
