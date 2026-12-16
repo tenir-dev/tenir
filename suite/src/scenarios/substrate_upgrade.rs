@@ -40,6 +40,10 @@ pub(super) const STEPS: &[&str] = &[
     "installer",
 ];
 
+/// The label that names a worker's pool on each of its pods: Agent
+/// Substrate's, which the keeper's check of a roll selects the workers by.
+pub(super) const WORKER_LABEL: &str = "ate.dev/worker-pool";
+
 /// When the install's Job was made: a changed Job is made again.
 pub(super) const INSTALL_JOB: &[&str] = &[
     "-n",
@@ -331,11 +335,17 @@ pub(super) fn moved(
         "the new API server came after the backup step of {backup}: {servers}"
     );
     println!("  the API server moved only after the backup: {moved:?}");
+    // The pool's workers, as the keeper's own check of a roll tells them:
+    // the pods labelled with their pool. The namespace holds other pods too:
+    // on a platform with agents, the Job `tenir-workers-hook` of the
+    // worker-pool pack, which gives the workers their preStop hook.
     let workers = cluster.kubectl(&[
         "-n",
         "tenir-workers",
         "get",
         "pods",
+        "-l",
+        WORKER_LABEL,
         "-o",
         "jsonpath={range .items[*]}{.metadata.name} {.spec.containers[*].image}{\"\\n\"}{end}",
     ])?;
