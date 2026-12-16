@@ -56,6 +56,9 @@ pub const FIRST_PAUSE: Duration = Duration::from_secs(2 * 60);
 /// nothing: 2, 4, 8, 16, 32 and 64 minutes, then every two hours.
 pub const PAUSE_CAP: Duration = Duration::from_secs(2 * 60 * 60);
 
+/// Why a proof cannot run with trials that run none.
+pub const NO_PROOFS: &str = "this keeper runs no agent's proof";
+
 /// The first words of the status of an agent whose proof runs.
 pub const PROVING: &str = "its proof runs";
 
@@ -203,9 +206,7 @@ where
             )));
         }
         let Some(run) = trials.agent_proof(w, &key).await else {
-            return Ok(ProofStep::NotRun(
-                "this keeper runs no agent's proof".to_owned(),
-            ));
+            return Ok(ProofStep::NotRun(NO_PROOFS.to_owned()));
         };
         let running = format!(
             "{PROVING}: {} of its scenarios' runs, each in a fresh session of {version} through the door's candidate route, as {}",
@@ -408,6 +409,9 @@ where
                 .prove_agent_version(record, platform, trials, entry, &version, &placement)
                 .await?
             {
+                // A keeper whose trials run no proof, as in tests, says
+                // nothing of it.
+                ProofStep::NotRun(why) if why == NO_PROOFS => {}
                 ProofStep::NotRun(why) => say(w, format!("its proof cannot run: {why}")),
                 ProofStep::Going(words) => {
                     say(w, words.clone());

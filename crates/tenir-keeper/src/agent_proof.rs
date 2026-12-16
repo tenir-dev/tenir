@@ -930,7 +930,10 @@ pub fn evidence(
             result: match share {
                 Share::Passed => Some(StepResult::Passed),
                 Share::Failed => Some(StepResult::Failed),
-                Share::Undecided => None,
+                // It did not pass its share: in an entry, every finished
+                // step has a result, and this one's summary says how many
+                // of its runs told nothing.
+                Share::Undecided => Some(StepResult::Failed),
             },
             checks,
         });
@@ -938,30 +941,43 @@ pub fn evidence(
     if plan.resume.is_some() {
         let held = resume_held(seen.resume.as_ref(), plan);
         let words = resume_words(seen.resume.as_ref(), plan);
-        if let Ok(id) = Name::new(RESUME_STEP) {
-            steps.push(Step {
-                id,
-                summary: words.clone(),
-                change: None,
-                revision: None,
-                started_at: opened,
-                finished_at: Some(finished),
-                result: match held {
-                    Some(true) => Some(StepResult::Passed),
-                    Some(false) => Some(StepResult::Failed),
-                    None => None,
-                },
-                checks: vec![CheckRecord {
-                    name: "resume".into(),
-                    result: match held {
-                        Some(true) => CheckResult::Passed,
-                        Some(false) => CheckResult::Failed,
-                        None => CheckResult::Unknown,
-                    },
-                    at: finished,
-                    evidence: words,
-                }],
-            });
+        let check = CheckRecord {
+            name: "resume".into(),
+            result: match held {
+                Some(true) => CheckResult::Passed,
+                Some(false) => CheckResult::Failed,
+                None => CheckResult::Unknown,
+            },
+            at: finished,
+            evidence: words.clone(),
+        };
+        match held {
+            // Measured: a step of its own, which passed or failed.
+            Some(held) => {
+                if let Ok(id) = Name::new(RESUME_STEP) {
+                    steps.push(Step {
+                        id,
+                        summary: words,
+                        change: None,
+                        revision: None,
+                        started_at: opened,
+                        finished_at: Some(finished),
+                        result: Some(if held {
+                            StepResult::Passed
+                        } else {
+                            StepResult::Failed
+                        }),
+                        checks: vec![check],
+                    });
+                }
+            }
+            // Not measured: no step, which would need a result, but a
+            // check that could not be run, on the first scenario's step.
+            None => {
+                if let Some(first) = steps.first_mut() {
+                    first.checks.push(check);
+                }
+            }
         }
     }
     let kept = verdict(plan, seen) == Verdict::Kept;
@@ -1070,6 +1086,17 @@ pub fn proof_words(entry: &tenir_record::ChangelogEntry) -> String {
             words.push(format!("first failure: {}", check.evidence));
         }
     }
+    // A resume check that measured nothing is a check, not a step.
+    words.extend(
+        entry
+            .steps
+            .iter()
+            .flat_map(|s| &s.checks)
+            .filter(|c| {
+                c.name == "resume" && c.result == tenir_record::changelog::CheckResult::Unknown
+            })
+            .map(|c| c.evidence.clone()),
+    );
     words.join("; ")
 }
 
@@ -1284,6 +1311,46 @@ mod tests {
         assert!(back.error.unwrap().contains("do not fit"));
         // Nothing else reads as a line.
         assert_eq!(read("noise\ntenir-agent-proof: {"), None);
+    }
+
+    /// Every entry a proof writes is one the record takes: kept, unmet,
+    /// with a scenario undecided beside a failed one, and with its resume
+    /// measured or not.
+    #[test]
+    fn every_proof_s_entry_is_a_valid_changelog_entry() {
+        use tenir_record::Validate;
+        let charter: tenir_record::Charter = tenir_record::from_yaml(include_str!(
+            "../../../fixtures/records/trees/agents-placed/charter/lab.yaml"
+        ))
+        .unwrap();
+        let file: tenir_record::workload::Workload = tenir_record::from_yaml(include_str!(
+            "../../../fixtures/records/trees/agents-placed/workloads/growth/notes/workload.yaml"
+        ))
+        .unwrap();
+        let w = WorkloadRef::parse("growth/notes").unwrap();
+        let entry = PlacedAgent::of(&w, &file, None).unwrap();
+        let at: tenir_record::values::Timestamp = tenir_record::values::Timestamp::parse("2026-12-15T09:00:00Z").unwrap();
+        let measured = Some(ResumeSeen { ms: Some(900), status: Some(200), why: None });
+        let not = Some(ResumeSeen { why: Some(NO_SUSPEND.into()), ..ResumeSeen::default() });
+        for (runs, resume, kept) in [
+            (vec!["ppppp"], measured.clone(), true),
+            (vec!["ppppp"], not.clone(), true),
+            (vec!["pppff"], measured.clone(), false),
+            (vec!["fffff", "ppnnn"], not, false),
+            (vec!["ppppp"], Some(ResumeSeen { ms: Some(9_000), status: Some(200), why: None }), false),
+        ] {
+            let p = plan(&vec![(5, 4); runs.len()], Some(5_000));
+            let seen = seen(&runs, resume);
+            let proof = evidence(&entry, Some(12), &charter, &p, &seen, at.clone(), at.clone());
+            assert_eq!(proof.validate(), Vec::new(), "{runs:?}");
+            assert_eq!(
+                proof.outcome == Some(tenir_record::changelog::Outcome::Done),
+                kept,
+                "{runs:?}"
+            );
+            assert_eq!(placed_by(&proof), Some(12));
+            assert!(proves(&proof, Some(12)) && !proves(&proof, Some(13)) && proves(&proof, None));
+        }
     }
 
     #[test]
