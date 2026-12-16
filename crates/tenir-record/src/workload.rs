@@ -212,10 +212,12 @@ impl Run {
 /// comes up within the wakeup probe's time, is not proposed. A start over
 /// 8 seconds at its declared CPU is said on the card and proposed all the
 /// same, since it may include the image's pull, and the draft proposes
-/// `resumeWithin` from a measured start. It does not yet
-/// run an agent's scenarios, place a new version over a placed agent, take
-/// one off, or measure a resume. So `resumeWithin` and `moveEveryone` are
-/// accepted and not acted on yet. A change of a placed
+/// `resumeWithin` from a measured start. Once an agent is placed and its
+/// callers are let in, its scenarios prove it, each run in a fresh session
+/// through the door's candidate route, and the proof times one resume
+/// against `resumeWithin`. Tenir does not yet place a new version over a
+/// placed agent or take one off, so `moveEveryone` is accepted and no file
+/// Tenir renders marks a version with it. A change of a placed
 /// agent's `callers`, `resumeWithin`, `answerWithin`, `suspendAfter`,
 /// `sessions` or `moveEveryone`, here, of `keep.saveEvery`, of the hosts,
 /// repositories and agents it reaches, or of its `atOnce` is no new
@@ -334,9 +336,9 @@ pub struct Serve {
     pub tenants_from: Vec<Caller>,
     /// How soon a suspended session answers again, at most 8 seconds. A
     /// declared agent's draft proposes it from the cold start its trial
-    /// measured, and the card says when a declared one cannot hold. Accepted
-    /// and not acted on yet: sessions are suspended and resumed, and Tenir
-    /// does not yet time a resume against it.
+    /// measured, and the card says when a declared one cannot hold. A proof
+    /// of a placed agent times one resume of a fresh session against it, and
+    /// a resume over it leaves the agent unmet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_within: Option<Duration>,
     /// How long one answer may take, at most 5 minutes.
@@ -352,8 +354,9 @@ pub struct Serve {
     pub sessions: Option<Sessions>,
     /// Marks this version "move everyone": each session is to move to it at
     /// its next suspend, instead of finishing on the version it started on.
-    /// Accepted and not acted on yet: no new version is placed over a placed
-    /// agent. It keeps the same files as the version it replaces. The mark
+    /// The session driver moves the sessions to a version its file marks so;
+    /// Tenir places no new version over a placed agent yet, so no file it
+    /// renders carries the mark. It keeps the same files as the version it replaces. The mark
     /// holds for the version it came with and for no later one: a later
     /// version that carries it still is refused, and one without it moves
     /// nobody.

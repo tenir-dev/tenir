@@ -4004,7 +4004,10 @@ async fn a_declared_agent_runs_once_before_its_card_and_a_slow_one_is_proposed()
         card.contains("CPU time and peak memory: not measured"),
         "{card}"
     );
-    assert!(card.contains("nothing acts on resumeWithin yet"), "{card}");
+    assert!(
+        card.contains("once it is placed, its proof times a resume against it"),
+        "{card}"
+    );
     // The gate's dry run reads the declaration over main as it is.
     assert!(card.contains("Needs ops:       nothing"), "{card}");
     let draft = tenir_githost::drafted::Draft::read(&card).unwrap();
