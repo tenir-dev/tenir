@@ -131,6 +131,14 @@ pub trait Checker {
         async { Vec::new() }
     }
 
+    /// Whether [`Checker::drivers_down`] asks the cluster, so that its empty
+    /// answer means that every driver leads. This default and `NoChecks` do
+    /// not ask: from them the keeper lets a step go, and never writes that a
+    /// driver leads.
+    fn reads_drivers(&self) -> bool {
+        false
+    }
+
     /// The nodes' room: what the schedulable nodes can give pods, less what
     /// the pods bound to them request. Nothing when it could not be read.
     fn capacity(&self) -> impl Future<Output = Option<crate::checks::platform::Room>> + Send {

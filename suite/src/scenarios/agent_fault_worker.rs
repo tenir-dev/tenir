@@ -250,7 +250,7 @@ fn ready_workers(cluster: &Cluster) -> anyhow::Result<Vec<String>> {
 }
 
 /// The session driver's log, both replicas, whole.
-fn driver_log(cluster: &Cluster) -> anyhow::Result<String> {
+pub(super) fn driver_log(cluster: &Cluster) -> anyhow::Result<String> {
     cluster.kubectl(&[
         "-n",
         RUNS,
@@ -265,7 +265,7 @@ fn driver_log(cluster: &Cluster) -> anyhow::Result<String> {
 
 /// The lines of `log` that say the driver suspended `actor`, and why: the
 /// word between the parentheses after its name.
-fn suspends_of<'l>(log: &'l str, actor: &str) -> Vec<(&'l str, &'l str)> {
+pub(super) fn suspends_of<'l>(log: &'l str, actor: &str) -> Vec<(&'l str, &'l str)> {
     let said = format!("suspended session {actor} (");
     log.lines()
         .filter_map(|line| {
