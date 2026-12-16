@@ -122,7 +122,7 @@ use crate::cluster::Cluster;
 use crate::substrate::Api;
 
 /// The worker pool's namespace, the pack's default.
-const WORKERS: &str = "tenir-workers";
+pub(super) const WORKERS: &str = "tenir-workers";
 
 /// The path of the notes image agent-first builds that ends the agent's
 /// process (the Dockerfile's `EXIT_PATH`).

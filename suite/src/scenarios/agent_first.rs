@@ -488,8 +488,14 @@ impl Caller<'_> {
     /// `token` is false, the session, and the cluster's trust bundle for the
     /// door's certificate. The token never leaves the pod: the script reads
     /// it there, and curl prints the answer's headers alone.
-    fn call_in(
+    ///
+    /// With `pod_ip`, the connection goes to that door's pod rather than
+    /// through the door's Service: the same name, the same certificate
+    /// check and the same token, the connection alone made to that pod's
+    /// port.
+    fn call_at(
         &self,
+        pod_ip: Option<&str>,
         session: &str,
         method: &str,
         path: &str,
@@ -499,6 +505,16 @@ impl Caller<'_> {
         let mut script = String::from(
             "d=$(mktemp -d); set -- --silent --show-error --max-time 70 --cacert /run/door/ca.pem -o \"$d/body\" -D \"$d/head\" -w '%{http_code} %{time_total}'",
         );
+        if let Some(ip) = pod_ip {
+            ensure!(
+                ip.parse::<std::net::Ipv4Addr>().is_ok(),
+                "not a pod's IPv4 address: {ip:?}"
+            );
+            let host = tenir_packs::render::door::HOST;
+            // The door pod's port `https` (packs/door/templates/door.yaml),
+            // which the Service's port 443 leads to.
+            script.push_str(&format!(" --connect-to '{host}:443:{ip}:8443'"));
+        }
         ensure!(
             session
                 .bytes()
@@ -585,6 +601,23 @@ impl Calls<'_> {
         body: Option<&str>,
         token: bool,
     ) -> anyhow::Result<(Answer, f64)> {
+        self.make_at(None, session, what, caller, method, path, body, token)
+    }
+
+    /// [`Calls::make_in`], to the door's pod at `pod_ip` when one is given
+    /// ([`Caller::call_at`]).
+    #[allow(clippy::too_many_arguments)]
+    fn make_at(
+        &mut self,
+        pod_ip: Option<&str>,
+        session: &str,
+        what: &str,
+        caller: &Caller<'_>,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        token: bool,
+    ) -> anyhow::Result<(Answer, f64)> {
         self.n += 1;
         let mut kept = format!(
             "request: {method} {DOOR_URL}{path}\nfrom: the pod {CALLERS}/{pod}, service account {pod}\nheaders: Tenir-Session: {session}{auth}{kind}\nbody: {body}\ntrust: the live ClusterTrustBundle of {signer}, projected into the pod\n",
@@ -604,11 +637,16 @@ impl Calls<'_> {
             body = body.unwrap_or("(none)"),
             signer = crate::substrate::SERVICEDNS_SIGNER,
         );
+        if let Some(ip) = pod_ip {
+            kept.push_str(&format!(
+                "connection: to the door's pod at {ip}, port 8443, not through the Service; the name and the certificate check are the Service's\n"
+            ));
+        }
         let started = Instant::now();
         let mut last = None;
         for attempt in 1..=6 {
             let at = jiff::Timestamp::now();
-            let answer = caller.call_in(session, method, path, body, token)?;
+            let answer = caller.call_at(pod_ip, session, method, path, body, token)?;
             kept.push_str(&format!(
                 "\n-- try {attempt}, sent {at}: status {}, {:.3} s (curl's time_total)\nanswer's headers:\n{}answer's body:\n{}\n",
                 answer.status, answer.seconds, answer.headers, answer.body

@@ -216,6 +216,22 @@ fn uninstalling_says_what_to_delete_in_order_and_what_stays() {
     );
     assert!(commands[2].contains("delete rolebinding,role tenir-keeper-pin"));
     assert!(commands[3].contains("delete namespace tenir-system"));
+    // What stays for agents: the door and each team's driver and files,
+    // which keep serving, and what that means for their callers.
+    let stays = text
+        .split("# What stays")
+        .nth(1)
+        .expect("the text says what stays");
+    for said in [
+        "the door, in tenir-door",
+        "tenir-runs-<team> the team's session driver",
+        "agents' files",
+        "keep answering their callers",
+        "no longer reach them",
+        "serves nobody",
+    ] {
+        assert!(stays.contains(said), "what stays does not say {said:?}");
+    }
 }
 
 /// The keeper's settings, from the ConfigMap that its Deployment reads.

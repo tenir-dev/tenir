@@ -38,6 +38,9 @@ const TOKEN_KEPT: Duration = Duration::from_secs(20 * 60);
 pub struct Api {
     forward: Mutex<Option<PortForward>>,
     minted: Mutex<Option<Instant>>,
+    /// The account whose token the client sends, by namespace and name:
+    /// the keeper's when none is given.
+    account: Option<(String, String)>,
 }
 
 fn private_dir(cluster: &Cluster) -> anyhow::Result<PathBuf> {
@@ -80,11 +83,29 @@ pub fn servicedns_bundle(cluster: &Cluster) -> anyhow::Result<PathBuf> {
 }
 
 impl Api {
+    /// A client that sends a token of the account `name` in `namespace`
+    /// rather than the keeper's: for a scenario that reads Agent Substrate
+    /// once the keeper's account is gone.
+    pub fn as_account(namespace: &str, name: &str) -> Self {
+        Self {
+            account: Some((namespace.to_owned(), name.to_owned())),
+            ..Self::default()
+        }
+    }
+
     /// The client's settings, as the keeper's pod has them, but for the
     /// address: the API through a port-forward.
     pub fn config(&self, cluster: &Cluster) -> anyhow::Result<Config> {
         let dir = private_dir(cluster)?;
-        let token = dir.join("keeper-token");
+        let (namespace, account) = self
+            .account
+            .clone()
+            .unwrap_or_else(|| ("tenir-system".to_owned(), "tenir-keeper".to_owned()));
+        let token = if self.account.is_none() {
+            dir.join("keeper-token")
+        } else {
+            dir.join(format!("token-{namespace}-{account}"))
+        };
         {
             let mut minted = self
                 .minted
@@ -94,16 +115,18 @@ impl Api {
                 let value = cluster
                     .kubectl(&[
                         "-n",
-                        "tenir-system",
+                        &namespace,
                         "create",
                         "token",
-                        "tenir-keeper",
+                        &account,
                         "--audience",
                         API_HOST,
                         "--duration",
                         "3600s",
                     ])
-                    .context("a token of the keeper's account for Agent Substrate's API")?;
+                    .with_context(|| {
+                        format!("a token of the account {namespace}/{account} for Agent Substrate's API")
+                    })?;
                 write_private(&token, value.trim().as_bytes())?;
                 *minted = Some(Instant::now());
             }
