@@ -528,6 +528,50 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         drivers_before.iter().map(|p| &p.name).collect::<Vec<_>>(),
         doors_before.iter().map(|p| &p.name).collect::<Vec<_>>()
     ));
+    // The containers that run Tenir's image where agents serve: each door
+    // pod's key relay and each driver pod's container, as seen now. AX,
+    // which stays as the uninstall's text says, runs Tenir's image in its
+    // database's pod; this platform has no AX, and a pod of AX's is said,
+    // not counted.
+    let repositories = tenir_repositories(&tenir_image);
+    let ax = packs
+        .get("ax")
+        .and_then(|p| p.parameters.iter().find(|x| x.name == "namespace"))
+        .and_then(|x| x.default.clone())
+        .unwrap_or_default();
+    let not_ax = |c: &String| ax.is_empty() || !c.starts_with(&format!("{ax}/"));
+    let mut serving: Vec<String> = doors_before
+        .iter()
+        .filter(|p| !p.deleting)
+        .map(|p| format!("{DOOR}/{} key-relay", p.name))
+        .chain(
+            drivers_before
+                .iter()
+                .filter(|p| !p.deleting)
+                .map(|p| format!("{RUNS}/{} {}", p.name, session_driver::NAME)),
+        )
+        .collect();
+    serving.sort();
+    let doors = serving
+        .iter()
+        .filter(|c| c.starts_with(&format!("{DOOR}/")))
+        .count();
+    ensure!(
+        doors >= 1 && serving.len() > doors,
+        "before Tenir leaves, the door's key relays and the driver's containers are {serving:?}: the platform agent-first leaves has both"
+    );
+    let tenir_before: Vec<String> = tenir_pods(cluster, &repositories)?
+        .into_iter()
+        .filter(|c| not_ax(c))
+        .collect();
+    trace.write(
+        "tenir-image-pods-before.txt",
+        &(tenir_before.join("\n") + "\n"),
+    );
+    ensure!(
+        serving.iter().all(|c| tenir_before.contains(c)),
+        "before Tenir leaves, the containers found running Tenir's image by {repositories:?} are {tenir_before:?}, which miss some of the door's key relays and the driver's containers {serving:?}: the check after the uninstall would not see them"
+    );
 
     // 2. Tenir leaves, as `tenir install --uninstall` says.
     let cluster_name = lab();
@@ -588,30 +632,19 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         applications.is_empty(),
         "Argo CD still holds the record's applications {applications:?}"
     );
-    let running_tenir = tenir_pods(cluster, &tenir_image)?;
+    let running_tenir: Vec<String> = tenir_pods(cluster, &repositories)?;
     trace.write("tenir-image-pods.txt", &(running_tenir.join("\n") + "\n"));
-    // AX, which stays as the uninstall's text says, runs Tenir's image in
-    // its database's pod; this platform has no AX.
-    let ax = packs
-        .get("ax")
-        .and_then(|p| p.parameters.iter().find(|x| x.name == "namespace"))
-        .and_then(|x| x.default.clone())
-        .unwrap_or_default();
-    let elsewhere: Vec<&String> = running_tenir
+    let counted: Vec<String> = running_tenir
         .iter()
-        .filter(|p| {
-            !(p.starts_with(&format!("{DOOR}/door-")) && p.ends_with(" key-relay"))
-                && !(p.starts_with(&format!("{RUNS}/{}-", session_driver::NAME))
-                    && p.ends_with(&format!(" {}", session_driver::NAME)))
-                && (ax.is_empty() || !p.starts_with(&format!("{ax}/")))
-        })
+        .filter(|c| not_ax(c))
+        .cloned()
         .collect();
     ensure!(
-        elsewhere.is_empty(),
-        "after the uninstall, pods run Tenir's image that are neither the door's key relay, nor a team's driver, nor AX's: {elsewhere:?}"
+        counted == serving,
+        "after the uninstall, the containers that run Tenir's image ({repositories:?}) are {counted:?}, not exactly the door's key relays and the driver's containers seen before it, {serving:?}"
     );
     trace.say(format!(
-        "TENIR LEFT: tenir-system and tenir-reader are gone, and Argo CD holds no application of the record. Nothing of Tenir acts from here but the door and the driver: the pods that run Tenir's image ({tenir_image}) are {running_tenir:?}; the suite's keeper runs in the suite's process only on the ticks a scenario drives, and this scenario makes no keeper and drives none"
+        "TENIR LEFT: tenir-system and tenir-reader are gone, and Argo CD holds no application of the record. Nothing of Tenir acts from here but the door and the driver: the containers that run Tenir's image ({repositories:?}) are exactly the door's key relays and the driver's containers seen before the uninstall, {counted:?}, as they were before it; the suite's keeper runs in the suite's process only on the ticks a scenario drives, and this scenario makes no keeper and drives none"
     ));
 
     // 3. After, each judged on its own.
@@ -920,10 +953,24 @@ fn record_applications(cluster: &Cluster) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
-/// Each container of a pod that runs or waits to run Tenir's image, by its
-/// repository, as `<namespace>/<pod> <container>`.
-fn tenir_pods(cluster: &Cluster, image: &str) -> anyhow::Result<Vec<String>> {
-    let repository = image_repository(image);
+/// The repositories Tenir's image goes by in the suite: the release's that
+/// the `tenir` pack pins, which the nodes hold this checkout's image under,
+/// and the one the suite built it into (`TENIR_SUITE_IMAGE`), which no pod
+/// is to name.
+fn tenir_repositories(release: &str) -> Vec<String> {
+    let mut repositories = vec![image_repository(release).to_owned()];
+    if let Ok(built) = std::env::var("TENIR_SUITE_IMAGE") {
+        let built = image_repository(&built).to_owned();
+        if !repositories.contains(&built) {
+            repositories.push(built);
+        }
+    }
+    repositories
+}
+
+/// Each container of a pod that runs or waits to run an image of one of
+/// `repositories`, as `<namespace>/<pod> <container>`, sorted.
+fn tenir_pods(cluster: &Cluster, repositories: &[String]) -> anyhow::Result<Vec<String>> {
     let pods: Value =
         serde_json::from_str(&cluster.kubectl(&["get", "pods", "-A", "-o", "json"])?)?;
     let mut found = Vec::new();
@@ -935,7 +982,8 @@ fn tenir_pods(cluster: &Cluster, image: &str) -> anyhow::Result<Vec<String>> {
             .iter()
             .flat_map(|l| pod["spec"][*l].as_array().into_iter().flatten())
         {
-            if image_repository(container["image"].as_str().unwrap_or_default()) == repository {
+            let repository = image_repository(container["image"].as_str().unwrap_or_default());
+            if repositories.iter().any(|r| r == repository) {
                 found.push(format!(
                     "{}/{} {}",
                     pod["metadata"]["namespace"].as_str().unwrap_or("?"),
