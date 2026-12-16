@@ -270,6 +270,22 @@ fn seen() -> std::sync::MutexGuard<'static, (Vec<String>, Vec<String>)> {
 /// Forgets what was opened and approved, as a scenario starts.
 pub fn forget() {
     *seen() = (Vec::new(), Vec::new());
+    held().clear();
+}
+
+/// Each distinct hold for the session drivers the keeper gave as its status,
+/// with the runner's time it was first seen, in its own words.
+static HELD: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn held() -> std::sync::MutexGuard<'static, Vec<(String, String)>> {
+    HELD.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The keeper's holds for the session drivers since a scenario last asked:
+/// when each was first seen, and what the keeper said.
+pub fn held_for_drivers() -> Vec<(String, String)> {
+    std::mem::take(&mut *held())
 }
 
 /// Whether the changes that waited for ops are the ones the scenario says,
@@ -472,6 +488,17 @@ where
         | Status::Checking { .. }
         | Status::Materialising { .. }
         | Status::Proving { .. } => true,
+        // A step that restarts the pool's workers waits until every team's
+        // session driver leads: the keeper goes on by itself once they do.
+        Status::AwaitingDrivers { step, why, .. } => {
+            let said = format!("{step}: {why}");
+            let mut held = held();
+            if !held.iter().any(|(_, s)| *s == said) {
+                println!("  held for the session drivers: {said}");
+                held.push((jiff::Timestamp::now().to_string(), said));
+            }
+            true
+        }
         Status::Failed { .. } => true,
         Status::HeldBack { component } => bail!("{component} is held back by a decision"),
         Status::Declined { title, .. } => bail!("\"{title}\" was declined"),

@@ -7,6 +7,13 @@ name: pack-substrate
 # and pushes a branch that writes the digest into
 # packs/agent-substrate/pack.yaml, with a pull request when workflows may
 # open one. Upstream publishes no installer image.
+#
+# With previous set, it builds the installer of an earlier release for the
+# suite's previous pack (suite/packs/previous/agent-substrate), from this
+# checkout's installer sources: the image is pushed as <tag>-previous and
+# never as <tag>, so the release's own image and its digest stay as they
+# are, and no branch, pull request or change of the current pack is made.
+# The run's summary and log say the image by digest, to pin there by hand.
 on:
   workflow_dispatch:
     inputs:
@@ -14,6 +21,11 @@ on:
         description: "The release tag the pack pins, such as v1.0.1"
         required: true
         type: string
+      previous:
+        description: "Build the installer for the suite's previous pack: pushed as <tag>-previous, never as <tag>, and the current pack is not pinned"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -62,7 +74,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           provenance: false
-          tags: ${{ env.IMAGE }}:${{ inputs.tag }}
+          tags: ${{ env.IMAGE }}:${{ inputs.tag }}${{ inputs.previous && '-previous' || '' }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.url=https://github.com/agent-substrate/substrate
@@ -78,9 +90,23 @@ jobs:
           if docker run --rm --entrypoint docker "${REF}" ps; then echo "the docker stand-in ran ps"; exit 1; fi
           docker run --rm --entrypoint ls "${REF}" /substrate/go.mod /substrate/manifests \
             /usr/local/share/licenses/agent-substrate/LICENSE /usr/local/bin/tenir-access-policy
+      - name: The image, by digest
+        env:
+          REF: ${{ env.IMAGE }}:${{ inputs.tag }}${{ inputs.previous && '-previous' || '' }}@${{ steps.image.outputs.digest }}
+          PREVIOUS: ${{ inputs.previous }}
+        run: |
+          echo "the image: ${REF}"
+          {
+            echo "The installer image: \`${REF}\`"
+            if [[ "${PREVIOUS}" == true ]]; then
+              echo
+              echo "Built for the suite's previous pack: pin it in suite/packs/previous/agent-substrate/pack.yaml. The current pack is not pinned."
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
 
   pin:
     needs: build
+    if: ${{ !inputs.previous }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
