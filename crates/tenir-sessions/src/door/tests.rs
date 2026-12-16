@@ -3875,3 +3875,29 @@ fn the_driver_waits_for_a_scenario_s_suspend_less_than_the_door_does() {
     assert_eq!(render::SUSPEND_CALL, SUSPEND_CALL);
     assert_eq!(render::RESERVED, RESERVED);
 }
+
+/// Another team's scenario account is no caller of this team's candidate
+/// route: its suspend call gets the 501 of a call not offered, and its
+/// request on the route the refusal of the candidate route; nothing is
+/// opened or suspended.
+#[tokio::test]
+async fn another_team_s_scenario_account_is_refused_on_this_team_s_candidate_route() {
+    let r = rig_with(notes()).await;
+    let actor = candidate_running(&r, "p").await;
+    let theirs = "system:serviceaccount:tenir-runs-claims:tenir-scenario";
+    let (status, body, _) = refusal(&r.ask(suspend_of(Claims::Pod(theirs), "p", true)).await);
+    assert_eq!(status, 501, "{body}");
+    assert!(
+        body.contains("pod:tenir-runs-growth/tenir-scenario alone"),
+        "{body}"
+    );
+    let (status, body, _) = refusal(
+        &r.ask(on_candidate("whoami", Claims::Pod(theirs), "p"))
+            .await,
+    );
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("the candidate route of notes"), "{body}");
+    assert_eq!(r.fake.count("SuspendActor"), 0);
+    assert_eq!(r.fake.count("CreateActor"), 1);
+    assert_eq!(state(&r, &actor), ActorState::Running);
+}
