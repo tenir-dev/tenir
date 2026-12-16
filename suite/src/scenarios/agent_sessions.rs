@@ -54,7 +54,8 @@
 //!    the actor `SUSPENDED` at once after it; the next read resumes the
 //!    session and gives the note back. Caller-a's suspend call on the
 //!    serving route is refused, 501, in the driver's words that say who may
-//!    send it. The candidate session is ended.
+//!    send it. The candidate session is ended, and the pod deleted, with a
+//!    bounded wait, before the next step: on a failure too.
 //! 7. A change of the leading session driver: the second caller ends its
 //!    sessions, caller-a writes a note in a new session, and the pod that holds
 //!    the driver's lease is deleted. Caller-a reads that session until the
@@ -771,9 +772,10 @@ const SCENARIO_POD: &str = "scenario-suspend";
 /// Job does, opens a candidate session of notes on the version new
 /// sessions get, keeps a note, and sends `POST …/_tenir/suspend`: 204, and
 /// Agent Substrate reads the actor `SUSPENDED` at once, with no wait; the
-/// next read resumes it and gives the note back. Caller-a's suspend call on
-/// the serving route is refused, 501, in the driver's words that say who
-/// may send it. The candidate session is ended at the end.
+/// next read resumes it and gives the note back. Caller-a's
+/// suspend call on the serving route is refused, 501, in the driver's words
+/// that say who may send it. The candidate session is ended at the end, and
+/// the pod deleted with a bounded wait, whatever came before.
 async fn scenario_suspend(
     cluster: &Cluster,
     api: &Api,
@@ -783,8 +785,7 @@ async fn scenario_suspend(
     base: &str,
     settings: &SessionSettings,
 ) -> anyhow::Result<()> {
-    use tenir_record::agent::{SCENARIO_ACCOUNT, scenario_caller};
-    use tenir_sessions::door::{RESERVED, SUSPEND_CALL, not_offered};
+    use tenir_record::agent::SCENARIO_ACCOUNT;
 
     // The callers' own image, with curl and the trust bundle's path.
     let image = cluster.kubectl(&[
@@ -809,6 +810,7 @@ spec:
   - name: caller
     image: {image}
     command: [sleep, \"3600\"]
+    resources: {{ requests: {{ cpu: 10m, memory: 16Mi }}, limits: {{ memory: 32Mi }} }}
     securityContext: {{ allowPrivilegeEscalation: false, readOnlyRootFilesystem: false, capabilities: {{ drop: [ALL] }} }}
     volumeMounts: [{{ name: door, mountPath: /run/door, readOnly: true }}]
   volumes:
@@ -826,21 +828,60 @@ spec:
         signer = crate::substrate::SERVICEDNS_SIGNER,
     );
     trace.write("scenario-suspend/pod.yaml", &manifest);
-    cluster.kubectl_with(&super::APPLY, Some(manifest.as_bytes()))?;
-    cluster.kubectl(&[
-        "-n",
-        RUNS,
-        "wait",
-        "--for=condition=Ready",
-        "pod",
-        SCENARIO_POD,
-        "--timeout=3m",
-    ])?;
     let job = Caller {
         cluster,
         namespace: RUNS,
         pod: SCENARIO_POD,
     };
+    let outcome = async {
+        cluster.kubectl_with(&super::APPLY, Some(manifest.as_bytes()))?;
+        cluster.kubectl(&[
+            "-n",
+            RUNS,
+            "wait",
+            "--for=condition=Ready",
+            "pod",
+            SCENARIO_POD,
+            "--timeout=3m",
+        ])?;
+        suspend_and_read(cluster, api, trace, calls, a, &job, base, settings).await
+    }
+    .await;
+    // Gone before the next step: it holds a place of the namespace's quota,
+    // which the leading driver's new pod needs, and the scenario account's
+    // token. On a failure too.
+    let deleted = cluster.kubectl(&[
+        "-n",
+        RUNS,
+        "delete",
+        "pod",
+        SCENARIO_POD,
+        "--ignore-not-found",
+        "--wait=true",
+        "--timeout=60s",
+    ]);
+    outcome?;
+    deleted.context("the scenario account's pod was not gone within 60 s")?;
+    Ok(())
+}
+
+/// Step 6, in the scenario account's pod `job`: the session, the suspend,
+/// the read after it, caller-a's refused
+/// call, and the session's end.
+#[allow(clippy::too_many_arguments)]
+async fn suspend_and_read(
+    cluster: &Cluster,
+    api: &Api,
+    trace: &Trace,
+    calls: &mut Calls<'_>,
+    a: &Caller<'_>,
+    job: &Caller<'_>,
+    base: &str,
+    settings: &SessionSettings,
+) -> anyhow::Result<()> {
+    use tenir_record::agent::scenario_caller;
+    use tenir_sessions::door::{RESERVED, SUSPEND_CALL, not_offered};
+
     let candidate = format!("{base}/_candidate/{}", settings.new_sessions);
     let session = "suspend-1";
     let candidates = |listed: &[ate::Actor]| -> Vec<String> {
@@ -858,7 +899,7 @@ spec:
         calls,
         session,
         "the scenario account writes a note in its candidate session",
-        &job,
+        job,
         "POST",
         &format!("{candidate}/notes"),
         Some(note),
@@ -888,7 +929,7 @@ spec:
     let (suspended, _) = calls.make_in(
         session,
         "the scenario account suspends its candidate session",
-        &job,
+        job,
         "POST",
         &format!("{candidate}/{RESERVED}/{SUSPEND_CALL}"),
         None,
@@ -916,7 +957,7 @@ spec:
         calls,
         session,
         "the scenario account reads its note after the suspend",
-        &job,
+        job,
         "GET",
         &format!("{candidate}/notes"),
         None,
@@ -958,7 +999,7 @@ spec:
         calls,
         session,
         "the scenario account ends its candidate session",
-        &job,
+        job,
         "DELETE",
         &format!("{candidate}/{RESERVED}/session"),
         None,
@@ -969,7 +1010,6 @@ spec:
         ended.status,
         ended.body
     );
-    cluster.kubectl(&["-n", RUNS, "delete", "pod", SCENARIO_POD, "--wait=false"])?;
     let line = format!(
         "the scenario account's suspend of its candidate session {actor} answered 204 in {:.3} s (curl's time), and Agent Substrate read the actor SUSPENDED at once after it; the next read gave the note back in {resumed:.3} s with its tries, the actor RUNNING again; caller-a's suspend call on the serving route read 501 with the driver's words",
         suspended.seconds
