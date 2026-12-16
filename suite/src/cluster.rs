@@ -86,6 +86,67 @@ impl Cluster {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// Runs kubectl as [`Cluster::kubectl`] does, and stops it once `limit`
+    /// has passed: an exec that hangs ends as an error that says so, and
+    /// holds nothing up past it.
+    pub fn kubectl_within(&self, args: &[&str], limit: Duration) -> anyhow::Result<String> {
+        let mut child = self
+            .command()
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("kubectl {}", args.join(" ")))?;
+        let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut out);
+                }
+                out
+            })
+        };
+        let stdout = read(
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        );
+        let stderr = read(
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        );
+        let began = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if began.elapsed() > limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "kubectl {}: no end within {} s, stopped",
+                    args.join(" "),
+                    limit.as_secs()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let out = stdout.join().unwrap_or_default();
+        let err = stderr.join().unwrap_or_default();
+        if !status.success() {
+            bail!(
+                "kubectl {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&err).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
     /// Applies a file server-side, as the rebuild notes do.
     pub fn apply(&self, file: &Path) -> anyhow::Result<()> {
         let path = file.display().to_string();

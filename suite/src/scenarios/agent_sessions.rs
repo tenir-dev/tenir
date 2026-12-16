@@ -112,12 +112,12 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
 
 /// One serving session of notes, as Agent Substrate lists it.
 #[derive(Debug, Clone, PartialEq)]
-struct Session {
-    name: String,
-    uid: String,
-    state: ate::ActorState,
+pub(super) struct Session {
+    pub(super) name: String,
+    pub(super) uid: String,
+    pub(super) state: ate::ActorState,
     /// Its `update_time`, when it has one.
-    updated: Option<jiff::Timestamp>,
+    pub(super) updated: Option<jiff::Timestamp>,
 }
 
 impl Session {
@@ -190,7 +190,7 @@ fn said(t: Option<jiff::Timestamp>) -> String {
 
 /// The serving sessions of notes, as Agent Substrate lists them, kept in
 /// the trace as `substrate/<when>.txt`.
-async fn sessions(
+pub(super) async fn sessions(
     cluster: &Cluster,
     api: &Api,
     trace: &Trace,
@@ -217,14 +217,14 @@ async fn sessions(
 
 /// Whether the actor `name` is a serving session of notes, not a candidate
 /// one.
-fn serving_of_notes(name: &str) -> bool {
+pub(super) fn serving_of_notes(name: &str) -> bool {
     name.starts_with(&format!("{AGENT}--")) && !name.starts_with(&format!("{AGENT}--p"))
 }
 
 /// Polls Agent Substrate every 2 s until `done` holds of notes' serving
 /// sessions, for at most `within`: the time it took, or an error that says
 /// what was last seen.
-async fn wait_for(
+pub(super) async fn wait_for(
     cluster: &Cluster,
     api: &Api,
     trace: &Trace,
@@ -1254,7 +1254,7 @@ fn header_of<'h>(headers: &'h str, name: &str) -> Option<&'h str> {
 /// id), or the driver's (503, its `Retry-After`, no door's header, and one
 /// of its sentences for a passing condition). Anything else, a bare 503 or
 /// a 404 among them, is none.
-fn try_later_of(got: &super::Answer, at_once: u32) -> Option<&'static str> {
+pub(super) fn try_later_of(got: &super::Answer, at_once: u32) -> Option<&'static str> {
     use tenir_packs::render::door::{
         DRIVER_RETRY_AFTER_SECONDS, NO_DRIVER_SENTENCE, REFUSAL_HEADER, REFUSAL_NO_DRIVER,
     };
