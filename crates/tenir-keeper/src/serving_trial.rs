@@ -490,6 +490,9 @@ impl Tried<'_> {
 #[derive(Debug, Default)]
 pub struct Serving {
     by: BTreeMap<WorkloadRef, Entry>,
+    /// The holds of a version said on their pull request, or found said
+    /// there, by their mark's key: none is read or said again.
+    pub(crate) held_said: std::collections::BTreeSet<String>,
 }
 
 /// What the step found, besides a change it opened: the status of each

@@ -282,23 +282,44 @@ where
         key: &str,
         words: &str,
     ) {
+        let said = |key: &str| {
+            if let Ok(mut serving) = self.serving_trial.lock() {
+                serving.held_said.insert(key.to_owned());
+            }
+        };
+        if self
+            .serving_trial
+            .lock()
+            .is_ok_and(|s| s.held_said.contains(key))
+        {
+            return;
+        }
         let (targets, certain) = self.refusal_targets(w, 0).await;
         let Some(target) = targets.into_iter().next().filter(|_| certain) else {
             return;
         };
         let mark = format!("<!-- tenir:version-held {key} -->");
         let bot = record.charters.get(&self.cluster).map(|c| &c.bot);
-        let comments = self.host.comments(&target).await.unwrap_or_default();
+        // Comments that cannot be read say nothing of whether it was said:
+        // nothing is posted, and the next tick reads them again.
+        let Ok(comments) = self.host.comments(&target).await else {
+            return;
+        };
         if comments
             .iter()
             .any(|c| bot.is_some_and(|b| b.matches(&c.author)) && c.body.contains(&mark))
         {
+            said(key);
             return;
         }
-        let _ = self
+        if self
             .host
             .comment(&target, &format!("`{w}`: {words}\n\n{mark}"))
-            .await;
+            .await
+            .is_ok()
+        {
+            said(key);
+        }
     }
 
     /// Says once, on the pull request that brought it, why a new version

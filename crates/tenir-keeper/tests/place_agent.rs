@@ -7180,3 +7180,67 @@ async fn a_new_version_that_cannot_be_rendered_beside_is_that_agent_s_failure_al
     // The task after it in the record's order was asked to be wrapped.
     assert_eq!(*wraps.0.lock().unwrap(), ["growth.triage"]);
 }
+
+/// The owner's pull request that changed release-helper, by its title.
+async fn owner_change_ref(keeper: &DoorKeeper) -> tenir_githost::ChangeRef {
+    for number in 1.. {
+        let change = tenir_githost::ChangeRef {
+            number,
+            branch: String::new(),
+        };
+        let status = keeper.host.change(&change).await.unwrap();
+        if status.title == "Change release-helper" {
+            return change;
+        }
+    }
+    unreachable!()
+}
+
+/// When the comments of the pull request that brought a held change cannot
+/// be read, Tenir posts nothing: it cannot tell whether it said the hold
+/// already. Once they can be read it says it once, and from then on reads
+/// them no more for that hold. Fails when a failed read is taken for no
+/// comment, which posted the hold again on every tick.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_is_said_once_and_never_when_the_comments_cannot_be_read() {
+    let base = edited(&fixture(), |t| {
+        t.replace("  per: session\n", "  per: session\n  moveEveryone: true\n")
+    });
+    let record = with(
+        &base,
+        &build(
+            &base,
+            &["claims/intake", "growth/notes", "growth/release-helper"],
+        ),
+    );
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    owner_edits(&keeper, |t| {
+        t.replace("files: [/data]", "files: [/cache]")
+            .replace("  moveEveryone: true\n", "")
+    })
+    .await;
+    let owners = owner_change_ref(&keeper).await;
+    keeper.host.refuse_reading_comments(&owners, true);
+    ticks_for(&keeper, &door, 3).await;
+    keeper.host.refuse_reading_comments(&owners, false);
+    let said = |keeper: &DoorKeeper| {
+        bodies(keeper, &owners)
+            .into_iter()
+            .filter(|b| b.contains("<!-- tenir:version-held "))
+            .count()
+    };
+    assert_eq!(said(&keeper), 0, "nothing posted while unread");
+    ticks_for(&keeper, &door, 2).await;
+    assert_eq!(said(&keeper), 1, "said once");
+    let reads = keeper.host.comments_read(&owners);
+    ticks_for(&keeper, &door, 3).await;
+    assert_eq!(said(&keeper), 1, "still once");
+    assert_eq!(
+        keeper.host.comments_read(&owners),
+        reads + 1,
+        "read no more for the hold, the test's own read aside"
+    );
+}
