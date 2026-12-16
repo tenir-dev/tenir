@@ -209,17 +209,18 @@ fn pods_said(cluster: &Cluster, namespace: &str) -> String {
     format!("{phases}{}", not_ready_pods(cluster, &[namespace]))
 }
 
-/// Waits, every 2 s and at most [`BACK_WITHIN`], until `selector` names
-/// `want` pods that are ready and not being deleted, none of them `gone`.
-/// Gives them and the time it took.
+/// Waits, every 2 s and until [`BACK_WITHIN`] after `since`, the delete of
+/// `gone`, until `selector` names `want` pods that are ready and not being
+/// deleted, none of them `gone`. Gives them and the time from `since` to
+/// when they were seen so.
 fn back_ready(
     cluster: &Cluster,
     namespace: &str,
     selector: &str,
     gone: &str,
     want: usize,
+    since: Instant,
 ) -> anyhow::Result<(Vec<Pod>, Duration)> {
-    let started = Instant::now();
     loop {
         let now = pods(cluster, namespace, selector)?;
         let ready: Vec<Pod> = now
@@ -228,10 +229,10 @@ fn back_ready(
             .cloned()
             .collect();
         if ready.len() >= want {
-            return Ok((ready, started.elapsed()));
+            return Ok((ready, since.elapsed()));
         }
         ensure!(
-            started.elapsed() < BACK_WITHIN,
+            since.elapsed() < BACK_WITHIN,
             "{namespace} has {} pods of {selector} ready, not {want}, {} s after {gone} was deleted: {now:?}\n{}",
             ready.len(),
             BACK_WITHIN.as_secs(),
@@ -953,7 +954,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         &["kept-suspended", "kept-running", "after-1"],
     );
     let outcome = (|| {
-        let (deleted, leads) = leader_change(
+        let (deleted, leads, deleted_at) = leader_change(
             cluster,
             trace,
             &mut calls,
@@ -975,6 +976,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             &driver_selector(),
             &deleted,
             session_driver::REPLICAS as usize,
+            deleted_at,
         )?;
         let new: Vec<&Pod> = ready
             .iter()
@@ -995,7 +997,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             new[0].name
         );
         Ok::<String, anyhow::Error>(format!(
-            "{leads} leads after the delete of {deleted} and answered within {} s; the Deployment's new pod {} on {} was ready {:.0} s after the delete (at most {} s), running {runs}, the image {deleted} ran",
+            "{leads} leads after the delete of {deleted} and answered within {} s; the Deployment's new pod {} on {} was seen ready {:.1} s after the delete, looked for once the session had answered and every 2 s after (at most {} s from the delete), running {runs}, the image {deleted} ran",
             LEADER_CHANGE_WITHIN.as_secs(),
             new[0].name,
             new[0].node,
@@ -1262,8 +1264,9 @@ fn door_replaced(
         through_new.body
     );
     Ok(format!(
-        "after the delete of {}, {reads} reads through the Service, every {} s, each answered with the note, until the new pod {} on {} was ready {:.0} s after the delete (at most {} s); its key relay runs {runs}, the image of the pod it replaced; a read sent to the new pod at {} answered with the note {:.1} s after the first try, {refused} tries refused 401 before it (tried again on 401 for {} s at most): its key relay fetched the API server's keys, which verified caller-a's token, and its certificates were issued, with Tenir gone",
+        "after the delete of {}, {reads} {} through the Service, every {} s, each answered with the note, until the new pod {} on {} was ready {:.0} s after the delete (at most {} s); its key relay runs {runs}, the image of the pod it replaced; a read sent to the new pod at {} answered with the note {:.1} s after the first try, {refused} tries refused 401 before it (tried again on 401 for {} s at most): its key relay fetched the API server's keys, which verified caller-a's token, and its certificates were issued, with Tenir gone",
         old.name,
+        if reads == 1 { "read" } else { "reads" },
         DOOR_READ_EVERY.as_secs(),
         new.name,
         new.node,

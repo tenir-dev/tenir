@@ -825,7 +825,7 @@ pub(super) fn lease_holder(cluster: &Cluster) -> anyhow::Result<String> {
 /// `session` exists. Every answer until the session answers again is 503
 /// with `Retry-After` and a sentence; then the session reads its note.
 /// `scenario` names the scenario in the job's notice. Gives the pod deleted
-/// and the one that leads after.
+/// and the one that leads after, and when the pod was deleted.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn leader_change(
     cluster: &Cluster,
@@ -836,7 +836,7 @@ pub(super) fn leader_change(
     at_once: u32,
     session: &str,
     scenario: &str,
-) -> anyhow::Result<(String, String)> {
+) -> anyhow::Result<(String, String, Instant)> {
     let note = "a note kept across a change of the leading driver";
     let (wrote, _) = patiently(
         calls,
@@ -955,7 +955,7 @@ pub(super) fn leader_change(
     );
     trace.say(format!("LEADER: {line}"));
     notice(&format!("{scenario} change of leader"), &line);
-    Ok((holder, after))
+    Ok((holder, after, deleted))
 }
 
 /// The value of the response header `name`, if the answer has one.
