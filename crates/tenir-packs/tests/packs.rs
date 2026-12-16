@@ -335,7 +335,7 @@ fn the_door_s_files_hold_a_route_for_each_agent() {
     );
     assert_eq!(serving[0]["route"]["timeout"], "30s");
     assert_eq!(serving[1]["route"]["timeout"], "120s");
-    assert_eq!(list.len(), 2 * 5 + 1);
+    assert_eq!(list.len(), 2 * 6 + 1);
     let candidates: Vec<&str> = list
         .iter()
         .filter(|r| r["route"]["regex_rewrite"].is_object())

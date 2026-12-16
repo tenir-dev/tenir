@@ -481,6 +481,16 @@ struct Caller<'a> {
 }
 
 impl Caller<'_> {
+    /// The pod's service account: the pod's own name, except for the
+    /// scenario account's pod in the team's runs namespace.
+    fn account(&self) -> &str {
+        if self.namespace == RUNS {
+            tenir_record::agent::SCENARIO_ACCOUNT
+        } else {
+            self.pod
+        }
+    }
+
     /// Runs a script in the pod and gives what it printed.
     fn sh(&self, script: &str) -> anyhow::Result<String> {
         self.sh_within(script, None)
@@ -648,8 +658,10 @@ impl Calls<'_> {
     ) -> anyhow::Result<(Answer, f64)> {
         self.n += 1;
         let mut kept = format!(
-            "request: {method} {DOOR_URL}{path}\nfrom: the pod {CALLERS}/{pod}, service account {pod}\nheaders: Tenir-Session: {session}{auth}{kind}\nbody: {body}\ntrust: the live ClusterTrustBundle of {signer}, projected into the pod\n",
+            "request: {method} {DOOR_URL}{path}\nfrom: the pod {namespace}/{pod}, service account {account}\nheaders: Tenir-Session: {session}{auth}{kind}\nbody: {body}\ntrust: the live ClusterTrustBundle of {signer}, projected into the pod\n",
             pod = caller.pod,
+            namespace = caller.namespace,
+            account = caller.account(),
             auth = if token {
                 format!(
                     "; Authorization: Bearer <the pod's projected token for {DOOR_AUDIENCE}, read in the pod and not kept>"
