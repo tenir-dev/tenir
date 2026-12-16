@@ -80,7 +80,10 @@
 //!      resumed after it on the new workers); B reads its note; C
 //!      reads every note that was answered 201, and is then ended; a new
 //!      session D keeps a note and reads it back; notes is still placed and
-//!      the keeper's platform checks pass; only the upgrade's steps waited
+//!      the keeper's platform checks pass, asked every 10 s for at most
+//!      `ONE_STATUS` after the keeper went idle, since Argo CD prunes the
+//!      Jobs the upgrade's last change took out of the record only after
+//!      its merge; only the upgrade's steps waited
 //!      for ops.
 //!
 //! What it does not show: a snapshot read under a new sandbox
@@ -1120,6 +1123,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     }
     let upgrade_began = Instant::now();
     let drive = crate::keeper::drive(&keeper, cluster, "avery", UPGRADE_WITHIN).await;
+    // When the keeper went idle: Argo CD still prunes what the upgrade's
+    // last change took out of the record.
+    let idle_at = Instant::now();
     stop.store(true, Ordering::SeqCst);
     let (mut tries, kept) = watching_c
         .join()
@@ -1548,14 +1554,52 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
                 .map(|a| a.workload.to_string())
                 .collect();
             ensure!(placed == ["growth/notes"], "placed agents: {placed:?}");
-            let checks = keeper
-                .checker
-                .platform(&head, &lab(), &keeper.packs)
-                .await;
-            let lines: Vec<String> = checks
-                .iter()
-                .map(|c| format!("{} {:?}: {}", c.name, c.result, c.evidence))
-                .collect();
+            // The upgrade's last change takes its Jobs and their settings
+            // out of the record, and Argo CD prunes them after the merge,
+            // one by one: until then `unexplained-objects` names them. The
+            // keeper itself asks these checks of nobody, so the scenario
+            // asks again every 10 s, for at most ONE_STATUS, as agent-first
+            // waits for them; each failing round is kept.
+            let mut rounds = String::new();
+            let (checks, lines) = loop {
+                let checks = keeper
+                    .checker
+                    .platform(&head, &lab(), &keeper.packs)
+                    .await;
+                let lines: Vec<String> = checks
+                    .iter()
+                    .map(|c| format!("{} {:?}: {}", c.name, c.result, c.evidence))
+                    .collect();
+                let passed = checks.iter().all(|c| c.result == CheckResult::Passed);
+                if passed || idle_at.elapsed() > super::ONE_STATUS {
+                    break (checks, lines);
+                }
+                rounds.push_str(&format!(
+                    "-- {:.0} s after the keeper went idle, not all passed:\n{}\n",
+                    idle_at.elapsed().as_secs_f64(),
+                    lines
+                        .iter()
+                        .zip(&checks)
+                        .filter(|(_, c)| c.result != CheckResult::Passed)
+                        .map(|(l, _)| l.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ));
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            };
+            if !rounds.is_empty() {
+                trace.write("keeper/platform-checks-after-before.txt", &rounds);
+            }
+            trace.say(format!(
+                "the keeper's platform checks, asked every 10 s from when the keeper went idle for at most {} s: {} {:.0} s after it",
+                super::ONE_STATUS.as_secs(),
+                if checks.iter().all(|c| c.result == CheckResult::Passed) {
+                    "all passed"
+                } else {
+                    "not all passed"
+                },
+                idle_at.elapsed().as_secs_f64()
+            ));
             trace.write(
                 "keeper/platform-checks-after.txt",
                 &(lines.join("\n") + "\n"),
