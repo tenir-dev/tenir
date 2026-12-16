@@ -4,11 +4,16 @@
 # the tests: the platform is built with it and then moved to the current one.
 # Its templates and checks are the current pack's, so only the pins differ,
 # and what the texts cite. Its installer is built from this release's
-# installer sources at Agent Substrate v1.0.0 (pack-substrate with
-# `previous`, tagged v1.0.0-previous): the one first published for v1.0.0
-# applies the router's PodMonitoring, a kind that only GKE defines, and so
-# fails its install on any other cluster, kind among them. The images of
-# Agent Substrate itself are v1.0.0's.
+# installer sources, with this release's patches, at Agent Substrate v1.0.0
+# (pack-substrate with `previous`, tagged v1.0.0-previous): the one first
+# published for v1.0.0 applies the router's PodMonitoring, a kind that only
+# GKE defines, and so fails its install on any other cluster, kind among
+# them. Against that one, the patches also drop atelet's GKE credential
+# provider paths, use the pod's own account in a pod rather than gcloud,
+# size the bundled PostgreSQL's volume from the charter, point both
+# snapshot sidecars at the Secret the charter names, and make the egress
+# gateway trust the door's certificate. The images of Agent Substrate
+# itself are v1.0.0's.
 kind: Pack
 name: agent-substrate
 pin:
