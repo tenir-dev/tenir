@@ -411,6 +411,41 @@ pub fn request_words(method: Method, path: &str) -> String {
     format!("{method} {}", shown_within(path, 80))
 }
 
+/// What the resume check measured from `answers`, the answers to the
+/// request sent after the suspend, in order. As the trial measures a start,
+/// a resume is measured only on a clean line: nothing but Agent Substrate's
+/// "still resuming" before the agent's own answer, its time from the first
+/// request's sending to that answer. Anything else between (no room, a
+/// refusal of the door's or the driver's, a reset, a request held past its
+/// time) is the platform's wait, not the agent's resume: not measured, which
+/// fails nobody.
+pub fn resume_from(answers: &[Answer]) -> ResumeSeen {
+    let not = |why: String| ResumeSeen {
+        why: Some(why),
+        ..ResumeSeen::default()
+    };
+    let Some((last, before)) = answers.split_last() else {
+        return not("the request after the suspend got no answer".into());
+    };
+    if last.class != Class::Agent {
+        return not(format!(
+            "the request after the suspend got no answer of the agent's own: {}",
+            not_the_agent_s(last.class, last.status)
+        ));
+    }
+    if let Some(other) = before.iter().find(|a| a.class != Class::Resuming) {
+        return not(format!(
+            "something else than the session's resume came before the agent's answer, so its time is not the resume's: {}",
+            not_the_agent_s(other.class, other.status)
+        ));
+    }
+    ResumeSeen {
+        ms: Some(last.after_ms),
+        status: Some(last.status),
+        why: None,
+    }
+}
+
 /// What the Job does after an answer of `class` to a request: for a `GET`,
 /// what the trial's Job does ([`crate::agent_trial::next`]). Any other
 /// method may change what the agent keeps, so it is sent again only after
@@ -1228,6 +1263,71 @@ mod tests {
             panic!("a session that never came up past the probe's time fails")
         };
         assert!(why.contains("never came up"), "{why}");
+    }
+
+    /// A resume is measured only with nothing but "still resuming" before
+    /// the agent's own answer; any wait of the platform's leaves it not
+    /// measured.
+    #[test]
+    fn a_resume_is_measured_only_on_a_clean_line() {
+        let resuming = |sent, after| answer(503, "actor is still resuming", false, sent, after);
+        let own = |sent, after| answer(200, "ok", true, sent, after);
+        let clean = resume_from(&[
+            resuming(0, 9_000),
+            resuming(9_000, 12_000),
+            own(12_000, 12_400),
+        ]);
+        assert_eq!(
+            (clean.ms, clean.status, clean.why),
+            (Some(12_400), Some(200), None)
+        );
+        assert_eq!(resume_from(&[own(0, 700)]).ms, Some(700));
+        for (what, other) in [
+            (
+                "no room",
+                answer(503, "no worker has room for the session", false, 0, 5_000),
+            ),
+            (
+                "the driver's refusal",
+                answer(
+                    503,
+                    "growth's session driver: try again later",
+                    false,
+                    0,
+                    50,
+                ),
+            ),
+            (
+                "the door's refusal",
+                Answer {
+                    door: Some("budget".into()),
+                    ..answer(503, "busy", false, 0, 10)
+                },
+            ),
+            (
+                "a reset",
+                answer(
+                    503,
+                    crate::agent_trial::CONNECTION_TERMINATION,
+                    false,
+                    0,
+                    30,
+                ),
+            ),
+            (
+                "a request held past its time",
+                answer(504, "upstream request timeout", false, 0, 20_000),
+            ),
+        ] {
+            let mut other = other;
+            other.class = classify(other.status, &other.said, other.door.as_deref(), false);
+            let seen = resume_from(&[resuming(0, 9_000), other, own(29_000, 29_500)]);
+            assert_eq!(seen.ms, None, "{what}");
+            assert!(seen.why.unwrap().contains("not the resume's"), "{what}");
+        }
+        let last = resume_from(&[resuming(0, 9_000), resuming(9_000, 18_000)]);
+        assert!(last.ms.is_none() && last.why.unwrap().contains("no answer of the agent's own"));
+        assert!(resume_from(&[]).ms.is_none());
     }
 
     /// A request that is not a `GET` is sent again only after an answer

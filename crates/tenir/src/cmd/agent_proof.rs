@@ -365,7 +365,8 @@ async fn one_run(
 
 /// The resume check in `session`: the ready path asked until the agent
 /// answers, a suspend, and the ready path again, timed from its sending to
-/// the agent's answer, through the router's resume.
+/// the agent's answer, through the router's resume, on a clean line alone
+/// ([`agent_proof::resume_from`]).
 async fn resume_check(
     door: &Door,
     session: &str,
@@ -405,18 +406,7 @@ async fn resume_check(
         Ok(asked) => asked,
         Err(e) => return not(e),
     };
-    match again.answers.last() {
-        Some(a) if a.class == Class::Agent => ResumeSeen {
-            ms: Some(a.after_ms),
-            status: Some(a.status),
-            why: None,
-        },
-        Some(a) => not(format!(
-            "the request after the suspend got no answer of the agent's own (last answer {}, the {:?} class)",
-            a.status, a.class
-        )),
-        None => not("the request after the suspend got no answer".into()),
-    }
+    agent_proof::resume_from(&again.answers)
 }
 
 #[cfg(test)]
