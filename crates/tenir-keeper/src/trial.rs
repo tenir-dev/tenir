@@ -236,16 +236,37 @@ pub trait Trials: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async {})
     }
-    /// Where the proof Job of `workload`, a placed agent, is, for the proof
-    /// `proof` ([`crate::agent_proof::Plan::key`]): a proof Job of the same
-    /// agent for another proof is deleted, and reads as not started. `None`
-    /// for trials that run no agent's proof.
+    /// Whether these trials run agents' proofs: the cluster's do.
+    fn runs_proofs(&self) -> bool {
+        false
+    }
+    /// Where the proof Job of `version` of `workload`, a placed agent, is,
+    /// for the proof `proof` ([`crate::agent_proof::Plan::key`]): a proof
+    /// Job of the same version for another proof is deleted, and reads as
+    /// not started; another version's Job is left alone. `None` for trials
+    /// that run no agent's proof.
     fn agent_proof<'a>(
         &'a self,
         _workload: &'a tenir_record::values::WorkloadRef,
+        _version: &'a tenir_record::Name,
         _proof: &'a str,
     ) -> Pin<Box<dyn Future<Output = Option<ProofRun>> + Send + 'a>> {
         Box::pin(async { None })
+    }
+    /// The proof Jobs that have not ended in the runs namespaces of
+    /// `teams`: the agent and the version each proves. One proof's Job runs
+    /// at a time for the whole platform.
+    fn running_proofs<'a>(
+        &'a self,
+        _teams: &'a [tenir_record::Name],
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Vec<(tenir_record::values::WorkloadRef, tenir_record::Name)>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async { Vec::new() })
     }
     /// Starts the proof Job of a placed agent, annotated with its proof.
     fn start_agent_proof<'a>(
@@ -255,10 +276,11 @@ pub trait Trials: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async { Err("these trials run no agent's proof".to_owned()) })
     }
-    /// Deletes the proof Jobs of `workload`, with their pods.
+    /// Deletes the proof Jobs of `version` of `workload`, with their pods.
     fn clean_agent_proof<'a>(
         &'a self,
         _workload: &'a tenir_record::values::WorkloadRef,
+        _version: &'a tenir_record::Name,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async {})
     }
@@ -1034,12 +1056,72 @@ impl Trials for ClusterTrials {
         Box::pin(self.delete_agent_jobs(team, number))
     }
 
+    fn runs_proofs(&self) -> bool {
+        true
+    }
+
     fn agent_proof<'a>(
         &'a self,
         workload: &'a tenir_record::values::WorkloadRef,
+        version: &'a tenir_record::Name,
         proof: &'a str,
     ) -> Pin<Box<dyn Future<Output = Option<ProofRun>> + Send + 'a>> {
-        Box::pin(async move { Some(ClusterTrials::agent_proof(self, workload, proof).await) })
+        Box::pin(
+            async move { Some(ClusterTrials::agent_proof(self, workload, version, proof).await) },
+        )
+    }
+
+    fn running_proofs<'a>(
+        &'a self,
+        teams: &'a [tenir_record::Name],
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Vec<(tenir_record::values::WorkloadRef, tenir_record::Name)>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            use tenir_packs::render::session_driver as sd;
+            let mut running = Vec::new();
+            for team in teams {
+                let namespace = tenir_record::agent::runs_namespace(team);
+                let params = ListParams::default().labels(&format!(
+                    "{}={}",
+                    sd::PROOF_JOB_LABEL.0,
+                    sd::PROOF_JOB_LABEL.1
+                ));
+                let jobs = self
+                    .reader
+                    .list_in::<Job>(&namespace, &params)
+                    .await
+                    .map(|l| l.items)
+                    .unwrap_or_default();
+                for job in jobs {
+                    if result_of(&job).state != JobState::Running {
+                        continue;
+                    }
+                    let labels = job.metadata.labels.clone().unwrap_or_default();
+                    let named = |key: &str| {
+                        labels
+                            .get(key)
+                            .and_then(|v| tenir_record::Name::new(v.clone()).ok())
+                    };
+                    if let (Some(agent), Some(version)) =
+                        (named(sd::PROOF_AGENT_LABEL), named(sd::PROOF_VERSION_LABEL))
+                    {
+                        running.push((
+                            tenir_record::values::WorkloadRef {
+                                team: team.clone(),
+                                name: agent,
+                            },
+                            version,
+                        ));
+                    }
+                }
+            }
+            running
+        })
     }
 
     fn start_agent_proof<'a>(
@@ -1068,10 +1150,11 @@ impl Trials for ClusterTrials {
     fn clean_agent_proof<'a>(
         &'a self,
         workload: &'a tenir_record::values::WorkloadRef,
+        version: &'a tenir_record::Name,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             let namespace = tenir_record::agent::runs_namespace(&workload.team);
-            for job in self.proof_jobs(workload).await.unwrap_or_default() {
+            for job in self.proof_jobs(workload, version).await.unwrap_or_default() {
                 let name = job.metadata.name.unwrap_or_default();
                 let _ = self.writer.delete_job(&namespace, &name).await;
             }
@@ -1153,19 +1236,22 @@ impl ClusterTrials {
             .map_err(|e| e.to_string())
     }
 
-    /// The proof Jobs of `workload`, in its team's runs namespace.
+    /// The proof Jobs of `version` of `workload`, in its team's runs
+    /// namespace.
     async fn proof_jobs(
         &self,
         workload: &tenir_record::values::WorkloadRef,
+        version: &tenir_record::Name,
     ) -> Result<Vec<Job>, String> {
         use tenir_packs::render::session_driver as sd;
         let namespace = tenir_record::agent::runs_namespace(&workload.team);
         let params = ListParams::default().labels(&format!(
-            "{}={},{}={}",
+            "{}={},{}={},{}={version}",
             sd::PROOF_JOB_LABEL.0,
             sd::PROOF_JOB_LABEL.1,
             sd::PROOF_AGENT_LABEL,
-            workload.name
+            workload.name,
+            sd::PROOF_VERSION_LABEL,
         ));
         self.reader
             .list_in::<Job>(&namespace, &params)
@@ -1177,10 +1263,11 @@ impl ClusterTrials {
     async fn agent_proof(
         &self,
         workload: &tenir_record::values::WorkloadRef,
+        version: &tenir_record::Name,
         proof: &str,
     ) -> ProofRun {
         let namespace = tenir_record::agent::runs_namespace(&workload.team);
-        let jobs = match self.proof_jobs(workload).await {
+        let jobs = match self.proof_jobs(workload, version).await {
             Ok(jobs) => jobs,
             Err(e) => {
                 return ProofRun::Ended(Err(format!(
@@ -1195,7 +1282,7 @@ impl ClusterTrials {
                 .and_then(|a| a.get(crate::agent_proof::PROOF_ANNOTATION))
                 .is_some_and(|t| t == proof)
         };
-        // A Job of another proof of the same agent is stale.
+        // A Job of another proof of the same version is stale.
         for stale in jobs.iter().filter(|j| !of(j)) {
             let name = stale.metadata.name.clone().unwrap_or_default();
             let _ = self.writer.delete_job(&namespace, &name).await;

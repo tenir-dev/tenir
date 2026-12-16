@@ -913,6 +913,7 @@ pub fn job(spec: &ProofJob<'_>) -> k8s_openapi::api::batch::v1::Job {
         "app.kubernetes.io/managed-by": "tenir",
         sd::PROOF_JOB_LABEL.0: sd::PROOF_JOB_LABEL.1,
         sd::PROOF_AGENT_LABEL: spec.workload.name.as_str(),
+        sd::PROOF_VERSION_LABEL: spec.version.as_str(),
         "tenir.dev/team": spec.workload.team.as_str(),
     });
     let url = format!(
@@ -1761,6 +1762,29 @@ mod tests {
         );
     }
 
+    /// A proof of an agent per tenant names a fresh tenant for each run, in
+    /// `Tenir-Tenant`, and is made whatever its runs against `sessions.max`:
+    /// the Job ends each run's tenant, which the session driver does on the
+    /// candidate route, so its candidate sessions never reach their cap.
+    #[test]
+    fn a_proof_of_an_agent_per_tenant_with_more_runs_than_its_sessions_is_made() {
+        let (entry, mut dir) = notes_entry(|t| {
+            t.replace("per: session", "per: tenant").replace(
+                "sessions: { max: 50, expireAfter: 7d }",
+                "sessions: { max: 2, expireAfter: 7d }",
+            )
+        });
+        for s in dir.scenarios.values_mut() {
+            s.runs = Some(5);
+        }
+        assert_eq!(entry.serve.per, Per::Tenant);
+        let p = super::plan(&entry, &dir, "t").unwrap();
+        assert_eq!(p.header(), "tenir-tenant");
+        assert_eq!(p.scenarios[0].runs, 5);
+        let names: std::collections::BTreeSet<String> = (1..=5).map(|r| p.session(0, r)).collect();
+        assert_eq!(names.len(), 5, "a fresh tenant for each run");
+    }
+
     /// An agent without its own answerWithin is given the session driver's.
     #[test]
     fn the_answer_time_defaults_to_the_driver_s() {
@@ -1802,7 +1826,8 @@ mod tests {
         let labels = &job["metadata"]["labels"];
         assert_eq!(labels[sd::PROOF_JOB_LABEL.0], sd::PROOF_JOB_LABEL.1);
         assert_eq!(labels[sd::PROOF_AGENT_LABEL], "notes");
-        assert_eq!(labels.as_object().unwrap().len(), 4);
+        assert_eq!(labels[sd::PROOF_VERSION_LABEL], "v4be1a3c5");
+        assert_eq!(labels.as_object().unwrap().len(), 5);
         assert_eq!(spec["template"]["metadata"]["labels"], *labels);
         let args: Vec<&str> = pod["containers"][0]["args"]
             .as_array()

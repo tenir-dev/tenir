@@ -235,11 +235,15 @@ pub const PROOF_JOB_LABEL: (&str, &str) = ("tenir.dev/job", "agent-proof");
 /// The label that names the agent a proof's Job proves: the keeper's own.
 pub const PROOF_AGENT_LABEL: &str = "tenir.dev/agent";
 
-/// The labels a proof's Job and its pod may carry: the four the keeper
+/// The label that names the version a proof's Job proves: the keeper's own.
+pub const PROOF_VERSION_LABEL: &str = "tenir.dev/version";
+
+/// The labels a proof's Job and its pod may carry: the five the keeper
 /// sets, and those Kubernetes adds to a Job's pod template.
-const PROOF_LABELS: [&str; 8] = [
+const PROOF_LABELS: [&str; 9] = [
     "app.kubernetes.io/managed-by",
     PROOF_AGENT_LABEL,
+    PROOF_VERSION_LABEL,
     PROOF_JOB_LABEL.0,
     "tenir.dev/team",
     "batch.kubernetes.io/controller-uid",
@@ -411,7 +415,7 @@ pub fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
     };
     let proof_labels_only = |at: &str| {
         format!(
-            "has({at}.labels) && {at}.labels.all(k, k in [{proof_keys}]) && {at}.labels['app.kubernetes.io/managed-by'] == 'tenir' && {at}.labels['{}'] == '{}' && {at}.labels['tenir.dev/team'] == '{team}' && {at}.labels['{PROOF_AGENT_LABEL}'].matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')",
+            "has({at}.labels) && {at}.labels.all(k, k in [{proof_keys}]) && {at}.labels['app.kubernetes.io/managed-by'] == 'tenir' && {at}.labels['{}'] == '{}' && {at}.labels['tenir.dev/team'] == '{team}' && {at}.labels['{PROOF_AGENT_LABEL}'].matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && {at}.labels['{PROOF_VERSION_LABEL}'].matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')",
             PROOF_JOB_LABEL.0, PROOF_JOB_LABEL.1
         )
     };

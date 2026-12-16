@@ -3544,7 +3544,11 @@ struct Tries {
     /// with its proof's key.
     proofs: std::sync::Mutex<Vec<(k8s_openapi::api::batch::v1::Job, String)>>,
     /// What a proof's Job saw, once the test lets it end.
-    proof_seen: std::sync::Mutex<Option<tenir_keeper::agent_proof::Seen>>,
+    /// What a proof's Job of each agent saw, by the agent's name, once the
+    /// test lets it end.
+    proof_seen: std::sync::Mutex<BTreeMap<String, tenir_keeper::agent_proof::Seen>>,
+    /// The most proof Jobs that ran at once.
+    proofs_at_once: std::sync::atomic::AtomicUsize,
     /// How many proof Jobs the keeper started in all.
     proof_starts: std::sync::atomic::AtomicUsize,
     /// Whether these trials run agents' proofs: off, as a keeper's trials
@@ -3664,23 +3668,64 @@ impl Trials for Tries {
         Box::pin(async {})
     }
 
+    fn runs_proofs(&self) -> bool {
+        self.proving.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn agent_proof<'a>(
         &'a self,
-        _workload: &'a WorkloadRef,
+        workload: &'a WorkloadRef,
+        version: &'a Name,
         proof: &'a str,
     ) -> Pin<Box<dyn Future<Output = Option<tenir_keeper::trial::ProofRun>> + Send + 'a>> {
         use tenir_keeper::trial::ProofRun;
         Box::pin(async move {
-            if !self.proving.load(std::sync::atomic::Ordering::SeqCst) {
+            if !self.runs_proofs() {
                 return None;
             }
-            let started = self.proofs.lock().unwrap().iter().any(|(_, k)| k == proof);
-            Some(match (started, self.proof_seen.lock().unwrap().clone()) {
-                (false, _) => ProofRun::NotStarted,
-                (true, None) => ProofRun::Running,
-                (true, Some(seen)) => ProofRun::Ended(Ok(seen)),
-            })
+            let mut proofs = self.proofs.lock().unwrap();
+            // A Job of another proof of the same version is stale.
+            proofs.retain(|(job, key)| {
+                !(proof_of(job) == (workload.name.to_string(), version.to_string()) && key != proof)
+            });
+            let started = proofs.iter().any(|(_, k)| k == proof);
+            Some(
+                match (
+                    started,
+                    self.proof_seen
+                        .lock()
+                        .unwrap()
+                        .get(workload.name.as_str())
+                        .cloned(),
+                ) {
+                    (false, _) => ProofRun::NotStarted,
+                    (true, None) => ProofRun::Running,
+                    (true, Some(seen)) => ProofRun::Ended(Ok(seen)),
+                },
+            )
         })
+    }
+
+    fn running_proofs<'a>(
+        &'a self,
+        _teams: &'a [Name],
+    ) -> Pin<Box<dyn Future<Output = Vec<(WorkloadRef, Name)>> + Send + 'a>> {
+        let seen = self.proof_seen.lock().unwrap().clone();
+        let running: Vec<(WorkloadRef, Name)> = self
+            .proofs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(job, _)| proof_of(job))
+            .filter(|(agent, _)| !seen.contains_key(agent))
+            .map(|(agent, version)| {
+                (
+                    workload(&format!("growth/{agent}")),
+                    Name::new(version).unwrap(),
+                )
+            })
+            .collect();
+        Box::pin(async move { running })
     }
 
     fn start_agent_proof<'a>(
@@ -3688,10 +3733,17 @@ impl Trials for Tries {
         job: &'a k8s_openapi::api::batch::v1::Job,
         proof: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-        self.proofs
-            .lock()
-            .unwrap()
-            .push((job.clone(), proof.to_owned()));
+        let mut proofs = self.proofs.lock().unwrap();
+        // The Jobs that have not ended, as the cluster would run them.
+        let seen = self.proof_seen.lock().unwrap();
+        let running = proofs
+            .iter()
+            .filter(|(j, _)| !seen.contains_key(&proof_of(j).0))
+            .count();
+        self.proofs_at_once
+            .fetch_max(running + 1, std::sync::atomic::Ordering::SeqCst);
+        drop(seen);
+        proofs.push((job.clone(), proof.to_owned()));
         self.proof_starts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Ok(()) })
@@ -3699,10 +3751,36 @@ impl Trials for Tries {
 
     fn clean_agent_proof<'a>(
         &'a self,
-        _workload: &'a WorkloadRef,
+        workload: &'a WorkloadRef,
+        version: &'a Name,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        self.proofs.lock().unwrap().clear();
+        self.proofs
+            .lock()
+            .unwrap()
+            .retain(|(job, _)| proof_of(job) != (workload.name.to_string(), version.to_string()));
         Box::pin(async {})
+    }
+}
+
+/// The agent and the version a proof's Job proves, by its labels.
+fn proof_of(job: &k8s_openapi::api::batch::v1::Job) -> (String, String) {
+    let labels = job.metadata.labels.clone().unwrap_or_default();
+    (
+        labels.get("tenir.dev/agent").cloned().unwrap_or_default(),
+        labels.get("tenir.dev/version").cloned().unwrap_or_default(),
+    )
+}
+
+/// Lets the proof's Job of `agent` end with `seen`, or keeps it running.
+fn prove_as(tries: &Tries, agent: &str, seen: Option<tenir_keeper::agent_proof::Seen>) {
+    let mut all = tries.proof_seen.lock().unwrap();
+    match seen {
+        Some(seen) => {
+            all.insert(agent.to_owned(), seen);
+        }
+        None => {
+            all.remove(agent);
+        }
     }
 }
 
@@ -6346,10 +6424,19 @@ fn proving_tries() -> Arc<Tries> {
 /// What a proof's Job saw: the scenario's runs, one letter each, and the
 /// resume check's time, or why it measured none.
 fn proved(runs: &str, resume: Result<u64, &str>) -> tenir_keeper::agent_proof::Seen {
+    proved_named("keep-a-note", runs, resume)
+}
+
+/// The same, for the scenario `name`.
+fn proved_named(
+    name: &str,
+    runs: &str,
+    resume: Result<u64, &str>,
+) -> tenir_keeper::agent_proof::Seen {
     use tenir_keeper::agent_proof::{ResumeSeen, RunWhy, ScenarioSeen, Seen};
     Seen {
         scenarios: vec![ScenarioSeen {
-            name: "keep-a-note".into(),
+            name: name.into(),
             runs: runs.into(),
             why: runs
                 .chars()
@@ -6467,7 +6554,7 @@ async fn an_agent_s_scenarios_prove_it_after_its_callers_are_let_in_and_it_is_ke
         tenir_keeper::state::WorkloadState::Unmet
     );
     // Four of five pass, and its resume is within its time: kept.
-    *tries.proof_seen.lock().unwrap() = Some(proved("ppppf", Ok(1_900)));
+    prove_as(&tries, "notes", Some(proved("ppppf", Ok(1_900))));
     let title = "growth/notes passes its scenarios on lab";
     let open = |k: &DoorKeeper| {
         futures_lite_block(k.host.all_open_changes())
@@ -6549,7 +6636,7 @@ async fn a_failed_run_below_the_required_share_leaves_the_agent_unmet_and_tells_
     notes_let_in(&keeper, &door, &tries).await;
     tick_until(&keeper, &door, 10, |_| proof_starts(&tries) == 1).await;
     let before = posts(&server).await;
-    *tries.proof_seen.lock().unwrap() = Some(proved("pppff", Ok(1_900)));
+    prove_as(&tries, "notes", Some(proved("pppff", Ok(1_900))));
     let statuses = tick_until(&keeper, &door, 10, |k| !notes_proofs(k).is_empty()).await;
     assert_eq!(
         opened_titles(&statuses),
@@ -6595,8 +6682,8 @@ async fn a_failed_run_below_the_required_share_leaves_the_agent_unmet_and_tells_
 
 /// A run whose suspend got 501, a door that does not suspend a session
 /// yet, tells nothing: a proof whose runs could still make up the share
-/// either way writes no entry, says why, keeps the keeper from idling, and
-/// runs again after its pause. A resume check that measured nothing does
+/// either way writes no entry, says why, and runs again after its pause;
+/// meanwhile the keeper reads idle. A resume check that measured nothing does
 /// not make the agent unmet.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_whose_suspend_got_501_tells_nothing_and_the_proof_runs_again_after_its_pause() {
@@ -6607,8 +6694,11 @@ async fn a_run_whose_suspend_got_501_tells_nothing_and_the_proof_runs_again_afte
     let keeper = trial_keeper(&dir, &record, &door, &tries);
     notes_let_in(&keeper, &door, &tries).await;
     tick_until(&keeper, &door, 10, |_| proof_starts(&tries) == 1).await;
-    *tries.proof_seen.lock().unwrap() =
-        Some(proved("pppnn", Err(tenir_keeper::agent_proof::NO_SUSPEND)));
+    prove_as(
+        &tries,
+        "notes",
+        Some(proved("pppnn", Err(tenir_keeper::agent_proof::NO_SUSPEND))),
+    );
     let statuses = tick_until(&keeper, &door, 10, |k| {
         said_of_notes(k).contains(tenir_keeper::proving::TOLD_NOTHING)
     })
@@ -6621,17 +6711,23 @@ async fn a_run_whose_suspend_got_501_tells_nothing_and_the_proof_runs_again_afte
             && said.contains("the next runs at"),
         "{said}"
     );
-    for status in statuses.iter().chain(&ticks_for(&keeper, &door, 3).await) {
-        assert!(!matches!(status, Status::Idle { .. }), "{status:?}");
-    }
+    let _ = statuses;
+    let paused = ticks_for(&keeper, &door, 3).await;
+    assert!(
+        matches!(paused.last(), Some(Status::Idle { .. })),
+        "{paused:#?}"
+    );
     assert_eq!(proof_starts(&tries), 1, "not again before its pause");
     // After its pause, it runs again, with sessions of new names; this
     // time it passes, with its resume not measured.
-    *tries.proof_seen.lock().unwrap() = None;
+    prove_as(&tries, "notes", None);
     keeper.move_serving_clock(std::time::Duration::from_secs(3 * 60));
     tick_until(&keeper, &door, 10, |_| proof_starts(&tries) == 2).await;
-    *tries.proof_seen.lock().unwrap() =
-        Some(proved("ppppp", Err(tenir_keeper::agent_proof::NO_SUSPEND)));
+    prove_as(
+        &tries,
+        "notes",
+        Some(proved("ppppp", Err(tenir_keeper::agent_proof::NO_SUSPEND))),
+    );
     tick_until(&keeper, &door, 10, |k| !notes_proofs(k).is_empty()).await;
     ticks_for(&keeper, &door, 2).await;
     let (state, because) = notes_view(&keeper);
@@ -6663,7 +6759,7 @@ async fn a_keeper_that_restarts_during_a_proof_reads_its_job_back() {
         1,
         "the restarted keeper starts no second Job"
     );
-    *tries.proof_seen.lock().unwrap() = Some(proved("ppppp", Ok(800)));
+    prove_as(&tries, "notes", Some(proved("ppppp", Ok(800))));
     tick_until(&keeper, &door, 10, |k| !notes_proofs(k).is_empty()).await;
     assert_eq!(notes_proofs(&keeper)[0].outcome, Some(Outcome::Done));
     assert_eq!(proof_starts(&tries), 1);
@@ -6710,9 +6806,9 @@ async fn an_agent_placed_again_is_proven_again() {
     let keeper = trial_keeper(&dir, &record, &door, &tries);
     notes_let_in(&keeper, &door, &tries).await;
     tick_until(&keeper, &door, 10, |_| proof_starts(&tries) == 1).await;
-    *tries.proof_seen.lock().unwrap() = Some(proved("ppppp", Ok(800)));
+    prove_as(&tries, "notes", Some(proved("ppppp", Ok(800))));
     tick_until(&keeper, &door, 10, |k| !notes_proofs(k).is_empty()).await;
-    *tries.proof_seen.lock().unwrap() = None;
+    prove_as(&tries, "notes", None);
     let placed_before = notes_entry(&keeper).unwrap();
     let path = "workloads/growth/notes/workload.yaml";
     let text = String::from_utf8(main_now(&keeper).files[path].clone()).unwrap();
@@ -6742,7 +6838,7 @@ async fn an_agent_placed_again_is_proven_again() {
         because.contains(tenir_keeper::proving::PROVING),
         "{because}"
     );
-    *tries.proof_seen.lock().unwrap() = Some(proved("ppfff", Ok(800)));
+    prove_as(&tries, "notes", Some(proved("ppfff", Ok(800))));
     tick_until(&keeper, &door, 10, |k| notes_proofs(k).len() == 2).await;
     ticks_for(&keeper, &door, 2).await;
     let (state, because) = notes_view(&keeper);
@@ -6752,4 +6848,151 @@ async fn an_agent_placed_again_is_proven_again() {
         "{because}"
     );
     assert_eq!(proof_starts(&tries), 2);
+}
+
+/// One proof's Job runs at a time for the whole platform, and a proof that
+/// waits to run again holds nobody back: release-helper's proof runs first,
+/// and notes', let in meanwhile, waits for it; release-helper's runs tell
+/// nothing, its suspend answered 501, so it waits to run again, and notes is
+/// proven and kept; the keeper then reads idle while release-helper waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_proof_runs_at_a_time_and_one_that_waits_to_run_again_holds_nobody_back() {
+    let record = with(
+        &notes_to_place(),
+        &Files::from([(
+            "workloads/growth/notes/scenarios/keep-a-note/scenario.yaml".to_owned(),
+            Some(NOTES_SCENARIO.as_bytes().to_vec()),
+        )]),
+    );
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = proving_tries();
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    notes_tried(&keeper, &door, &tries).await;
+    assert_eq!(proof_starts(&tries), 1, "release-helper's proof runs");
+    *tries.seen.lock().unwrap() = Some(started_in(1_300));
+    tick_until(&keeper, &door, 20, |k| {
+        notes_entry(k).is_some_and(|e| !e.trying)
+    })
+    .await;
+    ticks_for(&keeper, &door, 3).await;
+    assert_eq!(
+        proof_starts(&tries),
+        1,
+        "notes waits for release-helper's Job"
+    );
+    assert!(
+        said_of_notes(&keeper).contains(tenir_keeper::proving::WAITS_FOR),
+        "{}",
+        said_of_notes(&keeper)
+    );
+    prove_as(
+        &tries,
+        "release-helper",
+        Some(proved_named(
+            "remember",
+            "nnnnn",
+            Err(tenir_keeper::agent_proof::NO_SUSPEND),
+        )),
+    );
+    prove_as(&tries, "notes", Some(proved("ppppp", Ok(900))));
+    tick_until(&keeper, &door, 20, |k| !notes_proofs(k).is_empty()).await;
+    let statuses = ticks_for(&keeper, &door, 3).await;
+    assert!(
+        matches!(statuses.last(), Some(Status::Idle { .. })),
+        "{statuses:#?}"
+    );
+    let (state, because) = notes_view(&keeper);
+    assert_eq!(state, tenir_keeper::state::WorkloadState::Kept, "{because}");
+    let helper = keeper.agents_said()[&workload("growth/release-helper")].clone();
+    assert!(
+        helper.contains(tenir_keeper::proving::TOLD_NOTHING),
+        "{helper}"
+    );
+    assert_eq!(proof_starts(&tries), 2);
+    assert_eq!(
+        tries
+            .proofs_at_once
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "never two proofs' Jobs at once"
+    );
+}
+
+/// `prove_agent_version` proves a version beside the one that serves: two
+/// versions of notes are proven one after the other, each by its own Job
+/// labelled with its version, neither deleting the other's, and the end of
+/// the first is kept while the second runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_versions_of_an_agent_are_proven_one_after_the_other() {
+    use tenir_keeper::proving::ProofStep;
+    let record = with(
+        &notes_to_place(),
+        &Files::from([(
+            "workloads/growth/release-helper/scenarios/remember/scenario.yaml".to_owned(),
+            None,
+        )]),
+    );
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = proving_tries();
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    notes_let_in(&keeper, &door, &tries).await;
+    // The record with notes' scenario, which the keeper does not tick on:
+    // the versions are proven by the call alone.
+    let main = with_notes_scenario(&main_now(&keeper));
+    let platform = main.platforms[&lab()].clone();
+    let one = notes_entry(&keeper).unwrap();
+    let mut two = one.clone();
+    two.image = tenir_record::values::ImageRef::parse(&format!(
+        "ghcr.io/acme/agents/notes@sha256:{}",
+        "b".repeat(64)
+    ))
+    .unwrap();
+    let v1 = tenir_packs::render::version_name(&one.image).unwrap();
+    let v2 = tenir_packs::render::version_name(&two.image).unwrap();
+    assert_ne!(v1, v2);
+    let prove = |entry: &PlacedAgent, version: &Name| {
+        futures_lite_block_ok(keeper.prove_agent_version(
+            &main,
+            &platform,
+            tries.as_ref(),
+            entry,
+            version,
+            "#beside",
+        ))
+    };
+    assert!(matches!(prove(&one, &v1), ProofStep::Going(_)));
+    let ProofStep::Waits(words) = prove(&two, &v2) else {
+        panic!("one proof's Job at a time")
+    };
+    assert!(words.contains(tenir_keeper::proving::WAITS_FOR), "{words}");
+    let jobs = || -> Vec<(String, String)> {
+        tries
+            .proofs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(j, _)| proof_of(j))
+            .collect()
+    };
+    assert_eq!(jobs(), [("notes".to_owned(), v1.to_string())]);
+    prove_as(&tries, "notes", Some(proved("ppppp", Ok(900))));
+    assert!(matches!(prove(&one, &v1), ProofStep::Ended { .. }));
+    prove_as(&tries, "notes", None);
+    assert!(matches!(prove(&two, &v2), ProofStep::Going(_)));
+    assert_eq!(jobs(), [("notes".to_owned(), v2.to_string())]);
+    // The first's end is kept, and asking for it leaves the second's Job.
+    assert!(matches!(prove(&one, &v1), ProofStep::Ended { .. }));
+    assert_eq!(jobs(), [("notes".to_owned(), v2.to_string())]);
+    let job = tries.proofs.lock().unwrap()[0].0.clone();
+    let args = job.spec.unwrap().template.spec.unwrap().containers[0]
+        .args
+        .clone()
+        .unwrap();
+    assert!(args[2].ends_with(&format!("/_candidate/{v2}")), "{args:?}");
+}
+
+fn futures_lite_block_ok<T>(f: impl Future<Output = Result<T, tenir_keeper::Error>>) -> T {
+    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f)).unwrap()
 }

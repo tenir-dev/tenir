@@ -62,14 +62,22 @@ pub const NO_PROOFS: &str = "this keeper runs no agent's proof";
 /// The first words of the status of an agent whose proof runs.
 pub const PROVING: &str = "its proof runs";
 
+/// The first words of the status of an agent whose proof waits for another
+/// proof's Job to end.
+pub const WAITS_FOR: &str = "its proof waits for the proof of";
+
 /// The first words of the status of an agent whose last proof told nothing.
 pub const TOLD_NOTHING: &str = "its proof told nothing of the image";
 
 /// What one step of a version's proof came to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProofStep {
-    /// It runs, or waits to run again: words for the status.
+    /// Its Job runs: words for the status.
     Going(String),
+    /// It waits: to run again after a proof that told nothing, or for
+    /// another proof's Job to end, since one runs at a time. Words for the
+    /// status; it blocks nothing.
+    Waits(String),
     /// It ended with a verdict that keeps the agent or leaves it unmet:
     /// the plan, what its Job saw, and when it started and ended.
     Ended {
@@ -103,6 +111,18 @@ struct Memory {
 pub struct Proving {
     by: BTreeMap<(WorkloadRef, Name), Memory>,
     placed: BTreeMap<WorkloadRef, (String, Option<u64>)>,
+}
+
+/// The teams with an agent placed, each once.
+fn teams(platform: &Platform) -> Vec<Name> {
+    let mut teams: Vec<Name> = platform
+        .agents
+        .iter()
+        .map(|a| a.workload.team.clone())
+        .collect();
+    teams.sort();
+    teams.dedup();
+    teams
 }
 
 /// `at` moved on by `by`.
@@ -179,6 +199,9 @@ where
         placement: &str,
     ) -> Result<ProofStep, Error> {
         let w = &entry.workload;
+        if !trials.runs_proofs() {
+            return Ok(ProofStep::NotRun(NO_PROOFS.to_owned()));
+        }
         let Some(dir) = record.workloads.get(w) else {
             return Ok(ProofStep::NotRun(format!("{w} has no file in the record")));
         };
@@ -201,11 +224,11 @@ where
             && now.as_jiff() < next.as_jiff()
             && memory.started.is_none()
         {
-            return Ok(ProofStep::Going(format!(
+            return Ok(ProofStep::Waits(format!(
                 "{TOLD_NOTHING} {last}; the next runs at {next}"
             )));
         }
-        let Some(run) = trials.agent_proof(w, &key).await else {
+        let Some(run) = trials.agent_proof(w, version, &key).await else {
             return Ok(ProofStep::NotRun(NO_PROOFS.to_owned()));
         };
         // What the status says while the Job runs: its sessions, and how
@@ -232,50 +255,61 @@ where
             })
         };
         let told_nothing = match run {
-            ProofRun::NotStarted => match trials.agent_trial_guard(&w.team).await {
-                Err(why) => format!("at {now}, its Job did not run: {why}"),
-                Ok(()) => {
-                    let image = tenir_packs::render::door::tenir_image(platform, &self.packs);
-                    let job = agent_proof::job(&agent_proof::ProofJob {
-                        workload: w,
-                        tenir_image: &image,
-                        version,
-                        plan: &plan,
-                    });
-                    match trials.start_agent_proof(&job, &key).await {
-                        Ok(()) => {
-                            let words = running(&now);
-                            eprintln!("tenir keeper: {w}: {words}");
-                            memory.started = Some(now);
-                            self.keep_proof(w, version, memory);
-                            return Ok(ProofStep::Going(words));
+            ProofRun::NotStarted => {
+                // One proof's Job at a time, for the whole platform: the
+                // team's quota keeps room for one pod beside its driver's.
+                let teams = teams(platform);
+                let others = trials.running_proofs(&teams).await;
+                if let Some((other, at)) = others.iter().find(|(o, v)| !(o == w && v == version)) {
+                    return Ok(ProofStep::Waits(format!(
+                        "{WAITS_FOR} {other} at {at} to end: one proof's Job runs at a time"
+                    )));
+                }
+                match trials.agent_trial_guard(&w.team).await {
+                    Err(why) => format!("at {now}, its Job did not run: {why}"),
+                    Ok(()) => {
+                        let image = tenir_packs::render::door::tenir_image(platform, &self.packs);
+                        let job = agent_proof::job(&agent_proof::ProofJob {
+                            workload: w,
+                            tenir_image: &image,
+                            version,
+                            plan: &plan,
+                        });
+                        match trials.start_agent_proof(&job, &key).await {
+                            Ok(()) => {
+                                let words = running(&now);
+                                eprintln!("tenir keeper: {w}: {words}");
+                                memory.started = Some(now);
+                                self.keep_proof(w, version, memory);
+                                return Ok(ProofStep::Going(words));
+                            }
+                            Err(e) => format!(
+                                "at {now}, the cluster refused its Job in {}: {}",
+                                tenir_record::agent::runs_namespace(&w.team),
+                                crate::draft::shown_within(&e, 300)
+                            ),
                         }
-                        Err(e) => format!(
-                            "at {now}, the cluster refused its Job in {}: {}",
-                            tenir_record::agent::runs_namespace(&w.team),
-                            crate::draft::shown_within(&e, 300)
-                        ),
                     }
                 }
-            },
+            }
             ProofRun::Pending | ProofRun::Running if !overdue(&memory) => {
                 let words = running(memory.started.get_or_insert(now));
                 self.keep_proof(w, version, memory);
                 return Ok(ProofStep::Going(words));
             }
             ProofRun::Pending | ProofRun::Running => {
-                trials.clean_agent_proof(w).await;
+                trials.clean_agent_proof(w, version).await;
                 format!(
                     "at {now}, Tenir could not read its result within {} minutes, and ended its Job",
                     agent_proof::PROOF_READ_WITHIN.as_secs() / 60
                 )
             }
             ProofRun::Ended(Err(why)) => {
-                trials.clean_agent_proof(w).await;
+                trials.clean_agent_proof(w, version).await;
                 format!("at {now}, {why}")
             }
             ProofRun::Ended(Ok(seen)) => {
-                trials.clean_agent_proof(w).await;
+                trials.clean_agent_proof(w, version).await;
                 let verdict = agent_proof::verdict(&plan, &seen);
                 eprintln!("tenir keeper: {w}: its proof of {version} came to {verdict:?}");
                 match verdict {
@@ -309,7 +343,7 @@ where
         // A new proof gets new sessions.
         memory.tag = agent_proof::tag(now.as_jiff());
         self.keep_proof(w, version, memory);
-        Ok(ProofStep::Going(words))
+        Ok(ProofStep::Waits(words))
     }
 
     /// Moves the proof of each placed agent that has scenarios and no proof
@@ -317,7 +351,8 @@ where
     /// its proof run one step, its entry written once it ends. The change
     /// it opens or merges, if any; what it says of each agent in `said`;
     /// and in `going`, a status that keeps the keeper from idling while a
-    /// proof runs or waits to run again.
+    /// proof's Job runs. A proof that waits to run again keeps nothing
+    /// from idling, and holds no other agent's proof back.
     pub(crate) async fn agent_proofs(
         &self,
         record: &Snapshot,
@@ -330,13 +365,22 @@ where
         let Some(charter) = record.charters.get(cluster) else {
             return Ok(None);
         };
-        // Versions no longer placed are forgotten.
+        if !trials.runs_proofs() {
+            return Ok(None);
+        }
+        // The proofs of an agent no longer placed are forgotten; a version
+        // proven beside the one that serves keeps its memory, by its key.
         if let Ok(mut p) = self.proving.lock() {
-            p.by.retain(|(w, v), _| {
-                platform.agents.iter().any(|a| {
-                    &a.workload == w
-                        && tenir_packs::render::version_name(&a.image).is_ok_and(|n| &n == v)
-                })
+            p.by.retain(|(w, _), _| platform.agents.iter().any(|a| &a.workload == w));
+            p.placed
+                .retain(|w, _| platform.agents.iter().any(|a| &a.workload == w));
+        }
+        // A proof's Job that runs keeps the keeper from idling, whichever
+        // version it proves.
+        if let Some((w, version)) = trials.running_proofs(&teams(platform)).await.first() {
+            *going = Some(Status::Proving {
+                workload: w.to_string(),
+                why: format!("{PROVING}: its Job proves {version}"),
             });
         }
         let mut say = |w: &WorkloadRef, words: String| {
@@ -408,10 +452,6 @@ where
                     continue;
                 }
             }
-            if going.is_some() {
-                // One proof's Job at a time.
-                continue;
-            }
             let version = tenir_packs::render::version_name(&entry.image).map_err(Error::Change)?;
             let placement = placed.map(|n| format!("#{n}")).unwrap_or_default();
             match self
@@ -429,6 +469,7 @@ where
                         why: words,
                     });
                 }
+                ProofStep::Waits(words) => say(w, words),
                 ProofStep::Ended {
                     plan,
                     seen,
