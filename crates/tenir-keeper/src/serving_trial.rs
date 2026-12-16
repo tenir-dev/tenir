@@ -415,6 +415,9 @@ struct Entry {
     /// What ops were told, or why not, of a placing change not found.
     told_unplaced: Option<String>,
     passed: bool,
+    /// The template the trial ran on, as the agent's file named it when
+    /// its Job started: a pass counts for that template alone.
+    tried_template: Option<String>,
     /// Whether its trial's Job was ended, before a change over it.
     ended: bool,
 }
@@ -754,6 +757,22 @@ where
             }
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
         }
+        // A pass counts for the template it ran on: a charter change since,
+        // such as the variable of the model's credential, can render the
+        // next version as another template, which was never tried.
+        if known.passed && tried.beside() {
+            let now_template = self.template_now(record, tried);
+            if known.tried_template.is_some() && now_template != known.tried_template {
+                eprintln!(
+                    "tenir keeper: {w}: its new version's trial passed on {}, and the charter now renders it as {}: tried again",
+                    known.tried_template.as_deref().unwrap_or_default(),
+                    now_template.as_deref().unwrap_or("no template")
+                );
+                known.passed = false;
+                known.tried_template = None;
+                known.nothing = None;
+            }
+        }
         if known.passed {
             return self.let_in(record, platform, tried, let_in, found).await;
         }
@@ -923,6 +942,7 @@ where
                                 "tenir keeper: {w}: tried before it serves, its Job runs the version {version} once, through the door's candidate route"
                             );
                             known.started = Some(now);
+                            known.tried_template = self.template_now(record, tried);
                             found.said.insert(w.clone(), running(&known));
                             found.waits.get_or_insert(Status::Materialising {
                                 workload: w.to_string(),
@@ -1005,6 +1025,9 @@ where
         match verdict {
             Verdict::Answered(_) => {
                 known.passed = true;
+                if known.tried_template.is_none() {
+                    known.tried_template = self.template_now(record, tried);
+                }
                 known.nothing = None;
                 self.keep(w, known);
                 self.let_in(record, platform, tried, let_in, found).await
@@ -1296,6 +1319,15 @@ where
             change: change.number,
             title,
         }))
+    }
+
+    /// The template the agent's file names for what `tried` tries, as the
+    /// record's charter renders it now.
+    fn template_now(&self, record: &Snapshot, tried: Tried<'_>) -> Option<String> {
+        let charter = record.charters.get(&self.cluster)?;
+        let name = tried.entry.version_name().ok()?;
+        let file = tenir_packs::render::agent::placed_agent_file(tried.agent, charter).ok()?;
+        file.template_of(&name).map(|t| t.name.clone())
     }
 
     /// Says for the agent of `tried`, whose trial passed, that the change

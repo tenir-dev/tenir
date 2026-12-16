@@ -7244,3 +7244,41 @@ async fn a_hold_is_said_once_and_never_when_the_comments_cannot_be_read() {
         "read no more for the hold, the test's own read aside"
     );
 }
+
+/// A trial's pass counts for the template it ran on. Between the pass of a
+/// next version and the merge of its switch, a charter change of the model
+/// credential's variable renders that version as another template, which
+/// was never tried: the switch made on the old charter is closed, since
+/// main moved past it, and the keeper tries the version again before it
+/// gives it to new sessions. Fails when the pass is taken for the new
+/// template too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_charter_change_between_the_pass_and_the_switch_tries_the_version_again() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    // Up to the switch's change, opened and not merged.
+    let switch = tenir_keeper::serving_trial::switch_title(
+        &workload("growth/release-helper"),
+        "v5ce1a3c5",
+        &lab(),
+    );
+    let mut opened = false;
+    for _ in 0..20 {
+        let statuses = ticks_for(&keeper, &door, 1).await;
+        if opened_titles(&statuses).contains(&switch) {
+            opened = true;
+            break;
+        }
+    }
+    assert!(opened, "the switch's change opened");
+    assert!(helper_entry(&keeper).next.is_some(), "not merged yet");
+    credential_env_changes(&keeper).await;
+    tick_until(&keeper, &door, 30, |k| helper_entry(k).next.is_none()).await;
+    assert_eq!(starts(&tries), 2, "tried again before the switch");
+}
