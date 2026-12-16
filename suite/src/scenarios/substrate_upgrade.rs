@@ -75,7 +75,10 @@ pub(super) fn pool_workers(cluster: &Cluster) -> anyhow::Result<Vec<(String, Str
                 .filter_map(|c| c["image"].as_str())
                 .collect();
             (
-                pod["metadata"]["name"].as_str().unwrap_or_default().to_owned(),
+                pod["metadata"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
                 images.join(" "),
             )
         })
@@ -375,7 +378,10 @@ pub(super) fn moved(
     println!("  the API server moved only after the backup: {moved:?}");
     let workers = pool_workers(cluster)?;
     ensure!(
-        !workers.is_empty() && workers.iter().all(|(_, images)| images.contains(worker.as_str())),
+        !workers.is_empty()
+            && workers
+                .iter()
+                .all(|(_, images)| images.contains(worker.as_str())),
         "every worker runs the new image {worker}: {workers:?}"
     );
     println!("  every worker runs the new image");
