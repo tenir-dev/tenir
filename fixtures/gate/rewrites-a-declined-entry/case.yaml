@@ -1,0 +1,7 @@
+# A declined entry is taken back by removing it, never by rewriting it.
+base: lab-answered
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "changelog lab/20261121t080000-release-notes rewritten: summary", outcome: refused, why: "the changelog only grows" }

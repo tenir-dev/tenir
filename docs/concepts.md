@@ -344,7 +344,7 @@ While a change is under way, `platform.yaml` says which step it is at and the fu
 
 A **decision** is a question that belongs to exactly one crew: ops or one team. Tenir opens it when something needs a choice it may not make alone, such as a step that failed its checks, a new version that failed its scenarios, or a run that calls a host beyond its reach.
 
-Tenir adds a decision at `decisions/<id>.yaml` in a pull request of its own, and tells the crew. It holds the question, the options with what each costs, and the **fallback** that applies while it is open. It names its cause, so the same question is asked once. The owning crew answers it once:
+Tenir adds a decision at `decisions/<id>.yaml` in a pull request of its own, and tells the crew. It holds the question, the options with what each costs, and the **fallback** that applies while it is open. It names its cause, so the same question is asked once. The owning crew answers it once, and takes a `leave` back only by removing the decision's file from `main` in a pull request, after which Tenir asks again if the step fails again:
 
 ```bash
 tenir decide 20261122t090000-growth-release-notes-version keep-last-version

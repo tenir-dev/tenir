@@ -145,14 +145,19 @@ impl Judge<'_> {
             Subject::Charter { cluster } => self.charter(c, cluster),
             Subject::Workload { workload } => self.workload(c, workload),
             Subject::Decision { id } => self.decision(c, id),
-            Subject::Changelog { .. } => match c.change {
+            Subject::Changelog { .. } => match &c.change {
                 Change::ChangelogAdded { .. } | Change::ChangelogGrew { .. } if self.tenirs() => {
                     allowed("Tenir writes the changelog")
                 }
                 Change::ChangelogAdded { .. } | Change::ChangelogGrew { .. } => {
                     refused("only Tenir writes the changelog")
                 }
-                _ => refused("the changelog only grows: an entry is never rewritten or removed"),
+                Change::ChangelogRemoved { cluster, entry } => {
+                    self.take_back_decline(cluster, entry)
+                }
+                _ => refused(
+                    "the changelog only grows: an entry is never rewritten, and only a declined one is removed, by ops",
+                ),
             },
             Subject::PlatformNote { .. } if self.tenirs() => {
                 allowed("Tenir's own notes in platform.yaml")
@@ -673,8 +678,66 @@ impl Judge<'_> {
                 };
                 self.decide(vec![crew, signer], "")
             }
-            _ => refused("a decision can only be answered, and only once"),
+            Change::DecisionRemoved { .. } => self.take_back_leave(id),
+            _ => refused(
+                "a decision can only be answered, and only once; the one way back is to remove a decision answered leave",
+            ),
         }
+    }
+
+    /// Ops take a `leave` back by removing the decision's file: the crew that
+    /// owns the decision, never Tenir. Nothing else of a decision is removed.
+    fn take_back_leave(&self, id: &Id) -> Outcome {
+        let Some(decision) = self.base.decisions.get(id) else {
+            return refused("the decision is not in the base revision");
+        };
+        if !decision
+            .answer
+            .as_ref()
+            .is_some_and(|a| a.option.as_str() == "leave")
+        {
+            return refused(
+                "only a decision answered leave is removed, to take the answer back: an open decision, another answer and a withdrawal stay in the record",
+            );
+        }
+        if self.tenirs() {
+            return refused(
+                "Tenir does not take an answer back: the crew that owns the decision removes it",
+            );
+        }
+        let Some(charter) = self.base.charters.get(&decision.cluster) else {
+            return no_charter(&decision.cluster);
+        };
+        let crew = self.need(
+            decision.owner.clone(),
+            charter,
+            "a leave is taken back by the crew that owns the decision",
+        );
+        self.decide(vec![crew], "")
+    }
+
+    /// Ops take a decline back by removing the changelog entry, as its own
+    /// words tell them to: the rule is the one for answering an ops
+    /// decision, ops of the cluster, never Tenir.
+    fn take_back_decline(&self, cluster: &Name, entry: &Id) -> Outcome {
+        let declined = self
+            .base
+            .changelog
+            .get(&(cluster.clone(), entry.clone()))
+            .is_some_and(|e| e.outcome == Some(tenir_record::changelog::Outcome::Declined));
+        if !declined {
+            return refused(
+                "the changelog only grows: only a declined entry is removed, by ops, to take the decline back",
+            );
+        }
+        if self.tenirs() {
+            return refused("Tenir does not take a decline back: ops remove the declined entry");
+        }
+        let Some(charter) = self.base.charters.get(cluster) else {
+            return no_charter(cluster);
+        };
+        let ops = self.need(Crew::Ops, charter, "a decline is taken back by ops");
+        self.decide(vec![ops], "")
     }
 
     /// The outcome for a change that Tenir makes under the charter's
