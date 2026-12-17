@@ -20,7 +20,7 @@ Every day:
   run          Start a run of a workload, through the keeper
   runs         List a workload's recent runs and their results, through the keeper
   decide       Answer a decision in your name, in a pull request of yours
-  retire       Retire a workload, in your name; a placed agent is not taken off yet
+  retire       Retire a workload, in your name; a placed agent that serves is not taken off yet
 
 Ops:
   hold         Stop every change Tenir makes to a cluster, in your name; ops only

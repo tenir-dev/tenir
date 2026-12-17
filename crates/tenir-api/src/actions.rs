@@ -395,21 +395,32 @@ pub fn retire(
     )
 }
 
-/// Whether the workload is an agent that a platform of the record places
-/// and that is no trial's draft, and is past its first trial: it serves its
-/// callers, and Tenir cannot yet take it off the platform when its files go.
-/// An agent still tried before it serves comes off at once, as a task does.
+/// Whether a platform of the record places an agent of this workload that
+/// serves its callers: an entry that is no trial's draft and is past its
+/// first trial. Tenir cannot yet take such an agent off the platform when
+/// its files go, whatever type its file has by then. An agent still tried
+/// before it serves, or one accepted and not placed, is not one: the first
+/// comes off at once, the second has nothing placed.
 pub fn serves_placed(record: &Snapshot, workload: &WorkloadRef) -> bool {
+    record.platforms.values().any(|platform| {
+        platform
+            .agents
+            .iter()
+            .any(|a| a.workload == *workload && a.trial.is_none() && !a.trying)
+    })
+}
+
+/// Whether the workload is an agent: its file says so, or a platform of the
+/// record places an entry of it.
+pub fn is_agent(record: &Snapshot, workload: &WorkloadRef) -> bool {
     record
         .workloads
         .get(workload)
         .is_some_and(|dir| dir.workload.is_agent())
-        && record.platforms.values().any(|platform| {
-            platform
-                .agents
-                .iter()
-                .any(|a| a.workload == *workload && a.trial.is_none() && !a.trying)
-        })
+        || record
+            .platforms
+            .values()
+            .any(|p| p.agents.iter().any(|a| a.workload == *workload))
 }
 
 /// The retirement of a workload, on `branch`, without asking the charter

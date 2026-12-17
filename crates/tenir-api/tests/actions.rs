@@ -364,3 +364,59 @@ fn a_placed_agents_retirement_does_not_promise_what_tenir_cannot_do() {
         "it still deletes"
     );
 }
+
+fn tree(name: &str) -> Snapshot {
+    let (record, errors) = Snapshot::from_files(tree_files(name));
+    assert!(errors.is_empty(), "{errors:#?}");
+    record
+}
+
+const TASKS_WORDS: &str =
+    "alice retires growth/release-helper: Tenir takes it off the platform once this merges.";
+
+/// An agent still tried before it serves comes off as a task does, so its
+/// retirement keeps the task's words.
+#[test]
+fn the_retirement_of_an_agent_still_tried_before_it_serves_keeps_the_tasks_words() {
+    let mut record = tree("agents-placed");
+    for platform in record.platforms.values_mut() {
+        for agent in &mut platform.agents {
+            agent.trying = true;
+        }
+    }
+    let helper = WorkloadRef::parse("growth/release-helper").unwrap();
+    assert!(!actions::serves_placed(&record, &helper));
+    let change = actions::retire(&record, &login("alice"), &helper).unwrap();
+    assert_eq!(change.body, TASKS_WORDS);
+}
+
+/// An agent accepted and not placed has nothing placed to keep.
+#[test]
+fn the_retirement_of_an_agent_accepted_and_not_placed_keeps_the_tasks_words() {
+    let record = tree("agents-accepted");
+    let helper = WorkloadRef::parse("growth/release-helper").unwrap();
+    assert!(!actions::serves_placed(&record, &helper));
+    let change = actions::retire(&record, &login("alice"), &helper).unwrap();
+    assert_eq!(change.body, TASKS_WORDS);
+}
+
+/// A file that became a task while its agent entry is still placed: the
+/// entry stays, so the retirement says so.
+#[test]
+fn the_retirement_of_a_file_that_became_a_task_says_what_its_placed_agent_does() {
+    let mut record = tree("agents-placed");
+    let helper = WorkloadRef::parse("growth/release-helper").unwrap();
+    record
+        .workloads
+        .get_mut(&helper)
+        .unwrap()
+        .workload
+        .workload_type = tenir_record::charter::WorkloadType::Task;
+    assert!(actions::serves_placed(&record, &helper));
+    let change = actions::retire(&record, &login("alice"), &helper).unwrap();
+    assert!(
+        change.body.contains("cannot yet take a placed agent"),
+        "{}",
+        change.body
+    );
+}
