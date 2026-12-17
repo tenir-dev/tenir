@@ -498,7 +498,10 @@ where
             println!("  merged #{change} at {revision} and published it");
             false
         }
-        Status::Applying { .. } | Status::Checking { .. } | Status::Materialising { .. } => true,
+        Status::Applying { .. }
+        | Status::Checking { .. }
+        | Status::Materialising { .. }
+        | Status::Proving { .. } => true,
         // A step that restarts the pool's workers waits until every team's
         // session driver leads: the keeper goes on by itself once they do.
         Status::AwaitingDrivers { step, why, .. } => {

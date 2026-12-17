@@ -767,15 +767,52 @@ pub fn workload_views(
                 WorkloadState::Draft,
                 "accepted without scenarios: it runs on best effort and expires unless its owner adds scenarios".to_owned(),
             ),
-            Completeness::Complete if dir.workload.is_agent() => (
-                // No check of a placed agent runs yet, so none has passed.
-                WorkloadState::Unmet,
-                if agent_on(w).is_some() {
-                    format!("accepted; {}; no check of it has passed yet", agent_words(w, dir))
-                } else {
-                    format!("accepted; {}", agent_words(w, dir))
-                },
-            ),
+            // An agent placed as accepted, its callers let in, is kept
+            // while the latest proof of the placement that serves passed.
+            Completeness::Complete if dir.workload.is_agent() => match agent_on(w) {
+                Some(placed)
+                    if !placed.trying
+                        && crate::materialise::agent_placed_as_accepted(placed, &dir.workload) =>
+                {
+                    let at = short(&placed.image);
+                    match crate::agent_proof::proof(record, cluster, placed) {
+                        Some(entry) if entry.outcome == Some(Outcome::Done) => (
+                            WorkloadState::Kept,
+                            format!(
+                                "accepted; {}; {} {at}: {}",
+                                agent_words(w, dir),
+                                crate::agent_proof::PASSED,
+                                crate::agent_proof::proof_words(entry)
+                            ),
+                        ),
+                        Some(entry) => (
+                            WorkloadState::Unmet,
+                            format!(
+                                "accepted; {}; {} {at}: {}",
+                                agent_words(w, dir),
+                                crate::agent_proof::FAILED,
+                                crate::agent_proof::proof_words(entry)
+                            ),
+                        ),
+                        None => (
+                            WorkloadState::Unmet,
+                            format!(
+                                "accepted; {}; {} {at}",
+                                agent_words(w, dir),
+                                crate::agent_proof::NOT_RUN_YET
+                            ),
+                        ),
+                    }
+                }
+                Some(_) => (
+                    WorkloadState::Unmet,
+                    format!("accepted; {}; no check of it has passed yet", agent_words(w, dir)),
+                ),
+                None => (
+                    WorkloadState::Unmet,
+                    format!("accepted; {}", agent_words(w, dir)),
+                ),
+            },
             Completeness::Complete => match on {
                 Some(p) if crate::materialise::placed_as_accepted(p, &dir.workload) => {
                     let stem = crate::checks::scenario::stem(p);

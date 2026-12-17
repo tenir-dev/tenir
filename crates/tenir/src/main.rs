@@ -218,6 +218,10 @@ enum Command {
     /// route; run by the keeper's Job in the team's runs namespace.
     #[command(hide = true)]
     AgentTrial(cmd::agent_trial::AgentTrial),
+    /// Prove a placed agent with its scenarios through the door's candidate
+    /// route; run by the keeper's Job in the team's runs namespace.
+    #[command(hide = true)]
+    AgentProof(cmd::agent_proof::AgentProof),
     /// Restart a Deployment for a reason; run by the Job that follows a
     /// change of the credential provider's policy.
     #[command(hide = true)]
@@ -293,6 +297,7 @@ fn main() -> ExitCode {
         Some(Command::SessionDriver(args)) => cmd::session_driver::run(&args),
         Some(Command::KeyRelay(args)) => cmd::key_relay::run(&args),
         Some(Command::AgentTrial(args)) => cmd::agent_trial::run(&args),
+        Some(Command::AgentProof(args)) => cmd::agent_proof::run(&args),
         Some(Command::RestartDeployment(args)) => cmd::restart::run(&args),
         Some(Command::EngineJob(args)) => cmd::engine_job::run(&args),
     };

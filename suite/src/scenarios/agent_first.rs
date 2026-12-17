@@ -70,10 +70,22 @@
 //!   refused throughout. alice's change to the notes image, merged, is
 //!   placed over it, tried, and let in by Tenir alone, and caller-a's call
 //!   is answered. notes-8080 stays placed and serving, beside notes;
-//! - last, growth's change of notes' `expireAfter` from the fixture's hour to
+//! - growth's change of notes' `expireAfter` from the fixture's hour to
 //!   2 minutes is placed again the same way, for agent-sessions, which runs
 //!   next on this platform. Until then no session of agent-first's can
-//!   expire, however long its steps take.
+//!   expire, however long its steps take;
+//! - last, alice gives notes a scenario, with the pass rule 3 of 3, in a
+//!   change of her own after everything else, so that no step before runs
+//!   a proof: Tenir proves notes with one Job as the team's scenario
+//!   account through its candidate route, each run a fresh session whose
+//!   first note the sample numbers 1, merges the proof alone, and says notes
+//!   kept; the proof's actors, read from Agent Substrate while it runs, are
+//!   new, each its own, and none a caller's. notes-8080, which runs the
+//!   notes image too, gets a scenario that asks a fresh session's first note
+//!   to be numbered 2, and is said unmet with the run that failed. notes'
+//!   scenario keeps a note, suspends the session through the door's
+//!   suspend call, and reads the note back, so its proof shows a suspend
+//!   and a measured resume.
 //!
 //! It also keeps what the findings register waits to see on a cluster: the
 //! template as Substrate holds it beside the one the driver sent, the
@@ -1596,6 +1608,28 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         "notes' short expiry",
         short_expiry(cluster, trace, &keeper).await,
     );
+    // alice gives notes a scenario: Tenir proves it, each run in a fresh
+    // session through the candidate route, and it is kept. Then she gives
+    // notes-8080, which runs the notes image too, one that a fresh session
+    // cannot pass: it is unmet.
+    judged(
+        "notes proven and kept",
+        proven(cluster, trace, &keeper, AGENT, NOTES_PROOF, true).await,
+    );
+    if elsewhere.is_some() {
+        judged(
+            "notes-8080 proven and unmet",
+            proven(
+                cluster,
+                trace,
+                &keeper,
+                "notes-8080",
+                NOTES_8080_PROOF,
+                false,
+            )
+            .await,
+        );
+    }
     ensure!(failed.is_empty(), "{}", failed.join("; "));
     // agent-version, later on this platform, goes on with this record and
     // the keeper's settings for trials.
@@ -3307,6 +3341,318 @@ where
     // The class `workload-same-version`, which the charter lets apply alone.
     crate::keeper::waited_for_ops(&|_| false)?;
     Ok((merged, idle))
+}
+
+/// The scenario alice gives notes, once everything else of agent-first is
+/// done: so that no step before it runs a proof, and agent-sessions, which
+/// runs next, finds notes kept. Its first request in a fresh session is the
+/// session's first note, which the sample numbers 1: a session reused from
+/// another run, or a caller's, would answer a higher number. Then the
+/// session is suspended through the door's suspend call, and the note is
+/// read back after its resume, from the kept directory.
+const NOTES_PROOF: &str = r#"kind: Scenario
+version: v1alpha1
+goal: Keep a note in a fresh session, and read it back after a suspend
+runs: 3
+steps:
+  - request: { method: POST, path: /notes, body: "a note of the proof" }
+    check: { answer: { status: 201, body: '"n":1[,}]' } }
+  - suspend: true
+  - request: { method: GET, path: /notes/1 }
+    check: { answer: { status: 200, body: "a note of the proof" } }
+"#;
+
+/// A scenario the notes image cannot pass in a fresh session: it asks the
+/// first note to be numbered 2.
+const NOTES_8080_PROOF: &str = r#"kind: Scenario
+version: v1alpha1
+goal: Find a note already there in a fresh session
+runs: 3
+request: { method: POST, path: /notes, body: "a note of the proof" }
+check: { answer: { status: 201, body: '"n":2[,}]' } }
+"#;
+
+/// alice's change gives `agent` the scenario `scenario`, with a pass rule of
+/// 3 of 3, which a workload with scenarios needs. Adding a scenario places
+/// nothing: the keeper proves the placement that serves, with one Job as
+/// the team's scenario account through the candidate route, and merges the
+/// proof's entry alone. While it runs, the actors of growth's atespace are
+/// read every second: the proof's candidate actors are new, each its own,
+/// and none is a caller's. Then the keeper's own words say `agent` kept, or
+/// unmet with the run that failed, and the entry says the same.
+async fn proven<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+    agent: &str,
+    scenario: &str,
+    kept: bool,
+) -> anyhow::Result<()>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    use tenir_githost::GitHost;
+    use tenir_keeper::state::WorkloadState;
+
+    let w = tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{agent}"))
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let path = format!("workloads/{TEAM}/{agent}/workload.yaml");
+    let head = common::head_record(keeper.host.repository())?;
+    let entry = head
+        .platforms
+        .get(&lab())
+        .and_then(|p| {
+            p.agents
+                .iter()
+                .find(|a| a.workload == w && a.trial.is_none())
+                .cloned()
+        })
+        .with_context(|| format!("{w} is not placed"))?;
+    ensure!(!entry.trying, "{w} is still tried before it serves");
+    let text = String::from_utf8(head.files.get(&path).cloned().context("the file")?)?;
+    ensure!(
+        !text.contains("\npass:"),
+        "{w}'s file has a pass rule already: {text}"
+    );
+    let api = Api::default();
+    let before = actors_now(cluster, &api).await?;
+    // The candidate sessions the team's session driver ended for the
+    // scenario account before the proof: the proof's are those after.
+    let ended_before = ended_candidates(&fault_worker::driver_log(cluster)?, agent);
+    let owners = keeper.host.open_change_as(
+        tenir_githost::NewChange {
+            branch: format!("growth/{agent}-scenario"),
+            title: format!("{agent}: a scenario"),
+            body: format!("Growth gives {agent} a scenario, which all three runs must pass."),
+            files: tenir_githost::Files::from([
+                (
+                    path.clone(),
+                    Some(format!("{}\npass: 3 of 3\n", text.trim_end()).into_bytes()),
+                ),
+                (
+                    format!("workloads/{TEAM}/{agent}/scenarios/keep-a-note/scenario.yaml"),
+                    Some(scenario.as_bytes().to_vec()),
+                ),
+            ]),
+        },
+        "alice",
+    )?;
+    let gate = keeper.host.change(&owners).await?.gate;
+    ensure!(
+        gate == tenir_githost::Gate::Passed,
+        "the gate on alice's scenario for {agent}: {gate:?}"
+    );
+    keeper.host.merge(&owners).await?;
+    crate::record::publish(keeper.host.repository(), cluster)?;
+    let merged = Instant::now();
+    trace.say(format!(
+        "alice's change gives {w} a scenario and the pass rule 3 of 3; it passed the gate and merged"
+    ));
+    // The actors while the proof runs, every second, by a reader of its own.
+    let control = api.control(cluster).await?;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = tokio::spawn({
+        let stop = stop.clone();
+        async move {
+            let mut seen = std::collections::BTreeSet::new();
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Ok(listed) = control.list_actors(TEAM).await {
+                    seen.extend(
+                        listed
+                            .iter()
+                            .filter_map(|a| a.metadata.as_ref().map(|m| m.name.clone())),
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            seen
+        }
+    });
+    let driven = drive_watched(
+        keeper,
+        cluster,
+        "avery",
+        Duration::from_secs(900),
+        Some(ONE_STATUS),
+    )
+    .await;
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let seen = watcher.await.unwrap_or_default();
+    let opened = driven?;
+    let idle = merged.elapsed().as_secs();
+    for title in &opened {
+        trace.say(format!("the keeper opened: {title}"));
+    }
+    let verb = if kept { "passes" } else { "fails" };
+    let want = format!("{w} {verb} its scenarios on lab");
+    ensure!(
+        opened == [want.clone()],
+        "the keeper opened {opened:?}, not the proof's change {want:?} alone"
+    );
+    // Agent Substrate's list, sampled each second, is a second witness: a
+    // run's session may live less than a second.
+    let candidate = format!("{agent}--p");
+    let fresh: Vec<&String> = seen
+        .iter()
+        .filter(|n| n.starts_with(&candidate) && !before.contains(*n))
+        .collect();
+    trace.write(
+        &format!("substrate/actors-during-the-proof-of-{agent}.txt"),
+        &format!("before: {before:#?}\nseen while the proof ran: {seen:#?}\n"),
+    );
+    ensure!(
+        fresh.iter().all(|n| !before.contains(*n)),
+        "a proof's actor was there before it: {fresh:?}"
+    );
+    // The verdict, in the keeper's own words and in its entry.
+    let head = common::head_record(keeper.host.repository())?;
+    let placed = head
+        .platforms
+        .get(&lab())
+        .and_then(|p| {
+            p.agents
+                .iter()
+                .find(|a| a.workload == w && a.trial.is_none())
+                .cloned()
+        })
+        .context("not placed")?;
+    let proof = tenir_keeper::agent_proof::proof(&head, &lab(), &placed)
+        .with_context(|| format!("no proof of {w} on main"))?;
+    trace.write(
+        &format!("keeper/proof-of-{agent}.json"),
+        &serde_json::to_string_pretty(proof).unwrap_or_default(),
+    );
+    let view = keeper
+        .last_views()
+        .and_then(|v| {
+            v.workloads
+                .into_iter()
+                .find(|v| v.workload == w.to_string())
+        })
+        .with_context(|| format!("the keeper's views say nothing of {w}"))?;
+    let words = if kept {
+        tenir_keeper::agent_proof::PASSED
+    } else {
+        tenir_keeper::agent_proof::FAILED
+    };
+    let state = if kept {
+        WorkloadState::Kept
+    } else {
+        WorkloadState::Unmet
+    };
+    ensure!(
+        view.state == state && view.because.contains(words),
+        "the keeper says {w} is {:?}: {}",
+        view.state,
+        view.because
+    );
+    let done = proof.outcome == Some(tenir_record::changelog::Outcome::Done);
+    ensure!(done == kept, "{w}'s proof entry: {:?}", proof.outcome);
+    if kept {
+        ensure!(
+            view.because
+                .contains("keep-a-note: 3 of 3 runs passed, 3 needed"),
+            "{}",
+            view.because
+        );
+        // Each run suspended its session through the door's suspend call
+        // and read its note back; the resume check measured a resume.
+        let resume = proof
+            .steps
+            .iter()
+            .find(|s| s.id.as_str() == tenir_keeper::agent_proof::RESUME_STEP)
+            .with_context(|| format!("{w}'s proof measured no resume: {}", view.because))?;
+        ensure!(
+            resume.result == Some(tenir_record::changelog::StepResult::Passed),
+            "{w}'s resume check: {}",
+            resume.summary
+        );
+        trace.say(format!("{w}'s proof measured a resume: {}", resume.summary));
+    } else {
+        ensure!(
+            view.because
+                .contains("answered 201, and its body does not match"),
+            "{}",
+            view.because
+        );
+    }
+    // Each run that ran had a fresh candidate session of its own, which the
+    // Job ended: the runs the proof's entry records, against the candidate
+    // sessions the team's session driver ended for the scenario account
+    // while it ran, read from the driver's own log, which misses none. None
+    // of them is a caller's: a caller's actor is no candidate, and was there
+    // before.
+    let ran: usize = proof
+        .steps
+        .iter()
+        .filter(|s| s.id.as_str() != tenir_keeper::agent_proof::RESUME_STEP)
+        .map(|s| {
+            s.checks
+                .iter()
+                .filter(|c| c.name.starts_with("run "))
+                .count()
+        })
+        .sum();
+    let log = fault_worker::driver_log(cluster)?;
+    trace.write(&format!("driver/log-after-the-proof-of-{agent}.txt"), &log);
+    let ended: Vec<String> = ended_candidates(&log, agent)
+        .into_iter()
+        .filter(|a| !ended_before.contains(a))
+        .collect();
+    ensure!(
+        ran >= 1 && ended.len() >= ran,
+        "{w}'s proof records {ran} runs, and the session driver ended {} candidate sessions of it for the scenario account while it ran: {ended:?}",
+        ended.len()
+    );
+    ensure!(
+        ended
+            .iter()
+            .all(|a| a.starts_with(&candidate) && !before.contains(a)),
+        "a session the proof ended was not a fresh candidate session: {ended:?}, before {before:?}"
+    );
+    let stopped = proof
+        .steps
+        .iter()
+        .find(|s| s.summary.contains("stopped after"))
+        .map(|s| format!("; {}", s.summary))
+        .unwrap_or_default();
+    trace.say(format!(
+        "{w} is {:?} in the keeper's own words, {idle} s after alice's change merged (the runner's clock): {}. Its proof made {ran} runs{stopped}; the session driver ended {} fresh candidate sessions of it for the scenario account, each its own and none a caller's: {ended:?}; Agent Substrate's list, sampled each second, showed {} of them: {fresh:?}",
+        view.state,
+        view.because,
+        ended.len(),
+        fresh.len()
+    ));
+    Ok(())
+}
+
+/// The candidate sessions of `agent` that the session driver's log says it
+/// ended for their caller, each once: what a proof's Job ends with `DELETE`.
+fn ended_candidates(log: &str, agent: &str) -> Vec<String> {
+    let said = format!("ended session {agent}--p");
+    let mut ended: Vec<String> = log
+        .lines()
+        .filter(|line| line.contains("(Caller)"))
+        .filter_map(|line| {
+            let at = line.find(&said)? + "ended session ".len();
+            line[at..].split_whitespace().next().map(str::to_owned)
+        })
+        .collect();
+    ended.sort();
+    ended.dedup();
+    ended
+}
+
+/// The names of growth's actors now.
+async fn actors_now(cluster: &Cluster, api: &Api) -> anyhow::Result<Vec<String>> {
+    let control = api.control(cluster).await?;
+    Ok(control
+        .list_actors(TEAM)
+        .await?
+        .iter()
+        .filter_map(|a| a.metadata.as_ref().map(|m| m.name.clone()))
+        .collect())
 }
 
 /// The expiry agent-sessions runs with, which it needs short: it shows a

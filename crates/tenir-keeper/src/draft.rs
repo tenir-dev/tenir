@@ -1029,7 +1029,7 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
         {
             let _ = writeln!(
                 out,
-                "                 resumeWithin {resume} from that start; nothing acts on resumeWithin yet: Tenir does not time a resume against it"
+                "                 resumeWithin {resume} from that start; once it is placed, its proof times a resume against it"
             );
         }
     }

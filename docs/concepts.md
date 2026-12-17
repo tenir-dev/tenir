@@ -8,7 +8,7 @@ Tenir keeps an AI platform working on a Kubernetes cluster, for a team's agents.
 
 Tenir changes nothing behind anyone's back. Every change it makes is a pull request to a Git repository, and a check judges each pull request against rules that the cluster's operators wrote.
 
-Today Tenir runs one kind of workload: a **task**, an agent that works toward a goal in a sandbox and then finishes. Tenir does not yet run agents that serve requests, or models.
+Tenir runs two kinds of workload: a **task**, an agent that works toward a goal in a sandbox and then finishes, and an **agent** (`type: agent`), an image that serves HTTP, with one Agent Substrate actor for each caller's session, reached through the door. Tenir does not yet run models.
 
 ## Crews and teams
 
@@ -196,6 +196,20 @@ A scenario has a goal, optional settings (environment variables for the run), an
 
 Each scenario runs as many times as its `runs` says, or as the workload's pass rule says. The workload's `pass` rule then says how many of those runs must pass.
 
+An agent's scenario makes requests instead, and checks each answer: its HTTP status, and a regular expression its body must match. One request takes `request` and `check`; several take `steps`, and a `suspend` step between two requests suspends the session, so that the next request resumes it:
+
+```yaml
+kind: Scenario
+version: v1alpha1
+goal: Keep a note, and read it back after a suspend
+steps:
+  - request: { method: POST, path: /notes, body: '{"text":"hi"}' }
+    check: { answer: { status: 201 } }
+  - suspend: true
+  - request: { method: GET, path: /notes }
+    check: { answer: { status: 200, body: "hi" } }
+```
+
 ## From an image to a kept workload
 
 ### Declaration
@@ -278,6 +292,14 @@ A **proof** is the scenarios run against a placed workload. Each scenario runs t
 
 A proof belongs to one wrapped image. Tenir proves a workload when it is placed with a new image, including when an AX upgrade wraps every image again. It does not yet run proofs on a schedule, and editing a scenario does not start a new proof.
 
+An agent is proven once its callers are let in, and again each time Tenir places it, with a new image or the same one. Editing a placed agent's scenario starts no new proof, as for a task: the last verdict stands until the next placement. Each run of each scenario is a fresh session of the version that serves, opened through the door's candidate route by one Job in the team's runs namespace, as the team's scenario account, `tenir-scenario`, and ended once the run is over. The Job opens one session at a time: one for each run and one for the resume check. Those sessions take room from the agent's `atOnce` as any running session does, so while one runs the session driver may suspend the quietest running session, a caller's among them, to make room, or refuse a caller's new session for room when none can be suspended. One proof's Job runs at a time for the whole platform.
+
+A check reads the agent's own answer alone. A session that crashes fails its run. Anything else that stops a run, such as the door or the session driver answering in the agent's stead, tells nothing: the run neither passes nor fails. A request other than `GET` is never sent twice once it may have reached the agent. Beside the scenarios, the proof times one resume: a fresh session is opened, suspended and called again on its ready path. A resume longer than `resumeWithin`, or a ready path that answers other than 200 after it, fails the proof; a resume that waited on anything but the session's own resume, such as a full worker pool, is not measured. A proof opens one session for each run and one for the resume check, and an agent that calls a model spends its tokens in each run's session. Once a scenario's required share can no longer pass, its other runs are not run: they would only open sessions and spend the agent's model, and the proof's entry says after how many runs it stopped.
+
+Each run first opens its fresh session with the agent's ready path, as the trial asks it, so that its first step never meets a session still starting; a session that does not come up then is run once more in a new one, while one that does not come back after a `suspend` step fails the run. A proof's Job has two hours. Tenir counts each run at its worst: 90 seconds for its opening; for a request after a suspend, 10 seconds to reach the session, then 45 seconds and `answerWithin`; for any other request, 10 seconds and `answerWithin`; 60 seconds for each suspend; 30 for each end of a session. A proof whose runs cannot fit is refused, in the agent's status and once to its team, with what would fit: fewer runs, or an `answerWithin` of its own. The Job starts a run only when its worst still fits.
+
+The verdict is the same entry as a task's, `prove-<team>-<agent>-<digest>`, which Tenir merges alone. A proof whose runs that told nothing leave a scenario able to go either way writes no entry: the agent's status says why, and Tenir runs the proof again after a pause that doubles from 2 minutes up to 2 hours, telling the team once when the pause reaches 2 hours. A proof that waits to run again holds no other agent's proof back. A failed proof is said to the team, and opens no decision. A `suspend` step passes when the door's suspend call answers that the session's save is in storage; any other answer, such as a session suspended already, tells nothing. A resume check that measured nothing does not make an agent unmet.
+
 ### A new version
 
 To change a kept workload, change its file in a pull request: name a new image by digest, or a new schedule, finish time, allocation or reach. There is no `tenir` command for it yet: [your first workload](guides/first-workload.md#5-a-new-version) shows the pull request.
@@ -296,8 +318,8 @@ Every workload is in one of five states, which `tenir status` shows with the rea
 | --- | --- |
 | **proposed** | Its file still misses something it needs to be accepted (an image digest, an allocation, a finish time, or a pass rule when it has scenarios), or it is not merged yet and an open pull request brings it, such as a declaration that Tenir is drafting. Nobody has accepted it. |
 | **draft** | Accepted with everything but scenarios. It runs on best effort and expires. |
-| **kept** | Accepted with scenarios, placed as accepted, its last proof passed, no decision about it is open, and its last run broke no promise. |
-| **unmet** | Accepted with scenarios, and not kept: Tenir is still placing it, its scenarios have not run or have failed, a decision about it is open, or its last run broke a promise. |
+| **kept** | Accepted with scenarios, placed as accepted, its last proof passed, no decision about it is open, and its last run broke no promise. For an agent: its callers let in, and the latest proof of the version that serves passed. |
+| **unmet** | Accepted with scenarios, and not kept: Tenir is still placing it, its scenarios have not run or have failed, a decision about it is open, or its last run broke a promise. For an agent: it is still tried before it serves, or the latest proof of the version that serves failed or has not run yet. |
 | **retired** | Its file is gone from the record. Tenir takes it off the platform. |
 
 Today a kept workload shows as unmet from the moment a new version merges until Tenir switches to it, although the version that was kept goes on running.
