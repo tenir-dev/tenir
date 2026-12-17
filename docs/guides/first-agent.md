@@ -4,7 +4,7 @@ This guide takes a team from an image that serves HTTP to an agent that answers 
 
 An agent is a second kind of workload, beside the task of [your first workload](first-workload.md). A task starts, works and exits. An agent stays: it serves requests, and Tenir keeps one copy of it for each session.
 
-The sample here is Tenir's own, [`fixtures/agents/notes`](../../fixtures/agents/notes/): a small server that keeps notes in `/data`. The examples use team `growth`, the cluster `lab`, the registry `registry.example.com/acme` and the callers' namespace `agent-callers`; replace them with yours. The suite's scenario `agent-first` walks these steps on a real Agent Substrate, and the outputs below come from its runs.
+The sample here is Tenir's own, [`fixtures/agents/notes`](../../fixtures/agents/notes/): a small server that keeps notes in `/data`. The examples use team `growth`, the cluster `lab`, the registry `registry.example.com/acme` and the callers' namespace `agent-callers`; replace them with yours. The suite's scenario `agent-first` walks these steps on a real Agent Substrate, `agent-sessions` a session's life, and `agent-version` a new version, and the outputs below come from its runs.
 
 ## What you need
 
@@ -17,7 +17,11 @@ The sample here is Tenir's own, [`fixtures/agents/notes`](../../fixtures/agents/
 | A tool that builds a Dockerfile | Builds the image. |
 | A pod in the cluster that will call the agent | Section 5 makes one. |
 
-Tenir copies the image into the charter's registry by its digest. With agents, the door's key relay and each team's session driver run Tenir's own image in `tenir-door` and in `tenir-runs-growth`, and the charter's `registry.pullSecret` must exist in both namespaces: you make it there, and Tenir copies none. [The record reference](../reference/record.md#registry) says more.
+Tenir copies the image into the charter's registry by its digest.
+
+**What you see on your platform.** The cards and pull requests below are from a cluster with no platform for agents yet. A cluster that the quickstart built has Agent Substrate and the worker pool, and no door, so the first card of its first agent reads `Trial run: not tried: the platform for agents is not built as it stands: ` followed by what it waits for, such as the door, and that `growth` has no agent placed yet, so its session driver and its trial account are not on the cluster. The keeper opens no pull request titled `Build the platform on lab: 7 steps of 4 components`, which is the one for an empty cluster. Once an agent is accepted, the plan adds what agents need and your platform lacks, and `tenir status` says what waits.
+
+With agents, the door's key relay and each team's session driver run Tenir's own image in `tenir-door` and in `tenir-runs-growth`, and the charter's `registry.pullSecret` must exist in both namespaces: you make it there, and Tenir copies none. [The record reference](../reference/record.md#registry) says more.
 
 ## 1. An image that serves
 
@@ -47,7 +51,7 @@ podman push registry.example.com/acme/notes:1.0
 
 ## 2. Ops: let the team run agents
 
-The charter that `tenir init` writes lets tasks run and nothing else. Ops add three things in a pull request to `charter/<cluster>.yaml`, which the gate judges like any change to the charter:
+The charter that `tenir init` writes lets tasks run and nothing else. Ops add two things in a pull request to `charter/<cluster>.yaml`, which the gate judges like any change to the charter: the `mayRun` entry for agents, and the `callers` the team may name. The `registry` block is already in a charter that the quickstart set up, with the Secrets it made; it is shown here so that the table below can say what it does, and only `pullSecret` may be new, where the charter names none:
 
 ```yaml
 mayRun:
@@ -66,9 +70,9 @@ registry:
 | --- | --- |
 | `mayRun` | The kinds of workload that may run. Without `type: agent`, the keeper does not place an agent and says why: "the charter does not allow agents (mayRun has no type agent)". |
 | `callers` | Who the team may name as a caller of its agents, besides its own tasks and agents, which need no entry: pods in these `namespaces`, or Tenir tasks and agents of these `teams`. A caller the charter does not give the team is a change of the class `reach`, which goes to ops. |
-| `registry` | Where Tenir copies the agent's image. The gate refuses an agent's file that names an image outside it. |
+| `registry` | Already in your charter. Where Tenir copies the agent's image: the gate refuses an agent's file that names an image outside it. `pullSecret` is the Secret that the door's key relay and the session driver pull Tenir's image with, which you make in `tenir-door` and in `tenir-runs-<team>`. |
 
-The team's `allocations` entry limits what its agents may use: the CPU and memory of one session, `atOnce` for how many sessions run at once, and `sessions` for how many exist. The charter's `draft` allocation sizes the trial that comes before a card. [The record reference](../reference/record.md) has every field.
+The team's `allocations` entry is a share of the cluster, which the gate reads as totals. The team's `cpu` and `memory` must hold every workload of the team beside the others: an agent's own `allocation` (the CPU and memory of one session) times its `atOnce` (how many of its sessions run at once) must fit, with the team's other workloads, inside them. The team's `atOnce` counts task runs only: an agent's sessions are not runs. The team's `sessions` caps the sessions that all its agents may have together, running or suspended, by their `serve.sessions.max`. A change that does not fit goes to ops as an allocation change. The charter's `draft` allocation sizes the trial that comes before a card. [The record reference](../reference/record.md) has every field.
 
 ## 3. Declare it, and read the card
 
@@ -77,7 +81,7 @@ tenir declare registry.example.com/acme/notes:1.0 --team growth --agent \
   --caller pod:agent-callers/caller-a --caller pod:agent-callers/caller-b
 ```
 
-It opens a pull request in your name, from the branch `declare/growth/notes`. The workload is named after the image's last name; `--name` gives it another, at most 40 characters for an agent, and not one that ends in `-tmpl`. `--caller` names who may call the agent: `pod:<namespace>/<account>` for a pod's service account, or `<team>/<name>` for a Tenir task or agent, which [cannot call an agent yet](#5-call-it) . Repeat it for each. Tenir does not guess callers. `--dry-run` prints the file and opens nothing:
+It opens a pull request in your name, from the branch `declare/growth/notes`. The workload is named after the image's last name; `--name` gives it another, at most 40 characters for an agent, and not one that ends in `-tmpl`. `--caller` names who may call the agent: `pod:<namespace>/<account>` for a pod's service account, or `<team>/<name>` for a Tenir task or agent; [who can call an agent today](#5-call-it) says which of them is shown to work. Repeat it for each. Tenir does not guess callers. `--dry-run` prints the file and opens nothing:
 
 ```console
 $ tenir declare registry.example.com/acme/notes:1.0 --team growth --agent --caller pod:agent-callers/caller-a --dry-run
@@ -200,7 +204,7 @@ steps:
 
 A scenario ends with a request: a suspend at the end proves nothing, and the record refuses it. A scenario that judges a run, as a task's does, does not suit an agent. `runs` says how many times the scenario runs, and the workload's `pass` rule, such as `pass: 3 of 3`, says how many of those runs must pass. Without a rule, every run must pass. A scenario without `runs` runs as many times as the rule says, or once where there is no rule.
 
-**When it runs.** Once the agent's callers are let in, and again each time Tenir places the agent, with a new image or the same one. Editing a scenario of a placed agent starts no new proof: the last verdict stands until the next placement. Nothing runs a proof on a cadence of the owner's.
+**When it runs.** Once the agent's callers are let in, and again each time Tenir places the agent, with a new image or the same one. Editing a scenario of a placed agent that has been proven starts no new proof: the last verdict stands until the next placement. An agent that has no proof of its placement yet is proven once it has a scenario, so adding the first scenario to a placed agent that has none starts its proof, with no new placement. Nothing runs a proof on a cadence of the owner's.
 
 **How it runs.** One Job in `tenir-runs-growth`, as the team's scenario account `tenir-scenario`, runs every scenario as many times as it says. Each run is a fresh session of the version that serves, reached through the door's candidate route, so a run never meets a caller's session. A run opens its session with the agent's ready path, sends its steps in order to that one session, and ends it. After the scenarios, the Job times one resume (below).
 
@@ -214,7 +218,7 @@ A scenario ends with a request: a suspend at the end proves nothing, and the rec
 
 **The resume check.** If the agent has a ready path, the Job opens one more fresh session, suspends it, calls the ready path again and times the answer against `serve.resumeWithin`, or against 8 seconds where the file names none. The time counts only when nothing but the session's own resume came before the agent's answer; where something else did, such as a full worker pool, it is not measured and fails nobody. A resume longer than `resumeWithin`, or a ready path that answers anything but 200 after it, fails the proof.
 
-**Kept and unmet.** The proof's verdict is the changelog entry `prove-<team>-<agent>-<digest12>` in the record, which Tenir opens as a pull request and merges alone. The agent is **kept** while the latest proof of the placement that serves passed, and **unmet** when it failed or has not run yet. `tenir status growth/notes` shows it, in the state and the reason after it:
+**Kept and unmet.** The proof's verdict is the changelog entry `prove-<team>-<agent>-<digest12>` in the record (`prove-<team>-<agent>-<version>-<digest12>` for a version that was placed beside another, with the version's name without its dashes), which Tenir opens as a pull request and merges alone. The agent is **kept** while the latest proof of the placement that serves passed, and **unmet** when it failed or has not run yet. `tenir status growth/notes` shows it, in the state and the reason after it:
 
 - `its scenarios passed at <digest12>`, with what the proof saw: kept.
 - `its scenarios failed at <digest12>`, with the first failure: unmet. It is said to the team, and opens no decision: no answer of ops' mends an image.
@@ -348,7 +352,7 @@ When a worker is going, its pod being deleted, the sessions on it are suspended 
 
 ## 8. Change who calls it, what it reaches, and how many run
 
-A change to a placed agent's `callers`, `resumeWithin`, `answerWithin`, `suspendAfter`, `sessions`, `keep.saveEvery`, its hosts, repositories and agents, or its `allocation.atOnce` is no new version. Edit `workloads/growth/notes/workload.yaml` in a pull request, as in [section 5 of your first workload](first-workload.md#5-a-new-version) for a task, and merge it once `tenir/verify` has passed. A change that asks more than the team has goes to ops too. Tenir then places the agent again, in a pull request of its own, and the change holds once the door serves the new placement and the team's session driver has read it: in the scenario, 65 seconds after the merge.
+A change to a placed agent's `callers`, `resumeWithin`, `answerWithin`, `suspendAfter`, `sessions`, `keep.saveEvery`, its hosts, repositories and agents, or its `allocation.atOnce` is no new version. Edit `workloads/growth/notes/workload.yaml` in a pull request, as in [section 5 of your first workload](first-workload.md#5-a-new-version) for a task, and merge it once `tenir/verify` has passed. A change that asks more than the team has goes to ops too. Tenir then places the agent again, in a pull request of its own, and the change holds once the door serves the new placement and the team's session driver has read it: in the scenario, 65 seconds after the merge in the run its log shows, and the scenario judges within 120 seconds.
 
 In the scenario, alice's change dropped `pod:agent-callers/caller-b` and listed `pod:agent-callers/stranger`. Then:
 
@@ -363,6 +367,8 @@ A caller that is dropped keeps its sessions until they expire. Lowering `atOnce`
 ### A new version of the agent
 
 A change to a placed agent's `image`, its CPU or memory, its `serve.ready`, its `keep.files` or its `reach.model` is a **new version**: it changes the actor template that sessions are made from, and a session stays on the template it started on. Resizing inside the allocation is a new version too. A change of `serve.per` or `serve.tenantsFrom` is not one: every version of an agent shares them, and a change of either waits whole.
+
+In the suite, `agent-version` shows this flow on a real Agent Substrate with two resizes, one of them marked `moveEveryone`. A new image, a refusal and going back are shown by the keeper's own tests, not on a cluster.
 
 **What you do.** Build and push the new image, and edit `workloads/growth/notes/workload.yaml` in a pull request, as [a new version of a task](first-workload.md#5-a-new-version) does: name the new image by its digest, or change the limits. Merge it once `tenir/verify` has passed. Tenir drafts nothing for a file that is already complete. There is no `tenir` command for it. [Concepts](../concepts.md#a-new-version) says why Tenir works as it does here.
 
@@ -435,7 +441,7 @@ agents:
 
 A session whose sandbox or worker is gone without warning is read crashed by Agent Substrate. Tenir **reverts** it to its last durable save: the first request after the crash reads Agent Substrate's own `503`, the session driver reads the session and restores it, and the next request gets it as of its last save, with `Tenir-Session-Restored`. What the session wrote after that save is gone. With no request, the driver finds the crash within half a minute. A session whose process exits while its sandbox runs is reverted too, once two requests in a row get the router's own `503` with its words `upstream connect error or disconnect/reset before headers. reset reason: connection termination`.
 
-A session that crashed before its first save, and one that crashed again after three restores in ten minutes, is not restored: it reads the `503` in the table above until its caller ends it. The notes sample's scenario `agent-fault-worker` shows each case.
+A session that crashed before its first save, and one that crashed again after three restores in ten minutes, is not restored: it reads the `503` in the table above until its caller ends it. No scenario of the suite judges those two refusals. The notes sample's scenario `agent-fault-worker` shows the crash that is restored, and the dead process that is put back to its last save.
 
 ## 10. When something is wrong
 
@@ -445,7 +451,7 @@ A session that crashed before its first save, and one that crashed again after t
 | `tenir status` | The platform: its components and their checks, including `door` and `agent-substrate`. |
 | The pull requests of `tenir/…` branches on the record | What Tenir changed, and why it waits. |
 | `kubectl -n tenir-runs-growth get events` | The session driver's Events, on the agent's ConfigMap `notes`: `Saved`, `Crashed`, `Reverted`, `SessionRefused` (the agent is at `sessions.max`), `SessionRemoved`, `VersionUnusable`, `FileNotTaken` and others. |
-| `kubectl -n tenir-runs-growth logs deploy/session-driver` | The cause behind a fixed sentence, under the request id the caller read. |
+| `kubectl -n tenir-runs-growth logs <pod>` | The cause behind a fixed sentence, under the request id the caller read, in the log of the driver's leader. The Deployment `session-driver` has two pods and one leads: read the Lease's holder, `kubectl -n tenir-runs-growth get lease tenir-session-driver -o jsonpath='{.spec.holderIdentity}'`, and read that pod's log. |
 | The Lease `tenir-session-driver` in `tenir-runs-growth` | Which replica of the driver leads. |
 
 A caller's `tenir-door-refusal` header says which refusals the door made itself, `no-driver` and `team-full`, apart from the driver's, the router's and the agent's.
@@ -457,7 +463,7 @@ A caller's `tenir-door-refusal` header says which refusals the door made itself,
 - **A canary agent.**
 - **Checks from live traffic**, such as slow answers or refused sessions, that would turn a kept agent unmet.
 - **A new version proven before its switch.** It is tried before it serves new sessions and proven after.
-- **A proof on an owner's cadence.** A proof runs when a placement changes, and editing a scenario starts none.
+- **A proof on an owner's cadence.** A proof runs when a placement changes, or when a placed agent that has none gets its first scenario, and editing a scenario of one that has been proven starts none.
 - **A task's or an agent's call to an agent, shown end to end.** See [who can call an agent today](#5-call-it).
 - **Callers outside the cluster.**
 - **Ports other than 80**, and WebSockets and other long-lived connections.
