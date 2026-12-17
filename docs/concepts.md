@@ -116,7 +116,7 @@ notify:
 | `bot` | The GitHub login that Tenir's pull requests come from, such as `tenir[bot]`. |
 | `people.ops` | The ops crew, by GitHub login. At least one person. |
 | `people.teams` | Each team of the AI crew, with its members' logins. |
-| `mayRun` | The kinds of workload that may run, and in which sandbox. Today the only value is a task in gVisor. |
+| `mayRun` | The kinds of workload that may run, and in which sandbox. Each is `{ type, sandbox }`: `type` is `task` or `agent`, and the only sandbox is `gvisor`. |
 | `allocations` | Each team's **allocation**, its share of the cluster: CPU, memory, and how many runs may exist at once (`atOnce`). The `draft` entry sizes trial runs and says how long a draft workload lives (`expiresAfter`). |
 | `reach` | What each team's workloads may reach: credentials by name, and host names. |
 | `credentials` | What each credential is: the host whose requests get it, and the header it goes in (`Authorization: Bearer …` unless it says otherwise). The value itself is a Kubernetes Secret that ops create in the team's runs namespace. The record never holds it. |
@@ -149,7 +149,7 @@ One more class has no row: `workload-new-version`, which covers declaring a work
 
 ## Workloads
 
-A **workload** is something a team runs on the cluster, together with what Tenir must keep true about it. Today it is always a task. It lives at `workloads/<team>/<name>/workload.yaml`, and it names no component: what the platform is made of is Tenir's choice, inside the charter.
+A **workload** is something a team runs on the cluster, together with what Tenir must keep true about it. It is a task or an agent, which [its own section](#agents) describes. It lives at `workloads/<team>/<name>/workload.yaml`, and it names no component: what the platform is made of is Tenir's choice, inside the charter.
 
 ```yaml
 kind: Workload
@@ -209,6 +209,18 @@ steps:
   - request: { method: GET, path: /notes }
     check: { answer: { status: 200, body: "hi" } }
 ```
+
+## Agents
+
+An **agent** is a workload of `type: agent`: an image that serves HTTP on port 80, and answers 200 on a ready path when it can take requests. Where a task's file has `run`, an agent's has `serve` and `keep`. Tenir keeps one Agent Substrate actor of it for each session, and callers in the cluster reach it through the door. [Your first agent](guides/first-agent.md) walks one from an image to its callers.
+
+- **A session** is one caller's use of an agent, named in the header `Tenir-Session`. It is one actor, with files of its own, and it belongs to its caller: two callers that send the same name get two actors. An agent with `serve.per: tenant` keeps one actor for each **tenant** instead, named in `Tenir-Tenant`; a caller names a tenant only if the agent lists it in `serve.tenantsFrom`, and a caller that names none is its own tenant.
+- **A caller** is who the agent's `serve.callers` lists: a pod's service account, `pod:<namespace>/<account>`, or a Tenir task or agent, `<team>/<name>`. The charter's `callers` names the namespaces and teams a team may list, besides its own tasks and agents. The caller the suite shows is a pod with its projected token; an agent that names another in `reach.agents` is built and not yet shown on a cluster, and a task's run cannot call an agent yet.
+- **The door** is the one address callers use, `https://agents.tenir-door.svc/<team>/<agent>/`: Agent Substrate's Envoy, in the namespace `tenir-door`, which Tenir configures. It checks a caller's token, asks the team's session driver, and passes an allowed request to Agent Substrate's router.
+- **The session driver** is one for each team that has an agent, in the team's runs namespace. It answers the door about each request: whether the caller may call, which session's actor serves it, and whether there is room. It creates the agent's sessions in Agent Substrate, suspends one idle for `suspendAfter`, deletes one idle for `serve.sessions.expireAfter`, ends one at its caller's request, and reverts one that crashed to its last save.
+- **`atOnce` and `sessions.max`.** The allocation's `atOnce` is how many sessions of the agent run at once: when a request would resume another, the driver suspends the quietest running session to make room, and refuses the request only when none can be suspended. `serve.sessions.max` is how many sessions may exist, running or suspended, 100 unless the file says; a session past it is refused with 429.
+- **What is kept across a suspend.** The files in the directories of `keep.files`, and nothing else: memory is not. A session's files are saved when it is suspended, and at least every `keep.saveEvery`; one that crashes goes back to its last save.
+- **Tried before it serves.** An accepted agent is placed with its callers held out, and let in only once its trial has passed; see [Trial](#trial). Its proof, once it serves, is [below](#proof).
 
 ## From an image to a kept workload
 
@@ -274,7 +286,9 @@ A workload accepted with scenarios can be kept. One accepted without scenarios r
 
 ### Placement
 
-Accepting a workload does not yet put it on the cluster. **Placing** it does: Tenir opens a change of its own that adds the workload to `platform/<cluster>/platform.yaml`, exactly as it was accepted, with its wrapped image and its command. The workload's objects render from that entry: its namespace, quota and accounts under `system/`, its task template and CronJob under `apps/`, and its AX gateway under `ax/`, with a workspace when it names repositories.
+Accepting a workload does not yet put it on the cluster. **Placing** it does: Tenir opens a change of its own that adds the workload to `platform/<cluster>/platform.yaml`, exactly as it was accepted, with its wrapped image and its command. For an agent, the entry sits under `agents` in the same file, with its staged image, and carries the mark `trying` until its trial passes. A task's objects render from that entry: its namespace, quota and accounts under `system/`, its task template and CronJob under `apps/`, and its AX gateway under `ax/`, with a workspace when it names repositories.
+
+An agent's file, in a ConfigMap in the team's runs namespace under `apps/`, the door's route to it and the team's session driver under `system/` render from its entry and the charter, never from the workload's file as it stands.
 
 The gate checks that what is placed is what was accepted: the same image, schedule, finish time, allocation and reach. A later edit of the workload file waits until Tenir places it again, so the last accepted version keeps running meanwhile.
 
@@ -320,7 +334,7 @@ Every workload is in one of five states, which `tenir status` shows with the rea
 | **draft** | Accepted with everything but scenarios. It runs on best effort and expires. |
 | **kept** | Accepted with scenarios, placed as accepted, its last proof passed, no decision about it is open, and its last run broke no promise. For an agent: its callers let in, and the latest proof of the version that serves passed. |
 | **unmet** | Accepted with scenarios, and not kept: Tenir is still placing it, its scenarios have not run or have failed, a decision about it is open, or its last run broke a promise. For an agent: it is still tried before it serves, or the latest proof of the version that serves failed or has not run yet. |
-| **retired** | Its file is gone from the record. Tenir takes it off the platform. |
+| **retired** | Its file is gone from the record. Tenir takes a task off the platform. It does not take a placed agent off: its status says that its removal waits for retiring to be built, and the agent stays placed as it was accepted. |
 
 Today a kept workload shows as unmet from the moment a new version merges until Tenir switches to it, although the version that was kept goes on running.
 
