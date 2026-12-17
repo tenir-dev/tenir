@@ -336,20 +336,26 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         trace.say(format!("the keeper opened: {title}"));
     }
     let head = common::head_record(keeper.host.repository())?;
+    // The proof runs the task's scenario, whose runs call notes too: it
+    // passes only if they did, since the task exits 0 on notes' 2xx alone.
     let proof = head
         .changelog
         .iter()
         .find(|((c, id), _)| {
             c == &lab() && id.as_str().starts_with(&format!("prove-{TEAM}-{TASK}-"))
         })
-        .map(|(_, e)| {
-            format!(
-                "{:?}: {:?}",
-                e.outcome,
-                e.steps.iter().map(|s| &s.summary).collect::<Vec<_>>()
-            )
-        });
-    trace.say(format!("the task's proof: {proof:?}"));
+        .map(|(_, e)| e)
+        .context("no proof of the task in the changelog")?;
+    trace.say(format!(
+        "the task's proof: {:?}: {:?}",
+        proof.outcome,
+        proof.steps.iter().map(|s| &s.summary).collect::<Vec<_>>()
+    ));
+    ensure!(
+        proof.outcome == Some(tenir_record::changelog::Outcome::Done),
+        "the task's proof, whose runs call notes: {:?}",
+        proof.outcome
+    );
     let ax = tenir_ax::Ax::connect(&ax_url).await?;
     let gateway = ax
         .gateway(TEAM, TASK)
@@ -375,12 +381,12 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // The task prints the status on a line of its own, then notes' answer:
     // /whoami's `id` and `starts`.
     ensure!(
-        first.outcome == "exited"
+        first.outcome == Some(tenir_keeper::run::Outcome::Exited)
             && first.exit_code == Some(0)
             && first.lines.contains("status 200")
             && first.lines.contains("\"id\":\"")
             && first.lines.contains("\"starts\":"),
-        "the task's run {}: {} with exit code {:?}, its lines: {}",
+        "the task's run {}: {:?} with exit code {:?}, its lines: {}",
         first.job,
         first.outcome,
         first.exit_code,
@@ -449,7 +455,7 @@ fn notes_ref() -> anyhow::Result<WorkloadRef> {
 /// A run's end, as its driver printed it.
 struct Ran {
     job: String,
-    outcome: String,
+    outcome: Option<tenir_keeper::run::Outcome>,
     exit_code: Option<i64>,
     /// The task's last lines.
     lines: String,
@@ -499,11 +505,12 @@ async fn run_once(cluster: &Cluster, trace: &Trace, job: &str) -> anyhow::Result
                 .filter(|v| v.get("outcome").is_some())
         })
         .with_context(|| format!("the run {job} printed no result: {log}"))?;
-    let outcome = result["outcome"].as_str().unwrap_or_default().to_owned();
+    let outcome: Option<tenir_keeper::run::Outcome> =
+        serde_json::from_value(result["outcome"].clone()).ok();
     let lines = result["logTail"].as_str().unwrap_or_default().to_owned();
     let exit_code = result["exitCode"].as_i64();
     trace.say(format!(
-        "the run {job}: {outcome}, exit code {exit_code:?}, {} s after it was made",
+        "the run {job}: {outcome:?}, exit code {exit_code:?}, {} s after it was made",
         started.elapsed().as_secs()
     ));
     Ok(Ran {
