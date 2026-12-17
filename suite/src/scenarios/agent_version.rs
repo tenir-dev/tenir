@@ -547,6 +547,13 @@ fn proven_beside(
     );
     let template = tenir_keeper::agent_proof::proven_template(proof)
         .with_context(|| format!("the verdict names no template: {}", proof.reason))?;
+    // The template its runs met is the new version's, as the agent's file
+    // on main names it, not the template of the version that serves.
+    let next_template = template_in(repo, version)?;
+    ensure!(
+        template == next_template,
+        "the verdict of notes' version {version} names the template {template}, and the agent's file names {next_template} for {version}"
+    );
     let said = proving.with_context(|| {
         format!(
             "the keeper never said that {} while {version} was beside",
