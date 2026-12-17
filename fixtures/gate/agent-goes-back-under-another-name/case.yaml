@@ -1,0 +1,8 @@
+# Going back to the earlier version under another name: refused, the version keeps its name.
+base: agents-gone-back-accepted
+author: tenir[bot]
+passes: false
+errors: ["other than as it goes back"]
+expect:
+  - { change: "workload growth/release-helper replaced on lab: earlier, image, version", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/release-helper.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

@@ -240,6 +240,8 @@ Tenir drafts nothing for a file that is already complete, so it does not read th
 
 Once it merges, Tenir places the new version beside the proven one that runs, proves it there, and switches to it when its scenarios pass. Meanwhile the running version goes on, and `tenir status` shows the workload as `unmet`. If the new version's scenarios fail, the running version stays, and the team gets one decision: keep the last version, or use the new one anyway. A draft has no scenarios, so its new version replaces it at once.
 
+An agent's new version goes through the same kind of pull request, and then a flow of its own, since its sessions run on the version they started on: Tenir places the new version beside the one that serves, tries it before it serves anyone, and then gives it to new sessions, each in a change of its own; `tenir status` says which step it is at. Sessions already open stay on their version with their kept files, unless the new version sets `serve.moveEveryone: true` and keeps the same `keep.files`, and Tenir drops the old version once no session is on it. To go back, accept the previous form again in a pull request: while sessions are still on that version, Tenir places it again as the version new sessions get, without a new trial, under the charter's class for a placement again. [Concepts](../concepts.md#a-new-version) has the whole of it.
+
 To take a workload off the cluster, `tenir retire growth/release-notes` opens the pull request that deletes its files.
 
 ## Next

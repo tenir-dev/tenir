@@ -4,8 +4,10 @@
 //! The keeper places an accepted agent: one change for each agent, with its
 //! file and its team's session driver, and no image wrapped.
 //! It places an agent only on a platform that can serve it, an agent that
-//! cannot be rendered costs itself alone, and a placed agent stays as placed
-//! until versions and retiring are built. Nothing here
+//! cannot be rendered costs itself alone, a new version of a placed agent is
+//! placed beside the version that serves, tried, then given to new
+//! sessions, and a placed agent is not taken off until retiring is built.
+//! Nothing here
 //! runs on a cluster.
 //!
 //! The record of `fixtures/records/trees/agents-placed` is a platform the
@@ -25,8 +27,7 @@ use tenir_githost::{Files, Gate, GitHost};
 use tenir_keeper::branch::Closed;
 use tenir_keeper::declare::Declaration;
 use tenir_keeper::materialise::{
-    NEW_VERSION_WAITS, REMOVAL_WAITS, agent_change, agent_placed_as_accepted, agent_waits,
-    materialise, pending,
+    REMOVAL_WAITS, agent_change, agent_placed_as_accepted, agent_waits, materialise, pending,
 };
 use tenir_keeper::plan::{Inputs, plan};
 use tenir_keeper::trial::{Progress, Trials, Wrap};
@@ -396,10 +397,11 @@ fn edited(record: &Snapshot, edit: impl Fn(&str) -> String) -> Snapshot {
 }
 
 /// A change that holds a new version and a change that alone would be none
-/// waits whole: nothing is placed again, and the status
-/// names the part that makes it a new version and what waits with it.
+/// is placed beside the version that serves whole, as its next version:
+/// no half of an accepted file is placed, and the version that serves
+/// stays as it was placed.
 #[tokio::test]
-async fn a_mixed_change_of_a_placed_agent_waits_whole_and_says_which_part_is_a_new_version() {
+async fn a_mixed_change_of_a_placed_agent_is_placed_beside_it_whole() {
     let record = edited(&fixture(), |t| {
         t.replace(
             "callers: [\"pod:helpdesk/web\"]",
@@ -410,31 +412,40 @@ async fn a_mixed_change_of_a_placed_agent_waits_whole_and_says_which_part_is_a_n
             "@sha256:5be1a3c5d7e9f0b2c4d6e8f1a3b5c7d9e0f2a4b6c8d0e1f3a5b7c9d1e3f5a7b9",
         )
     });
+    let helper = workload("growth/release-helper");
+    let words = agent_change(
+        &record.platforms[&lab()]
+            .agents
+            .iter()
+            .find(|a| a.workload == helper)
+            .unwrap()
+            .clone(),
+        &record.workloads[&helper].workload,
+    );
+    assert_eq!(
+        words,
+        format!(
+            "its change of image is a new version, and its change of serve, which alone would be none, comes with it, since no half of an accepted file is placed: {}, with the callers, reach and atOnce placed then",
+            tenir_keeper::materialise::NEW_VERSION_BESIDE
+        )
+    );
     let dir = TempDir::new().unwrap();
     let host = host(&dir, &record);
-    // The other two agents are placed; release-helper is not placed again.
+    // The other two agents are placed first.
     for _ in 0..2 {
         let (_, title) = opened(next(&host, &record).await);
         assert!(!title.contains("release-helper"), "{title}");
     }
-    let (status, said) = next_said(&host, &record).await;
-    let words = format!(
-        "its change of image is a new version, and its change of serve, which alone would be none, waits with it, since no half of an accepted file is placed: {NEW_VERSION_WAITS}, with the callers, reach and atOnce placed then"
+    let (number, title) = opened(next(&host, &record).await);
+    assert_eq!(
+        title,
+        tenir_keeper::materialise::beside_title(&helper, &lab())
     );
     assert!(
-        matches!(&status, Some(Status::Materialising { workload, why })
-            if workload == "growth/release-helper" && *why == words),
-        "{status:?}"
-    );
-    assert_eq!(said.get(&workload("growth/release-helper")), Some(&words));
-    assert!(NEW_VERSION_WAITS.contains("a new version waits for versions to be built"));
-    // Nothing places it again, over several looks.
-    assert!(
-        next(&host, &record)
+        paths(&host, number)
             .await
-            .is_some_and(|s| !matches!(s, Status::Opened { .. }))
+            .contains(&"platform/lab/platform.yaml".to_owned())
     );
-    assert_eq!(pulls(&dir), 2, "only the other two agents' placements");
 }
 
 #[tokio::test]
@@ -666,12 +677,12 @@ async fn ticks(record: &Snapshot, n: usize) -> (TempDir, String, Option<String>)
 }
 
 #[tokio::test]
-async fn over_several_ticks_a_changed_placed_agent_is_left_as_placed() {
+async fn over_several_ticks_a_change_every_version_shares_is_left_as_placed() {
     let all = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
-    let record = edited(&all, |t| t.replace("cpu: 500m", "cpu: 750m"));
+    let record = edited(&all, |t| t.replace("per: session", "per: tenant"));
     let (dir, because, said) = ticks(&record, 4).await;
     assert_eq!(pulls(&dir), 0, "no pull request opened or closed");
-    let words = format!("its change of allocation.cpu is a new version: {NEW_VERSION_WAITS}");
+    let words = tenir_keeper::materialise::shared_waits(&["serve.per"]);
     assert!(
         because.contains(&format!("changed since it was placed on lab: {words};")),
         "{because}"
@@ -832,6 +843,81 @@ fn the_worker_pool_keeps_the_placed_entry_s_larger_cpu_and_memory() {
     }
 }
 
+/// Sessions on an earlier version run at its size: after a switch to a
+/// resize down, the workers keep the room of the larger earlier version
+/// until it is dropped, and a next version's size counts as well. Fails
+/// when the pool counts the version that serves and the file alone.
+#[test]
+fn the_worker_pool_keeps_room_for_an_earlier_and_a_next_version() {
+    let helper = workload("growth/release-helper");
+    let asking = edited(&fixture(), |t| t.replace("memory: 1Gi", "memory: 6Gi"));
+    let placed = with(&asking, &build(&asking, &["growth/release-helper"]));
+    let lowered = edited(&placed, |t| t.replace("memory: 6Gi", "memory: 1Gi"));
+    let entry = |r: &Snapshot| {
+        r.platforms[&lab()]
+            .agents
+            .iter()
+            .find(|a| a.workload == helper)
+            .cloned()
+            .unwrap()
+    };
+    let with_entry = |r: &Snapshot, e: PlacedAgent| {
+        let mut r = r.clone();
+        for a in &mut r.platforms.get_mut(&lab()).unwrap().agents {
+            if a.workload == helper {
+                *a = e.clone();
+            }
+        }
+        r
+    };
+    let file = lowered.workloads[&helper].workload.clone();
+    let beside = entry(&lowered).beside(&helper, &file).unwrap();
+    let switched = beside.switched().unwrap().unwrap();
+    assert_eq!(switched.allocation.memory.as_str(), "1Gi");
+    let planned = plan(
+        &with_entry(&lowered, switched.clone()),
+        &lab(),
+        &packs(),
+        &inputs(),
+    );
+    assert!(
+        planned.is_empty(),
+        "the earlier version keeps its room: {planned:#?}"
+    );
+    // Once it is dropped, the pool shrinks.
+    let dropped = switched.dropped(&switched.earlier[0].name).unwrap();
+    let planned = plan(&with_entry(&lowered, dropped), &lab(), &packs(), &inputs());
+    assert!(
+        planned
+            .settings
+            .iter()
+            .any(|s| s.component.pack.as_str() == "worker-pool"),
+        "the pool shrinks once no earlier version is left: {planned:#?}"
+    );
+    // A next version larger than the version that serves counts too.
+    let larger = edited(&placed, |t| t.replace("memory: 6Gi", "memory: 7Gi"));
+    let next_file = larger.workloads[&helper].workload.clone();
+    let with_next = entry(&placed).beside(&helper, &next_file).unwrap();
+    let mut serving_file = with_entry(&larger, with_next);
+    serving_file
+        .workloads
+        .get_mut(&helper)
+        .unwrap()
+        .workload
+        .allocation
+        .as_mut()
+        .unwrap()
+        .memory = tenir_record::values::Quantity::parse("6Gi").unwrap();
+    let planned = plan(&serving_file, &lab(), &packs(), &inputs());
+    assert!(
+        planned
+            .settings
+            .iter()
+            .any(|s| s.component.pack.as_str() == "worker-pool"),
+        "the next version's size grows the pool: {planned:#?}"
+    );
+}
+
 /// A trial runner that cannot wrap a task's image.
 struct TaskWrapsFail;
 
@@ -873,7 +959,7 @@ impl Trials for TaskWrapsFail {
 #[tokio::test]
 async fn a_waiting_placed_agent_does_not_hide_a_task_s_failure() {
     let all = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
-    let changed = edited(&all, |t| t.replace("cpu: 500m", "cpu: 750m"));
+    let changed = edited(&all, |t| t.replace("per: session", "per: tenant"));
     let mut files = Files::new();
     files.insert(
         "workloads/growth/triage/workload.yaml".into(),
@@ -924,9 +1010,7 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
     );
     assert_eq!(
         said.get(&workload("growth/release-helper")).cloned(),
-        Some(format!(
-            "its change of allocation.cpu is a new version: {NEW_VERSION_WAITS}"
-        ))
+        Some(tenir_keeper::materialise::shared_waits(&["serve.per"]))
     );
 }
 
@@ -1508,7 +1592,13 @@ struct Door {
     /// The pods that wait for a node, by namespace.
     unscheduled:
         Arc<std::sync::Mutex<BTreeMap<String, Vec<tenir_keeper::checks::platform::Unscheduled>>>>,
+    /// The template of each actor Agent Substrate holds in each atespace;
+    /// none read when unset.
+    actors: Arc<std::sync::Mutex<Option<ActorsByAtespace>>>,
 }
+
+/// The template of each actor, by atespace.
+type ActorsByAtespace = BTreeMap<String, Vec<String>>;
 
 impl Door {
     fn read(&self, namespace: &str) {
@@ -1562,6 +1652,15 @@ fn routes(record: &Snapshot) -> String {
 }
 
 impl tenir_keeper::checks::platform::Probe for Door {
+    async fn actor_templates(&self, atespace: &str) -> Result<Vec<String>, String> {
+        self.actors
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|a| a.get(atespace).cloned().unwrap_or_default())
+            .ok_or_else(|| "Agent Substrate's API does not answer".to_owned())
+    }
+
     /// Every team's session driver has its first replica ready.
     async fn ready_pods(&self, _: &str, _: &str) -> Result<Vec<String>, String> {
         Ok(vec!["session-driver-0".into()])
@@ -3450,14 +3549,13 @@ async fn a_placement_again_that_a_person_closed_is_said_and_a_later_change_opens
     assert_eq!(title, "Place growth/release-helper again on lab");
 }
 
-/// A new version placed again by hand, over a placed agent, is refused by
-/// the gate though the entry is the accepted file: until
-/// versions are built, a placed agent is placed again only for a change
-/// that is no new version. A new image is one; so is a changed model,
-/// since another credential can set another variable in the actor
-/// template, whose name is a hash of it, under the same version's name.
+/// A new version placed by hand over the version that serves, in its
+/// place, is refused by the gate though the entry is the accepted file:
+/// its sessions run on that version. The keeper places it beside instead.
+/// A new image is one; so is a changed model, since another credential can
+/// set another variable in the actor template.
 #[tokio::test]
-async fn a_new_version_placed_again_by_hand_is_refused_by_the_gate() {
+async fn a_new_version_swapped_in_place_by_hand_is_refused_by_the_gate() {
     type Case = (fn(&str) -> String, &'static str, &'static str);
     let cases: [Case; 2] = [
         (
@@ -3466,30 +3564,27 @@ async fn a_new_version_placed_again_by_hand_is_refused_by_the_gate() {
                     .replace(", \"pod:helpdesk/bot\"", "")
             },
             "image",
-            "its change of image is a new version, and its change of serve, which alone would be none, waits with it",
+            "",
         ),
         (
             |t| t.replace("  model: growth-openai\n", ""),
             "reach.model",
-            "its change of reach.model is a new version: a new version waits",
+            "",
         ),
     ];
-    for (edit, field, keeper_says) in cases {
+    for (edit, field, _) in cases {
         let base = placed_with_two_callers();
         let record = edited(&base, edit);
         let helper = workload("growth/release-helper");
         let dir = TempDir::new().unwrap();
         let host = host(&dir, &record);
-        // The keeper does not: it says the change waits whole, and opens
-        // nothing.
-        let (status, said) = next_said(&host, &record).await;
-        assert!(
-            matches!(&status, Some(Status::Materialising { workload, why })
-                if workload == "growth/release-helper" && why.starts_with(keeper_says)),
-            "{field}: {status:?}"
+        // The keeper places it beside the version that serves.
+        let (_, title) = opened(next(&host, &record).await);
+        assert_eq!(
+            title,
+            tenir_keeper::materialise::beside_title(&helper, &lab()),
+            "{field}"
         );
-        assert!(said[&helper].starts_with(keeper_says), "{field}: {said:?}");
-        assert_eq!(pulls(&dir), 0, "{field}");
         // A person does it by hand, as Tenir would.
         let mut platform = record.platforms[&lab()].clone();
         platform.agents[2] = PlacedAgent::of(
@@ -3528,7 +3623,7 @@ async fn a_new_version_placed_again_by_hand_is_refused_by_the_gate() {
         .unwrap();
         assert!(!report.passed, "{field}: {}", report.to_text());
         let refusal = format!(
-            "places growth/release-helper again with another {field} than it was placed with, which is a new version: until versions are built, a placed agent is placed again only for a change that is no new version, such as its callers, the hosts it reaches or its atOnce"
+            "places growth/release-helper again with another {field} than it was placed with, which is a new version: a new version is placed beside the one that serves, as its next version, and serves new sessions once its trial passes"
         );
         assert!(
             report.errors.iter().any(|e| e.message == refusal),
@@ -6552,6 +6647,942 @@ async fn no_tick_reads_as_idle_between_an_entry_placed_again_over_a_refused_one_
                 || why.contains("it is tried before it serves"))),
         "a status said the agent was being tried before its trial started: {seen:#?}"
     );
+}
+
+// A new version of an agent that serves.
+
+/// Every agent of the fixture placed and serving, none with the mark.
+fn all_serving() -> Snapshot {
+    placed(&["claims/intake", "growth/notes", "growth/release-helper"])
+}
+
+/// growth/release-helper's entry on main.
+fn helper_entry(keeper: &DoorKeeper) -> PlacedAgent {
+    main_now(keeper).platforms[&lab()]
+        .agents
+        .iter()
+        .find(|a| a.workload.to_string() == "growth/release-helper")
+        .cloned()
+        .unwrap()
+}
+
+/// growth/release-helper's file on main, as its ConfigMap holds it.
+fn helper_file(keeper: &DoorKeeper) -> tenir_record::agent::AgentFile {
+    let main = main_now(keeper);
+    tenir_record::agent::AgentFile::read(&agent_file(&main, &workload("growth/release-helper")))
+        .unwrap()
+}
+
+/// release-helper's file with the image whose digest starts `digest`.
+fn helper_image(digest: &'static str) -> impl Fn(&str) -> String {
+    move |t: &str| t.replace("sha256:4be1a3c5", &format!("sha256:{digest}"))
+}
+
+/// The owner's change of release-helper's file, as `edit` makes it from
+/// main's, merges.
+async fn owner_edits(keeper: &DoorKeeper, edit: impl Fn(&str) -> String) {
+    let path = "workloads/growth/release-helper/workload.yaml";
+    let now = edited(&main_now(keeper), edit);
+    owner_changes(
+        &keeper.host,
+        Files::from([(path.to_owned(), Some(now.files[path].clone()))]),
+    )
+    .await;
+}
+
+/// The template of `version` in release-helper's file on main.
+fn helper_template(keeper: &DoorKeeper, version: &str) -> String {
+    helper_file(keeper)
+        .templates
+        .iter()
+        .find(|t| t.version.as_str() == version)
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| panic!("no template of {version}"))
+}
+
+/// Whether a status reads as idle.
+fn idle(statuses: &[Status]) -> bool {
+    statuses.iter().any(|s| matches!(s, Status::Idle { .. }))
+}
+
+/// The owner's new image of an agent that serves is placed beside it, as
+/// its next version, by a change of the charter's class: new sessions still
+/// get the version that serves, and the agent's file names both templates
+/// and admits the team's trial account. Once the door serves the file, the
+/// keeper tries the next version through its candidate route, as an agent
+/// is tried before it first serves; its pass gives it to new sessions, by a
+/// change Tenir merges alone, and the version that served stays among the
+/// earlier versions, its template in the file, while Agent Substrate holds
+/// an actor on it, and is dropped, by a change of Tenir's own, once none is.
+/// No tick reads as idle from the new version's placement to its switch,
+/// nor while the drop is due. Fails when the new version is swapped in
+/// place, when a version serves untried, or when a version is dropped while
+/// an actor is on it or while the actors cannot be read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_version_is_placed_beside_tried_given_to_new_sessions_and_its_earlier_one_dropped() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let first = helper_entry(&keeper);
+    let v1 = first.version_name().unwrap().to_string();
+    assert!(
+        idle(&ticks_for(&keeper, &door, 2).await),
+        "nothing to do before"
+    );
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+
+    // Beside, then tried.
+    let statuses = tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    assert!(!idle(&statuses), "{statuses:#?}");
+    let beside = helper_entry(&keeper);
+    let next = beside.next.as_deref().expect("placed beside");
+    let v2 = next.version_name().unwrap().to_string();
+    assert_eq!(v2, "v5ce1a3c5");
+    assert_eq!(
+        beside.without_next(),
+        first,
+        "the version that serves stays"
+    );
+    assert_eq!(
+        opened_titles(&statuses),
+        [tenir_keeper::materialise::beside_title(
+            &workload("growth/release-helper"),
+            &lab()
+        )]
+    );
+    let file = helper_file(&keeper);
+    assert_eq!(file.settings.new_sessions.as_str(), v1);
+    assert_eq!(file.templates.len(), 2);
+    assert!(
+        file.settings
+            .callers
+            .iter()
+            .any(|c| c.to_string() == "pod:tenir-runs-growth/tenir-trial")
+    );
+    let (job, _) = tries.started.lock().unwrap()[0].clone();
+    let args = job.spec.unwrap().template.spec.unwrap().containers[0]
+        .args
+        .clone()
+        .unwrap();
+    assert!(
+        args[2].ends_with(&format!("/growth/release-helper/_candidate/{v2}")),
+        "{args:?}"
+    );
+    let said = keeper.agents_said()[&workload("growth/release-helper")].clone();
+    assert!(
+        said.starts_with(&tenir_keeper::serving_trial::next_not_serving(&v1, &v2))
+            && said.contains(tenir_keeper::serving_trial::BEING_TRIED),
+        "{said}"
+    );
+
+    // Its pass gives it to new sessions; v1 stays while an actor is on it.
+    *door.actors.lock().unwrap() = Some(BTreeMap::from([(
+        "growth".to_owned(),
+        vec![helper_template(&keeper, &v1)],
+    )]));
+    *tries.seen.lock().unwrap() = Some(started_in(1_100));
+    let statuses = tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
+    assert!(!idle(&statuses), "{statuses:#?}");
+    assert_eq!(
+        opened_titles(&statuses),
+        [tenir_keeper::serving_trial::switch_title(
+            &workload("growth/release-helper"),
+            &v2,
+            &lab()
+        )]
+    );
+    let serving = helper_entry(&keeper);
+    assert_eq!(serving.unrecorded(), beside.switched().unwrap().unwrap());
+    assert_eq!(
+        serving.earlier[0].template.as_deref(),
+        Some(helper_template_of(&first, &main_now(&keeper)).as_str()),
+        "v1 records the template it served with"
+    );
+    let file = helper_file(&keeper);
+    assert_eq!(file.settings.new_sessions.as_str(), v2);
+    assert_eq!(
+        file.templates.len(),
+        2,
+        "v1's template stays for its sessions"
+    );
+    assert!(
+        file.settings
+            .callers
+            .iter()
+            .all(|c| c.to_string() != "pod:tenir-runs-growth/tenir-trial")
+    );
+    let statuses = ticks_for(&keeper, &door, 3).await;
+    assert!(opened_titles(&statuses).is_empty(), "{statuses:#?}");
+    assert_eq!(helper_entry(&keeper).earlier.len(), 1);
+    let said = keeper.agents_said()[&workload("growth/release-helper")].clone();
+    assert!(
+        said.contains(&format!(
+            "{}: {v1} (1 session)",
+            tenir_keeper::versions::KEPT
+        )),
+        "the status says why v1 stays: {said}"
+    );
+
+    // The actors cannot be read: nothing is dropped, and it is said.
+    *door.actors.lock().unwrap() = None;
+    let statuses = ticks_for(&keeper, &door, 2).await;
+    assert!(opened_titles(&statuses).is_empty(), "{statuses:#?}");
+    let said = keeper.agents_said()[&workload("growth/release-helper")].clone();
+    assert!(
+        said.contains("cannot read Agent Substrate's actors"),
+        "{said}"
+    );
+
+    // No actor left on v1: dropped by Tenir alone.
+    *door.actors.lock().unwrap() = Some(BTreeMap::from([(
+        "growth".to_owned(),
+        vec![helper_template(&keeper, &v2)],
+    )]));
+    let statuses = tick_until(&keeper, &door, 10, |k| helper_entry(k).earlier.is_empty()).await;
+    assert_eq!(
+        opened_titles(&statuses),
+        [tenir_keeper::versions::drop_title(
+            &workload("growth/release-helper"),
+            &v1,
+            &lab()
+        )]
+    );
+    assert_eq!(helper_file(&keeper).templates.len(), 1);
+    assert_eq!(starts(&tries), 1, "tried once");
+}
+
+/// A refused next version leaves the version that serves serving and the
+/// next one beside it, serving nobody: said in the status and once on the
+/// change that placed it. A new accepted image is placed over it and tried
+/// at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_new_version_leaves_the_old_one_serving_and_a_new_image_is_placed_over_it() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let first = helper_entry(&keeper);
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    let statuses = tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    let placed_by = statuses
+        .iter()
+        .find_map(|s| match s {
+            Status::Opened { change, .. } => Some(*change),
+            _ => None,
+        })
+        .unwrap();
+    *tries.seen.lock().unwrap() = Some(answered(404, "not found"));
+    tick_until(&keeper, &door, 10, |k| {
+        k.agents_said()
+            .get(&workload("growth/release-helper"))
+            .is_some_and(|s| s.contains("its trial before it serves refused the image"))
+    })
+    .await;
+    let entry = helper_entry(&keeper);
+    assert_eq!(entry.without_next(), first, "the old version serves on");
+    assert!(entry.next.is_some(), "the refused one stays beside");
+    // Said once, on the owner's pull request that brought the change.
+    let said: Vec<(u64, String)> = (1..=placed_by)
+        .flat_map(|number| {
+            let on = tenir_githost::ChangeRef {
+                number,
+                branch: String::new(),
+            };
+            bodies(&keeper, &on)
+                .into_iter()
+                .filter(|b| b.contains("<!-- tenir:serving-trial refused "))
+                .map(move |b| (number, b))
+        })
+        .collect();
+    assert_eq!(said.len(), 1, "{said:#?}");
+    assert!(said[0].0 < placed_by, "on the owner's change: {said:#?}");
+    let said: Vec<String> = said.into_iter().map(|(_, b)| b).collect();
+    assert!(
+        said[0].contains("serves every caller as before"),
+        "{}",
+        said[0]
+    );
+    let statuses = ticks_for(&keeper, &door, 3).await;
+    assert!(opened_titles(&statuses).is_empty(), "{statuses:#?}");
+    assert_eq!(starts(&tries), 1);
+
+    // A new image, accepted: placed over the refused one, tried at once.
+    *tries.seen.lock().unwrap() = None;
+    owner_edits(&keeper, |t| t.replace("sha256:5ce1a3c5", "sha256:6de1a3c5")).await;
+    let statuses = tick_until(&keeper, &door, 20, |_| starts(&tries) == 2).await;
+    assert_eq!(
+        opened_titles(&statuses),
+        [tenir_keeper::materialise::beside_title(
+            &workload("growth/release-helper"),
+            &lab()
+        )]
+    );
+    assert!(tries.ended.lock().unwrap().contains(&placed_by));
+    let entry = helper_entry(&keeper);
+    assert_eq!(entry.without_next(), first);
+    assert_eq!(
+        entry
+            .next
+            .as_deref()
+            .unwrap()
+            .version_name()
+            .unwrap()
+            .as_str(),
+        "v6de1a3c5"
+    );
+}
+
+/// After a switch, the owner accepting the previous form again, while a
+/// session is still on it, makes it the version new sessions get again, in
+/// one change of Tenir's, with no new trial: it served.
+#[tokio::test(flavor = "multi_thread")]
+async fn going_back_to_a_form_still_live_needs_no_trial() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let first = helper_entry(&keeper);
+    let v1 = first.version_name().unwrap().to_string();
+    *door.actors.lock().unwrap() = Some(BTreeMap::new());
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    *door.actors.lock().unwrap() = Some(BTreeMap::from([(
+        "growth".to_owned(),
+        vec![helper_template(&keeper, &v1)],
+    )]));
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
+    owner_edits(&keeper, |t| t.replace("sha256:5ce1a3c5", "sha256:4be1a3c5")).await;
+    let statuses = tick_until(&keeper, &door, 20, |k| {
+        helper_entry(k).version_name().unwrap().as_str() == v1
+    })
+    .await;
+    assert_eq!(
+        opened_titles(&statuses),
+        [format!(
+            "Give new sessions of growth/release-helper its version {v1} again on lab"
+        )]
+    );
+    let back = helper_entry(&keeper);
+    assert_eq!(
+        back.without_next(),
+        PlacedAgent {
+            earlier: back.earlier.clone(),
+            ..first
+        }
+    );
+    assert_eq!(
+        back.earlier
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        ["v5ce1a3c5"]
+    );
+    assert_eq!(helper_file(&keeper).settings.new_sessions.as_str(), v1);
+    assert_eq!(starts(&tries), 1, "no new trial");
+}
+
+/// A resize inside the allocation is a version that differs only in its
+/// limits: it keeps the image, gets a name of its own, and goes through the
+/// same flow.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resize_is_a_new_version_of_its_own_name_through_the_same_flow() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let first = helper_entry(&keeper);
+    *door.actors.lock().unwrap() = Some(BTreeMap::new());
+    owner_edits(&keeper, |t| t.replace("memory: 1Gi", "memory: 2Gi")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    let next = helper_entry(&keeper).next.unwrap();
+    let name = next.version_name().unwrap();
+    assert!(name.as_str().starts_with("v4be1a3c5-"), "{name}");
+    assert_eq!(next.image, first.image);
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
+    let serving = helper_entry(&keeper);
+    assert_eq!(serving.version_name().unwrap(), name);
+    assert_eq!(serving.allocation.memory.as_str(), "2Gi");
+}
+
+/// A keeper that restarts while a next version's trial runs goes on from
+/// the record: it starts no second trial, reads the one that runs, and gives
+/// the version to new sessions once it passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keeper_restarted_mid_flow_goes_on_from_the_record() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    drop(keeper);
+    let keeper = reopened(&dir, &door, &tries);
+    let statuses = ticks_for(&keeper, &door, 3).await;
+    assert!(!idle(&statuses), "{statuses:#?}");
+    assert_eq!(
+        starts(&tries),
+        1,
+        "the trial that runs is read, not run again"
+    );
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
+    assert_eq!(
+        helper_entry(&keeper).version_name().unwrap().as_str(),
+        "v5ce1a3c5"
+    );
+}
+
+/// A new version of an agent that serves per tenant keeps its `per`, and
+/// the session driver answers 400 to a per-tenant agent's request that
+/// names a session: so its trial's Job names none (`--per-tenant`), and
+/// the trial account is its own tenant on the candidate route. Its pass
+/// gives the version to new sessions. Fails when the Job names a session
+/// for such an agent, which would tell nothing for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_version_of_an_agent_that_serves_per_tenant_is_tried_as_its_own_tenant() {
+    let base = edited(&fixture(), |t| t.replace("per: session", "per: tenant"));
+    let record = with(
+        &base,
+        &build(
+            &base,
+            &["claims/intake", "growth/notes", "growth/release-helper"],
+        ),
+    );
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    assert_eq!(
+        helper_entry(&keeper).serve.per,
+        tenir_record::agent::Per::Tenant
+    );
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    assert_eq!(
+        helper_file(&keeper).settings.per,
+        tenir_record::agent::Per::Tenant,
+        "the file keeps the agent's per while a version is beside"
+    );
+    let (job, _) = tries.started.lock().unwrap()[0].clone();
+    let args = job.spec.unwrap().template.spec.unwrap().containers[0]
+        .args
+        .clone()
+        .unwrap();
+    assert_eq!(
+        args.last().map(String::as_str),
+        Some(tenir_packs::render::session_driver::TRIAL_PER_TENANT),
+        "{args:?}"
+    );
+    assert_eq!(args.len(), 8, "{args:?}");
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
+    assert_eq!(
+        helper_entry(&keeper).version_name().unwrap().as_str(),
+        "v5ce1a3c5"
+    );
+}
+
+/// growth/notes' entry on main.
+fn notes_on(keeper: &DoorKeeper) -> PlacedAgent {
+    notes_entry(keeper).unwrap()
+}
+
+/// The owner's change of notes' file, as `edit` makes it from main's,
+/// merges.
+async fn owner_edits_notes(keeper: &DoorKeeper, edit: impl Fn(&str) -> String) {
+    let path = "workloads/growth/notes/workload.yaml";
+    let text = String::from_utf8(main_now(keeper).files[path].clone()).unwrap();
+    let changed = edit(&text);
+    assert_ne!(changed, text);
+    owner_changes(
+        &keeper.host,
+        Files::from([(path.to_owned(), Some(changed.into_bytes()))]),
+    )
+    .await;
+}
+
+/// The comments that say a version is held back, on every pull request.
+fn held_comments(keeper: &DoorKeeper) -> Vec<String> {
+    let mut found = Vec::new();
+    for number in 1.. {
+        let change = tenir_githost::ChangeRef {
+            number,
+            branch: String::new(),
+        };
+        let Ok(comments) = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(keeper.host.comments(&change))
+        }) else {
+            break;
+        };
+        found.extend(
+            comments
+                .into_iter()
+                .map(|c| c.body)
+                .filter(|b| b.contains("<!-- tenir:version-held ")),
+        );
+    }
+    found
+}
+
+/// A version marked "move everyone" whose trial passed is not given to new
+/// sessions while an earlier version that keeps other directories is live:
+/// the agent's file could not hold both. The keeper says why in the
+/// agent's status, with the sessions on that version, and once on the pull
+/// request that brought the change, and reads as idle on no tick
+/// meanwhile; another agent's new version goes through all the same. Once
+/// no session is left on the earlier version, Tenir drops it and makes the
+/// marked version the one new sessions get. Fails when the switch is
+/// rendered regardless, which made the whole tick fail on every tick.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_to_a_marked_version_waits_while_an_earlier_one_keeps_other_directories() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let v1 = helper_entry(&keeper).version_name().unwrap().to_string();
+    let t1 = helper_template(&keeper, &v1);
+    *door.actors.lock().unwrap() = Some(BTreeMap::from([("growth".to_owned(), vec![t1])]));
+    // v2 keeps /cache, and serves; v1 stays for its session.
+    owner_edits(&keeper, |t| t.replace("files: [/data]", "files: [/cache]")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
+    assert_eq!(helper_entry(&keeper).earlier.len(), 1);
+    // v3 keeps /cache too and is marked: placed beside, tried, held.
+    *tries.seen.lock().unwrap() = None;
+    owner_edits(&keeper, |t| {
+        t.replace("cpu: 500m", "cpu: 400m")
+            .replace("  per: session\n", "  per: session\n  moveEveryone: true\n")
+    })
+    .await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 2).await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    let statuses = ticks_for(&keeper, &door, 4).await;
+    assert!(!idle(&statuses), "{statuses:#?}");
+    assert!(opened_titles(&statuses).is_empty(), "{statuses:#?}");
+    let held = helper_entry(&keeper);
+    assert!(held.next.is_some(), "not switched");
+    let said = keeper.agents_said()[&workload("growth/release-helper")].clone();
+    assert!(
+        said.contains("Tenir does not give it to new sessions yet")
+            && said.contains(&format!("{v1}, which keeps /data (1 sessions on it)"))
+            && said.contains("Accept the change without moveEveryone")
+            && said.contains(&format!("wait until the last session of {v1} ends")),
+        "{said}"
+    );
+    assert_eq!(held_comments(&keeper).len(), 1, "said once");
+
+    // Another agent's new version goes through meanwhile.
+    owner_edits_notes(&keeper, |t| t.replace("sha256:7a1c3e5f", "sha256:8b1c3e5f")).await;
+    tick_until(&keeper, &door, 30, |k| {
+        notes_on(k).image.as_str().contains("sha256:8b1c3e5f") && notes_on(k).next.is_none()
+    })
+    .await;
+    assert!(helper_entry(&keeper).next.is_some(), "still held");
+    assert_eq!(held_comments(&keeper).len(), 1, "still said once");
+
+    // v1's last session ends: dropped, then the switch.
+    *door.actors.lock().unwrap() = Some(BTreeMap::new());
+    let statuses = tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
+    let titles = opened_titles(&statuses);
+    let at = |title: String| titles.iter().position(|t| *t == title);
+    let dropped = at(tenir_keeper::versions::drop_title(
+        &workload("growth/release-helper"),
+        &v1,
+        &lab(),
+    ));
+    let switched = titles
+        .iter()
+        .position(|t| t.starts_with("Give new sessions of growth/release-helper"));
+    assert!(
+        dropped.is_some() && switched.is_some() && dropped < switched,
+        "v1 is dropped before the switch: {titles:?}"
+    );
+    let serving = helper_entry(&keeper);
+    assert!(serving.serve.move_everyone);
+    assert!(serving.earlier.iter().all(|e| e.name.as_str() != v1));
+}
+
+/// A new version that keeps other directories than the version that
+/// serves, which is marked "move everyone", is not placed beside it: the
+/// agent's file could not hold both. The keeper says why and the ways on in
+/// the agent's status and once on the pull request that brought the
+/// change, and reads as idle on no tick. Fails when it is placed, which the
+/// renderer refuses with the bare words of its rule.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_version_beside_a_marked_one_that_keeps_other_directories_is_held_and_said() {
+    let base = edited(&fixture(), |t| {
+        t.replace("  per: session\n", "  per: session\n  moveEveryone: true\n")
+    });
+    let record = with(
+        &base,
+        &build(
+            &base,
+            &["claims/intake", "growth/notes", "growth/release-helper"],
+        ),
+    );
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    assert!(helper_entry(&keeper).serve.move_everyone);
+    owner_edits(&keeper, |t| {
+        t.replace("files: [/data]", "files: [/cache]")
+            .replace("  moveEveryone: true\n", "")
+    })
+    .await;
+    let statuses = ticks_for(&keeper, &door, 4).await;
+    assert!(!idle(&statuses), "{statuses:#?}");
+    assert!(opened_titles(&statuses).is_empty(), "{statuses:#?}");
+    assert!(helper_entry(&keeper).next.is_none());
+    let said = keeper.agents_said()[&workload("growth/release-helper")].clone();
+    assert!(
+        said.starts_with(tenir_keeper::materialise::HELD)
+            && said.contains("which keeps /cache")
+            && said.contains("without moveEveryone, which Tenir places again at once"),
+        "{said}"
+    );
+    assert_eq!(
+        held_comments(&keeper).len(),
+        1,
+        "said once: {:?}",
+        held_comments(&keeper)
+    );
+    assert_eq!(starts(&tries), 0, "nothing tried");
+}
+
+/// The template `entry`'s own version renders with `record`'s charter.
+fn helper_template_of(entry: &PlacedAgent, record: &Snapshot) -> String {
+    tenir_keeper::materialise::serving_template(entry, &record.charters[&lab()]).unwrap()
+}
+
+/// The ops' change of the model credential's variable merges.
+async fn credential_env_changes(keeper: &DoorKeeper) {
+    let path = "charter/lab.yaml";
+    let text = String::from_utf8(main_now(keeper).files[path].clone()).unwrap();
+    let changed = text.replace("env: OPENAI_API_KEY", "env: LLM_API_KEY");
+    assert_ne!(changed, text);
+    owner_changes(
+        &keeper.host,
+        Files::from([(path.to_owned(), Some(changed.into_bytes()))]),
+    )
+    .await;
+}
+
+/// release-helper switched from v1 to a new image, a session left on v1's
+/// template: the keeper and its record, ready for a charter change.
+async fn switched_with_a_session_on_v1(
+    keeper: &DoorKeeper,
+    door: &Door,
+    tries: &Tries,
+) -> (String, String) {
+    let v1 = helper_entry(keeper).version_name().unwrap().to_string();
+    let t1 = helper_template(keeper, &v1);
+    *door.actors.lock().unwrap() = Some(BTreeMap::from([("growth".to_owned(), vec![t1.clone()])]));
+    owner_edits(keeper, helper_image("5ce1a3c5")).await;
+    tick_until(keeper, door, 20, |_| starts(tries) == 1).await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(keeper, door, 20, |k| helper_entry(k).next.is_none()).await;
+    assert_eq!(
+        helper_entry(keeper).earlier[0].template.as_deref(),
+        Some(t1.as_str())
+    );
+    (v1, t1)
+}
+
+/// A charter change of the model credential's variable renders v1's
+/// fields as another template; the session on v1 stays on the template it
+/// started on, which v1 recorded when it stopped serving new sessions. The
+/// keeper looks for actors on that name, finds the session, and keeps v1.
+/// Fails when the keeper looks for actors on what the charter renders
+/// today, which no actor is on, and drops a version a session is on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_with_a_session_on_it_is_kept_after_a_charter_change() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let (v1, t1) = switched_with_a_session_on_v1(&keeper, &door, &tries).await;
+    credential_env_changes(&keeper).await;
+    let mut entry = helper_entry(&keeper);
+    entry.earlier.clear();
+    assert_ne!(
+        tenir_keeper::materialise::serving_template(
+            &PlacedAgent {
+                version: Some(tenir_record::Name::new(v1.clone()).unwrap()),
+                ..PlacedAgent::of(
+                    &workload("growth/release-helper"),
+                    &record.workloads[&workload("growth/release-helper")].workload,
+                    None
+                )
+                .unwrap()
+            },
+            &main_now(&keeper).charters[&lab()]
+        ),
+        Some(t1.clone()),
+        "the charter now renders v1's fields as another template"
+    );
+    let statuses = ticks_for(&keeper, &door, 4).await;
+    let drop = tenir_keeper::versions::drop_title(&workload("growth/release-helper"), &v1, &lab());
+    assert!(!opened_titles(&statuses).contains(&drop), "{statuses:#?}");
+    assert_eq!(helper_entry(&keeper).earlier.len(), 1, "v1 is kept");
+}
+
+/// After a charter change of the model credential's variable, the form of
+/// v1 renders another template than the one v1 served with: accepting it
+/// again is no going back, but a new version, placed beside and tried like
+/// any other. Fails when going back serves new sessions a template that
+/// never served.
+#[tokio::test(flavor = "multi_thread")]
+async fn going_back_to_a_form_the_charter_now_renders_otherwise_is_a_new_version() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let (v1, _) = switched_with_a_session_on_v1(&keeper, &door, &tries).await;
+    credential_env_changes(&keeper).await;
+    *tries.seen.lock().unwrap() = None;
+    owner_edits(&keeper, |t| t.replace("sha256:5ce1a3c5", "sha256:4be1a3c5")).await;
+    let statuses = tick_until(&keeper, &door, 20, |_| starts(&tries) == 2).await;
+    // The charter change here comes round the renderer, so the keeper also
+    // opens its decision about the generated files; the agent's own change
+    // is the one that counts.
+    let titles: Vec<String> = opened_titles(&statuses)
+        .into_iter()
+        .filter(|t| t.starts_with("Place ") || t.starts_with("Give "))
+        .collect();
+    assert_eq!(
+        titles,
+        [tenir_keeper::materialise::beside_title(
+            &workload("growth/release-helper"),
+            &lab()
+        )],
+        "placed beside and tried, not served again at once"
+    );
+    let next = helper_entry(&keeper).next.unwrap();
+    assert_ne!(
+        next.version_name().unwrap().as_str(),
+        v1,
+        "a name of its own"
+    );
+}
+
+/// A trial runner that records which images it was asked to wrap, and wraps
+/// none.
+#[derive(Default)]
+struct WrapsSeen(std::sync::Mutex<Vec<String>>);
+
+impl Trials for WrapsSeen {
+    fn wrap<'a>(
+        &'a self,
+        key: &'a str,
+        _image: &'a str,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Wrap> + Send + 'a>> {
+        self.0.lock().unwrap().push(key.to_owned());
+        Box::pin(async { Wrap::Failed("its image cannot be wrapped: no such manifest".into()) })
+    }
+
+    fn clean_wrap<'a>(&'a self, _key: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+
+    fn advance<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+        _record: &'a Snapshot,
+        _cluster: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Progress> + Send + 'a>> {
+        Box::pin(async { Progress::Running })
+    }
+
+    fn clean<'a>(
+        &'a self,
+        _declaration: &'a Declaration,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+}
+
+/// An accepted new version that reaches a model credential the charter no
+/// longer defines cannot be rendered beside the version that serves; main,
+/// which does not hold it, renders. The failure is that agent's alone: it
+/// is said as its placement's, and an agent later in the record's order is
+/// still placed, and a task still asked to be wrapped. Fails when the
+/// failure is taken for a placed agent that no longer renders, which made
+/// every later agent and task wait.
+#[tokio::test]
+async fn a_new_version_that_cannot_be_rendered_beside_is_that_agent_s_failure_alone() {
+    let base = a_task_beside_a_placed_agent();
+    let base = with(
+        &base,
+        &build(&base, &["claims/intake", "growth/release-helper"]),
+    );
+    let notes =
+        String::from_utf8(base.files["workloads/growth/notes/workload.yaml"].clone()).unwrap();
+    let wiki = notes.replace("sha256:7a1c3e5f", "sha256:9c1c3e5f");
+    let record = with(
+        &base,
+        &Files::from([
+            ("workloads/growth/notes/workload.yaml".to_owned(), None),
+            (
+                "workloads/growth/wiki/workload.yaml".to_owned(),
+                Some(wiki.into_bytes()),
+            ),
+        ]),
+    );
+    let record = edited(&record, |t| {
+        t.replace("sha256:4be1a3c5", "sha256:5ce1a3c5")
+            .replace("model: growth-openai", "model: growth-gone")
+    });
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let packs = packs();
+    let planned = plan(&record, &lab(), &packs, &inputs());
+    let pending = pending(&record, &lab(), &planned);
+    let mut said = BTreeMap::new();
+    let wraps = WrapsSeen::default();
+    let status = materialise(
+        &host,
+        &wraps,
+        &record,
+        &lab(),
+        &record.platforms[&lab()],
+        &packs,
+        "tenir/",
+        &Closed::default(),
+        &pending,
+        &mut said,
+    )
+    .await
+    .unwrap();
+    let own = said
+        .get(&workload("growth/release-helper"))
+        .unwrap_or_else(|| panic!("{status:?} {said:#?}"));
+    assert!(
+        own.starts_with("its placement cannot be rendered") && own.contains("growth-gone"),
+        "{own}"
+    );
+    assert!(
+        matches!(&status, Some(Status::Opened { title, .. }) if title == "Place growth/wiki on lab"),
+        "an agent later in the order is placed: {status:?} {said:?}"
+    );
+    // The task after it in the record's order was asked to be wrapped.
+    assert_eq!(*wraps.0.lock().unwrap(), ["growth.triage"]);
+}
+
+/// The owner's pull request that changed release-helper, by its title.
+async fn owner_change_ref(keeper: &DoorKeeper) -> tenir_githost::ChangeRef {
+    for number in 1.. {
+        let change = tenir_githost::ChangeRef {
+            number,
+            branch: String::new(),
+        };
+        let status = keeper.host.change(&change).await.unwrap();
+        if status.title == "Change release-helper" {
+            return change;
+        }
+    }
+    unreachable!()
+}
+
+/// When the comments of the pull request that brought a held change cannot
+/// be read, Tenir posts nothing: it cannot tell whether it said the hold
+/// already. Once they can be read it says it once, and from then on reads
+/// them no more for that hold. Fails when a failed read is taken for no
+/// comment, which posted the hold again on every tick.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_is_said_once_and_never_when_the_comments_cannot_be_read() {
+    let base = edited(&fixture(), |t| {
+        t.replace("  per: session\n", "  per: session\n  moveEveryone: true\n")
+    });
+    let record = with(
+        &base,
+        &build(
+            &base,
+            &["claims/intake", "growth/notes", "growth/release-helper"],
+        ),
+    );
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    owner_edits(&keeper, |t| {
+        t.replace("files: [/data]", "files: [/cache]")
+            .replace("  moveEveryone: true\n", "")
+    })
+    .await;
+    let owners = owner_change_ref(&keeper).await;
+    keeper.host.refuse_reading_comments(&owners, true);
+    ticks_for(&keeper, &door, 3).await;
+    keeper.host.refuse_reading_comments(&owners, false);
+    let said = |keeper: &DoorKeeper| {
+        bodies(keeper, &owners)
+            .into_iter()
+            .filter(|b| b.contains("<!-- tenir:version-held "))
+            .count()
+    };
+    assert_eq!(said(&keeper), 0, "nothing posted while unread");
+    ticks_for(&keeper, &door, 2).await;
+    assert_eq!(said(&keeper), 1, "said once");
+    let reads = keeper.host.comments_read(&owners);
+    ticks_for(&keeper, &door, 3).await;
+    assert_eq!(said(&keeper), 1, "still once");
+    assert_eq!(
+        keeper.host.comments_read(&owners),
+        reads + 1,
+        "read no more for the hold, the test's own read aside"
+    );
+}
+
+/// A trial's pass counts for the template it ran on. Between the pass of a
+/// next version and the merge of its switch, a charter change of the model
+/// credential's variable renders that version as another template, which
+/// was never tried: the switch made on the old charter is closed, since
+/// main moved past it, and the keeper tries the version again before it
+/// gives it to new sessions. Fails when the pass is taken for the new
+/// template too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_charter_change_between_the_pass_and_the_switch_tries_the_version_again() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    // Up to the switch's change, opened and not merged.
+    let switch = tenir_keeper::serving_trial::switch_title(
+        &workload("growth/release-helper"),
+        "v5ce1a3c5",
+        &lab(),
+    );
+    let mut opened = false;
+    for _ in 0..20 {
+        let statuses = ticks_for(&keeper, &door, 1).await;
+        if opened_titles(&statuses).contains(&switch) {
+            opened = true;
+            break;
+        }
+    }
+    assert!(opened, "the switch's change opened");
+    assert!(helper_entry(&keeper).next.is_some(), "not merged yet");
+    credential_env_changes(&keeper).await;
+    tick_until(&keeper, &door, 30, |k| helper_entry(k).next.is_none()).await;
+    assert_eq!(starts(&tries), 2, "tried again before the switch");
 }
 
 /// The scenario growth/notes is proven with in these tests: one request,

@@ -1,0 +1,8 @@
+# The accepted file changed its callers since the next version was placed beside: the switch is held to the accepted file, and refused.
+base: agents-new-version-beside-then-changed
+author: tenir[bot]
+passes: false
+errors: ["with another serve than its accepted file"]
+expect:
+  - { change: "agent growth/release-helper gives new sessions its version v9f8e7d6c on lab", outcome: allowed, why: "Tenir's own notes in platform.yaml" }
+  - { change: "generated platform/lab/apps/growth/release-helper.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

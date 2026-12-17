@@ -1359,11 +1359,23 @@ pub const RESUME_STEP: &str = "resume-check";
 /// `prove-<team>-<agent>-<digest12>`.
 pub fn stem(entry: &PlacedAgent) -> String {
     format!(
-        "prove-{}-{}-{}",
+        "prove-{}-{}-{}{}",
         entry.workload.team,
         entry.workload.name,
+        version_tag(entry)
+            .map(|t| format!("{t}-"))
+            .unwrap_or_default(),
         crate::checks::scenario::short(&entry.image)
     )
+}
+
+/// The name of the version `entry` serves, as a stem or a branch carries
+/// it, with no dash, when the entry names it: a version placed beside
+/// another, such as a resize, which keeps the image of the version it
+/// resizes and so needs a proof of its own. Nothing for a version its image
+/// names, whose stem and branch stay as they always were.
+pub fn version_tag(entry: &PlacedAgent) -> Option<String> {
+    entry.version.as_ref().map(|v| v.as_str().replace('-', ""))
 }
 
 /// The latest proof of `entry`'s image, the version that serves, in
@@ -1920,6 +1932,31 @@ mod tests {
             assert_eq!(placed_by(&proof), Some(12));
             assert!(proves(&proof, Some(12)) && !proves(&proof, Some(13)) && proves(&proof, None));
         }
+    }
+
+    /// A version its image names keeps the stem it always had. A version
+    /// that names itself, such as a resize, which keeps the image of the
+    /// version it resizes, has a stem of its own, which neither stem begins
+    /// the other's: the proof of the one is never read as the other's.
+    /// Fails when the stem comes from the image alone.
+    #[test]
+    fn a_resize_is_proven_under_a_stem_of_its_own() {
+        let (first, dir) = notes_entry(|t| t.to_owned());
+        let resized = notes_entry(|t| t.replace("memory: 512Mi", "memory: 384Mi")).1;
+        let w = first.workload.clone();
+        let serving = first
+            .beside(&w, &resized.workload)
+            .unwrap()
+            .switched()
+            .unwrap()
+            .unwrap();
+        assert!(serving.version.is_some(), "a resize names itself");
+        assert_eq!(stem(&first), "prove-growth-notes-7a1c3e5f90b2");
+        let (old, new) = (stem(&first), stem(&serving));
+        assert_ne!(old, new);
+        assert!(!new.starts_with(&format!("{old}-")) && !old.starts_with(&format!("{new}-")));
+        assert!(version_tag(&serving).is_some_and(|t| !t.contains('-')));
+        let _ = dir;
     }
 
     /// The fixture's notes, placed as accepted, with `edit` made to its file.

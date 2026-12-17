@@ -187,7 +187,9 @@ pub fn classify(changes: &[Change], packs: &dyn PackIndex) -> Vec<Classified> {
                 // hold it to.
                 Change::PlatformAdded { cluster }
                 | Change::ComponentNoted { cluster, .. }
-                | Change::AgentServes { cluster, .. } => (
+                | Change::AgentServes { cluster, .. }
+                | Change::AgentVersionServes { cluster, .. }
+                | Change::AgentVersionDropped { cluster, .. } => (
                     Subject::PlatformNote {
                         cluster: cluster.clone(),
                     },

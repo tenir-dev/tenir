@@ -200,6 +200,26 @@ pub enum Change {
         cluster: Name,
         workload: WorkloadRef,
     },
+    /// A placed agent's next version, whose trial passed, becomes the
+    /// version new sessions get: its entry is the next version's, and the
+    /// version that served joins the earlier ones, which its sessions stay
+    /// on. Nothing else of the entry changes. Tenir's own, as the change
+    /// that lets an agent's callers in is: the next version was placed
+    /// beside with the charter's approval, and the entry is held to the
+    /// accepted file by [`crate::placement::placements`].
+    AgentVersionServes {
+        cluster: Name,
+        workload: WorkloadRef,
+        version: Name,
+    },
+    /// An earlier version of a placed agent goes from its entry, and
+    /// nothing else changes: Tenir found no actor on its template, and the
+    /// team's session driver deletes the template. Tenir's own.
+    AgentVersionDropped {
+        cluster: Name,
+        workload: WorkloadRef,
+        version: Name,
+    },
 
     /// A file under `system/`, `apps/` or `ax/`, or `REBUILD.md`.
     Generated {
@@ -345,6 +365,22 @@ impl fmt::Display for Change {
             Change::AgentServes { cluster, workload } => {
                 write!(f, "agent {workload} lets its callers in on {cluster}")
             }
+            Change::AgentVersionServes {
+                cluster,
+                workload,
+                version,
+            } => write!(
+                f,
+                "agent {workload} gives new sessions its version {version} on {cluster}"
+            ),
+            Change::AgentVersionDropped {
+                cluster,
+                workload,
+                version,
+            } => write!(
+                f,
+                "agent {workload} drops its version {version} on {cluster}"
+            ),
             Change::Generated { path, how } => write!(f, "generated {path} {how}"),
             Change::Patch { cluster, file, how } => write!(f, "patch {cluster}/{file} {how}"),
             Change::Gate { path, how } => write!(f, "gate {path} {how}"),
@@ -352,6 +388,15 @@ impl fmt::Display for Change {
             Change::Outside { path, how } => write!(f, "outside {path} {how}"),
         }
     }
+}
+
+/// The earlier version of `before` whose drop alone gives `after`.
+fn dropped_version(before: &PlacedAgent, after: &PlacedAgent) -> Option<Name> {
+    before
+        .earlier
+        .iter()
+        .find(|e| before.dropped(&e.name).as_ref() == Some(after))
+        .map(|e| e.name.clone())
 }
 
 /// Every difference between `base` and `head`, in a stable order.
@@ -632,6 +677,27 @@ fn platform_changes(
                     } == *before =>
             {
                 out.push(Change::AgentServes { cluster, workload });
+            }
+            // Only the next version became the version new sessions get.
+            (Some(before), Some(after))
+                if before.switched().and_then(Result::ok).as_ref() == Some(&after.unrecorded()) =>
+            {
+                out.push(Change::AgentVersionServes {
+                    cluster,
+                    version: after
+                        .version_name()
+                        .unwrap_or_else(|_| workload.name.clone()),
+                    workload,
+                });
+            }
+            // Only one earlier version went.
+            (Some(before), Some(after)) if dropped_version(before, after).is_some() => {
+                out.push(Change::AgentVersionDropped {
+                    cluster,
+                    workload,
+                    version: dropped_version(before, after)
+                        .unwrap_or_else(|| before.workload.name.clone()),
+                });
             }
             (Some(before), Some(after)) if before != after => out.push(Change::WorkloadReplaced {
                 cluster,

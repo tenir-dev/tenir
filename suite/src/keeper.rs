@@ -172,6 +172,20 @@ impl Probe for SuiteProbe<'_> {
         };
         probe.access_policy(atespace).await
     }
+    /// As the keeper reads them: with the keeper's own token, as Agent
+    /// Substrate's global viewer, through a port-forward to the API.
+    async fn actor_templates(&self, atespace: &str) -> Result<Vec<String>, String> {
+        let config = self
+            .api
+            .config(self.cluster)
+            .map_err(|e| format!("{e:#}"))?;
+        let probe = KubeProbe {
+            reader: self.kube.reader.clone(),
+            canary: Canary::new(String::new()),
+            substrate: Some(config),
+        };
+        probe.actor_templates(atespace).await
+    }
     /// As the keeper fetches them: over TLS verified by Substrate's
     /// `servicedns` trust bundle alone, for the Service's name.
     async fn issuer_keys(

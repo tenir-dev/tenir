@@ -1,0 +1,8 @@
+# Tenir would place beside release-helper a next version that serves per tenant: refused, since every version of an agent shares per and tenantsFrom.
+base: agents-new-version
+author: tenir[bot]
+passes: false
+errors: ["every version of an agent shares them"]
+expect:
+  - { change: "workload growth/release-helper replaced on lab: next", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/release-helper.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

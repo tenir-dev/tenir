@@ -168,10 +168,11 @@ fn pause(tries: u32, first: Duration, cap: Duration) -> Duration {
 /// its leftover changes finds the agent it proves.
 fn branch(prefix: &str, entry: &PlacedAgent, placed: Option<u64>) -> String {
     format!(
-        "{prefix}prove/{}/{}-{}p{}",
+        "{prefix}prove/{}/{}-{}{}p{}",
         entry.workload.team,
         entry.workload.name,
         crate::checks::scenario::short(&entry.image),
+        agent_proof::version_tag(entry).unwrap_or_default(),
         placed.unwrap_or(0)
     )
 }
@@ -255,7 +256,7 @@ where
         // long it has run, so that the words move on while it runs.
         // What the status says while the Job runs: words that stay the same
         // while it runs; how long it has run goes in the tick's status alone
-        // ([`Self::agent_proofs`]). The version's name is its image's, which
+        // ([`Self::agent_proofs`]). The version's name, which
         // two agents on one image share: it is said as this agent's.
         let running = |_: &Timestamp| {
             let runs: u32 = plan.scenarios.iter().map(|s| s.runs).sum();
@@ -518,7 +519,9 @@ where
                     continue;
                 }
             }
-            let version = tenir_packs::render::version_name(&entry.image).map_err(Error::Change)?;
+            // The version that serves, as the record names it: a version
+            // beside it is not proven as this one.
+            let version = entry.version_name().map_err(Error::Change)?;
             let placement = placed.map(|n| format!("#{n}")).unwrap_or_default();
             match self
                 .prove_agent_version(record, platform, trials, entry, &version, &placement)
@@ -622,8 +625,7 @@ where
         let mut holders = Vec::new();
         for job in jobs.into_iter().filter(|j| j.proof.is_some()) {
             let placed = platform.agents.iter().any(|a| {
-                a.workload == job.workload
-                    && tenir_packs::render::version_name(&a.image).is_ok_and(|v| v == job.version)
+                a.workload == job.workload && a.version_name().is_ok_and(|v| v == job.version)
             });
             let pair = (job.workload, job.version);
             if placed || proven.contains(&pair) {

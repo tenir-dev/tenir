@@ -934,3 +934,181 @@ fn an_agent_is_placed_again_only_when_its_templates_stay_the_same() {
         "no case changes {uncovered:?}, which the rule lets through"
     );
 }
+
+/// A placed agent's file names every live version of its entry. With one
+/// version it is the file of that version alone, as it always was. With a
+/// next version beside, new sessions still get the version that serves,
+/// the next version has its template, made with its own model, the egress
+/// keeps both models' hosts, and the team's trial account is among the
+/// callers, which the driver admits on a candidate route alone. Once the
+/// next version serves, the file gives it to new sessions, keeps the
+/// earlier version's template for its sessions, carries the "move
+/// everyone" mark of the version that serves, and lists the trial account
+/// no more. Fails when a version's template is made with another
+/// version's model, or when the trial account stays a caller with no
+/// version to try.
+#[test]
+fn a_placed_agent_s_file_names_each_live_version_and_one_version_renders_as_before() {
+    use tenir_packs::render::agent::placed_agent_file;
+    use tenir_record::agent::trial_caller;
+    use tenir_record::platform::PlacedAgent;
+
+    let snapshot = tree();
+    let mut charter = charter_with_credential(&snapshot);
+    charter.credentials.insert(
+        name("growth-anthropic"),
+        serde_json::from_value::<Credential>(serde_json::json!({
+            "host": "api.anthropic.com", "env": "ANTHROPIC_API_KEY"
+        }))
+        .unwrap(),
+    );
+    let (w, workload) = release_helper(&snapshot);
+    let first = PlacedAgent::of(&w, &workload, None).unwrap();
+    let alone = placed_agent_file(&first, &charter).unwrap();
+    let version = only_version(&workload);
+    let new = version.name.clone();
+    assert_eq!(
+        alone,
+        agent_file(&w, &workload, vec![version], new.clone(), &charter, false).unwrap(),
+        "one version renders as before"
+    );
+
+    let mut next = workload.clone();
+    next.image = ImageRef::parse(
+        "ghcr.io/acme/agents/release-helper@sha256:9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0",
+    )
+    .unwrap();
+    next.reach.model = Some(name("growth-anthropic"));
+    let beside = first.beside(&w, &next).unwrap();
+    let file = placed_agent_file(&beside, &charter).unwrap();
+    assert_eq!(file.validate(), vec![]);
+    let text = serde_saphyr::to_string(&file).unwrap();
+    let driver = AgentFile::read_for_driver(&text).unwrap();
+    let names: Vec<&str> = file
+        .settings
+        .versions
+        .iter()
+        .map(|v| v.name.as_str())
+        .collect();
+    assert_eq!(names, [new.as_str(), "v9f8e7d6c"]);
+    assert!(driver.usable(&name("v9f8e7d6c")).is_some());
+    assert_eq!(file.settings.new_sessions, new);
+    assert_eq!(file.settings.move_everyone, None);
+    let trial = trial_caller(&w.team).unwrap();
+    assert!(file.settings.callers.contains(&trial));
+    assert!(
+        alone
+            .settings
+            .callers
+            .iter()
+            .all(|c| file.settings.callers.contains(c))
+    );
+    assert_eq!(
+        file.templates[0], alone.templates[0],
+        "the version that serves keeps its template"
+    );
+    let env = |i: usize| -> Vec<String> {
+        file.templates[i].template.containers[0]
+            .env
+            .iter()
+            .map(|e| e.name.clone())
+            .collect()
+    };
+    assert!(
+        env(1).contains(&"ANTHROPIC_API_KEY".to_owned()),
+        "{:?}",
+        env(1)
+    );
+    assert!(
+        !env(0).contains(&"ANTHROPIC_API_KEY".to_owned()),
+        "{:?}",
+        env(0)
+    );
+    let hosts = serde_json::to_string(&file.egress).unwrap();
+    assert!(
+        hosts.contains("api.openai.com") && hosts.contains("api.anthropic.com"),
+        "{hosts}"
+    );
+
+    let mut serving = beside.switched().unwrap().unwrap();
+    serving.serve.move_everyone = true;
+    let after = placed_agent_file(&serving, &charter).unwrap();
+    assert_eq!(after.validate(), vec![]);
+    let names: Vec<&str> = after
+        .settings
+        .versions
+        .iter()
+        .map(|v| v.name.as_str())
+        .collect();
+    assert_eq!(names, ["v9f8e7d6c", new.as_str()]);
+    assert_eq!(after.settings.new_sessions.as_str(), "v9f8e7d6c");
+    assert_eq!(after.settings.move_everyone, Some(name("v9f8e7d6c")));
+    assert!(!after.settings.callers.contains(&trial));
+    assert_eq!(
+        after.templates[1], alone.templates[0],
+        "the earlier version's template stays"
+    );
+    assert_eq!(
+        after.templates[0].name, file.templates[1].name,
+        "the tried template serves"
+    );
+}
+
+/// Going back to an earlier version is refused when the head's charter no
+/// longer renders its form as the template the version recorded when it
+/// stopped serving new sessions: that template never served. With the
+/// same charter it passes. Fails when the gate takes field equality alone.
+#[test]
+fn going_back_is_refused_when_the_charter_renders_the_earlier_form_otherwise() {
+    use tenir_packs::render::agent::back_faults;
+    use tenir_record::platform::PlacedAgent;
+
+    let mut snapshot = tree();
+    let charter = charter_with_credential(&snapshot);
+    snapshot.charters.insert(name("lab"), charter.clone());
+    let (w, workload) = release_helper(&snapshot);
+    let first = PlacedAgent::of(&w, &workload, None).unwrap();
+    let recorded = tenir_packs::render::agent::placed_agent_file(&first, &charter)
+        .unwrap()
+        .templates[0]
+        .name
+        .clone();
+    let mut next = workload.clone();
+    next.image = ImageRef::parse(
+        "ghcr.io/acme/agents/release-helper@sha256:9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0",
+    )
+    .unwrap();
+    let serving = first
+        .beside(&w, &next)
+        .unwrap()
+        .switched()
+        .unwrap()
+        .unwrap()
+        .recording(Some(recorded));
+    let back = serving.back_to(&w, &workload).unwrap().unwrap();
+    let platform = |entry: PlacedAgent| {
+        let mut s = snapshot.clone();
+        let p = s.platforms.values_mut().next().unwrap();
+        p.agents = vec![entry];
+        s
+    };
+    let base = platform(serving);
+    let head = platform(back);
+    assert_eq!(back_faults(&base, &head), Vec::new(), "the same charter");
+    let mut changed = head.clone();
+    let mut credential = changed.charters[&name("lab")].credentials[&name("growth-openai")].clone();
+    credential.env = Some("LLM_API_KEY".into());
+    changed
+        .charters
+        .get_mut(&name("lab"))
+        .unwrap()
+        .credentials
+        .insert(name("growth-openai"), credential);
+    let faults = back_faults(&base, &changed);
+    assert_eq!(faults.len(), 1, "{faults:#?}");
+    assert!(
+        faults[0].message.contains("that template never served"),
+        "{}",
+        faults[0].message
+    );
+}

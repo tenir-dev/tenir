@@ -215,18 +215,22 @@ impl Run {
 /// `resumeWithin` from a measured start. Once an agent is placed and its
 /// callers are let in, its scenarios prove it, each run in a fresh session
 /// through the door's candidate route, and the proof times one resume
-/// against `resumeWithin`. Tenir does not yet place a new version over a
-/// placed agent or take one off, so `moveEveryone` is accepted and no file
-/// Tenir renders marks a version with it. A change of a placed
+/// against `resumeWithin`. Tenir does not yet take a placed agent off. A
+/// change of a placed
 /// agent's `callers`, `resumeWithin`, `answerWithin`, `suspendAfter`,
 /// `sessions` or `moveEveryone`, here, of `keep.saveEvery`, of the hosts,
 /// repositories and agents it reaches, or of its `atOnce` is no new
 /// version: once it is accepted, Tenir places the agent again, and the
 /// change holds once the door serves the new placement and the team's
-/// session driver has read it. A change of `per`, `tenantsFrom` or `ready`
-/// here, or of its image, its limits, its kept directories or its model is
-/// a new version, and a change that holds one waits whole, the placed
-/// callers and reach staying in force.
+/// session driver has read it. A change of `ready` here, or of its image,
+/// its limits, its kept directories or its model is a new version: Tenir
+/// places the accepted file beside the version that serves, whole, tries it
+/// through its candidate route before it serves anyone, and once it passes
+/// gives it to new sessions; the sessions on the version that served stay
+/// on it, or move to the new one at their next suspend when it is marked
+/// `moveEveryone`, and Tenir drops that version once no session is on it.
+/// A change of `per` or `tenantsFrom`, which every version shares, waits
+/// whole, the placed callers and reach staying in force.
 ///
 /// What a caller sees. A request that comes while its session is being
 /// suspended waits for the suspend, up to 2 seconds, and is then let in, and
@@ -376,10 +380,10 @@ pub struct Serve {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<Sessions>,
     /// Marks this version "move everyone": each session is to move to it at
-    /// its next suspend, instead of finishing on the version it started on.
-    /// The session driver moves the sessions to a version its file marks so;
-    /// Tenir places no new version over a placed agent yet, so no file it
-    /// renders carries the mark. It keeps the same files as the version it replaces. The mark
+    /// its next suspend, instead of finishing on the version it started on,
+    /// once it serves new sessions: the session driver moves the sessions to
+    /// the version its file marks so. It keeps the same files as the version
+    /// it replaces. The mark
     /// holds for the version it came with and for no later one: a later
     /// version that carries it still is refused, and one without it moves
     /// nobody.
@@ -824,6 +828,21 @@ impl Workload {
             && ready(self) == ready(other)
             && limits(self) == limits(other)
             && files(self) == files(other)
+    }
+
+    /// This file with its memory limit set to `memory`, as the keeper's own
+    /// resize writes it. A resize of an agent is a new version, and the
+    /// "move everyone" mark holds for the version it came with alone, so the
+    /// resize drops it: a resize that kept it would be refused.
+    pub fn resized_memory(&self, memory: Quantity) -> Self {
+        let mut resized = self.clone();
+        if let Some(allocation) = resized.allocation.as_mut() {
+            allocation.memory = memory;
+        }
+        if let Some(serve) = resized.serve.as_mut() {
+            serve.move_everyone = false;
+        }
+        resized
     }
 
     /// The directories the workload keeps, in the order written.

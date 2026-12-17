@@ -52,14 +52,15 @@ jobs:
   # a job of its own on two, "two nodes, agent-first", whenever the input
   # names it as a word of the list or names nothing (a full run); on one
   # node, the suite leaves it out of a full run, and says so, or reports it
-  # NOT RUN when it is named. agent-sessions, agent-fault-worker and
-  # agent-remove-tenir run on the platform agent-first leaves, so the job on
-  # two nodes runs the four, in that order, whenever the list names any of
-  # them; agent-remove-tenir takes Tenir away, so it is the last. The one-node job is not started when
-  # the list names nothing else. agent-upgrade builds a platform of its own
-  # with an agent at the previous release of Agent Substrate, which it takes
-  # away first, so it runs in a third job, "two nodes, agent-upgrade", beside
-  # the others, whenever the list names it or names nothing.
+  # NOT RUN when it is named. agent-sessions, agent-fault-worker,
+  # agent-version and agent-remove-tenir run on the platform agent-first
+  # leaves, so the job on two nodes runs the five, in that order, whenever
+  # the list names any of them; agent-remove-tenir takes Tenir away, so it
+  # is the last. The one-node job is not started when the list names
+  # nothing else. agent-upgrade builds a platform of its own with an agent
+  # at the previous release of Agent Substrate, which it takes away first,
+  # so it runs in a third job, "two nodes, agent-upgrade", beside the
+  # others, whenever the list names it or names nothing.
   # agent-called-by-task builds a platform of its own too, with an agent and
   # AX for a task that calls it, so it runs in a fourth job, "two nodes,
   # agent-called-by-task", on the same terms. A candidate's
@@ -89,7 +90,7 @@ jobs:
             else
               others=0
               for name in "${chosen[@]}"; do
-                if [[ "${name}" == agent-first || "${name}" == agent-sessions || "${name}" == agent-fault-worker || "${name}" == agent-remove-tenir ]]; then two=true
+                if [[ "${name}" == agent-first || "${name}" == agent-sessions || "${name}" == agent-fault-worker || "${name}" == agent-version || "${name}" == agent-remove-tenir ]]; then two=true
                 elif [[ "${name}" == agent-upgrade ]]; then upgrade=true
                 elif [[ "${name}" == agent-called-by-task ]]; then task=true
                 else others=$((others + 1)); fi
@@ -99,7 +100,7 @@ jobs:
           fi
           clusters="$(jq -cn --arg scenarios "${SCENARIOS}" --argjson one "${one}" --argjson two "${two}" --argjson upgrade "${upgrade}" --argjson task "${task}" '
             [ (if $one then {name: "one node", nodes: 1, scenarios: $scenarios} else empty end),
-              (if $two then {name: "two nodes, agent-first", nodes: 2, scenarios: "agent-first agent-sessions agent-fault-worker agent-remove-tenir"} else empty end),
+              (if $two then {name: "two nodes, agent-first", nodes: 2, scenarios: "agent-first agent-sessions agent-fault-worker agent-version agent-remove-tenir"} else empty end),
               (if $upgrade then {name: "two nodes, agent-upgrade", nodes: 2, scenarios: "agent-upgrade"} else empty end),
               (if $task then {name: "two nodes, agent-called-by-task", nodes: 2, scenarios: "agent-called-by-task"} else empty end) ]')"
           echo "clusters=${clusters}" >> "${GITHUB_OUTPUT}"
@@ -168,8 +169,8 @@ jobs:
           code=0
           suite/run.sh "${chosen[@]}" 2>&1 | tee "${RUNNER_TEMP}/suite.log" || code=$?
           if [[ "${code}" == 3 && "${TENIR_SUITE_NODES}" == 1 ]] \
-            && ! grep '^NOT RUN ' "${RUNNER_TEMP}/suite.log" | grep -qvE '^NOT RUN agent-(first|sessions|fault-worker|remove-tenir|upgrade|called-by-task): it needs a cluster of 2 nodes'; then
-            echo "::notice title=agent-first::not run on one node; the jobs on two nodes run agent-first, agent-sessions, agent-fault-worker, agent-remove-tenir, agent-upgrade and agent-called-by-task"
+            && ! grep '^NOT RUN ' "${RUNNER_TEMP}/suite.log" | grep -qvE '^NOT RUN agent-(first|sessions|fault-worker|version|remove-tenir|upgrade|called-by-task): it needs a cluster of 2 nodes'; then
+            echo "::notice title=agent-first::not run on one node; the jobs on two nodes run agent-first, agent-sessions, agent-fault-worker, agent-version, agent-remove-tenir, agent-upgrade and agent-called-by-task"
             exit 0
           fi
           exit "${code}"
