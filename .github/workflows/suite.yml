@@ -26,6 +26,12 @@ on:
         description: The ID of a manual run of the release workflow on this commit, with candidate set, whose acceptance to run. Empty runs the scenarios on this checkout.
         required: false
         default: ""
+      nodes:
+        description: The nodes of the cluster for the named scenarios that need one node only. With 2 they get the room of a second node, which a full platform with a pool of workers needs on this runner; a verdict that depends on the cluster's room may then differ from a run on one node. It needs a list of scenarios. A candidate's acceptance ignores it.
+        required: false
+        type: choice
+        options: ["1", "2"]
+        default: "1"
 
 permissions:
   contents: read
@@ -61,8 +67,12 @@ jobs:
   # at the previous release of Agent Substrate, which it takes away first,
   # so it runs in a third job, "two nodes, agent-upgrade", beside the
   # others, whenever the list names it or names nothing. A candidate's
-  # acceptance runs on one node, as before. The workflow is green when every
-  # job it started is.
+  # acceptance runs on one node, as before. With the input nodes set to 2,
+  # the job for the scenarios that need one node only makes a cluster of two
+  # instead: on this runner one node counts 4 CPUs, and a platform built with
+  # Agent Substrate's database and a pool of four workers asks for more, so
+  # its workers stay pending. The workflow is green when every job it
+  # started is.
   plan:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -73,8 +83,19 @@ jobs:
         env:
           SCENARIOS: ${{ inputs.scenarios }}
           CANDIDATE: ${{ inputs.candidate }}
+          NODES: ${{ inputs.nodes }}
         run: |
           read -r -a chosen <<< "${SCENARIOS}"
+          # The cluster of the scenarios that need one node only: one node,
+          # or two when the run asks for it and is no acceptance.
+          others_nodes=1
+          if [[ -z "${CANDIDATE}" && "${NODES}" == 2 ]]; then others_nodes=2; fi
+          # With no list the suite would run every scenario on those two
+          # nodes, the agents' ones too, which have jobs of their own.
+          if ((others_nodes == 2 && ${#chosen[@]} == 0)); then
+            echo "::error title=nodes::nodes 2 needs a list of scenarios"
+            exit 1
+          fi
           one=true
           two=false
           upgrade=false
@@ -84,16 +105,23 @@ jobs:
               upgrade=true
             else
               others=0
+              rest=()
               for name in "${chosen[@]}"; do
                 if [[ "${name}" == agent-first || "${name}" == agent-sessions || "${name}" == agent-fault-worker || "${name}" == agent-version || "${name}" == agent-remove-tenir ]]; then two=true
                 elif [[ "${name}" == agent-upgrade ]]; then upgrade=true
-                else others=$((others + 1)); fi
+                else
+                  others=$((others + 1))
+                  rest+=("${name}")
+                fi
               done
               ((others > 0)) || one=false
+              # On two nodes the suite would run the agents' scenarios of the
+              # list too, which have jobs of their own: leave them out.
+              if ((others_nodes == 2)); then SCENARIOS="${rest[*]}"; fi
             fi
           fi
-          clusters="$(jq -cn --arg scenarios "${SCENARIOS}" --argjson one "${one}" --argjson two "${two}" --argjson upgrade "${upgrade}" '
-            [ (if $one then {name: "one node", nodes: 1, scenarios: $scenarios} else empty end),
+          clusters="$(jq -cn --arg scenarios "${SCENARIOS}" --argjson one "${one}" --argjson two "${two}" --argjson upgrade "${upgrade}" --argjson others "${others_nodes}" '
+            [ (if $one then {name: (if $others == 2 then "two nodes, the others" else "one node" end), nodes: $others, scenarios: $scenarios} else empty end),
               (if $two then {name: "two nodes, agent-first", nodes: 2, scenarios: "agent-first agent-sessions agent-fault-worker agent-version agent-remove-tenir"} else empty end),
               (if $upgrade then {name: "two nodes, agent-upgrade", nodes: 2, scenarios: "agent-upgrade"} else empty end) ]')"
           echo "clusters=${clusters}" >> "${GITHUB_OUTPUT}"
