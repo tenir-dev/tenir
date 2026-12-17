@@ -473,8 +473,11 @@ func (s *store) handler() http.Handler {
 		})
 	}
 	// Anything else is a 404 for GET and POST, and a 405 for other methods.
+	// The call path takes DELETE too, which ends the session it names on
+	// the other agent.
 	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		called := callPath != "" && strings.HasPrefix(r.URL.Path, callPath)
+		if r.Method != http.MethodGet && r.Method != http.MethodPost && !called {
 			methods(w, r, "GET", "POST")
 			return
 		}
@@ -492,7 +495,7 @@ func (s *store) handler() http.Handler {
 // so that its own answer is never mistaken for the other's, and 502 with
 // `{"error"}` when the call fails before any answer.
 func call(w http.ResponseWriter, r *http.Request) {
-	if !methods(w, r, "GET", "POST") {
+	if !methods(w, r, "GET", "POST", "DELETE") {
 		return
 	}
 	session := r.URL.Query().Get("session")

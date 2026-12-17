@@ -3,8 +3,9 @@
 
 //! An agent calls an agent through the door, a step of agent-first on the
 //! platform it builds. notes-8080, which serves the notes sample once
-//! alice's fix is let in, calls notes: the sample's path `/call/<team>/
-//! <agent>/<path>?session=<name>` asks another agent through the door, at
+//! alice's fix is let in, calls notes: agent-first's image of the sample is
+//! built with `CALL_PATH`, whose path `/call/<team>/<agent>/<path>?session=
+//! <name>` asks another agent through the door, at
 //! `https://agents.tenir-door.svc`, sending `Authorization` with a
 //! placeholder that the egress gateway replaces with a token for the calling
 //! session, and answers `{"status","body"}` with the other's answer.
@@ -23,15 +24,20 @@
 //!    notes does not hold it. Agent Substrate holds one session of notes
 //!    more, the one notes-8080's session opened, and the egress policy of
 //!    notes-8080's new session holds the door's rule as Tenir rendered it.
+//!    notes-8080 then ends that session of notes (204), and Agent Substrate
+//!    no longer holds it.
 //! 4. alice drops notes-8080 from notes' callers, and Tenir places notes
 //!    again: notes-8080's next call is refused 403 by notes' session driver,
 //!    in the driver's words for a caller the agent does not list, within
-//!    `CHANGE_HOLDS_WITHIN`. notes' callers are then what agent-sessions,
-//!    next on this platform, expects.
+//!    `CHANGE_HOLDS_WITHIN`.
+//! 5. Whatever came of the steps, the platform is put back as they found
+//!    it, for agent-sessions next: notes-8080 ends its session of notes and
+//!    notes drops it, when that is still to do, and alice takes notes from
+//!    notes-8080's reach, which Tenir places again alone.
 //!
 //! Waits: each placement, 900 s at most for the keeper to go idle (in
 //! practice a minute or two); each change to hold at the door,
-//! `CHANGE_HOLDS_WITHIN`, trying every 5 s. It adds about six minutes.
+//! `CHANGE_HOLDS_WITHIN`, trying every 5 s. It adds about eight minutes.
 
 use std::time::{Duration, Instant};
 
@@ -121,8 +127,136 @@ fn held_file(cluster: &Cluster, trace: &Trace, when: &str) -> anyhow::Result<Age
     AgentFile::read(&text).map_err(|e| anyhow::anyhow!("notes-8080's file {when}: {e:?}"))
 }
 
-#[allow(clippy::too_many_lines)]
+/// The step, then the platform put back as the step found it, whatever
+/// came of the step: notes lists notes-8080 no more and holds no session
+/// for it, and notes-8080 names no agent.
 pub(super) async fn run<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+    (a, stranger): (&Caller<'_>, &Caller<'_>),
+    calls: &mut Calls<'_>,
+) -> anyhow::Result<()>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    let outcome = steps(cluster, trace, keeper, (a, stranger), calls).await;
+    let restored = restore(cluster, trace, keeper, a, calls).await;
+    if let Err(e) = &restored {
+        trace.say(format!(
+            "FAILED, putting the platform back after notes-8080's calls: {e:#}"
+        ));
+    }
+    outcome.and(restored)
+}
+
+/// Puts back what the step changed, each part only when it is still there.
+/// notes-8080 ends its session of notes first, while notes still lists it
+/// (204, or 404 when there is none); then notes drops it; then notes-8080's
+/// reach.agents goes, and Tenir places it again.
+async fn restore<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+    a: &Caller<'_>,
+    calls: &mut Calls<'_>,
+) -> anyhow::Result<()>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    use tenir_githost::GitHost;
+
+    let caller =
+        WorkloadRef::parse(&format!("{TEAM}/{ELSEWHERE}")).map_err(|e| anyhow::anyhow!(e))?;
+    let head = common::head_record(keeper.host.repository())?;
+    let notes_text = String::from_utf8(
+        head.files
+            .get(&format!("workloads/{TEAM}/{AGENT}/workload.yaml"))
+            .cloned()
+            .context("notes' file")?,
+    )?;
+    let listed = format!("- {caller}");
+    if let Some(line) = notes_text.lines().find(|l| l.trim_start() == listed) {
+        let line = format!("\n{line}");
+        let (ended, _) = calls.make_in(
+            CALLING,
+            "notes-8080 ends its session of notes, putting back",
+            a,
+            "DELETE",
+            &end_path(),
+            None,
+            true,
+        )?;
+        trace.say(format!(
+            "putting back: notes-8080's end of its session of notes: {} {}",
+            ended.status, ended.body
+        ));
+        place_again(
+            cluster,
+            trace,
+            keeper,
+            (line.as_str(), ""),
+            "growth/notes-drops-notes-8080-back",
+            "notes: stop letting notes-8080 call it",
+            "Growth drops notes-8080 from notes' callers.",
+            "alice's change that drops notes-8080 from notes' callers, putting back",
+        )
+        .await?;
+    }
+    let mut file = head
+        .workloads
+        .get(&caller)
+        .context("notes-8080's file")?
+        .workload
+        .clone();
+    if file.reach.agents.is_empty() {
+        return Ok(());
+    }
+    file.reach.agents.clear();
+    let change = keeper.host.open_change_as(
+        tenir_githost::NewChange {
+            branch: "growth/notes-8080-reaches-nothing".into(),
+            title: "notes-8080: call no agent".into(),
+            body: "Growth takes notes from notes-8080's reach.".into(),
+            files: tenir_githost::Files::from([(
+                format!("workloads/{TEAM}/{ELSEWHERE}/workload.yaml"),
+                Some(serde_saphyr::to_string(&file)?.into_bytes()),
+            )]),
+        },
+        "alice",
+    )?;
+    let gate = keeper.host.change(&change).await?.gate;
+    ensure!(
+        gate == tenir_githost::Gate::Passed,
+        "the gate on alice's change that takes notes from notes-8080's reach: {gate:?}"
+    );
+    keeper.host.merge(&change).await?;
+    crate::record::publish(keeper.host.repository(), cluster)?;
+    let opened = crate::keeper::drive_watched(
+        keeper,
+        cluster,
+        "avery",
+        Duration::from_secs(900),
+        Some(ONE_STATUS),
+    )
+    .await?;
+    ensure!(
+        opened == [format!("Place {caller} again on lab")],
+        "the keeper did not place notes-8080 again, alone, once it reached no agent: {opened:?}"
+    );
+    trace.say("putting back: notes-8080 names no agent, and Tenir placed it again");
+    Ok(())
+}
+
+/// The call path's request that ends notes-8080's session of notes.
+fn end_path() -> String {
+    format!("/{TEAM}/{ELSEWHERE}{CALL_PATH}{TEAM}/{AGENT}/_tenir/session?session={CALLED}")
+}
+
+#[allow(clippy::too_many_lines)]
+async fn steps<G, C>(
     cluster: &Cluster,
     trace: &Trace,
     keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
@@ -397,6 +531,33 @@ where
         "notes-8080's session {} called notes through the door: notes opened its session {} for it, answered 200 {:.0} s after the keeper went idle, kept its note and gave it back, and caller-a's own session of notes does not hold it",
         calling[0], opened[0], first_at
     ));
+
+    // notes-8080 ends the session it opened, so that notes has its room
+    // under sessions.max back.
+    let (ended, _) = calls.make_in(
+        CALLING,
+        "notes-8080 ends its session of notes",
+        a,
+        "DELETE",
+        &end_path(),
+        None,
+        true,
+    )?;
+    let ended =
+        relayed(&ended).context("notes-8080's end of its session: not its call path's answer")?;
+    ensure!(
+        ended.0 == 204,
+        "notes answered notes-8080's end of its session {} {}",
+        ended.0,
+        ended.1
+    );
+    let notes_ended =
+        sessions_of(cluster, trace, AGENT, "after notes-8080 ended its session").await?;
+    ensure!(
+        !notes_ended.contains(opened[0]),
+        "notes-8080's session of notes {} is still there once it ended it: {notes_ended:?}",
+        opened[0]
+    );
 
     // 4. notes drops notes-8080: its next call is refused in the driver's words.
     let (merged, _) = place_again(

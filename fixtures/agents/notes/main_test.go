@@ -654,12 +654,18 @@ func TestCallAsksAnotherAgentThroughTheDoor(t *testing.T) {
 		t.Errorf("the door got %+v, want %+v", got, want)
 	}
 
+	// DELETE goes on as it came, so a caller can end the session.
+	code, body = do(t, "DELETE", srv.URL+"/call/growth/notes/_tenir/session?session=s1", "")
+	if code != 200 || len(got) != 2 || got[1].method != "DELETE" || got[1].path != "/growth/notes/_tenir/session" {
+		t.Errorf("a DELETE: %d %s; the door got %+v", code, body, got)
+	}
+
 	// A redirect is passed on, not followed.
 	code, body = do(t, "GET", srv.URL+"/call/growth/notes/moved?session=s1", "")
 	if code != 200 || !strings.Contains(body, `"status":302`) {
 		t.Errorf("a redirect: %d %s", code, body)
 	}
-	if len(got) != 2 {
+	if len(got) != 3 {
 		t.Errorf("the call path followed a redirect: the door got %+v", got)
 	}
 
