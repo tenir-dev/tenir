@@ -182,7 +182,54 @@ A Job under the team's trial account calls the agent once through the door's can
 
 The agent serves once every pod of the door holds its route and the team's session driver has had time to read its file: the keeper waits for the driver's next two passes, 60 seconds. `tenir status growth/notes` says what it waits for, and names the door pod that lags. Once the door serves the agent, the status says so with the time the keeper saw it: in the scenario, "the door was seen to serve it at 2026-12-17T00:04:20.484012659Z". A restart of the keeper looks again and waits two passes again.
 
-<!-- TODO: an agent's scenarios and what keeps it (tenir-dev/tenir#342). Write this section from main once that pull request is merged: how a scenario proves an agent, and what `tenir status` says when the proof passes or fails. -->
+### Prove it with scenarios
+
+An accepted agent serves with or without scenarios. With them, Tenir proves it, and says whether it is kept. A scenario of an agent is a file in the agent's folder, `workloads/growth/notes/scenarios/<name>/scenario.yaml`, added in a pull request as for a task. It makes requests to a fresh session and checks each answer: its HTTP status, which must be the one the scenario names, and optionally a regular expression that the body must match. One request takes `request` and `check`; several take `steps`, and a `suspend: true` step between two requests suspends the session, so that the next request resumes it:
+
+```yaml
+kind: Scenario
+version: v1alpha1
+goal: Keep a note, and read it back after a suspend
+steps:
+  - request: { method: POST, path: /notes, body: hello }
+    check: { answer: { status: 201 } }
+  - suspend: true
+  - request: { method: GET, path: /notes }
+    check: { answer: { status: 200, body: "hello" } }
+```
+
+A scenario ends with a request: a suspend at the end proves nothing, and the record refuses it. A scenario that judges a run, as a task's does, does not suit an agent. `runs` says how many times the scenario runs, and the workload's `pass` rule, such as `pass: 3 of 3`, says how many of those runs must pass. Without a rule, every run must pass. A scenario without `runs` runs as many times as the rule says, or once where there is no rule.
+
+**When it runs.** Once the agent's callers are let in, and again each time Tenir places the agent, with a new image or the same one. Editing a scenario of a placed agent starts no new proof: the last verdict stands until the next placement. Nothing runs a proof on a cadence of the owner's.
+
+**How it runs.** One Job in `tenir-runs-growth`, as the team's scenario account `tenir-scenario`, runs every scenario as many times as it says. Each run is a fresh session of the version that serves, reached through the door's candidate route, so a run never meets a caller's session. A run opens its session with the agent's ready path, sends its steps in order to that one session, and ends it. After the scenarios, the Job times one resume (below).
+
+**What passes, what fails, what decides nothing.**
+
+- A step passes when the agent's own answer has the status the scenario names and, where it names a pattern, a body that matches it. Only the agent's own answer is judged: the one the door marks as the agent's.
+- A run fails when an answer is the agent's own and does not match, when the session crashes, or when the session never comes up within the wakeup probe's time. A session that never comes up at a run's start is run once more in a new fresh session first, since a worker may only have been pulling the image.
+- A `suspend` step passes when the door's suspend call answers 204: the session's save is in storage. Any other answer to it, such as the 501 of a driver that does not take the call, decides nothing.
+- Anything else that stops a run, such as the door or the session driver answering in the agent's stead, a request held past its time, or a pool with no room for the session, decides nothing: the run neither passes nor fails. A request other than `GET` is not sent a second time once it may have reached the agent.
+- A scenario passes when as many runs passed as the rule needs. It fails when the runs that passed, with every run that decided nothing counted as a pass, still fall short of that number; its remaining runs are then not run. Between the two, when the runs that decided nothing could still make the difference, the proof decides nothing.
+
+**The resume check.** If the agent has a ready path, the Job opens one more fresh session, suspends it, calls the ready path again and times the answer against `serve.resumeWithin`, or against 8 seconds where the file names none. The time counts only when nothing but the session's own resume came before the agent's answer; where something else did, such as a full worker pool, it is not measured and fails nobody. A resume longer than `resumeWithin`, or a ready path that answers anything but 200 after it, fails the proof.
+
+**Kept and unmet.** The proof's verdict is the changelog entry `prove-<team>-<agent>-<digest12>` in the record, which Tenir opens as a pull request and merges alone. The agent is **kept** while the latest proof of the placement that serves passed, and **unmet** when it failed or has not run yet. `tenir status growth/notes` shows it, in the state and the reason after it:
+
+- `its scenarios passed at <digest12>`, with what the proof saw: kept.
+- `its scenarios failed at <digest12>`, with the first failure: unmet. It is said to the team, and opens no decision: no answer of ops' mends an image.
+- `its scenarios have not passed yet at <digest12>`: unmet, since no proof of this placement has ended.
+- An agent with no scenario reads `draft`: `accepted without scenarios`.
+
+While a proof is under way, the status says `its proof runs`, or `its proof waits for the proof of <agent>` when another agent's Job is running: one proof's Job runs at a time, and a waiting proof holds no other agent's back. What an agent said goes through the secret filter before the record or the team reads it, and a reason quotes at most 80 characters of it.
+
+**A proof that decides nothing** writes no entry. The status says `its proof told nothing of the image`, with what it saw, and the proof runs again after a pause that doubles from 2 minutes to 2 hours, the team being told once when the pause reaches 2 hours.
+
+**Room.** A proof's sessions take room from the agent's `atOnce` like any running session. While one runs, the session driver may suspend a caller's quietest running session to make room, or refuse a caller's new session with the `503` above when none can be suspended. An agent that calls a model spends its tokens in every run's session.
+
+**The limit.** The proof's Job may run for two hours, and Tenir plans for 118 minutes of them, keeping the last two for ending sessions. It adds up each run's worst case: the opening of the session, each request, each suspend and each end of a session, at the agent's `answerWithin`. A plan whose runs cannot fit is refused, and the agent stays unmet. The status says so, once to the team, with what would fit: at most so many runs in all at this `answerWithin`, or an `answerWithin` of its own of at most so many seconds with these runs. Lower `runs`, or `serve.answerWithin`, in a pull request.
+
+In the scenario `agent-first`, notes has a scenario that keeps a note, suspends its session and reads the note back, with `pass: 3 of 3`: its proof shows a suspend and a measured resume, and notes is kept. A second agent, run from the same image, has a scenario that asks a fresh session's first note to be numbered 2, which the sample never does: that agent is unmet, with the run that failed.
 
 ## 5. Call it
 
@@ -340,6 +387,7 @@ A caller's `tenir-door-refusal` header says which refusals the door made itself,
 - **Retiring an agent.** `tenir retire` opens the pull request that deletes the agent's files, and the placed agent stays: the keeper's status says "its removal waits for retiring to be built, so the agent stays placed as it was accepted".
 - **A canary agent.**
 - **Checks from live traffic**, such as slow answers or refused sessions, that would turn a kept agent unmet.
+- **A proof on an owner's cadence.** A proof runs when a placement changes, and editing a scenario starts none.
 - **Callers outside the cluster.**
 - **Ports other than 80**, and WebSockets and other long-lived connections.
 - **Memory that survives a suspend.** Only the kept directories do.
