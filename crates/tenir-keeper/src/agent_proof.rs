@@ -1404,6 +1404,70 @@ pub fn proof<'r>(
 /// what it proved.
 const PLACED_BY: &str = ", as placed by #";
 
+/// What the reason of a proof of a version placed beside the one that
+/// serves says before the template the proof ran on.
+const ON_TEMPLATE: &str = ", on the template ";
+
+/// The reason of the proof of `entry`, a version placed beside the one that
+/// serves, by the change `placed`, whose runs met the version on the actor
+/// template `template`: a proof counts for that placement and that template
+/// alone ([`proof_beside`]).
+pub fn beside_reason(entry: &PlacedAgent, template: &str, placed: u64) -> String {
+    format!(
+        "{}'s new version {}, at {}, placed beside the version that serves, before new sessions get it{ON_TEMPLATE}{template}{PLACED_BY}{placed}",
+        entry.workload,
+        entry
+            .version_name()
+            .map(|n| n.to_string())
+            .unwrap_or_default(),
+        entry.image
+    )
+}
+
+/// The template a proof of a version placed beside ran on, as its reason
+/// names it; nothing for any other proof.
+pub fn proven_template(proof: &tenir_record::ChangelogEntry) -> Option<&str> {
+    let (before, _) = proof.reason.rsplit_once(PLACED_BY)?;
+    Some(before.rsplit_once(ON_TEMPLATE)?.1)
+}
+
+/// The latest proof of `entry`, a version placed beside the one that serves
+/// by the change `placed`, that ran on `template`, in `cluster`'s
+/// changelog: a proof of an earlier placement, or of another template that
+/// a charter change since renders the version as, does not count.
+pub fn proof_beside<'r>(
+    record: &'r tenir_record::Snapshot,
+    cluster: &Name,
+    entry: &PlacedAgent,
+    placed: u64,
+    template: &str,
+) -> Option<&'r tenir_record::ChangelogEntry> {
+    let stem = stem(entry);
+    record
+        .changelog
+        .iter()
+        .filter(|((c, id), _)| {
+            c == cluster
+                && id
+                    .as_str()
+                    .strip_prefix(&stem)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+        })
+        .map(|(_, e)| e)
+        .filter(|e| placed_by(e) == Some(placed) && proven_template(e) == Some(template))
+        .max_by_key(|e| e.opened_at)
+}
+
+/// When a proof's last step finished, or when it opened.
+pub fn finished_at(proof: &tenir_record::ChangelogEntry) -> tenir_record::values::Timestamp {
+    proof
+        .steps
+        .iter()
+        .filter_map(|s| s.finished_at)
+        .max()
+        .unwrap_or(proof.opened_at)
+}
+
 /// The number of the change that placed what `proof` proved, as its reason
 /// names it.
 pub fn placed_by(proof: &tenir_record::ChangelogEntry) -> Option<u64> {

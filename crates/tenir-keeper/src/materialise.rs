@@ -110,6 +110,12 @@ pub fn beside_title(workload: &WorkloadRef, cluster: &Name) -> String {
     format!("Place {workload}'s new version beside it on {cluster}")
 }
 
+/// The title of the change that gives new sessions an agent's earlier
+/// version `version` again.
+pub fn back_title(workload: &WorkloadRef, version: &str, cluster: &Name) -> String {
+    format!("Give new sessions of {workload} its version {version} again on {cluster}")
+}
+
 /// What the status of a placed agent says of a new version until it serves:
 /// [`agent_change`] says which part of the change makes it one.
 pub const NEW_VERSION_BESIDE: &str = "Tenir places it beside the version that serves and tries it before it serves anyone, then gives it to new sessions by a change of its own; until then new sessions get the version that serves, and every session stays on the version it runs";
@@ -856,10 +862,7 @@ pub async fn materialise<H: GitHost + Sync>(
                     )
                 }
                 Some(_) if how == How::Back => (
-                    format!(
-                        "Give new sessions of {workload} its version {} again on {cluster}",
-                        version(&entry)
-                    ),
+                    back_title(workload, &version(&entry), cluster),
                     format!(
                         "The accepted file of `{workload}` is again its version {}, which served before and which sessions are still on, so Tenir makes it the version new sessions get again, as accepted, without a new trial. The version that served until now, {}, stays for its sessions; once Agent Substrate holds no actor on it, Tenir drops it. A next version placed beside, if any, goes: the accepted file is no longer it.",
                         version(&entry),

@@ -12,6 +12,16 @@
 //! serves is not proven until its callers are let in; an agent whose file
 //! changed since its placement is proven once the change is placed.
 //!
+//! **A new version** of an agent that serves, placed beside it, is proven
+//! before new sessions get it: once its trial passed, its scenarios run in
+//! fresh sessions of the new version through its candidate route, and the
+//! switch follows only a verdict that keeps it, written under the version's
+//! own stem and merged first ([`crate::serving_trial`]). That verdict
+//! counts for the version once it serves, so no second proof follows the
+//! switch. An earlier version that serves new sessions again, without a
+//! trial, keeps the verdict it had, and is proven as the version that
+//! serves only when it has none.
+//!
 //! **The verdict** is a changelog entry of its own,
 //! `prove-<team>-<agent>-<digest12>`, which Tenir opens as a pull request
 //! and merges alone, as a task's proof. The agent is kept while the latest
@@ -117,7 +127,9 @@ struct Memory {
 #[derive(Debug, Default)]
 pub struct Proving {
     by: BTreeMap<(WorkloadRef, Name), Memory>,
-    placed: BTreeMap<WorkloadRef, (String, Option<u64>)>,
+    /// The change that placed each agent's entry, by the entry's hash, and
+    /// whether that change gave new sessions an earlier version again.
+    placed: BTreeMap<WorkloadRef, (String, Option<u64>, bool)>,
     /// The refusal of each agent's plan the team was told of, so that it is
     /// told once.
     refused: BTreeMap<WorkloadRef, String>,
@@ -166,7 +178,7 @@ fn pause(tries: u32, first: Duration, cap: Duration) -> Duration {
 /// every branch about one workload does, `prove/<team>/<agent>-<suffix>`,
 /// with one suffix, `<digest12>p<change>`, so that the keeper's clean-up of
 /// its leftover changes finds the agent it proves.
-fn branch(prefix: &str, entry: &PlacedAgent, placed: Option<u64>) -> String {
+pub(crate) fn branch(prefix: &str, entry: &PlacedAgent, placed: Option<u64>) -> String {
     format!(
         "{prefix}prove/{}/{}-{}{}p{}",
         entry.workload.team,
@@ -469,10 +481,17 @@ where
             {
                 continue;
             }
-            let placed = self.placed_by(entry, &dir.workload).await;
-            if agent_proof::proof(record, cluster, entry)
-                .is_some_and(|p| agent_proof::proves(p, placed))
-            {
+            let (placed, back) = self.placed_by(entry, &dir.workload).await;
+            let latest = agent_proof::proof(record, cluster, entry);
+            if latest.is_some_and(|p| agent_proof::proves(p, placed)) {
+                continue;
+            }
+            // An earlier version that serves new sessions again, without a
+            // trial, is not proven again either while its verdict stands:
+            // its name stayed live since that verdict, so no other form had
+            // it. One that has none is proven now, as the version that
+            // serves.
+            if back && latest.is_some() {
                 continue;
             }
             let branch = branch(&self.branch_prefix, entry, placed);
@@ -595,7 +614,7 @@ where
                         entry, placed, charter, &plan, &seen, opened, finished,
                     );
                     return self
-                        .open_proof(record, entry, branch, &proof)
+                        .open_proof(record, entry, branch, &proof, None)
                         .await
                         .map(Some);
                 }
@@ -624,8 +643,15 @@ where
             .unwrap_or_default();
         let mut holders = Vec::new();
         for job in jobs.into_iter().filter(|j| j.proof.is_some()) {
+            // A version placed beside the one that serves is proven before
+            // new sessions get it: its Job holds the place as the serving
+            // version's does.
             let placed = platform.agents.iter().any(|a| {
-                a.workload == job.workload && a.version_name().is_ok_and(|v| v == job.version)
+                a.workload == job.workload
+                    && (a.version_name().is_ok_and(|v| v == job.version)
+                        || a.next
+                            .as_deref()
+                            .is_some_and(|n| n.version_name().is_ok_and(|v| v == job.version)))
             });
             let pair = (job.workload, job.version);
             if placed || proven.contains(&pair) {
@@ -642,40 +668,67 @@ where
     }
 
     /// The number of the change that placed `entry`, whose accepted file is
-    /// `file`: the change that placed it again, or its first placement.
+    /// `file`: the change that placed it again, the change that placed it
+    /// beside the version that served then, or its first placement; and
+    /// whether that change gave new sessions an earlier version again.
     /// Asked of the host once for each entry, and kept; `None` for an entry
     /// that came onto main by no change of this keeper's.
     async fn placed_by(
         &self,
         entry: &PlacedAgent,
         file: &tenir_record::workload::Workload,
-    ) -> Option<u64> {
+    ) -> (Option<u64>, bool) {
         let hash = crate::trying::entry_hash(entry);
         if let Some(found) = self.proving.lock().ok().and_then(|p| {
             p.placed
                 .get(&entry.workload)
-                .filter(|(h, _)| *h == hash)
-                .map(|(_, n)| *n)
+                .filter(|(h, ..)| *h == hash)
+                .map(|(_, n, back)| (*n, *back))
         }) {
             return found;
         }
         let number = crate::serving_trial::placement(&self.host, &self.branch_prefix, entry, file)
             .await
             .map(|(number, _)| number);
+        let back = match (number, entry.version_name()) {
+            (Some(number), Ok(version)) => self
+                .host
+                .find_change(&crate::materialise::again_branch(
+                    &self.branch_prefix,
+                    entry,
+                ))
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|found| {
+                    found.change.number == number
+                        && found.title
+                            == crate::materialise::back_title(
+                                &entry.workload,
+                                version.as_str(),
+                                &self.cluster,
+                            )
+                }),
+            _ => false,
+        };
         if let Ok(mut p) = self.proving.lock() {
-            p.placed.insert(entry.workload.clone(), (hash, number));
+            p.placed
+                .insert(entry.workload.clone(), (hash, number, back));
         }
-        number
+        (number, back)
     }
 
     /// Opens the change that brings `proof`, the entry of `entry`'s proof,
-    /// and tells the team when it leaves the agent unmet.
-    async fn open_proof(
+    /// and tells the team when it leaves the agent unmet. `beside` is the
+    /// version that serves when `entry` is a version placed beside it, whose
+    /// failed proof leaves that version serving and the agent as it was.
+    pub(crate) async fn open_proof(
         &self,
         record: &Snapshot,
         entry: &PlacedAgent,
         branch: String,
         proof: &tenir_record::ChangelogEntry,
+        beside: Option<&str>,
     ) -> Result<Status, Error> {
         let cluster = &self.cluster;
         let w = &entry.workload;
@@ -692,13 +745,29 @@ where
             "{w} {} its scenarios on {cluster}",
             if kept { "passes" } else { "fails" }
         );
-        let body = std::iter::once(format!(
-            "Tenir ran the scenarios of `{w}` at `{}`, each run in a fresh session of the version through the door's candidate route.",
-            entry.image
-        ))
-        .chain(proof.steps.iter().map(|s| format!("- {}", s.summary)))
-        .collect::<Vec<_>>()
-        .join("\n");
+        let opening = match beside {
+            Some(serving) => format!(
+                "Tenir ran the scenarios of `{w}`'s new version {}, at `{}`, placed beside its version {serving}, each run in a fresh session of the new version through the door's candidate route, before new sessions get it. {}",
+                entry
+                    .version_name()
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+                entry.image,
+                if kept {
+                    "It passed: once this merges, Tenir gives the new version to new sessions by a change of its own."
+                } else {
+                    "It failed: the new version stays beside and serves nobody, and the version that serves goes on serving every caller, with its own verdict."
+                }
+            ),
+            None => format!(
+                "Tenir ran the scenarios of `{w}` at `{}`, each run in a fresh session of the version through the door's candidate route.",
+                entry.image
+            ),
+        };
+        let body = std::iter::once(opening)
+            .chain(proof.steps.iter().map(|s| format!("- {}", s.summary)))
+            .collect::<Vec<_>>()
+            .join("\n");
         let change = crate::branch::open(
             &self.host,
             NewChange {
@@ -710,11 +779,22 @@ where
         )
         .await?;
         if !kept {
-            let line = format!(
-                "{w} is unmet: its scenarios failed at {}: {}",
-                crate::checks::scenario::short(&entry.image),
-                agent_proof::proof_words(proof)
-            );
+            let line = match beside {
+                Some(serving) => format!(
+                    "{w}'s new version {} does not serve: its scenarios failed at {} before new sessions got it: {}. Its version {serving} goes on serving every caller.",
+                    entry
+                        .version_name()
+                        .map(|n| n.to_string())
+                        .unwrap_or_default(),
+                    crate::checks::scenario::short(&entry.image),
+                    agent_proof::proof_words(proof)
+                ),
+                None => format!(
+                    "{w} is unmet: its scenarios failed at {}: {}",
+                    crate::checks::scenario::short(&entry.image),
+                    agent_proof::proof_words(proof)
+                ),
+            };
             let link = self
                 .notifier
                 .as_ref()

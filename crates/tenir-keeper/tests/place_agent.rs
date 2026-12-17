@@ -8316,3 +8316,443 @@ async fn a_plan_that_cannot_fit_is_said_and_told_to_the_team_once() {
     let (state, _) = notes_view(&keeper);
     assert_eq!(state, tenir_keeper::state::WorkloadState::Unmet);
 }
+
+// A new version proven by the agent's scenarios before new sessions get it.
+
+/// growth/release-helper's proof entries on main now.
+fn helper_proofs(keeper: &DoorKeeper) -> Vec<(String, ChangelogEntry)> {
+    main_now(keeper)
+        .changelog
+        .iter()
+        .filter(|((_, id), _)| id.as_str().starts_with("prove-growth-release-helper-"))
+        .map(|((_, id), e)| (id.to_string(), e.clone()))
+        .collect()
+}
+
+/// What the keeper's last views say of growth/release-helper.
+fn helper_view(keeper: &DoorKeeper) -> (tenir_keeper::state::WorkloadState, String) {
+    let view = keeper
+        .last_views()
+        .expect("the tick's views")
+        .workloads
+        .into_iter()
+        .find(|v| v.workload == "growth/release-helper")
+        .expect("release-helper has a view");
+    (view.state, view.because)
+}
+
+fn said_of_helper(keeper: &DoorKeeper) -> String {
+    keeper
+        .agents_said()
+        .get(&workload("growth/release-helper"))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// What release-helper's scenario saw of a version: `runs`, one letter
+/// each, and a resume within its time.
+fn remembered(runs: &str) -> tenir_keeper::agent_proof::Seen {
+    proved_named("remember", runs, Ok(900))
+}
+
+/// Every agent placed and serving, proofs run, and release-helper's version
+/// that serves proven and kept by its scenario: the keeper and its trials.
+async fn helper_kept(dir: &TempDir, record: &Snapshot, door: &Door) -> (DoorKeeper, Arc<Tries>) {
+    let tries = proving_tries();
+    let keeper = trial_keeper(dir, record, door, &tries);
+    tick_until(&keeper, door, 20, |_| proof_starts(&tries) == 1).await;
+    prove_as(&tries, "release-helper", Some(remembered("ppppp")));
+    tick_until(&keeper, door, 20, |k| !helper_proofs(k).is_empty()).await;
+    prove_as(&tries, "release-helper", None);
+    ticks_for(&keeper, door, 1).await;
+    let (state, because) = helper_view(&keeper);
+    assert_eq!(state, tenir_keeper::state::WorkloadState::Kept, "{because}");
+    (keeper, tries)
+}
+
+/// The proof Jobs the keeper started, by the version each proves.
+fn proven_versions(tries: &Tries) -> Vec<String> {
+    tries
+        .proofs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(job, _)| proof_of(job).1)
+        .collect()
+}
+
+/// The switch of release-helper to `version`.
+fn helper_switch(version: &str) -> String {
+    tenir_keeper::serving_trial::switch_title(&workload("growth/release-helper"), version, &lab())
+}
+
+/// The comments that say a next version's proof failed, on every pull
+/// request.
+fn proof_failed_comments(keeper: &DoorKeeper) -> Vec<(u64, String)> {
+    let mut found = Vec::new();
+    for number in 1.. {
+        let change = tenir_githost::ChangeRef {
+            number,
+            branch: String::new(),
+        };
+        let Ok(comments) = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(keeper.host.comments(&change))
+        }) else {
+            break;
+        };
+        found.extend(
+            comments
+                .into_iter()
+                .map(|c| c.body)
+                .filter(|b| b.contains("<!-- tenir:proof-beside failed "))
+                .map(|b| (number, b)),
+        );
+    }
+    found
+}
+
+/// A new version of an agent with scenarios is proven before new sessions
+/// get it: once its trial passed, one proof's Job, as the team's scenario
+/// account, runs the scenario in fresh sessions of the new version through
+/// its candidate route, while the version that serves serves on and keeps
+/// its verdict. The verdict is written under the new version's own stem by
+/// a change Tenir merges alone, and only then does the switch open. After
+/// the switch the agent reads kept at once, and no second proof of the
+/// version starts because it now serves, a keeper that restarts included.
+/// Fails when the switch follows the trial alone, or when the version is
+/// proven again once it serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_version_is_proven_before_its_switch_and_not_again_once_it_serves() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let (keeper, tries) = helper_kept(&dir, &record, &door).await;
+    let first = helper_entry(&keeper);
+    let v1 = first.version_name().unwrap().to_string();
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    let statuses = tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    let beside = opened_titles(&statuses);
+    assert_eq!(proof_starts(&tries), 1, "no proof while it is tried");
+    let next = helper_entry(&keeper).next.unwrap();
+    let v2 = next.version_name().unwrap().to_string();
+
+    // Its trial passes: its proof runs, through its own candidate route,
+    // and no switch opens meanwhile.
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    let statuses = tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 2).await;
+    assert!(opened_titles(&statuses).is_empty(), "{statuses:#?}");
+    assert_eq!(proven_versions(&tries), [v2.clone()]);
+    let (job, _) = tries.proofs.lock().unwrap()[0].clone();
+    let pod = job.spec.unwrap().template.spec.unwrap();
+    assert_eq!(pod.service_account_name.as_deref(), Some("tenir-scenario"));
+    let args = pod.containers[0].args.clone().unwrap();
+    assert!(
+        args[2].ends_with(&format!("/growth/release-helper/_candidate/{v2}")),
+        "{args:?}"
+    );
+    for status in ticks_for(&keeper, &door, 2).await {
+        assert!(matches!(status, Status::Proving { .. }), "{status:?}");
+    }
+    let said = said_of_helper(&keeper);
+    assert!(
+        said.starts_with(&format!(
+            "{}: {}",
+            tenir_keeper::serving_trial::next_not_serving(&v1, &v2),
+            tenir_keeper::serving_trial::PROVEN_FIRST
+        )) && said.contains(tenir_keeper::proving::PROVING),
+        "{said}"
+    );
+    let (state, because) = helper_view(&keeper);
+    assert_eq!(
+        state,
+        tenir_keeper::state::WorkloadState::Kept,
+        "the version that serves keeps its verdict: {because}"
+    );
+    assert_eq!(helper_entry(&keeper).without_next(), first);
+
+    // It passes: its verdict first, under its own stem, then the switch.
+    prove_as(&tries, "release-helper", Some(remembered("ppppp")));
+    let statuses = tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
+    assert_eq!(
+        opened_titles(&statuses),
+        [
+            "growth/release-helper passes its scenarios on lab".to_owned(),
+            helper_switch(&v2)
+        ]
+    );
+    let proofs = helper_proofs(&keeper);
+    assert_eq!(proofs.len(), 2, "{proofs:#?}");
+    let stem = tenir_keeper::agent_proof::stem(&next);
+    let (id, verdict) = proofs
+        .iter()
+        .find(|(id, _)| id.starts_with(&stem))
+        .expect("a verdict under the new version's own stem");
+    assert_ne!(stem, tenir_keeper::agent_proof::stem(&first), "{id}");
+    assert_eq!(verdict.outcome, Some(Outcome::Done));
+    assert!(
+        tenir_keeper::agent_proof::proven_template(verdict).is_some(),
+        "{}",
+        verdict.reason
+    );
+    assert_eq!(
+        beside.len(),
+        1,
+        "the change that placed it beside: {beside:?}"
+    );
+
+    // Once it serves: kept at once, by that verdict, and proven no more.
+    ticks_for(&keeper, &door, 1).await;
+    let (state, because) = helper_view(&keeper);
+    assert_eq!(state, tenir_keeper::state::WorkloadState::Kept, "{because}");
+    assert!(
+        because.contains(tenir_keeper::agent_proof::PASSED),
+        "{because}"
+    );
+    prove_as(&tries, "release-helper", None);
+    let statuses = ticks_for(&keeper, &door, 3).await;
+    assert!(opened_titles(&statuses).is_empty(), "{statuses:#?}");
+    assert_eq!(proof_starts(&tries), 2, "no second proof once it serves");
+    drop(keeper);
+    let keeper = reopened(&dir, &door, &tries);
+    let statuses = ticks_for(&keeper, &door, 3).await;
+    assert!(opened_titles(&statuses).is_empty(), "{statuses:#?}");
+    assert_eq!(
+        proof_starts(&tries),
+        2,
+        "no second proof after a restart either"
+    );
+    assert_eq!(helper_proofs(&keeper).len(), 2);
+}
+
+/// A new version whose proof fails stays beside, serving nobody: the
+/// version that serves goes on serving and stays kept, the failure is said
+/// in the agent's status and once on the owner's pull request, with the
+/// first failure, and no decision is opened. A day later it is proven
+/// again by itself, and a pass then gives it to new sessions. Fails when
+/// the switch follows a failed proof, or the failure is said again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_proof_leaves_the_new_version_beside_and_the_one_that_serves_kept() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let (keeper, tries) = helper_kept(&dir, &record, &door).await;
+    let first = helper_entry(&keeper);
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    let v2 = helper_entry(&keeper)
+        .next
+        .unwrap()
+        .version_name()
+        .unwrap()
+        .to_string();
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 2).await;
+    prove_as(&tries, "release-helper", Some(remembered("ppfff")));
+    let statuses = tick_until(&keeper, &door, 20, |k| {
+        said_of_helper(k).contains(tenir_keeper::serving_trial::PROOF_FAILED_BESIDE)
+    })
+    .await;
+    assert_eq!(
+        opened_titles(&statuses),
+        ["growth/release-helper fails its scenarios on lab"]
+    );
+    let statuses = ticks_for(&keeper, &door, 4).await;
+    assert!(opened_titles(&statuses).is_empty(), "{statuses:#?}");
+    let entry = helper_entry(&keeper);
+    assert_eq!(entry.without_next(), first, "the old version serves on");
+    assert!(entry.next.is_some(), "the new one stays beside");
+    let said = said_of_helper(&keeper);
+    assert!(
+        said.contains(tenir_keeper::agent_proof::FAILED) && said.contains("first failure:"),
+        "{said}"
+    );
+    let (state, because) = helper_view(&keeper);
+    assert_eq!(
+        state,
+        tenir_keeper::state::WorkloadState::Kept,
+        "the failed proof is the new version's: {because}"
+    );
+    let comments = proof_failed_comments(&keeper);
+    assert_eq!(comments.len(), 1, "said once: {comments:#?}");
+    assert!(
+        comments[0].1.contains("first failure:")
+            && comments[0].1.contains("serves every caller as before"),
+        "{}",
+        comments[0].1
+    );
+    assert!(main_now(&keeper).decisions.is_empty(), "no decision");
+    assert_eq!(proof_starts(&tries), 2);
+
+    // A day later, proven again by itself; its pass gives it to new
+    // sessions, and the failure is not said again.
+    prove_as(&tries, "release-helper", None);
+    keeper.move_serving_clock(tenir_keeper::serving_trial::TRIED_AGAIN_AFTER);
+    tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 3).await;
+    prove_as(&tries, "release-helper", Some(remembered("ppppp")));
+    let statuses = tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
+    assert_eq!(
+        opened_titles(&statuses),
+        [
+            "growth/release-helper passes its scenarios on lab".to_owned(),
+            helper_switch(&v2)
+        ]
+    );
+    assert_eq!(proof_failed_comments(&keeper).len(), 1);
+}
+
+/// A proof that decides nothing, its runs having told nothing, writes no
+/// verdict and never switches: the new version stays beside, the status
+/// says what the proof saw and when it runs again, and it runs again after
+/// the proof's own pause. Fails when the switch follows a proof that
+/// decided nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_that_decides_nothing_never_switches() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let (keeper, tries) = helper_kept(&dir, &record, &door).await;
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 2).await;
+    prove_as(
+        &tries,
+        "release-helper",
+        Some(proved_named(
+            "remember",
+            "nnnnn",
+            Err(tenir_keeper::agent_proof::NO_SUSPEND),
+        )),
+    );
+    tick_until(&keeper, &door, 10, |k| {
+        said_of_helper(k).contains(tenir_keeper::proving::TOLD_NOTHING)
+    })
+    .await;
+    prove_as(&tries, "release-helper", None);
+    let statuses = ticks_for(&keeper, &door, 4).await;
+    assert!(opened_titles(&statuses).is_empty(), "{statuses:#?}");
+    assert!(helper_entry(&keeper).next.is_some(), "it stays beside");
+    assert_eq!(helper_proofs(&keeper).len(), 1, "no verdict written");
+    let said = said_of_helper(&keeper);
+    assert!(
+        said.contains(tenir_keeper::serving_trial::PROVEN_FIRST)
+            && said.contains("the next runs at"),
+        "{said}"
+    );
+    assert_eq!(proof_starts(&tries), 2, "not before its pause");
+    // After the pause, it runs again.
+    keeper.move_serving_clock(tenir_keeper::proving::FIRST_PAUSE);
+    tick_until(&keeper, &door, 10, |_| proof_starts(&tries) == 3).await;
+    assert!(helper_entry(&keeper).next.is_some());
+}
+
+/// An agent with no scenario gets its new version once its trial passes,
+/// as before: no proof runs. Fails when the switch waits for a proof that
+/// cannot run.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_scenario_the_switch_follows_the_trial() {
+    let record = with(
+        &all_serving(),
+        &Files::from([(
+            "workloads/growth/release-helper/scenarios/remember/scenario.yaml".to_owned(),
+            None,
+        )]),
+    );
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = proving_tries();
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    let statuses = tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
+    assert_eq!(opened_titles(&statuses), [helper_switch("v5ce1a3c5")]);
+    assert_eq!(proof_starts(&tries), 0);
+}
+
+/// A proof counts for the template it ran on. Between the merge of a new
+/// version's verdict and the merge of its switch, a charter change of the
+/// model credential's variable renders the version as another template:
+/// the switch is closed, since main moved past it, and the version is
+/// tried and proven again before new sessions get it. Fails when the
+/// verdict of the old template opens the switch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_charter_change_between_the_proof_and_the_switch_proves_the_version_again() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let (keeper, tries) = helper_kept(&dir, &record, &door).await;
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 2).await;
+    prove_as(&tries, "release-helper", Some(remembered("ppppp")));
+    // Up to the switch's change, opened and not merged.
+    let switch = helper_switch("v5ce1a3c5");
+    let mut opened = false;
+    for _ in 0..20 {
+        let statuses = ticks_for(&keeper, &door, 1).await;
+        if opened_titles(&statuses).contains(&switch) {
+            opened = true;
+            break;
+        }
+    }
+    assert!(opened, "the switch's change opened");
+    assert!(helper_entry(&keeper).next.is_some(), "not merged yet");
+    let template = |k: &DoorKeeper| {
+        helper_proofs(k)
+            .iter()
+            .filter_map(|(_, e)| tenir_keeper::agent_proof::proven_template(e).map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let before = template(&keeper);
+    assert_eq!(before.len(), 1);
+    credential_env_changes(&keeper).await;
+    tick_until(&keeper, &door, 40, |k| helper_entry(k).next.is_none()).await;
+    assert_eq!(starts(&tries), 2, "tried again");
+    assert_eq!(proof_starts(&tries), 3, "proven again");
+    let after = template(&keeper);
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert!(after.iter().any(|t| !before.contains(t)), "{after:?}");
+}
+
+/// Going back to an earlier version that served, which needs no trial,
+/// needs no new proof while that version's verdict stands. Fails when the
+/// version is proven again once it serves again.
+#[tokio::test(flavor = "multi_thread")]
+async fn going_back_to_a_version_with_a_verdict_proves_nothing_again() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let (keeper, tries) = helper_kept(&dir, &record, &door).await;
+    let first = helper_entry(&keeper);
+    let v1 = first.version_name().unwrap().to_string();
+    *door.actors.lock().unwrap() = Some(BTreeMap::new());
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    *door.actors.lock().unwrap() = Some(BTreeMap::from([(
+        "growth".to_owned(),
+        vec![helper_template(&keeper, &v1)],
+    )]));
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 2).await;
+    prove_as(&tries, "release-helper", Some(remembered("ppppp")));
+    tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
+    prove_as(&tries, "release-helper", None);
+    owner_edits(&keeper, |t| t.replace("sha256:5ce1a3c5", "sha256:4be1a3c5")).await;
+    tick_until(&keeper, &door, 20, |k| {
+        helper_entry(k).version_name().unwrap().as_str() == v1
+    })
+    .await;
+    let statuses = ticks_for(&keeper, &door, 3).await;
+    assert!(
+        !opened_titles(&statuses)
+            .iter()
+            .any(|t| t.contains("its scenarios")),
+        "{statuses:#?}"
+    );
+    assert_eq!(proof_starts(&tries), 2, "no new proof");
+    assert_eq!(starts(&tries), 1, "no new trial");
+    let (state, because) = helper_view(&keeper);
+    assert_eq!(state, tenir_keeper::state::WorkloadState::Kept, "{because}");
+}

@@ -769,10 +769,16 @@ pub fn workload_views(
             ),
             // An agent placed as accepted, its callers let in, is kept
             // while the latest proof of the placement that serves passed.
+            // While a new version is placed beside it, the version that
+            // serves keeps its own verdict: a proof of the new version
+            // decides whether new sessions get it, and nothing else.
             Completeness::Complete if dir.workload.is_agent() => match agent_on(w) {
                 Some(placed)
                     if !placed.trying
-                        && crate::materialise::agent_placed_as_accepted(placed, &dir.workload) =>
+                        && (crate::materialise::agent_placed_as_accepted(placed, &dir.workload)
+                            || placed.next.as_deref().is_some_and(|next| {
+                                crate::materialise::agent_placed_as_accepted(next, &dir.workload)
+                            })) =>
                 {
                     let at = short(&placed.image);
                     match crate::agent_proof::proof(record, cluster, placed) {
