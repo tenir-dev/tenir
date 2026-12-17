@@ -573,6 +573,11 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     .iter()
     .map(|e| e.parse().map_err(|e| anyhow::anyhow!("{e}")))
     .collect::<anyhow::Result<_>>()?;
+    trial.endpoints = vec![
+        crate::images::host_endpoint()?
+            .parse()
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+    ];
     keeper.trials = Some(Arc::new(ClusterTrials {
         reader: reader.clone(),
         writer: cluster.keeper_writer(Scope::tenir()).await?,

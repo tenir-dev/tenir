@@ -459,8 +459,19 @@ pub struct WorkloadReach {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repositories: Vec<GitUrl>,
     /// Agents this workload may call, as `team/name`. Each of them lists
-    /// this workload among its callers. For an agent, a call to another
-    /// agent is accepted and not yet shown to work.
+    /// this workload among its callers. A task's runs and an agent's
+    /// sessions call one at `https://agents.tenir-door.svc/<team>/<name>/`,
+    /// the door's address on every platform, with an `Authorization` header
+    /// of any value, in whose place the egress gateway puts a token for the
+    /// calling run or session. To an agent that serves each session it sends
+    /// a `Tenir-Session` header that names the session; to an agent that
+    /// serves each tenant it sends no `Tenir-Session`, which that agent
+    /// refuses, and is its own tenant, or names one in `Tenir-Tenant` when
+    /// the agent lists it in `tenantsFrom`. A workload that an agent no
+    /// longer lists keeps the rule, and its calls are answered 403 in the
+    /// session driver's words, which name it. A trial run of a task does not
+    /// call the agents it names, since its gateway holds no rule for the
+    /// door, so what the trial measures does not include the call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<WorkloadRef>,
 }

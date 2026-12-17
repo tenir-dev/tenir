@@ -8,7 +8,7 @@ use std::time::Duration;
 use tonic::transport::Channel;
 
 use crate::api::{
-    AxApi, Error, Gateway, Injection, Task, TaskRef, TaskState, TaskStatus, Workspace,
+    AxApi, Credential, Error, Gateway, Injection, Task, TaskRef, TaskState, TaskStatus, Workspace,
 };
 use crate::pb::ax::v1alpha1 as ax;
 use crate::pb::ax::v1alpha1::ax_client::AxClient;
@@ -83,12 +83,7 @@ fn egress(gateway: &Gateway) -> Vec<ate::EgressRule> {
             https(
                 vec![i.host.clone()],
                 Some(ate::HttpRuleEffects {
-                    replace_headers: vec![ate::CredentialHeader {
-                        header: i.header.clone(),
-                        prefix: i.prefix.clone(),
-                        credential_uri: i.credential_uri.clone(),
-                        ..ate::CredentialHeader::default()
-                    }],
+                    replace_headers: vec![credential_header(i)],
                 }),
             )
         })
@@ -97,6 +92,41 @@ fn egress(gateway: &Gateway) -> Vec<ate::EgressRule> {
         rules.push(https(gateway.https_hosts.clone(), None));
     }
     rules
+}
+
+/// One injection as Agent Substrate's header: a secret's URI, or the
+/// source of a token for the calling actor, never both.
+fn credential_header(i: &Injection) -> ate::CredentialHeader {
+    let mut header = ate::CredentialHeader {
+        header: i.header.clone(),
+        prefix: i.prefix.clone(),
+        ..ate::CredentialHeader::default()
+    };
+    match &i.credential {
+        Credential::Uri(uri) => header.credential_uri = uri.clone(),
+        Credential::ActorToken {
+            audiences,
+            expiration_seconds,
+        } => {
+            header.actor_jwt = Some(ate::ActorJwtSource {
+                audiences: audiences.clone(),
+                expiration_seconds: *expiration_seconds,
+            });
+        }
+    }
+    header
+}
+
+/// What a header of AX's rules puts in: the actor's token when it names a
+/// source for one, the secret's URI otherwise.
+fn credential_of(header: &ate::CredentialHeader) -> Credential {
+    match &header.actor_jwt {
+        Some(jwt) => Credential::ActorToken {
+            audiences: jwt.audiences.clone(),
+            expiration_seconds: jwt.expiration_seconds,
+        },
+        None => Credential::Uri(header.credential_uri.clone()),
+    }
 }
 
 /// The gateway's hosts and injected credentials, from AX's rules.
@@ -126,7 +156,7 @@ fn gateway_of(atespace: &str, name: &str, spec: Option<&ax::GatewaySpec>) -> Gat
                     host: host.clone(),
                     header: header.header.clone(),
                     prefix: header.prefix.clone(),
-                    credential_uri: header.credential_uri.clone(),
+                    credential: credential_of(header),
                 });
             }
         }
@@ -588,8 +618,9 @@ mod tests {
                 host: "api.openai.com".into(),
                 header: "Authorization".into(),
                 prefix: "Bearer ".into(),
-                credential_uri: "ate-secret://k8s.io/default/tenir-runs-growth/growth-openai/token"
-                    .into(),
+                credential: Credential::Uri(
+                    "ate-secret://k8s.io/default/tenir-runs-growth/growth-openai/token".into(),
+                ),
             }],
         };
         let spec = ax::GatewaySpec {
@@ -602,6 +633,38 @@ mod tests {
             first.effects.as_ref().unwrap().replace_headers[0].header,
             "Authorization"
         );
+        assert_eq!(gateway_of("growth", "release-notes", Some(&spec)), gateway);
+    }
+    #[test]
+    fn an_actor_token_goes_to_agent_substrate_as_its_source_and_reads_back() {
+        let gateway = Gateway {
+            atespace: "growth".into(),
+            name: "release-notes".into(),
+            https_hosts: Vec::new(),
+            injected: vec![Injection {
+                host: "agents.tenir-door.svc".into(),
+                header: "Authorization".into(),
+                prefix: "Bearer ".into(),
+                credential: Credential::ActorToken {
+                    audiences: vec!["https://agents.tenir-door.svc".into()],
+                    expiration_seconds: 600,
+                },
+            }],
+        };
+        let spec = ax::GatewaySpec {
+            egress: egress(&gateway),
+        };
+        assert_eq!(spec.egress.len(), 1);
+        let rule = spec.egress[0].https.as_ref().unwrap();
+        assert_eq!(rule.hostnames, ["agents.tenir-door.svc"]);
+        let header = &rule.effects.as_ref().unwrap().replace_headers[0];
+        assert_eq!(header.header, "Authorization");
+        assert_eq!(header.prefix, "Bearer ");
+        // Exactly one of the two, as Agent Substrate requires.
+        assert!(header.credential_uri.is_empty());
+        let jwt = header.actor_jwt.as_ref().unwrap();
+        assert_eq!(jwt.audiences, ["https://agents.tenir-door.svc"]);
+        assert_eq!(jwt.expiration_seconds, 600);
         assert_eq!(gateway_of("growth", "release-notes", Some(&spec)), gateway);
     }
 }

@@ -70,6 +70,8 @@
 //!   refused throughout. alice's change to the notes image, merged, is
 //!   placed over it, tried, and let in by Tenir alone, and caller-a's call
 //!   is answered. notes-8080 stays placed and serving, beside notes;
+//! - notes-8080 calls notes through the door, once each lists or names the
+//!   other, and is refused once notes drops it (`agent_calls_agent.rs`);
 //! - growth's change of notes' `expireAfter` from the fixture's hour to
 //!   2 minutes is placed again the same way, for agent-sessions, which runs
 //!   next on this platform. Until then no session of agent-first's can
@@ -140,6 +142,10 @@ use tenir_record::changelog::CheckResult;
 
 use super::common::{self, lab};
 
+#[path = "agent_called_by_task.rs"]
+pub(super) mod called_by_task;
+#[path = "agent_calls_agent.rs"]
+mod calling;
 #[path = "agent_fault_worker.rs"]
 pub(super) mod fault_worker;
 #[path = "agent_remove_tenir.rs"]
@@ -820,6 +826,7 @@ async fn place_notes<'c>(
         &[
             format!("EXIT_PATH={}", fault_worker::EXIT_PATH),
             format!("ANSWER_503_PATH={}", fault_worker::ANSWER_503_PATH),
+            format!("CALL_PATH={}", calling::CALL_PATH),
         ],
     )?;
     let client = image_from(
@@ -917,6 +924,13 @@ async fn place_notes<'c>(
     .iter()
     .map(|e| e.parse().map_err(|e| anyhow::anyhow!("{e}")))
     .collect::<anyhow::Result<_>>()?;
+    // The keeper, on this machine, reads the registry that the charter names
+    // under its address on the cluster's network at this machine's name.
+    trial.endpoints = vec![
+        crate::images::host_endpoint()?
+            .parse()
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+    ];
     let writer = cluster.keeper_writer(Scope::tenir()).await?;
     keeper.trials = Some(Arc::new(ClusterTrials {
         reader: reader.clone(),
@@ -1601,6 +1615,11 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
                 "not run: notes-8080's refusal before its card failed, so its staged image is not known"
             )),
         },
+    );
+    // notes-8080, serving the notes sample, calls notes through the door.
+    judged(
+        "notes-8080 calls notes through the door",
+        calling::run(cluster, trace, &keeper, (&a, &stranger), &mut calls).await,
     );
     // agent-sessions, which runs next on this platform, needs a short
     // expiry; agent-first's own sessions kept the fixture's long one.
@@ -3749,7 +3768,12 @@ fn provide_tenir_image(cluster: &Cluster, trace: &Trace) -> anyhow::Result<(Stri
                 "images",
                 "import",
                 "--all-platforms",
-                "--digests",
+                // No `--digests`: it adds a name `import-<date>@<digest>`
+                // for the same image, which a node later could not find
+                // when it created a container of a pod that names the image
+                // by another name, as a Job naming the keeper's image does
+                // (suite run 50063305977: `failed to check if this is a
+                // checkpoint image: … import-… not found`).
                 "-",
             ])
             .stdin(save.stdout.take().context("docker save's output")?)
@@ -4274,21 +4298,7 @@ fn judge_refusal(refusal: &str, agent: &str) -> anyhow::Result<()> {
 /// The kind registry's address on the cluster's Docker network: what a pod
 /// reaches, as `<IPv4 address>:5000`.
 fn in_cluster_registry() -> anyhow::Result<String> {
-    let network =
-        std::env::var("KIND_EXPERIMENTAL_DOCKER_NETWORK").unwrap_or_else(|_| "kind".into());
-    let container = if network == "kind" {
-        "kind-registry".to_owned()
-    } else {
-        format!("{network}-registry")
-    };
-    let format = format!("{{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}");
-    let address = command("docker", &["inspect", "-f", &format, &container])?;
-    let address = address.trim();
-    ensure!(
-        address.parse::<std::net::Ipv4Addr>().is_ok(),
-        "{container} has no IPv4 address on {network}: {address:?}"
-    );
-    Ok(format!("{address}:5000"))
+    crate::images::cluster_registry()
 }
 
 const APPLY: [&str; 5] = ["apply", "--server-side", "--force-conflicts", "-f", "-"];

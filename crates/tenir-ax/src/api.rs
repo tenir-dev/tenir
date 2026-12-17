@@ -25,9 +25,23 @@ pub struct Injection {
     pub host: String,
     pub header: String,
     pub prefix: String,
-    /// As the credential provider resolves it, such as
+    pub credential: Credential,
+}
+
+/// What the egress gateway puts into the header: Agent Substrate's
+/// `CredentialHeader` holds exactly one of the two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Credential {
+    /// A secret, as the credential provider resolves it, such as
     /// `ate-secret://k8s.io/default/<namespace>/<secret>/<key>`.
-    pub credential_uri: String,
+    Uri(String),
+    /// A token that Agent Substrate mints for the actor that sends the
+    /// request, for `audiences`, lasting `expiration_seconds`: how a task's
+    /// run proves who it is to the agents it calls.
+    ActorToken {
+        audiences: Vec<String>,
+        expiration_seconds: i64,
+    },
 }
 
 /// A workspace: what a task starts with.

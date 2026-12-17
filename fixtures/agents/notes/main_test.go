@@ -605,3 +605,80 @@ func TestProcessSaysWhenItsDirectoryIsNotWritable(t *testing.T) {
 		t.Errorf("the directory: %v", d)
 	}
 }
+
+// The call path asks another agent through the door, with a placeholder for
+// the egress gateway to replace and the session it names, and passes on the
+// other's status and answer as its own body.
+func TestCallAsksAnotherAgentThroughTheDoor(t *testing.T) {
+	type seen struct{ method, path, auth, session, body string }
+	var mu sync.Mutex
+	var got []seen
+	door := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		got = append(got, seen{r.Method, r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("Tenir-Session"), string(b)})
+		mu.Unlock()
+		if r.URL.Path == "/growth/notes/moved" {
+			http.Redirect(w, r, "/growth/notes/elsewhere", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+		io.WriteString(w, "growth/relay is not among the callers of notes\n")
+	}))
+	defer door.Close()
+	was, wasPath := callClient, callPath
+	callClient, callPath = door.Client(), "/call/"
+	t.Cleanup(func() { callClient, callPath = was, wasPath })
+	srv, _ := start(t, t.TempDir())
+
+	t.Setenv("NOTES_DOOR", door.URL+"/")
+	if code, _ := do(t, "GET", srv.URL+"/call/growth/notes/notes", ""); code != 400 {
+		t.Fatalf("no session: %d", code)
+	}
+	code, body := do(t, "POST", srv.URL+"/call/growth/notes/notes?session=s1", "from relay")
+	if code != 200 {
+		t.Fatalf("call: %d %s", code, body)
+	}
+	var answer struct {
+		Status int    `json:"status"`
+		Body   string `json:"body"`
+	}
+	if err := json.Unmarshal([]byte(body), &answer); err != nil {
+		t.Fatal(err)
+	}
+	if answer.Status != 403 || answer.Body != "growth/relay is not among the callers of notes\n" {
+		t.Errorf("the other's answer: %+v", answer)
+	}
+	want := seen{"POST", "/growth/notes/notes", "Bearer placeholder", "s1", "from relay"}
+	if len(got) != 1 || got[0] != want {
+		t.Errorf("the door got %+v, want %+v", got, want)
+	}
+
+	// DELETE goes on as it came, so a caller can end the session.
+	code, body = do(t, "DELETE", srv.URL+"/call/growth/notes/_tenir/session?session=s1", "")
+	if code != 200 || len(got) != 2 || got[1].method != "DELETE" || got[1].path != "/growth/notes/_tenir/session" {
+		t.Errorf("a DELETE: %d %s; the door got %+v", code, body, got)
+	}
+
+	// A redirect is passed on, not followed.
+	code, body = do(t, "GET", srv.URL+"/call/growth/notes/moved?session=s1", "")
+	if code != 200 || !strings.Contains(body, `"status":302`) {
+		t.Errorf("a redirect: %d %s", code, body)
+	}
+	if len(got) != 3 {
+		t.Errorf("the call path followed a redirect: the door got %+v", got)
+	}
+
+	door.Close()
+	if code, body := do(t, "GET", srv.URL+"/call/growth/notes/notes?session=s1", ""); code != 502 {
+		t.Errorf("a door that does not answer: %d %s", code, body)
+	}
+}
+
+// A build that names no call path has none.
+func TestCallPathOnlyWhenBuiltWithIt(t *testing.T) {
+	srv, _ := start(t, t.TempDir())
+	if code, _ := do(t, "GET", srv.URL+"/call/growth/notes/notes?session=s1", ""); code != 404 {
+		t.Errorf("a build without the call path answered %d", code)
+	}
+}

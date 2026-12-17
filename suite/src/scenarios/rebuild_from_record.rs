@@ -210,6 +210,14 @@ async fn rebuild_and_check(
             ("KUBECONFIG", kubeconfig.clone()),
         ],
     )?;
+    // Its nodes reach the suite's registry under its address on the
+    // cluster's network, as the suite's own nodes do: the charter names it
+    // so (suite/cluster/registry-address.sh).
+    sh(
+        &super::task::root(),
+        &format!("suite/cluster/registry-address.sh {REBUILT}"),
+        &[],
+    )?;
     let rebuilt = Cluster {
         work: suite.work.clone(),
         kubeconfig: kubeconfig.clone().into(),

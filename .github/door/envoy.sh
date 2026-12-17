@@ -2491,7 +2491,8 @@ echo "== the real session driver, for growth"
 # server of `tenir session-driver` with the stand-in Agent Substrate
 # (tenir-substrate's fake) and a lease kept in memory, serving the fixture
 # fixtures/agents/files/release-helper.yaml, whose callers are
-# support/nightly-triage and pod:support/helpdesk, with its atOnce set to 3
+# support/nightly-triage and pod:support/helpdesk, and here the agent
+# claims/triage-helper too, with its atOnce set to 3
 # here, so that a case can fill it, and its answerWithin to 5 s, so
 # that the driver, which suspends nothing for its answer limit after it
 # starts to lead, may make room within the job. Claims keeps its
@@ -2557,7 +2558,8 @@ else
   sleep 1
   echo "real driver: growth's connections after its stand-in stopped: $(growth_cx)"
   cat "${pki}/driver-growth.key" "${pki}/driver-growth.pem" >"${work}/driver-growth-bundle.pem"
-  yq '.settings.atOnce = 3 | .settings.answerWithin = "5s"' "${root}/fixtures/agents/files/release-helper.yaml" >"${work}/release-helper.yaml"
+  yq '.settings.atOnce = 3 | .settings.answerWithin = "5s" | .settings.callers += ["claims/triage-helper"]' \
+    "${root}/fixtures/agents/files/release-helper.yaml" >"${work}/release-helper.yaml"
   "${door_driver}" --listen 127.0.0.3:9001 --team growth \
     --agent "${work}/release-helper.yaml" \
     --bundle "${work}/driver-growth-bundle.pem" --client-ca "${pki}/ca.pem" \
@@ -3272,6 +3274,33 @@ else
     fail "real driver: slow reads: $(real_state '.create_actor') actors created, not $((made_before + 1))"
   : >"${work}/switch-growth"
   fresh_state "real driver: slow reads"
+
+  echo "-- real driver: an agent's session that the file lists gets a session of its own; one it does not list gets the driver's 403"
+  # Agent Substrate names an agent's session <agent>--<20 hex>, and its
+  # token says so. The driver reads the workload before the last "--" and
+  # admits claims/triage-helper, which the file lists here, as it admits a
+  # task's run; claims/other-helper it refuses in its own words.
+  made_before=$(real_state '.create_actor')
+  listed_session=$(token "${work}/actor-key.pem" https://agents.tenir-door.svc https://idp.ate-system.svc \
+    actor/claims/triage-helper--0123456789abcdef0123)
+  expect 200 "real driver: triage-helper's session, session one" -H "Authorization: Bearer ${listed_session}" \
+    -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  session_target=$(echoed '.headers["ate-target-actor"][0]')
+  echo "real driver: the router got ${session_target} for triage-helper's session"
+  [[ "${session_target}" == '"growth/release-helper--'* && "${session_target}" != "${first_target}" &&
+    "${session_target}" != "${second_target}" ]] ||
+    fail "real driver: triage-helper's session reached ${session_target}, not a session of its own"
+  fresh_state "real driver: triage-helper's session"
+  [[ "$(real_state '.create_actor')" -eq $((made_before + 1)) ]] ||
+    fail "real driver: triage-helper's session: $(real_state '.create_actor') actors created, not $((made_before + 1))"
+  unlisted_session=$(token "${work}/actor-key.pem" https://agents.tenir-door.svc https://idp.ate-system.svc \
+    actor/claims/other-helper--0123456789abcdef0123)
+  before=$(routed)
+  expect 403 "real driver: other-helper's session, not listed" -H "Authorization: Bearer ${unlisted_session}" \
+    -H "Tenir-Session: one" "${door}/growth/release-helper/whoami"
+  grep -qF 'claims/other-helper is not among the callers of release-helper' "${work}/body" ||
+    fail "real driver: other-helper's session: the 403 is not the driver's: $(head -c 200 "${work}/body")"
+  nothing_routed "${before}" "real driver: other-helper's session"
 
   echo "-- real driver: a session saved on one version moves to the version marked to move everyone, and resumes there with what it kept"
   # New sessions get v9e3b2f10, and both versions keep /data and /cache.
