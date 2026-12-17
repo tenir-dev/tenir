@@ -1323,7 +1323,10 @@ mod tests {
     }
 
     /// `record` with release-helper's file changed by `edit`.
-    fn helper_file(mut record: Snapshot, edit: &dyn Fn(&mut tenir_record::workload::Workload)) -> Snapshot {
+    fn helper_file(
+        mut record: Snapshot,
+        edit: &dyn Fn(&mut tenir_record::workload::Workload),
+    ) -> Snapshot {
         let w = WorkloadRef::parse("growth/release-helper").unwrap();
         edit(&mut record.workloads.get_mut(&w).unwrap().workload);
         record
@@ -1352,7 +1355,10 @@ mod tests {
             f.workload_type = tenir_record::charter::WorkloadType::Task;
         };
         assert_eq!(
-            faults(&helper_file(base.clone(), &task), &helper_file(head.clone(), &task)),
+            faults(
+                &helper_file(base.clone(), &task),
+                &helper_file(head.clone(), &task)
+            ),
             [
                 "places a trial of growth/release-helper, whose file in the record is not an agent's: a trial runs a declared agent's image"
             ]
@@ -1367,7 +1373,10 @@ mod tests {
                 f.image = ImageRef::parse(declared).unwrap();
             };
             assert_eq!(
-                faults(&helper_file(base.clone(), &image), &helper_file(head.clone(), &image)),
+                faults(
+                    &helper_file(base.clone(), &image),
+                    &helper_file(head.clone(), &image)
+                ),
                 Vec::<String>::new(),
                 "{declared}"
             );
@@ -1377,7 +1386,10 @@ mod tests {
             f.image = ImageRef::parse("ghcr.io/acme/notes:1.0").unwrap();
         };
         assert_eq!(
-            faults(&helper_file(base.clone(), &other), &helper_file(head.clone(), &other)),
+            faults(
+                &helper_file(base.clone(), &other),
+                &helper_file(head.clone(), &other)
+            ),
             [format!(
                 "places a trial of growth/release-helper with the image {HELPER}, which is not its declared image ghcr.io/acme/notes:1.0 as Tenir stages it, at ghcr.io/acme/agents/notes: a trial runs the declared agent's own image"
             )]
