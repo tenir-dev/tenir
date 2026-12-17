@@ -8823,3 +8823,43 @@ async fn an_open_switch_without_a_kept_verdict_is_closed_and_the_version_proven_
         ]
     );
 }
+
+/// A change placed over a new version whose proof runs ends that proof's
+/// Job with its trial's: at the next tick the platform's one place for
+/// proofs is free, and no Job of the old proof runs against the candidate
+/// route of what is placed over it, which is tried and then proven afresh.
+/// Fails when the old proof's Job runs on until its deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_placed_over_a_version_under_proof_ends_its_proof() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let (keeper, tries) = helper_kept(&dir, &record, &door).await;
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 2).await;
+    assert_eq!(proven_versions(&tries), ["v5ce1a3c5".to_owned()]);
+    *tries.seen.lock().unwrap() = None;
+    owner_edits(&keeper, |t| t.replace("sha256:5ce1a3c5", "sha256:6de1a3c5")).await;
+    ticks_for(&keeper, &door, 1).await;
+    assert!(
+        proven_versions(&tries).is_empty(),
+        "the old proof's Job is gone at the next tick"
+    );
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 2).await;
+    assert_eq!(
+        helper_entry(&keeper)
+            .next
+            .unwrap()
+            .version_name()
+            .unwrap()
+            .as_str(),
+        "v6de1a3c5"
+    );
+    assert!(proven_versions(&tries).is_empty(), "none while it is tried");
+    assert_eq!(proof_starts(&tries), 2);
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 3).await;
+    assert_eq!(proven_versions(&tries), ["v6de1a3c5".to_owned()]);
+}
