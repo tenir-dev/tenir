@@ -749,14 +749,16 @@ where
     /// Opens the change that brings `proof`, the entry of `entry`'s proof,
     /// and tells the team when it leaves the agent unmet. `beside` is the
     /// version that serves when `entry` is a version placed beside it, whose
-    /// failed proof leaves that version serving and the agent as it was.
+    /// failed proof leaves that version serving and the agent as it was,
+    /// and whether to tell the team of a failure: once for a placement, not
+    /// at each daily try.
     pub(crate) async fn open_proof(
         &self,
         record: &Snapshot,
         entry: &PlacedAgent,
         branch: String,
         proof: &tenir_record::ChangelogEntry,
-        beside: Option<&str>,
+        beside: Option<(&str, bool)>,
     ) -> Result<Status, Error> {
         let cluster = &self.cluster;
         let w = &entry.workload;
@@ -774,7 +776,7 @@ where
             if kept { "passes" } else { "fails" }
         );
         let opening = match beside {
-            Some(serving) => format!(
+            Some((serving, _)) => format!(
                 "Tenir ran the scenarios of `{w}`'s new version {}, at `{}`, placed beside its version {serving}, each run in a fresh session of the new version through the door's candidate route, before new sessions get it. {}",
                 entry
                     .version_name()
@@ -806,9 +808,9 @@ where
             },
         )
         .await?;
-        if !kept {
+        if !kept && beside.is_none_or(|(_, tell)| tell) {
             let line = match beside {
-                Some(serving) => format!(
+                Some((serving, _)) => format!(
                     "{w}'s new version {} does not serve: its scenarios failed at {} before new sessions got it: {}. Its version {serving} goes on serving every caller.",
                     entry
                         .version_name()

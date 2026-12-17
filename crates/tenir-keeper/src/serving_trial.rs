@@ -195,9 +195,19 @@ pub const PROOF_FAILED_BESIDE: &str = "its trial passed, and new sessions do not
 
 /// What a next version's owner can do once the agent's scenarios failed it,
 /// and what stays meanwhile: `next` is when Tenir proves it again by itself.
-pub fn proof_what_next(serving: &str, next: &Timestamp) -> String {
+/// `sessions` is how many sessions each try opens at most.
+pub fn proof_what_next(serving: &str, next: &Timestamp, sessions: u32) -> String {
     format!(
-        "Meanwhile the agent's version {serving} serves every caller as before, with its own verdict, and the new version stays beside it, serving nobody. Tenir proves it again by itself once a day, next at {next}, and tries and proves at once an accepted change of the agent placed over it. To mend it, change the agent so that its scenarios pass, and have the change accepted. Or accept the agent's form of {serving} again, and Tenir takes the new version off. No decision is opened: no answer of ops' mends an agent."
+        "Meanwhile the agent's version {serving} serves every caller as before, with its own verdict, and the new version stays beside it, serving nobody. Tenir proves it again by itself once a day, next at {next}, and tries and proves at once an accepted change of the agent placed over it; {}. The team is told of this failure once, not at each try. To mend it, change the agent so that its scenarios pass, and have the change accepted. Or accept the agent's form of {serving} again, and Tenir takes the new version off. No decision is opened: no answer of ops' mends an agent.",
+        try_costs(sessions)
+    )
+}
+
+/// What each try of a next version's proof costs, `sessions` being how
+/// many sessions it opens at most.
+pub fn try_costs(sessions: u32) -> String {
+    format!(
+        "each try opens up to {sessions} sessions of the new version, one at a time, which take room from the agent's `atOnce` beside its callers' sessions, so the session driver may suspend a caller's quietest session or refuse a caller's new one for room, and an agent that calls a model spends its tokens in each"
     )
 }
 
@@ -1558,6 +1568,13 @@ where
         // The same placement, on the same template, is the same proof; one
         // run again a day after a failed one is a proof of its own.
         let mut placement = format!("#{number} on {template}");
+        let sessions = record
+            .workloads
+            .get(w)
+            .and_then(|dir| agent_proof::plan(entry, dir, "").ok())
+            .map_or(0, |plan| plan.sessions());
+        let failed_before =
+            agent_proof::proof_beside(record, cluster, entry, number, &template).is_some();
         if let Some(proof) = agent_proof::proof_beside(record, cluster, entry, number, &template) {
             let words = agent_proof::proof_words(proof);
             if proof.outcome == Some(tenir_record::changelog::Outcome::Done) {
@@ -1568,14 +1585,15 @@ where
                 self.serving_tried_again_after,
             );
             if now.as_jiff() < again.as_jiff() {
-                self.say_failed_beside(record, tried, number, &words, &again)
+                self.say_failed_beside(record, tried, number, &words, &again, sessions)
                     .await;
                 found.said.insert(
                     w.clone(),
                     format!(
-                        "{not_serving}: {PROOF_FAILED_BESIDE}: {} {}: {words}; Tenir proves it again by itself at {again}, and at once when an accepted change of the agent is placed over it",
+                        "{not_serving}: {PROOF_FAILED_BESIDE}: {} {}, of its new version {version}: {words}; Tenir proves it again by itself at {again}, and at once when an accepted change of the agent is placed over it; {}",
                         agent_proof::FAILED,
-                        crate::checks::scenario::short(&entry.image)
+                        crate::checks::scenario::short(&entry.image),
+                        try_costs(sessions)
                     ),
                 );
                 return Ok(Beside::Holds(None));
@@ -1653,7 +1671,13 @@ where
                 proof.summary = format!("Prove {w}'s new version {version} with its scenarios");
                 let serving = Tried::name(tried.agent);
                 let status = self
-                    .open_proof(record, entry, branch, &proof, Some(&serving))
+                    .open_proof(
+                        record,
+                        entry,
+                        branch,
+                        &proof,
+                        Some((&serving, !failed_before)),
+                    )
                     .await?;
                 Ok(Beside::Holds(Some(status)))
             }
@@ -1672,6 +1696,7 @@ where
         placed: u64,
         words: &str,
         again: &Timestamp,
+        sessions: u32,
     ) {
         let w = &tried.entry.workload;
         let mark = format!(
@@ -1719,7 +1744,7 @@ where
             Tried::name(tried.entry),
             self.cluster,
             crate::checks::scenario::short(&tried.entry.image),
-            proof_what_next(&serving, again),
+            proof_what_next(&serving, again, sessions),
         );
         self.say_once(format!(
             "{w}: {}: {PROOF_FAILED_BESIDE}: {words}",

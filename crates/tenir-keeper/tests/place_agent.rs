@@ -8863,3 +8863,83 @@ async fn a_change_placed_over_a_version_under_proof_ends_its_proof() {
     tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 3).await;
     assert_eq!(proven_versions(&tries), ["v6de1a3c5".to_owned()]);
 }
+
+/// A new version that keeps failing its proof beside tells the team once
+/// for its placement, not at each daily try; the status and the comment on
+/// the owner's pull request say what the next try costs and when it comes.
+/// Fails when each daily try tells the team again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_that_keeps_failing_beside_tells_the_team_once() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let record = with_charter(&all_serving(), |c| {
+        format!("{c}notify:\n  teams:\n    growth: tenir-notify-growth\n")
+    });
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = proving_tries();
+    let keeper = trial_keeper(&dir, &record, &door, &tries).with_notifier(Arc::new(
+        tenir_keeper::notify::Notifier {
+            webhooks: Box::new(Hook(server.uri())),
+            http: reqwest::Client::new(),
+            record_url: "https://github.com/acme/record".into(),
+        },
+    ));
+    tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 1).await;
+    prove_as(&tries, "release-helper", Some(remembered("ppppp")));
+    tick_until(&keeper, &door, 20, |k| !helper_proofs(k).is_empty()).await;
+    prove_as(&tries, "release-helper", None);
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    for n in [2, 3] {
+        tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == n).await;
+        prove_as(&tries, "release-helper", Some(remembered("ppfff")));
+        tick_until(&keeper, &door, 20, |k| {
+            helper_proofs(k).len() == n
+                && said_of_helper(k).contains(tenir_keeper::serving_trial::PROOF_FAILED_BESIDE)
+        })
+        .await;
+        ticks_for(&keeper, &door, 2).await;
+        prove_as(&tries, "release-helper", None);
+        if n == 2 {
+            keeper.move_serving_clock(tenir_keeper::serving_trial::TRIED_AGAIN_AFTER);
+        }
+    }
+    assert_eq!(
+        posts_saying(&server, "new version v5ce1a3c5 does not serve").await,
+        1,
+        "told once for its placement"
+    );
+    let said = said_of_helper(&keeper);
+    assert!(
+        said.contains(&tenir_keeper::serving_trial::try_costs(6))
+            && said.contains("Tenir proves it again by itself at"),
+        "{said}"
+    );
+    let comments = proof_failed_comments(&keeper);
+    assert_eq!(comments.len(), 1, "{comments:#?}");
+    assert!(
+        comments[0].1.contains("each try opens up to 6 sessions"),
+        "{}",
+        comments[0].1
+    );
+    assert!(helper_entry(&keeper).next.is_some());
+}
+
+/// How many posts the server received that say `words`.
+async fn posts_saying(server: &wiremock::MockServer, words: &str) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .filter(|b| b.contains(words))
+        .count()
+}
