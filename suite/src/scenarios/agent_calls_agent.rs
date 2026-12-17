@@ -86,8 +86,13 @@ async fn sessions_of(
     agent: &str,
     when: &str,
 ) -> anyhow::Result<Vec<String>> {
-    let control = Api::default().control(cluster).await?;
-    let listed = control.list_actors(TEAM).await?;
+    // The client's port-forward lives as long as `api`.
+    let api = Api::default();
+    let control = api.control(cluster).await?;
+    let listed = control
+        .list_actors(TEAM)
+        .await
+        .with_context(|| format!("listing {TEAM}'s actors at {}", api.address()))?;
     let mut names: Vec<String> = listed
         .iter()
         .filter_map(|a| a.metadata.as_ref().map(|m| m.name.clone()))
@@ -502,8 +507,13 @@ where
         calling.len() == 1,
         "notes-8080's sessions before {callers_before:?}, after {callers_after:?}: not one more, caller-a's {CALLING}"
     );
-    let control = Api::default().control(cluster).await?;
-    let policy = control.get_egress_policy(TEAM, calling[0]).await?;
+    // The client's port-forward lives as long as `api`.
+    let api = Api::default();
+    let control = api.control(cluster).await?;
+    let policy = control
+        .get_egress_policy(TEAM, calling[0])
+        .await
+        .with_context(|| format!("the egress policy of {} at {}", calling[0], api.address()))?;
     trace.write(
         "agent-calls-agent/notes-8080-session-egress-policy.txt",
         &format!("{policy:#?}\n"),

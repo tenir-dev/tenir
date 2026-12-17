@@ -156,6 +156,26 @@ impl Api {
         })
     }
 
+    /// Where the client reaches the API: the local end of its port-forward,
+    /// once [`Api::config`] has made it. The port-forward lives as long as
+    /// this `Api`: a client used after its `Api` is dropped finds nothing
+    /// listening there.
+    pub fn address(&self) -> String {
+        self.forward
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or_else(
+                || "no port-forward made yet".to_owned(),
+                |f| {
+                    format!(
+                        "https://127.0.0.1:{}, a port-forward to {NAMESPACE}/svc/api",
+                        f.port
+                    )
+                },
+            )
+    }
+
     /// A client of the API, as the keeper: a global viewer once an agent is
     /// placed.
     pub async fn control(&self, cluster: &Cluster) -> anyhow::Result<tenir_substrate::Control> {

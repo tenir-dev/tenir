@@ -165,7 +165,17 @@ async fn actor_holds_the_rule(
     let control = api.control(cluster).await?;
     let started = Instant::now();
     loop {
-        let read = control.get_egress_policy(&task.atespace, &task.name).await;
+        let read = control
+            .get_egress_policy(&task.atespace, &task.name)
+            .await
+            .with_context(|| {
+                format!(
+                    "the egress policy of {}/{} at {}",
+                    task.atespace,
+                    task.name,
+                    api.address()
+                )
+            });
         if let Ok(policy) = &read {
             let door_rule = policy.rules.iter().find_map(|r| {
                 let https = r.https.as_ref()?;
