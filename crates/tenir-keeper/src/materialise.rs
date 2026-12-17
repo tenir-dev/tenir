@@ -565,14 +565,38 @@ fn short(image: &ImageRef) -> String {
     hex[..hex.len().min(12)].to_owned()
 }
 
+/// Why a task is not placed on a platform without AX, by what the keeper
+/// does about AX: the start of every such status.
+pub const AX_ABSENT: &str =
+    "the platform has no AX, which every task runs on, so it is not wrapped or placed";
+
 /// Why no image is wrapped while AX is at a version this release does not pin:
-/// AX's server and its runner come from one commit.
-fn ax_waits(platform: &Platform, packs: &tenir_packs::Index) -> Option<String> {
+/// AX's server and its runner come from one commit. Nor while the platform
+/// has no AX at all: before AX's install has merged, on a platform built
+/// for agents before its first task, or after a failed install was undone.
+/// A task placed then would render a platform file that the keeper's own
+/// render refuses. The status says what comes of AX: its install, which the
+/// keeper proposes; ops' answer to the decision its failed check opened; or
+/// ops' leaving it out at this version.
+fn ax_waits(
+    record: &Snapshot,
+    cluster: &Name,
+    platform: &Platform,
+    packs: &tenir_packs::Index,
+) -> Option<String> {
     let pinned = packs.get("ax")?.pin.version();
-    let ax = platform
-        .components
-        .iter()
-        .find(|c| c.pack.as_str() == "ax")?;
+    let Some(ax) = platform.components.iter().find(|c| c.pack.as_str() == "ax") else {
+        let next = if execute::held_back(record, cluster, "ax") {
+            "AX's install waits for ops' answer to the decision its failed check opened: retry installs it again".to_owned()
+        } else if execute::left(record, cluster, "ax", pinned) {
+            format!(
+                "ops left AX {pinned} out after its install failed: it is placed once they install AX again"
+            )
+        } else {
+            "the keeper proposes AX's install first, and places it once AX is installed".to_owned()
+        };
+        return Some(format!("{AX_ABSENT}: {next}"));
+    };
     (ax.version != pinned).then(|| {
         format!(
             "AX is at {}, and this release wraps images for {pinned}: it is placed once AX has moved",
@@ -941,7 +965,7 @@ pub async fn materialise<H: GitHost + Sync>(
             Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
         }
         // An image wrapped for this release's AX does not run on another's.
-        if let Some(why) = ax_waits(platform, packs) {
+        if let Some(why) = ax_waits(record, cluster, platform, packs) {
             failed.get_or_insert(Status::Materialising {
                 workload: workload.to_string(),
                 why,

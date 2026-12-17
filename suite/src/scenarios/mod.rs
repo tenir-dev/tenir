@@ -27,6 +27,7 @@ mod remove_tenir;
 mod slack_live;
 mod substrate_upgrade;
 mod task;
+mod task_reaches_agent;
 mod upgrade;
 
 use anyhow::bail;
@@ -62,6 +63,7 @@ pub const ALL: &[&str] = &[
     "agent-version",
     "agent-remove-tenir",
     "agent-upgrade",
+    "agent-called-by-task",
 ];
 
 /// The scenarios whose platform needs more nodes than one, and how many.
@@ -77,7 +79,8 @@ pub const ALL: &[&str] = &[
 /// `agent-version` after `agent-fault-worker`. `agent-remove-tenir` runs
 /// last on that platform, since it takes Tenir away. `agent-upgrade` builds
 /// a platform of its own with an agent, at the previous release of Agent
-/// Substrate.
+/// Substrate. `agent-called-by-task` builds one of its own with an agent,
+/// and AX for a task that calls it.
 const NODES: &[(&str, usize)] = &[
     ("agent-first", 2),
     ("agent-sessions", 2),
@@ -85,6 +88,7 @@ const NODES: &[(&str, usize)] = &[
     ("agent-version", 2),
     ("agent-remove-tenir", 2),
     ("agent-upgrade", 2),
+    ("agent-called-by-task", 2),
 ];
 
 /// How many nodes the scenario's cluster needs: one for all but those of
@@ -140,6 +144,7 @@ pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
         "agent-version" => agent_first::version::run(cluster).await,
         "agent-remove-tenir" => agent_first::remove_tenir::run(cluster).await,
         "agent-upgrade" => agent_first::upgrade::run(cluster).await,
+        "agent-called-by-task" => agent_first::called_by_task::run(cluster).await,
         // Not among ALL: it needs a person in a Slack channel.
         "slack-live" => slack_live::run(cluster).await,
         // Not among ALL, so that a full run needs no Chrome: a release's
@@ -164,6 +169,7 @@ mod tests {
         assert_eq!(nodes_needed("agent-version"), 2);
         assert_eq!(nodes_needed("agent-remove-tenir"), 2);
         assert_eq!(nodes_needed("agent-upgrade"), 2);
+        assert_eq!(nodes_needed("agent-called-by-task"), 2);
         for name in ALL.iter().filter(|n| !n.starts_with("agent-")) {
             assert_eq!(nodes_needed(name), 1, "{name}");
         }
@@ -181,7 +187,8 @@ mod tests {
                 "agent-fault-worker",
                 "agent-version",
                 "agent-remove-tenir",
-                "agent-upgrade"
+                "agent-upgrade",
+                "agent-called-by-task"
             ]
         );
         let before: Vec<&str> = ALL

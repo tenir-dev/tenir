@@ -17,7 +17,7 @@ cleanup() {
   docker rm -f "${tag}-standin" "${tag}-notes" >/dev/null 2>&1 || true
   docker volume rm "${tag}-data" >/dev/null 2>&1 || true
   docker network rm "${network}" >/dev/null 2>&1 || true
-  docker rmi "${tag}-echo" "${tag}-chat" "${tag}-standin" "${tag}-notes" >/dev/null 2>&1 || true
+  docker rmi "${tag}-echo" "${tag}-chat" "${tag}-standin" "${tag}-notes" "${tag}-caller" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -25,6 +25,7 @@ docker build --quiet -t "${tag}-echo" "${fixtures}/agents/echo" >/dev/null
 docker build --quiet -t "${tag}-chat" "${fixtures}/agents/chat" >/dev/null
 docker build --quiet -t "${tag}-standin" "${fixtures}/model-standin" >/dev/null
 docker build --quiet -t "${tag}-notes" "${fixtures}/agents/notes" >/dev/null
+docker build --quiet -t "${tag}-caller" "${fixtures}/agents/caller" >/dev/null
 
 echo "echo agent:"
 out="$(docker run --rm -e TENIR_GOAL="Write the release notes" "${tag}-echo")"
@@ -94,6 +95,21 @@ test -n "${id1}"
 [[ "${who}" == *'"starts":1'* ]]
 test "$(docker inspect -f '{{.Config.User}}' "${tag}-notes")" = "10001:10001"
 test "$(curl -s -o /dev/null -w '%{http_code}' "${notes_url}/nothing-here")" = 404
+
+# The caller task asks an agent once and prints the status, then the body:
+# here the notes agent itself, in place of the door, from inside its
+# container's network. It exits 0 on 2xx and 1 otherwise.
+echo "caller task, against the notes agent:"
+out="$(docker run --rm --network "container:${tag}-notes" \
+  -e CALL_DOOR=http://127.0.0.1:80 -e CALL_PATH=whoami "${tag}-caller")"
+echo "${out}"
+[[ "$(head -n 1 <<<"${out}")" == 'status 200' ]]
+grep -q "\"id\":\"${id1}\"" <<<"${out}"
+if docker run --rm --network "container:${tag}-notes" \
+  -e CALL_DOOR=http://127.0.0.1:80 -e CALL_PATH=nothing-here "${tag}-caller"; then
+  echo "the caller task succeeded on a 404" >&2
+  exit 1
+fi
 
 # The process inside runs as the user the image names: the real uid of every
 # process in the container, as the host lists them, not the image's label.

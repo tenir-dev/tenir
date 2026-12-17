@@ -1,0 +1,33 @@
+#!/bin/sh
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# Tenir's sample task that calls an agent. It asks the agent and path that
+# the image names (CALL_PATH at its build, or CALL_PATH now) through Tenir's
+# door, at https://agents.tenir-door.svc, in the session CALL_SESSION
+# ("run" without it), and prints the answer's status on a line of its own,
+# then its body after "body: " on one line, so that a body that is JSON is
+# not taken for a log record of the worker's. It exits 0 when the agent
+# answered 2xx, 1 otherwise.
+#
+# It sends Authorization with a placeholder: the egress gateway puts a token
+# for the run in its place, when the task names the agent in reach.agents.
+set -eu
+
+path="${CALL_PATH:-$(cat /etc/caller/path)}"
+session="${CALL_SESSION:-run}"
+door="${CALL_DOOR:-https://agents.tenir-door.svc}"
+body=$(mktemp)
+
+if ! status=$(curl -sS --max-time 60 -o "${body}" -w '%{http_code}' \
+  -H "Authorization: Bearer placeholder" \
+  -H "Tenir-Session: ${session}" \
+  "${door%/}/${path#/}" 2>&1); then
+  echo "caller: ${door%/}/${path#/} gave no answer: ${status}" >&2
+  exit 1
+fi
+echo "status ${status}"
+printf 'body: %s\n' "$(tr '\n' ' ' < "${body}")"
+case "${status}" in
+  2??) exit 0 ;;
+  *) exit 1 ;;
+esac

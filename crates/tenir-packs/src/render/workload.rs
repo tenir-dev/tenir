@@ -385,12 +385,19 @@ fn workload_files(
         .map(|h| h.as_str())
         .chain(placed.reach.repositories.iter().map(|r| r.host()))
         .filter(|h| Some(*h) != injected)
+        .filter(|h| placed.reach.agents.is_empty() || !door::is_door_name(h))
         .collect();
     hosts.sort_unstable();
     hosts.dedup();
     if !hosts.is_empty() {
         let names = rule_hostnames(hosts.iter().copied());
         egress.push(json!({ "https": { "hostnames": names } }));
+    }
+    // A run calls the agents it names through the door, as an agent's
+    // session does: the same rule puts a token for the run's actor into
+    // `Authorization`. A task that names none renders as it did.
+    if !placed.reach.agents.is_empty() {
+        egress.push(door::egress_rule());
     }
     let gateway = object(json!({
         "apiVersion": "ax.io/v1alpha1",

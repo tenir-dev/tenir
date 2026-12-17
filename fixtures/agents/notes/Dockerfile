@@ -12,7 +12,10 @@ ARG EXIT_PATH=""
 # door's log carries for an agent's own 503. Empty, the image has no such
 # path.
 ARG ANSWER_503_PATH=""
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.exitPath=${EXIT_PATH} -X main.answer503Path=${ANSWER_503_PATH}" -o /notes . \
+# The prefix of a path that calls another agent through Tenir's door, for a
+# test of one agent calling another. Empty, the image has no such path.
+ARG CALL_PATH=""
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.exitPath=${EXIT_PATH} -X main.answer503Path=${ANSWER_503_PATH} -X main.callPath=${CALL_PATH}" -o /notes . \
     && mkdir /data
 
 FROM scratch

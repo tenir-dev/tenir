@@ -9,6 +9,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -56,6 +57,28 @@ const answer503Body = "upstream connect error or disconnect/reset before headers
 
 // exit ends the process: os.Exit, or a test's stand-in.
 var exit = os.Exit
+
+// callPath is the prefix of a path that calls another agent through the
+// door: set only by a build that asks for it (`-X main.callPath=…`, the
+// Dockerfile's CALL_PATH, such as /call/), so that a test can show one
+// agent calling another. Empty, as every other build leaves it, there is no
+// such path: every caller of an agent that has it acts as that agent
+// towards the agents it may reach.
+var callPath string
+
+// door is where an agent calls other agents: the address of Tenir's door on
+// every platform. NOTES_DOOR replaces it, for a test.
+const door = "https://agents.tenir-door.svc"
+
+// maxCalled is the most of another agent's answer that the call path passes
+// on.
+const maxCalled = 1 << 20
+
+// callClient calls other agents through the door: a test's stand-in, or a
+// client that trusts what SSL_CERT_FILE names, which is the platform's trust
+// bundle in an agent's sandbox. The call path follows no redirect, whatever
+// client it is given.
+var callClient = &http.Client{Timeout: 60 * time.Second}
 
 var (
 	// errFull is a store that holds maxNotes notes.
@@ -433,6 +456,9 @@ func (s *store) handler() http.Handler {
 			flush()
 		}
 	})
+	if callPath != "" {
+		mux.HandleFunc(callPath, call)
+	}
 	if exitPath != "" {
 		mux.HandleFunc(exitPath, func(w http.ResponseWriter, r *http.Request) {
 			log.Printf("notes ends its process, as a request to %s asks", exitPath)
@@ -447,14 +473,67 @@ func (s *store) handler() http.Handler {
 		})
 	}
 	// Anything else is a 404 for GET and POST, and a 405 for other methods.
+	// The call path takes DELETE too, which ends the session it names on
+	// the other agent.
 	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		called := callPath != "" && strings.HasPrefix(r.URL.Path, callPath)
+		if r.Method != http.MethodGet && r.Method != http.MethodPost && !called {
 			methods(w, r, "GET", "POST")
 			return
 		}
 		mux.ServeHTTP(w, r)
 	})
 	return root
+}
+
+// call is the call path: `<callPath><team>/<agent>/<path>?session=<name>` asks
+// the agent <team>/<agent> for <path>, with the same method (and body, for a
+// POST), through the door, in the session <name>. It sends `Authorization`
+// with a placeholder, which the platform's egress gateway replaces with a
+// token that names this agent's session; it holds no credential itself. It
+// answers 200 with `{"status":<the other's status>,"body":"<its answer>"}`,
+// so that its own answer is never mistaken for the other's, and 502 with
+// `{"error"}` when the call fails before any answer.
+func call(w http.ResponseWriter, r *http.Request) {
+	if !methods(w, r, "GET", "POST", "DELETE") {
+		return
+	}
+	session := r.URL.Query().Get("session")
+	if session == "" {
+		http.Error(w, "name the session to call in: ?session=<name>", http.StatusBadRequest)
+		return
+	}
+	var body io.Reader
+	if r.Method == http.MethodPost {
+		sent, err := io.ReadAll(io.LimitReader(r.Body, maxNote+1))
+		if err != nil || len(sent) > maxNote {
+			http.Error(w, "a body of at most 1 MiB", http.StatusRequestEntityTooLarge)
+			return
+		}
+		body = bytes.NewReader(sent)
+	}
+	to := strings.TrimSuffix(env("NOTES_DOOR", door), "/") + "/" + strings.TrimPrefix(r.URL.EscapedPath(), callPath)
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, to, body)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	req.Header.Set("Authorization", "Bearer placeholder")
+	req.Header.Set("Tenir-Session", session)
+	client := *callClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+	got, err := io.ReadAll(io.LimitReader(resp.Body, maxCalled))
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": resp.StatusCode, "body": string(got)})
 }
 
 // healthcheck is the image's HEALTHCHECK: the image has no shell and no

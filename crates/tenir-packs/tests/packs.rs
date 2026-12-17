@@ -2012,6 +2012,134 @@ fn a_task_that_names_one_host_twice_has_each_name_listed_once() {
     assert!(names.contains(&"x.ns.svc") && names.contains(&"x.ns.svc.cluster.local"));
 }
 
+/// A task that names an agent calls it through the door, as an agent's
+/// session does: its gateway gets the door's rule, which puts a token for the
+/// run's actor into `Authorization`. Nothing else of it changes, and the task
+/// beside it, which names none, renders byte for byte as before.
+#[test]
+fn a_task_that_reaches_an_agent_gets_the_doors_rule() {
+    use tenir_packs::render::door;
+
+    let (mut record, errors) = Snapshot::from_dir(&fixtures().join("workloads")).expect("readable");
+    assert!(errors.is_empty(), "{errors:#?}");
+    let lab = Name::new("lab").unwrap();
+    let packs = Index::builtin().unwrap();
+    let before = render(&record, &lab, &packs, &ArgoCd).expect("renders");
+    let placed = record
+        .platforms
+        .get_mut(&lab)
+        .unwrap()
+        .workloads
+        .iter_mut()
+        .find(|p| p.workload.name.as_str() == "release-notes")
+        .expect("the fixture's release-notes task");
+    placed
+        .reach
+        .agents
+        .push(tenir_record::values::WorkloadRef::parse("growth/notes").unwrap());
+    let tree = render(&record, &lab, &packs, &ArgoCd).expect("renders");
+
+    let gateway = objects(&tree, "platform/lab/ax/gateways/growth-release-notes.yaml");
+    let egress = gateway[0]["spec"]["egress"].as_array().unwrap();
+    assert_eq!(egress.len(), 3, "{egress:#?}");
+    assert_eq!(egress[2], door::egress_rule());
+    let header = &egress[2]["https"]["effects"]["replaceHeaders"][0];
+    assert_eq!(header["actorJwt"]["audiences"][0], door::AUDIENCE);
+    assert!(header.get("credentialUri").is_none());
+
+    let old_gateway = objects(
+        &before,
+        "platform/lab/ax/gateways/growth-release-notes.yaml",
+    );
+    assert_eq!(
+        old_gateway[0]["spec"]["egress"].as_array().unwrap()[..],
+        egress[..2],
+        "the door's rule comes after the rules the task had"
+    );
+    for unchanged in [
+        "platform/lab/apps/growth/release-notes.yaml",
+        "platform/lab/apps/growth/triage.yaml",
+        "platform/lab/ax/gateways/growth-triage.yaml",
+    ] {
+        let path = RecordPath::parse(unchanged).unwrap();
+        assert_eq!(
+            tree.files[&path], before.files[&path],
+            "{unchanged}: only the gateway of a task that names an agent changes"
+        );
+    }
+}
+
+/// A task that names the door's host among its hosts and reaches an agent
+/// has one rule for each of the door's names: the door's. Agent Substrate
+/// refuses a policy with two rules for one name on one port. Without an
+/// agent, the host stays in its hosts' rule, as before.
+#[test]
+fn a_task_that_reaches_an_agent_has_one_rule_for_the_door_s_names() {
+    use tenir_packs::render::door;
+
+    let lab = Name::new("lab").unwrap();
+    let packs = Index::builtin().unwrap();
+    let names_in = |tree: &Generated| -> Vec<Vec<String>> {
+        objects(tree, "platform/lab/ax/gateways/growth-release-notes.yaml")[0]["spec"]["egress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r["https"]["hostnames"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|n| n.as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .collect()
+    };
+    let (mut record, errors) = Snapshot::from_dir(&fixtures().join("workloads")).expect("readable");
+    assert!(errors.is_empty(), "{errors:#?}");
+    let placed = record
+        .platforms
+        .get_mut(&lab)
+        .unwrap()
+        .workloads
+        .iter_mut()
+        .find(|p| p.workload.name.as_str() == "release-notes")
+        .unwrap();
+    placed.reach.hosts.push(door::HOST.parse().unwrap());
+    let alone = names_in(&render(&record, &lab, &packs, &ArgoCd).expect("renders"));
+    assert!(
+        alone
+            .iter()
+            .any(|names| names.iter().any(|n| n == door::HOST)),
+        "a task that reaches no agent keeps the door's host among its hosts: {alone:?}"
+    );
+
+    let placed = record
+        .platforms
+        .get_mut(&lab)
+        .unwrap()
+        .workloads
+        .iter_mut()
+        .find(|p| p.workload.name.as_str() == "release-notes")
+        .unwrap();
+    placed
+        .reach
+        .agents
+        .push(tenir_record::values::WorkloadRef::parse("growth/notes").unwrap());
+    let both = names_in(&render(&record, &lab, &packs, &ArgoCd).expect("renders"));
+    for name in [
+        door::HOST.to_owned(),
+        format!("{}.cluster.local", door::HOST),
+    ] {
+        let rules = both.iter().filter(|names| names.contains(&name)).count();
+        assert_eq!(rules, 1, "{name} is in {rules} rules: {both:?}");
+    }
+    assert!(
+        both.iter()
+            .any(|names| names == &["api.github.com", "github.com"]),
+        "the other hosts keep their rule: {both:?}"
+    );
+}
+
 #[test]
 fn a_workload_whose_credential_the_charter_does_not_define() {
     let (mut record, errors) = Snapshot::from_dir(&fixtures().join("workloads")).expect("readable");

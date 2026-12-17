@@ -1002,12 +1002,14 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
             .to_vec(),
         ),
     );
-    let record = with_charter(&with(&changed, &files), |c| {
+    let mut record = with_charter(&with(&changed, &files), |c| {
         c.replace(
             "  - { type: agent, sandbox: gvisor }",
             "  - { type: agent, sandbox: gvisor }\n  - { type: task, sandbox: gvisor }",
         )
     });
+    // AX is there, so the task's failure is its wrap's, and no wait for AX.
+    with_ax(&mut record);
     let dir = TempDir::new().unwrap();
     let host = host(&dir, &record);
     let packs = packs();
@@ -1037,6 +1039,144 @@ allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
         said.get(&workload("growth/release-helper")).cloned(),
         Some(tenir_keeper::materialise::shared_waits(&["serve.per"]))
     );
+}
+
+/// The platform's AX at the version this release pins.
+fn with_ax(record: &mut Snapshot) {
+    let pinned = packs().get("ax").unwrap().pin.version().to_owned();
+    record
+        .platforms
+        .get_mut(&lab())
+        .unwrap()
+        .components
+        .push(tenir_record::platform::Component {
+            name: Name::new("ax").unwrap(),
+            pack: Name::new("ax").unwrap(),
+            version: pinned,
+            parameters: BTreeMap::new(),
+            reason: "Tasks are AX tasks.".into(),
+            workloads: Vec::new(),
+            pin: None,
+            change: None,
+        });
+}
+
+/// A platform with an agent placed and a task accepted, whose AX install
+/// failed its server step and was undone, so the platform has no AX and an
+/// open decision asks ops to retry it or leave it out. The task waits with
+/// words that say so, and is never wrapped or placed: the keeper never
+/// writes a platform file its own render refuses. The plan still asks for
+/// AX's install, which the open decision holds back until ops answer it;
+/// once they answer retry, it holds AX back no more.
+#[tokio::test]
+async fn a_task_waits_for_ax_when_its_install_failed_and_was_undone() {
+    let all = placed(&["claims/intake", "growth/notes", "growth/release-helper"]);
+    let pinned = packs().get("ax").unwrap().pin.version().to_owned();
+    let decision = |answer: &str| {
+        format!(
+            "kind: Decision
+version: v1alpha1
+cluster: lab
+owner: ops
+cause: check/ax/{pinned}/server
+question: The server step of ax {pinned} failed its checks.
+options:
+  - id: retry
+    summary: Run the server step again.
+    cost: Its Jobs run once more.
+  - id: leave
+    summary: Leave ax out for now.
+    cost: The workloads that need it do not run.
+fallback: ax stays out of the platform.
+openedAt: 2026-12-17T04:44:52Z
+{answer}"
+        )
+    };
+    let task = b"kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/triage@sha256:3333333333333333333333333333333333333333333333333333333333333333
+run: { finishWithin: 5m }
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+"
+    .to_vec();
+    let record_with = |answer: &str| {
+        let mut files = Files::new();
+        files.insert(
+            "workloads/growth/triage/workload.yaml".into(),
+            Some(task.clone()),
+        );
+        files.insert(
+            format!("decisions/install-ax-{pinned}-server-check.yaml"),
+            Some(decision(answer).into_bytes()),
+        );
+        with_charter(&with(&all, &files), |c| {
+            c.replace(
+                "  - { type: agent, sandbox: gvisor }",
+                "  - { type: agent, sandbox: gvisor }\n  - { type: task, sandbox: gvisor }",
+            )
+        })
+    };
+    let record = record_with("");
+    assert!(
+        !record.platforms[&lab()]
+            .components
+            .iter()
+            .any(|c| c.pack.as_str() == "ax"),
+        "the platform has AX"
+    );
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir, &record);
+    let packs = packs();
+    let planned = plan(&record, &lab(), &packs, &inputs());
+    let pending = pending(&record, &lab(), &planned);
+    let mut said = BTreeMap::new();
+    let status = materialise(
+        &host,
+        &TaskWrapsFail,
+        &record,
+        &lab(),
+        &record.platforms[&lab()],
+        &packs,
+        "tenir/",
+        &Closed::default(),
+        &pending,
+        &mut said,
+    )
+    .await
+    .expect("no failure: the task waits");
+    match &status {
+        Some(Status::Materialising { workload, why }) => {
+            assert_eq!(workload, "growth/triage");
+            assert!(
+                why.starts_with(tenir_keeper::materialise::AX_ABSENT)
+                    && why.contains("ops' answer"),
+                "{why}"
+            );
+        }
+        other => panic!("the task does not wait for AX: {other:?}"),
+    }
+    assert!(host.all_open_changes().await.unwrap().is_empty());
+    assert!(
+        planned
+            .components
+            .iter()
+            .any(|p| p.component.pack.as_str() == "ax"),
+        "the plan does not ask for AX's install: {:?}",
+        planned.components
+    );
+    assert!(tenir_keeper::execute::held_back(&record, &lab(), "ax"));
+
+    // Once ops answer retry, the decision holds AX back no more.
+    let answered = record_with("answer: { option: retry, by: avery, at: 2026-12-17T05:00:00Z }\n");
+    assert!(!tenir_keeper::execute::held_back(&answered, &lab(), "ax"));
+    assert!(!tenir_keeper::execute::left(
+        &answered,
+        &lab(),
+        "ax",
+        &pinned
+    ));
 }
 
 /// An agent already placed whose entry no longer renders, as a stricter
