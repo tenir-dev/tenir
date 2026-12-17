@@ -1234,7 +1234,7 @@ where
             drafted.files.insert(path, text.into_bytes());
             // The declaration's own files over main as it is, as `tenir
             // accept` says the card again once main moved.
-            let with_draft = tenir_api::card::over_main(
+            let (with_draft, _) = tenir_api::card::over_main(
                 main,
                 &head.files,
                 &format!("workloads/{}/{}", workload.team, workload.name),
@@ -1358,7 +1358,7 @@ where
         // The declaration's own files over main as it is: main moves while
         // an agent is drafted, by its trial and the platform's build, and
         // `tenir accept` brings main in before the gate judges it.
-        let with_draft = tenir_api::card::over_main(
+        let (with_draft, _) = tenir_api::card::over_main(
             main,
             &head.files,
             &format!("workloads/{}/{}", workload.team, workload.name),

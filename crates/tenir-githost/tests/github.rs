@@ -2245,9 +2245,11 @@ async fn accept_stops_when_main_moved_in_the_charter_or_in_what_the_card_says() 
     // edited since; "older", an untouched card made on the main the test
     // compares, then a newer one edited to name main as it is now. The
     // check's answer, where there is a check. How main's files read: "ok";
-    // "truncated", a tree GitHub lists in part; "fails", a file GitHub does
-    // not give: the record at main cannot be read whole, so it stops before
-    // asking the check.
+    // "truncated", a tree GitHub lists in part; "fails", a file GitHub
+    // answers with an error; "missing", one it lists and does not give;
+    // "empty", one it gives empty though its size is not zero, as for a file
+    // too large for its contents API: the record at main cannot be read
+    // whole, so it stops before asking the check.
     let helper = "workloads/growth/helper/workload.yaml";
     for (moved, stops, cards, check, read) in [
         ("charter/lab.yaml", true, "one", Some(Ok(())), "ok"),
@@ -2255,6 +2257,8 @@ async fn accept_stops_when_main_moved_in_the_charter_or_in_what_the_card_says() 
         (helper, true, "one", Some(Err("the needs differ")), "ok"),
         (helper, true, "one", Some(Ok(())), "truncated"),
         (helper, true, "one", Some(Ok(())), "fails"),
+        (helper, true, "one", Some(Ok(())), "missing"),
+        (helper, true, "one", Some(Ok(())), "empty"),
         (
             "platform/lab/platform.yaml",
             false,
@@ -2335,7 +2339,7 @@ async fn accept_stops_when_main_moved_in_the_charter_or_in_what_the_card_says() 
                 .and(path(format!("{REPO}/git/trees/{revision}")))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                     "truncated": read == "truncated" && revision != "draft123",
-                    "tree": paths.iter().map(|p| json!({ "path": p, "type": "blob" }))
+                    "tree": paths.iter().map(|p| json!({ "path": p, "type": "blob", "size": 10 }))
                         .collect::<Vec<_>>() })))
         };
         let main = "a".repeat(40);
@@ -2354,11 +2358,20 @@ async fn accept_stops_when_main_moved_in_the_charter_or_in_what_the_card_says() 
             .mount(&server)
             .await;
         file(helper, &main, "the helper").mount(&server).await;
-        if read == "fails" {
+        let gives = match read {
+            "fails" => Some(ResponseTemplate::new(500).set_body_json(json!({
+                "message": "Server Error" }))),
+            "missing" => Some(ResponseTemplate::new(404).set_body_json(json!({
+                "message": "Not Found" }))),
+            // As GitHub answers for a file too large for the contents API.
+            "empty" => Some(ResponseTemplate::new(200).set_body_json(json!({
+                "content": "", "encoding": "none", "sha": "blob" }))),
+            _ => None,
+        };
+        if let Some(gives) = gives {
             Mock::given(method("GET"))
                 .and(path(format!("{REPO}/contents/{helper}")))
-                .respond_with(ResponseTemplate::new(500).set_body_json(json!({
-                    "message": "Server Error" })))
+                .respond_with(gives)
                 .with_priority(1)
                 .mount(&server)
                 .await;
@@ -2396,8 +2409,11 @@ async fn accept_stops_when_main_moved_in_the_charter_or_in_what_the_card_says() 
         if read != "ok" {
             assert!(asked.is_empty(), "{read}: {asked:?}");
             let error = accepted.unwrap_err().to_string();
-            if read == "truncated" {
-                assert!(error.contains("only in part"), "{error}");
+            match read {
+                "truncated" => assert!(error.contains("only in part"), "{error}"),
+                "missing" => assert!(error.contains("did not give it"), "{error}"),
+                "empty" => assert!(error.contains("empty, though it holds 10 bytes"), "{error}"),
+                _ => {}
             }
             continue;
         }

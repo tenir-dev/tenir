@@ -1806,17 +1806,30 @@ async fn files_at(
         )));
     }
     let mut files = std::collections::BTreeMap::new();
-    for path in tree["tree"]
+    for entry in tree["tree"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|e| e["type"] == "blob")
-        .filter_map(|e| e["path"].as_str())
-        .filter(|p| keep(p))
     {
-        if let Some((bytes, _)) = read_at(client, base, path, revision).await? {
-            files.insert(path.to_owned(), bytes);
+        let Some(path) = entry["path"].as_str().filter(|p| keep(p)) else {
+            continue;
+        };
+        // A file left out, or one too large for the contents API, whose
+        // content then comes back empty, would read as a record without
+        // it: what is said of the card again would be of another record.
+        let Some((bytes, _)) = read_at(client, base, path, revision).await? else {
+            return Err(Error::Host(format!(
+                "GitHub listed {path} at {revision} and did not give it, so tenir accept cannot read the record there whole"
+            )));
+        };
+        if bytes.is_empty() && entry["size"].as_u64().is_some_and(|size| size > 0) {
+            return Err(Error::Host(format!(
+                "GitHub gave {path} at {revision} empty, though it holds {} bytes, so tenir accept cannot read the record there whole",
+                entry["size"]
+            )));
         }
+        files.insert(path.to_owned(), bytes);
     }
     Ok(files)
 }

@@ -17,7 +17,7 @@ use tenir_record::charter::Allocation;
 use tenir_record::parse::from_yaml;
 use tenir_record::values::{Quantity, Timestamp};
 use tenir_record::workload::{Workload, WorkloadAllocation};
-use tenir_record::{Name, Snapshot};
+use tenir_record::{Name, RecordError, Snapshot};
 
 fn now() -> Timestamp {
     Timestamp::parse(&jiff::Timestamp::now().to_string()).expect("the clock is a valid time")
@@ -132,7 +132,7 @@ pub fn over_main(
     head: &BTreeMap<String, Vec<u8>>,
     folder: &str,
     drafted: &BTreeMap<String, Vec<u8>>,
-) -> Snapshot {
+) -> (Snapshot, Vec<RecordError>) {
     let folder = format!("{}/", folder.trim_end_matches('/'));
     let mut files = main.files.clone();
     files.retain(|path, _| !path.starts_with(&folder));
@@ -142,7 +142,23 @@ pub fn over_main(
             .map(|(path, bytes)| (path.clone(), bytes.clone())),
     );
     files.extend(drafted.clone());
-    Snapshot::from_files(files).0
+    Snapshot::from_files(files)
+}
+
+/// Where a record that a card's comparison reads holds a charter or a
+/// workload's file that does not read, as one that a newer `tenir` wrote
+/// with a field this one does not know: the loader leaves such a file out,
+/// and a comparison without it would say the card still holds.
+fn unreadable(errors: &[RecordError]) -> Result<(), String> {
+    match errors
+        .iter()
+        .find(|e| e.path.starts_with("charter/") || e.path.starts_with("workloads/"))
+    {
+        Some(e) => Err(format!(
+            "this tenir cannot read the record on main ({e}), so it cannot say the card again: bring tenir to the keeper's version"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// What a card made on an older main says that rests on the team's other
@@ -165,7 +181,8 @@ pub fn card_holds_on(
     let draft = Draft::read(card).ok_or(
         "Tenir's card holds no draft that can be read, so what it says cannot be said again",
     )?;
-    let with_draft = over_main(main, head, &folder, &draft.files);
+    let (with_draft, errors) = over_main(main, head, &folder, &draft.files);
+    unreadable(&errors)?;
     // Read as the console reads the card's rows, so that a need over two
     // lines reads the same on both sides.
     let row = |card: &str, of: &str| {
@@ -253,7 +270,8 @@ pub fn card_holds_on(
 /// host: the command line, the console, Slack and the onboarding sample.
 pub fn card_check(packs: Index) -> CardCheck {
     std::sync::Arc::new(move |on| {
-        let (main, _) = Snapshot::from_files(on.main.clone());
+        let (main, errors) = Snapshot::from_files(on.main.clone());
+        unreadable(&errors)?;
         card_holds_on(on.card, &main, on.head, on.folder, on.author, &packs)
     })
 }

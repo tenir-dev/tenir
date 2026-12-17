@@ -889,6 +889,42 @@ async fn accept_stops_when_an_agent_s_proposed_sessions_at_once_no_longer_hold()
     );
 }
 
+/// A neighbour accepted since Tenir's card holds a field this `tenir` does
+/// not know, as one a newer Tenir wrote: the record on main does not read
+/// whole, so `tenir accept` cannot say the card again, and stops, naming
+/// the file, instead of going on without that neighbour.
+#[tokio::test]
+async fn accept_stops_when_it_cannot_read_a_neighbour_on_main() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (host, change) = declared_and_carded(&dir).await;
+    neighbour_accepted(
+        &host,
+        "allocation: { cpu: \"1\", memory: 2Gi, atOnce: 1 }\nfromANewerTenir: true",
+    )
+    .await;
+    let root = dir.path().to_str().unwrap();
+    let out = tenir(&[
+        "accept",
+        "growth/summarizer",
+        "--local",
+        root,
+        "--as",
+        "alice",
+    ]);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{error}");
+    assert!(
+        error.contains(
+            "this tenir cannot read the record on main (workloads/growth/helper/workload.yaml"
+        ) && error.contains("bring tenir to the keeper's version"),
+        "{error}"
+    );
+    assert_eq!(
+        host.change(&change).await.unwrap().state,
+        tenir_githost::State::Open
+    );
+}
+
 /// Main moved since Tenir's card, in the charter: `tenir accept` brings
 /// main into the declaration in alice's name and says so, in its output and
 /// on the pull request, then stops, since every line of the card rests on
