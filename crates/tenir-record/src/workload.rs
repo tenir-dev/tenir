@@ -459,11 +459,13 @@ pub struct WorkloadReach {
     /// sessions call one at `https://agents.tenir-door.svc/<team>/<name>/`,
     /// the door's address on every platform, with an `Authorization` header
     /// of any value, in whose place the egress gateway puts a token for the
-    /// calling run or session, and a `Tenir-Session` header that names the
-    /// session (with `Tenir-Tenant` too, for an agent that serves each
-    /// tenant). A workload that an agent no longer lists keeps the rule, and
-    /// its calls are answered 403 in the session driver's words, which name
-    /// it.
+    /// calling run or session. To an agent that serves each session it sends
+    /// a `Tenir-Session` header that names the session; to an agent that
+    /// serves each tenant it sends no `Tenir-Session`, which that agent
+    /// refuses, and is its own tenant, or names one in `Tenir-Tenant` when
+    /// the agent lists it in `tenantsFrom`. A workload that an agent no
+    /// longer lists keeps the rule, and its calls are answered 403 in the
+    /// session driver's words, which name it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<WorkloadRef>,
 }
