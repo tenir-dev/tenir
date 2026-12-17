@@ -292,7 +292,7 @@ fn take_off_branch(prefix: &str, entry: &PlacedAgent, hash: &str) -> String {
 /// placed it again over an entry tried before it serves, or its first
 /// placement. Its number, which the trial's Job is labelled with, and when
 /// it merged, which the trials' times count from.
-async fn placement<H: GitHost + Sync>(
+pub(crate) async fn placement<H: GitHost + Sync>(
     host: &H,
     prefix: &str,
     entry: &PlacedAgent,
