@@ -370,6 +370,13 @@ fn trial_faults(
     use tenir_record::charter::WorkloadType;
     let w = &entry.workload;
     let mut faults = Vec::new();
+    // `trial` names the declaration's pull request, and a pull request's
+    // number is at least 1.
+    if entry.trial == Some(0) {
+        faults.push(format!(
+            "places a trial of {w} for the declaration 0, which no pull request is numbered"
+        ));
+    }
     if was.is_some_and(|was| was.trial.is_none()) {
         faults.push(format!(
             "places a trial of {w} over the placed agent: a placed agent's new version is tried beside it, as its next version, once it is accepted"
@@ -450,6 +457,13 @@ fn trial_faults(
             {
                 faults.push(format!(
                     "places a trial of {w}: the charter does not allow agents (mayRun has no type agent)"
+                ));
+            }
+            // A trial runs a team member's declaration.
+            if !charter.people.teams.contains_key(&w.team) {
+                faults.push(format!(
+                    "places a trial of {w} for {}, a team the charter does not name: a trial runs a declaration of a member of the team",
+                    w.team
                 ));
             }
             match charter.draft_allocation() {
@@ -1426,5 +1440,35 @@ mod tests {
         unheld.0.workloads.remove(&w);
         unheld.1.workloads.remove(&w);
         assert_eq!(faults(&unheld.0, &unheld.1), [said]);
+    }
+
+    /// A trial's entry names a pull request, numbered from 1, and a team
+    /// the charter names: a trial runs a member's declaration.
+    #[test]
+    fn a_trial_names_a_pull_request_and_a_team_of_the_charter() {
+        let base = declared_with(Vec::new());
+        let mut zero = trial_entry();
+        zero.trial = Some(0);
+        assert_eq!(
+            faults(&base, &declared_with(vec![zero])),
+            [
+                "places a trial of growth/release-helper for the declaration 0, which no pull request is numbered"
+            ]
+        );
+        // growth's members gone from the charter, its placed agent kept.
+        let unnamed = |mut record: Snapshot| {
+            let charter = record.charters.get_mut(&lab()).unwrap();
+            charter
+                .people
+                .teams
+                .remove(&tenir_record::Name::new("growth").unwrap());
+            record
+        };
+        assert_eq!(
+            faults(&unnamed(base), &unnamed(declared_with(vec![trial_entry()]))),
+            [
+                "places a trial of growth/release-helper for growth, a team the charter does not name: a trial runs a declaration of a member of the team"
+            ]
+        );
     }
 }
