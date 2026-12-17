@@ -18,6 +18,10 @@
 //! What it shows, from caller-a's pod through the door, from the record and
 //! from Agent Substrate's own lists:
 //!
+//! 0. alice's change gives notes an hour of `expireAfter`, which the keeper
+//!    places again: its sessions live through every wait below. The
+//!    scenario gives notes back the expiry it found at its end, whatever
+//!    came of its steps, for agent-remove-tenir.
 //! 1. caller-a writes a note in session `ver-old`; Agent Substrate holds its
 //!    actor on the template of the version notes' file gives new sessions,
 //!    v1.
@@ -403,6 +407,20 @@ fn memory(w: &mut tenir_record::workload::Workload, to: &str, mark: bool) -> any
     Ok(())
 }
 
+/// How long notes keeps an idle session while agent-version runs.
+const LONG_EXPIRY: &str = "1h";
+
+/// notes' file keeping an idle session `after`.
+fn expiry(w: &mut tenir_record::workload::Workload, after: &str) -> anyhow::Result<()> {
+    let serve = w.serve.as_mut().context("notes does not serve")?;
+    serve
+        .sessions
+        .get_or_insert_with(Default::default)
+        .expire_after =
+        Some(tenir_record::values::Duration::parse(after).map_err(anyhow::Error::msg)?);
+    Ok(())
+}
+
 async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let began = Instant::now();
     let record = kept_record(cluster);
@@ -520,6 +538,36 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         room_from.elapsed().as_secs_f64()
     ));
 
+    // Its sessions must live through every wait: from ver-old's last
+    // request to its read after the switch, one run of the keeper's flow
+    // (FLOW_WITHIN); from both sessions' idle suspend to the moves, another
+    // and the moves' bound. agent-sessions placed notes with an expiry of
+    // 2 minutes, which a placement beside, the driver's passes, a trial and
+    // a switch outlast on a runner (a first run: ver-old was ended,
+    // expired, 121 s after its note, before the keeper looked for actors on
+    // v1). So a change of alice's gives notes an hour first, no new version
+    // and one placement again, and the scenario gives it back its expiry at
+    // its end, whatever came of its steps, for agent-remove-tenir.
+    let placed_again = format!("Place {w} again on {lab}");
+    let merged = owner_change(
+        cluster,
+        trace,
+        &keeper,
+        "notes-version-expiry",
+        "notes: keep an idle session an hour",
+        |w| expiry(w, LONG_EXPIRY),
+    )
+    .await?;
+    flow(
+        cluster,
+        trace,
+        &keeper,
+        merged,
+        std::slice::from_ref(&placed_again),
+        "alice's change of notes' expiry to an hour",
+    )
+    .await?;
+    let outcome = async {
     // 1. A session on v1, with a note.
     let before: Vec<String> = actors(cluster, &api, trace, "before")
         .await?
@@ -977,9 +1025,51 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         &format!("{base}/_tenir/session"),
         None,
     );
+    Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    // notes' expiry back, whatever came of the steps: agent-remove-tenir
+    // needs one of 5 minutes at most.
+    let back = format!("{}s", expire.as_secs());
+    let restored = async {
+        let merged = owner_change(
+            cluster,
+            trace,
+            &keeper,
+            "notes-version-expiry-back",
+            "notes: keep an idle session as agent-sessions left it",
+            |w| expiry(w, &back),
+        )
+        .await?;
+        let (opened, _) = drive_until(
+            &keeper,
+            cluster,
+            "avery",
+            FLOW_WITHIN,
+            Some(ONE_STATUS),
+            &|_| false,
+            true,
+        )
+        .await?;
+        for title in &opened {
+            trace.say(format!("the keeper opened: {title}"));
+        }
+        let now = file(cluster)?.settings.sessions.expire_after.seconds();
+        ensure!(
+            now == expire.as_secs(),
+            "notes' file keeps an idle session {now} s after the expiry was given back, not {} s",
+            expire.as_secs()
+        );
+        trace.say(format!(
+            "notes keeps an idle session {now} s again, {:.0} s after the change merged",
+            merged.elapsed().as_secs_f64()
+        ));
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
     trace.say(format!(
         "agent-version took {:.0} s",
         began.elapsed().as_secs_f64()
     ));
-    Ok(())
+    outcome.and(restored)
 }
