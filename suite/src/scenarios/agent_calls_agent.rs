@@ -84,7 +84,7 @@ async fn sessions_of(
         .filter(|n| {
             n.strip_prefix(agent)
                 .and_then(|rest| rest.strip_prefix("--"))
-                .is_some_and(|hash| tenir_record::actor::is_session_hash(hash))
+                .is_some_and(tenir_record::actor::is_session_hash)
         })
         .collect();
     names.sort();
@@ -242,14 +242,24 @@ where
     ));
 
     // Its file, as the session driver reads it from the cluster.
-    let held = held_file(cluster, trace, "after")?;
+    // The keeper goes idle once the door serves the agent; the ConfigMap is
+    // read until it holds the door's rule, `CHANGE_HOLDS_WITHIN` at most.
     let door: EgressRule = serde_json::from_value(tenir_packs::render::door::egress_rule())
         .context("the door's rule")?;
-    ensure!(
-        held.egress.contains(&door),
-        "notes-8080's file holds no door's rule: {:?}",
-        held.egress
-    );
+    let started = Instant::now();
+    let held = loop {
+        let held = held_file(cluster, trace, "after")?;
+        if held.egress.contains(&door) {
+            break held;
+        }
+        ensure!(
+            started.elapsed() < CHANGE_HOLDS_WITHIN,
+            "notes-8080's file holds no door's rule {} s after the keeper went idle: {:?}",
+            CHANGE_HOLDS_WITHIN.as_secs(),
+            held.egress
+        );
+        std::thread::sleep(Duration::from_secs(5));
+    };
     ensure!(
         held.templates == templates_before,
         "notes-8080's templates changed with its reach, which is no new version"

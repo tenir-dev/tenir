@@ -2017,7 +2017,7 @@ fn a_task_that_names_one_host_twice_has_each_name_listed_once() {
 /// run's actor into `Authorization`. Nothing else of it changes, and the task
 /// beside it, which names none, renders byte for byte as before.
 #[test]
-fn a_task_that_reaches_an_agent_gets_the_doors_rule_and_address() {
+fn a_task_that_reaches_an_agent_gets_the_doors_rule() {
     use tenir_packs::render::door;
 
     let (mut record, errors) = Snapshot::from_dir(&fixtures().join("workloads")).expect("readable");
