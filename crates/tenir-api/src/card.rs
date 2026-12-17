@@ -122,6 +122,29 @@ pub fn needs_ops_lines(needs: &[String]) -> String {
     out
 }
 
+/// The record the gate judges once main is in the pull request, as a card's
+/// dry run reads it: main as it is, with the declaration's own folder as the
+/// head holds it and the drafted files over it. Built so for a task's card,
+/// an agent's and their comparison alike, so that a card made while the
+/// pull request was behind main reads the same once main moved.
+pub fn over_main(
+    main: &Snapshot,
+    head: &BTreeMap<String, Vec<u8>>,
+    folder: &str,
+    drafted: &BTreeMap<String, Vec<u8>>,
+) -> Snapshot {
+    let folder = format!("{}/", folder.trim_end_matches('/'));
+    let mut files = main.files.clone();
+    files.retain(|path, _| !path.starts_with(&folder));
+    files.extend(
+        head.iter()
+            .filter(|(path, _)| path.starts_with(&folder))
+            .map(|(path, bytes)| (path.clone(), bytes.clone())),
+    );
+    files.extend(drafted.clone());
+    Snapshot::from_files(files).0
+}
+
 /// What a card made on an older main says that rests on the team's other
 /// workloads, said again over `main` as it is: what needs ops, from the
 /// gate's dry run of the declaration's own files with the card's draft over
@@ -142,15 +165,7 @@ pub fn card_holds_on(
     let draft = Draft::read(card).ok_or(
         "Tenir's card holds no draft that can be read, so what it says cannot be said again",
     )?;
-    let mut files = main.files.clone();
-    files.retain(|path, _| !path.starts_with(&folder));
-    files.extend(
-        head.iter()
-            .filter(|(path, _)| path.starts_with(&folder))
-            .map(|(path, bytes)| (path.clone(), bytes.clone())),
-    );
-    files.extend(draft.files.clone());
-    let (with_draft, _) = Snapshot::from_files(files);
+    let with_draft = over_main(main, head, &folder, &draft.files);
     // Read as the console reads the card's rows, so that a need over two
     // lines reads the same on both sides.
     let row = |card: &str, of: &str| {

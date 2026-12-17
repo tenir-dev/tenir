@@ -1231,9 +1231,14 @@ where
                 workload.team, workload.name
             );
             drafted.files.insert(path, text.into_bytes());
-            let mut files = head.files.clone();
-            files.extend(drafted.files.clone());
-            let (with_draft, _) = Snapshot::from_files(files);
+            // The declaration's own files over main as it is, as `tenir
+            // accept` says the card again once main moved.
+            let with_draft = tenir_api::card::over_main(
+                main,
+                &head.files,
+                &format!("workloads/{}/{}", workload.team, workload.name),
+                &drafted.files,
+            );
             let needs_ops = draft::dry_run(main, &with_draft, &status.author, &self.packs);
             let mut found = found;
             found.notes.extend(labelled.notes);
@@ -1352,17 +1357,12 @@ where
         // The declaration's own files over main as it is: main moves while
         // an agent is drafted, by its trial and the platform's build, and
         // `tenir accept` brings main in before the gate judges it.
-        let folder = format!("workloads/{}/{}/", workload.team, workload.name);
-        let mut files = main.files.clone();
-        files.retain(|path, _| !path.starts_with(&folder));
-        files.extend(
-            head.files
-                .iter()
-                .filter(|(path, _)| path.starts_with(&folder))
-                .map(|(path, bytes)| (path.clone(), bytes.clone())),
+        let with_draft = tenir_api::card::over_main(
+            main,
+            &head.files,
+            &format!("workloads/{}/{}", workload.team, workload.name),
+            &drafted.files,
         );
-        files.extend(drafted.files.clone());
-        let (with_draft, _) = Snapshot::from_files(files);
         let needs_ops = draft::dry_run(main, &with_draft, &status.author, &self.packs);
         // A note on a label names the label as the image wrote it.
         found.notes.extend(
