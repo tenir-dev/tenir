@@ -40,7 +40,7 @@ pub fn accepts_agent(dir: &WorkloadDir) -> bool {
 
 /// What a change that places a new version beside an agent that serves
 /// says of what comes next.
-pub const BESIDE_WORDS: &str = "The new version serves no caller yet: the file under `apps/` names its template beside the one that serves, and lists the team's trial account among the callers, which the team's session driver admits on a candidate route alone. Once this merges and the door serves the file, Tenir tries the new version through its candidate route, as an agent is tried before it first serves, and once its trial passes it makes the new version the one new sessions get, by a change of its own that it merges alone.";
+pub const BESIDE_WORDS: &str = "The new version serves no caller yet: the file under `apps/` names its template beside the one that serves, and lists the team's trial account among the callers, which the team's session driver admits on a candidate route alone. Once this merges and the door serves the file, Tenir tries the new version through its candidate route, as an agent is tried before it first serves; an agent with scenarios then proves it with them, each run a fresh session of the new version through the same route, and writes the verdict by a change it merges alone. Once its trial and its proof pass, Tenir makes the new version the one new sessions get, by a change of its own that it merges alone.";
 
 /// What the status of an agent says, and the comment on the pull request
 /// that brought the change, when the version that serves would carry the
@@ -118,7 +118,7 @@ pub fn back_title(workload: &WorkloadRef, version: &str, cluster: &Name) -> Stri
 
 /// What the status of a placed agent says of a new version until it serves:
 /// [`agent_change`] says which part of the change makes it one.
-pub const NEW_VERSION_BESIDE: &str = "Tenir places it beside the version that serves and tries it before it serves anyone, then gives it to new sessions by a change of its own; until then new sessions get the version that serves, and every session stays on the version it runs";
+pub const NEW_VERSION_BESIDE: &str = "Tenir places it beside the version that serves, tries it before it serves anyone and proves it with the agent's scenarios, then gives it to new sessions by a change of its own; until then new sessions get the version that serves, and every session stays on the version it runs";
 
 /// What the status of a placed agent says of the accepted file that differs
 /// from its entry, by the record's own rule ([`PlacedAgent::same_version`]):
