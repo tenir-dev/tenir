@@ -134,11 +134,50 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     if let Err(e) = &outcome {
         trace.say(format!("FAILED: {e:#}"));
     }
+    leave(cluster, &trace);
     trace.collect(cluster);
     let clean = trace.check_secrets();
     outcome?;
     clean
 }
+
+/// Leaves the platform as agent-remove-tenir, which runs after it, needs
+/// it, whatever came of the scenario: caller-a ends every session the
+/// scenario may have opened (204, or 404 for one it never opened), and the
+/// copy of the record goes, so that no keeper of the suite's can act on the
+/// cluster from here. A version beside or an earlier one that a failed run
+/// leaves stays: only the keeper moves versions, and none runs after this.
+fn leave(cluster: &Cluster, trace: &Trace) {
+    let a = Caller {
+        cluster,
+        namespace: CALLERS,
+        pod: "caller-a",
+    };
+    let mut calls = Calls { trace, n: 1000 };
+    let base = format!("/{TEAM}/{AGENT}/_tenir/session");
+    let names = ["ver-old", "ver-new", "ver-between"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain((1..=OPENS_MAX).map(|n| format!("ver-open-{n}")));
+    for name in names {
+        if let Ok((answer, _)) = patiently(
+            &mut calls,
+            &name,
+            &format!("caller-a ends {name}, if it is there"),
+            &a,
+            "DELETE",
+            &base,
+            None,
+        ) && answer.status == 204
+        {
+            trace.say(format!("LEFT: caller-a ended {name}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(kept_record(cluster));
+}
+
+/// The most sessions caller-a opens while the moves are due.
+const OPENS_MAX: usize = 30;
 
 /// The note caller-a writes in `ver-old` on v1, and reads on v2's day and
 /// after its move to v3.
@@ -778,6 +817,10 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             "the sessions did not move to v3 within {} s of the switch's change: ver-old on {t_old}, ver-new on {t_new}",
             (ONE_STATUS + DRIVER_PASSES).as_secs()
         );
+        if n >= OPENS_MAX {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            continue;
+        }
         n += 1;
         let name = format!("ver-open-{n}");
         let (answer, took) = patiently(
