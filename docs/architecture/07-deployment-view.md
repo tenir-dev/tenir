@@ -79,11 +79,38 @@ Plain boxes are Tenir's own namespaces, hexagons the platform's; a solid arrow i
 | Namespace | What lives there | Pod Security |
 | --- | --- | --- |
 | `tenir-system` | The keeper, its settings and Secrets, its lease, its Service on ports 8080 and 8081, and the wrap, trial and engine Jobs. Where the charter names them: the Slack process; the agent, with its Service on port 8090; the console, with its Service on port 8070, which ops make reachable; and the Job that makes the tokens they know each other by. | `restricted` |
-| `tenir-runs-<team>` | One per team: its quota, the run driver's account, the workloads' task templates and CronJobs, the run Jobs, and the team's credentials. | `restricted` |
+| `tenir-runs-<team>` | One per team: its quota, the run driver's account, the workloads' task templates and CronJobs, the run Jobs, and the team's credentials. For a team with a placed agent: each agent's file in a ConfigMap, the team's session driver (the Deployment `session-driver` of two replicas, its Service, its Lease `tenir-session-driver` and its network policy), the team's accounts `tenir-scenario` and `tenir-trial`, and the keeper's trial Jobs. | `restricted` |
+| `tenir-door` | The door, once an agent is placed: the Deployment `door` of two replicas, each with Agent Substrate's Envoy and Tenir's key relay, the Service `agents` that callers use, the Service `door-status` that the keeper reads, and the door's network policy. | None set by Tenir |
 | `tenir-workers` | The worker pool. | None set by Tenir |
 | `tenir-install` | Agent Substrate's install, upgrade, uninstall and access-policy Jobs, the account they run under, and the Job that restarts the credential provider. | None set by Tenir |
 | `ate-system` | Agent Substrate's control plane, router, egress gateway and credential provider, and the backup Job of its upgrade. | Not set by Tenir |
 | `ax-system` | AX's server, its PostgreSQL, and the Job that creates the database's password. | None set by Tenir |
 | `argocd` | Argo CD, when Tenir installed it; in every case, Tenir's two projects and applications and the record's Secret. | None set by Tenir |
 
-AX's tasks run in Agent Substrate's atespaces, which are not Kubernetes namespaces: one per team, `tenir-trial` for trials, and `default` for the canary task. The [security model](../security-model.md#what-runs-where-and-with-what-rights) says what each of these holds and may reach.
+AX's tasks run in Agent Substrate's atespaces, which are not Kubernetes namespaces: one per team, `tenir-trial` for trials, and `default` for the canary task. A team's agents' sessions are actors in the team's atespace too, named `<agent>--<hash>`, and each version's template there is named `<agent>-<hash>`. The [security model](../security-model.md#what-runs-where-and-with-what-rights) says what each of these holds and may reach.
+
+## Level 3: where an agent's callers meet it
+
+A team's agents are served from three namespaces. A caller's pod, in any namespace the charter's `callers` names, reaches the door in `tenir-door`; the door asks the team's session driver in `tenir-runs-<team>`; the driver and the door's allowed requests reach Agent Substrate in `ate-system`, which runs each session's actor on a worker of `tenir-workers`.
+
+```mermaid
+flowchart TB
+  accTitle: The namespaces an agent's request crosses
+  accDescr: A calling pod, in a namespace that the charter names, calls the door in tenir-door on port 8443 behind the Service agents. The door asks the team's session driver in tenir-runs for the team, on port 9001, and sends an allowed request to Agent Substrate's router in ate-system. The session driver calls Agent Substrate's API in ate-system. Agent Substrate places each session's actor on a worker in tenir-workers. The keeper, in tenir-system, reads the door's status port, 8090.
+
+  callers[a caller's namespace, named in the charter]
+  door{{tenir-door: the door}}
+  runs[tenir-runs-#lt;team#gt;: the session driver]
+  ate{{ate-system: Agent Substrate}}
+  workers{{tenir-workers: the worker pool}}
+  sys[tenir-system: the keeper]
+
+  callers -.->|HTTPS, port 8443 of the door's pods| door
+  door -.->|gRPC with TLS, port 9001| runs
+  door -.->|an allowed request, over mTLS| ate
+  runs -->|templates and sessions| ate
+  ate -.->|places each session's actor| workers
+  sys -->|reads the routes, port 8090| door
+```
+
+Network policies bound who reaches what. The door's admits the callers' namespaces on its port 8443 alone, and the keeper's namespace on the status port 8090. The session driver's admits the door's namespace alone, on 9001. From a pod of `tenir-system` the door's status port answers; from a caller's pod, and from a pod inside `tenir-runs-<team>`, the status port and the driver's ports time out. The suite's scenario `agent-first` tries each of these on a cluster whose network plugin enforces policies.
