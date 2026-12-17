@@ -139,7 +139,9 @@ pub fn card_holds_on(
     packs: &Index,
 ) -> Result<(), String> {
     let folder = format!("{}/", folder.trim_end_matches('/'));
-    let draft = Draft::read(card).unwrap_or_default();
+    let draft = Draft::read(card).ok_or(
+        "Tenir's card holds no draft that can be read, so what it says cannot be said again",
+    )?;
     let mut files = main.files.clone();
     files.retain(|path, _| !path.starts_with(&folder));
     files.extend(
@@ -186,14 +188,19 @@ pub fn card_holds_on(
     if !proposed.split(" · ").any(at_once) {
         return Ok(());
     }
-    let drafted = draft
+    let file = format!("{folder}workload.yaml");
+    let w = draft
         .files
-        .get(&format!("{folder}workload.yaml"))
+        .get(&file)
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .and_then(|text| from_yaml::<Workload>(text).ok());
-    if let Some(w) = drafted.filter(|w| w.is_agent())
+        .and_then(|text| from_yaml::<Workload>(text).ok())
+        .ok_or_else(|| {
+            format!("the card proposes sessions at once, and its drafted {file} cannot be read")
+        })?;
+    let charter = crate::actions::charter(main)
+        .map_err(|e| format!("the charter on main cannot be read: {e}"))?;
+    if w.is_agent()
         && let Some(a) = &w.allocation
-        && let Ok(charter) = crate::actions::charter(main)
     {
         let others: Vec<&Workload> = main
             .workloads
