@@ -18,6 +18,10 @@ use tenir_record::values::{Login, Timestamp, WorkloadRef};
 use tenir_record::{Name, Snapshot};
 
 fn files() -> BTreeMap<String, Vec<u8>> {
+    tree_files("lab")
+}
+
+fn tree_files(tree: &str) -> BTreeMap<String, Vec<u8>> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -33,7 +37,9 @@ fn files() -> BTreeMap<String, Vec<u8>> {
             }
         }
     }
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/lab");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/records/trees")
+        .join(tree);
     let mut files = BTreeMap::new();
     walk(&root, &root, &mut files);
     files
@@ -313,5 +319,48 @@ async fn a_second_action_leaves_the_first_pull_request_as_it_was() {
         host.change(&first).await.unwrap().head,
         head,
         "the first is as its reviewers saw it"
+    );
+}
+
+/// A task's retirement keeps its sentence: Tenir takes it off the platform.
+#[test]
+fn a_tasks_retirement_says_tenir_takes_it_off_the_platform() {
+    let record = record();
+    let notes = WorkloadRef::parse("growth/release-notes").unwrap();
+    assert!(!actions::serves_placed(&record, &notes));
+    let change = actions::retire(&record, &login("alice"), &notes).unwrap();
+    assert_eq!(
+        change.body,
+        "alice retires growth/release-notes: Tenir takes it off the platform once this merges."
+    );
+}
+
+/// A placed agent that serves its callers is not taken off the platform when
+/// its files go: its retirement says what happens instead.
+#[test]
+fn a_placed_agents_retirement_does_not_promise_what_tenir_cannot_do() {
+    let (record, errors) = Snapshot::from_files(tree_files("agents-placed"));
+    assert!(errors.is_empty(), "{errors:#?}");
+    let helper = WorkloadRef::parse("growth/release-helper").unwrap();
+    assert!(actions::serves_placed(&record, &helper));
+    let change = actions::retire(&record, &login("alice"), &helper).unwrap();
+    assert!(
+        !change.body.contains("Tenir takes it off the platform"),
+        "{}",
+        change.body
+    );
+    assert!(
+        change.body.contains("cannot yet take a placed agent"),
+        "{}",
+        change.body
+    );
+    assert!(
+        change.body.contains("keeps serving its callers"),
+        "{}",
+        change.body
+    );
+    assert!(
+        change.files.values().all(Option::is_none),
+        "it still deletes"
     );
 }

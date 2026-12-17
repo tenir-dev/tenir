@@ -631,7 +631,7 @@ tenir render --cluster lab --out /tmp/lab-tree
 
 ## `tenir retire`
 
-Retire a task, in your name; Tenir takes it off the platform.
+Retire a workload, in your name; a placed agent is not taken off yet.
 
 ```text
 tenir retire [OPTIONS] <WORKLOAD>
@@ -639,7 +639,7 @@ tenir retire [OPTIONS] <WORKLOAD>
 
 It opens a pull request that deletes the workload's files. For a task, once it merges, the keeper takes the workload off the platform: its AX objects and its CronJob go.
 
-For an agent, it opens the same pull request, and nothing takes the placed agent off: its status says "its removal waits for retiring to be built, so the agent stays placed as it was accepted". Retiring an agent is not built yet.
+For an agent, it opens the same pull request, and its description and what `tenir retire` prints say that nothing takes the placed agent off. The gate lets the pull request merge, since it deletes only the workload's files, the agent keeps serving its callers, and its status says "its removal waits for retiring to be built, so the agent stays placed as it was accepted". Retiring an agent is not built yet.
 
 | Argument or flag | Meaning |
 | --- | --- |

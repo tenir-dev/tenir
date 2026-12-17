@@ -147,7 +147,7 @@ enum Command {
     Release(cmd::pin::Hold),
     /// Render a cluster's generated tree from a record.
     Render(cmd::render::Render),
-    /// Retire a workload, in your name; Tenir takes it off the platform.
+    /// Retire a workload, in your name; a placed agent is not taken off yet.
     #[command(after_help = "Example:\n  tenir retire growth/notes-agent")]
     Retire(cmd::retire::Retire),
     /// Sign in through the `tenir` GitHub App's device flow.

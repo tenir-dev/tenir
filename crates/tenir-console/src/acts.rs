@@ -315,10 +315,23 @@ impl Action {
                  releases it. Runs continue."
                     .to_owned()
             }
-            Action::Request(Request::Retire { workload }) => format!(
-                "{workload} is retired once the pull request merges: Tenir takes it off the \
-                 platform, with its runs and its schedule."
-            ),
+            Action::Request(Request::Retire { workload }) => {
+                let serves = WorkloadRef::parse(workload).is_ok_and(|w| {
+                    record.is_some_and(|r| tenir_api::actions::serves_placed(r, &w))
+                });
+                if serves {
+                    format!(
+                        "{workload} is an agent that serves its callers. Tenir cannot yet take a \
+                         placed agent off the platform: once the pull request merges, it stays \
+                         placed and keeps serving, and its status says its removal waits."
+                    )
+                } else {
+                    format!(
+                        "{workload} is retired once the pull request merges: Tenir takes it off the \
+                         platform, with its runs and its schedule."
+                    )
+                }
+            }
             Action::Request(r) => format!("{r:?}"),
             Action::Pin(pin) => format!("{} stays at {}.", pin.component, pin.version),
         }
