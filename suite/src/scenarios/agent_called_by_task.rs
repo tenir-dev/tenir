@@ -313,6 +313,14 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         platform.workloads.iter().any(|p| p.workload == task),
         "the task is not placed: {opened:?}"
     );
+    // This step's own approvals: the settings changes that a first task
+    // brings, AX's install steps but its end, and the task's first
+    // placement, which brings its runs' objects, wait for ops.
+    crate::keeper::waited_for_ops(&|title| {
+        (title.starts_with("Change ") && title.ends_with("'s settings on lab"))
+            || (title.starts_with("Install ax ") && !title.ends_with(": done"))
+            || title == format!("Place {task} on lab")
+    })?;
     trace.say(format!(
         "AX built and the task placed {} s after alice's acceptance (the runner's clock)",
         built.elapsed().as_secs()
@@ -373,6 +381,8 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         "the task's proof, whose runs call notes: {:?}",
         proof.outcome
     );
+    // The proof is Tenir's alone.
+    crate::keeper::waited_for_ops(&|_| false)?;
     let ax = tenir_ax::Ax::connect(&ax_url).await?;
     let gateway = ax
         .gateway(TEAM, TASK)
