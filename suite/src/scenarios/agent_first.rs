@@ -3768,7 +3768,12 @@ fn provide_tenir_image(cluster: &Cluster, trace: &Trace) -> anyhow::Result<(Stri
                 "images",
                 "import",
                 "--all-platforms",
-                "--digests",
+                // No `--digests`: it adds a name `import-<date>@<digest>`
+                // for the same image, which a node later could not find
+                // when it created a container of a pod that names the image
+                // by another name, as a Job naming the keeper's image does
+                // (suite run 50063305977: `failed to check if this is a
+                // checkpoint image: … import-… not found`).
                 "-",
             ])
             .stdin(save.stdout.take().context("docker save's output")?)

@@ -1065,8 +1065,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
 }
 
 /// Whether two containers ran the same image, by the digest in the image
-/// ids their nodes gave: a node names an image the suite loaded by the
-/// day of its import (`docker.io/library/import-<date>@sha256:…`), and one
+/// ids their nodes gave: a node names an image the suite loaded by its id
+/// (`sha256:…`, or, loaded before the load dropped its digest names, by the
+/// day of its import, `docker.io/library/import-<date>@sha256:…`), and one
 /// that a kubelet pulled by its repository.
 fn same_image(a: &str, b: &str) -> bool {
     let digest = |id: &str| id.rsplit('@').next().unwrap_or(id).to_owned();
