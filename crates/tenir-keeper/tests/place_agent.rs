@@ -8404,3 +8404,33 @@ async fn a_second_head_waits_for_the_first_head_s_draft_version_then_is_tried() 
     assert!(!card.contains("not tried"), "{card}");
     assert!(card.contains("tried once"), "{card}");
 }
+
+/// On a main that does not read, the keeper moves nothing on: each tick
+/// says the record is invalid, and an open declaration gets no trial's
+/// change, no draft version and no card, so no change the gate must fail
+/// is opened for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn on_a_main_that_does_not_read_no_trial_is_placed() {
+    let mut files = all_placed().files;
+    files.insert(
+        "workloads/growth/broken/workload.yaml".into(),
+        b"kind: Workload\nversion: v1alpha1\n".to_vec(),
+    );
+    let (record, errors) = Snapshot::from_files(files);
+    assert!(!errors.is_empty());
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let helper = keeper
+        .host
+        .open_change_as(declared_agent("helper"), "alice")
+        .unwrap();
+    for _ in 0..4 {
+        let status = keeper.tick().await;
+        assert!(matches!(status, Status::Invalid { .. }), "{status:#?}");
+    }
+    assert_eq!(pulls(&dir), 1, "only alice's declaration is open");
+    assert!(card_of(&keeper, &helper).is_none());
+    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

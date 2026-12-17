@@ -1146,4 +1146,47 @@ mod tests {
         let (_, refused) = gate_refuses(&clean, with(&clean));
         assert_eq!(refused, Vec::<String>::new());
     }
+
+    /// Errors that main already has are not the trial's: a main where a
+    /// task is placed twice under another name gives a clean entry no
+    /// refusal, though the record with it still holds that error.
+    #[test]
+    fn main_s_own_errors_are_not_the_trial_s() {
+        let twice: Placed = serde_saphyr::from_str(&format!(
+            "workload: growth/twice\nimage: {IMAGE}\noriginal: {IMAGE}\ncommand: [python3]\nfinishWithin: 5m\nallocation: {{ cpu: 500m, memory: 1Gi, atOnce: 1 }}\n"
+        ))
+        .unwrap();
+        let main = main_with(&|p| {
+            p.workloads.push(twice.clone());
+            p.workloads.push(twice.clone());
+        });
+        let (_, errors) = Snapshot::from_files(main.files.clone());
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("growth/twice appears more than once")),
+            "{errors:#?}"
+        );
+        // The platform file with the trial's entry added: main's own does
+        // not read, so it is made from the clean one.
+        let mut all = main.files.clone();
+        let lab = tenir_record::Name::new("lab").unwrap();
+        let mut platform = main_with(&|_| {}).platforms[&lab].clone();
+        platform.workloads.push(twice.clone());
+        platform.workloads.push(twice.clone());
+        platform.agents.push(trial());
+        platform.agents.sort_by(|a, b| a.workload.cmp(&b.workload));
+        all.insert(
+            "platform/lab/platform.yaml".into(),
+            serde_saphyr::to_string(&platform).unwrap().into_bytes(),
+        );
+        let (with_trial, refused) = gate_refuses(&main, all);
+        assert_eq!(refused, Vec::<String>::new());
+        assert!(
+            Snapshot::from_files(with_trial.files)
+                .1
+                .iter()
+                .any(|e| e.message.contains("growth/twice appears more than once"))
+        );
+    }
 }
