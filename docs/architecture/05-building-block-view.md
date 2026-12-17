@@ -50,12 +50,43 @@ Rounded ends are a person, plain boxes are Tenir's parts, and the cylinder is st
 | **Record repository** | GitHub | Holds the charter, workloads, decisions, changelog and the platform. The only durable state. |
 | **Engine job** | One short-lived pod per job, in `tenir-system` | The part that calls a language model: it drafts a workload, explains a failure, words a decision or proposes a local patch. It reads evidence from the keeper and hands back a typed document, which the keeper validates. It is optional: the keeper runs it only when started with `--engine-model-secret`, which no manifest Tenir ships sets, and does everything without it. |
 | **Run driver** | One Job per run, in `tenir-runs-<team>` | Creates the run's AX task, follows it to its end, deletes it and writes the result onto its own Job. It needs AX and Agent Substrate, not the keeper. |
-| **Trial** | One Job, in `tenir-system` | The run driver, running a declared image once, before anyone accepts it, under the charter's draft allocation and with no credential. |
+| **Trial** | One Job, in `tenir-system` | For a task, the run driver, running a declared image once, before anyone accepts it, under the charter's draft allocation and with no credential. |
+| **Agent trial** | One Job, in the team's `tenir-runs-<team>`, as the team's account `tenir-trial` | `tenir agent-trial`: calls a draft version of an agent once through the door's candidate route with its pod's token, and prints what it saw as one line for the keeper. It runs before an agent's card, where nothing a person must approve is needed, and again once the agent is accepted, before it serves its callers. |
+| **Door** | One Deployment, `door`, of two replicas, in `tenir-door`, once an agent is placed | Agent Substrate's pinned Envoy, the one address callers in the cluster use, `https://agents.tenir-door.svc`. It checks a caller's token, asks the team's session driver who may call and which actor serves the request, and passes an allowed request to Agent Substrate's router. It is configured from files that the renderer writes; Tenir's code does not sit in a request's path. |
+| **Key relay** | A container of each door pod, beside Envoy | `tenir key-relay`: fetches the API server's signing keys and serves them to the door's Envoy on the pod's loopback address, and nothing else. |
+| **Session driver** | One Deployment, `session-driver`, of two replicas, in each team's `tenir-runs-<team>`, from the team's first placed agent | `tenir session-driver`: answers the door about each request, and creates, suspends, reverts and ends the team's agents' sessions in Agent Substrate. One replica leads, by the Lease `tenir-session-driver`; the other waits. |
 | **Wrap Job** | One Job per image, in `tenir-system` | Appends AX's runner to an owner's image and pushes the result to the charter's registry. |
 | **Slack process** | One Deployment, `tenir-slack`, in `tenir-system`, once the charter names a Slack channel | Keeps one message for each of the keeper's matters in the charter's channels, answers a mention through the agent, and asks the keeper for a run or a change that someone asks for. Where the charter lets it, it opens a person's pull requests in their own name. It has no Kubernetes rights. |
 | **Agent** | One Deployment, `tenir-agent`, in `tenir-system`, beside the Slack process | Answers a question from Slack with a model. It reads what the keeper sees through the keeper's read-only endpoints, after the secret filter, and changes nothing. It has no Kubernetes rights. |
 
-Tenir's own code runs in a cluster from one image: the same `tenir` image is the keeper, the run driver of every run and trial, the engine job, the wrap Job, the Slack process, the agent, the Job that makes their tokens, AX's database password Job and the credential provider's restart Job.
+Tenir's own code runs in a cluster from one image: the same `tenir` image is the keeper, the run driver of every run and trial, the agent trial, the door's key relay, every team's session driver, the engine job, the wrap Job, the Slack process, the agent, the Job that makes their tokens, AX's database password Job and the credential provider's restart Job.
+
+### The parts that serve an agent
+
+An agent's callers never meet the keeper. A calling pod reaches the door, the door asks the team's session driver, and the session driver works with Agent Substrate. The keeper places the pieces and checks them, and starts the agent's trial.
+
+```mermaid
+flowchart TB
+  accTitle: The parts that serve an agent
+  accDescr: A calling pod in the cluster sends a request with its token to the door. The door asks the team's session driver who may call and which actor serves the request, and sends an allowed request to Agent Substrate's router, which resumes the actor and passes the request to the agent. The session driver creates, suspends, reverts and ends sessions through Agent Substrate's API. The keeper places the door, the session driver and the agent from the record, reads the door's routes, and starts the agent trial, which calls the door's candidate route.
+
+  caller[a calling pod]
+  door{{door}}
+  driver[session driver]
+  substrate{{Agent Substrate: router, API and the actors}}
+  keeper[keeper]
+  trial[agent trial]
+
+  caller -.->|request with its token| door
+  door -.->|who may call, which actor| driver
+  door -.->|an allowed request| substrate
+  driver -->|sessions: create, suspend, revert, end| substrate
+  keeper -->|starts, reads its result| trial
+  trial -->|one call, on the candidate route| door
+  keeper -->|reads the routes it holds| door
+```
+
+Plain boxes are Tenir's parts, hexagons the platform ([key](../architecture.md#the-diagrams)). The door is Agent Substrate's Envoy, configured by Tenir, so its calls are drawn dashed: what it does is decided by files the renderer wrote, not by Tenir's code at the time of the request.
 
 ### How the parts talk
 
@@ -72,6 +103,12 @@ The links between Tenir's own parts. Every link that leaves Tenir, to GitHub, th
 | Slack process | Keeper, port 8080 | Reads the matters and a workload's runs, starts a run, prepares a change and follows it | The Slack process's token, in the Secret `tenir-slack-keeper`, for what it prepares |
 | Slack process | Agent, port 8090 | Hands it a mention's thread, and gets back the answer | The token in the Secret `tenir-agent-door` |
 | Agent | Keeper, port 8081 | Asks its read-only questions | The agent's token, in the Secret `tenir-agent` |
+| Calling pod | Door, port 443 of the Service `agents` | A request with `Authorization: Bearer` and `Tenir-Session` or `Tenir-Tenant` | A pod's projected service account token for the door's audience |
+| Door | Session driver, port 9001 | Envoy's external authorisation check, and the access log of each finished request, over gRPC with TLS | The driver's network policy admits the door's pods alone on this port |
+| Door | Agent Substrate's router | An allowed request, with the header `ate-target-actor` | The door's pod identity, over mTLS |
+| Session driver | Agent Substrate's API | Creates a version's template and a session's actor; suspends, reverts and ends sessions | The driver's own service account token for Agent Substrate's API |
+| Keeper | Door, port 8090 | Reads which routes each pod of the door holds, before it says an agent is placed | The door's network policy admits the pods of `tenir-system` to this port |
+| Agent trial | Door, on the candidate route | Calls a draft version once | The team's account `tenir-trial` |
 
 ### The keeper's endpoints
 
