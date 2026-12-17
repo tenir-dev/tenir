@@ -1,0 +1,9 @@
+# Tenir places an agent that no file of the record holds: refused, since a placement is of an accepted file.
+base: agents-placed
+author: tenir[bot]
+passes: false
+errors: ["which the record does not hold"]
+expect:
+  - { change: "workload growth/ghost placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/ghost.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/door/config.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

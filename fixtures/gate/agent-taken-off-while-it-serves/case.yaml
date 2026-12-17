@@ -1,0 +1,26 @@
+# Tenir takes release-helper, which serves its callers, off the platform: refused, since a placed agent comes off only while it is tried before it serves.
+base: agents-placed
+author: tenir[bot]
+remove:
+  - platform/lab/apps/growth/release-helper.yaml
+  - platform/lab/system/tenir-credentials/policy.yaml
+  - platform/lab/system/tenir-credentials/restart.yaml
+  - platform/lab/system/tenir-runs-growth/keeper-trial.yaml
+  - platform/lab/system/tenir-runs-growth/namespace.yaml
+  - platform/lab/system/tenir-runs-growth/scenario.yaml
+  - platform/lab/system/tenir-runs-growth/session-driver-workers.yaml
+  - platform/lab/system/tenir-runs-growth/session-driver.yaml
+passes: false
+errors: ["off, which serves its callers"]
+expect:
+  - { change: "workload growth/release-helper taken off lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/release-helper.yaml removed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/door/config.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/door/network-policy.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-credentials/policy.yaml removed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-credentials/restart.yaml removed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-runs-growth/keeper-trial.yaml removed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-runs-growth/namespace.yaml removed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-runs-growth/scenario.yaml removed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-runs-growth/session-driver-workers.yaml removed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-runs-growth/session-driver.yaml removed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

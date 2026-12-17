@@ -1,0 +1,16 @@
+# Growth takes the resume time out of release-helper, which is placed, and a trial of it is placed over it: refused only because it is over a placed agent, since the file is no longer accepted.
+base: agents-placed-with-drafts
+author: tenir[bot]
+remove:
+  - platform/lab/system/tenir-credentials/policy.yaml
+  - platform/lab/system/tenir-credentials/restart.yaml
+passes: false
+errors: ["over the placed agent"]
+expect:
+  - { change: "workload growth/release-helper changed: serve", outcome: refused, class: workload-new-version, why: "not ready to accept: it still needs a resume time" }
+  - { change: "workload growth/release-helper replaced on lab: allocation, reach, serve, trial", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/release-helper.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/door/config.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/door/network-policy.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-credentials/policy.yaml removed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-credentials/restart.yaml removed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
