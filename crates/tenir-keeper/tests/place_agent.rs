@@ -9641,7 +9641,7 @@ async fn going_back_holds_to_a_verdict_of_the_same_template() {
         &keeper.host,
         Files::from([(
             path,
-            Some(text.replace(&template, "release-helper-0ther").into_bytes()),
+            Some(text.replace(&template, "release-helper-0a0b0c0d").into_bytes()),
         )]),
     )
     .await;
