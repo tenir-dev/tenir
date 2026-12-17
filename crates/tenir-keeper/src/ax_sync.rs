@@ -592,6 +592,37 @@ mod tests {
             ]
         );
     }
+    /// A token's source with no audience is an error that names the file,
+    /// and the gateway is not put into AX with an empty list in its place.
+    #[test]
+    fn a_token_with_no_audience_is_an_error_not_an_empty_list() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/trees/materialised");
+        let (mut record, errors) = Snapshot::from_dir(&root).unwrap();
+        assert!(errors.is_empty(), "{errors:#?}");
+        let mut rule = tenir_packs::render::door::egress_rule();
+        rule["https"]["effects"]["replaceHeaders"][0]["actorJwt"]["audiences"] =
+            serde_json::json!([]);
+        let gateway = serde_json::json!({
+            "apiVersion": "ax.io/v1alpha1",
+            "kind": "Gateway",
+            "metadata": { "name": "caller", "atespace": "growth" },
+            "spec": { "egress": [rule] },
+        });
+        let path = "platform/lab/ax/gateways/growth-caller.yaml";
+        record
+            .files
+            .insert(path.into(), gateway.to_string().into_bytes());
+        let (desired, errors) = desired(&record, &Name::new("lab").unwrap());
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with(path) && e.contains("names no audience")),
+            "{errors:?}"
+        );
+        assert!(desired.gateways.iter().all(|g| g.name != "caller"));
+    }
+
     /// A token's source with no life is an error that names the file, and
     /// the gateway is not put into AX with a zero in its place.
     #[test]
