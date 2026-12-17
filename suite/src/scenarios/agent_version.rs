@@ -561,14 +561,17 @@ fn proven_beside(
 
 /// After the switch to `version`, judged once the keeper is idle: no
 /// proof's change followed it (`proofs`, the ones it opened), main holds
-/// one verdict under the version's own stem, and the keeper says notes is
-/// kept by it.
+/// one verdict under the version's own stem, the count of verdicts under
+/// `before`'s stem, the version that served until the switch, is what it
+/// was before the new version's trial, and the keeper says notes is kept
+/// by it.
 fn no_second_proof(
     trace: &Trace,
     keeper: &super::common::SuiteKeeper<'_, '_>,
     repo: &std::path::Path,
     version: &str,
     proofs: &[String],
+    before: (&str, usize),
 ) -> anyhow::Result<()> {
     ensure!(
         proofs.is_empty(),
@@ -590,6 +593,12 @@ fn no_second_proof(
     ensure!(
         serves.as_str() == version && serving.next.is_none(),
         "notes serves {serves} after the switch to {version}: {serving:?}"
+    );
+    let (before_stem, before_count) = before;
+    let under_before = stems_count(&head, &lab, before_stem);
+    ensure!(
+        under_before == before_count,
+        "a verdict was written under {before_stem}, the stem of the version that served before {version}, across its switch: {before_count} entries before its trial, {under_before} now"
     );
     let stem = tenir_keeper::agent_proof::stem(&serving);
     let under = stems_count(&head, &lab, &stem);
@@ -613,7 +622,7 @@ fn no_second_proof(
         view.because
     );
     trace.say(format!(
-        "NO SECOND PROOF: after the switch to {version}, no proof ran, its one verdict under {stem} stands, and the keeper says notes is {:?}: {}",
+        "NO SECOND PROOF: after the switch to {version}, no proof ran, its one verdict under {stem} stands, no verdict was written under {before_stem} across the switch ({before_count} before and after), and the keeper says notes is {:?}: {}",
         view.state, view.because
     ));
     Ok(())
@@ -949,6 +958,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         .map(|n| *n)
         .context("v2 is not beside v1")?;
     let stem1 = tenir_keeper::agent_proof::stem(&entry(&repo)?.without_next());
+    let under_stem1 = stems_count(&super::common::head_record(&repo)?, &lab, &stem1);
     let (others, proofs, proving) =
         up_to_switch(cluster, trace, &keeper, &w, &switch2, &v2).await?;
     ensure!(
@@ -965,7 +975,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         "the switch to v2",
     )
     .await?;
-    no_second_proof(trace, &keeper, &repo, &v2, &proofs)?;
+    no_second_proof(trace, &keeper, &repo, &v2, &proofs, (&stem1, under_stem1))?;
     let second = entry(&repo)?;
     trace.write(
         "record/entry-after-v2.json",
@@ -1069,6 +1079,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // merges before the switch opens.
     let switch3 = tenir_keeper::serving_trial::switch_title(&w, &v3, &lab);
     let stem2 = tenir_keeper::agent_proof::stem(&entry(&repo)?.without_next());
+    let under_stem2 = stems_count(&super::common::head_record(&repo)?, &lab, &stem2);
     let (opened, proofs, proving) =
         up_to_switch(cluster, trace, &keeper, &w, &switch3, &v3).await?;
     ensure!(
@@ -1247,7 +1258,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             dropped.push(judge_drop(title).await?);
         }
     }
-    no_second_proof(trace, &keeper, &repo, &v3, &proofs3)?;
+    no_second_proof(trace, &keeper, &repo, &v3, &proofs3, (&stem2, under_stem2))?;
     let file3 = file(cluster)?;
     ensure!(
         file3.settings.move_everyone.as_ref().map(|m| m.as_str()) == Some(v3.as_str()),
