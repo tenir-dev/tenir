@@ -125,8 +125,10 @@ pub const TRIAL_NUMBER_DIGITS_MAX: usize = 6;
 /// task named by its first 30 characters. The shape cannot tell them apart.
 /// What stops that task is not this reading but the gate and the token: only
 /// a workload that names `reach.agents` gets the egress rule that puts an
-/// actor's token into calls to the door, and the gate caps the name of such a
-/// workload, so that it always runs under `--`.
+/// actor's token into calls to the door (a task in its gateway, which AX
+/// copies into each run's egress policy, an agent in its sessions' egress
+/// policy), and the gate caps the name of such a task, so that it always runs
+/// under `--`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Made {
     /// A run of a task: `<run id>`.

@@ -4,12 +4,14 @@
 //! AX's objects follow the record, against AX on a cluster: `TENIR_TEST_AX`
 //! names AX's address, such as `http://127.0.0.1:18080` through a
 //! port-forward. A workload's gateway is added, changed and removed through
-//! the record alone.
+//! the record alone, and a changed one holds the door's rule, which puts a
+//! token for the calling actor into its calls to the agents it reaches.
 
 use std::collections::BTreeMap;
 
-use tenir_ax::{Ax, AxApi, Gateway, Injection};
+use tenir_ax::{Ax, AxApi, Credential, Gateway, Injection};
 use tenir_keeper::ax_sync::sync;
+use tenir_packs::render::door;
 use tenir_record::{Name, Snapshot};
 
 const TEAM: &str = "tenirsync";
@@ -69,6 +71,11 @@ fn gateway(hosts: &[&str], injected: bool) -> String {
         "  - https:\n      hostnames: [{}]\n",
         hosts.join(", ")
     ));
+    if injected {
+        // The door's rule as the renderer gives it to a task that names
+        // reach.agents: JSON is YAML too.
+        egress.push_str(&format!("  - {}\n", door::egress_rule()));
+    }
     format!(
         "apiVersion: ax.io/v1alpha1\nkind: Gateway\nmetadata:\n  name: notes\n  atespace: {TEAM}\nspec:\n  egress:\n{egress}"
     )
@@ -141,20 +148,38 @@ async fn a_workload_s_gateway_is_added_changed_and_removed() {
         .await
         .unwrap()
         .expect("the gateway");
+    let door_full = format!("{}.cluster.local", door::HOST);
     assert_eq!(
         found,
         Gateway {
             atespace: TEAM.into(),
             name: "notes".into(),
             https_hosts: vec!["api.github.com".into(), "github.com".into()],
-            injected: vec![Injection {
-                host: "api.openai.com".into(),
+            injected: [
+                (
+                    "api.openai.com",
+                    Credential::Uri(
+                        "ate-secret://k8s.io/default/tenir-runs-tenirsync/tenirsync-openai/token"
+                            .into()
+                    )
+                ),
+                (door::HOST, door_token()),
+                (door_full.as_str(), door_token()),
+            ]
+            .into_iter()
+            .map(|(host, credential)| Injection {
+                host: host.to_owned(),
                 header: "Authorization".into(),
                 prefix: "Bearer ".into(),
-                credential_uri:
-                    "ate-secret://k8s.io/default/tenir-runs-tenirsync/tenirsync-openai/token".into(),
-            }],
+                credential,
+            })
+            .collect(),
         }
+    );
+    let again = sync(&ax, &changed, &lab).await;
+    assert!(
+        again.is_empty(),
+        "AX gives the door's rule back as it was put, so nothing is left to do: {again:?}"
     );
 
     let removed = record(&[]);
@@ -172,4 +197,13 @@ async fn a_workload_s_gateway_is_added_changed_and_removed() {
     );
     assert_eq!(ax.gateway(TEAM, "notes").await.unwrap(), None);
     assert!(ax.list_workspaces(TEAM).await.unwrap().is_empty());
+}
+
+/// What the door's rule puts into `Authorization`: a token for the actor
+/// that calls, for the door's audience.
+fn door_token() -> Credential {
+    Credential::ActorToken {
+        audiences: vec![door::AUDIENCE.to_owned()],
+        expiration_seconds: i64::from(door::ACTOR_TOKEN_SECONDS),
+    }
 }

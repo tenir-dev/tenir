@@ -17,7 +17,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use serde_json::Value;
-use tenir_ax::{AxApi, Gateway, Injection, Repository, TaskRef, Workspace};
+use tenir_ax::{AxApi, Credential, Gateway, Injection, Repository, TaskRef, Workspace};
 use tenir_record::layout::{RecordPath, Tree};
 use tenir_record::values::WorkloadRef;
 use tenir_record::{Name, Snapshot};
@@ -131,7 +131,7 @@ fn gateway(atespace: String, name: String, document: &Value) -> Gateway {
                             host: host.clone(),
                             header: text(header, "/header").to_owned(),
                             prefix: text(header, "/prefix").to_owned(),
-                            credential_uri: text(header, "/credentialUri").to_owned(),
+                            credential: credential(header),
                         });
                     }
                 }
@@ -140,6 +140,30 @@ fn gateway(atespace: String, name: String, document: &Value) -> Gateway {
         }
     }
     gateway
+}
+
+/// What one rendered header puts in: a token for the calling actor when it
+/// names `actorJwt`, the door's rule for a task that calls agents, and a
+/// secret's URI otherwise. Dropping the token here would leave the header
+/// with neither, and Agent Substrate refuses such a rule.
+fn credential(header: &Value) -> Credential {
+    match header.get("actorJwt") {
+        Some(jwt) => Credential::ActorToken {
+            audiences: jwt
+                .get("audiences")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            expiration_seconds: jwt
+                .get("expirationSeconds")
+                .and_then(Value::as_i64)
+                .unwrap_or_default(),
+        },
+        None => Credential::Uri(text(header, "/credentialUri").to_owned()),
+    }
 }
 
 fn workspace(atespace: String, name: String, document: &Value) -> Workspace {
@@ -382,8 +406,10 @@ mod tests {
         assert_eq!(notes.injected[0].host, "api.openai.com");
         assert_eq!(notes.injected[0].prefix, "Bearer ");
         assert_eq!(
-            notes.injected[0].credential_uri,
-            "ate-secret://k8s.io/default/tenir-runs-growth/growth-openai/token"
+            notes.injected[0].credential,
+            Credential::Uri(
+                "ate-secret://k8s.io/default/tenir-runs-growth/growth-openai/token".into()
+            )
         );
         assert_eq!(desired.workspaces.len(), 1);
         assert_eq!(
@@ -391,5 +417,62 @@ mod tests {
             "https://github.com/acme/app.git"
         );
         assert_eq!(desired.workspaces[0].repositories[0].dir, "app");
+    }
+    /// The door's rule, as a task that names `reach.agents` renders it,
+    /// reaches AX with its token: one injection for each of the door's
+    /// names, each a token for the calling actor and no secret.
+    #[test]
+    fn the_door_s_rule_keeps_its_token_for_the_calling_actor() {
+        use tenir_packs::render::door;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/trees/materialised");
+        let (mut record, errors) = Snapshot::from_dir(&root).unwrap();
+        assert!(errors.is_empty(), "{errors:#?}");
+        let gateway = serde_json::json!({
+            "apiVersion": "ax.io/v1alpha1",
+            "kind": "Gateway",
+            "metadata": { "name": "caller", "atespace": "growth" },
+            "spec": { "egress": [
+                { "https": { "hostnames": ["api.github.com"] } },
+                door::egress_rule(),
+            ] },
+        });
+        record.files.insert(
+            "platform/lab/ax/gateways/growth-caller.yaml".into(),
+            gateway.to_string().into_bytes(),
+        );
+        let (desired, errors) = desired(&record, &Name::new("lab").unwrap());
+        assert!(errors.is_empty(), "{errors:?}");
+        let caller = desired
+            .gateways
+            .iter()
+            .find(|g| g.name == "caller")
+            .unwrap();
+        assert_eq!(caller.https_hosts, ["api.github.com"]);
+        let token = Credential::ActorToken {
+            audiences: vec![door::AUDIENCE.to_owned()],
+            expiration_seconds: i64::from(door::ACTOR_TOKEN_SECONDS),
+        };
+        let full = format!("{}.cluster.local", door::HOST);
+        let hosts: Vec<(&str, &str, &str, &Credential)> = caller
+            .injected
+            .iter()
+            .map(|i| {
+                (
+                    i.host.as_str(),
+                    i.header.as_str(),
+                    i.prefix.as_str(),
+                    &i.credential,
+                )
+            })
+            .collect();
+        assert_eq!(
+            hosts,
+            [
+                (door::HOST, "Authorization", "Bearer ", &token),
+                (full.as_str(), "Authorization", "Bearer ", &token),
+            ]
+        );
     }
 }

@@ -456,7 +456,7 @@ One of: `Workload`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `agents` | list of `WorkloadRef` | no | Agents this workload may call, as `team/name`. Each of them lists this workload among its callers. For an agent, a call to another agent is accepted and not yet shown to work. |
+| `agents` | list of `WorkloadRef` | no | Agents this workload may call, as `team/name`. Each of them lists this workload among its callers. A task's runs and an agent's sessions call one at `https://agents.tenir-door.svc/<team>/<name>/`, the door's address on every platform, with an `Authorization` header of any value: the egress gateway puts a token for the calling run or session in its place. |
 | `hosts` | list of `Host` | no |  |
 | `model` | `Name` | no | The model credential, by name, out of those the charter gives the team. |
 | `repositories` | list of `GitUrl` | no |  |
@@ -983,7 +983,7 @@ One of: `v1alpha1`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `agents` | list of `WorkloadRef` | no | Agents this workload may call, as `team/name`. Each of them lists this workload among its callers. For an agent, a call to another agent is accepted and not yet shown to work. |
+| `agents` | list of `WorkloadRef` | no | Agents this workload may call, as `team/name`. Each of them lists this workload among its callers. A task's runs and an agent's sessions call one at `https://agents.tenir-door.svc/<team>/<name>/`, the door's address on every platform, with an `Authorization` header of any value: the egress gateway puts a token for the calling run or session in its place. |
 | `hosts` | list of `Host` | no |  |
 | `model` | `Name` | no | The model credential, by name, out of those the charter gives the team. |
 | `repositories` | list of `GitUrl` | no |  |

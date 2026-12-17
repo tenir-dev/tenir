@@ -9,7 +9,8 @@ pub mod api;
 pub mod client;
 
 pub use api::{
-    AxApi, Error, Gateway, Injection, Repository, Task, TaskRef, TaskState, TaskStatus, Workspace,
+    AxApi, Credential, Error, Gateway, Injection, Repository, Task, TaskRef, TaskState, TaskStatus,
+    Workspace,
 };
 pub use client::{Ax, CALL_LIMIT, CONNECT_LIMIT};
 

@@ -9,6 +9,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -56,6 +57,19 @@ const answer503Body = "upstream connect error or disconnect/reset before headers
 
 // exit ends the process: os.Exit, or a test's stand-in.
 var exit = os.Exit
+
+// door is where an agent calls other agents: the address of Tenir's door on
+// every platform. NOTES_DOOR replaces it, for a test.
+const door = "https://agents.tenir-door.svc"
+
+// maxCalled is the most of another agent's answer that the call path passes
+// on.
+const maxCalled = 1 << 20
+
+// callClient calls other agents through the door: a test's stand-in, or a
+// client that trusts what SSL_CERT_FILE names, which is the platform's trust
+// bundle in an agent's sandbox.
+var callClient = &http.Client{Timeout: 60 * time.Second}
 
 var (
 	// errFull is a store that holds maxNotes notes.
@@ -433,6 +447,7 @@ func (s *store) handler() http.Handler {
 			flush()
 		}
 	})
+	mux.HandleFunc("/call/", call)
 	if exitPath != "" {
 		mux.HandleFunc(exitPath, func(w http.ResponseWriter, r *http.Request) {
 			log.Printf("notes ends its process, as a request to %s asks", exitPath)
@@ -455,6 +470,54 @@ func (s *store) handler() http.Handler {
 		mux.ServeHTTP(w, r)
 	})
 	return root
+}
+
+// call is the call path: `/call/<team>/<agent>/<path>?session=<name>` asks
+// the agent <team>/<agent> for <path>, with the same method (and body, for a
+// POST), through the door, in the session <name>. It sends `Authorization`
+// with a placeholder, which the platform's egress gateway replaces with a
+// token that names this agent's session; it holds no credential itself. It
+// answers 200 with `{"status":<the other's status>,"body":"<its answer>"}`,
+// so that its own answer is never mistaken for the other's, and 502 with
+// `{"error"}` when the call fails before any answer.
+func call(w http.ResponseWriter, r *http.Request) {
+	if !methods(w, r, "GET", "POST") {
+		return
+	}
+	session := r.URL.Query().Get("session")
+	if session == "" {
+		http.Error(w, "name the session to call in: ?session=<name>", http.StatusBadRequest)
+		return
+	}
+	var body io.Reader
+	if r.Method == http.MethodPost {
+		sent, err := io.ReadAll(io.LimitReader(r.Body, maxNote+1))
+		if err != nil || len(sent) > maxNote {
+			http.Error(w, "a body of at most 1 MiB", http.StatusRequestEntityTooLarge)
+			return
+		}
+		body = bytes.NewReader(sent)
+	}
+	to := strings.TrimSuffix(env("NOTES_DOOR", door), "/") + strings.TrimPrefix(r.URL.EscapedPath(), "/call")
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, to, body)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	req.Header.Set("Authorization", "Bearer placeholder")
+	req.Header.Set("Tenir-Session", session)
+	resp, err := callClient.Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+	got, err := io.ReadAll(io.LimitReader(resp.Body, maxCalled))
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": resp.StatusCode, "body": string(got)})
 }
 
 // healthcheck is the image's HEALTHCHECK: the image has no shell and no

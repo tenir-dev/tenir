@@ -10,8 +10,10 @@
 //! the first acceptance builds the platform.
 //! Both end kept, with the evidence in the changelog. The only inputs are
 //! `tenir declare`, `tenir accept` and approvals; ops also create the model
-//! credential's Secret, as the charter says they do. Then retiring echo
-//! takes its CronJob and its AX objects away.
+//! credential's Secret, as the charter says they do. A run of chat, as if
+//! it reached an agent, holds the door's rule in Agent Substrate
+//! (`task_reaches_agent.rs`). Then retiring echo takes its CronJob and its
+//! AX objects away.
 
 use std::time::{Duration, Instant};
 
@@ -190,6 +192,10 @@ pub async fn run_scenario(cluster: &Cluster) -> anyhow::Result<()> {
             }
         }
     }
+
+    // A run of a task that reaches an agent holds the door's rule in Agent
+    // Substrate, from Tenir's render through AX.
+    super::task_reaches_agent::run(&setup).await?;
 
     // Retiring a workload takes its CronJob and its AX objects away.
     println!(

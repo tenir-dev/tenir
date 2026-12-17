@@ -70,6 +70,8 @@
 //!   refused throughout. alice's change to the notes image, merged, is
 //!   placed over it, tried, and let in by Tenir alone, and caller-a's call
 //!   is answered. notes-8080 stays placed and serving, beside notes;
+//! - notes-8080 calls notes through the door, once each lists or names the
+//!   other, and is refused once notes drops it (`agent_calls_agent.rs`);
 //! - last, growth's change of notes' `expireAfter` from the fixture's hour to
 //!   2 minutes is placed again the same way, for agent-sessions, which runs
 //!   next on this platform. Until then no session of agent-first's can
@@ -128,6 +130,8 @@ use tenir_record::changelog::CheckResult;
 
 use super::common::{self, lab};
 
+#[path = "agent_calls_agent.rs"]
+mod calling;
 #[path = "agent_fault_worker.rs"]
 pub(super) mod fault_worker;
 #[path = "agent_remove_tenir.rs"]
@@ -1587,6 +1591,11 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
                 "not run: notes-8080's refusal before its card failed, so its staged image is not known"
             )),
         },
+    );
+    // notes-8080, serving the notes sample, calls notes through the door.
+    judged(
+        "notes-8080 calls notes through the door",
+        calling::run(cluster, trace, &keeper, (&a, &stranger), &mut calls).await,
     );
     // agent-sessions, which runs next on this platform, needs a short
     // expiry; agent-first's own sessions kept the fixture's long one.

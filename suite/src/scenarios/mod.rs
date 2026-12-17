@@ -27,6 +27,7 @@ mod remove_tenir;
 mod slack_live;
 mod substrate_upgrade;
 mod task;
+mod task_reaches_agent;
 mod upgrade;
 
 use anyhow::bail;

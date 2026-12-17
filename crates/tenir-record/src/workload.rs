@@ -452,8 +452,11 @@ pub struct WorkloadReach {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repositories: Vec<GitUrl>,
     /// Agents this workload may call, as `team/name`. Each of them lists
-    /// this workload among its callers. For an agent, a call to another
-    /// agent is accepted and not yet shown to work.
+    /// this workload among its callers. A task's runs and an agent's
+    /// sessions call one at `https://agents.tenir-door.svc/<team>/<name>/`,
+    /// the door's address on every platform, with an `Authorization` header
+    /// of any value: the egress gateway puts a token for the calling run or
+    /// session in its place.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<WorkloadRef>,
 }
