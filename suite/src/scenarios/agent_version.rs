@@ -58,6 +58,24 @@
 //!    Agent Substrate no longer lists within two of the driver's passes and
 //!    a margin.
 //!
+//! notes has a scenario on this platform (agent-first gives it one), so
+//! every placement of notes and every switch is proven: a Job of three runs
+//! and a resume check, each run a candidate session of the version that
+//! serves, then a change of Tenir's that writes the verdict, which Tenir
+//! merges alone. The scenario expects it there: after the switch to v2 and
+//! to v3 it waits for the proof, until the keeper is idle, since a running
+//! proof keeps it from idling, and judges it (PROVEN): its verdict is under
+//! the stem of the version that serves, not the one before, it passed, and
+//! the keeper says notes is kept. While v2 is beside, no tick of the
+//! keeper's reads `Proving` (NO PROOF BESIDE). A proof's sessions are
+//! candidates: they do not count towards `sessions.max`, take room from
+//! `atOnce` (2) one at a time, are never moved, and hold a drop back only on
+//! the version they prove, which is the one that serves; each step that
+//! reads or opens a session of the scenario's comes after the keeper is
+//! idle, or, while the moves are due, opens one session beside at most one
+//! proof's, which `atOnce` holds. It adds four proofs to the scenario, about
+//! two minutes each on a runner.
+//!
 //! What two resizes do not show: a new image, with its version named by
 //! its digest, its staging and its first pull on a worker inside the
 //! wakeup probe's time; a changed ready path; a refusal; going back to an
@@ -368,7 +386,7 @@ async fn flow(
     merged: Instant,
     want: &[String],
     what: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<String>> {
     let (opened, _) = drive_until(
         keeper,
         cluster,
@@ -388,15 +406,108 @@ async fn flow(
     ) {
         trace.say(format!("the keeper says of notes: {said}"));
     }
+    // A proof's change is set apart: notes has a scenario, so each
+    // placement of it, and each switch, is proven, by a change Tenir merges
+    // alone; the steps judge the proofs they need.
+    let (proofs, rest): (Vec<String>, Vec<String>) = opened.into_iter().partition(|t| is_proof(t));
     ensure!(
-        opened == want,
-        "after {what}, the keeper opened {opened:?}, not {want:?}"
+        rest == want,
+        "after {what}, the keeper opened {rest:?} besides its proofs' changes {proofs:?}, not {want:?}"
     );
     trace.say(format!(
-        "{what}: from the merge to the keeper idle on two ticks in a row, {:.0} s (the runner's clock)",
-        merged.elapsed().as_secs_f64()
+        "{what}: from the merge to the keeper idle on two ticks in a row, {:.0} s (the runner's clock), {} proof's change(s) among them",
+        merged.elapsed().as_secs_f64(),
+        proofs.len()
+    ));
+    Ok(proofs)
+}
+
+/// Whether `title` is the change that writes a proof of notes.
+fn is_proof(title: &str) -> bool {
+    title == format!("{TEAM}/{AGENT} passes its scenarios on lab")
+        || title == format!("{TEAM}/{AGENT} fails its scenarios on lab")
+}
+
+/// The proof of the version that serves now, judged: its entry is under
+/// that version's own stem, it passed, and the keeper's words say notes is
+/// kept. `before` is the stem of the version that served before the switch,
+/// which no new verdict may be written under.
+fn proven(
+    trace: &Trace,
+    keeper: &super::common::SuiteKeeper<'_, '_>,
+    repo: &std::path::Path,
+    before: &str,
+    proofs_before: usize,
+) -> anyhow::Result<()> {
+    let head = super::common::head_record(repo)?;
+    let lab = super::common::lab();
+    let serving = head
+        .platforms
+        .get(&lab)
+        .and_then(|p| {
+            p.agents
+                .iter()
+                .find(|a| a.workload.to_string() == format!("{TEAM}/{AGENT}"))
+        })
+        .cloned()
+        .context("notes is not placed")?;
+    let version = serving.version_name().map_err(anyhow::Error::msg)?;
+    let stem = tenir_keeper::agent_proof::stem(&serving);
+    let proof = tenir_keeper::agent_proof::proof(&head, &lab, &serving).with_context(|| {
+        format!("no proof of notes' version {version} under its own stem {stem} on main")
+    })?;
+    trace.write(
+        &format!("keeper/proof-of-{version}.json"),
+        &serde_json::to_string_pretty(proof).unwrap_or_default(),
+    );
+    ensure!(
+        stem != before,
+        "notes' version {version} is proven under the stem {stem} of the version before it"
+    );
+    let under_before = stems_count(&head, &lab, before);
+    ensure!(
+        under_before == proofs_before,
+        "a verdict was written under {before}, the stem of the version before {version}, after the switch: {proofs_before} entries before, {under_before} now"
+    );
+    let words = tenir_keeper::agent_proof::proof_words(proof);
+    ensure!(
+        proof.outcome == Some(tenir_record::changelog::Outcome::Done),
+        "the proof of notes' version {version} did not pass: {words}"
+    );
+    let view = keeper
+        .last_views()
+        .and_then(|v| {
+            v.workloads
+                .into_iter()
+                .find(|v| v.workload == format!("{TEAM}/{AGENT}"))
+        })
+        .context("the keeper's views say nothing of notes")?;
+    ensure!(
+        view.state == tenir_keeper::state::WorkloadState::Kept
+            && view.because.contains(tenir_keeper::agent_proof::PASSED),
+        "the keeper says notes is {:?} after the proof of {version}: {}",
+        view.state,
+        view.because
+    );
+    trace.say(format!(
+        "PROVEN: notes' version {version} is proven under its own stem {stem}, which the version before it does not share: {words}; the keeper says notes is {:?}: {}",
+        view.state, view.because
     ));
     Ok(())
+}
+
+/// How many proof entries of `cluster`'s changelog are under `stem`.
+fn stems_count(head: &tenir_record::Snapshot, cluster: &tenir_record::Name, stem: &str) -> usize {
+    head.changelog
+        .keys()
+        .filter(|(c, id)| {
+            c == cluster
+                && id
+                    .as_str()
+                    .strip_prefix(stem)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+        })
+        .count()
 }
 
 /// notes' file with the memory limit `to`, marked "move everyone" when
@@ -707,15 +818,55 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         &format!("{base}/_tenir/session"),
         None,
     );
-    flow(
+    // Up to the switch's change: the trial runs, and no proof does while
+    // v2 is beside, by the keeper's own status.
+    let switch2 = tenir_keeper::serving_trial::switch_title(&w, &v2, &lab);
+    let stem1 = tenir_keeper::agent_proof::stem(&entry(&repo)?.without_next());
+    let under_stem1 = stems_count(&super::common::head_record(&repo)?, &lab, &stem1);
+    let ticking = Instant::now();
+    loop {
+        let (status, _) = crate::keeper::tick_once(&keeper, cluster, "avery").await?;
+        let said = keeper.agents_said().get(&w).cloned().unwrap_or_default();
+        ensure!(
+            !matches!(status, tenir_keeper::Status::Proving { .. })
+                && !said.starts_with(tenir_keeper::proving::PROVING),
+            "a proof runs while v2 is beside v1: {status:?}; the keeper says of notes: {said}"
+        );
+        match &status {
+            tenir_keeper::Status::Opened { title, .. } if *title == switch2 => break,
+            tenir_keeper::Status::Opened { title, .. } => {
+                anyhow::bail!("while v2 is beside, the keeper opened {title}")
+            }
+            tenir_keeper::Status::Idle { .. } => {
+                anyhow::bail!("the keeper went idle while v2 is beside, before its switch")
+            }
+            _ => {}
+        }
+        ensure!(
+            ticking.elapsed() < FLOW_WITHIN,
+            "v2 was not given to new sessions within {} s",
+            FLOW_WITHIN.as_secs()
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    trace.say(format!(
+        "NO PROOF BESIDE: from v2's placement beside to its switch, {:.0} s, no tick of the keeper's read Proving and its words never said its proof runs",
+        ticking.elapsed().as_secs_f64()
+    ));
+    let proofs = flow(
         cluster,
         trace,
         &keeper,
         merged,
-        &[tenir_keeper::serving_trial::switch_title(&w, &v2, &lab)],
-        "alice's resize to 240Mi",
+        &[],
+        "the switch to v2 and its proof",
     )
     .await?;
+    ensure!(
+        !proofs.is_empty(),
+        "no proof of notes followed the switch to v2"
+    );
+    proven(trace, &keeper, &repo, &stem1, under_stem1)?;
     let second = entry(&repo)?;
     trace.write(
         "record/entry-after-v2.json",
@@ -865,6 +1016,11 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // caller-a opens a session and ends it, again and again, until both
     // sessions are on v3: the opens that the driver's moves hold behind
     // the agent's lock take longer.
+    // The version that serves until the switch merges, whose stem no
+    // verdict may be written under after it.
+    let stem2 = tenir_keeper::agent_proof::stem(&entry(&repo)?.without_next());
+    let under_stem2 = stems_count(&super::common::head_record(&repo)?, &lab, &stem2);
+    let mut proofs3: Vec<String> = Vec::new();
     let moving = Instant::now();
     let mut opens: Vec<f64> = Vec::new();
     let mut n = 0;
@@ -917,7 +1073,15 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     loop {
         let (status, _) = crate::keeper::tick_once(&keeper, cluster, "avery").await?;
         if let tenir_keeper::Status::Opened { title, .. } = &status {
-            dropped.push(judge_drop(title).await?);
+            if is_proof(title) {
+                trace.say(format!(
+                    "the keeper opened the proof of v3's change {:.1} s after the switch's change opened: {title}",
+                    moving.elapsed().as_secs_f64()
+                ));
+                proofs3.push(title.clone());
+            } else {
+                dropped.push(judge_drop(title).await?);
+            }
         }
         let (t_old, _) = template_of(cluster, &api, &old).await?;
         let (t_new, _) = template_of(cluster, &api, &new).await?;
@@ -978,7 +1142,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         );
     }
     // Until the keeper is idle: nothing but the drops not seen yet, each
-    // judged as above.
+    // judged as above, and the proof of v3, which runs once the door serves
+    // the switch: its Job keeps the keeper from idling, so idle means it
+    // ended and its change merged.
     let (opened, _) = drive_until(
         &keeper,
         cluster,
@@ -990,8 +1156,17 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     )
     .await?;
     for title in &opened {
-        dropped.push(judge_drop(title).await?);
+        if is_proof(title) {
+            proofs3.push(title.clone());
+        } else {
+            dropped.push(judge_drop(title).await?);
+        }
     }
+    ensure!(
+        !proofs3.is_empty(),
+        "no proof of notes followed the switch to v3"
+    );
+    proven(trace, &keeper, &repo, &stem2, under_stem2)?;
     let file3 = file(cluster)?;
     ensure!(
         file3.settings.move_everyone.as_ref().map(|m| m.as_str()) == Some(v3.as_str()),
