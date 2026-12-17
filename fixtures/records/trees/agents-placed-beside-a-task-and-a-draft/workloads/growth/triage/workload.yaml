@@ -1,0 +1,9 @@
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/triage-agent@sha256:3333333333333333333333333333333333333333333333333333333333333333
+run: { finishWithin: 5m }
+reach:
+  hosts: [api.github.com]
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
