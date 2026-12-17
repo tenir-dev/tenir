@@ -1,0 +1,7 @@
+# Growth makes release-helper serve per tenant and names the same tenant source twice: the record refuses it, each is listed once.
+base: agents
+author: alice
+passes: false
+errors: ["appears more than once"]
+expect:
+  - { change: "workload growth/release-helper removed", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

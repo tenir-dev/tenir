@@ -9,3 +9,5 @@ placed.
 
 The platform file and everything under platform/lab/ are those of
 `agents-placed`: a draft brings nothing to render.
+
+To write it again when a pack's pin moves, run `tenir render --repo <this directory> --cluster lab` on it: the command writes the generated tree under `platform/lab/` from `platform/lab/platform.yaml` and the charter, and nothing else of the record changes. `agents-placed` is written by the test named in its README; copy its files over this tree first when that one moves, and keep the two drafts under `workloads/`.

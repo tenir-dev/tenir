@@ -1,4 +1,5 @@
 # Release-helper's next version names its image by a tag: the record refuses it, a placed image is pinned by digest.
+# The error's words are shared with other rules and the report names no field: what shows this rule is the set of changes, which differs without it (the file or platform is kept instead of dropped).
 base: agents-placed
 author: tenir[bot]
 passes: false
