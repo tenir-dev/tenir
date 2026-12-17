@@ -130,6 +130,8 @@ use tenir_record::changelog::CheckResult;
 
 use super::common::{self, lab};
 
+#[path = "agent_called_by_task.rs"]
+pub(super) mod called_by_task;
 #[path = "agent_calls_agent.rs"]
 mod calling;
 #[path = "agent_fault_worker.rs"]
