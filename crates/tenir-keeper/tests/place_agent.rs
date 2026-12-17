@@ -8572,6 +8572,17 @@ async fn a_failed_proof_leaves_the_new_version_beside_and_the_one_that_serves_ke
         tenir_keeper::state::WorkloadState::Kept,
         "the failed proof is the new version's: {because}"
     );
+    // Each verdict is named by its version: a resize shares the image's
+    // digest with the version it resizes.
+    assert!(
+        because.contains("of its version v4be1a3c5 that serves")
+            && because.contains(&format!("its new version {v2} is placed")),
+        "{because}"
+    );
+    assert!(
+        said.contains(&format!("of its new version {v2}:")),
+        "{said}"
+    );
     let comments = proof_failed_comments(&keeper);
     assert_eq!(comments.len(), 1, "said once: {comments:#?}");
     assert!(

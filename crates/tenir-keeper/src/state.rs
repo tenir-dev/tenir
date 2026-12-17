@@ -780,7 +780,20 @@ pub fn workload_views(
                                 crate::materialise::agent_placed_as_accepted(next, &dir.workload)
                             })) =>
                 {
-                    let at = short(&placed.image);
+                    // While a version is beside, the verdict is named by the
+                    // version it is of: a resize shares the image's digest
+                    // with the version it resizes.
+                    let at = match placed.next.as_deref().and_then(|n| n.version_name().ok()) {
+                        Some(next) => format!(
+                            "{}, of its version {} that serves, beside which its new version {next} is placed",
+                            short(&placed.image),
+                            placed
+                                .version_name()
+                                .map(|v| v.to_string())
+                                .unwrap_or_default()
+                        ),
+                        None => short(&placed.image),
+                    };
                     match crate::agent_proof::proof(record, cluster, placed) {
                         Some(entry) if entry.outcome == Some(Outcome::Done) => (
                             WorkloadState::Kept,
