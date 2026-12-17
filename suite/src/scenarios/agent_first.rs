@@ -924,6 +924,13 @@ async fn place_notes<'c>(
     .iter()
     .map(|e| e.parse().map_err(|e| anyhow::anyhow!("{e}")))
     .collect::<anyhow::Result<_>>()?;
+    // The keeper, on this machine, reads the registry that the charter names
+    // under its address on the cluster's network at this machine's name.
+    trial.endpoints = vec![
+        crate::images::host_endpoint()?
+            .parse()
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+    ];
     let writer = cluster.keeper_writer(Scope::tenir()).await?;
     keeper.trials = Some(Arc::new(ClusterTrials {
         reader: reader.clone(),
