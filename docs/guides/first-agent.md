@@ -206,7 +206,7 @@ A scenario ends with a request: a suspend at the end proves nothing, and the rec
 
 **When it runs.** Once the agent's callers are let in, and again each time Tenir places the agent, with a new image or the same one; a new version, before new sessions get it, while it is beside the version that serves ([a new version of the agent](#a-new-version-of-the-agent)). Editing a scenario of a placed agent that has been proven starts no new proof: the last verdict stands until the next placement. An agent that has no proof of its placement yet is proven once it has a scenario, so adding the first scenario to a placed agent that has none starts its proof, with no new placement. Nothing runs a proof on a cadence of the owner's.
 
-**How it runs.** One Job in `tenir-runs-growth`, as the team's scenario account `tenir-scenario`, runs every scenario as many times as it says. Each run is a fresh session of the version that serves, reached through the door's candidate route, so a run never meets a caller's session. A run opens its session with the agent's ready path, sends its steps in order to that one session, and ends it. After the scenarios, the Job times one resume (below).
+**How it runs.** One Job in `tenir-runs-growth`, as the team's scenario account `tenir-scenario`, runs every scenario as many times as it says. Each run is a fresh session of the version under proof, the one that serves or a new version beside it before new sessions get it, reached through the door's candidate route, so a run never meets a caller's session. A run opens its session with the agent's ready path, sends its steps in order to that one session, and ends it. After the scenarios, the Job times one resume (below).
 
 **What passes, what fails, what decides nothing.**
 
