@@ -377,10 +377,13 @@ fn trial_faults(
     }
     // The declaration a trial runs is an open pull request, which the gate
     // does not read: the record holds no file of the agent while it is
-    // tried, since a file that is only declared does not merge. A file of
-    // the same name that the record holds is one the trial must not run
-    // over: a task's, or an accepted agent's. Only where the record holds
-    // the declared agent's own file is the trial's image held to it.
+    // tried. The gate refuses every change that leaves a workload's file
+    // only declared ("not ready to accept"), its scenarios' included, so a
+    // record holds such a file only where a change went in past the gate.
+    // A file of the same name that the record holds is one the trial must
+    // not run over: a task's, or an accepted agent's. The check of the
+    // image against a declared agent's file is for a record that went
+    // past the gate that way, and is kept for it.
     let declared = match head.workload(w.team.as_str(), w.name.as_str()) {
         None => None,
         Some(dir) if !dir.workload.is_agent() => {
