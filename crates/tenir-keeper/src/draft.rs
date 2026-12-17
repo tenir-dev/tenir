@@ -10,10 +10,9 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use tenir_charter::{Outcome, Request, Revision, verdict};
 use tenir_oci::Inspection;
-use tenir_packs::Index;
 use tenir_packs::sizing::{HEADROOM, MEMORY_STEP};
+use tenir_record::Name;
 use tenir_record::agent::template::{KEPT_DIRS_MAX, READY_PATH_CHARS_MAX};
 use tenir_record::agent::{KeptDir, UrlPath};
 use tenir_record::charter::{Allocation, Charter, DRAFT};
@@ -21,7 +20,11 @@ use tenir_record::parse::from_yaml;
 use tenir_record::scenario::Scenario;
 use tenir_record::values::{Duration, Host, ImageRef, Quantity, WorkloadRef};
 use tenir_record::workload::{PassRule, Workload, WorkloadAllocation};
-use tenir_record::{Name, Snapshot};
+
+use tenir_api::card::at_once_words;
+pub use tenir_api::card::{
+    builtin_card_check, card_check, card_holds_on, dry_run, needs_ops_lines, sessions_that_fit,
+};
 
 use crate::run::{Outcome as RunOutcome, RunResult};
 
@@ -661,35 +664,6 @@ pub fn with_trial(agent: &mut AgentDraft, declared: &Workload, trialled: Trialle
     agent.trial = Some(trialled);
 }
 
-/// How many sessions of `cpu` and `memory` fit in the team's allocation
-/// next to its other accepted workloads, at their own `atOnce`: at most
-/// `max`, and 0 when none fits. With no allocation for the team, `None`.
-/// Where none fits the draft proposes 1, and the gate sends the room for it
-/// to ops.
-pub fn sessions_that_fit(
-    cpu: &Quantity,
-    memory: &Quantity,
-    share: Option<&Allocation>,
-    others: &[&Workload],
-    max: u32,
-) -> Option<u32> {
-    let share = share?;
-    let held = |f: fn(&WorkloadAllocation) -> u128| {
-        others
-            .iter()
-            .filter_map(|o| o.allocation.as_ref())
-            .map(|o| f(o) * u128::from(o.at_once))
-            .sum::<u128>()
-    };
-    let free_cpu = share.cpu.millis().saturating_sub(held(|o| o.cpu.millis()));
-    let free_memory = share
-        .memory
-        .millis()
-        .saturating_sub(held(|o| o.memory.millis()));
-    let fit = (free_cpu / cpu.millis().max(1)).min(free_memory / memory.millis().max(1));
-    Some(u32::try_from(fit).unwrap_or(u32::MAX).min(max.max(1)))
-}
-
 fn listed_or(items: &[String], none: &str) -> String {
     if items.is_empty() {
         none.to_owned()
@@ -826,18 +800,7 @@ pub fn complete_agent(
         proposed.push(format!(
             "{cpu} CPU and {memory} for each running session, the charter's draft allocation"
         ));
-        let team = &workload.team;
-        proposed.push(match fit {
-            None => format!(
-                "1 running at once: {team} has no allocation in the charter, so the gate asks ops for one"
-            ),
-            Some(0) => format!(
-                "1 running at once: none fits in {team}'s allocation next to its other workloads, so 1 is proposed and the gate asks ops for the room"
-            ),
-            Some(n) => format!(
-                "{n} running at once, what {team}'s allocation holds next to its other workloads, at most its {max} sessions"
-            ),
-        });
+        proposed.push(at_once_words(&workload.team, fit, max));
         workload.allocation = Some(WorkloadAllocation {
             cpu,
             memory,
@@ -1078,14 +1041,7 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
             "Still to prove:  that the image serves: no trial run yet, it has not run · {scenarios} · the resume time{resume}: not measured"
         );
     }
-    if card.needs_ops.is_empty() {
-        let _ = writeln!(out, "Needs ops:       nothing");
-    } else {
-        for (i, need) in card.needs_ops.iter().enumerate() {
-            let label = if i == 0 { "Needs ops:" } else { "" };
-            let _ = writeln!(out, "{label:<17}{need}");
-        }
-    }
+    out.push_str(&needs_ops_lines(card.needs_ops));
     let _ = writeln!(
         out,
         "Runs on:         Agent Substrate actors · gVisor · Tenir's door"
@@ -1110,47 +1066,6 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
     }
     tail(&mut out, card);
     out
-}
-
-/// What a dry run of the gate says about the pull request with the draft,
-/// as the author accepts it, every push theirs: what would need ops, and
-/// what would be refused.
-pub fn dry_run(base: &Snapshot, head: &Snapshot, author: &str, packs: &Index) -> Vec<String> {
-    let pushers = [author.to_owned()];
-    let report = verdict(
-        Revision {
-            snapshot: base,
-            errors: &[],
-        },
-        Revision {
-            snapshot: head,
-            errors: &[],
-        },
-        Request {
-            actor: author,
-            pushers: Some(&pushers),
-            approvals: &[],
-            rendered: true,
-            now: crate::now(),
-        },
-        packs,
-    );
-    report
-        .verdicts
-        .iter()
-        .filter_map(|v| match &v.outcome {
-            Outcome::Needs { from } => {
-                let ops: Vec<&str> = from
-                    .iter()
-                    .filter(|r| r.crew == "ops")
-                    .map(|r| r.why.as_str())
-                    .collect();
-                (!ops.is_empty()).then(|| format!("{}: {}", v.change, ops.join("; ")))
-            }
-            Outcome::Refused { why } => Some(format!("{}: refused, {why}", v.change)),
-            Outcome::Allowed { .. } => None,
-        })
-        .collect()
 }
 
 /// Everything the card shows.
@@ -1190,38 +1105,14 @@ pub fn words(draft: &tenir_engine::jobs::Draft) -> String {
     out
 }
 
-/// The rows of the card that [`card`] wrote into a comment: the first text
-/// block's lines, each a label and its value, for the console to show the
-/// proposal as the pull request does. A line without a label goes on the
-/// row above, as the needs for ops do.
+/// The rows of the card that [`card`] wrote into a comment, for the console
+/// to show the proposal as the pull request does
+/// ([`tenir_api::card::rows`]).
 pub fn card_lines(comment: &str) -> Vec<crate::state::CardLine> {
-    let mut lines = Vec::new();
-    let Some(start) = comment.find("```text\n") else {
-        return lines;
-    };
-    let block = &comment[start + "```text\n".len()..];
-    let block = &block[..block.find("```").unwrap_or(block.len())];
-    for line in block.lines().skip(1) {
-        let line = line.trim_end();
-        if line.is_empty() {
-            continue;
-        }
-        match line.split_once(": ") {
-            Some((label, value)) if !label.starts_with(' ') && !label.is_empty() => {
-                lines.push(crate::state::CardLine {
-                    label: label.to_owned(),
-                    value: value.trim().to_owned(),
-                });
-            }
-            _ => {
-                if let Some(last) = lines.last_mut() {
-                    last.value.push_str("; ");
-                    last.value.push_str(line.trim());
-                }
-            }
-        }
-    }
-    lines
+    tenir_api::card::rows(comment)
+        .into_iter()
+        .map(|(label, value)| crate::state::CardLine { label, value })
+        .collect()
 }
 
 /// The workload's card, as a pull request comment.
@@ -1300,14 +1191,7 @@ pub fn card(card: &Card<'_>) -> String {
         None => prove.push("a run in the sandbox".to_owned()),
     }
     let _ = writeln!(out, "Still to prove:  {}", prove.join(" · "));
-    if card.needs_ops.is_empty() {
-        let _ = writeln!(out, "Needs ops:       nothing");
-    } else {
-        for (i, need) in card.needs_ops.iter().enumerate() {
-            let label = if i == 0 { "Needs ops:" } else { "" };
-            let _ = writeln!(out, "{label:<17}{need}");
-        }
-    }
+    out.push_str(&needs_ops_lines(card.needs_ops));
     let _ = writeln!(out, "Runs on:         AX task · Agent Substrate · gVisor");
     match card.found.result.as_ref() {
         Some(r) => {
