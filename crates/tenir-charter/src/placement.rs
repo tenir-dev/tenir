@@ -1256,4 +1256,140 @@ mod tests {
             .push(second);
         assert!(!placed_new_team(&head, &two, "growth/triage-two"));
     }
+
+    /// A placement is of an agent's accepted file: a file that is a task's
+    /// is no agent's, and one that is only declared is not accepted, for
+    /// any entry that is not a trial's.
+    #[test]
+    fn a_placement_is_of_an_accepted_file_that_is_an_agent_s() {
+        let w = WorkloadRef::parse("growth/release-helper").unwrap();
+        // The file is a task's.
+        let base = record(&[], &same);
+        let mut head = record(&["growth/release-helper"], &marked);
+        head.workloads.get_mut(&w).unwrap().workload.workload_type =
+            tenir_record::charter::WorkloadType::Task;
+        assert_eq!(
+            faults(&base, &head),
+            ["places growth/release-helper as an agent, and its file is not one"]
+        );
+        // The file is only declared.
+        let base = declared_with(Vec::new());
+        let entry = record(&["growth/release-helper"], &marked).platforms[&lab()].agents[0].clone();
+        let errors = faults(&base, &declared_with(vec![entry]));
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(
+            errors[0].starts_with("places growth/release-helper, which is not accepted: it lacks"),
+            "{errors:#?}"
+        );
+    }
+
+    /// A trial runs only where the charter lets it: its image is pinned by
+    /// its digest, the cluster has a charter that lets agents run and has a
+    /// draft allocation, the size a trial runs at.
+    #[test]
+    fn a_trial_needs_a_digest_and_a_charter_that_lets_agents_run_at_a_draft_allocation() {
+        use tenir_record::charter::WorkloadType;
+        let base = declared_with(Vec::new());
+        let head = declared_with(vec![trial_entry()]);
+        assert!(faults(&base, &head).is_empty());
+        let draft = tenir_record::Name::new("draft").unwrap();
+        type Edit<'a> = &'a dyn Fn(&mut Snapshot, &mut PlacedAgent);
+        let wrongs: [(Edit, &str); 4] = [
+            (
+                &|_, e| {
+                    e.image = ImageRef::parse("ghcr.io/acme/agents/release-helper:1.0.0").unwrap()
+                },
+                "places a trial of growth/release-helper with an image that is not pinned by its digest",
+            ),
+            (
+                &|s, _| {
+                    s.charters.remove(&lab());
+                },
+                "places a trial of growth/release-helper on a cluster that has no charter",
+            ),
+            (
+                &|s, _| {
+                    s.charters
+                        .get_mut(&lab())
+                        .unwrap()
+                        .may_run
+                        .retain(|m| m.kind != WorkloadType::Agent)
+                },
+                "the charter does not allow agents (mayRun has no type agent)",
+            ),
+            (
+                &|s, _| {
+                    s.charters
+                        .get_mut(&lab())
+                        .unwrap()
+                        .allocations
+                        .remove(&draft);
+                },
+                "the charter has no draft allocation, the size a trial runs at",
+            ),
+        ];
+        for (edit, said) in wrongs {
+            let mut head = declared_with(Vec::new());
+            let mut entry = trial_entry();
+            edit(&mut head, &mut entry);
+            head.platforms.get_mut(&lab()).unwrap().agents.push(entry);
+            let errors = faults(&base, &head);
+            assert_eq!(errors.len(), 1, "{said}: {errors:#?}");
+            assert!(errors[0].contains(said), "{errors:#?}");
+        }
+    }
+
+    /// Of the rules of an agent's versions, those a next version in the
+    /// form of the version that serves, a version that serves under another
+    /// name, and a next version placed with another change each stand
+    /// alone.
+    #[test]
+    fn a_version_that_serves_keeps_its_name_and_takes_a_next_version_by_itself() {
+        let w = WorkloadRef::parse("growth/release-helper").unwrap();
+        let base = record(&["growth/release-helper"], &same);
+        let was = base.platforms[&lab()].agents[0].clone();
+        let with = |entry: PlacedAgent| {
+            let mut head = base.clone();
+            head.platforms.get_mut(&lab()).unwrap().agents = vec![entry];
+            head
+        };
+        // A next version in the form of the one that serves, named otherwise.
+        let mut same_form = was.clone();
+        same_form.version = Some(tenir_record::Name::new("again").unwrap());
+        same_form.placed_at = None;
+        let mut beside = was.clone();
+        beside.next = Some(Box::new(same_form));
+        assert_eq!(
+            faults(&base, &with(beside)),
+            ["places beside growth/release-helper a next version that is the version it serves"]
+        );
+        // The version that serves, in its form, under another name.
+        let mut renamed = was.clone();
+        renamed.version = Some(tenir_record::Name::new("renamed").unwrap());
+        assert_eq!(
+            faults(&base, &with(renamed)),
+            [format!(
+                "places growth/release-helper again under another version name than {}: a version keeps its name while it lives",
+                was.version_name().unwrap()
+            )]
+        );
+        // A next version, and a caller let in, in one change.
+        let mut head = base.clone();
+        let file = &mut head.workloads.get_mut(&w).unwrap().workload;
+        file.serve
+            .as_mut()
+            .unwrap()
+            .callers
+            .push(tenir_record::agent::Caller::parse("pod:helpdesk/bot").unwrap());
+        let mut entry = PlacedAgent::of(&w, file, was.placed_at).unwrap();
+        let mut next = entry.clone();
+        next.image = ImageRef::parse(&HELPER.replace("4be1", "5be1")).unwrap();
+        next.placed_at = None;
+        entry.next = Some(Box::new(next));
+        head.platforms.get_mut(&lab()).unwrap().agents = vec![entry];
+        assert_eq!(
+            faults(&base, &head),
+            ["places growth/release-helper again and changes its next version in the same change"]
+        );
+    }
 }

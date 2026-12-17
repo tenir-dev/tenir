@@ -1,0 +1,7 @@
+# Release-helper serves its callers, and its entry takes the mark trying: refused, since an agent is tried on its first placement and not once it serves.
+base: agents-placed
+author: tenir[bot]
+passes: false
+expect:
+  - { change: "workload growth/release-helper replaced on lab: trying", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/release-helper.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

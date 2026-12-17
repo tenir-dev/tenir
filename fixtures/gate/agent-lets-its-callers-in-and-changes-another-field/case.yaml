@@ -1,0 +1,8 @@
+# Tenir lets release-helper's callers in and moves its placedAt in the same change: refused, since the change that lets callers in takes the mark trying off and nothing else.
+base: agents-tried
+author: tenir[bot]
+passes: false
+errors: ["changes its placedAt too"]
+expect:
+  - { change: "workload growth/release-helper replaced on lab: placedAt, trying", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/release-helper.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

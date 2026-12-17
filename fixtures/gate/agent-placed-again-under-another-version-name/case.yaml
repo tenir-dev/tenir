@@ -1,0 +1,7 @@
+# Release-helper's entry is placed again in its own form under another version name: refused, since a version keeps its name while it lives.
+base: agents-placed
+author: tenir[bot]
+passes: false
+expect:
+  - { change: "workload growth/release-helper replaced on lab: version", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/release-helper.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

@@ -1,0 +1,7 @@
+# Tenir places beside release-helper a next version in the form of the version that serves, under another name: refused, since a next version is a new version.
+base: agents-placed
+author: tenir[bot]
+passes: false
+expect:
+  - { change: "workload growth/release-helper replaced on lab: next", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/release-helper.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
