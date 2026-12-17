@@ -1202,6 +1202,23 @@ mod tests {
         assert!(has(&e, "serve.resumeWithin", "longer than zero"), "{e:?}");
         let e = agent_errors("serve: { sessions: { max: 0 } }\n");
         assert!(has(&e, "serve.sessions.max", "at least 1"), "{e:?}");
+        // Every time of an agent's is longer than zero.
+        let e = agent_errors("serve: { answerWithin: 0s }\n");
+        assert!(has(&e, "serve.answerWithin", "longer than zero"), "{e:?}");
+        let e = agent_errors("serve: { suspendAfter: 0s }\n");
+        assert!(has(&e, "serve.suspendAfter", "longer than zero"), "{e:?}");
+        let e = agent_errors("serve: { sessions: { expireAfter: 0s } }\n");
+        assert!(
+            has(&e, "serve.sessions.expireAfter", "longer than zero"),
+            "{e:?}"
+        );
+        let e = agent_errors("keep: { files: [/data], saveEvery: 0s }\n");
+        assert!(has(&e, "keep.saveEvery", "longer than zero"), "{e:?}");
+        let e = agent_errors("keep: { files: [/data, /data] }\n");
+        assert!(has(&e, "keep.files[1]", "more than once"), "{e:?}");
+        let e =
+            agent_errors("serve: { per: tenant, tenantsFrom: [support/triage, support/triage] }\n");
+        assert!(has(&e, "serve.tenantsFrom[1]", "more than once"), "{e:?}");
         let e = agent_errors("serve: { callers: [support/triage, support/triage] }\n");
         assert!(has(&e, "serve.callers[1]", "more than once"), "{e:?}");
         let e = agent_errors("serve: { callers: [\"pod:tenir-runs-growth/tenir-trial\"] }\n");

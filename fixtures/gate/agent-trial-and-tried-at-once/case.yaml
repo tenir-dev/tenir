@@ -1,0 +1,12 @@
+# An entry that is a trial and an agent tried before it serves at once: the record refuses it, a trial's entry is a draft version.
+base: agents-placed-with-drafts
+author: tenir[bot]
+passes: false
+errors: ["never an accepted agent being tried"]
+expect:
+  - { change: "platform lab removed", outcome: needs, class: platform-remove, from: [ops], why: "authority.platform-remove is ask" }
+  - { change: "component lab/agent-substrate removed", outcome: needs, class: platform-remove, from: [ops], why: "authority.platform-remove is ask" }
+  - { change: "component lab/door removed", outcome: needs, class: platform-remove, from: [ops], why: "authority.platform-remove is ask" }
+  - { change: "component lab/tenir removed", outcome: needs, class: platform-remove, from: [ops], why: "authority.platform-remove is ask" }
+  - { change: "component lab/tenir-workers removed", outcome: needs, class: platform-remove, from: [ops], why: "authority.platform-remove is ask" }
+  - { change: "workload growth/release-helper taken off lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }

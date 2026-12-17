@@ -1,0 +1,8 @@
+# Tenir tries growth's digest-bot, declared in a pull request of its own, so the record holds no file of it: the trial passes on its form, an image staged under the charter's registry, no caller, one session at the draft allocation, no model, a host growth may reach.
+base: agents-placed
+author: tenir[bot]
+passes: true
+expect:
+  - { change: "workload growth/digest-bot placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/digest-bot.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/door/config.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

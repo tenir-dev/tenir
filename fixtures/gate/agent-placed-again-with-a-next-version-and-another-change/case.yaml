@@ -1,0 +1,9 @@
+# Release-helper's entry lets in another caller and takes a next version in the same change: refused, since a next version is placed by itself.
+base: agents-placed
+author: tenir[bot]
+passes: false
+errors: ["changes its next version in the same change"]
+expect:
+  - { change: "workload growth/release-helper changed: serve", outcome: needs, class: workload-new-version, from: [team growth], why: "a new version of a workload is its owner's to accept" }
+  - { change: "workload growth/release-helper replaced on lab: next, serve", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/release-helper.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

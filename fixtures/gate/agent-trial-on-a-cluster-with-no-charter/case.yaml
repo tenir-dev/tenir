@@ -1,0 +1,10 @@
+# A trial is placed, and the head holds no charter for the cluster: the placement rules refuse it, a trial runs only where a charter says how.
+base: agents-placed-with-drafts
+author: tenir[bot]
+remove:
+  - charter/lab.yaml
+passes: false
+errors: ["on a cluster that has no charter"]
+expect:
+  - { change: "charter lab removed", outcome: refused, why: "Tenir never changes a charter: pins and holds are made in a person's name" }
+  - { change: "workload growth/digest-bot placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }

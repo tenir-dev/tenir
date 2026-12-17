@@ -1,0 +1,12 @@
+# Release-helper's next version takes the name of the version that serves: the record refuses it, a version is named once.
+base: agents-placed
+author: tenir[bot]
+passes: false
+errors: ["is named more than once"]
+expect:
+  - { change: "platform lab removed", outcome: needs, class: platform-remove, from: [ops], why: "authority.platform-remove is ask" }
+  - { change: "component lab/agent-substrate removed", outcome: needs, class: platform-remove, from: [ops], why: "authority.platform-remove is ask" }
+  - { change: "component lab/door removed", outcome: needs, class: platform-remove, from: [ops], why: "authority.platform-remove is ask" }
+  - { change: "component lab/tenir removed", outcome: needs, class: platform-remove, from: [ops], why: "authority.platform-remove is ask" }
+  - { change: "component lab/tenir-workers removed", outcome: needs, class: platform-remove, from: [ops], why: "authority.platform-remove is ask" }
+  - { change: "workload growth/release-helper taken off lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }

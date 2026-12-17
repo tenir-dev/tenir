@@ -1,0 +1,9 @@
+# Tenir places a trial of growth's digest-bot, which the record does not hold, with an image one level deeper than the charter's registry path: refused, since Tenir stages an image directly under that path, at the last part of its declared name.
+base: agents-placed
+author: tenir[bot]
+passes: false
+errors: ["which is not directly under ghcr.io/acme/agents"]
+expect:
+  - { change: "workload growth/digest-bot placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/digest-bot.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/door/config.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

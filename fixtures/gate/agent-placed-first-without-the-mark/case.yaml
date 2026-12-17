@@ -1,0 +1,9 @@
+# Tenir places growth/notes, an accepted agent, for the first time without the mark trying: refused, since an agent's first placement is tried before it serves.
+base: agents-placed
+author: tenir[bot]
+passes: false
+errors: ["without the mark trying"]
+expect:
+  - { change: "workload growth/notes placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/notes.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/door/config.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
