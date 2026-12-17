@@ -2,6 +2,7 @@
 base: agents-placed-with-drafts
 author: tenir[bot]
 passes: false
+errors: ["for a team with no agent placed"]
 expect:
   - { change: "workload claims/triage-bot placed on lab, with its new team", outcome: needs, class: team, from: [ops], why: "authority.team is ask" }
   - { change: "generated platform/lab/apps/claims/triage-bot.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

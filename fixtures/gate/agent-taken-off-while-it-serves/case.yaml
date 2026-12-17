@@ -11,6 +11,7 @@ remove:
   - platform/lab/system/tenir-runs-growth/session-driver-workers.yaml
   - platform/lab/system/tenir-runs-growth/session-driver.yaml
 passes: false
+errors: ["off, which serves its callers"]
 expect:
   - { change: "workload growth/release-helper taken off lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
   - { change: "generated platform/lab/apps/growth/release-helper.yaml removed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

@@ -2,6 +2,7 @@
 base: agents-placed-with-drafts
 author: tenir[bot]
 passes: false
+errors: ["with callers"]
 expect:
   - { change: "workload growth/digest-bot placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
   - { change: "generated platform/lab/apps/growth/digest-bot.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

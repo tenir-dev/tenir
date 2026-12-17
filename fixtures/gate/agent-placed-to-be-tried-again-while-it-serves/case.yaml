@@ -2,6 +2,7 @@
 base: agents-placed
 author: tenir[bot]
 passes: false
+errors: ["to be tried again"]
 expect:
   - { change: "workload growth/release-helper replaced on lab: trying", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
   - { change: "generated platform/lab/apps/growth/release-helper.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

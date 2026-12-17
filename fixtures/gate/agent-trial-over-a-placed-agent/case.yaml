@@ -5,6 +5,7 @@ remove:
   - platform/lab/system/tenir-credentials/policy.yaml
   - platform/lab/system/tenir-credentials/restart.yaml
 passes: false
+errors: ["over the placed agent", "which is accepted"]
 expect:
   - { change: "workload growth/release-helper replaced on lab: allocation, reach, serve, trial", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
   - { change: "generated platform/lab/apps/growth/release-helper.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

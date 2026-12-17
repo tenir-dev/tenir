@@ -2,6 +2,7 @@
 base: agents
 author: tenir[bot]
 passes: false
+errors: ["its file is not one"]
 expect:
   - { change: "workload growth/release-notes placed on lab, with its new team", outcome: needs, class: team, from: [ops], why: "authority.team is ask" }
   - { change: "generated platform/lab/REBUILD.md changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
