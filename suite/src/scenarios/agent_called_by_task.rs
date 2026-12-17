@@ -92,6 +92,23 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         );
     }
     trace.kubectl(cluster, "cluster/nodes.txt", &["describe", "nodes"]);
+    // The workers' own lines, where a task's output is read from.
+    trace.kubectl(
+        cluster,
+        "logs/tenir-workers.txt",
+        &[
+            "-n",
+            "tenir-workers",
+            "logs",
+            "-l",
+            "ate.dev/worker-pool=tenir-workers",
+            "--prefix",
+            "--tail",
+            "5000",
+            "--max-log-requests",
+            "10",
+        ],
+    );
     let clean = trace.check_secrets();
     outcome?;
     clean
@@ -378,14 +395,16 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // 5. A run on demand calls notes.
     let before = notes_sessions(cluster, trace, "before the run").await?;
     let first = run_once(cluster, trace, "caller-calls-1").await?;
-    // The task prints the status on a line of its own, then notes' answer:
-    // /whoami's `id` and `starts`.
+    // The task prints the status on a line of its own, then notes' answer
+    // after "body: ": /whoami's `id` and `starts`. A line that is JSON alone
+    // would read as a record of the worker's, not as the task's output.
     ensure!(
         first.outcome == Some(tenir_keeper::run::Outcome::Exited)
             && first.exit_code == Some(0)
-            && first.lines.contains("status 200")
-            && first.lines.contains("\"id\":\"")
-            && first.lines.contains("\"starts\":"),
+            && first.lines.lines().any(|l| l == "status 200")
+            && first.lines.lines().any(|l| l.starts_with("body: {")
+                && l.contains("\"id\":\"")
+                && l.contains("\"starts\":")),
         "the task's run {}: {:?} with exit code {:?}, its lines: {}",
         first.job,
         first.outcome,
