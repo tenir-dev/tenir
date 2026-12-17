@@ -857,6 +857,7 @@ fn notes(check_app: Option<u64>) -> tenir_githost::github::Acceptance<'static> {
         authors: &ALICE,
         check: "tenir/verify",
         check_app,
+        card_holds: None,
     }
 }
 

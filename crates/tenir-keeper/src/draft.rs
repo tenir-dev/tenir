@@ -690,6 +690,22 @@ pub fn sessions_that_fit(
     Some(u32::try_from(fit).unwrap_or(u32::MAX).min(max.max(1)))
 }
 
+/// What an agent's draft proposes of its sessions at once, from
+/// [`sessions_that_fit`].
+fn at_once_words(team: &Name, fit: Option<u32>, max: u32) -> String {
+    match fit {
+        None => format!(
+            "1 running at once: {team} has no allocation in the charter, so the gate asks ops for one"
+        ),
+        Some(0) => format!(
+            "1 running at once: none fits in {team}'s allocation next to its other workloads, so 1 is proposed and the gate asks ops for the room"
+        ),
+        Some(n) => format!(
+            "{n} running at once, what {team}'s allocation holds next to its other workloads, at most its {max} sessions"
+        ),
+    }
+}
+
 fn listed_or(items: &[String], none: &str) -> String {
     if items.is_empty() {
         none.to_owned()
@@ -826,18 +842,7 @@ pub fn complete_agent(
         proposed.push(format!(
             "{cpu} CPU and {memory} for each running session, the charter's draft allocation"
         ));
-        let team = &workload.team;
-        proposed.push(match fit {
-            None => format!(
-                "1 running at once: {team} has no allocation in the charter, so the gate asks ops for one"
-            ),
-            Some(0) => format!(
-                "1 running at once: none fits in {team}'s allocation next to its other workloads, so 1 is proposed and the gate asks ops for the room"
-            ),
-            Some(n) => format!(
-                "{n} running at once, what {team}'s allocation holds next to its other workloads, at most its {max} sessions"
-            ),
-        });
+        proposed.push(at_once_words(&workload.team, fit, max));
         workload.allocation = Some(WorkloadAllocation {
             cpu,
             memory,
@@ -1078,14 +1083,7 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
             "Still to prove:  that the image serves: no trial run yet, it has not run · {scenarios} · the resume time{resume}: not measured"
         );
     }
-    if card.needs_ops.is_empty() {
-        let _ = writeln!(out, "Needs ops:       nothing");
-    } else {
-        for (i, need) in card.needs_ops.iter().enumerate() {
-            let label = if i == 0 { "Needs ops:" } else { "" };
-            let _ = writeln!(out, "{label:<17}{need}");
-        }
-    }
+    out.push_str(&needs_ops_lines(card.needs_ops));
     let _ = writeln!(
         out,
         "Runs on:         Agent Substrate actors · gVisor · Tenir's door"
@@ -1151,6 +1149,104 @@ pub fn dry_run(base: &Snapshot, head: &Snapshot, author: &str, packs: &Index) ->
             Outcome::Allowed { .. } => None,
         })
         .collect()
+}
+
+/// The card's lines of what needs ops, from [`dry_run`].
+pub fn needs_ops_lines(needs: &[String]) -> String {
+    if needs.is_empty() {
+        return "Needs ops:       nothing\n".to_owned();
+    }
+    let mut out = String::new();
+    for (i, need) in needs.iter().enumerate() {
+        let label = if i == 0 { "Needs ops:" } else { "" };
+        let _ = writeln!(out, "{label:<17}{need}");
+    }
+    out
+}
+
+/// What a card made on an older main says that rests on the team's other
+/// workloads, said again over `main` as it is: what needs ops, from the
+/// gate's dry run of the declaration's own files with the card's draft over
+/// main, as the gate judges the pull request once main is in it; and, for
+/// an agent whose draft proposed how many sessions run at once, how many
+/// fit next to the team's other workloads. `Err` says what the card says
+/// and what it would say now, where one differs. The charter is not
+/// compared here: a change of it stops `tenir accept` by itself.
+pub fn card_holds_on(
+    card: &str,
+    main: &Snapshot,
+    head: &BTreeMap<String, Vec<u8>>,
+    folder: &str,
+    author: &str,
+    packs: &Index,
+) -> Result<(), String> {
+    let folder = format!("{}/", folder.trim_end_matches('/'));
+    let draft = tenir_githost::drafted::Draft::read(card).unwrap_or_default();
+    let mut files = main.files.clone();
+    files.retain(|path, _| !path.starts_with(&folder));
+    files.extend(
+        head.iter()
+            .filter(|(path, _)| path.starts_with(&folder))
+            .map(|(path, bytes)| (path.clone(), bytes.clone())),
+    );
+    files.extend(draft.files.clone());
+    let (with_draft, _) = Snapshot::from_files(files);
+    // Read as the console reads the card's rows, so that a need over two
+    // lines reads the same on both sides.
+    let needs = |card: &str| {
+        card_lines(card)
+            .into_iter()
+            .find(|l| l.label == "Needs ops")
+            .map(|l| l.value)
+    };
+    let said = needs(card).unwrap_or_else(|| "nothing said".to_owned());
+    let now = needs(&format!(
+        "```text\n-\n{}```",
+        needs_ops_lines(&dry_run(main, &with_draft, author, packs))
+    ))
+    .unwrap_or_default();
+    if said != now {
+        return Err(format!(
+            "the card says it needs of ops: {said}; over main as it is now: {now}"
+        ));
+    }
+    // An agent's draft proposes as many sessions at once as fit next to
+    // the team's other workloads, where its owner wrote no allocation.
+    let drafted = draft
+        .files
+        .get(&format!("{folder}workload.yaml"))
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|text| from_yaml::<Workload>(text).ok());
+    if let Some(w) = drafted.filter(|w| w.is_agent())
+        && let Some(a) = &w.allocation
+        && (card.contains(" running at once: ") || card.contains(" running at once, what "))
+        && let Ok(charter) = tenir_api::actions::charter(main)
+    {
+        let others: Vec<&Workload> = main
+            .workloads
+            .iter()
+            .filter(|(other, d)| {
+                other.team == w.team
+                    && format!("workloads/{}/{}/", other.team, other.name) != folder
+                    && d.workload.completeness(d.scenarios.len())
+                        != tenir_record::Completeness::Declared
+            })
+            .map(|(_, d)| &d.workload)
+            .collect();
+        let max = w.serve.clone().unwrap_or_default().sessions_max();
+        let share = charter.team_allocation(&w.team);
+        let now = at_once_words(
+            &w.team,
+            sessions_that_fit(&a.cpu, &a.memory, share, &others, max),
+            max,
+        );
+        if !card.contains(&now) {
+            return Err(format!(
+                "the card proposes another number of sessions at once than over main as it is now: {now}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Everything the card shows.
@@ -1300,14 +1396,7 @@ pub fn card(card: &Card<'_>) -> String {
         None => prove.push("a run in the sandbox".to_owned()),
     }
     let _ = writeln!(out, "Still to prove:  {}", prove.join(" · "));
-    if card.needs_ops.is_empty() {
-        let _ = writeln!(out, "Needs ops:       nothing");
-    } else {
-        for (i, need) in card.needs_ops.iter().enumerate() {
-            let label = if i == 0 { "Needs ops:" } else { "" };
-            let _ = writeln!(out, "{label:<17}{need}");
-        }
-    }
+    out.push_str(&needs_ops_lines(card.needs_ops));
     let _ = writeln!(out, "Runs on:         AX task · Agent Substrate · gVisor");
     match card.found.result.as_ref() {
         Some(r) => {

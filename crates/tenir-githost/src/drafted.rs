@@ -198,6 +198,57 @@ pub fn card_reads(path: &str, workload_file: &str) -> bool {
             && !path.starts_with(&format!("workloads/{team}/{name}/")))
 }
 
+/// Whether a path that moved on main since a card is the charter's. A move
+/// there stops `tenir accept` by itself: the charter sizes, allows and
+/// reaches every line of the card. A move of the team's other workloads
+/// alone stops it only where the card, said again over main as it is, says
+/// something else ([`CardOnMain`]).
+pub fn charter_moved(paths: &[String]) -> bool {
+    paths.iter().any(|p| p.starts_with("charter/"))
+}
+
+/// What `tenir accept` hands over when main moved since Tenir's card in the
+/// team's other workloads alone, to say again over main as it is what the
+/// card says that rests on them.
+pub struct CardOnMain<'a> {
+    /// The card's body.
+    pub card: &'a str,
+    /// The record on main as it is, by path.
+    pub main: &'a BTreeMap<String, Vec<u8>>,
+    /// The declaration's own files at the pull request's head, by path.
+    pub head: &'a BTreeMap<String, Vec<u8>>,
+    /// The workload's own folder, `workloads/<team>/<name>`.
+    pub folder: &'a str,
+    /// Who opened the pull request, as the card's dry run of the gate
+    /// reads it.
+    pub author: &'a str,
+    /// What moved on main since the card.
+    pub moved: &'a [String],
+}
+
+/// Says again over main as it is what a card says that rests on the team's
+/// other workloads: `Err` with what changed, in words, when it differs.
+pub type CardHolds<'a> = &'a (dyn Fn(&CardOnMain<'_>) -> Result<(), String> + Sync);
+
+/// What `tenir accept` says when main moved since Tenir's card in the
+/// team's other workloads, and what the card says still holds.
+pub fn card_holds_words(paths: &[String]) -> String {
+    format!(
+        "main moved since Tenir's card in the team's other workloads ({}), and what the card says still holds over main as it is",
+        paths.join(", ")
+    )
+}
+
+/// What `tenir accept` says when main moved since Tenir's card in the
+/// team's other workloads, and the card said again over main as it is says
+/// something else: it stops, and Tenir posts a new card.
+pub fn card_changed_words(number: u64, paths: &[String], what: &str) -> String {
+    format!(
+        "main moved since Tenir's card on pull request #{number}, in the team's other workloads ({}), and what the card says no longer holds: {what}. Tenir posts a new card on main as it is now; read it, then accept again",
+        paths.join(", ")
+    )
+}
+
 /// What `tenir accept` says when main moved since Tenir's card in what the
 /// card reads: it stops, and Tenir posts a new card.
 pub fn card_moved_words(number: u64, paths: &[String]) -> String {

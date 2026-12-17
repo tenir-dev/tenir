@@ -139,6 +139,7 @@ impl Hands for GitHubHands {
                     authors: team,
                     check: "tenir/verify",
                     check_app: None,
+                    card_holds: None,
                 },
             )
             .await
