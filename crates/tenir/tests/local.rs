@@ -601,12 +601,196 @@ async fn accept_ends_with_the_gate_s_report_when_the_gate_fails() {
     assert_eq!(open.state, tenir_githost::State::Open);
 }
 
-/// Main moved since Tenir's card, in the charter the card reads: `tenir
-/// accept` brings main into the declaration in alice's name and says so,
-/// in its output and on the pull request, then stops, since the card may no
-/// longer hold: Tenir posts a new card, and she accepts that one.
+/// alice's declaration of growth/summarizer on the local host, with room
+/// for four runs at once in growth's allocation, and Tenir's card on it as
+/// the keeper makes it: what needs ops from the gate's dry run over main,
+/// the main it was made on, and the drafted file. Every change passes the
+/// gate.
+async fn declared_and_carded(dir: &tempfile::TempDir) -> (LocalHost, tenir_githost::ChangeRef) {
+    let identity = Identity {
+        name: "tenir[bot]".into(),
+        email: "tenir@example.test".into(),
+    };
+    let mut record = lab_record();
+    let charter = "charter/lab.yaml".to_owned();
+    let text = String::from_utf8(record[&charter].clone().unwrap())
+        .unwrap()
+        .replace(
+            "growth: { cpu: \"4\", memory: 8Gi, atOnce: 3 }",
+            "growth: { cpu: \"4\", memory: 8Gi, atOnce: 4 }",
+        );
+    assert!(text.contains("atOnce: 4"), "{text}");
+    record.insert(charter, Some(text.into_bytes()));
+    let host = LocalHost::create(
+        dir.path(),
+        &record,
+        "tenir[bot]",
+        identity,
+        Box::new(|_| Gate::Passed),
+    )
+    .unwrap();
+    let root = dir.path().to_str().unwrap();
+    let out = tenir(&[
+        "declare",
+        "ghcr.io/acme/agents/summarizer:1",
+        "--team",
+        "growth",
+        "--local",
+        root,
+        "--as",
+        "alice",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let status = host
+        .find_change("declare/growth/summarizer")
+        .await
+        .unwrap()
+        .unwrap();
+    let main = host.head().await.unwrap();
+    let path = "workloads/growth/summarizer/workload.yaml";
+    let draft = tenir_githost::drafted::Draft {
+        on: status.head.clone(),
+        files: [(path.to_owned(), drafted_summarizer().into_bytes())].into(),
+    };
+    let (on_main, _) = tenir_record::Snapshot::from_git(host.repository(), &main.0).unwrap();
+    let mut files = on_main.files.clone();
+    files.extend(draft.files.clone());
+    let (with_draft, _) = tenir_record::Snapshot::from_files(files);
+    let packs = tenir_packs::Index::builtin().unwrap();
+    let needs = tenir_keeper::draft::dry_run(&on_main, &with_draft, "alice", &packs);
+    assert!(needs.is_empty(), "{needs:?}");
+    host.comment(
+        &status.change,
+        &format!(
+            "```text\nsummarizer · proposed\n{}```\n\n{}\n{}",
+            tenir_keeper::draft::needs_ops_lines(&needs),
+            tenir_githost::drafted::main_mark(&main),
+            draft.section().unwrap()
+        ),
+    )
+    .await
+    .unwrap();
+    (host, status.change)
+}
+
+/// ops' acceptance on main of growth/helper, a task of growth's beside the
+/// summarizer, with `allocation` as its allocation.
+async fn neighbour_accepted(host: &LocalHost, allocation: &str) {
+    let head = host.head().await.unwrap();
+    let (record, _) = tenir_record::Snapshot::from_git(host.repository(), &head.0).unwrap();
+    let files: Files = record
+        .files
+        .iter()
+        .filter_map(|(path, bytes)| {
+            let rest = path.strip_prefix("workloads/growth/release-notes/")?;
+            let bytes = if rest == "workload.yaml" {
+                String::from_utf8(bytes.clone())
+                    .unwrap()
+                    .replace(
+                        "allocation: { cpu: \"1\", memory: 2Gi, atOnce: 1 }",
+                        allocation,
+                    )
+                    .into_bytes()
+            } else {
+                bytes.clone()
+            };
+            Some((format!("workloads/growth/helper/{rest}"), Some(bytes)))
+        })
+        .collect();
+    assert!(files.len() > 1, "{files:?}");
+    let helper = host
+        .open_change(tenir_githost::NewChange {
+            branch: "declare/growth/helper".into(),
+            title: "Declare growth/helper".into(),
+            body: String::new(),
+            files,
+        })
+        .await
+        .unwrap();
+    host.approve(&helper, "avery").unwrap();
+    host.merge(&helper).await.unwrap();
+}
+
+/// A neighbour of the same team was accepted since Tenir's card, and the
+/// card, said again over main as it is, says the same: `tenir accept`
+/// brings main in, says that the card still holds, and accepts.
 #[tokio::test]
-async fn accept_brings_main_in_and_stops_when_main_moved_in_what_the_card_reads() {
+async fn accept_goes_on_when_a_neighbour_was_accepted_and_the_card_still_holds() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (host, change) = declared_and_carded(&dir).await;
+    neighbour_accepted(&host, "allocation: { cpu: \"1\", memory: 2Gi, atOnce: 1 }").await;
+    let root = dir.path().to_str().unwrap();
+    let out = tenir(&[
+        "accept",
+        "growth/summarizer",
+        "--local",
+        root,
+        "--as",
+        "alice",
+    ]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        said.contains(
+            "main moved since Tenir's card in the team's other workloads (workloads/growth/helper/"
+        ) && said.contains("what the card says still holds over main as it is"),
+        "{said}"
+    );
+    assert!(said.contains("growth/summarizer is accepted"), "{said}");
+    assert_eq!(
+        host.change(&change).await.unwrap().state,
+        tenir_githost::State::Merged
+    );
+}
+
+/// A neighbour accepted since Tenir's card takes so much of growth's
+/// allocation that the summarizer no longer fits beside it without ops:
+/// the card's "Needs ops: nothing" no longer holds, so `tenir accept`
+/// stops, says what changed, and commits and merges nothing.
+#[tokio::test]
+async fn accept_stops_when_a_neighbour_s_acceptance_changes_what_the_card_says() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (host, change) = declared_and_carded(&dir).await;
+    neighbour_accepted(&host, "allocation: { cpu: \"3\", memory: 4Gi, atOnce: 1 }").await;
+    let root = dir.path().to_str().unwrap();
+    let out = tenir(&[
+        "accept",
+        "growth/summarizer",
+        "--local",
+        root,
+        "--as",
+        "alice",
+    ]);
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("in the team's other workloads (workloads/growth/helper/")
+            && error.contains("what the card says no longer holds")
+            && error.contains("the card says it needs of ops: nothing")
+            && error.contains("beyond growth's allocation")
+            && error.contains("Tenir posts a new card"),
+        "{error}"
+    );
+    assert_eq!(
+        host.change(&change).await.unwrap().state,
+        tenir_githost::State::Open
+    );
+}
+
+/// Main moved since Tenir's card, in the charter: `tenir accept` brings
+/// main into the declaration in alice's name and says so, in its output and
+/// on the pull request, then stops, since every line of the card rests on
+/// the charter: Tenir posts a new card, and she accepts that one.
+#[tokio::test]
+async fn accept_brings_main_in_and_stops_when_the_charter_moved_since_the_card() {
     let dir = tempfile::TempDir::new().unwrap();
     let identity = Identity {
         name: "tenir[bot]".into(),
