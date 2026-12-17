@@ -4485,18 +4485,15 @@ async fn a_trial_that_would_need_a_person_s_approval_is_not_run_and_the_card_say
     let no_registry = with_charter(&all_placed(), |c| {
         c.replace("  registry: ghcr.io/acme/agents\n", "")
     });
-    // A task of the declared agent's name on main: the gate refuses a trial
-    // over its file, and the keeper places none.
+    // A task's file of the declared agent's name on main, which plans
+    // nothing: the gate refuses a trial over it, and the keeper places none.
     let task_of_the_name = with(
         &all_placed(),
         &Files::from([(
             "workloads/growth/untried/workload.yaml".to_owned(),
             Some(
-                format!(
-                    "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/untried@sha256:{}\nrun: {{ finishWithin: 5m }}\nallocation: {{ cpu: 500m, memory: 1Gi, atOnce: 1 }}\n",
-                    "3".repeat(64)
-                )
-                .into_bytes(),
+                b"kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/untried:1.0\n"
+                    .to_vec(),
             ),
         )]),
     );
