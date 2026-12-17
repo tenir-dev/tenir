@@ -360,7 +360,31 @@ call 14 (caller-a reads its notes after the change): GET /growth/notes/notes fro
 
 A caller that is dropped keeps its sessions until they expire. Lowering `atOnce` below the number of sessions that run refuses every new session, with `503`, until their count falls below it; the status says so. A caller outside the charter's `callers` for the team is a `reach` change, and ops approve it.
 
-<!-- TODO: a new version of an agent that already serves: a new image, a new ready path, new limits (tenir-dev/tenir#341). Write this section from main once that pull request is merged. -->
+### A new version of the agent
+
+A change to a placed agent's `image`, its CPU or memory, its `serve.ready`, its `keep.files` or its `reach.model` is a **new version**: it changes the actor template that sessions are made from, and a session stays on the template it started on. Resizing inside the allocation is a new version too. A change of `serve.per` or `serve.tenantsFrom` is not one: every version of an agent shares them, and a change of either waits whole.
+
+**What you do.** Build and push the new image, and edit `workloads/growth/notes/workload.yaml` in a pull request, as [a new version of a task](first-workload.md#5-a-new-version) does: name the new image by its digest, or change the limits. Merge it once `tenir/verify` has passed. Tenir drafts nothing for a file that is already complete. There is no `tenir` command for it. [Concepts](../concepts.md#a-new-version) says why Tenir works as it does here.
+
+**What Tenir does, in order.** Each step that changes the record is a pull request of Tenir's own, and `tenir status growth/notes` says which step the agent is at.
+
+1. **It places the new version beside the one that serves.** The pull request is titled `Place growth/notes's new version beside it on lab`, and is judged as a placement again of the charter's class for it. The agent's file then names both templates, and new sessions still get the version that serves. The status reads `it serves on its version <v>, and its new version <v'>, placed beside it, serves no caller yet`. The agent's file lists the team's trial account among its callers, which the session driver admits on the candidate route alone, so no caller reaches the new version.
+2. **It tries the new version** through the door's candidate route, as it tried the agent before it first served: one Job as `tenir-trial`, at the version's accepted size, reading the ready path. It waits first until the door serves the file and the team's session driver has read it.
+3. **It gives the new version to new sessions,** when the trial passes, in a pull request titled `Give new sessions of growth/notes its new version <v'> on lab`, which Tenir merges alone. The gate checks that only the next version moved and that it is the accepted file. The version that served moves to the entry's `earlier` versions, and the agent's file keeps its template.
+4. **It drops the old version,** once Agent Substrate holds no actor on its template, of any state, in a pull request titled `Drop growth/notes's version <v> on lab` that it merges alone. The session driver then deletes the template. While sessions are still on an earlier version, the status says `it keeps its earlier versions for the sessions on them`, with how many sessions are on each. If Tenir cannot read the actors, it keeps every version, and the status says why.
+5. **It proves the new version.** A version that serves new sessions is proven again, under a verdict of its own, as [the scenarios section](#prove-it-with-scenarios) says. A resize, which keeps the image, is proven under its own verdict too, not the one of the version it resizes. No proof runs while a version is beside: a new version is tried before it is given to new sessions, and proven after. Tenir does not prove a new version before the switch.
+
+A version is named `v` and eight hexadecimal characters of its image's digest. Where a live version already has that name, as when only a limit changed, Tenir adds six characters of the version's own fields.
+
+**What happens to open sessions.** They stay on the version they started on, with their kept files, until they end or expire. With `serve.moveEveryone: true` on the new version, and the same `keep.files` as the version it replaces, the session driver moves each session to it at its next suspend, once it serves new sessions, instead of leaving it where it started, and the files go with it. The mark holds for the version it came with and for no later one.
+
+**When the mark is held.** The agent's file holds a version marked `moveEveryone` only beside versions that keep the same directories. So when the version that serves is marked, a new version that keeps other directories is not placed beside it. A new version that is marked and keeps other directories than a live version is placed beside and tried, and given to new sessions only once no live version keeps other directories. Either way the status reads `its change is held back`, with which versions keep what and the ways on: accept the change without `moveEveryone`, or wait until the last session of the other version ends. It says the same once on the pull request that brought the change.
+
+**A refused version.** When the trial refuses the new version, it stays beside, serving nobody, and the version that serves goes on serving every caller. The status says the trial's reason, and Tenir says it once on your pull request. It tries the new version again by itself once a day, and at once when an accepted change of the agent is placed over it. No decision is opened: no answer of ops' mends an image. To mend it, change the image, as for a first refusal.
+
+**Going back.** Accept the earlier form of the agent again, in a pull request that restores that file. While sessions are still on that version and its form still renders the template it served with, Tenir gives it to new sessions again, in a pull request titled `Give new sessions of growth/notes its version <v> again on lab`, with no new trial. Once it was dropped, or once a charter change renders its form as another template, it is a new version like any other, tried before it serves. Where a refused new version is beside, accepting the form of the version that serves takes it off.
+
+**Credentials.** While a new version is beside, and for as long as a refused one stays there, the agent's egress holds the credential of every live version's model, so sessions of the version that serves can reach the new version's model host. The charter already approved that model for this agent.
 
 ## 9. When a session crashes
 
@@ -387,7 +411,9 @@ A caller's `tenir-door-refusal` header says which refusals the door made itself,
 - **Retiring an agent.** `tenir retire` opens the pull request that deletes the agent's files, and the placed agent stays: the keeper's status says "its removal waits for retiring to be built, so the agent stays placed as it was accepted".
 - **A canary agent.**
 - **Checks from live traffic**, such as slow answers or refused sessions, that would turn a kept agent unmet.
+- **A new version proven before its switch.** It is tried before it serves new sessions and proven after.
 - **A proof on an owner's cadence.** A proof runs when a placement changes, and editing a scenario starts none.
+- **A task's or an agent's call to an agent, shown end to end.** See [who can call an agent today](#5-call-it).
 - **Callers outside the cluster.**
 - **Ports other than 80**, and WebSockets and other long-lived connections.
 - **Memory that survives a suspend.** Only the kept directories do.
