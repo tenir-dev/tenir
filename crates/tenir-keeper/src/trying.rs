@@ -13,6 +13,8 @@
 //!   the door are installed, and none of them waits for a change;
 //! - the team has its objects on the cluster: an agent of the team is
 //!   placed, with its session driver and its scenario and trial accounts;
+//! - the charter names a registry, where the image was staged: the gate
+//!   refuses a trial's entry on a cluster whose charter names none;
 //! - the charter lets Tenir place the trial's draft version alone;
 //! - the worker pool, as it is, has room for the one session: the pool
 //!   keeps the charter's draft allocation for drafts, and the trial runs at
@@ -283,6 +285,35 @@ pub(crate) fn refused_on(
     head: &tenir_githost::Revision,
 ) -> bool {
     declare::marked(comments, charter, &trial_mark(head, "refused", ""))
+}
+
+/// What the gate refuses of the record `all`, main with a trial's entry
+/// placed, besides the verdict the keeper asks for, and that record. The
+/// gate fails a change whose record does not read, and holds a trial's
+/// entry to its own rules, which the verdict does not judge. Only the
+/// errors the entry brings count: main's own are not its, at whatever
+/// index the entry moved them to.
+pub(crate) fn gate_refuses(
+    main: &Snapshot,
+    all: BTreeMap<String, Vec<u8>>,
+) -> (Snapshot, Vec<String>) {
+    let (with_trial, errors) = Snapshot::from_files(all);
+    let (_, before) = Snapshot::from_files(main.files.clone());
+    let refused = errors
+        .into_iter()
+        .filter(|e| {
+            !before
+                .iter()
+                .any(|b| b.path == e.path && b.message == e.message)
+        })
+        .map(|e| e.to_string())
+        .chain(
+            tenir_charter::placements(main, &with_trial)
+                .into_iter()
+                .map(|e| e.message),
+        )
+        .collect();
+    (with_trial, refused)
 }
 
 /// The branch of the change that places a trial's entry.
@@ -701,7 +732,12 @@ where
             missing.push(agent_trial::not_tried::team_has_no_agent(team));
         }
         if missing.is_empty() {
+            // An earlier head's draft version of the same agent comes off
+            // before this one is placed ([`Keeper::trial_changes`]): the
+            // record checked is the one this entry will be placed in.
             let mut next = platform.clone();
+            next.agents
+                .retain(|a| !(a.workload == entry.workload && a.trial.is_some()));
             next.agents.push(entry.clone());
             next.agents.sort_by(|a, b| a.workload.cmp(&b.workload));
             match execute::platform_files(main, &self.cluster, &self.packs, &next) {
@@ -717,7 +753,14 @@ where
                             }
                         }
                     }
-                    let (with_trial, _) = Snapshot::from_files(all);
+                    let (with_trial, refused) = gate_refuses(main, all);
+                    if !refused.is_empty() {
+                        missing.push(format!(
+                            "{}: {}",
+                            agent_trial::not_tried::GATE_REFUSES,
+                            refused.join("; ")
+                        ));
+                    }
                     let needs =
                         draft::dry_run(main, &with_trial, charter.bot.as_str(), &self.packs);
                     if !needs.is_empty() {
@@ -1031,5 +1074,119 @@ where
             )
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use tenir_record::Snapshot;
+    use tenir_record::platform::{Placed, PlacedAgent};
+
+    use super::gate_refuses;
+
+    const IMAGE: &str = "ghcr.io/acme/agents/untried@sha256:6161616161616161616161616161616161616161616161616161616161616161";
+
+    /// Main of `agents-placed`, with `edit` made to its platform file.
+    fn main_with(edit: &dyn Fn(&mut tenir_record::platform::Platform)) -> Snapshot {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/trees/agents-placed");
+        let (mut main, errors) = Snapshot::from_dir(&root).unwrap();
+        assert!(errors.is_empty(), "{errors:#?}");
+        let lab = tenir_record::Name::new("lab").unwrap();
+        let mut platform = main.platforms[&lab].clone();
+        edit(&mut platform);
+        main.files.insert(
+            "platform/lab/platform.yaml".into(),
+            serde_saphyr::to_string(&platform).unwrap().into_bytes(),
+        );
+        Snapshot::from_files(main.files).0
+    }
+
+    /// A trial's entry for growth/untried, as the keeper makes one.
+    fn trial() -> PlacedAgent {
+        serde_saphyr::from_str(&format!(
+            "workload: growth/untried\nimage: {IMAGE}\nserve:\n  ready: /healthz\n  resumeWithin: 8s\n  sessions: {{ max: 1 }}\nreach:\n  hosts: [api.github.com]\nallocation: {{ cpu: \"1\", memory: 2Gi, atOnce: 1 }}\ntrial: 7\n"
+        ))
+        .unwrap()
+    }
+
+    /// A task still placed under the declared agent's name, its file gone:
+    /// the record with the trial's entry does not read, so the gate fails
+    /// the change, and the keeper counts that as a refusal. A clean entry
+    /// over the same main is refused for nothing.
+    #[test]
+    fn the_record_s_errors_with_the_trial_count_as_the_gate_s_refusal() {
+        let task: Placed = serde_saphyr::from_str(&format!(
+            "workload: growth/untried\nimage: {IMAGE}\noriginal: {IMAGE}\ncommand: [python3]\nfinishWithin: 5m\nallocation: {{ cpu: 500m, memory: 1Gi, atOnce: 1 }}\n"
+        ))
+        .unwrap();
+        let main = main_with(&|p| p.workloads.push(task.clone()));
+        let with = |main: &Snapshot| {
+            let mut all = main.files.clone();
+            let lab = tenir_record::Name::new("lab").unwrap();
+            let mut platform = main.platforms[&lab].clone();
+            platform.agents.push(trial());
+            platform.agents.sort_by(|a, b| a.workload.cmp(&b.workload));
+            all.insert(
+                "platform/lab/platform.yaml".into(),
+                serde_saphyr::to_string(&platform).unwrap().into_bytes(),
+            );
+            all
+        };
+        let (_, refused) = gate_refuses(&main, with(&main));
+        assert!(
+            refused
+                .iter()
+                .any(|r| r.contains("growth/untried is placed more than once")),
+            "{refused:#?}"
+        );
+        let clean = main_with(&|_| {});
+        let (_, refused) = gate_refuses(&clean, with(&clean));
+        assert_eq!(refused, Vec::<String>::new());
+    }
+
+    /// Errors that main already has are not the trial's: a main where a
+    /// task is placed twice under another name gives a clean entry no
+    /// refusal, though the record with it still holds that error.
+    #[test]
+    fn main_s_own_errors_are_not_the_trial_s() {
+        let twice: Placed = serde_saphyr::from_str(&format!(
+            "workload: growth/twice\nimage: {IMAGE}\noriginal: {IMAGE}\ncommand: [python3]\nfinishWithin: 5m\nallocation: {{ cpu: 500m, memory: 1Gi, atOnce: 1 }}\n"
+        ))
+        .unwrap();
+        let main = main_with(&|p| {
+            p.workloads.push(twice.clone());
+            p.workloads.push(twice.clone());
+        });
+        let (_, errors) = Snapshot::from_files(main.files.clone());
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("growth/twice appears more than once")),
+            "{errors:#?}"
+        );
+        // The platform file with the trial's entry added: main's own does
+        // not read, so it is made from the clean one.
+        let mut all = main.files.clone();
+        let lab = tenir_record::Name::new("lab").unwrap();
+        let mut platform = main_with(&|_| {}).platforms[&lab].clone();
+        platform.workloads.push(twice.clone());
+        platform.workloads.push(twice.clone());
+        platform.agents.push(trial());
+        platform.agents.sort_by(|a, b| a.workload.cmp(&b.workload));
+        all.insert(
+            "platform/lab/platform.yaml".into(),
+            serde_saphyr::to_string(&platform).unwrap().into_bytes(),
+        );
+        let (with_trial, refused) = gate_refuses(&main, all);
+        assert_eq!(refused, Vec::<String>::new());
+        assert!(
+            Snapshot::from_files(with_trial.files)
+                .1
+                .iter()
+                .any(|e| e.message.contains("growth/twice appears more than once"))
+        );
     }
 }

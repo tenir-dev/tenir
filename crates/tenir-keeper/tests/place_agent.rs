@@ -4474,7 +4474,9 @@ async fn with_no_room_for_the_one_session_the_card_says_not_tried_and_nothing_ru
 /// Each condition of a trial that does not hold is said on the card, and
 /// the keeper places nothing and starts no Job for it: a team with no agent
 /// placed, a charter that does not let Tenir place the draft version alone,
-/// and no guard on the keeper's right.
+/// no guard on the keeper's right, and where the gate would refuse the
+/// trial's entry: a charter that names no registry, and a task's file of
+/// the declared agent's name on main.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_trial_that_would_need_a_person_s_approval_is_not_run_and_the_card_says_which_condition()
 {
@@ -4507,7 +4509,36 @@ async fn a_trial_that_would_need_a_person_s_approval_is_not_run_and_the_card_say
             "",
         )
     });
-    let cases: [Case; 6] = [
+    let no_registry = with_charter(&all_placed(), |c| {
+        c.replace("  registry: ghcr.io/acme/agents\n", "")
+    });
+    // A task's file of the declared agent's name on main, which plans
+    // nothing: the gate refuses a trial over it, and the keeper places none.
+    let task_of_the_name = with(
+        &all_placed(),
+        &Files::from([(
+            "workloads/growth/untried/workload.yaml".to_owned(),
+            Some(
+                b"kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/untried:1.0\n"
+                    .to_vec(),
+            ),
+        )]),
+    );
+    let cases: [Case; 8] = [
+        (
+            task_of_the_name,
+            None,
+            "growth",
+            "alice",
+            "the gate refuses its draft version: places a trial of growth/untried, whose file in the record is not an agent's",
+        ),
+        (
+            no_registry,
+            None,
+            "growth",
+            "alice",
+            "the charter names no registry, and a trial that no person approved runs only an image Tenir staged there",
+        ),
         (
             unbuilt,
             None,
@@ -4683,7 +4714,9 @@ fn the_status_views_say_a_draft_version_on_trial_and_never_a_retired_workload() 
 /// A card names the main it was made on. When main moves in what the card
 /// reads, here the charter, the keeper posts a new card on main as it is,
 /// which `tenir accept` waits for; a move of the platform file alone, as
-/// every trial's draft version brings, leaves the card as it is. The card
+/// every trial's draft version brings, leaves the card as it is, and so
+/// does a move of other workloads that changes nothing the card
+/// says. The card
 /// made again carries the trial that ran for the first, and says when it
 /// ran: the image, its ready path and what the trial runs with are the
 /// same, so no new trial runs.
@@ -4717,6 +4750,69 @@ async fn a_card_is_made_again_when_main_moves_in_what_it_reads() {
     assert_ne!(card_main, main);
     ticks_for(&keeper, &door, 2).await;
     assert_eq!(cards(&keeper), 1, "nothing it reads moved: one card");
+    // A neighbour of growth's changes on main in a way that changes
+    // nothing the card says: the card stays.
+    let notes = "workloads/growth/notes/workload.yaml";
+    let now = futures_lite_block(keeper.host.head());
+    let (on_main, _) = Snapshot::from_git(keeper.host.repository(), &now.0).unwrap();
+    let neighbour = keeper
+        .host
+        .open_change(tenir_githost::NewChange {
+            branch: "notes-note".into(),
+            title: "A note on growth/notes".into(),
+            body: String::new(),
+            files: [(
+                notes.to_owned(),
+                Some([on_main.files[notes].as_slice(), b"# a note\n"].concat()),
+            )]
+            .into(),
+        })
+        .await
+        .unwrap();
+    keeper.host.approve(&neighbour, "avery").unwrap();
+    keeper.host.merge(&neighbour).await.unwrap();
+    ticks_for(&keeper, &door, 2).await;
+    assert_eq!(
+        cards(&keeper),
+        1,
+        "a neighbour moved, and the card still holds: one card"
+    );
+    // growth/notes now runs four times as many sessions at once: fewer of
+    // the helper's fit beside it, so the card says something else, and the
+    // keeper makes it again, once.
+    let now = futures_lite_block(keeper.host.head());
+    let (on_main, _) = Snapshot::from_git(keeper.host.repository(), &now.0).unwrap();
+    let bigger = String::from_utf8(on_main.files[notes].clone())
+        .unwrap()
+        .replace(
+            "allocation: { cpu: 250m, memory: 512Mi, atOnce: 5 }",
+            "allocation: { cpu: 250m, memory: 512Mi, atOnce: 20 }",
+        );
+    assert!(bigger.contains("atOnce: 20"), "{bigger}");
+    let neighbour = keeper
+        .host
+        .open_change(tenir_githost::NewChange {
+            branch: "notes-bigger".into(),
+            title: "More sessions of growth/notes at once".into(),
+            body: String::new(),
+            files: [(notes.to_owned(), Some(bigger.into_bytes()))].into(),
+        })
+        .await
+        .unwrap();
+    keeper.host.approve(&neighbour, "avery").unwrap();
+    keeper.host.merge(&neighbour).await.unwrap();
+    tick_until(&keeper, &door, 16, |k| cards(k) == 2).await;
+    ticks_for(&keeper, &door, 3).await;
+    assert_eq!(cards(&keeper), 2, "the card is made again once");
+    let remade = bodies(&keeper, &helper)
+        .into_iter()
+        .rfind(|b| b.contains(tenir_keeper::draft::DRAFTED))
+        .unwrap();
+    assert_ne!(
+        tenir_githost::drafted::card_main(&remade),
+        tenir_githost::drafted::card_main(&first)
+    );
+    let first = remade;
     // ops change the charter on main.
     let charter = String::from_utf8(record.files["charter/lab.yaml"].clone()).unwrap();
     let edited = keeper
@@ -4739,7 +4835,7 @@ async fn a_card_is_made_again_when_main_moves_in_what_it_reads() {
         .unwrap();
     keeper.host.approve(&edited, "avery").unwrap();
     keeper.host.merge(&edited).await.unwrap();
-    let statuses = tick_until(&keeper, &door, 16, |k| cards(k) == 2).await;
+    let statuses = tick_until(&keeper, &door, 16, |k| cards(k) == 3).await;
     let second = bodies(&keeper, &helper)
         .into_iter()
         .rfind(|b| b.contains(tenir_keeper::draft::DRAFTED))
@@ -4781,13 +4877,99 @@ async fn a_card_is_made_again_when_main_moves_in_what_it_reads() {
         .unwrap();
     keeper.host.approve(&edited, "avery").unwrap();
     keeper.host.merge(&edited).await.unwrap();
-    tick_until(&keeper, &door, 16, |k| cards(k) == 3).await;
+    tick_until(&keeper, &door, 16, |k| cards(k) == 4).await;
     let third = bodies(&keeper, &helper)
         .into_iter()
         .rfind(|b| b.contains(tenir_keeper::draft::DRAFTED))
         .unwrap();
     assert!(third.contains("cold start 1.4 s"), "{third}");
     assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// An agent's card reads the agents it reaches, in any team: when claims
+/// lets growth/helper call claims/intake, what the gate would say of the
+/// helper changes, and the keeper makes its card again, once; a change of
+/// claims' that changes nothing the card says brings no new card.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_is_made_again_once_when_an_agent_it_reaches_in_another_team_moves() {
+    let record = all_placed();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let helper = keeper
+        .host
+        .open_change_as(
+            declared_in("growth", "helper", "reach:\n  agents: [claims/intake]\n"),
+            "alice",
+        )
+        .unwrap();
+    *tries.seen.lock().unwrap() = Some(started_in(1_400));
+    tick_until(&keeper, &door, 16, |k| {
+        card_of(k, &helper).is_some() && trial_entries(k).is_empty()
+    })
+    .await;
+    let cards = |k: &DoorKeeper| {
+        bodies(k, &helper)
+            .into_iter()
+            .filter(|b| b.contains(tenir_keeper::draft::DRAFTED))
+            .count()
+    };
+    let first = card_of(&keeper, &helper).unwrap();
+    assert!(
+        first.contains("does not list growth/helper among its callers"),
+        "{first}"
+    );
+    ticks_for(&keeper, &door, 2).await;
+    assert_eq!(cards(&keeper), 1);
+    let intake = "workloads/claims/intake/workload.yaml";
+    let claims_change = |branch: &str, edit: &dyn Fn(&str) -> String| {
+        let now = futures_lite_block(keeper.host.head());
+        let (on_main, _) = Snapshot::from_git(keeper.host.repository(), &now.0).unwrap();
+        let text = String::from_utf8(on_main.files[intake].clone()).unwrap();
+        let edited = edit(&text);
+        assert_ne!(edited, text);
+        tenir_githost::NewChange {
+            branch: branch.into(),
+            title: format!("claims: {branch}"),
+            body: String::new(),
+            files: [(intake.to_owned(), Some(edited.into_bytes()))].into(),
+        }
+    };
+    // A note in intake's file: nothing the helper's card says changes.
+    let note = keeper
+        .host
+        .open_change(claims_change("intake-note", &|t| format!("{t}# a note\n")))
+        .await
+        .unwrap();
+    keeper.host.approve(&note, "carol").unwrap();
+    keeper.host.merge(&note).await.unwrap();
+    ticks_for(&keeper, &door, 3).await;
+    assert_eq!(cards(&keeper), 1, "another team moved, and the card holds");
+    // claims lets the helper call intake.
+    let callers = keeper
+        .host
+        .open_change(claims_change("intake-callers", &|t| {
+            t.replace(
+                "callers: [\"pod:helpdesk/web\"]",
+                "callers: [\"pod:helpdesk/web\", growth/helper]",
+            )
+        }))
+        .await
+        .unwrap();
+    keeper.host.approve(&callers, "carol").unwrap();
+    keeper.host.merge(&callers).await.unwrap();
+    tick_until(&keeper, &door, 16, |k| cards(k) == 2).await;
+    ticks_for(&keeper, &door, 3).await;
+    assert_eq!(cards(&keeper), 2, "the card is made again once");
+    let second = bodies(&keeper, &helper)
+        .into_iter()
+        .rfind(|b| b.contains(tenir_keeper::draft::DRAFTED))
+        .unwrap();
+    assert!(
+        !second.contains("does not list growth/helper among its callers"),
+        "{second}"
+    );
 }
 
 /// A trial that failed for a passing reason, here a Job that could not ask
@@ -8342,4 +8524,91 @@ async fn a_plan_that_cannot_fit_is_said_and_told_to_the_team_once() {
     assert!(told[0].contains("What fits: at most"), "{told:?}");
     let (state, _) = notes_view(&keeper);
     assert_eq!(state, tenir_keeper::state::WorkloadState::Unmet);
+}
+
+/// A second head of a declaration, pushed while the first head's draft
+/// version is placed and its Job runs, waits for that draft version to come
+/// off, then is placed and tried: its card says it was tried, never that
+/// the gate refuses its draft version.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_head_waits_for_the_first_head_s_draft_version_then_is_tried() {
+    let record = all_placed();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let helper = keeper
+        .host
+        .open_change_as(declared_agent("helper"), "alice")
+        .unwrap();
+    // The first head's draft version is placed, and its Job runs.
+    tick_until(&keeper, &door, 12, |_| {
+        !tries.started.lock().unwrap().is_empty()
+    })
+    .await;
+    let first = trial_entries(&keeper);
+    assert_eq!(first.len(), 1, "{first:#?}");
+    // Another ready path: another draft version of the same agent.
+    keeper
+        .host
+        .push_to_change_as(
+            &helper,
+            helper_files("helper:1.0", "  ready: /ready\n"),
+            "alice",
+        )
+        .unwrap();
+    tick_until(&keeper, &door, 20, |_| {
+        tries.starts.load(std::sync::atomic::Ordering::SeqCst) == 2
+    })
+    .await;
+    let second = trial_entries(&keeper);
+    assert_eq!(second.len(), 1, "{second:#?}");
+    assert_ne!(second[0], first[0]);
+    assert_eq!(
+        second[0]
+            .serve
+            .ready
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("/ready")
+    );
+    *tries.seen.lock().unwrap() = Some(started_in(1_400));
+    tick_until(&keeper, &door, 16, |k| {
+        card_of(k, &helper).is_some() && trial_entries(k).is_empty()
+    })
+    .await;
+    let card = card_of(&keeper, &helper).unwrap();
+    assert!(!card.contains("not tried"), "{card}");
+    assert!(card.contains("tried once"), "{card}");
+}
+
+/// On a main that does not read, the keeper moves nothing on: each tick
+/// says the record is invalid, and an open declaration gets no trial's
+/// change, no draft version and no card, so no change the gate must fail
+/// is opened for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn on_a_main_that_does_not_read_no_trial_is_placed() {
+    let mut files = all_placed().files;
+    files.insert(
+        "workloads/growth/broken/workload.yaml".into(),
+        b"kind: Workload\nversion: v1alpha1\n".to_vec(),
+    );
+    let (record, errors) = Snapshot::from_files(files);
+    assert!(!errors.is_empty());
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let helper = keeper
+        .host
+        .open_change_as(declared_agent("helper"), "alice")
+        .unwrap();
+    for _ in 0..4 {
+        let status = keeper.tick().await;
+        assert!(matches!(status, Status::Invalid { .. }), "{status:#?}");
+    }
+    assert_eq!(pulls(&dir), 1, "only alice's declaration is open");
+    assert!(card_of(&keeper, &helper).is_none());
+    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

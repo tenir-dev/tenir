@@ -1,0 +1,14 @@
+# Tenir places claims/intake, claims' first agent, with the mark trying: its team brings accounts and rights of its own, so the change is of the class team, and it waits for ops.
+base: agents-placed
+author: tenir[bot]
+passes: false
+expect:
+  - { change: "workload claims/intake placed on lab, with its new team", outcome: needs, class: team, from: [ops], why: "authority.team is ask" }
+  - { change: "generated platform/lab/apps/claims/intake.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/door/config.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/door/network-policy.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-runs-claims/keeper-trial.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-runs-claims/namespace.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-runs-claims/scenario.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-runs-claims/session-driver-workers.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-runs-claims/session-driver.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

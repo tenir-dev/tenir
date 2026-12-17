@@ -1,0 +1,7 @@
+# Growth gives release-helper a save every 0s: the record refuses it, a time must be longer than zero. The set of changes shows which time; the words are shared with the other times.
+base: agents
+author: alice
+passes: false
+errors: ["must be longer than zero"]
+expect:
+  - { change: "workload growth/release-helper removed", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

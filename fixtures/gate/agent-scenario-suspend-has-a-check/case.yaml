@@ -1,0 +1,7 @@
+# A suspend in a scenario of release-helper carries a check: the record refuses it, a suspend has no answer to check.
+base: agents
+author: alice
+passes: false
+errors: ["a suspend has no answer to check"]
+expect:
+  - { change: "workload growth/release-helper changed: scenarios", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

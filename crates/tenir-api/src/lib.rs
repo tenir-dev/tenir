@@ -12,6 +12,7 @@
 //! opened.
 
 pub mod actions;
+pub mod card;
 pub mod host;
 pub mod signin;
 

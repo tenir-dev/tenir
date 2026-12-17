@@ -1,0 +1,10 @@
+# A trial is placed, and the charter of the head lets only tasks run: refused, a trial runs only where the charter allows agents.
+base: agents-placed-with-drafts
+author: tenir[bot]
+passes: false
+errors: ["mayRun has no type agent"]
+expect:
+  - { change: "charter lab changed: mayRun", outcome: refused, why: "Tenir never changes a charter: pins and holds are made in a person's name" }
+  - { change: "workload growth/digest-bot placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/digest-bot.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/door/config.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
