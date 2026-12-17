@@ -8756,3 +8756,70 @@ async fn going_back_to_a_version_with_a_verdict_proves_nothing_again() {
     let (state, because) = helper_view(&keeper);
     assert_eq!(state, tenir_keeper::state::WorkloadState::Kept, "{because}");
 }
+
+/// A switch already open for a new version whose agent has scenarios, and
+/// for which main holds no verdict that keeps the version, does not merge:
+/// such as one a keeper opened before it proved new versions, or before the
+/// agent had scenarios. Tenir closes it with its own mark and why, proves
+/// the version while it is beside, and opens the switch again once the
+/// verdict keeps it. Fails when the open switch merges on its gate alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_switch_without_a_kept_verdict_is_closed_and_the_version_proven_first() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    // A keeper that runs no proof opens the switch.
+    let switch = helper_switch("v5ce1a3c5");
+    let mut number = None;
+    for _ in 0..20 {
+        for status in ticks_for(&keeper, &door, 1).await {
+            if let Status::Opened { change, title } = status
+                && title == switch
+            {
+                number = Some(change);
+            }
+        }
+        if number.is_some() {
+            break;
+        }
+    }
+    let number = number.expect("the switch's change opened");
+    // Proofs run from now on: the open switch is closed, not merged.
+    tries
+        .proving
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let statuses = tick_until(&keeper, &door, 10, |_| proof_starts(&tries) == 1).await;
+    assert!(
+        helper_entry(&keeper).next.is_some(),
+        "not switched: {statuses:#?}"
+    );
+    let closed = bodies(
+        &keeper,
+        &tenir_githost::ChangeRef {
+            number,
+            branch: String::new(),
+        },
+    );
+    assert!(
+        closed
+            .iter()
+            .any(|b| b.starts_with(tenir_keeper::branch::CLOSED_BY_TENIR)
+                && b.contains("no verdict of them that keeps its new version v5ce1a3c5")),
+        "{closed:#?}"
+    );
+    assert_eq!(proven_versions(&tries), ["v5ce1a3c5".to_owned()]);
+    prove_as(&tries, "release-helper", Some(remembered("ppppp")));
+    let statuses = tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
+    assert_eq!(
+        opened_titles(&statuses),
+        [
+            "growth/release-helper passes its scenarios on lab".to_owned(),
+            switch
+        ]
+    );
+}

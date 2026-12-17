@@ -3046,8 +3046,13 @@ where
             }
             // A change that lets an agent's callers in merges only on main
             // as it is: one that main moved past is closed, and opened
-            // again from main if the record still leads to it.
-            if self.let_in_behind(change).await? {
+            // again from main if the record still leads to it. A switch to
+            // a new version whose agent has scenarios merges only once main
+            // holds a verdict of them that keeps that version: one opened
+            // before, such as by a keeper of an earlier release, or before
+            // the agent had scenarios, is closed, and the version is proven
+            // first.
+            if self.let_in_behind(change).await? || self.switch_unproven(&record, change).await? {
                 // Closed: this tick goes on as if it were not open.
             } else if change.gate == Gate::Passed {
                 let revision = self.host.merge(&change.change).await?;

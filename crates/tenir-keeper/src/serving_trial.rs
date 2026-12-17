@@ -682,6 +682,87 @@ where
         Ok(true)
     }
 
+    /// Whether `tried`'s next version may be given to new sessions as far
+    /// as its proof goes: the agent has no scenario, or this keeper runs no
+    /// proof, or main holds a verdict of its scenarios that keeps the
+    /// version, of the change that placed it beside and of the template the
+    /// charter renders it as now.
+    fn proven_now(
+        &self,
+        record: &Snapshot,
+        trials: &dyn Trials,
+        tried: Tried<'_>,
+        placed: Option<u64>,
+    ) -> bool {
+        let w = &tried.entry.workload;
+        if !trials.runs_proofs()
+            || record
+                .workloads
+                .get(w)
+                .is_none_or(|dir| dir.scenarios.is_empty())
+        {
+            return true;
+        }
+        let (Some(number), Some(template)) = (placed, self.template_now(record, tried)) else {
+            return false;
+        };
+        crate::agent_proof::proof_beside(record, &self.cluster, tried.entry, number, &template)
+            .is_some_and(|p| p.outcome == Some(tenir_record::changelog::Outcome::Done))
+    }
+
+    /// A change of Tenir's that gives an agent's next version to new
+    /// sessions, open: whether it must not merge, since the agent has
+    /// scenarios and main holds no verdict of them that keeps the version.
+    /// Tenir closes it, with its own mark and why, and proves the version
+    /// first; its switch opens again once a verdict keeps it.
+    pub(crate) async fn switch_unproven(
+        &self,
+        record: &Snapshot,
+        change: &tenir_githost::ChangeStatus,
+    ) -> Result<bool, Error> {
+        if !change.title.starts_with(SWITCH_TITLE_START)
+            || !is_let_in(&self.branch_prefix, &change.change.branch)
+        {
+            return Ok(false);
+        }
+        let (Some(trials), Some(platform)) = (&self.trials, record.platforms.get(&self.cluster))
+        else {
+            return Ok(false);
+        };
+        let Some(tried) = platform.agents.iter().find_map(|agent| {
+            let next = agent.next.as_deref()?;
+            let hash = crate::trying::entry_hash(next);
+            (let_in_branch(&self.branch_prefix, next, &hash) == change.change.branch)
+                .then_some(Tried { agent, entry: next })
+        }) else {
+            return Ok(false);
+        };
+        let file = record
+            .workloads
+            .get(&tried.entry.workload)
+            .map(|d| &d.workload);
+        let placed = match file {
+            Some(file) => placement(&self.host, &self.branch_prefix, tried.entry, file)
+                .await
+                .map(|(number, _)| number),
+            None => None,
+        };
+        if self.proven_now(record, trials.as_ref(), tried, placed) {
+            return Ok(false);
+        }
+        let version = Tried::name(tried.entry);
+        eprintln!(
+            "tenir keeper: {}: the switch to its new version {version}, #{}, has no verdict of the agent's scenarios that keeps it: closed, and the version is proven first",
+            tried.entry.workload, change.change.number
+        );
+        self.close_let_in(
+            change,
+            &format!("the agent has scenarios, and main holds no verdict of them that keeps its new version {version}, of the change that placed it beside and of the template it would serve with: new sessions get a version only once its scenarios kept it. Tenir proves {version} while it is beside, and opens this change again once a verdict keeps it"),
+        )
+        .await?;
+        Ok(true)
+    }
+
     async fn serving_trial(
         &self,
         record: &Snapshot,
