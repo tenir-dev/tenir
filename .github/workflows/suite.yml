@@ -27,8 +27,10 @@ on:
         required: false
         default: ""
       nodes:
-        description: The nodes of the cluster for the named scenarios that need one node only, 1 or 2. With 2 they get the room of a second node, which a full platform with a pool of workers needs on this runner. Name the scenarios with it. A candidate's acceptance ignores it.
+        description: The nodes of the cluster for the named scenarios that need one node only. With 2 they get the room of a second node, which a full platform with a pool of workers needs on this runner; a verdict that depends on the cluster's room may then differ from a run on one node. It needs a list of scenarios. A candidate's acceptance ignores it.
         required: false
+        type: choice
+        options: ["1", "2"]
         default: "1"
 
 permissions:
@@ -88,6 +90,12 @@ jobs:
           # or two when the run asks for it and is no acceptance.
           others_nodes=1
           if [[ -z "${CANDIDATE}" && "${NODES}" == 2 ]]; then others_nodes=2; fi
+          # With no list the suite would run every scenario on those two
+          # nodes, the agents' ones too, which have jobs of their own.
+          if ((others_nodes == 2 && ${#chosen[@]} == 0)); then
+            echo "::error title=nodes::nodes 2 needs a list of scenarios"
+            exit 1
+          fi
           one=true
           two=false
           upgrade=false
