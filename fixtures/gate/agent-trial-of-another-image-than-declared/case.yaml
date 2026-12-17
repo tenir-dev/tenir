@@ -1,0 +1,9 @@
+# Tenir places a trial of growth's declared digest-bot with an image staged under another name than its declared image's: refused, since a trial runs the declared agent's own image.
+base: agents-placed-beside-a-task-and-a-draft
+author: tenir[bot]
+passes: false
+errors: ["which is not its declared image ghcr.io/acme/agents/digest-bot:0.1.0 as Tenir stages it, at ghcr.io/acme/agents/digest-bot"]
+expect:
+  - { change: "workload growth/digest-bot placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/digest-bot.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/door/config.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
