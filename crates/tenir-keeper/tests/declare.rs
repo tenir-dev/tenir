@@ -560,7 +560,7 @@ async fn a_declared_agent_is_drafted_from_its_staged_image_and_inspection() {
         "Keeps true:      each answer within 1m, or the door ends it",
         "Proposed:        resumeWithin 8s, the longest Tenir allows · 1 CPU and 2Gi for each running session, the charter's draft allocation",
         "Still to prove:  that the image serves: no trial run yet, it has not run · no scenario yet · the resume time of 8s: not measured",
-        "Not covered:     the quality of answers · token spend · work that goes on after an answer · new versions and retiring, which are not built",
+        "Not covered:     the quality of answers · token spend · work that goes on after an answer · retiring, which is not built",
         "Runs on:         Agent Substrate actors · gVisor · Tenir's door",
         "Asks you first:  a new model, tool, host, agent or caller",
         "Staged:          ghcr.io/acme/helper:1.0 copied into ghcr.io/acme/agents by its digest, nothing added\n                 for linux/arm64 alone: nodes of another architecture cannot run it",

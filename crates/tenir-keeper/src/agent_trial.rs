@@ -726,6 +726,12 @@ pub struct TrialJob<'a> {
     /// The draft version's name, which its candidate route names.
     pub version: &'a Name,
     pub ready: &'a str,
+    /// Whether the agent serves per tenant: the Job then names no session,
+    /// so the trial account is its own tenant on the candidate route. A
+    /// declared agent's draft version and an agent tried before it first
+    /// serves are rendered per session; only a new version beside an agent
+    /// that serves per tenant keeps that `per`.
+    pub per_tenant: bool,
 }
 
 /// The trial's Job: in the team's runs namespace, under the team's trial
@@ -748,6 +754,10 @@ pub fn job(spec: &TrialJob<'_>) -> k8s_openapi::api::batch::v1::Job {
         tenir_packs::render::door::HOST,
         candidate_path(spec.workload, spec.version)
     );
+    let mut args = job_args(&url, spec.ready);
+    if spec.per_tenant {
+        args.push(tenir_packs::render::session_driver::TRIAL_PER_TENANT.to_owned());
+    }
     serde_json::from_value(json!({
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -776,7 +786,7 @@ pub fn job(spec: &TrialJob<'_>) -> k8s_openapi::api::batch::v1::Job {
                     "containers": [{
                         "name": "agent-trial",
                         "image": spec.tenir_image,
-                        "args": job_args(&url, spec.ready),
+                        "args": args,
                         "resources": {
                             "requests": { "cpu": format!("{TRIAL_CPU_M}m"), "memory": format!("{TRIAL_MEMORY_MI}Mi") },
                             "limits": { "memory": format!("{TRIAL_MEMORY_MI}Mi") },
@@ -860,6 +870,7 @@ mod tests {
             tenir_image: "ghcr.io/tenir-dev/tenir:0.8.2",
             version: &version,
             ready: "/healthz",
+            per_tenant: false,
         }))
         .unwrap();
         let spec = &job["spec"];

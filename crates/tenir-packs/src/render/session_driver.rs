@@ -278,6 +278,13 @@ pub const TRIAL_READY_PATTERN: &str = "^/[A-Za-z0-9._~!$&()*+,;=:@/-]*$";
 /// ... and no `.` or `..` segment.
 pub const TRIAL_DOT_SEGMENT: &str = "(^|/)[.][.]?(/|$)";
 
+/// The one argument a trial's Job may add after its seven: the agent serves
+/// per tenant, so the Job names no session, and the trial account is its own
+/// tenant on the candidate route. A new version of such an agent keeps its
+/// `per`, and the session driver answers a per-tenant agent's request that
+/// names a session with 400.
+pub const TRIAL_PER_TENANT: &str = "--per-tenant";
+
 /// What the guard takes as a trial's URL: a candidate route of `team`'s on
 /// the door, whole.
 pub fn trial_url_pattern(team: &Name) -> String {
@@ -332,7 +339,7 @@ pub fn guard_words(rule: GuardRule, team: &Name) -> String {
         GuardRule::Token => "the trial's Job mounts no token of its account's".into(),
         GuardRule::Container => "the trial's Job runs Tenir's own image, one container, with no command, working directory, hook, probe or port of its own, no environment and no privilege, and a security context of its own that only drops what the pod's allows: no escalation, a read-only root, capabilities dropped".into(),
         GuardRule::Arguments => format!(
-            "the trial's Job runs tenir agent-trial against a candidate route of {team}'s on the door, with a ready path of no dot segment, query or encoded form, and nothing else; a proof's Job runs tenir agent-proof against a candidate route of {team}'s on the door, with its plan of at most {PROOF_PLAN_CHARS_MAX} characters, and nothing else"
+            "the trial's Job runs tenir agent-trial against a candidate route of {team}'s on the door, with a ready path of no dot segment, query or encoded form, and nothing else but {TRIAL_PER_TENANT} for an agent that serves per tenant; a proof's Job runs tenir agent-proof against a candidate route of {team}'s on the door, with its plan of at most {PROOF_PLAN_CHARS_MAX} characters, and nothing else"
         ),
         GuardRule::Once => format!(
             "the trial's Job runs once, within {TRIAL_DEADLINE_SECONDS} seconds, and a proof's within {PROOF_DEADLINE_SECONDS}, with no selector, manager, suspension or failure policy of its own"
@@ -467,7 +474,7 @@ pub fn trial_rules(team: &Name, on: &On<'_>) -> Vec<(String, String)> {
         (
             either(
                 format!(
-                    "has({spec}.containers[0].args) && size({spec}.containers[0].args) == 7 && {} == 'agent-trial' && {} == '--url' && {}.matches('{url}') && {} == '--ready' && {}.matches('{TRIAL_READY_PATTERN}') && !{}.matches('{TRIAL_DOT_SEGMENT}') && {} == '--within-seconds' && {}.matches('^[0-9]{{1,3}}$')",
+                    "has({spec}.containers[0].args) && (size({spec}.containers[0].args) == 7 || (size({spec}.containers[0].args) == 8 && {spec}.containers[0].args[7] == '{TRIAL_PER_TENANT}')) && {} == 'agent-trial' && {} == '--url' && {}.matches('{url}') && {} == '--ready' && {}.matches('{TRIAL_READY_PATTERN}') && !{}.matches('{TRIAL_DOT_SEGMENT}') && {} == '--within-seconds' && {}.matches('^[0-9]{{1,3}}$')",
                     arg(0),
                     arg(1),
                     arg(2),

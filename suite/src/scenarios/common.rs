@@ -423,6 +423,17 @@ pub fn keeper<'r, 'c>(
 ) -> anyhow::Result<(SuiteKeeper<'r, 'c>, PathBuf, TempDir)> {
     let bare = record.host.repository().to_owned();
     let Record { host, dir } = record;
+    Ok((keeper_on(cluster, reader, host, inputs)?, bare, dir))
+}
+
+/// The keeper as the suite runs it, on the record `host` holds.
+pub fn keeper_on<'r, 'c>(
+    cluster: &'c Cluster,
+    reader: &'r Reader,
+    host: LocalHost,
+    inputs: Inputs,
+) -> anyhow::Result<SuiteKeeper<'r, 'c>> {
+    let bare = host.repository().to_owned();
     let mut checks = PlatformChecks::new(SuiteProbe {
         kube: KubeProbe {
             reader: reader.clone(),
@@ -438,7 +449,7 @@ pub fn keeper<'r, 'c>(
         checks,
         inputs,
     );
-    Ok((keeper, bare, dir))
+    Ok(keeper)
 }
 
 /// The suite applies Argo CD's own objects, including the empty Secret its

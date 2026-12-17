@@ -49,6 +49,7 @@ pub mod state;
 pub mod trial;
 mod trying;
 pub mod upgrade;
+pub mod versions;
 pub mod wrap;
 
 use crate::branch::Branch;
@@ -1803,9 +1804,9 @@ where
                     }
                     let mut file_record = record.clone();
                     if let Some(dir) = file_record.workloads.get_mut(&check.workload)
-                        && let Some(allocation) = dir.workload.allocation.as_mut()
+                        && dir.workload.allocation.is_some()
                     {
-                        allocation.memory = memory;
+                        dir.workload = dir.workload.resized_memory(memory);
                         files.insert(
                             format!(
                                 "workloads/{}/{}/workload.yaml",
@@ -3162,6 +3163,23 @@ where
                 {
                     return Ok(status);
                 }
+                // An earlier version of an agent that no session is on goes.
+                let mut versions_said = BTreeMap::new();
+                let mut versions_kept = BTreeMap::new();
+                if let Some(status) = self
+                    .drop_versions(
+                        &record,
+                        &platform,
+                        &mut versions_said,
+                        &mut versions_kept,
+                        &mut serving_found.waits,
+                    )
+                    .await?
+                {
+                    return Ok(status);
+                }
+                serving_found.said.extend(versions_said);
+                self.say_held_beside(&record, &platform).await;
                 // A placed agent's proof that runs or waits keeps the
                 // keeper from idling, and lets the steps after this one go on.
                 let mut agent_going: Option<Status> = None;
@@ -3200,6 +3218,13 @@ where
                         // What an agent tried before it serves is at says
                         // more than that the door serves it.
                         said.extend(std::mem::take(&mut serving_found.said));
+                        // Why an agent keeps an earlier version comes after
+                        // what else its status says.
+                        for (w, kept) in std::mem::take(&mut versions_kept) {
+                            said.entry(w)
+                                .and_modify(|s: &mut String| *s = format!("{s}; {kept}"))
+                                .or_insert(kept);
+                        }
                         let serving = serving.or(serving_found.waits.take());
                         // A placed agent is proven once the door serves it,
                         // when no placement went out in this tick.
