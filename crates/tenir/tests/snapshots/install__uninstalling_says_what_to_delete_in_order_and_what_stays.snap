@@ -20,6 +20,14 @@ kubectl delete clusterrolebinding,clusterrole tenir-reader --ignore-not-found
 # - The scheduled runs: each workload's CronJob in its team's runs namespace,
 #   tenir-runs-<team>, with the run driver's account and its access to AX. A run
 #   by hand: kubectl -n tenir-runs-<team> create job <name>-now --from=cronjob/<name>
+# - Where a team has an agent placed: the door, in tenir-door; in
+#   tenir-runs-<team>, the team's session driver, its lease and accounts,
+#   the agents' files and the keeper's right to try agents there
+#   (tenir-keeper-trial); the driver's reader in the worker pool's namespace;
+#   and, cluster-wide, the guard on that right. The agents placed and let in
+#   keep answering their callers. Changes merged to the record no longer
+#   reach them, and an agent still marked to be tried serves nobody.
+#   docs/guides/uninstalling.md says how to take them off.
 # - Agent Substrate, AX, the worker pool and the credential provider's policy,
 #   as the record last rendered them, with one cluster-wide grant:
 #   tenir-agent-substrate-installer, which binds cluster-admin to

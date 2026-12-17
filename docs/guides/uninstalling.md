@@ -59,10 +59,13 @@ What each step deletes:
 - **The platform**: Agent Substrate, AX, the worker pool and the credential provider's policy, as the record last rendered them.
 - **The agents' parts, where a team has an agent placed.** They keep serving after the keeper is gone, as the scheduled runs do:
   - the door, in the namespace `tenir-door`: its Deployment `door` of two pods, its ConfigMap `door-config` with the routes, its Services `agents` and `door-status`, its service account, its disruption budget and its network policy. Callers inside the cluster reach the agents through it at `https://agents.tenir-door.svc/<team>/<agent>/`;
-  - each team's session driver, in the team's runs namespace: the Deployment `session-driver` of two pods, its headless Service, account, Role, RoleBinding, disruption budget and network policy, its Lease `tenir-session-driver`, the team's scenario account `tenir-scenario` and one ConfigMap for each agent, labelled `tenir.dev/agent`, which holds the agent's file. For a team that has no task, Tenir also made the runs namespace itself and its quota `tenir-runs`;
+  - each team's session driver, in the team's runs namespace: the Deployment `session-driver` of two pods, its headless Service, account, Role, RoleBinding, disruption budget and network policy, its Lease `tenir-session-driver`, the team's scenario account `tenir-scenario` and trial account `tenir-trial`, the keeper's right to start an agent's trial there (the Role and RoleBinding `tenir-keeper-trial`), and one ConfigMap for each agent, labelled `tenir.dev/agent`, which holds the agent's file. For a team that has no task, Tenir also made the runs namespace itself and its quota `tenir-runs`;
+  - for each team, the driver's reader in the worker pool's namespace (`tenir-workers` by default), the Role and RoleBinding `tenir-session-driver-<team>`, and, cluster-wide, the guard on the keeper's right to start a trial, the ValidatingAdmissionPolicy and its binding `tenir-keeper-trial-<team>`;
   - each team's atespace in Agent Substrate, with its access policy and the actors of the agents' sessions.
 
   The door and the drivers need Agent Substrate and the worker pool, not the keeper. An agent whose entry is still marked `trying: true` stays as it is: its driver refuses every caller but the team's trial account. Argo CD no longer applies the record, so a change to an agent that is merged after the keeper is gone does not reach them.
+
+  Nothing watches them any more: every check the keeper made where agents serve stops with it, such as whether the door holds its routes and can fetch each issuer's keys, and whether Agent Substrate's access policies and egress gateway are as the record wants. One of them needs your hand: the egress gateway, the Deployment `atenet-egress` in `ate-system`, trusts the authority of the door's certificate as it was when its pods started, so after that authority is rotated an agent's call to the door fails until the gateway restarts. The keeper's check named the pod to restart; without it, restart the gateway yourself after a rotation, with `kubectl -n ate-system rollout restart deployment atenet-egress`.
 - **One cluster-wide grant.** The ClusterRoleBinding `tenir-agent-substrate-installer` binds `cluster-admin` to the service account `agent-substrate-installer` in the namespace `tenir-install`. Agent Substrate's install and upgrade Jobs run under it, and it does not go when they end. Delete it, and the `tenir-install` namespace, once nothing will install or upgrade Agent Substrate again:
 
   ```bash
@@ -88,8 +91,13 @@ That removes the door and the copy of the pull Secret that you made there. For e
 kubectl -n tenir-runs-<team> delete deployment,service,networkpolicy,poddisruptionbudget,role,rolebinding,serviceaccount session-driver
 kubectl -n tenir-runs-<team> delete lease tenir-session-driver
 kubectl -n tenir-runs-<team> delete configmap -l tenir.dev/agent
-kubectl -n tenir-runs-<team> delete serviceaccount tenir-scenario
+kubectl -n tenir-runs-<team> delete serviceaccount tenir-scenario tenir-trial
+kubectl -n tenir-runs-<team> delete rolebinding,role tenir-keeper-trial
+kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy tenir-keeper-trial-<team>
+kubectl -n tenir-workers delete rolebinding,role tenir-session-driver-<team>
 ```
+
+The last command names the worker pool's namespace by the `worker-pool` pack's default, `tenir-workers`: use yours if the platform gives the pack another.
 
 The runs namespace stays. It still holds any credential of the team that ops made there, its copy of the pull Secret and its quota `tenir-runs`, which still counts room for the driver's three pods. It also keeps the label that lets its pods reach Agent Substrate's API. Take the label off:
 

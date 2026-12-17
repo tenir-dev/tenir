@@ -186,6 +186,14 @@ pub fn uninstall(args: &Install) -> anyhow::Result<String> {
          # - The scheduled runs: each workload's CronJob in its team's runs namespace,\n\
          #   tenir-runs-<team>, with the run driver's account and its access to AX. A run\n\
          #   by hand: kubectl -n tenir-runs-<team> create job <name>-now --from=cronjob/<name>\n\
+         # - Where a team has an agent placed: the door, in tenir-door; in\n\
+         #   tenir-runs-<team>, the team's session driver, its lease and accounts,\n\
+         #   the agents' files and the keeper's right to try agents there\n\
+         #   (tenir-keeper-trial); the driver's reader in the worker pool's namespace;\n\
+         #   and, cluster-wide, the guard on that right. The agents placed and let in\n\
+         #   keep answering their callers. Changes merged to the record no longer\n\
+         #   reach them, and an agent still marked to be tried serves nobody.\n\
+         #   docs/guides/uninstalling.md says how to take them off.\n\
          # - Agent Substrate, AX, the worker pool and the credential provider's policy,\n\
          #   as the record last rendered them, with one cluster-wide grant:\n\
          #   tenir-agent-substrate-installer, which binds cluster-admin to\n\

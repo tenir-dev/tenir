@@ -147,11 +147,27 @@ pub(super) fn patiently(
     path: &str,
     body: Option<&str>,
 ) -> anyhow::Result<(super::Answer, f64)> {
+    patiently_at(calls, None, session, what, caller, method, path, body)
+}
+
+/// [`patiently`], to the door's pod at `pod_ip` when one is given
+/// ([`super::Caller::call_at`]).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn patiently_at(
+    calls: &mut Calls<'_>,
+    pod_ip: Option<&str>,
+    session: &str,
+    what: &str,
+    caller: &Caller<'_>,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> anyhow::Result<(super::Answer, f64)> {
     let started = Instant::now();
     let mut tries = 0;
     loop {
         tries += 1;
-        let (answer, _) = calls.make_in(session, what, caller, method, path, body, true)?;
+        let (answer, _) = calls.make_at(pod_ip, session, what, caller, method, path, body, true)?;
         let wait = (answer.status == 503)
             .then(|| retry_after(&answer.headers))
             .flatten();
@@ -758,7 +774,36 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // 6. A scenario suspends its own candidate session.
     scenario_suspend(cluster, &api, trace, &mut calls, &a, &base, settings).await?;
     // 7. A change of the leading driver while a session exists.
-    leader_change(cluster, trace, &mut calls, &a, &b, &base, settings)?;
+    // The second caller's sessions of step 2 hold places of sessions.max:
+    // it ends them, so that lead-1 opens.
+    for n in 1..=max {
+        let session = format!("max-{n}");
+        let (ended, _) = patiently(
+            &mut calls,
+            &session,
+            &format!("{second} ends session {session}"),
+            &b,
+            "DELETE",
+            &format!("{base}/_tenir/session"),
+            None,
+        )?;
+        ensure!(
+            matches!(ended.status, 204 | 404),
+            "{second}'s end of {session}: {} {}",
+            ended.status,
+            ended.body
+        );
+    }
+    leader_change(
+        cluster,
+        trace,
+        &mut calls,
+        &a,
+        &base,
+        settings.at_once,
+        "lead-1",
+        "agent-sessions",
+    )?;
     trace.say(format!(
         "agent-sessions took {:.0} s",
         began.elapsed().as_secs_f64()
@@ -1081,10 +1126,10 @@ async fn suspend_and_read(
 /// lease's 15 s, and the door uses a new leader within 2 s of its first
 /// `SERVING`; the rest is the caller's own waits and
 /// `kubectl exec`.
-const LEADER_CHANGE_WITHIN: Duration = Duration::from_secs(30);
+pub(super) const LEADER_CHANGE_WITHIN: Duration = Duration::from_secs(30);
 
 /// The holder of the driver's lease, as the API server has it.
-fn lease_holder(cluster: &Cluster) -> anyhow::Result<String> {
+pub(super) fn lease_holder(cluster: &Cluster) -> anyhow::Result<String> {
     Ok(cluster
         .kubectl(&[
             "-n",
@@ -1100,45 +1145,26 @@ fn lease_holder(cluster: &Cluster) -> anyhow::Result<String> {
 }
 
 /// Step 6: the leading driver's pod is deleted while caller-a's session
-/// `lead-1` exists. Every answer until the session answers again is 503
+/// `session` exists. Every answer until the session answers again is 503
 /// with `Retry-After` and a sentence; then the session reads its note.
-fn leader_change(
+/// `scenario` names the scenario in the job's notice. Gives the pod deleted
+/// and the one that leads after, and when the pod was deleted.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn leader_change(
     cluster: &Cluster,
     trace: &Trace,
     calls: &mut Calls<'_>,
     a: &Caller<'_>,
-    b: &Caller<'_>,
     base: &str,
-    settings: &SessionSettings,
-) -> anyhow::Result<()> {
-    let max = usize::try_from(settings.sessions.max)?;
-    let at_once = settings.at_once;
-    // The second caller's sessions of step 2 hold places of sessions.max:
-    // it ends them, so that lead-1 opens.
-    for n in 1..=max {
-        let session = format!("max-{n}");
-        let (ended, _) = patiently(
-            calls,
-            &session,
-            &format!("{} ends session {session}", b.pod),
-            b,
-            "DELETE",
-            &format!("{base}/_tenir/session"),
-            None,
-        )?;
-        ensure!(
-            matches!(ended.status, 204 | 404),
-            "{}'s end of {session}: {} {}",
-            b.pod,
-            ended.status,
-            ended.body
-        );
-    }
+    at_once: u32,
+    session: &str,
+    scenario: &str,
+) -> anyhow::Result<(String, String, Instant)> {
     let note = "a note kept across a change of the leading driver";
     let (wrote, _) = patiently(
         calls,
-        "lead-1",
-        "caller-a writes a note in session lead-1",
+        session,
+        &format!("caller-a writes a note in session {session}"),
         a,
         "POST",
         &format!("{base}/notes"),
@@ -1146,7 +1172,7 @@ fn leader_change(
     )?;
     ensure!(
         wrote.status == 201,
-        "caller-a's note in lead-1: {} {}",
+        "caller-a's note in {session}: {} {}",
         wrote.status,
         wrote.body
     );
@@ -1169,7 +1195,7 @@ fn leader_change(
     let answered = loop {
         ensure!(
             deleted.elapsed() < LEADER_CHANGE_WITHIN,
-            "lead-1 did not answer within {} s of the delete of {holder}, the lease held by {}: {counts:?}, {waits:#?}",
+            "{session} did not answer within {} s of the delete of {holder}, the lease held by {}: {counts:?}, {waits:#?}",
             LEADER_CHANGE_WITHIN.as_secs(),
             new_holder.as_deref().unwrap_or("no other pod")
         );
@@ -1184,8 +1210,8 @@ fn leader_change(
             }
         }
         let (got, _) = calls.make_in(
-            "lead-1",
-            "caller-a reads lead-1 while the leading driver changes",
+            session,
+            &format!("caller-a reads {session} while the leading driver changes"),
             a,
             "GET",
             &format!("{base}/notes"),
@@ -1205,7 +1231,7 @@ fn leader_change(
         }
         let kind = try_later_of(&got, at_once).with_context(|| {
             format!(
-                "while the leading driver changed, caller-a's read of lead-1 answered {} at {:.1} s with the headers {:?} and the body {:?}: only the door's or the driver's \"try later\" in full is right, never a bare 503 and never a 404",
+                "while the leading driver changed, caller-a's read of {session} answered {} at {:.1} s with the headers {:?} and the body {:?}: only the door's or the driver's \"try later\" in full is right, never a bare 503 and never a 404",
                 got.status,
                 at.as_secs_f64(),
                 got.headers,
@@ -1224,13 +1250,13 @@ fn leader_change(
     let took = deleted.elapsed();
     ensure!(
         took < LEADER_CHANGE_WITHIN,
-        "lead-1 answered {:.1} s after the delete of {holder}, past {} s",
+        "{session} answered {:.1} s after the delete of {holder}, past {} s",
         took.as_secs_f64(),
         LEADER_CHANGE_WITHIN.as_secs()
     );
     ensure!(
         notes_of(&answered.body)? == [note],
-        "after the change of leader, lead-1 read {:?}",
+        "after the change of leader, {session} read {:?}",
         answered.body
     );
     let after = new_holder.unwrap_or_default();
@@ -1251,8 +1277,8 @@ fn leader_change(
         }
     );
     trace.say(format!("LEADER: {line}"));
-    notice("agent-sessions change of leader", &line);
-    Ok(())
+    notice(&format!("{scenario} change of leader"), &line);
+    Ok((holder, after, deleted))
 }
 
 /// The value of the response header `name`, if the answer has one.
