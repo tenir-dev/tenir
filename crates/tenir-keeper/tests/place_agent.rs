@@ -8441,7 +8441,7 @@ async fn a_new_version_is_proven_before_its_switch_and_not_again_once_it_serves(
     *tries.seen.lock().unwrap() = Some(started_in(900));
     let statuses = tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 2).await;
     assert!(opened_titles(&statuses).is_empty(), "{statuses:#?}");
-    assert_eq!(proven_versions(&tries), [v2.clone()]);
+    assert_eq!(proven_versions(&tries), std::slice::from_ref(&v2));
     let (job, _) = tries.proofs.lock().unwrap()[0].clone();
     let pod = job.spec.unwrap().template.spec.unwrap();
     assert_eq!(pod.service_account_name.as_deref(), Some("tenir-scenario"));
