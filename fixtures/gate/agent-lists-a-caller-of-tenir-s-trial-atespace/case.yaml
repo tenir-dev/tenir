@@ -1,0 +1,9 @@
+# An agent that lists a caller of a team named tenir-trial: that team's runs
+# and sessions are actors of the trial atespace, so the gate refuses the
+# agent, with why.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/digest-bot declared", outcome: refused, why: "it lists tenir-trial/nightly among its callers, and team tenir-trial may not call agents: its runs and sessions are actors of the atespace tenir-trial, which Tenir names itself, where every team's trial runs live" }

@@ -465,7 +465,9 @@ pub struct WorkloadReach {
     /// refuses, and is its own tenant, or names one in `Tenir-Tenant` when
     /// the agent lists it in `tenantsFrom`. A workload that an agent no
     /// longer lists keeps the rule, and its calls are answered 403 in the
-    /// session driver's words, which name it.
+    /// session driver's words, which name it. A trial run of a task does not
+    /// call the agents it names, since its gateway holds no rule for the
+    /// door, so what the trial measures does not include the call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<WorkloadRef>,
 }

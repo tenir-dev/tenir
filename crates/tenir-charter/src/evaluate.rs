@@ -356,6 +356,32 @@ impl Judge<'_> {
                 team = w.team
             ));
         }
+        // The same atespaces from the caller's side: a run or a session of
+        // such a team is an actor there, whose token the session driver would
+        // read as one of Tenir's own, so it may not call an agent, nor be
+        // listed as a caller.
+        if let Some(holds) =
+            tenir_atespace(w.team.as_str()).filter(|_| !workload.reach.agents.is_empty())
+        {
+            return refused(format!(
+                "team {team} may not reach agents: its runs and sessions are actors of the atespace {team}, which Tenir names itself, {holds}. Ops can give the team another name in the charter",
+                team = w.team
+            ));
+        }
+        let reserved = workload
+            .serve
+            .iter()
+            .flat_map(|s| &s.callers)
+            .find_map(|c| match c {
+                Caller::Workload(r) => tenir_atespace(r.team.as_str()).map(|holds| (r, holds)),
+                Caller::Pod { .. } => None,
+            });
+        if let Some((caller, holds)) = reserved {
+            return refused(format!(
+                "it lists {caller} among its callers, and team {team} may not call agents: its runs and sessions are actors of the atespace {team}, which Tenir names itself, {holds}",
+                team = caller.team
+            ));
+        }
         if workload.is_agent() && w.name.as_str().len() > AGENT_NAME_MAX {
             return refused(format!(
                 "an agent's name is at most {AGENT_NAME_MAX} characters, so that its template and actors, named <agent>-<hash> and <agent>--<hash>, stay within the 63 that a Kubernetes name allows ({w} has {})",
