@@ -118,7 +118,7 @@ pub fn back_title(workload: &WorkloadRef, version: &str, cluster: &Name) -> Stri
 
 /// What the status of a placed agent says of a new version until it serves:
 /// [`agent_change`] says which part of the change makes it one.
-pub const NEW_VERSION_BESIDE: &str = "Tenir places it beside the version that serves, tries it before it serves anyone and proves it with the agent's scenarios, then gives it to new sessions by a change of its own; until then new sessions get the version that serves, and every session stays on the version it runs";
+pub const NEW_VERSION_BESIDE: &str = "Tenir places it beside the version that serves, tries it before it serves anyone and, when the agent has scenarios, proves it with them, then gives it to new sessions by a change of its own; until then new sessions get the version that serves, and every session stays on the version it runs";
 
 /// What the status of a placed agent says of the accepted file that differs
 /// from its entry, by the record's own rule ([`PlacedAgent::same_version`]):

@@ -3483,7 +3483,7 @@ async fn a_new_version_swapped_in_place_by_hand_is_refused_by_the_gate() {
         .unwrap();
         assert!(!report.passed, "{field}: {}", report.to_text());
         let refusal = format!(
-            "places growth/release-helper again with another {field} than it was placed with, which is a new version: a new version is placed beside the one that serves, as its next version, and serves new sessions once its trial and its proof pass"
+            "places growth/release-helper again with another {field} than it was placed with, which is a new version: a new version is placed beside the one that serves, as its next version, and serves new sessions once its trial passes and, when the agent has scenarios, once they kept it"
         );
         assert!(
             report.errors.iter().any(|e| e.message == refusal),

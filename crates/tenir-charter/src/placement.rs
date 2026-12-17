@@ -342,7 +342,7 @@ fn version_faults(
         return (faults, false);
     }
     faults.push(format!(
-        "places {w} again with another {} than it was placed with, which is a new version: a new version is placed beside the one that serves, as its next version, and serves new sessions once its trial and its proof pass",
+        "places {w} again with another {} than it was placed with, which is a new version: a new version is placed beside the one that serves, as its next version, and serves new sessions once its trial passes and, when the agent has scenarios, once they kept it",
         was.new_version(&entry.form()).join(", ")
     ));
     (faults, false)
@@ -868,7 +868,7 @@ mod tests {
             assert_eq!(
                 errors[0].message,
                 format!(
-                    "places growth/release-helper again with another {fields} than it was placed with, which is a new version: a new version is placed beside the one that serves, as its next version, and serves new sessions once its trial and its proof pass"
+                    "places growth/release-helper again with another {fields} than it was placed with, which is a new version: a new version is placed beside the one that serves, as its next version, and serves new sessions once its trial passes and, when the agent has scenarios, once they kept it"
                 )
             );
         }
