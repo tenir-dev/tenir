@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! What Tenir's card says that rests on the team's other workloads, said
+//! What Tenir's card says that rests on the other workloads, said
 //! again over main as it is: the keeper's test before it makes a card
 //! again, and every acceptance's before it commits the card's draft (the
 //! command line, the console, Slack and the onboarding sample), so that
@@ -161,8 +161,8 @@ fn unreadable(errors: &[RecordError]) -> Result<(), String> {
     }
 }
 
-/// What a card made on an older main says that rests on the team's other
-/// workloads, said again over `main` as it is: what needs ops, from the
+/// What a card made on an older main says that rests on other workloads,
+/// said again over `main` as it is: what needs ops, from the
 /// gate's dry run of the declaration's own files with the card's draft over
 /// main, as the gate judges the pull request once main is in it; and, for
 /// an agent whose draft proposed how many sessions run at once, how many

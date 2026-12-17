@@ -739,9 +739,8 @@ async fn accept_goes_on_when_a_neighbour_was_accepted_and_the_card_still_holds()
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        said.contains(
-            "main moved since Tenir's card in the team's other workloads (workloads/growth/helper/"
-        ) && said.contains("what the card says still holds over main as it is"),
+        said.contains("main moved since Tenir's card in other workloads (workloads/growth/helper/")
+            && said.contains("what the card says still holds over main as it is"),
         "{said}"
     );
     assert!(said.contains("growth/summarizer is accepted"), "{said}");
@@ -772,7 +771,7 @@ async fn accept_stops_when_a_neighbour_s_acceptance_changes_what_the_card_says()
     assert!(!out.status.success());
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(
-        error.contains("in the team's other workloads (workloads/growth/helper/")
+        error.contains("in other workloads (workloads/growth/helper/")
             && error.contains("what the card says no longer holds")
             && error.contains("the card says it needs of ops: nothing")
             && error.contains("beyond growth's allocation")
@@ -923,6 +922,168 @@ async fn accept_stops_when_it_cannot_read_a_neighbour_on_main() {
         host.change(&change).await.unwrap().state,
         tenir_githost::State::Open
     );
+}
+
+/// The record of fixtures/records/trees/agents: growth's agent
+/// release-helper lists claims/nightly-triage among its callers.
+fn agents_record() -> Files {
+    fn walk(root: &Path, dir: &Path, out: &mut Files) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let relative = path.strip_prefix(root).unwrap().to_string_lossy();
+                out.insert(
+                    relative.replace('\\', "/"),
+                    Some(std::fs::read(&path).unwrap()),
+                );
+            }
+        }
+    }
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/agents");
+    let mut files = BTreeMap::new();
+    walk(&root, &root, &mut files);
+    files
+}
+
+/// carol's task claims/nightly-triage reaches growth's agent release-helper,
+/// which lists it among its callers when Tenir makes the card. Then growth
+/// changes its own workloads on main. Where growth drops the task from the
+/// agent's callers, the gate would refuse the declaration, so the card no
+/// longer holds: `tenir accept` stops with the gate's words. Where growth
+/// changes a workload of its own that the declaration does not read, the
+/// card still holds, and it accepts.
+#[tokio::test]
+async fn accept_follows_another_team_s_agent_that_the_declaration_reaches() {
+    let helper = "workloads/growth/release-helper/workload.yaml";
+    let notes = "workloads/growth/release-notes/workload.yaml";
+    for drops in [true, false] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let host = LocalHost::create(
+            dir.path(),
+            &agents_record(),
+            "tenir[bot]",
+            Identity {
+                name: "tenir[bot]".into(),
+                email: "tenir@example.test".into(),
+            },
+            Box::new(|_| Gate::Passed),
+        )
+        .unwrap();
+        let path = "workloads/claims/nightly-triage/workload.yaml";
+        let file = |more: &str| {
+            format!(
+                "kind: Workload\nversion: v1alpha1\ntype: task\nteam: claims\nimage: ghcr.io/acme/agents/nightly-triage@sha256:{}\n{more}",
+                "5e".repeat(32)
+            )
+        };
+        let change = host
+            .open_change_as(
+                tenir_githost::NewChange {
+                    branch: "declare/claims/nightly-triage".into(),
+                    title: "Declare claims/nightly-triage".into(),
+                    body: String::new(),
+                    files: [(path.to_owned(), Some(file("").into_bytes()))].into(),
+                },
+                "carol",
+            )
+            .unwrap();
+        let status = host.change(&change).await.unwrap();
+        let main = host.head().await.unwrap();
+        let draft = tenir_githost::drafted::Draft {
+            on: status.head.clone(),
+            files: [(
+                path.to_owned(),
+                file("run: { schedule: \"0 2 * * *\", finishWithin: 10m }\nreach:\n  agents: [growth/release-helper]\nallocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }\n")
+                    .into_bytes(),
+            )]
+            .into(),
+        };
+        let (on_main, _) = tenir_record::Snapshot::from_git(host.repository(), &main.0).unwrap();
+        let (with_draft, _) = tenir_api::card::over_main(
+            &on_main,
+            &BTreeMap::new(),
+            "workloads/claims/nightly-triage",
+            &draft.files,
+        );
+        let packs = tenir_packs::Index::builtin().unwrap();
+        let needs = tenir_api::card::dry_run(&on_main, &with_draft, "carol", &packs);
+        assert!(!needs.iter().any(|n| n.contains("callers")), "{needs:?}");
+        host.comment(
+            &change,
+            &format!(
+                "```text\nnightly-triage · proposed\n{}```\n\n{}\n{}",
+                tenir_api::card::needs_ops_lines(&needs),
+                tenir_githost::drafted::main_mark(&main),
+                draft.section().unwrap()
+            ),
+        )
+        .await
+        .unwrap();
+        // growth changes one of its own workloads on main.
+        let (moved, text) = if drops {
+            let text = String::from_utf8(on_main.files[helper].clone()).unwrap();
+            let dropped = text.replace("claims/nightly-triage, ", "");
+            assert_ne!(dropped, text);
+            (helper, dropped)
+        } else {
+            let text = String::from_utf8(on_main.files[notes].clone()).unwrap();
+            (notes, format!("{text}# a note\n"))
+        };
+        let growth = host
+            .open_change(tenir_githost::NewChange {
+                branch: "growth-change".into(),
+                title: "A change of growth's".into(),
+                body: String::new(),
+                files: [(moved.to_owned(), Some(text.into_bytes()))].into(),
+            })
+            .await
+            .unwrap();
+        host.approve(&growth, "bob").unwrap();
+        host.merge(&growth).await.unwrap();
+        let root = dir.path().to_str().unwrap();
+        let out = tenir(&[
+            "accept",
+            "claims/nightly-triage",
+            "--local",
+            root,
+            "--as",
+            "carol",
+        ]);
+        let (said, error) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        if drops {
+            assert!(!out.status.success(), "{said}");
+            assert!(
+                error.contains(&format!("in other workloads ({helper})"))
+                    && error.contains("what the card says no longer holds")
+                    && error.contains(
+                        "it may reach agent growth/release-helper, which does not list claims/nightly-triage among its callers"
+                    ),
+                "{error}"
+            );
+            assert_eq!(
+                host.change(&change).await.unwrap().state,
+                tenir_githost::State::Open
+            );
+        } else {
+            assert!(out.status.success(), "{said}{error}");
+            assert!(
+                said.contains(&format!(
+                    "main moved since Tenir's card in other workloads ({notes}), and what the card says still holds"
+                )),
+                "{said}"
+            );
+            assert_eq!(
+                host.change(&change).await.unwrap().state,
+                tenir_githost::State::Merged
+            );
+        }
+    }
 }
 
 /// Main moved since Tenir's card, in the charter: `tenir accept` brings

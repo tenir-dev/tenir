@@ -1395,7 +1395,7 @@ where
     /// The draft of a card made on a main that moved since in what the card
     /// says, when it was: the card is made again on main as it is. Main
     /// moved in what the card says where the charter moved, or where the
-    /// team's other workloads moved and the card, said again over main as
+    /// other workloads moved and the card, said again over main as
     /// it is, says something else ([`draft::card_holds_on`]), as `tenir
     /// accept` tells. `None` for a card that names no main, or that still
     /// holds.

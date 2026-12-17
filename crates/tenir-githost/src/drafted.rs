@@ -181,12 +181,13 @@ pub fn card_main(body: &str) -> Option<Revision> {
         .map(|r| Revision(r.to_owned()))
 }
 
-/// Whether a change of `path` on main changes what the card of the
+/// Whether a change of `path` on main may change what the card of the
 /// workload whose file is `workload_file` says: the charter, which sizes
-/// and allows it and says what needs ops, and the team's other workloads,
-/// whose share it sits beside. The platform file is not among them: every
-/// trial's draft version and every placement changes it, and the gate
-/// judges the declaration over it again once main is in.
+/// and allows it and says what needs ops, and every other workload, of its
+/// team, whose share it sits beside, or of any team, such as an agent it
+/// reaches, which must list it among its callers. The platform file is not
+/// among them: every trial's draft version and every placement changes it,
+/// and the gate judges the declaration over it again once main is in.
 pub fn card_reads(path: &str, workload_file: &str) -> bool {
     let mut parts = workload_file.splitn(4, '/');
     let (Some("workloads"), Some(team), Some(name)) = (parts.next(), parts.next(), parts.next())
@@ -194,21 +195,21 @@ pub fn card_reads(path: &str, workload_file: &str) -> bool {
         return path.starts_with("charter/");
     };
     path.starts_with("charter/")
-        || (path.starts_with(&format!("workloads/{team}/"))
+        || (path.starts_with("workloads/")
             && !path.starts_with(&format!("workloads/{team}/{name}/")))
 }
 
 /// Whether a path that moved on main since a card is the charter's. A move
 /// there stops `tenir accept` by itself: the charter sizes, allows and
-/// reaches every line of the card. A move of the team's other workloads
+/// reaches every line of the card. A move of other workloads
 /// alone stops it only where the card, said again over main as it is, says
 /// something else ([`CardOnMain`]).
 pub fn charter_moved(paths: &[String]) -> bool {
     paths.iter().any(|p| p.starts_with("charter/"))
 }
 
-/// What `tenir accept` hands over when main moved since Tenir's card in the
-/// team's other workloads alone, to say again over main as it is what the
+/// What `tenir accept` hands over when main moved since Tenir's card in other
+/// workloads alone, to say again over main as it is what the
 /// card says that rests on them.
 pub struct CardOnMain<'a> {
     /// The card's body.
@@ -226,31 +227,31 @@ pub struct CardOnMain<'a> {
     pub moved: &'a [String],
 }
 
-/// Says again over main as it is what a card says that rests on the team's
-/// other workloads: `Err` with what changed, in words, when it differs.
+/// Says again over main as it is what a card says that rests on other
+/// workloads: `Err` with what changed, in words, when it differs.
 pub type CardHolds<'a> = &'a (dyn Fn(&CardOnMain<'_>) -> Result<(), String> + Sync);
 
 /// A [`CardHolds`] that an acceptance keeps, as the console and Slack do.
 pub type CardCheck = std::sync::Arc<dyn Fn(&CardOnMain<'_>) -> Result<(), String> + Send + Sync>;
 
-/// What `tenir accept` says when main moved since Tenir's card in the
-/// team's other workloads, and what the card says still holds.
+/// What `tenir accept` says when main moved since Tenir's card in other
+/// workloads, and what the card says still holds.
 pub fn card_holds_words(paths: &[String]) -> String {
     format!(
-        "main moved since Tenir's card in the team's other workloads ({}), and what the card says still holds over main as it is",
+        "main moved since Tenir's card in other workloads ({}), and what the card says still holds over main as it is",
         paths.join(", ")
     )
 }
 
-/// What `tenir accept` says when main moved since Tenir's card in the
-/// team's other workloads, and the card said again over main as it is says
+/// What `tenir accept` says when main moved since Tenir's card in other
+/// workloads, and the card said again over main as it is says
 /// something else: it stops, and Tenir posts a new card. The comparison is
 /// made by this binary and by the keeper's, each with its own packs: where
 /// they are not the same version they may read the card differently, and
 /// the keeper, whose card still holds by its reading, posts none.
 pub fn card_changed_words(number: u64, paths: &[String], what: &str) -> String {
     format!(
-        "main moved since Tenir's card on pull request #{number}, in the team's other workloads ({}), and what the card says no longer holds: {what}. Tenir posts a new card on main as it is now; read it, then accept again. If no new card comes, this tenir and Tenir's keeper read the card differently: update tenir to the keeper's version",
+        "main moved since Tenir's card on pull request #{number}, in other workloads ({}), and what the card says no longer holds: {what}. Tenir posts a new card on main as it is now; read it, then accept again. If no new card comes, this tenir and Tenir's keeper read the card differently: update tenir to the keeper's version",
         paths.join(", ")
     )
 }
@@ -318,7 +319,7 @@ mod tests {
         assert!(card_reads("charter/lab.yaml", file));
         assert!(card_reads("workloads/growth/helper/workload.yaml", file));
         assert!(!card_reads("workloads/growth/notes/workload.yaml", file));
-        assert!(!card_reads("workloads/claims/intake/workload.yaml", file));
+        assert!(card_reads("workloads/claims/intake/workload.yaml", file));
         assert!(!card_reads("platform/lab/platform.yaml", file));
     }
 

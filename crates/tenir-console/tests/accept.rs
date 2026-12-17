@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Accepting from the console reads Tenir's card as `tenir accept` does:
-//! when main moved since the card in the team's other workloads alone, it
+//! when main moved since the card in other workloads alone, it
 //! says the card again over main as it is, reading the record at main and
 //! the declaration's own files at its head from GitHub, and goes on where
 //! the card still holds. The keeper makes no new card for a card that

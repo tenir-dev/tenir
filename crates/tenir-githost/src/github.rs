@@ -1086,7 +1086,7 @@ pub struct Acceptance<'a> {
     /// `docs/guides/gate-setup.md` sets it.
     pub check_app: Option<u64>,
     /// Says again over main as it is what Tenir's card says that rests on
-    /// the team's other workloads, when main moved there alone since the
+    /// other workloads, when main moved there alone since the
     /// card: the keeper makes the card again only where it no longer holds,
     /// so every acceptance asks the same.
     pub card_holds: crate::drafted::CardHolds<'a>,
@@ -1492,7 +1492,7 @@ async fn prepare(
         let files = moved["files"].as_array().cloned().unwrap_or_default();
         if files.len() >= COMPARED_FILES_MAX {
             return Err(Error::Host(format!(
-                "main moved since Tenir's card on pull request #{number} by {} files or more, more than GitHub lists of a comparison, so tenir accept cannot tell whether the charter or the team's other workloads changed, and the card may no longer hold: wait for Tenir's next card, or check them and merge it yourself",
+                "main moved since Tenir's card on pull request #{number} by {} files or more, more than GitHub lists of a comparison, so tenir accept cannot tell whether the charter or other workloads changed, and the card may no longer hold: wait for Tenir's next card, or check them and merge it yourself",
                 COMPARED_FILES_MAX
             )));
         }

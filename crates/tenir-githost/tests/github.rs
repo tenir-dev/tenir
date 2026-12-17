@@ -2231,7 +2231,7 @@ async fn accept_tells_a_conflict_from_a_fork_that_allows_no_edits() {
 
 /// Main moved since Tenir's card in what the card reads. A move of the
 /// charter stops `tenir accept`, and says that Tenir posts a new card,
-/// without saying the card again. A move of the team's other workloads
+/// without saying the card again. A move of other workloads
 /// alone asks the check that says the card again over main as it is, with
 /// the record at main and the declaration's own files at its head: it goes
 /// on where the card still holds, and stops, saying what changed, where it
@@ -2443,7 +2443,7 @@ async fn accept_stops_when_main_moved_in_the_charter_or_in_what_the_card_says() 
             assert!(error.contains("main moved since Tenir's card"), "{error}");
             if let Some(Err(what)) = check {
                 assert!(
-                    error.contains("in the team's other workloads")
+                    error.contains("in other workloads")
                         && error.contains(&format!("no longer holds: {what}"))
                         && error.contains("If no new card comes, this tenir and Tenir's keeper read the card differently: update tenir to the keeper's version"),
                     "{error}"

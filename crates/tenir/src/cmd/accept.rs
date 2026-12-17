@@ -77,7 +77,7 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
     let folder = format!("workloads/{}/{}", workload.team, workload.name);
     let check = tenir_api::card::card_check(super::packs()?);
     // Says again over main as it is what the card says that rests on the
-    // team's other workloads, and says so when it still holds.
+    // other workloads, and says so when it still holds.
     let holds = |on: &tenir_githost::drafted::CardOnMain<'_>| -> Result<(), String> {
         check(on)?;
         println!("{}", tenir_githost::drafted::card_holds_words(on.moved));
