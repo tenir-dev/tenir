@@ -62,9 +62,8 @@ pub struct Scenario {
     pub request: Option<Request>,
     /// The requests of an agent's scenario, and the suspends between them.
     /// Every run is a fresh session, and its steps go to that one session in
-    /// order. Not run yet: Tenir's trial of an agent asks its ready path alone,
-    /// and Tenir runs no proof of an agent, so its scenario's requests and
-    /// suspend steps are accepted and not run.
+    /// order. Tenir's proof of a placed agent runs them, through the door's
+    /// candidate route of the version under proof.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<Step>,
     /// How a run of a task is judged, or the answer to an agent's single
@@ -134,9 +133,8 @@ pub enum Method {
 /// One step of an agent's scenario: a request with the check on its answer,
 /// or a suspend. A suspend step suspends the session and resumes it on the
 /// next request, which proves that what the agent keeps survives a suspend.
-/// Not run yet: Tenir's trial of an agent asks its ready path alone, and
-/// Tenir runs no proof of an agent, so an agent's scenario, its requests and
-/// its suspend steps are accepted and not run.
+/// Tenir's proof of a placed agent runs them: a suspend step sends the
+/// door's suspend call, and passes once the session's save is in storage.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
