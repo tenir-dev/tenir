@@ -3412,6 +3412,9 @@ where
     );
     let api = Api::default();
     let before = actors_now(cluster, &api).await?;
+    // The candidate sessions the team's session driver ended for the
+    // scenario account before the proof: the proof's are those after.
+    let ended_before = ended_candidates(&fault_worker::driver_log(cluster)?, agent);
     let owners = keeper.host.open_change_as(
         tenir_githost::NewChange {
             branch: format!("growth/{agent}-scenario"),
@@ -3482,7 +3485,8 @@ where
         opened == [want.clone()],
         "the keeper opened {opened:?}, not the proof's change {want:?} alone"
     );
-    // The proof's sessions: candidate actors, new, each its own.
+    // Agent Substrate's list, sampled each second, is a second witness: a
+    // run's session may live less than a second.
     let candidate = format!("{agent}--p");
     let fresh: Vec<&String> = seen
         .iter()
@@ -3491,11 +3495,6 @@ where
     trace.write(
         &format!("substrate/actors-during-the-proof-of-{agent}.txt"),
         &format!("before: {before:#?}\nseen while the proof ran: {seen:#?}\n"),
-    );
-    ensure!(
-        fresh.len() >= 2,
-        "while {w}'s proof ran, Agent Substrate listed {} new candidate actors of it: {seen:?}",
-        fresh.len()
     );
     ensure!(
         fresh.iter().all(|n| !before.contains(*n)),
@@ -3573,13 +3572,71 @@ where
             view.because
         );
     }
+    // Each run that ran had a fresh candidate session of its own, which the
+    // Job ended: the runs the proof's entry records, against the candidate
+    // sessions the team's session driver ended for the scenario account
+    // while it ran, read from the driver's own log, which misses none. None
+    // of them is a caller's: a caller's actor is no candidate, and was there
+    // before.
+    let ran: usize = proof
+        .steps
+        .iter()
+        .filter(|s| s.id.as_str() != tenir_keeper::agent_proof::RESUME_STEP)
+        .map(|s| {
+            s.checks
+                .iter()
+                .filter(|c| c.name.starts_with("run "))
+                .count()
+        })
+        .sum();
+    let log = fault_worker::driver_log(cluster)?;
+    trace.write(&format!("driver/log-after-the-proof-of-{agent}.txt"), &log);
+    let ended: Vec<String> = ended_candidates(&log, agent)
+        .into_iter()
+        .filter(|a| !ended_before.contains(a))
+        .collect();
+    ensure!(
+        ran >= 1 && ended.len() >= ran,
+        "{w}'s proof records {ran} runs, and the session driver ended {} candidate sessions of it for the scenario account while it ran: {ended:?}",
+        ended.len()
+    );
+    ensure!(
+        ended
+            .iter()
+            .all(|a| a.starts_with(&candidate) && !before.contains(a)),
+        "a session the proof ended was not a fresh candidate session: {ended:?}, before {before:?}"
+    );
+    let stopped = proof
+        .steps
+        .iter()
+        .find(|s| s.summary.contains("stopped after"))
+        .map(|s| format!("; {}", s.summary))
+        .unwrap_or_default();
     trace.say(format!(
-        "{w} is {:?} in the keeper's own words, {idle} s after alice's change merged (the runner's clock): {}; Agent Substrate listed {} new candidate actors of it while the proof ran, each its own and none a caller's: {fresh:?}",
+        "{w} is {:?} in the keeper's own words, {idle} s after alice's change merged (the runner's clock): {}. Its proof made {ran} runs{stopped}; the session driver ended {} fresh candidate sessions of it for the scenario account, each its own and none a caller's: {ended:?}; Agent Substrate's list, sampled each second, showed {} of them: {fresh:?}",
         view.state,
         view.because,
+        ended.len(),
         fresh.len()
     ));
     Ok(())
+}
+
+/// The candidate sessions of `agent` that the session driver's log says it
+/// ended for their caller, each once: what a proof's Job ends with `DELETE`.
+fn ended_candidates(log: &str, agent: &str) -> Vec<String> {
+    let said = format!("ended session {agent}--p");
+    let mut ended: Vec<String> = log
+        .lines()
+        .filter(|line| line.contains("(Caller)"))
+        .filter_map(|line| {
+            let at = line.find(&said)? + "ended session ".len();
+            line[at..].split_whitespace().next().map(str::to_owned)
+        })
+        .collect();
+    ended.sort();
+    ended.dedup();
+    ended
 }
 
 /// The names of growth's actors now.
