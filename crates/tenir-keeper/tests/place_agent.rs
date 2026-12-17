@@ -8347,3 +8347,60 @@ async fn a_plan_that_cannot_fit_is_said_and_told_to_the_team_once() {
     let (state, _) = notes_view(&keeper);
     assert_eq!(state, tenir_keeper::state::WorkloadState::Unmet);
 }
+
+/// A second head of a declaration, pushed while the first head's draft
+/// version is placed and its Job runs, waits for that draft version to come
+/// off, then is placed and tried: its card says it was tried, never that
+/// the gate refuses its draft version.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_head_waits_for_the_first_head_s_draft_version_then_is_tried() {
+    let record = all_placed();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let helper = keeper
+        .host
+        .open_change_as(declared_agent("helper"), "alice")
+        .unwrap();
+    // The first head's draft version is placed, and its Job runs.
+    tick_until(&keeper, &door, 12, |_| {
+        !tries.started.lock().unwrap().is_empty()
+    })
+    .await;
+    let first = trial_entries(&keeper);
+    assert_eq!(first.len(), 1, "{first:#?}");
+    // Another ready path: another draft version of the same agent.
+    keeper
+        .host
+        .push_to_change_as(
+            &helper,
+            helper_files("helper:1.0", "  ready: /ready\n"),
+            "alice",
+        )
+        .unwrap();
+    tick_until(&keeper, &door, 20, |_| {
+        tries.starts.load(std::sync::atomic::Ordering::SeqCst) == 2
+    })
+    .await;
+    let second = trial_entries(&keeper);
+    assert_eq!(second.len(), 1, "{second:#?}");
+    assert_ne!(second[0], first[0]);
+    assert_eq!(
+        second[0]
+            .serve
+            .ready
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("/ready")
+    );
+    *tries.seen.lock().unwrap() = Some(started_in(1_400));
+    tick_until(&keeper, &door, 16, |k| {
+        card_of(k, &helper).is_some() && trial_entries(k).is_empty()
+    })
+    .await;
+    let card = card_of(&keeper, &helper).unwrap();
+    assert!(!card.contains("not tried"), "{card}");
+    assert!(card.contains("tried once"), "{card}");
+}

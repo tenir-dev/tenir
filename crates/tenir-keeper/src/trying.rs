@@ -732,7 +732,12 @@ where
             missing.push(agent_trial::not_tried::team_has_no_agent(team));
         }
         if missing.is_empty() {
+            // An earlier head's draft version of the same agent comes off
+            // before this one is placed ([`Keeper::trial_changes`]): the
+            // record checked is the one this entry will be placed in.
             let mut next = platform.clone();
+            next.agents
+                .retain(|a| !(a.workload == entry.workload && a.trial.is_some()));
             next.agents.push(entry.clone());
             next.agents.sort_by(|a, b| a.workload.cmp(&b.workload));
             match execute::platform_files(main, &self.cluster, &self.packs, &next) {
