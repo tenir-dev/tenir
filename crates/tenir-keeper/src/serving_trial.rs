@@ -1552,9 +1552,10 @@ where
             .get(w)
             .is_none_or(|dir| dir.scenarios.is_empty())
         {
-            if self.proof_known(entry) {
-                self.end_proof(trials, entry).await;
-            }
+            // Whatever this keeper remembers: one that restarted knows
+            // nothing of a Job that runs. This is between the trial's pass
+            // and the switch, a tick or two.
+            self.end_proof(trials, entry).await;
             return Ok(Beside::Proven(None));
         }
         let not_serving = tried.not_serving();

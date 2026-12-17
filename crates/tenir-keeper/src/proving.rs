@@ -630,16 +630,6 @@ where
         Ok(waiting)
     }
 
-    /// Whether this keeper knows of a proof of `entry`'s version.
-    pub(crate) fn proof_known(&self, entry: &PlacedAgent) -> bool {
-        let Ok(version) = entry.version_name() else {
-            return false;
-        };
-        self.proving
-            .lock()
-            .is_ok_and(|p| p.by.contains_key(&(entry.workload.clone(), version)))
-    }
-
     /// Ends the proof of `entry`, a version placed beside the one that
     /// serves, once something is placed over it or its file goes: its Job
     /// is deleted, so that it holds neither the platform's one place for

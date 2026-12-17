@@ -9635,3 +9635,35 @@ async fn going_back_holds_to_a_verdict_of_the_same_template() {
     })
     .await;
 }
+
+/// The agent's last scenario taken away while its new version's proof runs
+/// beside, by a keeper that restarted and remembers nothing of that proof:
+/// its Job ends all the same, and the switch follows the trial. Fails when
+/// the Job is ended only from memory, and holds the platform's one place
+/// for proofs until its deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_the_last_scenario_taken_away_ends_the_proof_beside() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let (keeper, tries) = helper_kept(&dir, &record, &door).await;
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 2).await;
+    assert_eq!(proven_versions(&tries), ["v5ce1a3c5".to_owned()]);
+    drop(keeper);
+    let keeper = reopened(&dir, &door, &tries);
+    owner_changes(
+        &keeper.host,
+        Files::from([(
+            "workloads/growth/release-helper/scenarios/remember/scenario.yaml".to_owned(),
+            None,
+        )]),
+    )
+    .await;
+    let statuses = tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
+    assert_eq!(opened_titles(&statuses), [helper_switch("v5ce1a3c5")]);
+    assert!(proven_versions(&tries).is_empty(), "its Job is gone");
+    assert_eq!(proof_starts(&tries), 2);
+}
