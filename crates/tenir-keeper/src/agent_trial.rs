@@ -359,7 +359,8 @@ pub struct Tried {
 /// owner named, only those the charter already lets the team reach; no
 /// repository and no other agent. It keeps the draft's image, ready path,
 /// kept directories and times. `declared` is the owner's own file, whose
-/// hosts alone the trial may get.
+/// hosts alone the trial may get. Where the charter names no registry, no
+/// trial is placed: the draft's image was not staged.
 pub fn entry(
     workload: &WorkloadRef,
     draft: &Workload,
@@ -370,6 +371,11 @@ pub fn entry(
     let size = charter
         .draft_allocation()
         .ok_or(not_tried::NO_DRAFT_ALLOCATION)?;
+    // The gate refuses a trial's entry on a cluster whose charter names no
+    // registry: its image would come from wherever its owner keeps it.
+    if charter.registry().is_none() {
+        return Err(not_tried::NO_REGISTRY.into());
+    }
     let allowed = charter.reach.get(&workload.team);
     let (hosts, outside): (Vec<Host>, Vec<Host>) = declared
         .reach
@@ -479,6 +485,11 @@ pub mod not_tried {
     /// The charter has no draft allocation.
     pub const NO_DRAFT_ALLOCATION: &str =
         "the charter has no draft allocation, the size a trial that no person approved runs at";
+    /// The gate refuses the trial's entry: what follows says why, in the
+    /// gate's words.
+    pub const GATE_REFUSES: &str = "the gate refuses its draft version";
+    /// The charter names no registry, where a trial's image is staged.
+    pub const NO_REGISTRY: &str = "the charter names no registry, and a trial that no person approved runs only an image Tenir staged there";
 
     /// `team` has no agent placed, so its objects are not on the cluster.
     pub fn team_has_no_agent(team: &Name) -> String {

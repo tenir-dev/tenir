@@ -355,8 +355,8 @@ fn version_faults(
 /// one session at most and one at once, at the charter's draft allocation
 /// whatever the declaration asks; of the hosts, only those the charter
 /// already lets the team reach, and no repository or other agent. Its image
-/// is pinned by digest and, where the charter names a registry, staged
-/// there. It is placed only for a team the charter lets run agents and
+/// is pinned by digest and staged in the charter's registry: on a cluster
+/// whose charter names none, no trial is placed. It is placed only for a team the charter lets run agents and
 /// whose objects are on the platform already, an agent of it placed, since
 /// a trial asks ops for nothing; and never over an accepted or placed agent
 /// of the same name, whose new versions are tried beside it.
@@ -370,18 +370,43 @@ fn trial_faults(
     use tenir_record::charter::WorkloadType;
     let w = &entry.workload;
     let mut faults = Vec::new();
+    // `trial` names the declaration's pull request, and a pull request's
+    // number is at least 1.
+    if entry.trial == Some(0) {
+        faults.push(format!(
+            "places a trial of {w} for the declaration 0, which no pull request is numbered"
+        ));
+    }
     if was.is_some_and(|was| was.trial.is_none()) {
         faults.push(format!(
             "places a trial of {w} over the placed agent: a placed agent's new version is tried beside it, as its next version, once it is accepted"
         ));
     }
-    if let Some(dir) = head.workload(w.team.as_str(), w.name.as_str())
-        && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
-    {
-        faults.push(format!(
-            "places a trial of {w}, which is accepted: Tenir tries an agent before it is proposed, and places an accepted one as it was accepted"
-        ));
-    }
+    // The declaration a trial runs is an open pull request, which the gate
+    // does not read: the record holds no file of the agent while it is
+    // tried. The gate refuses every change that leaves a workload's file
+    // only declared ("not ready to accept"), its scenarios' included, so a
+    // record holds such a file only where a change went in past the gate.
+    // A file of the same name that the record holds is one the trial must
+    // not run over: a task's, or an accepted agent's. The check of the
+    // image against a declared agent's file is for a record that went
+    // past the gate that way, and is kept for it.
+    let declared = match head.workload(w.team.as_str(), w.name.as_str()) {
+        None => None,
+        Some(dir) if !dir.workload.is_agent() => {
+            faults.push(format!(
+                "places a trial of {w}, whose file in the record is not an agent's: a trial runs a declared agent's image"
+            ));
+            None
+        }
+        Some(dir) if dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared => {
+            faults.push(format!(
+                "places a trial of {w}, which is accepted: Tenir tries an agent before it is proposed, and places an accepted one as it was accepted"
+            ));
+            None
+        }
+        Some(dir) => Some(&dir.workload),
+    };
     if !before.is_some_and(|b| {
         b.agents
             .iter()
@@ -434,6 +459,13 @@ fn trial_faults(
                     "places a trial of {w}: the charter does not allow agents (mayRun has no type agent)"
                 ));
             }
+            // A trial runs a team member's declaration.
+            if !charter.people.teams.contains_key(&w.team) {
+                faults.push(format!(
+                    "places a trial of {w} for {}, a team the charter does not name: a trial runs a declaration of a member of the team",
+                    w.team
+                ));
+            }
             match charter.draft_allocation() {
                 Some(draft)
                     if draft.cpu == entry.allocation.cpu
@@ -461,15 +493,47 @@ fn trial_faults(
                     w.team
                 ));
             }
-            if let Some(registry) = charter.registry() {
-                let under = format!("{}/", registry.wraps().as_str().trim_end_matches('/'));
-                if !entry.image.as_str().starts_with(&under) {
-                    faults.push(format!(
-                        "places a trial of {w} with the image {}, which is not staged under {}",
-                        entry.image,
-                        registry.wraps()
-                    ));
+            match charter.registry() {
+                Some(registry) => {
+                    let under = format!("{}/", registry.wraps().as_str().trim_end_matches('/'));
+                    if !entry.image.as_str().starts_with(&under) {
+                        faults.push(format!(
+                            "places a trial of {w} with the image {}, which is not staged under {}",
+                            entry.image,
+                            registry.wraps()
+                        ));
+                    } else if entry.image.name()[under.len()..].contains('/') {
+                        // The stage writes an image directly under the
+                        // registry's path, at the last part of its name.
+                        faults.push(format!(
+                            "places a trial of {w} with the image {}, which is not directly under {}: Tenir stages an image there, at the last part of its declared name",
+                            entry.image,
+                            registry.wraps()
+                        ));
+                    } else if let Some(declared) = declared {
+                        // The stage copies the declared image, for the
+                        // nodes' architecture, to the registry under the
+                        // last part of its name, by that image's digest.
+                        // That digest is the declared one only where the
+                        // declaration pins a single image: a tag, or an
+                        // index's digest, gives the gate, which reads no
+                        // registry, nothing to compare it with.
+                        let last = declared.image.name().rsplit('/').next().unwrap_or_default();
+                        let staged = format!("{under}{last}");
+                        if entry.image.name() != staged {
+                            faults.push(format!(
+                                "places a trial of {w} with the image {}, which is not its declared image {} as Tenir stages it, at {staged}: a trial runs the declared agent's own image",
+                                entry.image, declared.image
+                            ));
+                        }
+                    }
                 }
+                // No person approves a trial, so the image it runs comes
+                // from the registry the charter names, where Tenir staged
+                // it, and from nowhere else.
+                None => faults.push(format!(
+                    "places a trial of {w} on a cluster whose charter names no registry: a trial runs only an image Tenir staged in the charter's registry"
+                )),
             }
         }
     }
@@ -1255,5 +1319,156 @@ mod tests {
             .workloads
             .push(second);
         assert!(!placed_new_team(&head, &two, "growth/triage-two"));
+    }
+
+    /// `record` under a charter that names no registry, neither as
+    /// `registry` nor as `mustReuse.registry`.
+    fn without_registry(mut record: Snapshot) -> Snapshot {
+        let charter = record.charters.get_mut(&lab()).unwrap();
+        charter.registry = None;
+        charter.must_reuse.registry = None;
+        record
+    }
+
+    /// A trial runs only an image staged in the charter's registry: on a
+    /// cluster whose charter names none, its entry is refused, whatever
+    /// image it names, and nothing else of it is.
+    #[test]
+    fn no_trial_where_the_charter_names_no_registry() {
+        let base = without_registry(declared_with(Vec::new()));
+        let head = without_registry(declared_with(vec![trial_entry()]));
+        assert_eq!(
+            faults(&base, &head),
+            [
+                "places a trial of growth/release-helper on a cluster whose charter names no registry: a trial runs only an image Tenir staged in the charter's registry"
+            ]
+        );
+        // Its entry still comes off.
+        assert_eq!(faults(&head, &base), Vec::<String>::new());
+    }
+
+    /// `record` with release-helper's file changed by `edit`.
+    fn helper_file(
+        mut record: Snapshot,
+        edit: &dyn Fn(&mut tenir_record::workload::Workload),
+    ) -> Snapshot {
+        let w = WorkloadRef::parse("growth/release-helper").unwrap();
+        edit(&mut record.workloads.get_mut(&w).unwrap().workload);
+        record
+    }
+
+    /// A trial runs a declared agent's image. While it is tried, the
+    /// declaration is an open pull request and the record holds no file of
+    /// the agent, which the gate cannot read: the trial passes on its own
+    /// form. A file of the same name in the record that is a task's is
+    /// refused, as an accepted agent's is; and where the record holds the
+    /// declared agent's file, the trial's image is that file's image as the
+    /// stage names it: under the charter's registry, at the last part of
+    /// the declared name, whatever tag or digest it was declared by.
+    #[test]
+    fn a_trial_is_held_to_the_declared_agent_the_record_holds() {
+        let w = WorkloadRef::parse("growth/release-helper").unwrap();
+        let base = declared_with(Vec::new());
+        let head = declared_with(vec![trial_entry()]);
+        // No file: the declaration is a pull request of its own.
+        let mut unheld = (base.clone(), head.clone());
+        unheld.0.workloads.remove(&w);
+        unheld.1.workloads.remove(&w);
+        assert_eq!(faults(&unheld.0, &unheld.1), Vec::<String>::new());
+        // A task's file.
+        let task = |f: &mut tenir_record::workload::Workload| {
+            f.workload_type = tenir_record::charter::WorkloadType::Task;
+        };
+        assert_eq!(
+            faults(
+                &helper_file(base.clone(), &task),
+                &helper_file(head.clone(), &task)
+            ),
+            [
+                "places a trial of growth/release-helper, whose file in the record is not an agent's: a trial runs a declared agent's image"
+            ]
+        );
+        // The declared image by a tag, or by another digest, stages to the
+        // same name: the trial passes.
+        for declared in [
+            "ghcr.io/acme/release-helper:1.4",
+            "docker.io/acme/tools/release-helper@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        ] {
+            let image = |f: &mut tenir_record::workload::Workload| {
+                f.image = ImageRef::parse(declared).unwrap();
+            };
+            assert_eq!(
+                faults(
+                    &helper_file(base.clone(), &image),
+                    &helper_file(head.clone(), &image)
+                ),
+                Vec::<String>::new(),
+                "{declared}"
+            );
+        }
+        // Another declared image: refused.
+        let other = |f: &mut tenir_record::workload::Workload| {
+            f.image = ImageRef::parse("ghcr.io/acme/notes:1.0").unwrap();
+        };
+        assert_eq!(
+            faults(
+                &helper_file(base.clone(), &other),
+                &helper_file(head.clone(), &other)
+            ),
+            [format!(
+                "places a trial of growth/release-helper with the image {HELPER}, which is not its declared image ghcr.io/acme/notes:1.0 as Tenir stages it, at ghcr.io/acme/agents/notes: a trial runs the declared agent's own image"
+            )]
+        );
+    }
+
+    /// The stage writes an image directly under the charter's registry
+    /// path, at the last part of its name: a trial's image deeper under it
+    /// is refused, whether the record holds a file of the agent or not.
+    #[test]
+    fn a_trial_s_image_is_directly_under_the_registry() {
+        let w = WorkloadRef::parse("growth/release-helper").unwrap();
+        let deeper = HELPER.replace("agents/release-helper", "agents/growth/release-helper");
+        let mut entry = trial_entry();
+        entry.image = ImageRef::parse(&deeper).unwrap();
+        let said = format!(
+            "places a trial of growth/release-helper with the image {deeper}, which is not directly under ghcr.io/acme/agents: Tenir stages an image there, at the last part of its declared name"
+        );
+        let base = declared_with(Vec::new());
+        let head = declared_with(vec![entry]);
+        assert_eq!(faults(&base, &head), std::slice::from_ref(&said));
+        let mut unheld = (base, head);
+        unheld.0.workloads.remove(&w);
+        unheld.1.workloads.remove(&w);
+        assert_eq!(faults(&unheld.0, &unheld.1), [said]);
+    }
+
+    /// A trial's entry names a pull request, numbered from 1, and a team
+    /// the charter names: a trial runs a member's declaration.
+    #[test]
+    fn a_trial_names_a_pull_request_and_a_team_of_the_charter() {
+        let base = declared_with(Vec::new());
+        let mut zero = trial_entry();
+        zero.trial = Some(0);
+        assert_eq!(
+            faults(&base, &declared_with(vec![zero])),
+            [
+                "places a trial of growth/release-helper for the declaration 0, which no pull request is numbered"
+            ]
+        );
+        // growth's members gone from the charter, its placed agent kept.
+        let unnamed = |mut record: Snapshot| {
+            let charter = record.charters.get_mut(&lab()).unwrap();
+            charter
+                .people
+                .teams
+                .remove(&tenir_record::Name::new("growth").unwrap());
+            record
+        };
+        assert_eq!(
+            faults(&unnamed(base), &unnamed(declared_with(vec![trial_entry()]))),
+            [
+                "places a trial of growth/release-helper for growth, a team the charter does not name: a trial runs a declaration of a member of the team"
+            ]
+        );
     }
 }
