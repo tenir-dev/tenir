@@ -1763,9 +1763,17 @@ async fn commit_draft(
         .ok_or_else(|| Error::Host("GitHub gave no commit for Tenir's draft".into()))
 }
 
-/// Whether a path is of the record that the gate's dry run reads: the
-/// charter, the decisions, the workloads and each platform's file, not the
-/// generated trees.
+/// Whether a path is of the record that the gate's dry run of a card reads:
+/// the charter, the decisions, the workloads and each platform's file. Its
+/// two sides are main as it is and main with the declaration's folder
+/// replaced, so they differ in that folder alone. Beside the changes, the
+/// gate reads only the charter, the workloads, the decisions a change names
+/// and the platform file (a draft's expiry, whether a cluster is empty).
+/// The changelog is read only for a first build, and patches, generated
+/// trees, the gate's workflow and CODEOWNERS only as changes of their own:
+/// none is a change here, so leaving them out of both sides changes no
+/// verdict. The errors the gate finds in a platform file's settings do not
+/// reach the dry run, which reads verdicts alone.
 fn record_part(path: &str) -> bool {
     matches!(
         tenir_record::RecordPath::parse(path),

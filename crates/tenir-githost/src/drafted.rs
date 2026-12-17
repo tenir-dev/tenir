@@ -244,10 +244,13 @@ pub fn card_holds_words(paths: &[String]) -> String {
 
 /// What `tenir accept` says when main moved since Tenir's card in the
 /// team's other workloads, and the card said again over main as it is says
-/// something else: it stops, and Tenir posts a new card.
+/// something else: it stops, and Tenir posts a new card. The comparison is
+/// made by this binary and by the keeper's, each with its own packs: where
+/// they are not the same version they may read the card differently, and
+/// the keeper, whose card still holds by its reading, posts none.
 pub fn card_changed_words(number: u64, paths: &[String], what: &str) -> String {
     format!(
-        "main moved since Tenir's card on pull request #{number}, in the team's other workloads ({}), and what the card says no longer holds: {what}. Tenir posts a new card on main as it is now; read it, then accept again",
+        "main moved since Tenir's card on pull request #{number}, in the team's other workloads ({}), and what the card says no longer holds: {what}. Tenir posts a new card on main as it is now; read it, then accept again. If no new card comes, this tenir and Tenir's keeper read the card differently: update tenir to the keeper's version",
         paths.join(", ")
     )
 }

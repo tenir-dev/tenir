@@ -2400,7 +2400,8 @@ async fn accept_stops_when_main_moved_in_the_charter_or_in_what_the_card_says() 
             if let Some(Err(what)) = check {
                 assert!(
                     error.contains("in the team's other workloads")
-                        && error.contains(&format!("no longer holds: {what}")),
+                        && error.contains(&format!("no longer holds: {what}"))
+                        && error.contains("If no new card comes, this tenir and Tenir's keeper read the card differently: update tenir to the keeper's version"),
                     "{error}"
                 );
             }
