@@ -1019,7 +1019,7 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
     let _ = writeln!(out, "Asks you first:  {asks}");
     let _ = writeln!(
         out,
-        "Not covered:     the quality of answers · token spend · work that goes on after an answer · new versions and retiring, which are not built: a placed agent stays as first placed"
+        "Not covered:     the quality of answers · token spend · work that goes on after an answer · retiring, which is not built: a placed agent is not taken off"
     );
     let resume = serve
         .resume_within

@@ -1,0 +1,7 @@
+# Tenir places release-helper's accepted new image beside the version that serves, as its next version: new sessions still get the old one, and the new one is tried before it serves anyone. A placement again, of the charter's class.
+base: agents-new-version
+author: tenir[bot]
+passes: true
+expect:
+  - { change: "workload growth/release-helper replaced on lab: next", outcome: allowed, class: workload-same-version, why: authority.workload-same-version is alone }
+  - { change: generated platform/lab/apps/growth/release-helper.yaml changed, outcome: allowed }

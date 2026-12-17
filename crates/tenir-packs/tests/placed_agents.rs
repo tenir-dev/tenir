@@ -1157,7 +1157,7 @@ fn the_keeper_s_right_in_a_team_s_namespace_comes_with_its_guard() {
     for needed in [
         "serviceAccountName == 'tenir-trial'",
         "!has(c.command) && !has(c.workingDir)",
-        "size(object.spec.template.spec.containers[0].args) == 7",
+        "(size(object.spec.template.spec.containers[0].args) == 7 || (size(object.spec.template.spec.containers[0].args) == 8 && object.spec.template.spec.containers[0].args[7] == '--per-tenant'))",
         "args[2].matches('^https://agents[.]tenir-door[.]svc/growth/",
         "!has(c.lifecycle) && !has(c.livenessProbe) && !has(c.readinessProbe) && !has(c.startupProbe)",
         "restartPolicy == 'Never'",

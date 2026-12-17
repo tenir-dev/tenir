@@ -67,6 +67,7 @@ pub fn judge(
         message: m.message,
     }));
     head_errors.extend(placements(&base, &head));
+    head_errors.extend(crate::render::agent::back_faults(&base, &head));
     head_errors.extend(starts(&base, &head, &base_commit));
     head_errors.extend(more(&base, &head));
     Ok(verdict(

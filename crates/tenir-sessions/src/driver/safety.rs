@@ -2544,3 +2544,44 @@ async fn the_trial_account_reaches_a_draft_version_on_trial_and_nothing_else() {
         .unwrap();
     assert_eq!(opened.kind, Kind::Candidate);
 }
+
+/// A new version beside an agent that serves per tenant keeps the agent's
+/// `per`: the trial account, listed among the file's callers while the
+/// version is beside, names no session, and is admitted on the candidate
+/// route as its own tenant; its end resolves the same actor, and ends it.
+/// A request that names a session is refused there, as for any caller of
+/// an agent that serves per tenant. Fails when the trial account must name
+/// a session, which such an agent refuses with 400.
+#[tokio::test]
+async fn the_trial_account_is_its_own_tenant_on_a_per_tenant_agent_s_candidate_route() {
+    let r = rig().await;
+    let trial = tenir_record::agent::trial_caller(&tenir_record::Name::new(TEAM).unwrap()).unwrap();
+    let mut f = notes_file();
+    f.settings.per = tenir_record::agent::Per::Tenant;
+    f.settings.callers.push(trial.clone());
+    let beside = read(&f);
+    let error = open(&r, &beside, &session(&trial, "t").on("v2"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, OpenError::BadRequest(BadRequest::NotTaken { .. })),
+        "{error:?}"
+    );
+    let opened = open(&r, &beside, &bare(&trial).on("v2")).await.unwrap();
+    assert_eq!(opened.kind, Kind::Candidate);
+    let actor = opened.actor.name().to_owned();
+    assert_eq!(r.fake.actors(TEAM).len(), 1);
+    // The end the trial's Job sends: the same request, on `_tenir/session`.
+    let admitted = r
+        .driver
+        .admit(&beside, &bare(&trial).on("v2").ask())
+        .unwrap();
+    assert_eq!(admitted.actor, actor);
+    let ended = r
+        .driver
+        .end_session(&beside, &admitted.actor, EndFor::Caller)
+        .await
+        .unwrap();
+    assert!(matches!(ended, Ended::Deleted(_)), "{ended:?}");
+    assert!(r.fake.actors(TEAM).is_empty());
+}

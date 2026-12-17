@@ -499,6 +499,17 @@ pub trait Probe {
         let _ = (namespace, deployment, container);
         async { Err("this probe reads no Deployment's arguments".to_owned()) }
     }
+    /// The template of each actor in an atespace, as Agent Substrate lists
+    /// them: every actor, in any state, a candidate session's too. The
+    /// keeper reads it as Agent Substrate's global viewer, which is a viewer
+    /// of every atespace, and a viewer may list an atespace's actors.
+    fn actor_templates(
+        &self,
+        atespace: &str,
+    ) -> impl Future<Output = Result<Vec<String>, String>> + Send {
+        let _ = atespace;
+        async { Err("this probe has no access to Agent Substrate's API".to_owned()) }
+    }
     /// Agent Substrate's access policy, the global one or an atespace's.
     fn access_policy(
         &self,
@@ -2368,6 +2379,10 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
             )
             .await,
         )
+    }
+
+    async fn actor_templates(&self, atespace: &str) -> Result<Vec<String>, String> {
+        self.probe.actor_templates(atespace).await
     }
 
     async fn driver_holds(

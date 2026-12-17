@@ -9,7 +9,9 @@
 //! checked against the cluster's trust bundle:
 //!
 //! 1. `GET <candidate route><ready path>` with `Tenir-Session:`
-//!    [`tenir_keeper::agent_trial::SESSION`], again at once while Agent
+//!    [`tenir_keeper::agent_trial::SESSION`] (with none for an agent that
+//!    serves per tenant, `--per-tenant`: the trial account is then its own
+//!    tenant), again at once while Agent
 //!    Substrate's router answers that the session is still resuming or that
 //!    no worker has room, and again after a pause while the door or the
 //!    session driver answers in the agent's stead (a route not served yet, a
@@ -72,6 +74,12 @@ pub struct AgentTrial {
     /// How long the trial asks before it ends without a start, in seconds.
     #[arg(long, default_value_t = tenir_keeper::agent_trial::START_WITHIN_SECONDS)]
     pub within_seconds: u64,
+    /// The agent serves per tenant: the trial names no session, so the
+    /// trial account is its own tenant on the candidate route. The session
+    /// driver answers a per-tenant agent's request that names a session
+    /// with 400.
+    #[arg(long)]
+    pub per_tenant: bool,
 }
 
 pub fn run(args: &AgentTrial) -> anyhow::Result<ExitCode> {
@@ -107,12 +115,15 @@ async fn trial(args: &AgentTrial) -> Seen {
         }
     };
     let within = Duration::from_secs(args.within_seconds);
+    let per_tenant = args.per_tenant;
     let asked = ask_until(within, |timeout| {
-        let request = client
+        let mut request = client
             .get(ready.clone())
             .header(AUTHORIZATION, token.clone())
-            .header(SESSION_HEADER, SESSION)
             .timeout(timeout);
+        if !per_tenant {
+            request = request.header(SESSION_HEADER, SESSION);
+        }
         async move {
             match request.send().await {
                 Ok(answer) => {
@@ -150,13 +161,14 @@ async fn trial(args: &AgentTrial) -> Seen {
     })
     .await;
     seen.answers = asked.answers;
-    let end = client
+    let mut end = client
         .delete(end)
         .header(AUTHORIZATION, token)
-        .header(SESSION_HEADER, SESSION)
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await;
+        .timeout(Duration::from_secs(30));
+    if !per_tenant {
+        end = end.header(SESSION_HEADER, SESSION);
+    }
+    let end = end.send().await;
     seen.ended = end.ok().map(|a| a.status().as_u16());
     seen
 }
@@ -417,6 +429,7 @@ mod tests {
             token_file: "/t".into(),
             ca_file: "/c".into(),
             within_seconds: 45,
+            per_tenant: false,
         }
     }
 
@@ -464,9 +477,20 @@ mod tests {
             "https://agents.tenir-door.svc/growth/notes/_candidate/v1a2b3c4d",
             "/healthz",
         );
-        let line = Line::try_parse_from(std::iter::once("tenir".to_owned()).chain(job)).unwrap();
+        let line =
+            Line::try_parse_from(std::iter::once("tenir".to_owned()).chain(job.clone())).unwrap();
         let Command::AgentTrial(args) = line.command;
         assert_eq!(args.ready, "/healthz");
+        assert!(!args.per_tenant);
+        // The one argument the guard admits after the seven.
+        let per_tenant = Line::try_parse_from(
+            std::iter::once("tenir".to_owned())
+                .chain(job)
+                .chain([tenir_packs::render::session_driver::TRIAL_PER_TENANT.to_owned()]),
+        )
+        .unwrap();
+        let Command::AgentTrial(args) = per_tenant.command;
+        assert!(args.per_tenant);
         assert_eq!(
             args.within_seconds,
             tenir_keeper::agent_trial::START_WITHIN_SECONDS

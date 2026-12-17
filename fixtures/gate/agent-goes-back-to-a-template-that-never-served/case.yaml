@@ -1,0 +1,8 @@
+# Going back to release-helper's earlier version after a charter change of the model credential's variable: its form now renders another template than the one it served with, which never served, so it is refused; the keeper places that form beside as a new version, to be tried.
+base: agents-gone-back-after-a-charter-change
+author: tenir[bot]
+passes: false
+errors: ["that template never served"]
+expect:
+  - { change: "workload growth/release-helper replaced on lab: earlier, image", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/release-helper.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
