@@ -1435,7 +1435,7 @@ mod tests {
         );
         let base = declared_with(Vec::new());
         let head = declared_with(vec![entry]);
-        assert_eq!(faults(&base, &head), [said.clone()]);
+        assert_eq!(faults(&base, &head), std::slice::from_ref(&said));
         let mut unheld = (base, head);
         unheld.0.workloads.remove(&w);
         unheld.1.workloads.remove(&w);
