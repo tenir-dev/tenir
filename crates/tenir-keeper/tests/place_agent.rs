@@ -8706,13 +8706,13 @@ async fn a_charter_change_between_the_proof_and_the_switch_proves_the_version_ag
             .collect::<Vec<_>>()
     };
     let before = template(&keeper);
-    assert_eq!(before.len(), 1);
+    assert_eq!(before.len(), 2, "the version that serves and the new one");
     credential_env_changes(&keeper).await;
     tick_until(&keeper, &door, 40, |k| helper_entry(k).next.is_none()).await;
     assert_eq!(starts(&tries), 2, "tried again");
     assert_eq!(proof_starts(&tries), 3, "proven again");
     let after = template(&keeper);
-    assert_eq!(after.len(), 2, "{after:?}");
+    assert_eq!(after.len(), 3, "{after:?}");
     assert!(after.iter().any(|t| !before.contains(t)), "{after:?}");
 }
 
@@ -8932,18 +8932,6 @@ async fn a_version_that_keeps_failing_beside_tells_the_team_once() {
     assert!(helper_entry(&keeper).next.is_some());
 }
 
-/// How many posts the server received that say `words`.
-async fn posts_saying(server: &wiremock::MockServer, words: &str) -> usize {
-    server
-        .received_requests()
-        .await
-        .unwrap_or_default()
-        .iter()
-        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
-        .filter(|b| b.contains(words))
-        .count()
-}
-
 /// release-helper switched from v1 to v5ce1a3c5 and back to v1, with a
 /// session left on v1 so that it stays live. The keeper.
 async fn helper_back_to_v1(
@@ -9086,4 +9074,16 @@ async fn the_last_scenario_taken_away_while_a_version_is_beside_lets_the_trial_s
     assert_eq!(opened_titles(&statuses), [helper_switch("v5ce1a3c5")]);
     assert!(proven_versions(&tries).is_empty(), "its Job is gone");
     assert_eq!(proof_starts(&tries), 2);
+}
+
+/// How many posts the server received that say `words`.
+async fn posts_saying(server: &wiremock::MockServer, words: &str) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .filter(|b| b.contains(words))
+        .count()
 }

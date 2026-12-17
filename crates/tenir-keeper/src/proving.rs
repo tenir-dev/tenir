@@ -127,9 +127,7 @@ struct Memory {
 #[derive(Debug, Default)]
 pub struct Proving {
     by: BTreeMap<(WorkloadRef, Name), Memory>,
-    /// The change that placed each agent's entry, by the entry's hash, and
-    /// whether that change gave new sessions an earlier version again.
-    placed: BTreeMap<WorkloadRef, (String, Option<u64>, bool)>,
+    placed: BTreeMap<WorkloadRef, (String, Option<u64>)>,
     /// The refusal of each agent's plan the team was told of, so that it is
     /// told once.
     refused: BTreeMap<WorkloadRef, String>,
@@ -481,17 +479,9 @@ where
             {
                 continue;
             }
-            let (placed, back) = self.placed_by(entry, &dir.workload).await;
-            let latest = agent_proof::proof(record, cluster, entry);
-            if latest.is_some_and(|p| agent_proof::proves(p, placed)) {
-                continue;
-            }
-            // An earlier version that serves new sessions again, without a
-            // trial, is not proven again either while its verdict stands:
-            // its name stayed live since that verdict, so no other form had
-            // it. One that has none is proven now, as the version that
-            // serves.
-            if back && latest.is_some() {
+            let placed = self.placed_by(entry, &dir.workload).await;
+            let template = crate::materialise::serving_template(entry, charter);
+            if agent_proof::stands(record, cluster, entry, template.as_deref(), placed) {
                 continue;
             }
             let branch = branch(&self.branch_prefix, entry, placed);
@@ -610,9 +600,14 @@ where
                     finished,
                     ..
                 } => {
-                    let proof = agent_proof::evidence(
+                    let mut proof = agent_proof::evidence(
                         entry, placed, charter, &plan, &seen, opened, finished,
                     );
+                    // The template it ran on, which a version that serves
+                    // again later is held to.
+                    if let Some(template) = &template {
+                        proof.reason = agent_proof::serving_reason(entry, template, placed);
+                    }
                     return self
                         .open_proof(record, entry, branch, &proof, None)
                         .await
@@ -697,53 +692,30 @@ where
 
     /// The number of the change that placed `entry`, whose accepted file is
     /// `file`: the change that placed it again, the change that placed it
-    /// beside the version that served then, or its first placement; and
-    /// whether that change gave new sessions an earlier version again.
-    /// Asked of the host once for each entry, and kept; `None` for an entry
-    /// that came onto main by no change of this keeper's.
+    /// beside the version that served then, or its first placement. Asked
+    /// of the host once for each entry, and kept; `None` for an entry that
+    /// came onto main by no change of this keeper's.
     async fn placed_by(
         &self,
         entry: &PlacedAgent,
         file: &tenir_record::workload::Workload,
-    ) -> (Option<u64>, bool) {
+    ) -> Option<u64> {
         let hash = crate::trying::entry_hash(entry);
         if let Some(found) = self.proving.lock().ok().and_then(|p| {
             p.placed
                 .get(&entry.workload)
-                .filter(|(h, ..)| *h == hash)
-                .map(|(_, n, back)| (*n, *back))
+                .filter(|(h, _)| *h == hash)
+                .map(|(_, n)| *n)
         }) {
             return found;
         }
         let number = crate::serving_trial::placement(&self.host, &self.branch_prefix, entry, file)
             .await
             .map(|(number, _)| number);
-        let back = match (number, entry.version_name()) {
-            (Some(number), Ok(version)) => self
-                .host
-                .find_change(&crate::materialise::again_branch(
-                    &self.branch_prefix,
-                    entry,
-                ))
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|found| {
-                    found.change.number == number
-                        && found.title
-                            == crate::materialise::back_title(
-                                &entry.workload,
-                                version.as_str(),
-                                &self.cluster,
-                            )
-                }),
-            _ => false,
-        };
         if let Ok(mut p) = self.proving.lock() {
-            p.placed
-                .insert(entry.workload.clone(), (hash, number, back));
+            p.placed.insert(entry.workload.clone(), (hash, number));
         }
-        (number, back)
+        number
     }
 
     /// Opens the change that brings `proof`, the entry of `entry`'s proof,

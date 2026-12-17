@@ -1424,10 +1424,26 @@ pub fn beside_reason(entry: &PlacedAgent, template: &str, placed: u64) -> String
     )
 }
 
-/// The template a proof of a version placed beside ran on, as its reason
-/// names it; nothing for any other proof.
+/// The reason of the proof of `entry`, the version that serves, placed by
+/// the change `placed` when it is known, whose runs met it on the actor
+/// template `template`.
+pub fn serving_reason(entry: &PlacedAgent, template: &str, placed: Option<u64>) -> String {
+    let placed = placed
+        .map(|n| format!("{PLACED_BY}{n}"))
+        .unwrap_or_default();
+    format!(
+        "{} serves {} on the platform{ON_TEMPLATE}{template}{placed}",
+        entry.workload, entry.image
+    )
+}
+
+/// The template a proof ran on, as its reason names it; nothing for a proof
+/// written before proofs named it.
 pub fn proven_template(proof: &tenir_record::ChangelogEntry) -> Option<&str> {
-    let (before, _) = proof.reason.rsplit_once(PLACED_BY)?;
+    let before = proof
+        .reason
+        .rsplit_once(PLACED_BY)
+        .map_or(proof.reason.as_str(), |(before, _)| before);
     Some(before.rsplit_once(ON_TEMPLATE)?.1)
 }
 
@@ -1456,6 +1472,56 @@ pub fn proof_beside<'r>(
         .map(|(_, e)| e)
         .filter(|e| placed_by(e) == Some(placed) && proven_template(e) == Some(template))
         .max_by_key(|e| e.opened_at)
+}
+
+/// Whether the latest verdict of `entry`, the version that serves, with
+/// the template `template`, placed by the change `placed`, stands, so that
+/// no proof of it runs. A verdict is of this version when it names its
+/// template, or names none, as one written before verdicts named theirs: a
+/// name its image gives can be had by another form of the image once the
+/// first was dropped, and that form's verdict is not this one's. It stands
+/// when it proves that placement; or when it names this template and
+/// another version of the agent was proven after it, so that this version
+/// served before, stopped, and serves new sessions again without a trial.
+/// An earlier version back with no verdict of it is proven as the version
+/// that serves.
+pub fn stands(
+    record: &tenir_record::Snapshot,
+    cluster: &Name,
+    entry: &PlacedAgent,
+    template: Option<&str>,
+    placed: Option<u64>,
+) -> bool {
+    let Some(latest) = proof(record, cluster, entry) else {
+        return false;
+    };
+    let named = proven_template(latest);
+    if named.is_none_or(|t| Some(t) == template) && proves(latest, placed) {
+        return true;
+    }
+    template.is_some() && named == template && proven_after(record, cluster, entry, latest)
+}
+
+/// Whether another version of `entry`'s agent was proven after `proof`, in
+/// `cluster`'s changelog: the version `proof` is of stopped serving new
+/// sessions since, and serves them again.
+pub fn proven_after(
+    record: &tenir_record::Snapshot,
+    cluster: &Name,
+    entry: &PlacedAgent,
+    proof: &tenir_record::ChangelogEntry,
+) -> bool {
+    let own = stem(entry);
+    record.changelog.iter().any(|((c, id), e)| {
+        c == cluster
+            && id.as_str().starts_with("prove-")
+            && e.workloads == [entry.workload.clone()]
+            && !id
+                .as_str()
+                .strip_prefix(&own)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+            && e.opened_at > proof.opened_at
+    })
 }
 
 /// When a proof's last step finished, or when it opened.
@@ -2293,6 +2359,14 @@ mod tests {
             at,
         );
         assert_eq!(proven_template(&proof), None);
+        // A serving version's proof names its template too, placed by a
+        // known change or not.
+        for placed in [Some(12), None] {
+            let mut serving = proof.clone();
+            serving.reason = serving_reason(&entry, "growth-notes-abc123", placed);
+            assert_eq!(proven_template(&serving), Some("growth-notes-abc123"));
+            assert_eq!(placed_by(&serving), placed);
+        }
         proof.reason = beside_reason(&entry, "growth-notes-abc123", 12);
         assert_eq!(placed_by(&proof), Some(12));
         assert_eq!(proven_template(&proof), Some("growth-notes-abc123"));
@@ -2308,6 +2382,91 @@ mod tests {
         assert!(proof_beside(&record, &cluster, &entry, 12, "growth-notes-abc123").is_some());
         assert!(proof_beside(&record, &cluster, &entry, 13, "growth-notes-abc123").is_none());
         assert!(proof_beside(&record, &cluster, &entry, 12, "growth-notes-def456").is_none());
+    }
+
+    /// A verdict of another form under the same name, which the image gives
+    /// both, does not stand for a version back: only one that names the
+    /// template it serves with, and after which another version was proven.
+    /// Fails when any verdict under the stem stands.
+    #[test]
+    fn a_version_back_stands_on_a_verdict_of_its_own_template_alone() {
+        let charter: tenir_record::Charter = tenir_record::from_yaml(include_str!(
+            "../../../fixtures/records/trees/agents-placed/charter/lab.yaml"
+        ))
+        .unwrap();
+        let (entry, _) = notes_entry(|t| t.to_owned());
+        let (other, _) = notes_entry(|t| t.replace("sha256:7a1c", "sha256:8b2d"));
+        let cluster = Name::new("lab").unwrap();
+        let at = |s: &str| tenir_record::values::Timestamp::parse(s).unwrap();
+        let verdict = |of: &PlacedAgent, template: &str, placed: u64, when: &str| {
+            let p = plan(&[(5, 4)], None);
+            let mut v = evidence(
+                of,
+                Some(placed),
+                &charter,
+                &p,
+                &seen(&["ppppp"], None),
+                at(when),
+                at(when),
+            );
+            v.reason = serving_reason(of, template, Some(placed));
+            v
+        };
+        let mut record = tenir_record::Snapshot::default();
+        let add = |record: &mut tenir_record::Snapshot,
+                   of: &PlacedAgent,
+                   v: tenir_record::ChangelogEntry| {
+            let n = record.changelog.len();
+            record.changelog.insert(
+                (
+                    cluster.clone(),
+                    tenir_record::Id::new(format!("{}-{n}", stem(of))).unwrap(),
+                ),
+                v,
+            );
+        };
+        add(
+            &mut record,
+            &entry,
+            verdict(&entry, "notes-aaaa", 1, "2026-12-15T09:00:00Z"),
+        );
+        // Placed back by another change than the one its verdict names.
+        assert!(!stands(
+            &record,
+            &cluster,
+            &entry,
+            Some("notes-aaaa"),
+            Some(7)
+        ));
+        add(
+            &mut record,
+            &other,
+            verdict(&other, "notes-bbbb", 2, "2026-12-15T10:00:00Z"),
+        );
+        assert!(stands(
+            &record,
+            &cluster,
+            &entry,
+            Some("notes-aaaa"),
+            Some(7)
+        ));
+        // Another form under the same name: no verdict of it.
+        assert!(!stands(
+            &record,
+            &cluster,
+            &entry,
+            Some("notes-cccc"),
+            Some(7)
+        ));
+        assert!(!stands(&record, &cluster, &entry, Some("notes-cccc"), None));
+        // Its own placement, its own template.
+        assert!(stands(
+            &record,
+            &cluster,
+            &entry,
+            Some("notes-aaaa"),
+            Some(1)
+        ));
     }
 
     /// The guard on the keeper's Jobs in a team's runs namespace admits the
