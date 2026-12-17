@@ -915,7 +915,9 @@ async fn accept_stops_when_it_cannot_read_a_neighbour_on_main() {
     assert!(
         error.contains(
             "this tenir cannot read the record on main (workloads/growth/helper/workload.yaml"
-        ) && error.contains("bring tenir to the keeper's version"),
+        ) && error.contains("bring tenir to the keeper's version")
+            && error.contains("no new card comes of this")
+            && !error.contains("Tenir posts a new card"),
         "{error}"
     );
     assert_eq!(

@@ -78,7 +78,7 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
     let check = tenir_api::card::card_check(super::packs()?);
     // Says again over main as it is what the card says that rests on the
     // other workloads, and says so when it still holds.
-    let holds = |on: &tenir_githost::drafted::CardOnMain<'_>| -> Result<(), String> {
+    let holds = |on: &tenir_githost::drafted::CardOnMain<'_>| -> Result<(), tenir_githost::drafted::NotSaid> {
         check(on)?;
         println!("{}", tenir_githost::drafted::card_holds_words(on.moved));
         Ok(())
@@ -163,11 +163,7 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
                             author: &found.author,
                             moved: &paths,
                         })
-                        .map_err(|what| {
-                            anyhow!(tenir_githost::drafted::card_changed_words(
-                                number, &paths, &what
-                            ))
-                        })?;
+                        .map_err(|what| anyhow!(what.words(number, &paths)))?;
                     }
                 }
                 let lacking = tenir_api::host::draft_lacking(

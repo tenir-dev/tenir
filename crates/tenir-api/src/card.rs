@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use tenir_charter::{Outcome, Request, Revision, verdict};
-use tenir_githost::drafted::{CardCheck, Draft};
+use tenir_githost::drafted::{CardCheck, Draft, NotSaid};
 use tenir_packs::Index;
 use tenir_record::charter::Allocation;
 use tenir_record::parse::from_yaml;
@@ -149,14 +149,14 @@ pub fn over_main(
 /// workload's file that does not read, as one that a newer `tenir` wrote
 /// with a field this one does not know: the loader leaves such a file out,
 /// and a comparison without it would say the card still holds.
-fn unreadable(errors: &[RecordError]) -> Result<(), String> {
+fn unreadable(errors: &[RecordError]) -> Result<(), NotSaid> {
     match errors
         .iter()
         .find(|e| e.path.starts_with("charter/") || e.path.starts_with("workloads/"))
     {
-        Some(e) => Err(format!(
-            "this tenir cannot read the record on main ({e}), so it cannot say the card again: bring tenir to the keeper's version"
-        )),
+        Some(e) => Err(NotSaid::Unread(format!(
+            "this tenir cannot read the record on main ({e}): bring tenir to the keeper's version"
+        ))),
         None => Ok(()),
     }
 }
@@ -167,7 +167,8 @@ fn unreadable(errors: &[RecordError]) -> Result<(), String> {
 /// main, as the gate judges the pull request once main is in it; and, for
 /// an agent whose draft proposed how many sessions run at once, how many
 /// fit next to the team's other workloads. `Err` says what the card says
-/// and what it would say now, where one differs. The charter is not
+/// and what it would say now, where one differs, or what could not be
+/// read. The charter is not
 /// compared here: a change of it stops `tenir accept` by itself.
 pub fn card_holds_on(
     card: &str,
@@ -176,11 +177,11 @@ pub fn card_holds_on(
     folder: &str,
     author: &str,
     packs: &Index,
-) -> Result<(), String> {
+) -> Result<(), NotSaid> {
     let folder = format!("{}/", folder.trim_end_matches('/'));
-    let draft = Draft::read(card).ok_or(
-        "Tenir's card holds no draft that can be read, so what it says cannot be said again",
-    )?;
+    let draft = Draft::read(card).ok_or_else(|| {
+        NotSaid::Unread("Tenir's card holds no draft that can be read".to_owned())
+    })?;
     let (with_draft, errors) = over_main(main, head, &folder, &draft.files);
     unreadable(&errors)?;
     // Read as the console reads the card's rows, so that a need over two
@@ -201,9 +202,9 @@ pub fn card_holds_on(
     )
     .unwrap_or_default();
     if said != now {
-        return Err(format!(
+        return Err(NotSaid::Differs(format!(
             "the card says it needs of ops: {said}; over main as it is now: {now}"
-        ));
+        )));
     }
     // An agent's draft proposes as many sessions at once as fit next to
     // the team's other workloads, where its owner wrote no allocation: one
@@ -227,10 +228,12 @@ pub fn card_holds_on(
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
         .and_then(|text| from_yaml::<Workload>(text).ok())
         .ok_or_else(|| {
-            format!("the card proposes sessions at once, and its drafted {file} cannot be read")
+            NotSaid::Unread(format!(
+                "the card proposes sessions at once, and its drafted {file} cannot be read"
+            ))
         })?;
     let charter = crate::actions::charter(main)
-        .map_err(|e| format!("the charter on main cannot be read: {e}"))?;
+        .map_err(|e| NotSaid::Unread(format!("the charter on main cannot be read: {e}")))?;
     if w.is_agent()
         && let Some(a) = &w.allocation
     {
@@ -258,9 +261,9 @@ pub fn card_holds_on(
             .collect();
         let now = now.join(" · ");
         if now != proposed {
-            return Err(format!(
+            return Err(NotSaid::Differs(format!(
                 "the card proposes {proposed}; over main as it is now: {now}"
-            ));
+            )));
         }
     }
     Ok(())
@@ -283,7 +286,7 @@ pub fn builtin_card_check() -> CardCheck {
         Ok(packs) => card_check(packs),
         Err(errors) => {
             let why = format!("the packs in this build are invalid: {errors:?}");
-            std::sync::Arc::new(move |_| Err(why.clone()))
+            std::sync::Arc::new(move |_| Err(NotSaid::Unread(why.clone())))
         }
     }
 }

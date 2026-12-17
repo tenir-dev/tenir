@@ -1526,9 +1526,7 @@ async fn prepare(
                 author: pull["user"]["login"].as_str().unwrap_or_default(),
                 moved: &paths,
             })
-            .map_err(|what| {
-                Error::Host(crate::drafted::card_changed_words(number, &paths, &what))
-            })?;
+            .map_err(|what| Error::Host(what.words(number, &paths)))?;
         }
     }
     let committed = commit_draft(client, base, &pull, &head, acceptance, signature).await?;

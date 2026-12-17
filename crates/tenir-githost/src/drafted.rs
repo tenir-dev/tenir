@@ -227,12 +227,33 @@ pub struct CardOnMain<'a> {
     pub moved: &'a [String],
 }
 
+/// Why a card was not found to hold over main as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotSaid {
+    /// Said again over main as it is, the card says something else, in
+    /// these words: Tenir makes the card again.
+    Differs(String),
+    /// What the comparison reads could not be read, in these words: no
+    /// new card comes of it.
+    Unread(String),
+}
+
+impl NotSaid {
+    /// What `tenir accept` says when it stops for this.
+    pub fn words(&self, number: u64, paths: &[String]) -> String {
+        match self {
+            NotSaid::Differs(what) => card_changed_words(number, paths, what),
+            NotSaid::Unread(what) => card_unread_words(number, paths, what),
+        }
+    }
+}
+
 /// Says again over main as it is what a card says that rests on other
-/// workloads: `Err` with what changed, in words, when it differs.
-pub type CardHolds<'a> = &'a (dyn Fn(&CardOnMain<'_>) -> Result<(), String> + Sync);
+/// workloads: `Err` with why it does not hold, when it does not.
+pub type CardHolds<'a> = &'a (dyn Fn(&CardOnMain<'_>) -> Result<(), NotSaid> + Sync);
 
 /// A [`CardHolds`] that an acceptance keeps, as the console and Slack do.
-pub type CardCheck = std::sync::Arc<dyn Fn(&CardOnMain<'_>) -> Result<(), String> + Send + Sync>;
+pub type CardCheck = std::sync::Arc<dyn Fn(&CardOnMain<'_>) -> Result<(), NotSaid> + Send + Sync>;
 
 /// What `tenir accept` says when main moved since Tenir's card in other
 /// workloads, and what the card says still holds.
@@ -252,6 +273,16 @@ pub fn card_holds_words(paths: &[String]) -> String {
 pub fn card_changed_words(number: u64, paths: &[String], what: &str) -> String {
     format!(
         "main moved since Tenir's card on pull request #{number}, in other workloads ({}), and what the card says no longer holds: {what}. Tenir posts a new card on main as it is now; read it, then accept again. If no new card comes, this tenir and Tenir's keeper read the card differently: update tenir to the keeper's version",
+        paths.join(", ")
+    )
+}
+
+/// What `tenir accept` says when main moved since Tenir's card in other
+/// workloads, and what the comparison reads could not be read: it stops,
+/// and no new card comes of it, since the keeper's card is not wrong.
+pub fn card_unread_words(number: u64, paths: &[String], what: &str) -> String {
+    format!(
+        "main moved since Tenir's card on pull request #{number}, in other workloads ({}), and tenir accept cannot say the card again over main as it is: {what}. Nothing is committed, and no new card comes of this: mend what cannot be read, then accept again",
         paths.join(", ")
     )
 }

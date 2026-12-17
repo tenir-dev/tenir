@@ -863,8 +863,12 @@ fn notes(check_app: Option<u64>) -> tenir_githost::github::Acceptance<'static> {
 
 /// The check of a card where a test expects none: main moved in nothing
 /// but the charter, or not at all.
-fn no_check(_: &tenir_githost::drafted::CardOnMain<'_>) -> Result<(), String> {
-    Err("no check in this test".into())
+fn no_check(
+    _: &tenir_githost::drafted::CardOnMain<'_>,
+) -> Result<(), tenir_githost::drafted::NotSaid> {
+    Err(tenir_githost::drafted::NotSaid::Differs(
+        "no check in this test".into(),
+    ))
 }
 
 async fn accept(
@@ -2398,7 +2402,9 @@ async fn accept_stops_when_main_moved_in_the_charter_or_in_what_the_card_says() 
                 on.author.to_owned(),
                 on.moved.to_vec(),
             ));
-            check.unwrap().map_err(str::to_owned)
+            check
+                .unwrap()
+                .map_err(|what| tenir_githost::drafted::NotSaid::Differs(what.to_owned()))
         };
         let mut acceptance = notes(Some(424242));
         if check.is_some() {
