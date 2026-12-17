@@ -53,6 +53,8 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ### Fixed
 
+- **A task waits for AX instead of breaking the platform file.** On a platform without AX, as one built for agents before its first task, or one whose AX install failed and was undone, the keeper wrapped and placed an accepted task, and then refused the platform file it had written, failing on every tick. The task now waits, and its status says what comes of AX: the install the keeper proposes, ops' answer to the decision its failed check opened, or ops' leaving it out.
+
 - **A comment of Tenir's that another account edited carries none of Tenir's marks.** On GitHub anyone with write access may edit any comment, and the comment keeps its author. The Git host now names, for each comment, who wrote it as it stands: its author while nobody else edited it, and its last editor once someone did, read with each page of comments through GitHub's GraphQL API. A trial's result, a card or a drafting mark that someone else wrote into Tenir's comment no longer counts as Tenir's, and a person's comment counts as theirs only while they wrote it last.
 
 - **Ops can take back a `leave`, and a decline, by removing its file from `main` in a pull request.** The gate allows the removal of a decision answered `leave` by the crew that owns it, and of a changelog entry whose outcome is `declined` by ops, and refuses every other removal. The keeper then asks again: it plans an undone change again, and for a change that still stands at a step later than the pause it asks again from that step at the step's next failed check. This holds on every platform, with tasks only too.
