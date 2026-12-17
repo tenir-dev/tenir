@@ -1085,6 +1085,11 @@ pub struct Acceptance<'a> {
     /// repository's variable `TENIR_VERIFY_APP_ID` gives it, as
     /// `docs/guides/gate-setup.md` sets it.
     pub check_app: Option<u64>,
+    /// Says again over main as it is what Tenir's card says that rests on
+    /// other workloads, when main moved there alone since the
+    /// card: the keeper makes the card again only where it no longer holds,
+    /// so every acceptance asks the same.
+    pub card_holds: crate::drafted::CardHolds<'a>,
 }
 
 /// Accepts a declaration in a person's name, with their token: commits to
@@ -1487,7 +1492,7 @@ async fn prepare(
         let files = moved["files"].as_array().cloned().unwrap_or_default();
         if files.len() >= COMPARED_FILES_MAX {
             return Err(Error::Host(format!(
-                "main moved since Tenir's card on pull request #{number} by {} files or more, more than GitHub lists of a comparison, so tenir accept cannot tell whether the charter or the team's other workloads changed, and the card may no longer hold: wait for Tenir's next card, or check them and merge it yourself",
+                "main moved since Tenir's card on pull request #{number} by {} files or more, more than GitHub lists of a comparison, so tenir accept cannot tell whether the charter or other workloads changed, and the card may no longer hold: wait for Tenir's next card, or check them and merge it yourself",
                 COMPARED_FILES_MAX
             )));
         }
@@ -1497,10 +1502,31 @@ async fn prepare(
             .filter(|p| crate::drafted::card_reads(p, acceptance.path))
             .map(str::to_owned)
             .collect();
-        if !paths.is_empty() {
+        if crate::drafted::charter_moved(&paths) {
             return Err(Error::Host(crate::drafted::card_moved_words(
                 number, &paths,
             )));
+        }
+        if !paths.is_empty() {
+            let folder = acceptance
+                .path
+                .rsplit_once('/')
+                .map_or(acceptance.path, |(dir, _)| dir);
+            let in_folder = |p: &str| p.starts_with(&format!("{folder}/"));
+            let main_files = files_at(client, base, &main, record_part).await?;
+            let head_files = files_at(client, base, &head, in_folder).await?;
+            let card = tenir_card(&comments, acceptance.bot)
+                .and_then(|c| c["body"].as_str())
+                .unwrap_or_default();
+            (acceptance.card_holds)(&crate::drafted::CardOnMain {
+                card,
+                main: &main_files,
+                head: &head_files,
+                folder,
+                author: pull["user"]["login"].as_str().unwrap_or_default(),
+                moved: &paths,
+            })
+            .map_err(|what| Error::Host(what.words(number, &paths)))?;
         }
     }
     let committed = commit_draft(client, base, &pull, &head, acceptance, signature).await?;
@@ -1733,6 +1759,77 @@ async fn commit_draft(
     committed
         .map(Some)
         .ok_or_else(|| Error::Host("GitHub gave no commit for Tenir's draft".into()))
+}
+
+/// Whether a path is of the record that the gate's dry run of a card reads:
+/// the charter, the decisions, the workloads and each platform's file. Its
+/// two sides are main as it is and main with the declaration's folder
+/// replaced, so they differ in that folder alone. Beside the changes, the
+/// gate reads only the charter, the workloads, the decisions a change names
+/// and the platform file (a draft's expiry, whether a cluster is empty).
+/// The changelog is read only for a first build, and patches, generated
+/// trees, the gate's workflow and CODEOWNERS only as changes of their own:
+/// none is a change here, so leaving them out of both sides changes no
+/// verdict. The errors the gate finds in a platform file's settings do not
+/// reach the dry run, which reads verdicts alone.
+fn record_part(path: &str) -> bool {
+    matches!(
+        tenir_record::RecordPath::parse(path),
+        Ok(tenir_record::RecordPath::Charter { .. }
+            | tenir_record::RecordPath::Decision { .. }
+            | tenir_record::RecordPath::Workload { .. }
+            | tenir_record::RecordPath::Scenario { .. }
+            | tenir_record::RecordPath::ScenarioFile { .. }
+            | tenir_record::RecordPath::Platform { .. })
+    )
+}
+
+/// The files at a revision whose paths `keep` takes, by path.
+async fn files_at(
+    client: &Octocrab,
+    base: &str,
+    revision: &str,
+    keep: impl Fn(&str) -> bool,
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>, Error> {
+    let tree: Value = client
+        .get(
+            format!("{base}/git/trees/{revision}?recursive=1"),
+            None::<&()>,
+        )
+        .await
+        .map_err(host)?;
+    if tree["truncated"].as_bool() == Some(true) {
+        return Err(Error::Host(format!(
+            "GitHub listed {revision} only in part, so tenir accept cannot read the record there whole"
+        )));
+    }
+    let mut files = std::collections::BTreeMap::new();
+    for entry in tree["tree"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["type"] == "blob")
+    {
+        let Some(path) = entry["path"].as_str().filter(|p| keep(p)) else {
+            continue;
+        };
+        // A file left out, or one too large for the contents API, whose
+        // content then comes back empty, would read as a record without
+        // it: what is said of the card again would be of another record.
+        let Some((bytes, _)) = read_at(client, base, path, revision).await? else {
+            return Err(Error::Host(format!(
+                "GitHub listed {path} at {revision} and did not give it, so tenir accept cannot read the record there whole"
+            )));
+        };
+        if bytes.is_empty() && entry["size"].as_u64().is_some_and(|size| size > 0) {
+            return Err(Error::Host(format!(
+                "GitHub gave {path} at {revision} empty, though it holds {} bytes, so tenir accept cannot read the record there whole",
+                entry["size"]
+            )));
+        }
+        files.insert(path.to_owned(), bytes);
+    }
+    Ok(files)
 }
 
 /// A file at a revision, with its blob's sha, or `None` where the revision
