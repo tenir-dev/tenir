@@ -1,4 +1,4 @@
-# Tenir places a trial of growth/triage, whose file in the record is a task's: refused, since a trial runs a declared agent's image.
+# Tenir places a trial of growth/triage, whose file in the record is a task's, only declared: refused, since a trial runs a declared agent's image.
 base: agents-placed-beside-a-task-and-a-draft
 author: tenir[bot]
 passes: false
