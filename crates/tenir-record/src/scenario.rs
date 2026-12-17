@@ -442,6 +442,20 @@ mod tests {
         ));
         assert!(has(
             &errors(&format!(
+                "steps:\n  - suspend: true\n    check: {{ answer: {{ status: 200 }} }}\n{step}"
+            )),
+            "steps[0].check",
+            "no answer to check"
+        ));
+        assert!(has(
+            &errors(&format!(
+                "steps:\n  - {{ request: {{ path: /x }}, suspend: true }}\n{step}"
+            )),
+            "steps[0]",
+            "a request or a suspend, not both"
+        ));
+        assert!(has(
+            &errors(&format!(
                 "settings: {{ A: b }}\n{request}check: {{ answer: {{ status: 200 }} }}\n"
             )),
             "settings",

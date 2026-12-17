@@ -1,0 +1,7 @@
+# The trial of release-helper, placed for the first time, passed: Tenir lets its callers in, which takes the mark trying off its entry and changes nothing else. Tenir's own, of no class.
+base: agents-tried
+author: tenir[bot]
+passes: true
+expect:
+  - { change: "agent growth/release-helper lets its callers in on lab", outcome: allowed, why: "Tenir's own notes in platform.yaml" }
+  - { change: "generated platform/lab/apps/growth/release-helper.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

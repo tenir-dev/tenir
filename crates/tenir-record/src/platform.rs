@@ -117,8 +117,14 @@ pub struct PlacedAgent {
     /// the trial reaches no other agent. No person approves it, so its
     /// entry names no caller and no model, runs one session at the charter's
     /// draft allocation, reaches only hosts the charter already lets the team
-    /// reach, and is placed only for a team with an agent placed. Tenir takes
-    /// it off as soon as the trial's result is read.
+    /// reach, and is placed only for a team with an agent placed. Its image is
+    /// the one Tenir staged in the charter's registry, pinned by its digest:
+    /// on a cluster whose charter names no registry, no trial is placed. While
+    /// it is tried, the declaration is a pull request of its own, and the
+    /// record holds no file of the agent; a file of the same name that the
+    /// record holds must be the declared agent's, and the entry's image is
+    /// that file's image as Tenir stages it. Tenir takes it off as soon as
+    /// the trial's result is read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<u64>,
     /// Set on an accepted agent's entry from its first placement until its

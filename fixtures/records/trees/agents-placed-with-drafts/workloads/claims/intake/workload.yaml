@@ -1,0 +1,18 @@
+kind: Workload
+version: v1alpha1
+type: agent
+team: claims
+image: ghcr.io/acme/agents/intake@sha256:c4e6a8b0d2f4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a4c6
+serve:
+  per: session
+  ready: /healthz
+  callers: ["pod:helpdesk/web"]
+  resumeWithin: 5s
+  answerWithin: 1m
+  suspendAfter: 10m
+  sessions: { max: 20, expireAfter: 7d }
+reach:
+  hosts: []
+pass: 4 of 5
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 4 }
+askFirst: [image, model, tools, hosts, agents, callers]

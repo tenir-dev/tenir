@@ -1,0 +1,40 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.2.0
+components:
+  - name: agent-substrate
+    pack: agent-substrate
+    version: v1.0.1
+    parameters:
+      routerIdentities: spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper
+      globalOwners: system:serviceaccount:ax-system:ax-server
+    reason: Tasks run in gVisor sandboxes on Agent Substrate.
+    workloads: [growth/release-notes]
+agents:
+- workload: growth/release-notes
+  image: >-
+    ghcr.io/acme/agents/notes@sha256:7a1c3e5f90b2d4f6a8c0e1b3d5f7092a4c6e8f0b1d3f5a7c9e0b2d4f6a8c1e3f
+  serve:
+    per: session
+    ready: /healthz
+    callers:
+    - pod:helpdesk/web
+    resumeWithin: 5s
+    answerWithin: 1m
+    suspendAfter: 10m
+    sessions:
+      max: 50
+      expireAfter: 7d
+  keep:
+    files:
+    - /data
+    saveEvery: 1h
+  reach:
+    hosts: []
+  allocation:
+    cpu: 250m
+    memory: 512Mi
+    atOnce: 5
+  placedAt: "2026-12-10T09:00:00Z"
+  trying: true

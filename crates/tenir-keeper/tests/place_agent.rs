@@ -4447,7 +4447,9 @@ async fn with_no_room_for_the_one_session_the_card_says_not_tried_and_nothing_ru
 /// Each condition of a trial that does not hold is said on the card, and
 /// the keeper places nothing and starts no Job for it: a team with no agent
 /// placed, a charter that does not let Tenir place the draft version alone,
-/// and no guard on the keeper's right.
+/// no guard on the keeper's right, and where the gate would refuse the
+/// trial's entry: a charter that names no registry, and a task's file of
+/// the declared agent's name on main.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_trial_that_would_need_a_person_s_approval_is_not_run_and_the_card_says_which_condition()
 {
@@ -4480,7 +4482,36 @@ async fn a_trial_that_would_need_a_person_s_approval_is_not_run_and_the_card_say
             "",
         )
     });
-    let cases: [Case; 6] = [
+    let no_registry = with_charter(&all_placed(), |c| {
+        c.replace("  registry: ghcr.io/acme/agents\n", "")
+    });
+    // A task's file of the declared agent's name on main, which plans
+    // nothing: the gate refuses a trial over it, and the keeper places none.
+    let task_of_the_name = with(
+        &all_placed(),
+        &Files::from([(
+            "workloads/growth/untried/workload.yaml".to_owned(),
+            Some(
+                b"kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/untried:1.0\n"
+                    .to_vec(),
+            ),
+        )]),
+    );
+    let cases: [Case; 8] = [
+        (
+            task_of_the_name,
+            None,
+            "growth",
+            "alice",
+            "the gate refuses its draft version: places a trial of growth/untried, whose file in the record is not an agent's",
+        ),
+        (
+            no_registry,
+            None,
+            "growth",
+            "alice",
+            "the charter names no registry, and a trial that no person approved runs only an image Tenir staged there",
+        ),
         (
             unbuilt,
             None,
@@ -8466,4 +8497,91 @@ async fn a_plan_that_cannot_fit_is_said_and_told_to_the_team_once() {
     assert!(told[0].contains("What fits: at most"), "{told:?}");
     let (state, _) = notes_view(&keeper);
     assert_eq!(state, tenir_keeper::state::WorkloadState::Unmet);
+}
+
+/// A second head of a declaration, pushed while the first head's draft
+/// version is placed and its Job runs, waits for that draft version to come
+/// off, then is placed and tried: its card says it was tried, never that
+/// the gate refuses its draft version.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_head_waits_for_the_first_head_s_draft_version_then_is_tried() {
+    let record = all_placed();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let helper = keeper
+        .host
+        .open_change_as(declared_agent("helper"), "alice")
+        .unwrap();
+    // The first head's draft version is placed, and its Job runs.
+    tick_until(&keeper, &door, 12, |_| {
+        !tries.started.lock().unwrap().is_empty()
+    })
+    .await;
+    let first = trial_entries(&keeper);
+    assert_eq!(first.len(), 1, "{first:#?}");
+    // Another ready path: another draft version of the same agent.
+    keeper
+        .host
+        .push_to_change_as(
+            &helper,
+            helper_files("helper:1.0", "  ready: /ready\n"),
+            "alice",
+        )
+        .unwrap();
+    tick_until(&keeper, &door, 20, |_| {
+        tries.starts.load(std::sync::atomic::Ordering::SeqCst) == 2
+    })
+    .await;
+    let second = trial_entries(&keeper);
+    assert_eq!(second.len(), 1, "{second:#?}");
+    assert_ne!(second[0], first[0]);
+    assert_eq!(
+        second[0]
+            .serve
+            .ready
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("/ready")
+    );
+    *tries.seen.lock().unwrap() = Some(started_in(1_400));
+    tick_until(&keeper, &door, 16, |k| {
+        card_of(k, &helper).is_some() && trial_entries(k).is_empty()
+    })
+    .await;
+    let card = card_of(&keeper, &helper).unwrap();
+    assert!(!card.contains("not tried"), "{card}");
+    assert!(card.contains("tried once"), "{card}");
+}
+
+/// On a main that does not read, the keeper moves nothing on: each tick
+/// says the record is invalid, and an open declaration gets no trial's
+/// change, no draft version and no card, so no change the gate must fail
+/// is opened for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn on_a_main_that_does_not_read_no_trial_is_placed() {
+    let mut files = all_placed().files;
+    files.insert(
+        "workloads/growth/broken/workload.yaml".into(),
+        b"kind: Workload\nversion: v1alpha1\n".to_vec(),
+    );
+    let (record, errors) = Snapshot::from_files(files);
+    assert!(!errors.is_empty());
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let helper = keeper
+        .host
+        .open_change_as(declared_agent("helper"), "alice")
+        .unwrap();
+    for _ in 0..4 {
+        let status = keeper.tick().await;
+        assert!(matches!(status, Status::Invalid { .. }), "{status:#?}");
+    }
+    assert_eq!(pulls(&dir), 1, "only alice's declaration is open");
+    assert!(card_of(&keeper, &helper).is_none());
+    assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
