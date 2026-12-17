@@ -18,6 +18,10 @@ use tenir_record::values::{Login, Timestamp, WorkloadRef};
 use tenir_record::{Name, Snapshot};
 
 fn files() -> BTreeMap<String, Vec<u8>> {
+    tree_files("lab")
+}
+
+fn tree_files(tree: &str) -> BTreeMap<String, Vec<u8>> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -33,7 +37,9 @@ fn files() -> BTreeMap<String, Vec<u8>> {
             }
         }
     }
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees/lab");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/records/trees")
+        .join(tree);
     let mut files = BTreeMap::new();
     walk(&root, &root, &mut files);
     files
@@ -313,5 +319,104 @@ async fn a_second_action_leaves_the_first_pull_request_as_it_was() {
         host.change(&first).await.unwrap().head,
         head,
         "the first is as its reviewers saw it"
+    );
+}
+
+/// A task's retirement keeps its sentence: Tenir takes it off the platform.
+#[test]
+fn a_tasks_retirement_says_tenir_takes_it_off_the_platform() {
+    let record = record();
+    let notes = WorkloadRef::parse("growth/release-notes").unwrap();
+    assert!(!actions::serves_placed(&record, &notes));
+    let change = actions::retire(&record, &login("alice"), &notes).unwrap();
+    assert_eq!(
+        change.body,
+        "alice retires growth/release-notes: Tenir takes it off the platform once this merges."
+    );
+}
+
+/// A placed agent that serves its callers is not taken off the platform when
+/// its files go: its retirement says what happens instead.
+#[test]
+fn a_placed_agents_retirement_does_not_promise_what_tenir_cannot_do() {
+    let (record, errors) = Snapshot::from_files(tree_files("agents-placed"));
+    assert!(errors.is_empty(), "{errors:#?}");
+    let helper = WorkloadRef::parse("growth/release-helper").unwrap();
+    assert!(actions::serves_placed(&record, &helper));
+    let change = actions::retire(&record, &login("alice"), &helper).unwrap();
+    assert!(
+        !change.body.contains("Tenir takes it off the platform"),
+        "{}",
+        change.body
+    );
+    assert!(
+        change.body.contains("cannot yet take a placed agent"),
+        "{}",
+        change.body
+    );
+    assert!(
+        change.body.contains("keeps serving its callers"),
+        "{}",
+        change.body
+    );
+    assert!(
+        change.files.values().all(Option::is_none),
+        "it still deletes"
+    );
+}
+
+fn tree(name: &str) -> Snapshot {
+    let (record, errors) = Snapshot::from_files(tree_files(name));
+    assert!(errors.is_empty(), "{errors:#?}");
+    record
+}
+
+const TASKS_WORDS: &str =
+    "alice retires growth/release-helper: Tenir takes it off the platform once this merges.";
+
+/// An agent still tried before it serves comes off as a task does, so its
+/// retirement keeps the task's words.
+#[test]
+fn the_retirement_of_an_agent_still_tried_before_it_serves_keeps_the_tasks_words() {
+    let mut record = tree("agents-placed");
+    for platform in record.platforms.values_mut() {
+        for agent in &mut platform.agents {
+            agent.trying = true;
+        }
+    }
+    let helper = WorkloadRef::parse("growth/release-helper").unwrap();
+    assert!(!actions::serves_placed(&record, &helper));
+    let change = actions::retire(&record, &login("alice"), &helper).unwrap();
+    assert_eq!(change.body, TASKS_WORDS);
+}
+
+/// An agent accepted and not placed has nothing placed to keep.
+#[test]
+fn the_retirement_of_an_agent_accepted_and_not_placed_keeps_the_tasks_words() {
+    let record = tree("agents-accepted");
+    let helper = WorkloadRef::parse("growth/release-helper").unwrap();
+    assert!(!actions::serves_placed(&record, &helper));
+    let change = actions::retire(&record, &login("alice"), &helper).unwrap();
+    assert_eq!(change.body, TASKS_WORDS);
+}
+
+/// A file that became a task while its agent entry is still placed: the
+/// entry stays, so the retirement says so.
+#[test]
+fn the_retirement_of_a_file_that_became_a_task_says_what_its_placed_agent_does() {
+    let mut record = tree("agents-placed");
+    let helper = WorkloadRef::parse("growth/release-helper").unwrap();
+    record
+        .workloads
+        .get_mut(&helper)
+        .unwrap()
+        .workload
+        .workload_type = tenir_record::charter::WorkloadType::Task;
+    assert!(actions::serves_placed(&record, &helper));
+    let change = actions::retire(&record, &login("alice"), &helper).unwrap();
+    assert!(
+        change.body.contains("cannot yet take a placed agent"),
+        "{}",
+        change.body
     );
 }

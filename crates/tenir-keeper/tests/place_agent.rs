@@ -480,6 +480,33 @@ async fn a_placed_agent_that_is_no_longer_accepted_stays_as_placed_and_says_why(
     assert!(view.because.contains(REMOVAL_WAITS), "{}", view.because);
 }
 
+/// A placed agent still tried before it serves comes off when its file goes,
+/// so its status does not say that its removal waits.
+#[tokio::test]
+async fn the_status_of_an_agent_tried_before_it_serves_whose_file_went_says_it_comes_off() {
+    let built = fixture();
+    let mut files = built.files.clone();
+    files.retain(|path, _| !path.starts_with("workloads/growth/release-helper/"));
+    let (mut record, errors) = Snapshot::from_files(files);
+    assert!(errors.is_empty(), "{errors:#?}");
+    for platform in record.platforms.values_mut() {
+        for agent in &mut platform.agents {
+            agent.trying = true;
+        }
+    }
+    let views = tenir_keeper::state::workload_views(&record, &lab(), &[], &[]);
+    let view = views
+        .iter()
+        .find(|v| v.workload == "growth/release-helper")
+        .unwrap();
+    assert!(!view.because.contains("removal waits"), "{}", view.because);
+    assert!(
+        view.because.contains("Tenir takes it off"),
+        "{}",
+        view.because
+    );
+}
+
 /// The fixture, with nothing placed, a task of growth's beside the agents,
 /// and claims' intake reaching a model credential the charter does not
 /// define: its file cannot be rendered.

@@ -701,6 +701,17 @@ pub fn workload_views(
                 .find(|placed| &placed.workload == w && placed.trial.is_none())
         })
     };
+    // What a status says of the removal of a placed agent whose file no
+    // longer is an accepted agent's: one that serves stays until retiring is
+    // built; one still tried before it serves never served, and comes off at
+    // once.
+    let removal = |w: &WorkloadRef| {
+        if agent_on(w).is_some_and(|a| a.trying) {
+            "it is still tried before it serves, so Tenir takes it off"
+        } else {
+            crate::materialise::REMOVAL_WAITS
+        }
+    };
     // What a placed agent's status says. The keeper adds
     // when the door was seen to serve it, or what it waits for ([`crate::served`]).
     let serving = format!("placed on {cluster}");
@@ -743,7 +754,7 @@ pub fn workload_views(
                     format!(
                         "its file still misses {}; it is placed on {cluster}, and {}",
                         dir.workload.missing(dir.scenarios.len()).join(", "),
-                        crate::materialise::REMOVAL_WAITS
+                        removal(w)
                     )
                 } else {
                     format!(
@@ -756,7 +767,7 @@ pub fn workload_views(
                 WorkloadState::Unmet,
                 format!(
                     "it is a task now, and it is placed on {cluster} as an agent: {}",
-                    crate::materialise::REMOVAL_WAITS
+                    removal(w)
                 ),
             ),
             Completeness::Draft if dir.workload.is_agent() => (
@@ -957,7 +968,7 @@ pub fn workload_views(
         } else if agent_on(&w).is_some() {
             format!(
                 "its file is gone from the record, and it is placed on {cluster}: {}",
-                crate::materialise::REMOVAL_WAITS
+                removal(&w)
             )
         } else {
             "its file is gone from the record".to_owned()

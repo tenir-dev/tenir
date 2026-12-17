@@ -74,6 +74,7 @@ use serde_json::Value;
 use tenir_packs::render::{door, session_driver};
 use tenir_record::agent::{AgentFile, SCENARIO_ACCOUNT, TRIAL_ACCOUNT};
 use tenir_sessions::SuspendFor;
+use tenir_sessions::door::DEAD_LINES_LATE;
 use tenir_substrate::control::ate;
 
 use super::common::{self, lab};
@@ -537,12 +538,23 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let note_running = "a note kept in a session running when Tenir left";
     write_note(&mut calls, &a, &base, "kept-suspended", note_suspended)?;
     let suspended_written = Instant::now();
+    // The door tells the driver that a request ended by a log line that
+    // comes up to a second late, from each door pod on its own timer, and
+    // the driver counts a request in flight until its line comes: it
+    // promises to suspend the session quiet longest among those it knows
+    // idle, not to order writes closer than its lines. So each session's
+    // last request is given the time of the driver's wait for late lines
+    // before the next session is made.
+    // The bound: the door's wait for a late line, at its default batch of one second.
+    tokio::time::sleep(DEAD_LINES_LATE).await;
     let one = sessions(cluster, &api, trace, "after kept-suspended's write").await?;
     let kept_suspended = new_session(&none, &one, "the write in kept-suspended")?;
     write_note(&mut calls, &a, &base, "kept-running", note_running)?;
     // kept-running's last request: it stays RUNNING while it is quieter
     // than suspendAfter.
     let mut running_last = Instant::now();
+    // The bound: the door's wait for a late line, at its default batch of one second.
+    tokio::time::sleep(DEAD_LINES_LATE).await;
     let two = sessions(cluster, &api, trace, "after kept-running's write").await?;
     let kept_running = new_session(&one, &two, "the write in kept-running")?;
     // A third session makes room under atOnce 2 by suspending the quietest,
