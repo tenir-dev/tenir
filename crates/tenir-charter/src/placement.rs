@@ -20,9 +20,10 @@
 //! model), since templates cannot change and its sessions run on that
 //! version. A new version is placed beside it instead, as its next version,
 //! held to the accepted file; Tenir alone makes that version the one new
-//! sessions get once its trial passed, and drops an earlier version alone,
-//! each in a change that changes nothing else. An earlier version serves
-//! again, without a trial, when its form is accepted again.
+//! sessions get once its trial passed and, when the agent has scenarios,
+//! once their verdict kept it, and drops an earlier version alone, each in
+//! a change that changes nothing else. An earlier version serves again,
+//! without a trial, when its form is accepted again.
 
 use tenir_record::platform::Placed;
 use tenir_record::workload::Completeness;
