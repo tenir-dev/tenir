@@ -130,6 +130,8 @@ use super::common::{self, lab};
 
 #[path = "agent_fault_worker.rs"]
 pub(super) mod fault_worker;
+#[path = "agent_remove_tenir.rs"]
+pub(super) mod remove_tenir;
 #[path = "agent_sessions.rs"]
 pub(super) mod sessions;
 #[path = "agent_upgrade.rs"]
@@ -519,15 +521,21 @@ impl Caller<'_> {
     /// `token` is false, the session, and the cluster's trust bundle for the
     /// door's certificate. The token never leaves the pod: the script reads
     /// it there, and curl prints the answer's headers alone.
-    fn call_in(
+    ///
+    /// With `pod_ip`, the connection goes to that door's pod rather than
+    /// through the door's Service: the same name, the same certificate
+    /// check and the same token, the connection alone made to that pod's
+    /// port.
+    fn call_at(
         &self,
+        pod_ip: Option<&str>,
         session: &str,
         method: &str,
         path: &str,
         body: Option<&str>,
         token: bool,
     ) -> anyhow::Result<Answer> {
-        let (rc, answer) = self.exchange(session, method, path, body, token)?;
+        let (rc, answer) = self.exchange_to(pod_ip, session, method, path, body, token, None)?;
         ensure!(
             rc == 0,
             "curl from {} ended with {rc}: {}{}",
@@ -538,24 +546,28 @@ impl Caller<'_> {
         Ok(answer)
     }
 
-    /// [`Caller::call_in`], with curl's exit code beside what it read,
-    /// whatever that code: a request cut before its answer reads as a code
-    /// that is not 0.
-    fn exchange(
+    /// [`Caller::call_at`] through the door's Service, with curl's exit
+    /// code beside what it read, whatever that code: a request cut before
+    /// its answer reads as a code that is not 0. Its exec into the pod is
+    /// stopped once `limit` has passed, when there is one.
+    fn exchange_within(
         &self,
         session: &str,
         method: &str,
         path: &str,
         body: Option<&str>,
         token: bool,
+        limit: Option<Duration>,
     ) -> anyhow::Result<(i32, Answer)> {
-        self.exchange_within(session, method, path, body, token, None)
+        self.exchange_to(None, session, method, path, body, token, limit)
     }
 
-    /// [`Caller::exchange`], its exec into the pod stopped once `limit` has
-    /// passed, when there is one.
-    fn exchange_within(
+    /// [`Caller::exchange_within`], to the door's pod at `pod_ip` when one
+    /// is given ([`Caller::call_at`]).
+    #[allow(clippy::too_many_arguments)]
+    fn exchange_to(
         &self,
+        pod_ip: Option<&str>,
         session: &str,
         method: &str,
         path: &str,
@@ -566,6 +578,16 @@ impl Caller<'_> {
         let mut script = String::from(
             "d=$(mktemp -d); set -- --silent --show-error --max-time 70 --cacert /run/door/ca.pem -o \"$d/body\" -D \"$d/head\" -w '%{http_code} %{time_total}'",
         );
+        if let Some(ip) = pod_ip {
+            ensure!(
+                ip.parse::<std::net::Ipv4Addr>().is_ok(),
+                "not a pod's IPv4 address: {ip:?}"
+            );
+            let host = tenir_packs::render::door::HOST;
+            // The door pod's port `https` (packs/door/templates/door.yaml),
+            // which the Service's port 443 leads to.
+            script.push_str(&format!(" --connect-to '{host}:443:{ip}:8443'"));
+        }
         ensure!(
             session
                 .bytes()
@@ -654,6 +676,23 @@ impl Calls<'_> {
         body: Option<&str>,
         token: bool,
     ) -> anyhow::Result<(Answer, f64)> {
+        self.make_at(None, session, what, caller, method, path, body, token)
+    }
+
+    /// [`Calls::make_in`], to the door's pod at `pod_ip` when one is given
+    /// ([`Caller::call_at`]).
+    #[allow(clippy::too_many_arguments)]
+    fn make_at(
+        &mut self,
+        pod_ip: Option<&str>,
+        session: &str,
+        what: &str,
+        caller: &Caller<'_>,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        token: bool,
+    ) -> anyhow::Result<(Answer, f64)> {
         self.n += 1;
         let mut kept = format!(
             "request: {method} {DOOR_URL}{path}\nfrom: the pod {namespace}/{pod}, service account {account}\nheaders: Tenir-Session: {session}{auth}{kind}\nbody: {body}\ntrust: the live ClusterTrustBundle of {signer}, projected into the pod\n",
@@ -675,11 +714,16 @@ impl Calls<'_> {
             body = body.unwrap_or("(none)"),
             signer = crate::substrate::SERVICEDNS_SIGNER,
         );
+        if let Some(ip) = pod_ip {
+            kept.push_str(&format!(
+                "connection: to the door's pod at {ip}, port 8443, not through the Service; the name and the certificate check are the Service's\n"
+            ));
+        }
         let started = Instant::now();
         let mut last = None;
         for attempt in 1..=6 {
             let at = jiff::Timestamp::now();
-            let answer = caller.call_in(session, method, path, body, token)?;
+            let answer = caller.call_at(pod_ip, session, method, path, body, token)?;
             kept.push_str(&format!(
                 "\n-- try {attempt}, sent {at}: status {}, {:.3} s (curl's time_total)\nanswer's headers:\n{}answer's body:\n{}\n",
                 answer.status, answer.seconds, answer.headers, answer.body
