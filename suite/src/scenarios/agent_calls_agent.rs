@@ -32,8 +32,10 @@
 //!    `CHANGE_HOLDS_WITHIN`.
 //! 5. Whatever came of the steps, the platform is put back as they found
 //!    it, for agent-sessions next: notes-8080 ends its session of notes and
-//!    notes drops it, when that is still to do, and alice takes notes from
-//!    notes-8080's reach, which Tenir places again alone.
+//!    notes drops it, when that is still to do, alice takes notes from
+//!    notes-8080's reach, which Tenir places again alone, and caller-a ends
+//!    its own session of notes-8080, last. Each part is tried whatever came
+//!    of the one before.
 //!
 //! Waits: each placement, 900 s at most for the keeper to go idle (in
 //! practice a minute or two); each change to hold at the door,
@@ -156,10 +158,13 @@ where
     outcome.and(restored)
 }
 
-/// Puts back what the step changed, each part only when it is still there.
-/// notes-8080 ends its session of notes first, while notes still lists it
-/// (204, or 404 when there is none); then notes drops it; then notes-8080's
-/// reach.agents goes, and Tenir places it again.
+/// Puts back what the step changed, each part only when it is still there,
+/// trying every part whatever came of the one before, and fails at the end
+/// with each part that failed. While notes-8080 still reaches notes and notes
+/// still lists it, notes-8080 ends its session of notes (204, or 404 when
+/// there is none); then notes drops it; then notes-8080's reach.agents
+/// goes, and Tenir places it again; last, caller-a ends its own session of
+/// notes-8080 (204, or 404 when there is none), which opens nothing.
 async fn restore<G, C>(
     cluster: &Cluster,
     trace: &Trace,
@@ -171,34 +176,40 @@ where
     G: tenir_cluster::gitops::GitOpsEngine + Sync,
     C: tenir_keeper::execute::Checker + Sync,
 {
-    use tenir_githost::GitHost;
-
     let caller =
         WorkloadRef::parse(&format!("{TEAM}/{ELSEWHERE}")).map_err(|e| anyhow::anyhow!(e))?;
     let head = common::head_record(keeper.host.repository())?;
-    let notes_text = String::from_utf8(
-        head.files
-            .get(&format!("workloads/{TEAM}/{AGENT}/workload.yaml"))
-            .cloned()
-            .context("notes' file")?,
-    )?;
+    let mut failed: Vec<String> = Vec::new();
+    let reaches = head
+        .workloads
+        .get(&caller)
+        .is_some_and(|d| !d.workload.reach.agents.is_empty());
+    let notes_text = head
+        .files
+        .get(&format!("workloads/{TEAM}/{AGENT}/workload.yaml"))
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default();
     let listed = format!("- {caller}");
     if let Some(line) = notes_text.lines().find(|l| l.trim_start() == listed) {
+        if reaches {
+            match calls.make_in(
+                CALLING,
+                "notes-8080 ends its session of notes, putting back",
+                a,
+                "DELETE",
+                &end_path(),
+                None,
+                true,
+            ) {
+                Ok((ended, _)) => trace.say(format!(
+                    "putting back: notes-8080's end of its session of notes: {} {}",
+                    ended.status, ended.body
+                )),
+                Err(e) => failed.push(format!("notes-8080's end of its session of notes: {e:#}")),
+            }
+        }
         let line = format!("\n{line}");
-        let (ended, _) = calls.make_in(
-            CALLING,
-            "notes-8080 ends its session of notes, putting back",
-            a,
-            "DELETE",
-            &end_path(),
-            None,
-            true,
-        )?;
-        trace.say(format!(
-            "putting back: notes-8080's end of its session of notes: {} {}",
-            ended.status, ended.body
-        ));
-        place_again(
+        if let Err(e) = place_again(
             cluster,
             trace,
             keeper,
@@ -208,17 +219,59 @@ where
             "Growth drops notes-8080 from notes' callers.",
             "alice's change that drops notes-8080 from notes' callers, putting back",
         )
-        .await?;
+        .await
+        {
+            failed.push(format!("dropping notes-8080 from notes' callers: {e:#}"));
+        }
     }
-    let mut file = head
+    if reaches && let Err(e) = reach_nothing(cluster, trace, keeper, &caller).await {
+        failed.push(format!("taking notes from notes-8080's reach: {e:#}"));
+    }
+    match calls.make_in(
+        CALLING,
+        "caller-a ends its session of notes-8080, putting back",
+        a,
+        "DELETE",
+        &format!("/{TEAM}/{ELSEWHERE}/_tenir/session"),
+        None,
+        true,
+    ) {
+        Ok((ended, _)) if matches!(ended.status, 204 | 404) => trace.say(format!(
+            "putting back: caller-a's end of its session {CALLING} of notes-8080: {}",
+            ended.status
+        )),
+        Ok((ended, _)) => failed.push(format!(
+            "caller-a's end of its session of notes-8080: {} {}",
+            ended.status, ended.body
+        )),
+        Err(e) => failed.push(format!(
+            "caller-a's end of its session of notes-8080: {e:#}"
+        )),
+    }
+    ensure!(failed.is_empty(), "{}", failed.join("; "));
+    Ok(())
+}
+
+/// alice takes every agent from `caller`'s reach, and Tenir places it again
+/// alone.
+async fn reach_nothing<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+    caller: &WorkloadRef,
+) -> anyhow::Result<()>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    use tenir_githost::GitHost;
+
+    let mut file = common::head_record(keeper.host.repository())?
         .workloads
-        .get(&caller)
+        .get(caller)
         .context("notes-8080's file")?
         .workload
         .clone();
-    if file.reach.agents.is_empty() {
-        return Ok(());
-    }
     file.reach.agents.clear();
     let change = keeper.host.open_change_as(
         tenir_githost::NewChange {
