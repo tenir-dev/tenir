@@ -485,6 +485,14 @@ fn trial_faults(
                             entry.image,
                             registry.wraps()
                         ));
+                    } else if entry.image.name()[under.len()..].contains('/') {
+                        // The stage writes an image directly under the
+                        // registry's path, at the last part of its name.
+                        faults.push(format!(
+                            "places a trial of {w} with the image {}, which is not directly under {}: Tenir stages an image there, at the last part of its declared name",
+                            entry.image,
+                            registry.wraps()
+                        ));
                     } else if let Some(declared) = declared {
                         // The stage copies the declared image, for the
                         // nodes' architecture, to the registry under the
@@ -1394,5 +1402,26 @@ mod tests {
                 "places a trial of growth/release-helper with the image {HELPER}, which is not its declared image ghcr.io/acme/notes:1.0 as Tenir stages it, at ghcr.io/acme/agents/notes: a trial runs the declared agent's own image"
             )]
         );
+    }
+
+    /// The stage writes an image directly under the charter's registry
+    /// path, at the last part of its name: a trial's image deeper under it
+    /// is refused, whether the record holds a file of the agent or not.
+    #[test]
+    fn a_trial_s_image_is_directly_under_the_registry() {
+        let w = WorkloadRef::parse("growth/release-helper").unwrap();
+        let deeper = HELPER.replace("agents/release-helper", "agents/growth/release-helper");
+        let mut entry = trial_entry();
+        entry.image = ImageRef::parse(&deeper).unwrap();
+        let said = format!(
+            "places a trial of growth/release-helper with the image {deeper}, which is not directly under ghcr.io/acme/agents: Tenir stages an image there, at the last part of its declared name"
+        );
+        let base = declared_with(Vec::new());
+        let head = declared_with(vec![entry]);
+        assert_eq!(faults(&base, &head), [said.clone()]);
+        let mut unheld = (base, head);
+        unheld.0.workloads.remove(&w);
+        unheld.1.workloads.remove(&w);
+        assert_eq!(faults(&unheld.0, &unheld.1), [said]);
     }
 }
