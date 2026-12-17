@@ -1,6 +1,6 @@
 # Your first agent
 
-This guide takes a team from an image that serves HTTP to an agent that answers its callers. Tenir places the agent on Agent Substrate, one actor for each caller's session, and callers in the cluster reach it through Tenir's front door, the **door**. It is for a member of a team, with ops beside them for the charter and two approvals, on a record that the [quickstart](../quickstart.md) or [onboarding by hand](onboarding-by-hand.md) set up. The [concepts](../concepts.md#agents) page has the words in one place.
+This guide takes a team from an image that serves HTTP to an agent that answers its callers. Tenir places the agent on Agent Substrate, one actor for each caller's session, and callers in the cluster reach it through Tenir's front door, the **door**. It is for a member of a team, with ops beside them for the charter and two approvals, on a record that the [quickstart](../quickstart.md) or [onboarding by hand](onboarding-by-hand.md) set up. The [concepts](../concepts.md) page has the words in one place.
 
 An agent is a second kind of workload, beside the task of [your first workload](first-workload.md). A task starts, works and exits. An agent stays: it serves requests, and Tenir keeps one copy of it for each session.
 
@@ -77,7 +77,7 @@ tenir declare registry.example.com/acme/notes:1.0 --team growth --agent \
   --caller pod:agent-callers/caller-a --caller pod:agent-callers/caller-b
 ```
 
-It opens a pull request in your name, from the branch `declare/growth/notes`. The workload is named after the image's last name; `--name` gives it another, at most 40 characters for an agent, and not one that ends in `-tmpl`. `--caller` names who may call the agent: `pod:<namespace>/<account>` for a pod's service account, or `<team>/<name>` for a Tenir task or agent. Repeat it for each. Tenir does not guess callers. `--dry-run` prints the file and opens nothing:
+It opens a pull request in your name, from the branch `declare/growth/notes`. The workload is named after the image's last name; `--name` gives it another, at most 40 characters for an agent, and not one that ends in `-tmpl`. `--caller` names who may call the agent: `pod:<namespace>/<account>` for a pod's service account, or `<team>/<name>` for a Tenir task or agent, which [cannot call an agent yet](#5-call-it) . Repeat it for each. Tenir does not guess callers. `--dry-run` prints the file and opens nothing:
 
 ```console
 $ tenir declare registry.example.com/acme/notes:1.0 --team growth --agent --caller pod:agent-callers/caller-a --dry-run
@@ -250,7 +250,11 @@ An agent that serves `per: session` takes no `Tenir-Tenant`, and the reverse.
 
 A caller's own redirects are its own business: the door does not police an agent's `Location`, so a pod's client must drop `Authorization` when a redirect changes host.
 
-A task calling an agent, and an agent calling another, are not shown to work: the only caller the suite shows is a pod's service account.
+Who can call an agent today:
+
+- **A pod**, with its projected token, as shown above. This is the caller the suite shows.
+- **An agent that names it in `reach.agents`.** Built, and not yet shown on a cluster.
+- **A task.** Not yet. A task's file may name `reach.agents` and the gate accepts it, but a task's run cannot call an agent today.
 
 ## 6. What a caller reads
 
@@ -343,7 +347,7 @@ A caller's `tenir-door-refusal` header says which refusals the door made itself,
 
 ## Next
 
-- [Concepts](../concepts.md#agents): an agent, a session, the door and the session driver in plain words.
+- [Concepts](../concepts.md): an agent, a session, the door and the session driver in plain words.
 - [The record repository](../reference/record.md#serve): every field of an agent's file.
 - [Architecture](../architecture/06-runtime-view.md): the order from a declaration to a served agent.
 - [Security model](../security-model.md): who may do what, and what Tenir does not protect against.
