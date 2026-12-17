@@ -785,6 +785,110 @@ async fn accept_stops_when_a_neighbour_s_acceptance_changes_what_the_card_says()
     );
 }
 
+/// An agent's card proposed its sessions at once as twelve, and since then
+/// a neighbour of growth's moved on main: beside growth's other workloads
+/// two fit now. The card's "Proposed" row is compared whole, so the "2" that
+/// fits now is not taken for the card's "12": `tenir accept` stops and says
+/// what changed.
+#[tokio::test]
+async fn accept_stops_when_an_agent_s_proposed_sessions_at_once_no_longer_hold() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let identity = Identity {
+        name: "tenir[bot]".into(),
+        email: "tenir@example.test".into(),
+    };
+    let host = LocalHost::create(
+        dir.path(),
+        &lab_record(),
+        "tenir[bot]",
+        identity,
+        Box::new(|_| Gate::Passed),
+    )
+    .unwrap();
+    let path = "workloads/growth/digest-bot/workload.yaml";
+    let file = |allocation: &str| {
+        format!(
+            "kind: Workload\nversion: v1alpha1\ntype: agent\nteam: growth\nimage: ghcr.io/acme/agents/digest-bot@sha256:{}\nserve:\n  ready: /healthz\n  callers: [\"pod:helpdesk/desk\"]\n  resumeWithin: 5s\n  sessions: {{ max: 16 }}\n{allocation}",
+            "61".repeat(32)
+        )
+    };
+    let change = host
+        .open_change_as(
+            tenir_githost::NewChange {
+                branch: "declare/growth/digest-bot".into(),
+                title: "Declare growth/digest-bot".into(),
+                body: String::new(),
+                files: [(path.to_owned(), Some(file("").into_bytes()))].into(),
+            },
+            "alice",
+        )
+        .unwrap();
+    let status = host.change(&change).await.unwrap();
+    let main = host.head().await.unwrap();
+    let draft = tenir_githost::drafted::Draft {
+        on: status.head.clone(),
+        files: [(
+            path.to_owned(),
+            file("allocation: { cpu: 1500m, memory: 2Gi, atOnce: 12 }\n").into_bytes(),
+        )]
+        .into(),
+    };
+    let (on_main, _) = tenir_record::Snapshot::from_git(host.repository(), &main.0).unwrap();
+    let mut files = on_main.files.clone();
+    files.extend(draft.files.clone());
+    let (with_draft, _) = tenir_record::Snapshot::from_files(files);
+    let packs = tenir_packs::Index::builtin().unwrap();
+    let needs = tenir_api::card::dry_run(&on_main, &with_draft, "alice", &packs);
+    host.comment(
+        &change,
+        &format!(
+            "```text\ndigest-bot · proposed\nProposed:        1500m CPU and 2Gi for each running session, the charter's draft allocation · 12 running at once, what growth's allocation holds next to its other workloads, at most its 16 sessions · none of it measured\n{}```\n\n{}\n{}",
+            tenir_api::card::needs_ops_lines(&needs),
+            tenir_githost::drafted::main_mark(&main),
+            draft.section().unwrap()
+        ),
+    )
+    .await
+    .unwrap();
+    // A neighbour moves on main in nothing that changes what needs ops.
+    let changes = "workloads/growth/release-notes/scenarios/weekly/files/CHANGES.md";
+    let moved = host
+        .open_change(tenir_githost::NewChange {
+            branch: "release-notes-changes".into(),
+            title: "release-notes' changes".into(),
+            body: String::new(),
+            files: [(
+                changes.to_owned(),
+                Some([on_main.files[changes].as_slice(), b"\n- one more\n"].concat()),
+            )]
+            .into(),
+        })
+        .await
+        .unwrap();
+    host.approve(&moved, "avery").unwrap();
+    host.merge(&moved).await.unwrap();
+    let root = dir.path().to_str().unwrap();
+    let out = tenir(&[
+        "accept",
+        "growth/digest-bot",
+        "--local",
+        root,
+        "--as",
+        "alice",
+    ]);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{error}");
+    assert!(
+        error.contains("what the card says no longer holds")
+            && error.contains("over main as it is now: 1500m CPU and 2Gi for each running session, the charter's draft allocation · 2 running at once, what growth's allocation holds"),
+        "{error}"
+    );
+    assert_eq!(
+        host.change(&change).await.unwrap().state,
+        tenir_githost::State::Open
+    );
+}
+
 /// Main moved since Tenir's card, in the charter: `tenir accept` brings
 /// main into the declaration in alice's name and says so, in its output and
 /// on the pull request, then stops, since every line of the card rests on

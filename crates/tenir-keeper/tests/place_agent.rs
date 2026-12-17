@@ -4624,6 +4624,42 @@ async fn a_card_is_made_again_when_main_moves_in_what_it_reads() {
         1,
         "a neighbour moved, and the card still holds: one card"
     );
+    // growth/notes now runs four times as many sessions at once: fewer of
+    // the helper's fit beside it, so the card says something else, and the
+    // keeper makes it again, once.
+    let now = futures_lite_block(keeper.host.head());
+    let (on_main, _) = Snapshot::from_git(keeper.host.repository(), &now.0).unwrap();
+    let bigger = String::from_utf8(on_main.files[notes].clone())
+        .unwrap()
+        .replace(
+            "allocation: { cpu: 250m, memory: 512Mi, atOnce: 5 }",
+            "allocation: { cpu: 250m, memory: 512Mi, atOnce: 20 }",
+        );
+    assert!(bigger.contains("atOnce: 20"), "{bigger}");
+    let neighbour = keeper
+        .host
+        .open_change(tenir_githost::NewChange {
+            branch: "notes-bigger".into(),
+            title: "More sessions of growth/notes at once".into(),
+            body: String::new(),
+            files: [(notes.to_owned(), Some(bigger.into_bytes()))].into(),
+        })
+        .await
+        .unwrap();
+    keeper.host.approve(&neighbour, "avery").unwrap();
+    keeper.host.merge(&neighbour).await.unwrap();
+    tick_until(&keeper, &door, 16, |k| cards(k) == 2).await;
+    ticks_for(&keeper, &door, 3).await;
+    assert_eq!(cards(&keeper), 2, "the card is made again once");
+    let remade = bodies(&keeper, &helper)
+        .into_iter()
+        .rfind(|b| b.contains(tenir_keeper::draft::DRAFTED))
+        .unwrap();
+    assert_ne!(
+        tenir_githost::drafted::card_main(&remade),
+        tenir_githost::drafted::card_main(&first)
+    );
+    let first = remade;
     // ops change the charter on main.
     let charter = String::from_utf8(record.files["charter/lab.yaml"].clone()).unwrap();
     let edited = keeper
@@ -4646,7 +4682,7 @@ async fn a_card_is_made_again_when_main_moves_in_what_it_reads() {
         .unwrap();
     keeper.host.approve(&edited, "avery").unwrap();
     keeper.host.merge(&edited).await.unwrap();
-    let statuses = tick_until(&keeper, &door, 16, |k| cards(k) == 2).await;
+    let statuses = tick_until(&keeper, &door, 16, |k| cards(k) == 3).await;
     let second = bodies(&keeper, &helper)
         .into_iter()
         .rfind(|b| b.contains(tenir_keeper::draft::DRAFTED))
@@ -4688,7 +4724,7 @@ async fn a_card_is_made_again_when_main_moves_in_what_it_reads() {
         .unwrap();
     keeper.host.approve(&edited, "avery").unwrap();
     keeper.host.merge(&edited).await.unwrap();
-    tick_until(&keeper, &door, 16, |k| cards(k) == 3).await;
+    tick_until(&keeper, &door, 16, |k| cards(k) == 4).await;
     let third = bodies(&keeper, &helper)
         .into_iter()
         .rfind(|b| b.contains(tenir_keeper::draft::DRAFTED))

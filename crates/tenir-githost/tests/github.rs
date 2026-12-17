@@ -2244,18 +2244,29 @@ async fn accept_stops_when_main_moved_in_the_charter_or_in_what_the_card_says() 
     // Which cards the bot posted: "one" untouched; "edited", that one card
     // edited since; "older", an untouched card made on the main the test
     // compares, then a newer one edited to name main as it is now. The
-    // check's answer, where there is a check.
+    // check's answer, where there is a check. How main's files read: "ok";
+    // "truncated", a tree GitHub lists in part; "fails", a file GitHub does
+    // not give: the record at main cannot be read whole, so it stops before
+    // asking the check.
     let helper = "workloads/growth/helper/workload.yaml";
-    for (moved, stops, cards, check) in [
-        ("charter/lab.yaml", true, "one", Some(Ok(()))),
-        (helper, false, "one", Some(Ok(()))),
-        (helper, true, "one", Some(Err("the needs differ"))),
-        ("platform/lab/platform.yaml", false, "one", Some(Ok(()))),
+    for (moved, stops, cards, check, read) in [
+        ("charter/lab.yaml", true, "one", Some(Ok(())), "ok"),
+        (helper, false, "one", Some(Ok(())), "ok"),
+        (helper, true, "one", Some(Err("the needs differ")), "ok"),
+        (helper, true, "one", Some(Ok(())), "truncated"),
+        (helper, true, "one", Some(Ok(())), "fails"),
+        (
+            "platform/lab/platform.yaml",
+            false,
+            "one",
+            Some(Ok(())),
+            "ok",
+        ),
         // More files than GitHub lists of a comparison: what moved cannot
         // be read whole, so it stops, and says so.
-        ("many", true, "one", Some(Ok(()))),
-        ("charter/lab.yaml", true, "edited", None),
-        ("charter/lab.yaml", true, "older", None),
+        ("many", true, "one", Some(Ok(())), "ok"),
+        ("charter/lab.yaml", true, "edited", None, "ok"),
+        ("charter/lab.yaml", true, "older", None, "ok"),
     ] {
         let server = MockServer::start().await;
         declarations(
@@ -2323,7 +2334,7 @@ async fn accept_stops_when_main_moved_in_the_charter_or_in_what_the_card_says() 
             Mock::given(method("GET"))
                 .and(path(format!("{REPO}/git/trees/{revision}")))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "truncated": false,
+                    "truncated": read == "truncated" && revision != "draft123",
                     "tree": paths.iter().map(|p| json!({ "path": p, "type": "blob" }))
                         .collect::<Vec<_>>() })))
         };
@@ -2343,6 +2354,15 @@ async fn accept_stops_when_main_moved_in_the_charter_or_in_what_the_card_says() 
             .mount(&server)
             .await;
         file(helper, &main, "the helper").mount(&server).await;
+        if read == "fails" {
+            Mock::given(method("GET"))
+                .and(path(format!("{REPO}/contents/{helper}")))
+                .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+                    "message": "Server Error" })))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
         tree(
             "draft123",
             &[helper, "workloads/growth/notes/workload.yaml"],
@@ -2373,6 +2393,14 @@ async fn accept_stops_when_main_moved_in_the_charter_or_in_what_the_card_says() 
         }
         let accepted = accept(&server, &acceptance).await;
         let asked = asked.into_inner().unwrap();
+        if read != "ok" {
+            assert!(asked.is_empty(), "{read}: {asked:?}");
+            let error = accepted.unwrap_err().to_string();
+            if read == "truncated" {
+                assert!(error.contains("only in part"), "{error}");
+            }
+            continue;
+        }
         if moved == helper && check.is_some() {
             assert_eq!(
                 asked,
