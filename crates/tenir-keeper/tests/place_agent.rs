@@ -9563,7 +9563,7 @@ async fn a_charter_change_of_the_serving_template_proves_the_agent_again_on_it()
             .filter_map(|(_, e)| tenir_keeper::agent_proof::proven_template(e).map(str::to_owned))
             .collect()
     };
-    assert_eq!(templates(&keeper), [before.clone()]);
+    assert_eq!(templates(&keeper), std::slice::from_ref(&before));
     credential_env_changes(&keeper).await;
     let after = helper_template_of(&helper_entry(&keeper), &main_now(&keeper));
     assert_ne!(after, before);
