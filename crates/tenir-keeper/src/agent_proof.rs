@@ -2270,6 +2270,106 @@ mod tests {
         assert!(pod["containers"][0].get("command").is_none());
     }
 
+    /// A proof of a version placed beside names the change that placed it
+    /// and the template it ran on, and counts for both alone; a serving
+    /// version's proof names no template. Fails when a proof of another
+    /// template or another placement is taken for the version's.
+    #[test]
+    fn a_proof_beside_counts_for_its_placement_and_its_template_alone() {
+        let charter: tenir_record::Charter = tenir_record::from_yaml(include_str!(
+            "../../../fixtures/records/trees/agents-placed/charter/lab.yaml"
+        ))
+        .unwrap();
+        let (entry, _) = notes_entry(|t| t.to_owned());
+        let at = tenir_record::values::Timestamp::parse("2026-12-15T09:00:00Z").unwrap();
+        let p = plan(&[(5, 4)], None);
+        let mut proof = evidence(
+            &entry,
+            Some(12),
+            &charter,
+            &p,
+            &seen(&["ppppp"], None),
+            at,
+            at,
+        );
+        assert_eq!(proven_template(&proof), None);
+        proof.reason = beside_reason(&entry, "growth-notes-abc123", 12);
+        assert_eq!(placed_by(&proof), Some(12));
+        assert_eq!(proven_template(&proof), Some("growth-notes-abc123"));
+        let cluster = Name::new("lab").unwrap();
+        let mut record = tenir_record::Snapshot::default();
+        record.changelog.insert(
+            (
+                cluster.clone(),
+                tenir_record::Id::new(format!("{}-1", stem(&entry))).unwrap(),
+            ),
+            proof,
+        );
+        assert!(proof_beside(&record, &cluster, &entry, 12, "growth-notes-abc123").is_some());
+        assert!(proof_beside(&record, &cluster, &entry, 13, "growth-notes-abc123").is_none());
+        assert!(proof_beside(&record, &cluster, &entry, 12, "growth-notes-def456").is_none());
+    }
+
+    /// The guard on the keeper's Jobs in a team's runs namespace admits the
+    /// proof's Job of a version placed beside the one that serves as it
+    /// does a serving version's: its candidate route matches the guard's
+    /// URL, and its version label the guard's label rule, for a resize's
+    /// name, the longest a version gets, with its six hex digits after a
+    /// dash. Fails when either rule holds a next version's name out.
+    #[test]
+    fn the_guard_admits_the_proof_job_of_a_version_placed_beside() {
+        use tenir_packs::render::session_driver as sd;
+        let (first, _) = notes_entry(|t| t.to_owned());
+        let resized = notes_entry(|t| t.replace("memory: 512Mi", "memory: 384Mi")).1;
+        let w = first.workload.clone();
+        let beside = first.beside(&w, &resized.workload).unwrap();
+        let next = beside.next.as_deref().unwrap();
+        let version = next.version_name().unwrap();
+        assert!(version.as_str().contains('-'), "{version}");
+        let p = plan(&[(3, 3)], Some(5_000));
+        let job = serde_json::to_value(job(&ProofJob {
+            workload: &w,
+            tenir_image: "ghcr.io/tenir-dev/tenir:0.8.2",
+            version: &version,
+            plan: &p,
+        }))
+        .unwrap();
+        let url = job["spec"]["template"]["spec"]["containers"][0]["args"][2]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            regex::Regex::new(&sd::trial_url_pattern(&w.team))
+                .unwrap()
+                .is_match(&url),
+            "{url}"
+        );
+        assert!(url.ends_with(&format!("/_candidate/{version}")), "{url}");
+        let rules = sd::trial_rules(
+            &w.team,
+            &sd::On {
+                tenir_image: "ghcr.io/tenir-dev/tenir:0.8.2",
+                substrate_namespace: "ate-system",
+                pull_secret: None,
+                keeper_namespace: "tenir-system",
+                pool_namespace: "tenir-workers",
+            },
+        );
+        let label = "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$";
+        let rule = format!("labels['{}'].matches('{label}')", sd::PROOF_VERSION_LABEL);
+        assert!(
+            rules.iter().any(|(r, _)| r.contains(&rule)),
+            "the guard's label rule changed: look at it again"
+        );
+        let labels = &job["metadata"]["labels"];
+        let named = labels[sd::PROOF_VERSION_LABEL].as_str().unwrap();
+        assert_eq!(named, version.as_str());
+        assert!(
+            regex::Regex::new(label).unwrap().is_match(named) && named.len() <= 63,
+            "{named}"
+        );
+    }
+
     #[test]
     fn each_run_s_session_is_its_own_and_fresh_for_each_proof() {
         let p = plan(&[(3, 3), (2, 2)], Some(5_000));
