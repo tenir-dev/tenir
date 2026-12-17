@@ -320,10 +320,39 @@ impl Action {
                  releases it. Runs continue."
                     .to_owned()
             }
-            Action::Request(Request::Retire { workload }) => format!(
-                "{workload} is retired once the pull request merges: Tenir takes it off the \
-                 platform, with its runs and its schedule."
-            ),
+            Action::Request(Request::Retire { workload }) => {
+                let parsed = WorkloadRef::parse(workload).ok();
+                let serves = |r: &Snapshot| {
+                    parsed
+                        .as_ref()
+                        .is_some_and(|w| tenir_api::actions::serves_placed(r, w))
+                };
+                let agent = |r: &Snapshot| {
+                    parsed
+                        .as_ref()
+                        .is_some_and(|w| tenir_api::actions::is_agent(r, w))
+                };
+                match record {
+                    Some(r) if serves(r) => format!(
+                        "{workload} is an agent that serves its callers. Tenir cannot yet take a \
+                         placed agent off the platform: once the pull request merges, it stays \
+                         placed and keeps serving, and its status says its removal waits."
+                    ),
+                    Some(r) if agent(r) => format!(
+                        "{workload} is retired once the pull request merges: Tenir takes it off the \
+                         platform."
+                    ),
+                    Some(_) => format!(
+                        "{workload} is retired once the pull request merges: Tenir takes it off the \
+                         platform, with its runs and its schedule."
+                    ),
+                    None => format!(
+                        "{workload} is retired once the pull request merges. A task comes off the \
+                         platform; a placed agent that serves its callers does not yet: it stays \
+                         placed and keeps serving, and its status says its removal waits."
+                    ),
+                }
+            }
             Action::Request(r) => format!("{r:?}"),
             Action::Pin(pin) => format!("{} stays at {}.", pin.component, pin.version),
         }
@@ -996,5 +1025,77 @@ mod tests {
         });
         assert_eq!(retire.heading(), "Retire growth/release-notes?");
         assert!(decide.asks_once_more() && retire.asks_once_more());
+    }
+
+    fn tree(name: &str) -> Snapshot {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/trees")
+            .join(name);
+        let mut files = std::collections::BTreeMap::new();
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let name = path
+                        .strip_prefix(&root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    files.insert(name, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        Snapshot::from_files(files).0
+    }
+
+    fn retire_of(workload: &str) -> Action {
+        Action::Request(Request::Retire {
+            workload: workload.into(),
+        })
+    }
+
+    #[test]
+    fn the_question_of_a_retirement_is_true_of_a_task_an_agent_that_serves_and_no_record() {
+        let placed = tree("agents-placed");
+        let said = retire_of("growth/release-helper").what(Some(&placed));
+        assert!(
+            said.contains("cannot yet take a placed agent off the platform"),
+            "{said}"
+        );
+        assert!(said.contains("keeps serving"), "{said}");
+        let said = retire_of("growth/release-notes").what(Some(&tree("lab")));
+        assert!(
+            said.contains("Tenir takes it off the platform, with its runs and its schedule"),
+            "{said}"
+        );
+        let said = retire_of("growth/release-helper").what(None);
+        assert!(
+            said.contains("a placed agent that serves its callers does not yet"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn the_question_of_an_agent_that_never_served_has_no_runs_or_schedule() {
+        let mut tried = tree("agents-placed");
+        for platform in tried.platforms.values_mut() {
+            for agent in &mut platform.agents {
+                agent.trying = true;
+            }
+        }
+        let said = retire_of("growth/release-helper").what(Some(&tried));
+        assert!(said.contains("Tenir takes it off the platform."), "{said}");
+        assert!(
+            !said.contains("schedule") && !said.contains("keeps serving"),
+            "{said}"
+        );
+        let accepted = retire_of("growth/release-helper").what(Some(&tree("agents-accepted")));
+        assert!(
+            !accepted.contains("schedule") && !accepted.contains("keeps serving"),
+            "{accepted}"
+        );
     }
 }

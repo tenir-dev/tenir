@@ -134,7 +134,7 @@ pub fn agent_declaration(
         branch: format!("declare/{team}/{name}"),
         title: format!("Declare {team}/{name}"),
         body: format!(
-            "Declared with `tenir declare --agent` from `{image}`. Tenir inspects the image, copies it into the charter's registry by its digest, and posts the completed workload file on this pull request; it does not run an agent's image yet."
+            "Declared with `tenir declare --agent` from `{image}`. Tenir inspects the image, copies it into the charter's registry by its digest, and posts the completed workload file on this pull request. Where no person must approve it, the keeper also tries the agent's image once before its card, and the card says when it was not tried and why."
         ),
         files: [(
             format!("workloads/{team}/{name}/workload.yaml"),
@@ -395,6 +395,34 @@ pub fn retire(
     )
 }
 
+/// Whether a platform of the record places an agent of this workload that
+/// serves its callers: an entry that is no trial's draft and is past its
+/// first trial. Tenir cannot yet take such an agent off the platform when
+/// its files go, whatever type its file has by then. An agent still tried
+/// before it serves, or one accepted and not placed, is not one: the first
+/// comes off at once, the second has nothing placed.
+pub fn serves_placed(record: &Snapshot, workload: &WorkloadRef) -> bool {
+    record.platforms.values().any(|platform| {
+        platform
+            .agents
+            .iter()
+            .any(|a| a.workload == *workload && a.trial.is_none() && !a.trying)
+    })
+}
+
+/// Whether the workload is an agent: its file says so, or a platform of the
+/// record places an entry of it.
+pub fn is_agent(record: &Snapshot, workload: &WorkloadRef) -> bool {
+    record
+        .workloads
+        .get(workload)
+        .is_some_and(|dir| dir.workload.is_agent())
+        || record
+            .platforms
+            .values()
+            .any(|p| p.agents.iter().any(|a| a.workload == *workload))
+}
+
 /// The retirement of a workload, on `branch`, without asking the charter
 /// who may: for Tenir's own pull request, which a person the charter names
 /// still approves. `who` says who retires it, in the pull request's words.
@@ -414,10 +442,17 @@ pub fn retirement(
     if paths.is_empty() {
         bail!("{workload} has no files on main");
     }
+    let body = if serves_placed(record, workload) {
+        format!(
+            "{who}: this deletes the workload's files, but Tenir cannot yet take a placed agent that serves its callers off the platform. Once this merges, the agent stays placed and keeps serving its callers, and its status says that its removal waits for retiring to be built."
+        )
+    } else {
+        format!("{who}: Tenir takes it off the platform once this merges.")
+    };
     Ok(NewChange {
         branch,
         title: format!("Retire {workload}"),
-        body: format!("{who}: Tenir takes it off the platform once this merges."),
+        body,
         files: paths.into_iter().map(|p| (p, None)).collect(),
     })
 }
