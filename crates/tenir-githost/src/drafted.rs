@@ -230,6 +230,9 @@ pub struct CardOnMain<'a> {
 /// other workloads: `Err` with what changed, in words, when it differs.
 pub type CardHolds<'a> = &'a (dyn Fn(&CardOnMain<'_>) -> Result<(), String> + Sync);
 
+/// A [`CardHolds`] that an acceptance keeps, as the console and Slack do.
+pub type CardCheck = std::sync::Arc<dyn Fn(&CardOnMain<'_>) -> Result<(), String> + Send + Sync>;
+
 /// What `tenir accept` says when main moved since Tenir's card in the
 /// team's other workloads, and what the card says still holds.
 pub fn card_holds_words(paths: &[String]) -> String {

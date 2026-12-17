@@ -857,8 +857,14 @@ fn notes(check_app: Option<u64>) -> tenir_githost::github::Acceptance<'static> {
         authors: &ALICE,
         check: "tenir/verify",
         check_app,
-        card_holds: None,
+        card_holds: &no_check,
     }
+}
+
+/// The check of a card where a test expects none: main moved in nothing
+/// but the charter, or not at all.
+fn no_check(_: &tenir_githost::drafted::CardOnMain<'_>) -> Result<(), String> {
+    Err("no check in this test".into())
 }
 
 async fn accept(
@@ -2229,7 +2235,7 @@ async fn accept_tells_a_conflict_from_a_fork_that_allows_no_edits() {
 /// alone asks the check that says the card again over main as it is, with
 /// the record at main and the declaration's own files at its head: it goes
 /// on where the card still holds, and stops, saying what changed, where it
-/// does not; without a check it stops. A move elsewhere, such as the
+/// does not. A move elsewhere, such as the
 /// platform file, does not stop it. The card is Tenir's latest that nobody
 /// edited: a newer one that someone edited is not read, and when every card
 /// was edited, accepting stops and says so.
@@ -2242,7 +2248,6 @@ async fn accept_stops_when_main_moved_in_the_charter_or_in_what_the_card_says() 
     let helper = "workloads/growth/helper/workload.yaml";
     for (moved, stops, cards, check) in [
         ("charter/lab.yaml", true, "one", Some(Ok(()))),
-        (helper, true, "one", None),
         (helper, false, "one", Some(Ok(()))),
         (helper, true, "one", Some(Err("the needs differ"))),
         ("platform/lab/platform.yaml", false, "one", Some(Ok(()))),
@@ -2364,7 +2369,7 @@ async fn accept_stops_when_main_moved_in_the_charter_or_in_what_the_card_says() 
         };
         let mut acceptance = notes(Some(424242));
         if check.is_some() {
-            acceptance.card_holds = Some(&holds);
+            acceptance.card_holds = &holds;
         }
         let accepted = accept(&server, &acceptance).await;
         let asked = asked.into_inner().unwrap();

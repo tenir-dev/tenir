@@ -10,10 +10,9 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use tenir_charter::{Outcome, Request, Revision, verdict};
 use tenir_oci::Inspection;
-use tenir_packs::Index;
 use tenir_packs::sizing::{HEADROOM, MEMORY_STEP};
+use tenir_record::Name;
 use tenir_record::agent::template::{KEPT_DIRS_MAX, READY_PATH_CHARS_MAX};
 use tenir_record::agent::{KeptDir, UrlPath};
 use tenir_record::charter::{Allocation, Charter, DRAFT};
@@ -21,7 +20,11 @@ use tenir_record::parse::from_yaml;
 use tenir_record::scenario::Scenario;
 use tenir_record::values::{Duration, Host, ImageRef, Quantity, WorkloadRef};
 use tenir_record::workload::{PassRule, Workload, WorkloadAllocation};
-use tenir_record::{Name, Snapshot};
+
+use tenir_api::card::at_once_words;
+pub use tenir_api::card::{
+    builtin_card_check, card_check, card_holds_on, dry_run, needs_ops_lines, sessions_that_fit,
+};
 
 use crate::run::{Outcome as RunOutcome, RunResult};
 
@@ -661,51 +664,6 @@ pub fn with_trial(agent: &mut AgentDraft, declared: &Workload, trialled: Trialle
     agent.trial = Some(trialled);
 }
 
-/// How many sessions of `cpu` and `memory` fit in the team's allocation
-/// next to its other accepted workloads, at their own `atOnce`: at most
-/// `max`, and 0 when none fits. With no allocation for the team, `None`.
-/// Where none fits the draft proposes 1, and the gate sends the room for it
-/// to ops.
-pub fn sessions_that_fit(
-    cpu: &Quantity,
-    memory: &Quantity,
-    share: Option<&Allocation>,
-    others: &[&Workload],
-    max: u32,
-) -> Option<u32> {
-    let share = share?;
-    let held = |f: fn(&WorkloadAllocation) -> u128| {
-        others
-            .iter()
-            .filter_map(|o| o.allocation.as_ref())
-            .map(|o| f(o) * u128::from(o.at_once))
-            .sum::<u128>()
-    };
-    let free_cpu = share.cpu.millis().saturating_sub(held(|o| o.cpu.millis()));
-    let free_memory = share
-        .memory
-        .millis()
-        .saturating_sub(held(|o| o.memory.millis()));
-    let fit = (free_cpu / cpu.millis().max(1)).min(free_memory / memory.millis().max(1));
-    Some(u32::try_from(fit).unwrap_or(u32::MAX).min(max.max(1)))
-}
-
-/// What an agent's draft proposes of its sessions at once, from
-/// [`sessions_that_fit`].
-fn at_once_words(team: &Name, fit: Option<u32>, max: u32) -> String {
-    match fit {
-        None => format!(
-            "1 running at once: {team} has no allocation in the charter, so the gate asks ops for one"
-        ),
-        Some(0) => format!(
-            "1 running at once: none fits in {team}'s allocation next to its other workloads, so 1 is proposed and the gate asks ops for the room"
-        ),
-        Some(n) => format!(
-            "{n} running at once, what {team}'s allocation holds next to its other workloads, at most its {max} sessions"
-        ),
-    }
-}
-
 fn listed_or(items: &[String], none: &str) -> String {
     if items.is_empty() {
         none.to_owned()
@@ -1110,145 +1068,6 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
     out
 }
 
-/// What a dry run of the gate says about the pull request with the draft,
-/// as the author accepts it, every push theirs: what would need ops, and
-/// what would be refused.
-pub fn dry_run(base: &Snapshot, head: &Snapshot, author: &str, packs: &Index) -> Vec<String> {
-    let pushers = [author.to_owned()];
-    let report = verdict(
-        Revision {
-            snapshot: base,
-            errors: &[],
-        },
-        Revision {
-            snapshot: head,
-            errors: &[],
-        },
-        Request {
-            actor: author,
-            pushers: Some(&pushers),
-            approvals: &[],
-            rendered: true,
-            now: crate::now(),
-        },
-        packs,
-    );
-    report
-        .verdicts
-        .iter()
-        .filter_map(|v| match &v.outcome {
-            Outcome::Needs { from } => {
-                let ops: Vec<&str> = from
-                    .iter()
-                    .filter(|r| r.crew == "ops")
-                    .map(|r| r.why.as_str())
-                    .collect();
-                (!ops.is_empty()).then(|| format!("{}: {}", v.change, ops.join("; ")))
-            }
-            Outcome::Refused { why } => Some(format!("{}: refused, {why}", v.change)),
-            Outcome::Allowed { .. } => None,
-        })
-        .collect()
-}
-
-/// The card's lines of what needs ops, from [`dry_run`].
-pub fn needs_ops_lines(needs: &[String]) -> String {
-    if needs.is_empty() {
-        return "Needs ops:       nothing\n".to_owned();
-    }
-    let mut out = String::new();
-    for (i, need) in needs.iter().enumerate() {
-        let label = if i == 0 { "Needs ops:" } else { "" };
-        let _ = writeln!(out, "{label:<17}{need}");
-    }
-    out
-}
-
-/// What a card made on an older main says that rests on the team's other
-/// workloads, said again over `main` as it is: what needs ops, from the
-/// gate's dry run of the declaration's own files with the card's draft over
-/// main, as the gate judges the pull request once main is in it; and, for
-/// an agent whose draft proposed how many sessions run at once, how many
-/// fit next to the team's other workloads. `Err` says what the card says
-/// and what it would say now, where one differs. The charter is not
-/// compared here: a change of it stops `tenir accept` by itself.
-pub fn card_holds_on(
-    card: &str,
-    main: &Snapshot,
-    head: &BTreeMap<String, Vec<u8>>,
-    folder: &str,
-    author: &str,
-    packs: &Index,
-) -> Result<(), String> {
-    let folder = format!("{}/", folder.trim_end_matches('/'));
-    let draft = tenir_githost::drafted::Draft::read(card).unwrap_or_default();
-    let mut files = main.files.clone();
-    files.retain(|path, _| !path.starts_with(&folder));
-    files.extend(
-        head.iter()
-            .filter(|(path, _)| path.starts_with(&folder))
-            .map(|(path, bytes)| (path.clone(), bytes.clone())),
-    );
-    files.extend(draft.files.clone());
-    let (with_draft, _) = Snapshot::from_files(files);
-    // Read as the console reads the card's rows, so that a need over two
-    // lines reads the same on both sides.
-    let needs = |card: &str| {
-        card_lines(card)
-            .into_iter()
-            .find(|l| l.label == "Needs ops")
-            .map(|l| l.value)
-    };
-    let said = needs(card).unwrap_or_else(|| "nothing said".to_owned());
-    let now = needs(&format!(
-        "```text\n-\n{}```",
-        needs_ops_lines(&dry_run(main, &with_draft, author, packs))
-    ))
-    .unwrap_or_default();
-    if said != now {
-        return Err(format!(
-            "the card says it needs of ops: {said}; over main as it is now: {now}"
-        ));
-    }
-    // An agent's draft proposes as many sessions at once as fit next to
-    // the team's other workloads, where its owner wrote no allocation.
-    let drafted = draft
-        .files
-        .get(&format!("{folder}workload.yaml"))
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .and_then(|text| from_yaml::<Workload>(text).ok());
-    if let Some(w) = drafted.filter(|w| w.is_agent())
-        && let Some(a) = &w.allocation
-        && (card.contains(" running at once: ") || card.contains(" running at once, what "))
-        && let Ok(charter) = tenir_api::actions::charter(main)
-    {
-        let others: Vec<&Workload> = main
-            .workloads
-            .iter()
-            .filter(|(other, d)| {
-                other.team == w.team
-                    && format!("workloads/{}/{}/", other.team, other.name) != folder
-                    && d.workload.completeness(d.scenarios.len())
-                        != tenir_record::Completeness::Declared
-            })
-            .map(|(_, d)| &d.workload)
-            .collect();
-        let max = w.serve.clone().unwrap_or_default().sessions_max();
-        let share = charter.team_allocation(&w.team);
-        let now = at_once_words(
-            &w.team,
-            sessions_that_fit(&a.cpu, &a.memory, share, &others, max),
-            max,
-        );
-        if !card.contains(&now) {
-            return Err(format!(
-                "the card proposes another number of sessions at once than over main as it is now: {now}"
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Everything the card shows.
 pub struct Card<'a> {
     pub workload: &'a WorkloadRef,
@@ -1286,38 +1105,14 @@ pub fn words(draft: &tenir_engine::jobs::Draft) -> String {
     out
 }
 
-/// The rows of the card that [`card`] wrote into a comment: the first text
-/// block's lines, each a label and its value, for the console to show the
-/// proposal as the pull request does. A line without a label goes on the
-/// row above, as the needs for ops do.
+/// The rows of the card that [`card`] wrote into a comment, for the console
+/// to show the proposal as the pull request does
+/// ([`tenir_api::card::rows`]).
 pub fn card_lines(comment: &str) -> Vec<crate::state::CardLine> {
-    let mut lines = Vec::new();
-    let Some(start) = comment.find("```text\n") else {
-        return lines;
-    };
-    let block = &comment[start + "```text\n".len()..];
-    let block = &block[..block.find("```").unwrap_or(block.len())];
-    for line in block.lines().skip(1) {
-        let line = line.trim_end();
-        if line.is_empty() {
-            continue;
-        }
-        match line.split_once(": ") {
-            Some((label, value)) if !label.starts_with(' ') && !label.is_empty() => {
-                lines.push(crate::state::CardLine {
-                    label: label.to_owned(),
-                    value: value.trim().to_owned(),
-                });
-            }
-            _ => {
-                if let Some(last) = lines.last_mut() {
-                    last.value.push_str("; ");
-                    last.value.push_str(line.trim());
-                }
-            }
-        }
-    }
-    lines
+    tenir_api::card::rows(comment)
+        .into_iter()
+        .map(|(label, value)| crate::state::CardLine { label, value })
+        .collect()
 }
 
 /// The workload's card, as a pull request comment.

@@ -1087,8 +1087,9 @@ pub struct Acceptance<'a> {
     pub check_app: Option<u64>,
     /// Says again over main as it is what Tenir's card says that rests on
     /// the team's other workloads, when main moved there alone since the
-    /// card. Without it, any such move stops accepting.
-    pub card_holds: Option<crate::drafted::CardHolds<'a>>,
+    /// card: the keeper makes the card again only where it no longer holds,
+    /// so every acceptance asks the same.
+    pub card_holds: crate::drafted::CardHolds<'a>,
 }
 
 /// Accepts a declaration in a person's name, with their token: commits to
@@ -1501,36 +1502,33 @@ async fn prepare(
             .filter(|p| crate::drafted::card_reads(p, acceptance.path))
             .map(str::to_owned)
             .collect();
-        match acceptance.card_holds {
-            _ if paths.is_empty() => {}
-            Some(holds) if !crate::drafted::charter_moved(&paths) => {
-                let folder = acceptance
-                    .path
-                    .rsplit_once('/')
-                    .map_or(acceptance.path, |(dir, _)| dir);
-                let in_folder = |p: &str| p.starts_with(&format!("{folder}/"));
-                let main_files = files_at(client, base, &main, record_part).await?;
-                let head_files = files_at(client, base, &head, in_folder).await?;
-                let card = tenir_card(&comments, acceptance.bot)
-                    .and_then(|c| c["body"].as_str())
-                    .unwrap_or_default();
-                holds(&crate::drafted::CardOnMain {
-                    card,
-                    main: &main_files,
-                    head: &head_files,
-                    folder,
-                    author: pull["user"]["login"].as_str().unwrap_or_default(),
-                    moved: &paths,
-                })
-                .map_err(|what| {
-                    Error::Host(crate::drafted::card_changed_words(number, &paths, &what))
-                })?;
-            }
-            _ => {
-                return Err(Error::Host(crate::drafted::card_moved_words(
-                    number, &paths,
-                )));
-            }
+        if crate::drafted::charter_moved(&paths) {
+            return Err(Error::Host(crate::drafted::card_moved_words(
+                number, &paths,
+            )));
+        }
+        if !paths.is_empty() {
+            let folder = acceptance
+                .path
+                .rsplit_once('/')
+                .map_or(acceptance.path, |(dir, _)| dir);
+            let in_folder = |p: &str| p.starts_with(&format!("{folder}/"));
+            let main_files = files_at(client, base, &main, record_part).await?;
+            let head_files = files_at(client, base, &head, in_folder).await?;
+            let card = tenir_card(&comments, acceptance.bot)
+                .and_then(|c| c["body"].as_str())
+                .unwrap_or_default();
+            (acceptance.card_holds)(&crate::drafted::CardOnMain {
+                card,
+                main: &main_files,
+                head: &head_files,
+                folder,
+                author: pull["user"]["login"].as_str().unwrap_or_default(),
+                moved: &paths,
+            })
+            .map_err(|what| {
+                Error::Host(crate::drafted::card_changed_words(number, &paths, &what))
+            })?;
         }
     }
     let committed = commit_draft(client, base, &pull, &head, acceptance, signature).await?;

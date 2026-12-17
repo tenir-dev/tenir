@@ -387,6 +387,7 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
         .get(&team)
         .map(|members| members.iter().map(ToString::to_string).collect())
         .unwrap_or_default();
+    let card_check = tenir_api::card::card_check(crate::cmd::packs()?);
     let acceptance = Acceptance {
         path: &path,
         bot: &bot,
@@ -395,7 +396,7 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
         authors: &authors,
         check: super::pulls::CHECK,
         check_app: Some(inputs.verify_app),
-        card_holds: None,
+        card_holds: &*card_check,
     };
     // The wait below is long, and the build before it can have been too.
     let sign_in = crate::cmd::login::identity().await?;

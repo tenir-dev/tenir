@@ -75,12 +75,11 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
     let bot = charter.bot.to_string();
     let login = session.login.as_str();
     let folder = format!("workloads/{}/{}", workload.team, workload.name);
-    let packs = super::packs()?;
+    let check = tenir_api::card::card_check(super::packs()?);
     // Says again over main as it is what the card says that rests on the
     // team's other workloads, and says so when it still holds.
     let holds = |on: &tenir_githost::drafted::CardOnMain<'_>| -> Result<(), String> {
-        let (main, _) = tenir_record::Snapshot::from_files(on.main.clone());
-        tenir_keeper::draft::card_holds_on(on.card, &main, on.head, on.folder, on.author, &packs)?;
+        check(on)?;
         println!("{}", tenir_githost::drafted::card_holds_words(on.moved));
         Ok(())
     };
@@ -218,7 +217,7 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
             authors: &team,
             check: "tenir/verify",
             check_app: super::login::verify_app(args.verify_app)?,
-            card_holds: Some(&holds),
+            card_holds: &holds,
         };
         let accepted = if args.no_wait {
             session
