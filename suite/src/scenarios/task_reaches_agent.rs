@@ -138,7 +138,7 @@ pub async fn run(setup: &Setup<'_>) -> anyhow::Result<()> {
     // 3. A run's task binds it; Agent Substrate holds the rule for its actor.
     template.name = NAME.to_owned();
     template.gateway = Some(NAME.to_owned());
-    let run = tenir_keeper::run::run_id(jiff::Timestamp::now(), 0x7e57);
+    let run = tenir_keeper::run::run_id(jiff::Timestamp::now(), std::process::id());
     let task = tenir_keeper::run::task(&template, &run);
     let made = ax.create_task(&task).await?;
     let outcome = actor_holds_the_rule(cluster, &made).await;
