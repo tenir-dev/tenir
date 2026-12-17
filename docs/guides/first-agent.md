@@ -1,6 +1,6 @@
 # Your first agent
 
-This guide takes a team from an image that serves HTTP to an agent that answers its callers. Tenir places the agent on Agent Substrate, one actor for each caller's session, and callers in the cluster reach it through Tenir's front door, the **door**. It is for a member of a team, with ops beside them for the charter and two approvals, on a record that the [quickstart](../quickstart.md) or [onboarding by hand](onboarding-by-hand.md) set up. The [concepts](../concepts.md) page has the words in one place.
+This guide takes a team from an image that serves HTTP to an agent that answers its callers. Tenir places the agent on Agent Substrate, one actor for each caller's session, and callers in the cluster reach it through Tenir's front door, the **door**. It is for a member of a team, with ops beside them for the charter and two approvals, on a record that the [quickstart](../quickstart.md) or [onboarding by hand](onboarding-by-hand.md) set up. The [concepts](../concepts.md#agents) page has the words in one place.
 
 An agent is a second kind of workload, beside the task of [your first workload](first-workload.md). A task starts, works and exits. An agent stays: it serves requests, and Tenir keeps one copy of it for each session.
 
@@ -466,7 +466,7 @@ A caller's `tenir-door-refusal` header says which refusals the door made itself,
 
 ## Next
 
-- [Concepts](../concepts.md): an agent, a session, the door and the session driver in plain words.
+- [Concepts](../concepts.md#agents): an agent, a session, the door and the session driver in plain words.
 - [The record repository](../reference/record.md#serve): every field of an agent's file.
 - [Architecture](../architecture/06-runtime-view.md): the order from a declaration to a served agent.
 - [Security model](../security-model.md): who may do what, and what Tenir does not protect against.
