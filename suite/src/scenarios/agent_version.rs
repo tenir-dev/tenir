@@ -40,15 +40,21 @@
 //! 3. Both sessions are left to the driver's idle suspend (`suspendAfter`
 //!    and 45 s at most). Then alice's change to 224Mi, marked "move
 //!    everyone", with the same kept directory, merges and goes through the
-//!    same flow, v3. The driver's sweep moves each suspended session to v3:
-//!    both actors read v3's template within two of the driver's passes and
-//!    a margin. While the moves are due, caller-a opens a session and ends
+//!    same flow, v3. Up to the switch's change, the keeper drops neither v1
+//!    nor v2, each with its session on it, a line the scenario judges
+//!    (HELD). The driver's sweep moves each suspended session to v3: both
+//!    actors read v3's template within two of the driver's passes and a
+//!    margin, each said with its time. A session's version can be dropped
+//!    as soon as the session has moved off it: each drop the keeper opens
+//!    meanwhile is judged at once, failing if that version's session is
+//!    still on its template, and merged; any other change fails. While the
+//!    moves are due, caller-a opens a session and ends
 //!    it, again and again: each open's time is printed, the longest among
 //!    them, which is how long an open waits behind moves on the agent's
 //!    lock. caller-a then reads its note in `ver-old`, from v3: the kept
 //!    files moved with the session.
 //! 4. No actor is left on v1 and v2: the keeper drops each from the record
-//!    in a change of its own, and the driver deletes their templates, which
+//!    in a change of its own, if it has not yet, and the driver deletes their templates, which
 //!    Agent Substrate no longer lists within two of the driver's passes and
 //!    a margin.
 //!
@@ -838,6 +844,23 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         merged.elapsed().as_secs_f64()
     ));
     let t3 = template_in(&repo, &v3)?;
+    // A drop is held back while a session is on its version: the keeper
+    // ticked through the placement beside, the trial and the switch's
+    // opening with ver-old on v1's template and ver-new on v2's, and the
+    // record still holds both versions.
+    let held = entry(&repo)?;
+    let (t_old, _) = template_of(cluster, &api, &old).await?;
+    let (t_new, _) = template_of(cluster, &api, &new).await?;
+    ensure!(
+        held.earlier.iter().any(|e| e.name.as_str() == v1)
+            && held.version_name().map_err(anyhow::Error::msg)?.as_str() == v2
+            && t_old == t1
+            && t_new == t2,
+        "before the switch to v3, the record holds {held:?} with ver-old on {t_old} and ver-new on {t_new}: v1 and v2 are live, each with its session on it"
+    );
+    trace.say(format!(
+        "HELD: through the placement beside, the trial and the switch's opening, the keeper dropped neither v1, with ver-old on its template {t1}, nor v2, with ver-new on its template {t2}"
+    ));
     // From the switch's merge, the keeper ticks on, and between its ticks
     // caller-a opens a session and ends it, again and again, until both
     // sessions are on v3: the opens that the driver's moves hold behind
@@ -845,15 +868,72 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let moving = Instant::now();
     let mut opens: Vec<f64> = Vec::new();
     let mut n = 0;
+    // The drops due once the sessions move: each version, the session that
+    // was on it, and that version's template.
+    let drops = [
+        (
+            v1.clone(),
+            tenir_keeper::versions::drop_title(&w, &v1, &lab),
+            old.clone(),
+            "ver-old",
+            t1.clone(),
+        ),
+        (
+            v2.clone(),
+            tenir_keeper::versions::drop_title(&w, &v2, &lab),
+            new.clone(),
+            "ver-new",
+            t2.clone(),
+        ),
+    ];
+    let mut dropped: Vec<String> = Vec::new();
+    // A drop the keeper opens is judged at once: the session that was on
+    // that version must have moved off its template.
+    let judge_drop = |title: &str| {
+        let title = title.to_owned();
+        let drops = drops.clone();
+        let api = &api;
+        let moving = &moving;
+        async move {
+            let Some((version, _, actor, session, template)) =
+                drops.iter().find(|(_, t, ..)| *t == title)
+            else {
+                anyhow::bail!("the keeper opened another change while the moves were due: {title}");
+            };
+            let (on, _) = template_of(cluster, api, actor).await?;
+            ensure!(
+                on != *template,
+                "the keeper opened the drop of {version} while {session} ({actor}) is still on its template {template}: a version a session is on is dropped"
+            );
+            trace.say(format!(
+                "DROP: the keeper opened the drop of {version} {:.1} s after the switch's change opened, with {session} already off its template {template}, on {on}",
+                moving.elapsed().as_secs_f64()
+            ));
+            Ok(version.clone())
+        }
+    };
+    let mut moved_old = None;
+    let mut moved_new = None;
     loop {
         let (status, _) = crate::keeper::tick_once(&keeper, cluster, "avery").await?;
-        ensure!(
-            !matches!(status, tenir_keeper::Status::Opened { .. }),
-            "the keeper opened another change while the moves were due: {status:?}"
-        );
+        if let tenir_keeper::Status::Opened { title, .. } = &status {
+            dropped.push(judge_drop(title).await?);
+        }
         let (t_old, _) = template_of(cluster, &api, &old).await?;
         let (t_new, _) = template_of(cluster, &api, &new).await?;
-        if t_old == t3 && t_new == t3 {
+        for (seen, now, name) in [
+            (&mut moved_old, &t_old, "ver-old"),
+            (&mut moved_new, &t_new, "ver-new"),
+        ] {
+            if seen.is_none() && *now == t3 {
+                *seen = Some(moving.elapsed());
+                trace.say(format!(
+                    "{name} reads v3's template {t3} {:.1} s after the switch's change opened",
+                    moving.elapsed().as_secs_f64()
+                ));
+            }
+        }
+        if moved_old.is_some() && moved_new.is_some() {
             trace.say(format!(
                 "MOVED: ver-old and ver-new read v3's template {t3} {:.1} s after the switch's change opened",
                 moving.elapsed().as_secs_f64()
@@ -897,6 +977,8 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             None,
         );
     }
+    // Until the keeper is idle: nothing but the drops not seen yet, each
+    // judged as above.
     let (opened, _) = drive_until(
         &keeper,
         cluster,
@@ -907,10 +989,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         true,
     )
     .await?;
-    ensure!(
-        opened.is_empty(),
-        "after the switch, the keeper opened {opened:?}"
-    );
+    for title in &opened {
+        dropped.push(judge_drop(title).await?);
+    }
     let file3 = file(cluster)?;
     ensure!(
         file3.settings.move_everyone.as_ref().map(|m| m.as_str()) == Some(v3.as_str()),
@@ -966,15 +1047,17 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
     let merged = Instant::now();
+    let left: Vec<String> = drops
+        .iter()
+        .filter(|(version, ..)| !dropped.contains(version))
+        .map(|(_, title, ..)| title.clone())
+        .collect();
     flow(
         cluster,
         trace,
         &keeper,
         merged,
-        &[
-            tenir_keeper::versions::drop_title(&w, &v1, &lab),
-            tenir_keeper::versions::drop_title(&w, &v2, &lab),
-        ],
+        &left,
         "no actor left on v1 and v2",
     )
     .await?;
