@@ -151,17 +151,20 @@ pub fn card_holds_on(
     let (with_draft, _) = Snapshot::from_files(files);
     // Read as the console reads the card's rows, so that a need over two
     // lines reads the same on both sides.
-    let needs = |card: &str| {
+    let row = |card: &str, of: &str| {
         rows(card)
             .into_iter()
-            .find(|(label, _)| label == "Needs ops")
+            .find(|(label, _)| label == of)
             .map(|(_, value)| value)
     };
-    let said = needs(card).unwrap_or_else(|| "nothing said".to_owned());
-    let now = needs(&format!(
-        "```text\n-\n{}```",
-        needs_ops_lines(&dry_run(main, &with_draft, author, packs))
-    ))
+    let said = row(card, "Needs ops").unwrap_or_else(|| "nothing said".to_owned());
+    let now = row(
+        &format!(
+            "```text\n-\n{}```",
+            needs_ops_lines(&dry_run(main, &with_draft, author, packs))
+        ),
+        "Needs ops",
+    )
     .unwrap_or_default();
     if said != now {
         return Err(format!(
@@ -169,7 +172,20 @@ pub fn card_holds_on(
         ));
     }
     // An agent's draft proposes as many sessions at once as fit next to
-    // the team's other workloads, where its owner wrote no allocation.
+    // the team's other workloads, where its owner wrote no allocation: one
+    // item of the card's "Proposed" row, which is compared whole.
+    let Some(proposed) = row(card, "Proposed") else {
+        return Ok(());
+    };
+    let at_once = |item: &str| {
+        item.split_once(" running at once")
+            .is_some_and(|(n, rest)| {
+                n.parse::<u32>().is_ok() && (rest.starts_with(':') || rest.starts_with(','))
+            })
+    };
+    if !proposed.split(" · ").any(at_once) {
+        return Ok(());
+    }
     let drafted = draft
         .files
         .get(&format!("{folder}workload.yaml"))
@@ -177,7 +193,6 @@ pub fn card_holds_on(
         .and_then(|text| from_yaml::<Workload>(text).ok());
     if let Some(w) = drafted.filter(|w| w.is_agent())
         && let Some(a) = &w.allocation
-        && (card.contains(" running at once: ") || card.contains(" running at once, what "))
         && let Ok(charter) = crate::actions::charter(main)
     {
         let others: Vec<&Workload> = main
@@ -193,14 +208,19 @@ pub fn card_holds_on(
             .collect();
         let max = w.serve.clone().unwrap_or_default().sessions_max();
         let share = charter.team_allocation(&w.team);
-        let now = at_once_words(
+        let fits = at_once_words(
             &w.team,
             sessions_that_fit(&a.cpu, &a.memory, share, &others, max),
             max,
         );
-        if !card.contains(&now) {
+        let now: Vec<&str> = proposed
+            .split(" · ")
+            .map(|item| if at_once(item) { fits.as_str() } else { item })
+            .collect();
+        let now = now.join(" · ");
+        if now != proposed {
             return Err(format!(
-                "the card proposes another number of sessions at once than over main as it is now: {now}"
+                "the card proposes {proposed}; over main as it is now: {now}"
             ));
         }
     }
