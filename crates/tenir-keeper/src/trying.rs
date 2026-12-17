@@ -13,6 +13,8 @@
 //!   the door are installed, and none of them waits for a change;
 //! - the team has its objects on the cluster: an agent of the team is
 //!   placed, with its session driver and its scenario and trial accounts;
+//! - the charter names a registry, where the image was staged: the gate
+//!   refuses a trial's entry on a cluster whose charter names none;
 //! - the charter lets Tenir place the trial's draft version alone;
 //! - the worker pool, as it is, has room for the one session: the pool
 //!   keeps the charter's draft allocation for drafts, and the trial runs at
@@ -718,6 +720,20 @@ where
                         }
                     }
                     let (with_trial, _) = Snapshot::from_files(all);
+                    // The gate holds a trial's entry to its own rules, which
+                    // the verdict below does not judge: an entry it refuses
+                    // is not placed, and the card says why.
+                    let refused: Vec<String> = tenir_charter::placements(main, &with_trial)
+                        .into_iter()
+                        .map(|e| e.message)
+                        .collect();
+                    if !refused.is_empty() {
+                        missing.push(format!(
+                            "{}: {}",
+                            agent_trial::not_tried::GATE_REFUSES,
+                            refused.join("; ")
+                        ));
+                    }
                     let needs =
                         draft::dry_run(main, &with_trial, charter.bot.as_str(), &self.packs);
                     if !needs.is_empty() {

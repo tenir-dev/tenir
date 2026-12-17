@@ -4447,7 +4447,9 @@ async fn with_no_room_for_the_one_session_the_card_says_not_tried_and_nothing_ru
 /// Each condition of a trial that does not hold is said on the card, and
 /// the keeper places nothing and starts no Job for it: a team with no agent
 /// placed, a charter that does not let Tenir place the draft version alone,
-/// and no guard on the keeper's right.
+/// no guard on the keeper's right, and where the gate would refuse the
+/// trial's entry: a charter that names no registry, and a task's file of
+/// the declared agent's name on main.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_trial_that_would_need_a_person_s_approval_is_not_run_and_the_card_says_which_condition()
 {
@@ -4480,7 +4482,39 @@ async fn a_trial_that_would_need_a_person_s_approval_is_not_run_and_the_card_say
             "",
         )
     });
-    let cases: [Case; 6] = [
+    let no_registry = with_charter(&all_placed(), |c| {
+        c.replace("  registry: ghcr.io/acme/agents\n", "")
+    });
+    // A task of the declared agent's name on main: the gate refuses a trial
+    // over its file, and the keeper places none.
+    let task_of_the_name = with(
+        &all_placed(),
+        &Files::from([(
+            "workloads/growth/untried/workload.yaml".to_owned(),
+            Some(
+                format!(
+                    "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/untried@sha256:{}\nrun: {{ finishWithin: 5m }}\nallocation: {{ cpu: 500m, memory: 1Gi, atOnce: 1 }}\n",
+                    "3".repeat(64)
+                )
+                .into_bytes(),
+            ),
+        )]),
+    );
+    let cases: [Case; 8] = [
+        (
+            task_of_the_name,
+            None,
+            "growth",
+            "alice",
+            "the gate refuses its draft version: places a trial of growth/untried, whose file in the record is not an agent's",
+        ),
+        (
+            no_registry,
+            None,
+            "growth",
+            "alice",
+            "the charter names no registry, and a trial that no person approved runs only an image Tenir staged there",
+        ),
         (
             unbuilt,
             None,
