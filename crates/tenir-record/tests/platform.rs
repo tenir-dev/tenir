@@ -5,6 +5,7 @@ mod common;
 
 use tenir_record::Platform;
 use tenir_record::platform::Parameter;
+use tenir_record::values::ImageRef;
 
 #[test]
 fn platform_files_load_and_fail_as_expected() {
@@ -487,6 +488,121 @@ fn an_entry_s_versions_are_held_to_their_shape() {
         errors(nested)
             .iter()
             .any(|e| e.contains("agents[0].next") && e.contains("the accepted file's entry alone")),
+    );
+}
+
+/// An entry of an agent is held to what the record says of every entry: it
+/// is placed once, as a task or as an agent; the image of the entry, of its
+/// next version and of each earlier version is pinned by digest; and a next
+/// version is the agent's own.
+#[test]
+fn an_entry_is_placed_once_and_its_images_are_pinned_and_its_next_version_is_its_own() {
+    use tenir_record::Validate;
+    use tenir_record::platform::{Placed, PlacedAgent};
+
+    let loaded = common::assert_all_load::<Platform>("platforms/valid");
+    let mut platform = loaded
+        .iter()
+        .find(|(path, _)| path.ends_with("built.yaml"))
+        .unwrap()
+        .1
+        .clone();
+    let image = "ghcr.io/acme/agents/notes@sha256:4be1a3c5d7e9f0b2c4d6e8f1a3b5c7d9e0f2a4b6c8d0e1f3a5b7c9d1e3f5a7b9";
+    let v1 = PlacedAgent::of(&notes_ref(), &notes(|t| t.to_owned()), None).unwrap();
+    let resized = notes(|t| t.replace("memory: 1Gi", "memory: 2Gi"));
+    let beside = v1.beside(&notes_ref(), &resized).unwrap();
+    let served = beside.switched().unwrap().unwrap();
+    let task: Placed = serde_saphyr::from_str(&format!(
+        "workload: growth/notes\nimage: {image}\noriginal: {image}\ncommand: [python3]\nfinishWithin: 5m\nallocation: {{ cpu: 500m, memory: 1Gi, atOnce: 1 }}\n"
+    ))
+    .unwrap();
+    let mut errors = |tasks: Vec<Placed>, agents: Vec<PlacedAgent>| {
+        platform.workloads = tasks;
+        platform.agents = agents;
+        platform
+            .validate()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<String>>()
+    };
+    assert_eq!(errors(Vec::new(), vec![v1.clone()]), Vec::<String>::new());
+    // Placed twice, as an agent and again, or as an agent and as a task.
+    for (tasks, agents) in [
+        (Vec::new(), vec![v1.clone(), v1.clone()]),
+        (vec![task], vec![v1.clone()]),
+    ] {
+        let got = errors(tasks, agents);
+        assert!(
+            got.iter()
+                .any(|e| e
+                    .contains("growth/notes is placed more than once, as a task or as an agent")),
+            "{got:?}"
+        );
+    }
+    // An image by a tag, in the entry, in its next version and in an
+    // earlier version.
+    let by_tag = ImageRef::parse("ghcr.io/acme/agents/notes:1.0.0").unwrap();
+    let mut entry = v1.clone();
+    entry.image = by_tag.clone();
+    let got = errors(Vec::new(), vec![entry]);
+    assert!(
+        got.iter()
+            .any(|e| e.contains("agents[0].image") && e.contains("must be pinned by digest")),
+        "{got:?}"
+    );
+    let mut next = beside.clone();
+    next.next.as_mut().unwrap().image = by_tag.clone();
+    let got = errors(Vec::new(), vec![next]);
+    assert!(
+        got.iter()
+            .any(|e| e.contains("agents[0].next.image") && e.contains("must be pinned by digest")),
+        "{got:?}"
+    );
+    let mut earlier = served.clone();
+    earlier.earlier[0].image = by_tag;
+    let got = errors(Vec::new(), vec![earlier]);
+    assert!(
+        got.iter()
+            .any(|e| e.contains("agents[0].earlier[0].image")
+                && e.contains("must be pinned by digest")),
+        "{got:?}"
+    );
+    // A next version of another agent.
+    let mut other = beside.clone();
+    other.next.as_mut().unwrap().workload =
+        tenir_record::values::WorkloadRef::parse("growth/other").unwrap();
+    let got = errors(Vec::new(), vec![other]);
+    assert!(
+        got.iter().any(|e| e.contains("agents[0].next.workload")
+            && e.contains("is growth/other, and the next version is growth/notes's")),
+        "{got:?}"
+    );
+}
+
+/// An entry is made of an agent's file alone: a task's file, and a file
+/// with no `serve` or no allocation, make none.
+#[test]
+fn an_entry_is_made_only_of_an_agent_s_file_with_a_serve_and_an_allocation() {
+    use tenir_record::platform::PlacedAgent;
+
+    let w = notes_ref();
+    assert!(PlacedAgent::of(&w, &notes(|t| t.to_owned()), None).is_ok());
+    let task = notes(|t| t.replace("type: agent", "type: task"));
+    assert_eq!(
+        PlacedAgent::of(&w, &task, None).unwrap_err(),
+        "growth/notes is not an agent"
+    );
+    let mut bare = notes(|t| t.to_owned());
+    bare.serve = None;
+    assert_eq!(
+        PlacedAgent::of(&w, &bare, None).unwrap_err(),
+        "growth/notes has no serve"
+    );
+    let mut small = notes(|t| t.to_owned());
+    small.allocation = None;
+    assert_eq!(
+        PlacedAgent::of(&w, &small, None).unwrap_err(),
+        "growth/notes has no allocation"
     );
 }
 

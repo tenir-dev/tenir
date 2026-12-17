@@ -1,0 +1,7 @@
+# A cpu of 1000 is 1000000 millicores, which is more than Agent Substrate's API accepts for an agent's template: the gate refuses it before ops are asked about the allocation.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: workload growth/digest-bot declared, outcome: refused, why: "allocation.cpu: cpu 1000 is more than the 999999 millicores" }

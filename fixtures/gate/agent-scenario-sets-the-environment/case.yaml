@@ -1,0 +1,7 @@
+# Growth gives a scenario of release-helper an environment of its own: the record refuses it, an agent's session has the environment of its version.
+base: agents
+author: alice
+passes: false
+errors: ["an agent's session has the environment of its version"]
+expect:
+  - { change: "workload growth/release-helper changed: scenarios", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }
