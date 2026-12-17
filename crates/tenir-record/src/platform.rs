@@ -152,8 +152,9 @@ pub struct PlacedAgent {
     /// An accepted new version placed beside this one, as its entry: the
     /// accepted file at its accepted size, with its own name in `version`.
     /// It serves nobody: the keeper tries it through its candidate route,
-    /// as an agent is tried before it first serves, and once its trial
-    /// passes Tenir makes it the version new sessions get, by a change of
+    /// as an agent is tried before it first serves, proves it with the
+    /// agent's scenarios when it has any, and once its trial and its proof
+    /// pass Tenir makes it the version new sessions get, by a change of
     /// its own that moves this entry's version among the earlier ones and
     /// nothing else. A refused one stays beside, serving nobody, until an
     /// accepted change is placed over it.

@@ -508,7 +508,7 @@
           ]
         },
         "next": {
-          "description": "An accepted new version placed beside this one, as its entry: the\naccepted file at its accepted size, with its own name in `version`.\nIt serves nobody: the keeper tries it through its candidate route,\nas an agent is tried before it first serves, and once its trial\npasses Tenir makes it the version new sessions get, by a change of\nits own that moves this entry's version among the earlier ones and\nnothing else. A refused one stays beside, serving nobody, until an\naccepted change is placed over it.",
+          "description": "An accepted new version placed beside this one, as its entry: the\naccepted file at its accepted size, with its own name in `version`.\nIt serves nobody: the keeper tries it through its candidate route,\nas an agent is tried before it first serves, proves it with the\nagent's scenarios when it has any, and once its trial and its proof\npass Tenir makes it the version new sessions get, by a change of\nits own that moves this entry's version among the earlier ones and\nnothing else. A refused one stays beside, serving nobody, until an\naccepted change is placed over it.",
           "anyOf": [
             {
               "$ref": "#/$defs/PlacedAgent"
