@@ -272,7 +272,7 @@ pub fn card_holds_words(paths: &[String]) -> String {
 /// the keeper, whose card still holds by its reading, posts none.
 pub fn card_changed_words(number: u64, paths: &[String], what: &str) -> String {
     format!(
-        "main moved since Tenir's card on pull request #{number}, in other workloads ({}), and what the card says no longer holds: {what}. Tenir posts a new card on main as it is now; read it, then accept again. If no new card comes, this tenir and Tenir's keeper read the card differently: update tenir to the keeper's version",
+        "main moved since Tenir's card on pull request #{number}, in other workloads ({}), and what the card says no longer holds: {what}. Tenir posts a new card on main as it is now; read it, then accept again. {YOURS}. If no new card comes otherwise, this tenir and Tenir's keeper read the card differently: update tenir to the keeper's version",
         paths.join(", ")
     )
 }
@@ -291,10 +291,15 @@ pub fn card_unread_words(number: u64, paths: &[String], what: &str) -> String {
 /// card reads: it stops, and Tenir posts a new card.
 pub fn card_moved_words(number: u64, paths: &[String]) -> String {
     format!(
-        "main moved since Tenir's card on pull request #{number}, in what the card reads ({}): what it says may no longer hold. Tenir posts a new card on main as it is now; read it, then accept again",
+        "main moved since Tenir's card on pull request #{number}, in what the card reads ({}): what it says may no longer hold. Tenir posts a new card on main as it is now; read it, then accept again. {YOURS}",
         paths.join(", ")
     )
 }
+
+/// What the words of a stop that promises a new card add: the keeper drafts
+/// nothing over the person's own change of the workload's files, so it
+/// makes the card again only once none is left.
+const YOURS: &str = "Tenir drafts nothing over a change of yours: if you changed the workload's files since the card, it posts a new card once each is again as the card drafted it or as it was when the card was made";
 
 /// What Tenir's card says on a pull request that `tenir accept` brought
 /// main into, in the person's name.
