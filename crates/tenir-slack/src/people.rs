@@ -62,6 +62,10 @@ pub struct GitHubHands {
     pub api: String,
     pub owner: String,
     pub repo: String,
+    /// Says again over main as it is what Tenir's card says, as `tenir
+    /// accept` does, when main moved since the card in the team's other
+    /// workloads alone.
+    pub card_check: tenir_githost::drafted::CardCheck,
 }
 
 impl Hands for GitHubHands {
@@ -139,6 +143,7 @@ impl Hands for GitHubHands {
                     authors: team,
                     check: "tenir/verify",
                     check_app: None,
+                    card_holds: &*self.card_check,
                 },
             )
             .await

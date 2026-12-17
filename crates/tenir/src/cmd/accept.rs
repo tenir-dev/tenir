@@ -74,6 +74,15 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
         .unwrap_or_default();
     let bot = charter.bot.to_string();
     let login = session.login.as_str();
+    let folder = format!("workloads/{}/{}", workload.team, workload.name);
+    let check = tenir_api::card::card_check(super::packs()?);
+    // Says again over main as it is what the card says that rests on the
+    // other workloads, and says so when it still holds.
+    let holds = |on: &tenir_githost::drafted::CardOnMain<'_>| -> Result<(), tenir_githost::drafted::NotSaid> {
+        check(on)?;
+        println!("{}", tenir_githost::drafted::card_holds_words(on.moved));
+        Ok(())
+    };
     let accepted = if let Some(host) = session.local() {
         session
             .block_on(async {
@@ -120,12 +129,14 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
                 };
                 let comments = host.comments(&found.change).await?;
                 // What the card says was made on main as it was then: where
-                // main moved since in what the card reads, Tenir posts a new
-                // card, and the person accepts that one.
+                // main moved since in the charter, or in the team's other
+                // workloads so that the card no longer says the truth,
+                // Tenir posts a new card, and the person accepts that one.
                 let main = host.head().await?;
-                if let Some(card_main) = tenir_githost::drafted::latest(&comments, &bot)
-                    .and_then(|c| tenir_githost::drafted::card_main(&c.body))
-                    .filter(|card_main| *card_main != main)
+                let card = tenir_githost::drafted::latest(&comments, &bot);
+                if let Some((card, card_main)) = card
+                    .and_then(|c| Some((c, tenir_githost::drafted::card_main(&c.body)?)))
+                    .filter(|(_, card_main)| *card_main != main)
                 {
                     let moved = tenir_githost::repo::run(
                         host.repository(),
@@ -136,8 +147,23 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
                         .filter(|p| tenir_githost::drafted::card_reads(p, &path))
                         .map(str::to_owned)
                         .collect();
-                    if !paths.is_empty() {
+                    if tenir_githost::drafted::charter_moved(&paths) {
                         bail!(tenir_githost::drafted::card_moved_words(number, &paths));
+                    }
+                    if !paths.is_empty() {
+                        let (on_main, _) =
+                            tenir_record::Snapshot::from_git(host.repository(), &main.0)?;
+                        let (at_head, _) =
+                            tenir_record::Snapshot::from_git(host.repository(), &found.head.0)?;
+                        holds(&tenir_githost::drafted::CardOnMain {
+                            card: &card.body,
+                            main: &on_main.files,
+                            head: &at_head.files,
+                            folder: &folder,
+                            author: &found.author,
+                            moved: &paths,
+                        })
+                        .map_err(|what| anyhow!(what.words(number, &paths)))?;
                     }
                 }
                 let lacking = tenir_api::host::draft_lacking(
@@ -187,6 +213,7 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
             authors: &team,
             check: "tenir/verify",
             check_app: super::login::verify_app(args.verify_app)?,
+            card_holds: &holds,
         };
         let accepted = if args.no_wait {
             session

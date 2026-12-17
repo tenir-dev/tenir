@@ -199,6 +199,7 @@ fn serve(args: &Run) -> anyhow::Result<ExitCode> {
                         api: args.github_api.clone(),
                         owner,
                         repo,
+                        card_check: tenir_api::card::card_check(super::packs()?),
                     }),
                     tenir_slack::people::SignInAt {
                         github: args.github.clone(),

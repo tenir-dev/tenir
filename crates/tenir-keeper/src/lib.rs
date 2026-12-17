@@ -948,19 +948,18 @@ where
             let mut again = match card.map(|c| (c, draft::without_digest(&c.body))) {
                 None => None,
                 Some((_, Some(unpinned))) => Some(unpinned),
-                Some((card, None)) => match self
-                    .card_moved(status.change.number, &card.body, main, main_at)
-                    .await
-                {
-                    Some(moved) => Some(moved),
-                    None => {
-                        carded = tenir_githost::drafted::Draft::read(&card.body);
-                        if carded.is_none() {
-                            continue;
+                Some((card, None)) => {
+                    match self.card_moved(&status, &card.body, main, main_at).await {
+                        Some(moved) => Some(moved),
+                        None => {
+                            carded = tenir_githost::drafted::Draft::read(&card.body);
+                            if carded.is_none() {
+                                continue;
+                            }
+                            None
                         }
-                        None
                     }
-                },
+                }
             };
             let Some(workload) = status
                 .paths
@@ -1233,9 +1232,14 @@ where
                 workload.team, workload.name
             );
             drafted.files.insert(path, text.into_bytes());
-            let mut files = head.files.clone();
-            files.extend(drafted.files.clone());
-            let (with_draft, _) = Snapshot::from_files(files);
+            // The declaration's own files over main as it is, as `tenir
+            // accept` says the card again once main moved.
+            let (with_draft, _) = tenir_api::card::over_main(
+                main,
+                &head.files,
+                &format!("workloads/{}/{}", workload.team, workload.name),
+                &drafted.files,
+            );
             let needs_ops = draft::dry_run(main, &with_draft, &status.author, &self.packs);
             let mut found = found;
             found.notes.extend(labelled.notes);
@@ -1354,17 +1358,12 @@ where
         // The declaration's own files over main as it is: main moves while
         // an agent is drafted, by its trial and the platform's build, and
         // `tenir accept` brings main in before the gate judges it.
-        let folder = format!("workloads/{}/{}/", workload.team, workload.name);
-        let mut files = main.files.clone();
-        files.retain(|path, _| !path.starts_with(&folder));
-        files.extend(
-            head.files
-                .iter()
-                .filter(|(path, _)| path.starts_with(&folder))
-                .map(|(path, bytes)| (path.clone(), bytes.clone())),
+        let (with_draft, _) = tenir_api::card::over_main(
+            main,
+            &head.files,
+            &format!("workloads/{}/{}", workload.team, workload.name),
+            &drafted.files,
         );
-        files.extend(drafted.files.clone());
-        let (with_draft, _) = Snapshot::from_files(files);
         let needs_ops = draft::dry_run(main, &with_draft, &status.author, &self.packs);
         // A note on a label names the label as the image wrote it.
         found.notes.extend(
@@ -1394,20 +1393,29 @@ where
     /// from, or the draft's own, committed as they were: nobody changed them
     /// since the card.
     /// The draft of a card made on a main that moved since in what the card
-    /// reads (the charter, the team's other workloads), when it was: the
-    /// card is made again on main as it is. `None` for a card that names no
-    /// main, or whose main holds the same in what it reads.
+    /// says, when it was: the card is made again on main as it is. Main
+    /// moved in what the card says where the charter moved, or where the
+    /// other workloads moved and the card, said again over main as
+    /// it is, says something else ([`draft::card_holds_on`]), as `tenir
+    /// accept` tells. `None` for a card that names no main, or that still
+    /// holds.
     async fn card_moved(
         &self,
-        number: u64,
+        status: &ChangeStatus,
         body: &str,
         main: &Snapshot,
         main_at: &tenir_githost::Revision,
     ) -> Option<tenir_githost::drafted::Draft> {
         use tenir_githost::drafted;
+        let number = status.change.number;
         let card_main = drafted::card_main(body).filter(|m| m != main_at)?;
         let draft = drafted::Draft::read(body)?;
-        let key = (number, card_main.0.clone(), main_at.0.clone());
+        // What the card says rests on the declaration's head too.
+        let key = (
+            number,
+            card_main.0.clone(),
+            format!("{} {}", main_at.0, status.head.0),
+        );
         if let Some(moved) = self.trying.lock().ok().and_then(|t| t.moved(&key)) {
             return moved.then_some(draft);
         }
@@ -1417,12 +1425,24 @@ where
             .find(|p| p.ends_with("/workload.yaml"))?
             .clone();
         let (then, _) = self.source.record(&card_main).await.ok()?;
-        let moved = then
+        let paths: Vec<String> = then
             .files
             .keys()
             .chain(main.files.keys())
             .filter(|p| drafted::card_reads(p, &file))
-            .any(|p| then.files.get(p) != main.files.get(p));
+            .filter(|p| then.files.get(*p) != main.files.get(*p))
+            .cloned()
+            .collect();
+        let moved = if paths.is_empty() {
+            false
+        } else if drafted::charter_moved(&paths) {
+            true
+        } else {
+            let (head, _) = self.source.record(&status.head).await.ok()?;
+            let folder = file.trim_end_matches("/workload.yaml");
+            draft::card_holds_on(body, main, &head.files, folder, &status.author, &self.packs)
+                .is_err()
+        };
         if let Ok(mut trying) = self.trying.lock() {
             trying.saw_moved(key, moved);
         }

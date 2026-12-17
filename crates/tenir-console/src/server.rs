@@ -62,6 +62,7 @@ impl Console {
             api: config.github_api.clone(),
             owner: config.repository.owner.clone(),
             repo: config.repository.name.clone(),
+            card_check: tenir_api::card::builtin_card_check(),
         });
         Self::with_hands(config, keeper, hands)
     }
