@@ -9565,11 +9565,28 @@ async fn a_charter_change_of_the_serving_template_proves_the_agent_again_on_it()
         1,
         "no entry without its Job's end"
     );
+    // The view holds the keeper's rule: the verdict of the template before
+    // keeps nothing.
+    let (state, because) = helper_view(&keeper);
+    assert_eq!(
+        state,
+        tenir_keeper::state::WorkloadState::Unmet,
+        "{because}"
+    );
+    assert!(
+        because.contains(tenir_keeper::state::PROVEN_AGAIN) && because.contains(&after),
+        "{because}"
+    );
     prove_as(&tries, "release-helper", Some(remembered("ppppp")));
     tick_until(&keeper, &door, 20, |k| helper_proofs(k).len() == 2).await;
     assert_eq!(
         templates(&keeper).iter().filter(|t| **t == after).count(),
         1
+    );
+    ticks_for(&keeper, &door, 1).await;
+    assert_eq!(
+        helper_view(&keeper).0,
+        tenir_keeper::state::WorkloadState::Kept
     );
     assert_eq!(proof_starts(&tries), 2);
 }

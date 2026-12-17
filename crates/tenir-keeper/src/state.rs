@@ -298,6 +298,10 @@ pub struct ChangelogLine {
 /// How many changelog entries the read endpoints give.
 pub const CHANGELOG_KEPT: usize = 50;
 
+/// What an agent's view says when the verdict of the version that serves
+/// is of another template than the one the charter renders it as now.
+pub const PROVEN_AGAIN: &str = "it is proven again on its new template";
+
 /// How many moves the report keeps, the latest last.
 const MOVES_KEPT: usize = 50;
 
@@ -805,7 +809,31 @@ pub fn workload_views(
                         ),
                         None => short(&placed.image),
                     };
+                    // A verdict counts for the template its runs met, as the
+                    // keeper holds it: one of another template, which a
+                    // charter change renders the version as, keeps nothing,
+                    // and the version is proven again on its new one.
+                    let template = crate::materialise::serving_template(placed, charter);
                     match crate::agent_proof::proof(record, cluster, placed) {
+                        Some(entry)
+                            if crate::agent_proof::proven_template(entry)
+                                .is_some_and(|t| Some(t) != template.as_deref()) =>
+                        {
+                            (
+                                WorkloadState::Unmet,
+                                format!(
+                                    "accepted; {}; {} {at} on its template {}, and the charter now renders it as {}: {PROVEN_AGAIN}",
+                                    agent_words(w, dir),
+                                    if entry.outcome == Some(Outcome::Done) {
+                                        crate::agent_proof::PASSED
+                                    } else {
+                                        crate::agent_proof::FAILED
+                                    },
+                                    crate::agent_proof::proven_template(entry).unwrap_or_default(),
+                                    template.as_deref().unwrap_or("no template")
+                                ),
+                            )
+                        }
                         Some(entry) if entry.outcome == Some(Outcome::Done) => (
                             WorkloadState::Kept,
                             format!(
