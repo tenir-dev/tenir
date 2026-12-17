@@ -287,6 +287,35 @@ pub(crate) fn refused_on(
     declare::marked(comments, charter, &trial_mark(head, "refused", ""))
 }
 
+/// What the gate refuses of the record `all`, main with a trial's entry
+/// placed, besides the verdict the keeper asks for, and that record. The
+/// gate fails a change whose record does not read, and holds a trial's
+/// entry to its own rules, which the verdict does not judge. Only the
+/// errors the entry brings count: main's own are not its, at whatever
+/// index the entry moved them to.
+pub(crate) fn gate_refuses(
+    main: &Snapshot,
+    all: BTreeMap<String, Vec<u8>>,
+) -> (Snapshot, Vec<String>) {
+    let (with_trial, errors) = Snapshot::from_files(all);
+    let (_, before) = Snapshot::from_files(main.files.clone());
+    let refused = errors
+        .into_iter()
+        .filter(|e| {
+            !before
+                .iter()
+                .any(|b| b.path == e.path && b.message == e.message)
+        })
+        .map(|e| e.to_string())
+        .chain(
+            tenir_charter::placements(main, &with_trial)
+                .into_iter()
+                .map(|e| e.message),
+        )
+        .collect();
+    (with_trial, refused)
+}
+
 /// The branch of the change that places a trial's entry.
 fn try_branch(prefix: &str, w: &WorkloadRef, hash: &str) -> String {
     format!("{prefix}trial/{}/{}-{hash}", w.team, w.name)
@@ -719,14 +748,7 @@ where
                             }
                         }
                     }
-                    let (with_trial, _) = Snapshot::from_files(all);
-                    // The gate holds a trial's entry to its own rules, which
-                    // the verdict below does not judge: an entry it refuses
-                    // is not placed, and the card says why.
-                    let refused: Vec<String> = tenir_charter::placements(main, &with_trial)
-                        .into_iter()
-                        .map(|e| e.message)
-                        .collect();
+                    let (with_trial, refused) = gate_refuses(main, all);
                     if !refused.is_empty() {
                         missing.push(format!(
                             "{}: {}",
@@ -1047,5 +1069,76 @@ where
             )
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use tenir_record::Snapshot;
+    use tenir_record::platform::{Placed, PlacedAgent};
+
+    use super::gate_refuses;
+
+    const IMAGE: &str = "ghcr.io/acme/agents/untried@sha256:6161616161616161616161616161616161616161616161616161616161616161";
+
+    /// Main of `agents-placed`, with `edit` made to its platform file.
+    fn main_with(edit: &dyn Fn(&mut tenir_record::platform::Platform)) -> Snapshot {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/trees/agents-placed");
+        let (mut main, errors) = Snapshot::from_dir(&root).unwrap();
+        assert!(errors.is_empty(), "{errors:#?}");
+        let lab = tenir_record::Name::new("lab").unwrap();
+        let mut platform = main.platforms[&lab].clone();
+        edit(&mut platform);
+        main.files.insert(
+            "platform/lab/platform.yaml".into(),
+            serde_saphyr::to_string(&platform).unwrap().into_bytes(),
+        );
+        Snapshot::from_files(main.files).0
+    }
+
+    /// A trial's entry for growth/untried, as the keeper makes one.
+    fn trial() -> PlacedAgent {
+        serde_saphyr::from_str(&format!(
+            "workload: growth/untried\nimage: {IMAGE}\nserve:\n  ready: /healthz\n  resumeWithin: 8s\n  sessions: {{ max: 1 }}\nreach:\n  hosts: [api.github.com]\nallocation: {{ cpu: \"1\", memory: 2Gi, atOnce: 1 }}\ntrial: 7\n"
+        ))
+        .unwrap()
+    }
+
+    /// A task still placed under the declared agent's name, its file gone:
+    /// the record with the trial's entry does not read, so the gate fails
+    /// the change, and the keeper counts that as a refusal. A clean entry
+    /// over the same main is refused for nothing.
+    #[test]
+    fn the_record_s_errors_with_the_trial_count_as_the_gate_s_refusal() {
+        let task: Placed = serde_saphyr::from_str(&format!(
+            "workload: growth/untried\nimage: {IMAGE}\noriginal: {IMAGE}\ncommand: [python3]\nfinishWithin: 5m\nallocation: {{ cpu: 500m, memory: 1Gi, atOnce: 1 }}\n"
+        ))
+        .unwrap();
+        let main = main_with(&|p| p.workloads.push(task.clone()));
+        let with = |main: &Snapshot| {
+            let mut all = main.files.clone();
+            let lab = tenir_record::Name::new("lab").unwrap();
+            let mut platform = main.platforms[&lab].clone();
+            platform.agents.push(trial());
+            platform.agents.sort_by(|a, b| a.workload.cmp(&b.workload));
+            all.insert(
+                "platform/lab/platform.yaml".into(),
+                serde_saphyr::to_string(&platform).unwrap().into_bytes(),
+            );
+            all
+        };
+        let (_, refused) = gate_refuses(&main, with(&main));
+        assert!(
+            refused
+                .iter()
+                .any(|r| r.contains("growth/untried is placed more than once")),
+            "{refused:#?}"
+        );
+        let clean = main_with(&|_| {});
+        let (_, refused) = gate_refuses(&clean, with(&clean));
+        assert_eq!(refused, Vec::<String>::new());
     }
 }
