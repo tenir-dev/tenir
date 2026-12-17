@@ -199,15 +199,16 @@ pub const PROOF_FAILED_BESIDE: &str = "its trial passed, and new sessions do not
 pub fn proof_what_next(serving: &str, next: &Timestamp, sessions: u32) -> String {
     format!(
         "Meanwhile the agent's version {serving} serves every caller as before, with its own verdict, and the new version stays beside it, serving nobody. Tenir proves it again by itself once a day, next at {next}, and tries and proves at once an accepted change of the agent placed over it; {}. The team is told of this failure once, not at each try. To mend it, change the agent so that its scenarios pass, and have the change accepted. Or accept the agent's form of {serving} again, and Tenir takes the new version off. No decision is opened: no answer of ops' mends an agent.",
-        try_costs(sessions)
+        try_costs(sessions, "the new version")
     )
 }
 
-/// What each try of a next version's proof costs, `sessions` being how
-/// many sessions it opens at most.
-pub fn try_costs(sessions: u32) -> String {
+/// What each try of a proof costs, `sessions` being how many sessions it
+/// opens at most, of the version `of`: said when a new version's proof
+/// failed and when a proof keeps telling nothing.
+pub fn try_costs(sessions: u32, of: &str) -> String {
     format!(
-        "each try opens up to {sessions} sessions of the new version, one at a time, which take room from the agent's `atOnce` beside its callers' sessions, so the session driver may suspend a caller's quietest session or refuse a caller's new one for room, and an agent that calls a model spends its tokens in each"
+        "each try opens up to {sessions} sessions of {of}, one at a time, which take room from the agent's `atOnce` beside its callers' sessions, so the session driver may suspend a caller's quietest session or refuse a caller's new one for room, and an agent that calls a model spends its tokens in each"
     )
 }
 
@@ -1605,7 +1606,7 @@ where
                         "{not_serving}: {PROOF_FAILED_BESIDE}: {} {}, of its new version {version}: {words}; Tenir proves it again by itself at {again}, and at once when an accepted change of the agent is placed over it; {}",
                         agent_proof::FAILED,
                         crate::checks::scenario::short(&entry.image),
-                        try_costs(sessions)
+                        try_costs(sessions, "the new version")
                     ),
                 );
                 return Ok(Beside::Holds(None));

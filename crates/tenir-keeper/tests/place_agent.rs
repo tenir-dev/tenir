@@ -8463,7 +8463,14 @@ async fn a_proof_that_keeps_telling_nothing_tells_the_team_once_at_its_longest_p
     assert!(
         body.contains("growth/notes's proof keeps telling nothing of its image, 2 times in a row")
             && body.contains("does not take a scenario")
-            && body.contains("Tenir keeps trying it every 2 minutes"),
+            && body.contains("Tenir keeps trying it every 2 minutes")
+            && body.contains(&tenir_keeper::serving_trial::try_costs(
+                6,
+                &format!(
+                    "its version {}",
+                    notes_entry(&keeper).unwrap().version_name().unwrap()
+                )
+            )),
         "{body}"
     );
 }
@@ -9278,8 +9285,10 @@ async fn a_version_that_keeps_failing_beside_tells_the_team_once() {
     );
     let said = said_of_helper(&keeper);
     assert!(
-        said.contains(&tenir_keeper::serving_trial::try_costs(6))
-            && said.contains("Tenir proves it again by itself at"),
+        said.contains(&tenir_keeper::serving_trial::try_costs(
+            6,
+            "the new version"
+        )) && said.contains("Tenir proves it again by itself at"),
         "{said}"
     );
     let comments = proof_failed_comments(&keeper);

@@ -381,8 +381,9 @@ where
         if paused >= self.proof_pause_cap && !memory.told {
             memory.told = true;
             let line = format!(
-                "{w}'s proof keeps telling nothing of its image, {tries} times in a row: the last, {told_nothing}. Tenir keeps trying it every {}",
-                hours(self.proof_pause_cap)
+                "{w}'s proof keeps telling nothing of its image, {tries} times in a row: the last, {told_nothing}. Tenir keeps trying it every {}; {}",
+                hours(self.proof_pause_cap),
+                crate::serving_trial::try_costs(plan.sessions(), &format!("its version {version}"))
             );
             let link = self
                 .notifier
