@@ -2223,25 +2223,34 @@ async fn accept_tells_a_conflict_from_a_fork_that_allows_no_edits() {
     }
 }
 
-/// Main moved since Tenir's card in what the card reads: `tenir accept`
-/// stops and says that Tenir posts a new card; a move elsewhere, such as the
+/// Main moved since Tenir's card in what the card reads. A move of the
+/// charter stops `tenir accept`, and says that Tenir posts a new card,
+/// without saying the card again. A move of the team's other workloads
+/// alone asks the check that says the card again over main as it is, with
+/// the record at main and the declaration's own files at its head: it goes
+/// on where the card still holds, and stops, saying what changed, where it
+/// does not; without a check it stops. A move elsewhere, such as the
 /// platform file, does not stop it. The card is Tenir's latest that nobody
-/// edited: a newer one that someone edited is not read, and when every
-/// card was edited, accepting stops and says so.
+/// edited: a newer one that someone edited is not read, and when every card
+/// was edited, accepting stops and says so.
 #[tokio::test]
-async fn accept_stops_when_main_moved_in_what_the_card_reads() {
+async fn accept_stops_when_main_moved_in_the_charter_or_in_what_the_card_says() {
     // Which cards the bot posted: "one" untouched; "edited", that one card
     // edited since; "older", an untouched card made on the main the test
-    // compares, then a newer one edited to name main as it is now.
-    for (moved, stops, cards) in [
-        ("charter/lab.yaml", true, "one"),
-        ("workloads/growth/helper/workload.yaml", true, "one"),
-        ("platform/lab/platform.yaml", false, "one"),
+    // compares, then a newer one edited to name main as it is now. The
+    // check's answer, where there is a check.
+    let helper = "workloads/growth/helper/workload.yaml";
+    for (moved, stops, cards, check) in [
+        ("charter/lab.yaml", true, "one", Some(Ok(()))),
+        (helper, true, "one", None),
+        (helper, false, "one", Some(Ok(()))),
+        (helper, true, "one", Some(Err("the needs differ"))),
+        ("platform/lab/platform.yaml", false, "one", Some(Ok(()))),
         // More files than GitHub lists of a comparison: what moved cannot
         // be read whole, so it stops, and says so.
-        ("many", true, "one"),
-        ("charter/lab.yaml", true, "edited"),
-        ("charter/lab.yaml", true, "older"),
+        ("many", true, "one", Some(Ok(()))),
+        ("charter/lab.yaml", true, "edited", None),
+        ("charter/lab.yaml", true, "older", None),
     ] {
         let server = MockServer::start().await;
         declarations(
@@ -2296,7 +2305,83 @@ async fn accept_stops_when_main_moved_in_what_the_card_reads() {
             .respond_with(ResponseTemplate::new(200).set_body_json(merged(7)))
             .mount(&server)
             .await;
-        let accepted = accept(&server, &notes(Some(424242))).await;
+        // The record at main, and the declaration's head.
+        let file = |at: &str, revision: &str, text: &str| {
+            Mock::given(method("GET"))
+                .and(path(format!("{REPO}/contents/{at}")))
+                .and(query_param("ref", revision))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "content": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, text),
+                    "sha": "blob" })))
+        };
+        let tree = |revision: &str, paths: &[&str]| {
+            Mock::given(method("GET"))
+                .and(path(format!("{REPO}/git/trees/{revision}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "truncated": false,
+                    "tree": paths.iter().map(|p| json!({ "path": p, "type": "blob" }))
+                        .collect::<Vec<_>>() })))
+        };
+        let main = "a".repeat(40);
+        tree(
+            &main,
+            &[
+                "charter/lab.yaml",
+                helper,
+                "platform/lab/system/argocd.yaml",
+                "README.md",
+            ],
+        )
+        .mount(&server)
+        .await;
+        file("charter/lab.yaml", &main, "the charter")
+            .mount(&server)
+            .await;
+        file(helper, &main, "the helper").mount(&server).await;
+        tree(
+            "draft123",
+            &[helper, "workloads/growth/notes/workload.yaml"],
+        )
+        .mount(&server)
+        .await;
+        file(
+            "workloads/growth/notes/workload.yaml",
+            "draft123",
+            "the notes",
+        )
+        .mount(&server)
+        .await;
+        let asked = std::sync::Mutex::new(Vec::new());
+        let holds = |on: &tenir_githost::drafted::CardOnMain<'_>| {
+            asked.lock().unwrap().push((
+                on.main.keys().cloned().collect::<Vec<_>>(),
+                on.head.keys().cloned().collect::<Vec<_>>(),
+                on.folder.to_owned(),
+                on.author.to_owned(),
+                on.moved.to_vec(),
+            ));
+            check.unwrap().map_err(str::to_owned)
+        };
+        let mut acceptance = notes(Some(424242));
+        if check.is_some() {
+            acceptance.card_holds = Some(&holds);
+        }
+        let accepted = accept(&server, &acceptance).await;
+        let asked = asked.into_inner().unwrap();
+        if moved == helper && check.is_some() {
+            assert_eq!(
+                asked,
+                [(
+                    vec!["charter/lab.yaml".to_owned(), helper.to_owned()],
+                    vec!["workloads/growth/notes/workload.yaml".to_owned()],
+                    "workloads/growth/notes".to_owned(),
+                    "alice".to_owned(),
+                    vec![helper.to_owned()],
+                )]
+            );
+        } else {
+            assert!(asked.is_empty(), "{moved}: {asked:?}");
+        }
         if cards == "edited" {
             let error = accepted.unwrap_err().to_string();
             assert!(
@@ -2307,6 +2392,13 @@ async fn accept_stops_when_main_moved_in_what_the_card_reads() {
         } else if stops {
             let error = accepted.unwrap_err().to_string();
             assert!(error.contains("main moved since Tenir's card"), "{error}");
+            if let Some(Err(what)) = check {
+                assert!(
+                    error.contains("in the team's other workloads")
+                        && error.contains(&format!("no longer holds: {what}")),
+                    "{error}"
+                );
+            }
             if moved == "many" {
                 assert!(error.contains("300 files or more"), "{error}");
             } else {

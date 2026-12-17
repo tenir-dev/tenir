@@ -4561,7 +4561,9 @@ fn the_status_views_say_a_draft_version_on_trial_and_never_a_retired_workload() 
 /// A card names the main it was made on. When main moves in what the card
 /// reads, here the charter, the keeper posts a new card on main as it is,
 /// which `tenir accept` waits for; a move of the platform file alone, as
-/// every trial's draft version brings, leaves the card as it is. The card
+/// every trial's draft version brings, leaves the card as it is, and so
+/// does a move of the team's other workloads that changes nothing the card
+/// says. The card
 /// made again carries the trial that ran for the first, and says when it
 /// ran: the image, its ready path and what the trial runs with are the
 /// same, so no new trial runs.
@@ -4595,6 +4597,33 @@ async fn a_card_is_made_again_when_main_moves_in_what_it_reads() {
     assert_ne!(card_main, main);
     ticks_for(&keeper, &door, 2).await;
     assert_eq!(cards(&keeper), 1, "nothing it reads moved: one card");
+    // A neighbour of growth's changes on main in a way that changes
+    // nothing the card says: the card stays.
+    let notes = "workloads/growth/notes/workload.yaml";
+    let now = futures_lite_block(keeper.host.head());
+    let (on_main, _) = Snapshot::from_git(keeper.host.repository(), &now.0).unwrap();
+    let neighbour = keeper
+        .host
+        .open_change(tenir_githost::NewChange {
+            branch: "notes-note".into(),
+            title: "A note on growth/notes".into(),
+            body: String::new(),
+            files: [(
+                notes.to_owned(),
+                Some([on_main.files[notes].as_slice(), b"# a note\n"].concat()),
+            )]
+            .into(),
+        })
+        .await
+        .unwrap();
+    keeper.host.approve(&neighbour, "avery").unwrap();
+    keeper.host.merge(&neighbour).await.unwrap();
+    ticks_for(&keeper, &door, 2).await;
+    assert_eq!(
+        cards(&keeper),
+        1,
+        "a neighbour moved, and the card still holds: one card"
+    );
     // ops change the charter on main.
     let charter = String::from_utf8(record.files["charter/lab.yaml"].clone()).unwrap();
     let edited = keeper
