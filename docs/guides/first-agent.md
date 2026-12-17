@@ -344,7 +344,7 @@ A caller's `tenir-door-refusal` header says which refusals the door made itself,
 ## Next
 
 - [Concepts](../concepts.md#agents): an agent, a session, the door and the session driver in plain words.
-- [The record repository](../reference/record.md#workload): every field of an agent's file.
+- [The record repository](../reference/record.md#serve): every field of an agent's file.
 - [Architecture](../architecture/06-runtime-view.md): the order from a declaration to a served agent.
 - [Security model](../security-model.md): who may do what, and what Tenir does not protect against.
 - [Uninstalling](uninstalling.md): what happens to agents that serve when Tenir is removed.
