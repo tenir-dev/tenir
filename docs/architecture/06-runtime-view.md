@@ -214,6 +214,89 @@ sequenceDiagram
   end
 ```
 
+### An agent, from a declaration to a served agent
+
+An agent, a workload that serves requests, goes through the same declaration and acceptance as a task, with these differences. [Your first agent](../guides/first-agent.md) walks the steps from a team's side, and the suite's scenario `agent-first` shows them on a real Agent Substrate.
+
+1. A team member runs `tenir declare --agent --caller …`, which opens a pull request with a file of `type: agent` that lists its callers.
+2. The keeper starts a stage Job, which copies the image into the charter's registry by its digest and reads its port, its volumes and its health check. No runner layer is appended: an agent is not wrapped.
+3. Where the trial needs nothing a person must approve, the keeper tries the image once before it posts the card: it places a **draft version** in a change of its own, and a Job as the team's account `tenir-trial` calls it once through the door's **candidate route**, at the charter's draft allocation. Once it has the result, the keeper takes the draft version off. Otherwise the card says the image was not tried, and why.
+4. The keeper posts the card. The person accepts it with `tenir accept`.
+5. Once nothing else is planned, the keeper builds the platform for agents, if the cluster has none: Agent Substrate, the worker pool and the door, and no AX. In the scenario's charter, ops approve that pull request.
+6. The keeper places the agent in a pull request of its own: the agent's entry, marked `trying`, its file in a ConfigMap in `tenir-runs-<team>`, the door's route to it, its actor template naming the staged image, and the team's session driver, with the team's scenario and trial accounts. The entry's file lists the trial account as its only caller, so no caller is let in yet.
+7. Argo CD applies it. The keeper waits until every pod of the door holds the route, and the team's session driver has had time, two of its passes, to read the agent's file.
+8. The keeper runs the trial again, at the agent's accepted size, through the candidate route. When it passes, the keeper opens and merges a pull request that takes the mark `trying` off the entry and nothing else, and the file lists the callers again. The gate checks that only the mark goes. Nothing is asked of ops.
+9. The keeper waits for the door and the driver once more. The agent now serves its callers.
+
+```mermaid
+sequenceDiagram
+  accTitle: An agent, from a declaration to a served agent
+  accDescr: A team member runs tenir declare with the agent flag, which opens a pull request on the record repository. The keeper starts a stage Job, which copies the image into the charter's registry. Where it needs no approval, the keeper places a draft version, the agent trial calls it through the door's candidate route, and the keeper takes the draft version off and posts the card. The member accepts the card. The keeper opens the pull requests that build the platform for agents and place the agent, ops approve them, and Argo CD applies them. The keeper waits until the door and the session driver have the agent. The agent trial calls the agent again at its accepted size. The keeper opens a pull request that lets the callers in, and merges it, and the agent serves.
+  autonumber
+  actor M as a team member
+  participant C as tenir CLI
+  participant R as record repository
+  participant K as keeper
+  participant S as stage Job
+  participant T as agent trial
+  participant D as door
+  participant SD as session driver
+  participant A as Argo CD
+  M->>C: tenir declare --agent --caller #lt;caller#gt;
+  C->>R: open a pull request from declare/#lt;team#gt;/#lt;name#gt;
+  K->>S: copy the image into the charter's registry by its digest
+  opt the trial needs nothing a person must approve
+    K->>R: place a draft version, and merge it
+    K->>T: start, as the team's account tenir-trial
+    T->>D: one call, on the candidate route
+    K->>R: take the draft version off
+  end
+  K->>R: post the card
+  M->>C: tenir accept #lt;team#gt;/#lt;name#gt;
+  K->>R: open the pull requests that build the platform and place the agent, marked trying
+  A->>D: apply the door, the route and the team's driver
+  K->>D: read the routes each pod holds, and wait for the driver's passes
+  K->>T: start again, at the accepted size
+  T->>D: one call, on the candidate route
+  D->>SD: who may call, which actor
+  K->>R: open and merge the change that takes trying off
+  K->>D: wait again; the agent serves its callers
+```
+
+### A caller's request
+
+A request to `https://agents.tenir-door.svc/<team>/<agent>/<path>` meets, in order:
+
+1. **The door's edge.** It drops every header the caller sent that begins with `ate-`, `x-envoy-` or `tenir-door-`, and checks the token in `Authorization: Bearer` against two issuers: the cluster's API server, for a pod's token, and Agent Substrate, for an actor's. It removes the token once it is verified.
+2. **The team's session driver.** The route tells the door which team's driver to ask, and which agent. The driver answers from the verified claims, the agent's file and the headers, in this order: whether this replica leads; whether the route is the team's; who asks; which session or tenant; the paths under `_tenir/`, which it answers itself; whether the caller may call and which actor serves it; and a place to run. It refuses with a status and a sentence, or allows with one header, `ate-target-actor`.
+3. **Agent Substrate's router.** The door sends the allowed request to the router over mTLS, and the router resumes the actor if it was suspended and passes the request on.
+4. **The agent** answers, and the door passes the answer back.
+
+If the driver does not answer within 3 seconds, the door answers 503 itself. The statuses a caller reads are in [your first agent](../guides/first-agent.md#6-what-a-caller-reads).
+
+```mermaid
+sequenceDiagram
+  accTitle: A caller's request
+  accDescr: A calling pod sends a request with its token to the door. The door verifies the token and asks the team's session driver. The session driver reads the agent's file, finds or opens the session's actor in Agent Substrate, and answers with the actor's name, or refuses. For an allowed request, the door sends it to Agent Substrate's router, which resumes the actor and passes the request to the agent. The answer goes back the same way.
+  autonumber
+  participant P as calling pod
+  participant D as door
+  participant SD as session driver
+  participant AS as Agent Substrate
+  participant AG as the agent, in its actor
+  P->>D: request with its token and Tenir-Session
+  D->>SD: who asks, on which route, for which session
+  SD->>AS: find or open the session's actor, and make room if atOnce is full
+  SD-->>D: ate-target-actor, or a refusal
+  D->>AS: the allowed request, to the router
+  AS->>AG: resume the actor, pass the request
+  AG-->>P: the answer, back through the door
+```
+
+### How a session is kept
+
+The session driver times each session of the team's agents, one pass every 30 seconds and at each request. It suspends a session idle for `suspendAfter`, saves one that runs past `saveEvery`, deletes one idle for `sessions.expireAfter`, ends one at its caller's `DELETE`, and keeps at most `atOnce` running by suspending the quietest. It suspends the sessions on a worker that is draining before the worker goes. It reverts a session to its last durable save when Agent Substrate reads it crashed, or when its process answered nothing to two requests in a row. One replica of the driver leads, by a Lease; when it goes, the other takes the lease at its next look, a second or two, and the door sends its questions to the replica that answers that it leads. [Your first agent](../guides/first-agent.md#7-how-a-session-lives) says what each of these is to a caller.
+
 ## How the gate judges a pull request
 
 The gate is a workflow that `tenir init` writes into the record repository, `.github/workflows/tenir-verify.yml`, and that ops own. It runs on `pull_request_target`, so it always runs the default branch's copy of the workflow, never the pull request's.
