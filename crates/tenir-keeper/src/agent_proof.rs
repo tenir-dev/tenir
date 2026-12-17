@@ -913,6 +913,25 @@ pub enum Share {
     Undecided,
 }
 
+/// Whether a scenario of `runs` runs, `required` of which must pass, can no
+/// longer pass, from the runs `seen` has so far: more of them failed than
+/// the runs it may fail. The proof's Job runs no more of its runs then: the
+/// scenario has failed whatever they would come to.
+pub fn share_lost(seen: &ScenarioSeen, runs: u32, required: u32) -> bool {
+    seen.failed() > runs.saturating_sub(required)
+}
+
+/// The words for a scenario whose runs stopped before all of them ran, once
+/// its required share could no longer pass: nothing when all ran.
+pub fn stopped_words(seen: &ScenarioSeen, runs: u32, required: u32) -> String {
+    let ran = seen.runs.chars().count() as u32;
+    if ran < runs {
+        format!(", stopped after {ran} of its {runs} runs once {required} could no longer pass")
+    } else {
+        String::new()
+    }
+}
+
 /// Whether `seen`'s runs pass `required`: passed when that many passed,
 /// failed when even every run that told nothing could not make up the
 /// share, undecided otherwise.
@@ -954,11 +973,12 @@ pub fn verdict(plan: &Plan, seen: &Seen) -> Verdict {
         match share(got, scenario.required) {
             Share::Passed => {}
             Share::Failed => failed.push(format!(
-                "{}: {} of {} runs passed, {} needed{}",
+                "{}: {} of {} runs passed, {} needed{}{}",
                 scenario.name,
                 got.passed(),
                 got.runs.len(),
                 scenario.required,
+                stopped_words(got, scenario.runs, scenario.required),
                 got.why
                     .first()
                     .map(|w| format!(" (run {}, step {}: {})", w.run, w.step, w.why))
@@ -1215,7 +1235,7 @@ pub fn evidence(
         steps.push(Step {
             id,
             summary: format!(
-                "{}: {} of {} runs passed, {} needed{}",
+                "{}: {} of {} runs passed, {} needed{}{}",
                 scenario.name,
                 got.passed(),
                 got.runs.len(),
@@ -1224,7 +1244,8 @@ pub fn evidence(
                     format!(", {} told nothing", got.nothing())
                 } else {
                     String::new()
-                }
+                },
+                stopped_words(&got, scenario.runs, scenario.required)
             ),
             change: None,
             revision: None,
@@ -1521,6 +1542,31 @@ mod tests {
             panic!("a session that never came up past the probe's time is run once more")
         };
         assert!(why.contains("never came up"), "{why}");
+    }
+
+    /// A scenario's runs stop once its required share can no longer pass,
+    /// and its entry and verdict say after how many.
+    #[test]
+    fn a_scenario_stops_once_its_share_can_no_longer_pass_and_says_so() {
+        let got = |runs: &str| ScenarioSeen {
+            name: "s0".into(),
+            runs: runs.into(),
+            why: Vec::new(),
+        };
+        // 3 of 3 needed: the first failure ends it.
+        assert!(share_lost(&got("f"), 3, 3));
+        assert!(!share_lost(&got("p"), 3, 3));
+        // 4 of 5 needed: one failure may be borne, a second not; a run that
+        // told nothing is not a failure.
+        assert!(!share_lost(&got("pf"), 5, 4));
+        assert!(!share_lost(&got("nf"), 5, 4));
+        assert!(share_lost(&got("pff"), 5, 4));
+        let p = plan(&[(3, 3)], None);
+        let Verdict::Unmet(why) = verdict(&p, &seen(&["f"], None)) else {
+            panic!("unmet")
+        };
+        assert!(why.contains("s0: 0 of 1 runs passed, 3 needed, stopped after 1 of its 3 runs once 3 could no longer pass"), "{why}");
+        assert_eq!(stopped_words(&got("ppp"), 3, 3), "");
     }
 
     /// A run whose session never came up is run once more in a new fresh

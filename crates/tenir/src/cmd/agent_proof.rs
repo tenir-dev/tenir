@@ -342,6 +342,12 @@ async fn proof(args: &AgentProof) -> Seen {
             if let Some((step, why)) = why {
                 got.why.push(RunWhy { run, step, why });
             }
+            // Once the required share can no longer pass, the scenario's
+            // other runs would only open sessions and spend the agent's
+            // model: they are not run.
+            if agent_proof::share_lost(&got, scenario.runs, scenario.required) {
+                break;
+            }
         }
         seen.scenarios.push(got);
     }

@@ -253,19 +253,20 @@ where
         };
         // What the status says while the Job runs: its sessions, and how
         // long it has run, so that the words move on while it runs.
-        let running = |started: &Timestamp| {
+        // What the status says while the Job runs: words that stay the same
+        // while it runs; how long it has run goes in the tick's status alone
+        // ([`Self::agent_proofs`]). The version's name is its image's, which
+        // two agents on one image share: it is said as this agent's.
+        let running = |_: &Timestamp| {
             let runs: u32 = plan.scenarios.iter().map(|s| s.runs).sum();
             let resume = if plan.resume.is_some() {
                 " and the resume check"
             } else {
                 ""
             };
-            let ran = now.as_jiff().as_second() - started.as_jiff().as_second();
             format!(
-                "{PROVING}: {runs} runs of its scenarios{resume}, {} fresh sessions of {version} opened one at a time through the door's candidate route as {}; it has run {} s, and its Job stops after {} s",
-                plan.sessions(),
+                "{PROVING}: up to {runs} runs of its scenarios{resume}, each in a fresh session of {w} at its version {version}, opened one at a time through the door's candidate route as {}; its Job stops after {} s at the latest",
                 tenir_record::agent::SCENARIO_ACCOUNT,
-                ran.max(0),
                 agent_proof::JOB_DEADLINE_SECONDS
             )
         };
@@ -337,7 +338,9 @@ where
             ProofRun::Ended(Ok(seen)) => {
                 trials.clean_agent_proof(w, version).await;
                 let verdict = agent_proof::verdict(&plan, &seen);
-                eprintln!("tenir keeper: {w}: its proof of {version} came to {verdict:?}");
+                eprintln!(
+                    "tenir keeper: {w}: its proof of its version {version} came to {verdict:?}"
+                );
                 match verdict {
                     Verdict::TellsNothing(why) => format!("at {now}: {why}"),
                     verdict => {
@@ -557,9 +560,24 @@ where
                 }
                 ProofStep::Going(words) => {
                     say(w, words.clone());
+                    // How long it has run, in the tick's status alone: its
+                    // words move on while the Job runs, and nothing compares
+                    // or posts them.
+                    let ran = self
+                        .proving
+                        .lock()
+                        .ok()
+                        .and_then(|p| {
+                            p.by.get(&(w.clone(), version.clone()))
+                                .and_then(|m| m.started)
+                        })
+                        .map_or(0, |at| {
+                            (self.serving_now().as_jiff().as_second() - at.as_jiff().as_second())
+                                .max(0)
+                        });
                     *going = Some(Status::Proving {
                         workload: w.to_string(),
-                        why: words,
+                        why: format!("{words}; it has run {ran} s"),
                     });
                 }
                 ProofStep::Waits(words) => say(w, words),
