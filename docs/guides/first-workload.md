@@ -1,6 +1,6 @@
 # Your first workload
 
-This guide takes a team from the sample task to a workload of its own: an image of its agent, declared, accepted and kept by Tenir. Then it adds a workload that calls a model, and ships a new version of one. It is for a member of a team, on a record that the [quickstart](../quickstart.md) or [onboarding by hand](onboarding-by-hand.md) set up. The [concepts](../concepts.md) page has the words in one place.
+This guide takes a team from the sample task to a workload of its own: an image of its agent, declared, accepted and kept by Tenir. Then it adds a workload that calls a model, and ships a new version of one. It is for a member of a team, on a record that the [quickstart](../quickstart.md) or [onboarding by hand](onboarding-by-hand.md) set up. The [concepts](../concepts.md) page has the words in one place. A workload that serves requests, an agent, has its own guide: [your first agent](first-agent.md).
 
 ## What you need
 
@@ -240,11 +240,12 @@ Tenir drafts nothing for a file that is already complete, so it does not read th
 
 Once it merges, Tenir places the new version beside the proven one that runs, proves it there, and switches to it when its scenarios pass. Meanwhile the running version goes on, and `tenir status` shows the workload as `unmet`. If the new version's scenarios fail, the running version stays, and the team gets one decision: keep the last version, or use the new one anyway. A draft has no scenarios, so its new version replaces it at once.
 
-To take a workload off the cluster, `tenir retire growth/release-notes` opens the pull request that deletes its files.
+To take a task off the cluster, `tenir retire growth/release-notes` opens the pull request that deletes its files. For an agent it does the same, and the placed agent stays: Tenir has no way yet to take one off.
 
 ## Next
 
 - [Concepts](../concepts.md#from-an-image-to-a-kept-workload): what happens from an image to a kept workload, step by step.
 - [The record repository](../reference/record.md): every field of the workload's, the scenario's and the charter's files.
 - [The `tenir` command line](../reference/cli.md#tenir-declare): `declare`, `accept`, `status`, `runs`, `decide` and `retire`.
+- [Your first agent](first-agent.md): a workload that serves requests, from an image to its callers.
 - [Security model](../security-model.md): who may do what, and what Tenir does not protect against.
