@@ -87,7 +87,10 @@ pub fn desired(record: &Snapshot, cluster: &Name) -> (Desired, Vec<String>) {
                 continue;
             }
             match text(&document, "/kind") {
-                "Gateway" => desired.gateways.push(gateway(atespace, name, &document)),
+                "Gateway" => match gateway(atespace, name, &document) {
+                    Ok(gateway) => desired.gateways.push(gateway),
+                    Err(e) => errors.push(format!("{path}: {e}")),
+                },
                 "Workspace" => desired
                     .workspaces
                     .push(workspace(atespace, name, &document)),
@@ -100,7 +103,7 @@ pub fn desired(record: &Snapshot, cluster: &Name) -> (Desired, Vec<String>) {
     (desired, errors)
 }
 
-fn gateway(atespace: String, name: String, document: &Value) -> Gateway {
+fn gateway(atespace: String, name: String, document: &Value) -> Result<Gateway, String> {
     let mut gateway = Gateway {
         atespace,
         name,
@@ -131,7 +134,7 @@ fn gateway(atespace: String, name: String, document: &Value) -> Gateway {
                             host: host.clone(),
                             header: text(header, "/header").to_owned(),
                             prefix: text(header, "/prefix").to_owned(),
-                            credential: credential(header),
+                            credential: credential(header)?,
                         });
                     }
                 }
@@ -139,31 +142,38 @@ fn gateway(atespace: String, name: String, document: &Value) -> Gateway {
             _ => gateway.https_hosts.extend(hosts),
         }
     }
-    gateway
+    Ok(gateway)
 }
 
 /// What one rendered header puts in: a token for the calling actor when it
 /// names `actorJwt`, the door's rule for a task that calls agents, and a
 /// secret's URI otherwise. Dropping the token here would leave the header
-/// with neither, and Agent Substrate refuses such a rule.
-fn credential(header: &Value) -> Credential {
-    match header.get("actorJwt") {
-        Some(jwt) => Credential::ActorToken {
-            audiences: jwt
-                .get("audiences")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect(),
-            expiration_seconds: jwt
-                .get("expirationSeconds")
-                .and_then(Value::as_i64)
-                .unwrap_or_default(),
-        },
-        None => Credential::Uri(text(header, "/credentialUri").to_owned()),
+/// with neither, and Agent Substrate refuses such a rule. A token's source
+/// with no life or no audience is an error here, not a zero or an empty
+/// list sent on for Agent Substrate to refuse.
+fn credential(header: &Value) -> Result<Credential, String> {
+    let Some(jwt) = header.get("actorJwt") else {
+        return Ok(Credential::Uri(text(header, "/credentialUri").to_owned()));
+    };
+    let audiences: Vec<String> = jwt
+        .get("audiences")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    if audiences.is_empty() {
+        return Err("a header's actorJwt names no audience".to_owned());
     }
+    let expiration_seconds = jwt
+        .get("expirationSeconds")
+        .and_then(Value::as_i64)
+        .ok_or("a header's actorJwt says no expirationSeconds")?;
+    Ok(Credential::ActorToken {
+        audiences,
+        expiration_seconds,
+    })
 }
 
 fn workspace(atespace: String, name: String, document: &Value) -> Workspace {
@@ -195,6 +205,7 @@ fn workspace(atespace: String, name: String, document: &Value) -> Workspace {
 /// Brings AX to the record's `ax/` for `cluster`.
 pub async fn sync(ax: &impl AxApi, record: &Snapshot, cluster: &Name) -> Synced {
     let (desired, errors) = desired(record, cluster);
+    let read_whole = errors.is_empty();
     let mut synced = Synced {
         failed: errors,
         ..Synced::default()
@@ -235,6 +246,11 @@ pub async fn sync(ax: &impl AxApi, record: &Snapshot, cluster: &Name) -> Synced 
             Ok(()) => synced.ensured.push(what),
             Err(e) => synced.failed.push(format!("{what}: {e}")),
         }
+    }
+    // A record whose ax/ cannot be read whole deletes nothing: a gateway it
+    // could not read would read as one no workload refers to.
+    if !read_whole {
+        return synced;
     }
     let gateways: BTreeSet<(&str, &str)> = desired
         .gateways
@@ -474,5 +490,37 @@ mod tests {
                 (full.as_str(), "Authorization", "Bearer ", &token),
             ]
         );
+    }
+    /// A token's source with no life is an error that names the file, and
+    /// the gateway is not put into AX with a zero in its place.
+    #[test]
+    fn a_token_with_no_life_is_an_error_not_a_zero() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/trees/materialised");
+        let (mut record, errors) = Snapshot::from_dir(&root).unwrap();
+        assert!(errors.is_empty(), "{errors:#?}");
+        let mut rule = tenir_packs::render::door::egress_rule();
+        rule["https"]["effects"]["replaceHeaders"][0]["actorJwt"]
+            .as_object_mut()
+            .unwrap()
+            .remove("expirationSeconds");
+        let gateway = serde_json::json!({
+            "apiVersion": "ax.io/v1alpha1",
+            "kind": "Gateway",
+            "metadata": { "name": "caller", "atespace": "growth" },
+            "spec": { "egress": [rule] },
+        });
+        let path = "platform/lab/ax/gateways/growth-caller.yaml";
+        record
+            .files
+            .insert(path.into(), gateway.to_string().into_bytes());
+        let (desired, errors) = desired(&record, &Name::new("lab").unwrap());
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with(path) && e.contains("expirationSeconds")),
+            "{errors:?}"
+        );
+        assert!(desired.gateways.iter().all(|g| g.name != "caller"));
     }
 }

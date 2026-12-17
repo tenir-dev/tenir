@@ -6,6 +6,9 @@
 //! port-forward. A workload's gateway is added, changed and removed through
 //! the record alone, and a changed one holds the door's rule, which puts a
 //! token for the calling actor into its calls to the agents it reaches.
+//!
+//! It runs only in a release's acceptance, where suite/acceptance.sh calls
+//! suite/live.sh after the scenarios, not in an ordinary run of the suite.
 
 use std::collections::BTreeMap;
 
