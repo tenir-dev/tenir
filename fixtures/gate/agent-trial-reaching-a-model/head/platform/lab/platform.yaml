@@ -80,7 +80,7 @@ agents:
   placedAt: "2026-12-10T09:00:00Z"
 - workload: growth/digest-bot
   image: >-
-    ghcr.io/acme/agents/digest-bot@sha256:6161616161616161616161616161616161616161616161616161616161616161
+    ghcr.io/acme/agents/digest-bot@sha256:6363636363636363636363636363636363636363636363636363636363636363
   serve:
     per: session
     ready: /healthz

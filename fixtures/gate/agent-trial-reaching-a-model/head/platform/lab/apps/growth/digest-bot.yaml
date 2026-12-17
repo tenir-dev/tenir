@@ -17,26 +17,26 @@ data:
       atOnce: 1
       saveEvery: 1h
       versions:
-      - name: v61616161
+      - name: v63636363
         image: >-
-          ghcr.io/acme/agents/digest-bot@sha256:6161616161616161616161616161616161616161616161616161616161616161
+          ghcr.io/acme/agents/digest-bot@sha256:6363636363636363636363636363636363636363636363636363636363636363
         ready: /healthz
         cpu: "1"
         memory: 2Gi
         files:
         - /data
-      newSessions: v61616161
+      newSessions: v63636363
     templates:
-    - version: v61616161
-      name: digest-bot-abd28dde
+    - version: v63636363
+      name: digest-bot-6db08308
       template:
         metadata:
           atespace: growth
-          name: digest-bot-abd28dde
+          name: digest-bot-6db08308
         containers:
         - name: agent
           image: >-
-            ghcr.io/acme/agents/digest-bot@sha256:6161616161616161616161616161616161616161616161616161616161616161
+            ghcr.io/acme/agents/digest-bot@sha256:6363636363636363636363636363636363636363636363636363636363636363
           env:
           - name: OPENAI_API_KEY
             value: placeholder
