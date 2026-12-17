@@ -1,0 +1,7 @@
+# The next version's trial passed: Tenir makes it the version new sessions get, and the version that served joins the earlier ones, which its sessions stay on. Tenir's own, of no class.
+base: agents-new-version-beside
+author: tenir[bot]
+passes: true
+expect:
+  - { change: agent growth/release-helper gives new sessions its version v9f8e7d6c on lab, outcome: allowed, why: Tenir's own notes in platform.yaml }
+  - { change: generated platform/lab/apps/growth/release-helper.yaml changed, outcome: allowed }

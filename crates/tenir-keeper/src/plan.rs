@@ -271,7 +271,24 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
                 .get(&a.workload)
                 .filter(|dir| more_than_declared(dir))
                 .and_then(|dir| dir.workload.allocation.as_ref());
-            larger(&a.allocation, file)
+            // Sessions on an earlier version run at its size, and a next
+            // version's trial at its own: the pool makes room for the
+            // largest of them all, a resize down included.
+            let mut room = larger(&a.allocation, file);
+            for earlier in &a.earlier {
+                room = larger(
+                    &room,
+                    Some(&WorkloadAllocation {
+                        cpu: earlier.cpu.clone(),
+                        memory: earlier.memory.clone(),
+                        at_once: room.at_once,
+                    }),
+                );
+            }
+            if let Some(next) = a.next.as_deref() {
+                room = larger(&room, Some(&next.allocation));
+            }
+            room
         }))
         .collect();
     let may_run = |kind: WorkloadType| charter.may_run.iter().any(|m| m.kind == kind);

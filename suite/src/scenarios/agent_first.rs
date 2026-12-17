@@ -148,6 +148,8 @@ pub(super) mod remove_tenir;
 pub(super) mod sessions;
 #[path = "agent_upgrade.rs"]
 pub(super) mod upgrade;
+#[path = "agent_version.rs"]
+pub(super) mod version;
 use super::task::{image, image_from, root, run as command, tenir as command_tenir};
 use crate::cluster::Cluster;
 use crate::keeper::{drive_watched, tick_once};
@@ -1629,7 +1631,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         );
     }
     ensure!(failed.is_empty(), "{}", failed.join("; "));
-    Ok(())
+    // agent-version, later on this platform, goes on with this record and
+    // the keeper's settings for trials.
+    version::keep(cluster, trace, &tenir, &in_cluster_registry()?)
 }
 
 /// Whether the keeper's status is that `agent`'s trial before it serves
@@ -2828,6 +2832,7 @@ where
         tenir_image: &image,
         version: &version,
         ready: "/healthz",
+        per_tenant: false,
     });
     let mut own = serde_json::to_value(&job)?;
     own["metadata"]
@@ -5100,6 +5105,7 @@ mod tests {
             tenir_image: "ghcr.io/tenir-dev/tenir:0.8.2",
             version: &version,
             ready: "/healthz",
+            per_tenant: false,
         }))
         .unwrap();
         let forged = forged_jobs();

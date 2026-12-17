@@ -1,0 +1,7 @@
+# The owner accepted release-helper's earlier form again, while its earlier version is live: Tenir makes that version the one new sessions get again, without a trial, a placement again of the charter's class for it.
+base: agents-gone-back-accepted
+author: tenir[bot]
+passes: true
+expect:
+  - { change: "workload growth/release-helper replaced on lab: earlier, image", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/release-helper.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

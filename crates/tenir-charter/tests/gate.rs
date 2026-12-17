@@ -91,6 +91,7 @@ fn run(name: &str) -> (Case, Report) {
         message: m.message,
     }));
     head_errors.extend(tenir_charter::placements(&base, &head));
+    head_errors.extend(tenir_packs::render::agent::back_faults(&base, &head));
     // No commit exists here: the base's commit is the id that a case's head
     // writes for it (fixtures/gate/README.md), as `tenir verify`'s matrix
     // makes it the base's own.

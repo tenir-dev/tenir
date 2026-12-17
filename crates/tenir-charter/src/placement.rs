@@ -17,8 +17,12 @@
 //! ([`tenir_record::platform::PlacedAgent::new_version`]): its callers, the
 //! hosts it reaches and its `atOnce` may change; no field that reaches its
 //! actor template may (its image, ready path, limits, kept directories and
-//! model), since a new version placed over a placed agent would drop the
-//! version its sessions run on until versions are built.
+//! model), since templates cannot change and its sessions run on that
+//! version. A new version is placed beside it instead, as its next version,
+//! held to the accepted file; Tenir alone makes that version the one new
+//! sessions get once its trial passed, and drops an earlier version alone,
+//! each in a change that changes nothing else. An earlier version serves
+//! again, without a trial, when its form is accepted again.
 
 use tenir_record::platform::Placed;
 use tenir_record::workload::Completeness;
@@ -131,17 +135,36 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
             for why in trying_faults(entry, was) {
                 wrong(why);
             }
+            // An earlier version goes alone: nothing else of the entry
+            // changes, so there is nothing to hold to the accepted file.
+            if was.is_some_and(|was| {
+                was.earlier
+                    .iter()
+                    .any(|e| was.dropped(&e.name).as_ref() == Some(entry))
+            }) {
+                continue;
+            }
             // An agent still tried before it serves has served nobody, and
             // its only sessions are its trial's: a new version is placed
-            // over it, and tried again.
+            // over it, and tried again. Over an agent that serves, a new
+            // version is placed beside it, its next version serves once it
+            // passed, and an earlier version serves again.
+            let switched = was.is_some_and(|was| {
+                was.switched().and_then(Result::ok).as_ref() == Some(&entry.unrecorded())
+            });
             if let Some(was) = was
                 .filter(|was| !(was.trying && entry.trying))
-                .filter(|was| !was.same_version(&entry.form()))
+                .filter(|_| !switched)
             {
-                wrong(format!(
-                    "places {w} again with another {} than it was placed with, which is a new version: until versions are built, a placed agent is placed again only for a change that is no new version, such as its callers, the hosts it reaches or its atOnce",
-                    was.new_version(&entry.form()).join(", ")
-                ));
+                let (faults, beside) = version_faults(entry, was, accepted);
+                for why in faults {
+                    wrong(why);
+                }
+                // Beside: the entry's own form stays as it was placed, and
+                // its next version is held to the accepted file.
+                if beside {
+                    continue;
+                }
             }
             // An agent's image is not wrapped: it is placed as it was
             // accepted, and so is everything else of it that renders.
@@ -223,6 +246,108 @@ fn trying_faults(
     faults
 }
 
+/// What an accepted agent's entry placed again over `was`, an agent that
+/// serves, may not be as to its versions, and whether the change places a
+/// next version beside the one that serves: then its own form stays as it
+/// was, and its next version is the accepted file.
+///
+/// - **Beside**: the entry is `was` with another next version, which is the
+///   accepted file, a new version of the one that serves that is none of
+///   its earlier ones, and shares its `per` and `tenantsFrom`, which every
+///   version of an agent shares.
+/// - **Placed again** with no new version: its version keeps its name, its
+///   earlier versions stay, and a next version stays or goes.
+/// - **Back** to an earlier version, which served, so is not tried again:
+///   that version keeps its name, the version that served joins the
+///   earlier ones, and no next version is left.
+///
+/// Anything else is a new version placed over the one that serves.
+fn version_faults(
+    entry: &tenir_record::platform::PlacedAgent,
+    was: &tenir_record::platform::PlacedAgent,
+    accepted: &tenir_record::workload::Workload,
+) -> (Vec<String>, bool) {
+    let w = &entry.workload;
+    let mut faults = Vec::new();
+    let earlier_stay = |faults: &mut Vec<String>| {
+        if entry.earlier != was.earlier {
+            faults.push(format!(
+                "changes {w}'s earlier versions: Tenir drops them one at a time, alone, once no session is on one"
+            ));
+        }
+    };
+    let name = |e: &tenir_record::platform::PlacedAgent| e.version_name().ok();
+    if entry.without_next() == was.without_next()
+        && let Some(next) = entry.next.as_deref()
+        && entry.next != was.next
+    {
+        let form = next.form();
+        let differs = next.differs(accepted);
+        if !differs.is_empty() {
+            faults.push(format!(
+                "places beside {w} a next version with another {} than its accepted file",
+                differs.join(", ")
+            ));
+        }
+        if entry.same_version(&form) {
+            faults.push(format!(
+                "places beside {w} a next version that is the version it serves"
+            ));
+        }
+        // A next version in the form of an earlier one is placed beside,
+        // and tried, only when that form no longer renders the template it
+        // served with, as after a charter change: only the keeper, which
+        // renders, can tell, and a version beside serves nobody untried.
+        let shared = entry.shared_differs(&form);
+        if !shared.is_empty() {
+            faults.push(format!(
+                "places beside {w} a next version with another {}: every version of an agent shares them, and its sessions are keyed by them",
+                shared.join(", ")
+            ));
+        }
+        return (faults, true);
+    }
+    if was.same_version(&entry.form()) {
+        if name(entry) != name(was) {
+            faults.push(format!(
+                "places {w} again under another version name than {}: a version keeps its name while it lives",
+                name(was).map(|n| n.to_string()).unwrap_or_default()
+            ));
+        }
+        earlier_stay(&mut faults);
+        if entry.next.is_some() && entry.next != was.next {
+            faults.push(format!(
+                "places {w} again and changes its next version in the same change"
+            ));
+        }
+        return (faults, false);
+    }
+    if let Some(back) = was.earlier_of(&entry.form()) {
+        let mut earlier: Vec<_> = was
+            .earlier
+            .iter()
+            .filter(|e| e.name != back.name)
+            .cloned()
+            .collect();
+        earlier.extend(was.as_version().ok());
+        if name(entry).as_ref() != Some(&back.name)
+            || entry.unrecorded().earlier != earlier
+            || entry.next.is_some()
+        {
+            faults.push(format!(
+                "places {w} back on its earlier version {} other than as it goes back: that version keeps its name, the version that served joins the earlier ones, and no next version is left",
+                back.name
+            ));
+        }
+        return (faults, false);
+    }
+    faults.push(format!(
+        "places {w} again with another {} than it was placed with, which is a new version: a new version is placed beside the one that serves, as its next version, and serves new sessions once its trial passes",
+        was.new_version(&entry.form()).join(", ")
+    ));
+    (faults, false)
+}
+
 /// What a trial's entry may not be. Tenir places one for an agent that is
 /// only declared, to run its draft once before it is proposed, and no
 /// person approves it, so it runs small and closed: it serves nobody and
@@ -234,7 +359,7 @@ fn trying_faults(
 /// there. It is placed only for a team the charter lets run agents and
 /// whose objects are on the platform already, an agent of it placed, since
 /// a trial asks ops for nothing; and never over an accepted or placed agent
-/// of the same name, whose versions are not built.
+/// of the same name, whose new versions are tried beside it.
 fn trial_faults(
     entry: &tenir_record::platform::PlacedAgent,
     was: Option<&tenir_record::platform::PlacedAgent>,
@@ -247,7 +372,7 @@ fn trial_faults(
     let mut faults = Vec::new();
     if was.is_some_and(|was| was.trial.is_none()) {
         faults.push(format!(
-            "places a trial of {w} over the placed agent: a trial of a new version waits for versions to be built"
+            "places a trial of {w} over the placed agent: a placed agent's new version is tried beside it, as its next version, once it is accepted"
         ));
     }
     if let Some(dir) = head.workload(w.team.as_str(), w.name.as_str())
@@ -743,7 +868,7 @@ mod tests {
             assert_eq!(
                 errors[0].message,
                 format!(
-                    "places growth/release-helper again with another {fields} than it was placed with, which is a new version: until versions are built, a placed agent is placed again only for a change that is no new version, such as its callers, the hosts it reaches or its atOnce"
+                    "places growth/release-helper again with another {fields} than it was placed with, which is a new version: a new version is placed beside the one that serves, as its next version, and serves new sessions once its trial passes"
                 )
             );
         }
@@ -874,10 +999,150 @@ mod tests {
                 .starts_with("lets growth/release-helper's callers in and changes its image too")),
             "{errors:#?}"
         );
-        // Over an agent that serves: a new version waits, as before.
+        // Over an agent that serves: a new version in place is refused; it
+        // is placed beside it instead.
         let errors = faults(&serving, &unmarked);
         assert_eq!(errors.len(), 1, "{errors:#?}");
         assert!(errors[0].contains("which is a new version"), "{errors:#?}");
+    }
+
+    /// A new version of an agent that serves is placed beside it, as its
+    /// next version, held to the accepted file; once tried, the next
+    /// version becomes the version new sessions get by a change of Tenir's
+    /// own, of no class of the charter's, that changes nothing else; an
+    /// earlier version goes alone, also Tenir's own; and an earlier
+    /// version's form accepted again serves again, without a trial. The
+    /// version that serves cannot be swapped in place, a next version that
+    /// is not the accepted file is refused, and so is one that changes what
+    /// every version shares. Fails when any of these rules is taken out.
+    #[test]
+    fn a_new_version_is_placed_beside_switched_to_and_its_earlier_one_dropped() {
+        use crate::classify::{Subject, classify};
+        let w = WorkloadRef::parse("growth/release-helper").unwrap();
+        let serving = record(&["growth/release-helper"], &same);
+        let entry = serving.platforms[&lab()].agents[0].clone();
+        let accepted_new = new_image(&[], &same);
+        let file = accepted_new.workloads[&w].workload.clone();
+        let with = |base: &Snapshot, entry: PlacedAgent| {
+            let mut head = base.clone();
+            head.platforms.get_mut(&lab()).unwrap().agents = vec![entry];
+            head
+        };
+        let notes = |base: &Snapshot, head: &Snapshot| -> Vec<(String, bool)> {
+            classify(&changes(base, head), &NoPacks)
+                .into_iter()
+                .filter(|c| !matches!(c.subject, Subject::Workload { .. }))
+                .map(|c| {
+                    (
+                        c.change.to_string(),
+                        matches!(c.subject, Subject::PlatformNote { .. }) && c.class.is_none(),
+                    )
+                })
+                .collect()
+        };
+
+        // Beside: the version that serves stays, the next is the file.
+        let beside_entry = entry.beside(&w, &file).unwrap();
+        let beside = with(&accepted_new, beside_entry.clone());
+        let base = with(&accepted_new, entry.clone());
+        assert_eq!(faults(&base, &beside), Vec::<String>::new());
+        assert_eq!(
+            notes(&base, &beside),
+            [(
+                "workload growth/release-helper replaced on lab: next".to_owned(),
+                false
+            )],
+            "placing beside is a placement again, of the charter's class"
+        );
+        // A next version that is not the accepted file.
+        let mut wrong = beside_entry.clone();
+        wrong.next.as_mut().unwrap().allocation.at_once = 3;
+        let errors = faults(&base, &with(&accepted_new, wrong));
+        assert!(
+            errors.iter().any(
+                |e| e.contains("a next version with another allocation than its accepted file")
+            ),
+            "{errors:#?}"
+        );
+        // A next version with another per.
+        let mut per = accepted_new.clone();
+        let tenant = &mut per.workloads.get_mut(&w).unwrap().workload;
+        tenant.serve.as_mut().unwrap().per = tenir_record::agent::Per::Tenant;
+        let tenant = tenant.clone();
+        let errors = faults(
+            &with(&per, entry.clone()),
+            &with(&per, entry.beside(&w, &tenant).unwrap()),
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("serve.per")),
+            "{errors:#?}"
+        );
+        // Swapped in place: refused, as before.
+        let swapped = PlacedAgent::of(&w, &file, entry.placed_at).unwrap();
+        let errors = faults(&base, &with(&accepted_new, swapped.clone()));
+        assert!(
+            errors.iter().any(|e| e.contains(
+                "which is a new version: a new version is placed beside the one that serves"
+            )),
+            "{errors:#?}"
+        );
+
+        // The switch: Tenir's own, nothing else.
+        let switched_entry = beside_entry.switched().unwrap().unwrap();
+        let switched = with(&accepted_new, switched_entry.clone());
+        assert_eq!(faults(&beside, &switched), Vec::<String>::new());
+        assert_eq!(
+            notes(&beside, &switched),
+            [(
+                format!(
+                    "agent growth/release-helper gives new sessions its version {} on lab",
+                    switched_entry.version_name().unwrap()
+                ),
+                true
+            )]
+        );
+        // A switch while the accepted file is no longer the next version.
+        let errors = faults(
+            &with(&serving, beside_entry.clone()),
+            &with(&serving, switched_entry.clone()),
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("than its accepted file")),
+            "{errors:#?}"
+        );
+        // The switch with anything else: no switch, and refused.
+        let mut more = switched_entry.clone();
+        more.earlier.clear();
+        let errors = faults(&beside, &with(&accepted_new, more));
+        assert!(!errors.is_empty());
+
+        // An earlier version goes alone: Tenir's own.
+        let old = entry.version_name().unwrap();
+        let dropped = with(&accepted_new, switched_entry.dropped(&old).unwrap());
+        assert_eq!(faults(&switched, &dropped), Vec::<String>::new());
+        assert_eq!(
+            notes(&switched, &dropped),
+            [(
+                format!("agent growth/release-helper drops its version {old} on lab"),
+                true
+            )]
+        );
+
+        // Back: the first form accepted again serves again, no trial.
+        let back_entry = switched_entry.back_to(&w, &entry.form()).unwrap().unwrap();
+        let back = with(&serving, back_entry);
+        let before_back = with(&serving, switched_entry.clone());
+        assert_eq!(faults(&before_back, &back), Vec::<String>::new());
+        let mut renamed = back.clone();
+        renamed.platforms.get_mut(&lab()).unwrap().agents[0].version =
+            Some(tenir_record::Name::new("v00000000").unwrap());
+        let errors = faults(&before_back, &renamed);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("other than as it goes back")),
+            "{errors:#?}"
+        );
     }
 
     /// An agent tried before it serves, and a trial's entry, come off at
