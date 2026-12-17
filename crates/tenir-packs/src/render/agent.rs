@@ -189,7 +189,8 @@ pub fn actor_template(
 /// * `reach.hosts`: one `tlsPassthrough` rule on port 443.
 ///   The model's host is left out, as it is for a task.
 /// * `reach.agents`: the door's rule, only when the workload names one:
-///   no other actor carries a token for the door.
+///   no other actor carries a token for the door. The door's names then
+///   leave the hosts' rule, as the model's host does.
 ///
 /// A task's tools are not rendered into its egress, and the record has no
 /// tools for an agent, so there is nothing to add for them.
@@ -226,6 +227,7 @@ pub fn egress_rules(
         .iter()
         .map(|h| h.as_str())
         .filter(|h| Some(*h) != injected)
+        .filter(|h| reach.agents.is_empty() || !door::is_door_name(h))
         .collect();
     hosts.sort_unstable();
     hosts.dedup();

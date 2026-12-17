@@ -237,6 +237,46 @@ fn the_door_s_rule_is_there_only_when_the_workload_reaches_agents() {
     assert!(rules(&workload, &snapshot).contains(&door_rule));
 }
 
+/// An agent that names the door's host among its hosts and reaches an agent
+/// has one rule for each of the door's names: the door's, since Agent
+/// Substrate refuses a policy with two rules for one name on one port.
+/// Without an agent, the host stays in the passthrough rule, as before.
+#[test]
+fn an_agent_that_reaches_an_agent_has_one_rule_for_the_door_s_names() {
+    use tenir_packs::render::door;
+
+    let snapshot = tree();
+    let (_, mut workload) = release_helper(&snapshot);
+    workload.reach.hosts.push(door::HOST.parse().unwrap());
+    let names = |rules: &[EgressRule]| -> Vec<Vec<String>> {
+        rules
+            .iter()
+            .map(|r| r.kind_and_hosts().1.hostnames.clone())
+            .collect()
+    };
+    let alone = names(&rules(&workload, &snapshot));
+    assert!(
+        alone.iter().any(|n| n.iter().any(|h| h == door::HOST)),
+        "an agent that reaches no agent keeps the door's host among its hosts: {alone:?}"
+    );
+    workload.reach.agents = vec![WorkloadRef {
+        team: name("claims"),
+        name: name("triage-helper"),
+    }];
+    let both = names(&rules(&workload, &snapshot));
+    for host in [
+        door::HOST.to_owned(),
+        format!("{}.cluster.local", door::HOST),
+    ] {
+        let count = both.iter().filter(|n| n.contains(&host)).count();
+        assert_eq!(count, 1, "{host} is in {count} rules: {both:?}");
+    }
+    assert!(
+        both.iter().any(|n| n.iter().any(|h| h == "api.github.com")),
+        "the other hosts keep their rule: {both:?}"
+    );
+}
+
 #[test]
 fn the_model_and_the_hosts_become_rules_in_a_stable_order() {
     let snapshot = tree();

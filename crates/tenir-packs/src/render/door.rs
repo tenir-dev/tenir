@@ -1133,6 +1133,16 @@ pub fn egress_rule() -> Value {
     })
 }
 
+/// Whether `host` is one of the names the door's rule lists. A workload
+/// that reaches agents gets that rule, so its hosts' rule leaves these names
+/// out: Agent Substrate refuses a policy with two rules for one name on
+/// one port, and the session or run would never be made.
+pub fn is_door_name(host: &str) -> bool {
+    tenir_record::agent::egress::lookup_names(HOST)
+        .iter()
+        .any(|name| name == host)
+}
+
 /// The name of a team's external authorisation filter.
 fn authz_filter(team: &Name) -> String {
     format!("ext_authz_{team}")

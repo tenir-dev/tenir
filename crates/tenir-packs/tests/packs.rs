@@ -2069,6 +2069,77 @@ fn a_task_that_reaches_an_agent_gets_the_doors_rule() {
     }
 }
 
+/// A task that names the door's host among its hosts and reaches an agent
+/// has one rule for each of the door's names: the door's. Agent Substrate
+/// refuses a policy with two rules for one name on one port. Without an
+/// agent, the host stays in its hosts' rule, as before.
+#[test]
+fn a_task_that_reaches_an_agent_has_one_rule_for_the_door_s_names() {
+    use tenir_packs::render::door;
+
+    let lab = Name::new("lab").unwrap();
+    let packs = Index::builtin().unwrap();
+    let names_in = |tree: &Generated| -> Vec<Vec<String>> {
+        objects(tree, "platform/lab/ax/gateways/growth-release-notes.yaml")[0]["spec"]["egress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r["https"]["hostnames"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|n| n.as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .collect()
+    };
+    let (mut record, errors) = Snapshot::from_dir(&fixtures().join("workloads")).expect("readable");
+    assert!(errors.is_empty(), "{errors:#?}");
+    let placed = record
+        .platforms
+        .get_mut(&lab)
+        .unwrap()
+        .workloads
+        .iter_mut()
+        .find(|p| p.workload.name.as_str() == "release-notes")
+        .unwrap();
+    placed.reach.hosts.push(door::HOST.parse().unwrap());
+    let alone = names_in(&render(&record, &lab, &packs, &ArgoCd).expect("renders"));
+    assert!(
+        alone
+            .iter()
+            .any(|names| names.iter().any(|n| n == door::HOST)),
+        "a task that reaches no agent keeps the door's host among its hosts: {alone:?}"
+    );
+
+    let placed = record
+        .platforms
+        .get_mut(&lab)
+        .unwrap()
+        .workloads
+        .iter_mut()
+        .find(|p| p.workload.name.as_str() == "release-notes")
+        .unwrap();
+    placed
+        .reach
+        .agents
+        .push(tenir_record::values::WorkloadRef::parse("growth/notes").unwrap());
+    let both = names_in(&render(&record, &lab, &packs, &ArgoCd).expect("renders"));
+    for name in [
+        door::HOST.to_owned(),
+        format!("{}.cluster.local", door::HOST),
+    ] {
+        let rules = both.iter().filter(|names| names.contains(&name)).count();
+        assert_eq!(rules, 1, "{name} is in {rules} rules: {both:?}");
+    }
+    assert!(
+        both.iter()
+            .any(|names| names == &["api.github.com", "github.com"]),
+        "the other hosts keep their rule: {both:?}"
+    );
+}
+
 #[test]
 fn a_workload_whose_credential_the_charter_does_not_define() {
     let (mut record, errors) = Snapshot::from_dir(&fixtures().join("workloads")).expect("readable");

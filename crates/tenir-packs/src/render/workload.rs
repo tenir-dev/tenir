@@ -385,6 +385,7 @@ fn workload_files(
         .map(|h| h.as_str())
         .chain(placed.reach.repositories.iter().map(|r| r.host()))
         .filter(|h| Some(*h) != injected)
+        .filter(|h| placed.reach.agents.is_empty() || !door::is_door_name(h))
         .collect();
     hosts.sort_unstable();
     hosts.dedup();
