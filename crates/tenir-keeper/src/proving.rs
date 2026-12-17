@@ -618,6 +618,11 @@ where
                         .await
                         .map(Some);
                 }
+            }
+        }
+        Ok(waiting)
+    }
+
     /// Whether this keeper knows of a proof of `entry`'s version.
     pub(crate) fn proof_known(&self, entry: &PlacedAgent) -> bool {
         let Ok(version) = entry.version_name() else {
@@ -644,11 +649,6 @@ where
         if trials.runs_proofs() {
             trials.clean_agent_proof(&entry.workload, &version).await;
         }
-    }
-
-            }
-        }
-        Ok(waiting)
     }
 
     /// The proof Jobs that hold the platform's one place: those that have

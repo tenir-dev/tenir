@@ -801,6 +801,7 @@ where
                 if !known.ended {
                     let form = entry.form();
                     end_trial(&self.host, trials, &self.branch_prefix, entry, &form).await;
+                    self.end_proof(trials, entry).await;
                     known.ended = true;
                     self.keep(w, known);
                 }
@@ -811,7 +812,6 @@ where
             }
             if !known.ended {
                 let form = entry.form();
-                    self.end_proof(trials, entry).await;
                 end_trial(&self.host, trials, &self.branch_prefix, entry, &form).await;
                 known.ended = true;
                 self.keep(w, known);
@@ -876,6 +876,13 @@ where
             }
             if !known.ended {
                 end_trial(&self.host, trials, &self.branch_prefix, entry, file).await;
+                // A next version's proof ends with it: its Job would hold
+                // the platform's one place for proofs and room from
+                // `atOnce`, and could reach the candidate route of what is
+                // placed over it, under the same name.
+                if tried.beside() {
+                    self.end_proof(trials, entry).await;
+                }
                 self.keep(
                     w,
                     Entry {
@@ -886,13 +893,6 @@ where
                 );
             }
             return Ok(None);
-                // A next version's proof ends with it: its Job would hold
-                // the platform's one place for proofs and room from
-                // `atOnce`, and could reach the candidate route of what is
-                // placed over it, under the same name.
-                if tried.beside() {
-                    self.end_proof(trials, entry).await;
-                }
         }
         match self.closed.branch(&self.host, &let_in).await? {
             Branch::Open(open) => {
