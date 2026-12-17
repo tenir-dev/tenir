@@ -8943,3 +8943,147 @@ async fn posts_saying(server: &wiremock::MockServer, words: &str) -> usize {
         .filter(|b| b.contains(words))
         .count()
 }
+
+/// release-helper switched from v1 to v5ce1a3c5 and back to v1, with a
+/// session left on v1 so that it stays live. The keeper.
+async fn helper_back_to_v1(
+    dir: &TempDir,
+    door: &Door,
+    tries: &Arc<Tries>,
+    keeper: DoorKeeper,
+) -> DoorKeeper {
+    let v1 = helper_entry(&keeper).version_name().unwrap().to_string();
+    *door.actors.lock().unwrap() = Some(BTreeMap::new());
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, door, 20, |_| starts(tries) == 1).await;
+    *door.actors.lock().unwrap() = Some(BTreeMap::from([(
+        "growth".to_owned(),
+        vec![helper_template(&keeper, &v1)],
+    )]));
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    let proofs = proof_starts(tries);
+    if tries.runs_proofs() {
+        tick_until(&keeper, door, 20, |_| proof_starts(tries) == proofs + 1).await;
+        prove_as(tries, "release-helper", Some(remembered("ppppp")));
+    }
+    tick_until(&keeper, door, 20, |k| helper_entry(k).next.is_none()).await;
+    prove_as(tries, "release-helper", None);
+    owner_edits(&keeper, |t| t.replace("sha256:5ce1a3c5", "sha256:4be1a3c5")).await;
+    tick_until(&keeper, door, 20, |k| {
+        helper_entry(k).version_name().unwrap().as_str() == v1
+    })
+    .await;
+    let _ = dir;
+    keeper
+}
+
+/// Going back to an earlier version that has no verdict, one that served
+/// before its agent's proofs ran, needs no trial, and it is proven once it
+/// serves, as the version that serves. Fails when it stays unproven.
+#[tokio::test(flavor = "multi_thread")]
+async fn going_back_to_a_version_with_no_verdict_proves_it_once_it_serves() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = Arc::new(Tries::default());
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    let v1 = helper_entry(&keeper).version_name().unwrap().to_string();
+    let keeper = helper_back_to_v1(&dir, &door, &tries, keeper).await;
+    assert!(helper_proofs(&keeper).is_empty());
+    tries
+        .proving
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    tick_until(&keeper, &door, 10, |_| proof_starts(&tries) == 1).await;
+    assert_eq!(proven_versions(&tries), [v1]);
+    assert_eq!(starts(&tries), 1, "no new trial");
+}
+
+/// A keeper that restarts between a new version's verdict and its switch
+/// reads the verdict from main: it opens the switch, and runs no second
+/// proof. Fails when the verdict is held in memory alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keeper_restarted_between_the_verdict_and_the_switch_switches_without_a_second_proof() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let (keeper, tries) = helper_kept(&dir, &record, &door).await;
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 2).await;
+    prove_as(&tries, "release-helper", Some(remembered("ppppp")));
+    // Up to the verdict's merge, before the switch opens.
+    tick_until(&keeper, &door, 20, |k| helper_proofs(k).len() == 2).await;
+    assert!(helper_entry(&keeper).next.is_some());
+    drop(keeper);
+    let keeper = reopened(&dir, &door, &tries);
+    let statuses = tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
+    assert_eq!(opened_titles(&statuses), [helper_switch("v5ce1a3c5")]);
+    assert_eq!(proof_starts(&tries), 2, "no second proof");
+    assert_eq!(starts(&tries), 2, "the trial, in memory alone, runs again");
+}
+
+/// The owner's agent with no scenario has a new version beside: a scenario
+/// added while it is beside, before its trial passes, proves the version
+/// before its switch. Fails when the switch follows the trial alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scenario_added_while_a_version_is_beside_proves_it_before_its_switch() {
+    let path = "workloads/growth/release-helper/scenarios/remember/scenario.yaml";
+    let base = all_serving();
+    let scenario = base.files[path].clone();
+    let record = with(&base, &Files::from([(path.to_owned(), None)]));
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let tries = proving_tries();
+    let keeper = trial_keeper(&dir, &record, &door, &tries);
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    owner_changes(
+        &keeper.host,
+        Files::from([(path.to_owned(), Some(scenario))]),
+    )
+    .await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 1).await;
+    assert_eq!(proven_versions(&tries), ["v5ce1a3c5".to_owned()]);
+    assert!(helper_entry(&keeper).next.is_some(), "not before its proof");
+    prove_as(&tries, "release-helper", Some(remembered("ppppp")));
+    let statuses = tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
+    assert_eq!(
+        opened_titles(&statuses),
+        [
+            "growth/release-helper passes its scenarios on lab".to_owned(),
+            helper_switch("v5ce1a3c5")
+        ]
+    );
+}
+
+/// The agent's last scenario taken away while its new version's proof runs
+/// beside: there is nothing left to prove it with, so the proof's Job ends
+/// and the switch follows the trial, as for an agent with no scenario;
+/// waiting for a scenario that may never come would leave the version
+/// beside for good. Fails when the Job runs on, holding the place, or the
+/// switch waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_scenario_taken_away_while_a_version_is_beside_lets_the_trial_switch_it() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let (keeper, tries) = helper_kept(&dir, &record, &door).await;
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 2).await;
+    owner_changes(
+        &keeper.host,
+        Files::from([(
+            "workloads/growth/release-helper/scenarios/remember/scenario.yaml".to_owned(),
+            None,
+        )]),
+    )
+    .await;
+    let statuses = tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
+    assert_eq!(opened_titles(&statuses), [helper_switch("v5ce1a3c5")]);
+    assert!(proven_versions(&tries).is_empty(), "its Job is gone");
+    assert_eq!(proof_starts(&tries), 2);
+}

@@ -1538,12 +1538,23 @@ where
         let Some(charter) = record.charters.get(cluster) else {
             return Ok(Beside::Proven(None));
         };
-        if !trials.runs_proofs()
-            || record
-                .workloads
-                .get(w)
-                .is_none_or(|dir| dir.scenarios.is_empty())
+        if !trials.runs_proofs() {
+            return Ok(Beside::Proven(None));
+        }
+        // An agent with no scenario has nothing to prove: its new version
+        // is switched once its trial passes. Its last scenario taken away
+        // while the version is beside ends a proof that runs, whose Job
+        // would hold the platform's one place for proofs; waiting for a
+        // scenario that may never come would leave the version beside for
+        // good.
+        if record
+            .workloads
+            .get(w)
+            .is_none_or(|dir| dir.scenarios.is_empty())
         {
+            if self.proof_known(entry) {
+                self.end_proof(trials, entry).await;
+            }
             return Ok(Beside::Proven(None));
         }
         let not_serving = tried.not_serving();
