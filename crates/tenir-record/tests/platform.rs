@@ -587,7 +587,8 @@ fn an_entry_is_made_only_of_an_agent_s_file_with_a_serve_and_an_allocation() {
 
     let w = notes_ref();
     assert!(PlacedAgent::of(&w, &notes(|t| t.to_owned()), None).is_ok());
-    let task = notes(|t| t.replace("type: agent", "type: task"));
+    let mut task = notes(|t| t.to_owned());
+    task.workload_type = tenir_record::charter::WorkloadType::Task;
     assert_eq!(
         PlacedAgent::of(&w, &task, None).unwrap_err(),
         "growth/notes is not an agent"
