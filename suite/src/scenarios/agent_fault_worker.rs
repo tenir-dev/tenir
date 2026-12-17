@@ -123,7 +123,7 @@ use crate::cluster::Cluster;
 use crate::substrate::Api;
 
 /// The worker pool's namespace, the pack's default.
-const WORKERS: &str = "tenir-workers";
+pub(super) const WORKERS: &str = "tenir-workers";
 
 /// The path of the notes image agent-first builds that ends the agent's
 /// process (the Dockerfile's `EXIT_PATH`).
@@ -135,7 +135,7 @@ pub(super) const ANSWER_503_PATH: &str = "/test/answer-503";
 
 /// The note caller-a writes in `fault-1`, and reads back from another
 /// worker. A body goes to the caller's pod inside a shell's single quotes,
-/// so it holds no quote (`Caller::call_in` refuses one).
+/// so it holds no quote (`Caller::call_at` refuses one).
 const NOTE: &str = "a note kept across the end of its worker";
 
 /// The note caller-a writes in `fault-3`, and reads back from another
