@@ -376,6 +376,51 @@ A change to a placed agent's `image`, its CPU or memory, its `serve.ready`, its 
 
 A version is named `v` and eight hexadecimal characters of its image's digest. Where a live version already has that name, as when only a limit changed, Tenir adds six characters of the version's own fields.
 
+**What the record holds.** The agent's entry under `agents` in `platform/<cluster>/platform.yaml` is the version that serves new sessions. Beside it, a new version is the entry's `next`, a whole entry of its own; after the switch, the version that served is in `earlier`, with its name and what reaches its template. This is an entry whose version that served first, `v4be1a3c5`, is earlier:
+
+```yaml
+agents:
+- workload: growth/release-helper
+  image: >-
+    ghcr.io/acme/agents/release-helper@sha256:9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0
+  serve:
+    per: session
+    ready: /healthz
+    callers:
+    - pod:helpdesk/web
+    resumeWithin: 5s
+    answerWithin: 2m
+    suspendAfter: 10m
+    sessions:
+      max: 100
+      expireAfter: 7d
+  keep:
+    files:
+    - /data
+    saveEvery: 1h
+  reach:
+    model: growth-openai
+    hosts:
+    - api.github.com
+  allocation:
+    cpu: 500m
+    memory: 1Gi
+    atOnce: 10
+  placedAt: "2026-12-10T09:00:00Z"
+  earlier:
+  - name: v4be1a3c5
+    image: >-
+      ghcr.io/acme/agents/release-helper@sha256:4be1a3c5d7e9f0b2c4d6e8f1a3b5c7d9e0f2a4b6c8d0e1f3a5b7c9d1e3f5a7b9
+    ready: /healthz
+    cpu: 500m
+    memory: 1Gi
+    files:
+    - /data
+    model: growth-openai
+```
+
+[The record reference](../reference/record.md#placedagent) has every field, `next`, `earlier`, `version`, `trial` and `trying` among them. It is an entry from the gate's test fixtures, whose image names and callers are not yours.
+
 **What happens to open sessions.** They stay on the version they started on, with their kept files, until they end or expire. With `serve.moveEveryone: true` on the new version, and the same `keep.files` as the version it replaces, the session driver moves each session to it at its next suspend, once it serves new sessions, instead of leaving it where it started, and the files go with it. The mark holds for the version it came with and for no later one.
 
 **When the mark is held.** The agent's file holds a version marked `moveEveryone` only beside versions that keep the same directories. So when the version that serves is marked, a new version that keeps other directories is not placed beside it. A new version that is marked and keeps other directories than a live version is placed beside and tried, and given to new sessions only once no live version keeps other directories. Either way the status reads `its change is held back`, with which versions keep what and the ways on: accept the change without `moveEveryone`, or wait until the last session of the other version ends. It says the same once on the pull request that brought the change.
