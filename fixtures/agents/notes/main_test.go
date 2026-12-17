@@ -611,17 +611,24 @@ func TestProcessSaysWhenItsDirectoryIsNotWritable(t *testing.T) {
 // other's status and answer as its own body.
 func TestCallAsksAnotherAgentThroughTheDoor(t *testing.T) {
 	type seen struct{ method, path, auth, session, body string }
-	got := make(chan seen, 1)
+	var mu sync.Mutex
+	var got []seen
 	door := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
-		got <- seen{r.Method, r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("Tenir-Session"), string(b)}
+		mu.Lock()
+		got = append(got, seen{r.Method, r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("Tenir-Session"), string(b)})
+		mu.Unlock()
+		if r.URL.Path == "/growth/notes/moved" {
+			http.Redirect(w, r, "/growth/notes/elsewhere", http.StatusFound)
+			return
+		}
 		w.WriteHeader(http.StatusForbidden)
 		io.WriteString(w, "growth/relay is not among the callers of notes\n")
 	}))
 	defer door.Close()
-	was := callClient
-	callClient = door.Client()
-	t.Cleanup(func() { callClient = was })
+	was, wasPath := callClient, callPath
+	callClient, callPath = door.Client(), "/call/"
+	t.Cleanup(func() { callClient, callPath = was, wasPath })
 	srv, _ := start(t, t.TempDir())
 
 	t.Setenv("NOTES_DOOR", door.URL+"/")
@@ -643,12 +650,29 @@ func TestCallAsksAnotherAgentThroughTheDoor(t *testing.T) {
 		t.Errorf("the other's answer: %+v", answer)
 	}
 	want := seen{"POST", "/growth/notes/notes", "Bearer placeholder", "s1", "from relay"}
-	if s := <-got; s != want {
-		t.Errorf("the door got %+v, want %+v", s, want)
+	if len(got) != 1 || got[0] != want {
+		t.Errorf("the door got %+v, want %+v", got, want)
+	}
+
+	// A redirect is passed on, not followed.
+	code, body = do(t, "GET", srv.URL+"/call/growth/notes/moved?session=s1", "")
+	if code != 200 || !strings.Contains(body, `"status":302`) {
+		t.Errorf("a redirect: %d %s", code, body)
+	}
+	if len(got) != 2 {
+		t.Errorf("the call path followed a redirect: the door got %+v", got)
 	}
 
 	door.Close()
 	if code, body := do(t, "GET", srv.URL+"/call/growth/notes/notes?session=s1", ""); code != 502 {
 		t.Errorf("a door that does not answer: %d %s", code, body)
+	}
+}
+
+// A build that names no call path has none.
+func TestCallPathOnlyWhenBuiltWithIt(t *testing.T) {
+	srv, _ := start(t, t.TempDir())
+	if code, _ := do(t, "GET", srv.URL+"/call/growth/notes/notes?session=s1", ""); code != 404 {
+		t.Errorf("a build without the call path answered %d", code)
 	}
 }

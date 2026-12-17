@@ -48,6 +48,10 @@ use super::{
 use crate::cluster::Cluster;
 use crate::substrate::Api;
 
+/// The prefix of the notes sample's path that calls another agent, which
+/// agent-first's image of it is built with.
+pub(super) const CALL_PATH: &str = "/call/";
+
 /// The session that notes-8080's session opens on notes.
 const CALLED: &str = "from-notes-8080";
 
@@ -268,7 +272,7 @@ where
     // 3. notes-8080 calls notes, in a session of its own.
     let notes_before = sessions_of(cluster, trace, AGENT, "before notes-8080 calls").await?;
     let callers_before = sessions_of(cluster, trace, ELSEWHERE, "before notes-8080 calls").await?;
-    let via = format!("/{TEAM}/{ELSEWHERE}/call/{TEAM}/{AGENT}/notes?session={CALLED}");
+    let via = format!("/{TEAM}/{ELSEWHERE}{CALL_PATH}{TEAM}/{AGENT}/notes?session={CALLED}");
     let started = Instant::now();
     let first = loop {
         let (answer, _) = calls.make_in(

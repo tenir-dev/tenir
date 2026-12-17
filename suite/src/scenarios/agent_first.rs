@@ -812,6 +812,7 @@ async fn place_notes<'c>(
         &[
             format!("EXIT_PATH={}", fault_worker::EXIT_PATH),
             format!("ANSWER_503_PATH={}", fault_worker::ANSWER_503_PATH),
+            format!("CALL_PATH={}", calling::CALL_PATH),
         ],
     )?;
     let client = image_from(

@@ -58,6 +58,14 @@ const answer503Body = "upstream connect error or disconnect/reset before headers
 // exit ends the process: os.Exit, or a test's stand-in.
 var exit = os.Exit
 
+// callPath is the prefix of a path that calls another agent through the
+// door: set only by a build that asks for it (`-X main.callPath=…`, the
+// Dockerfile's CALL_PATH, such as /call/), so that a test can show one
+// agent calling another. Empty, as every other build leaves it, there is no
+// such path: every caller of an agent that has it acts as that agent
+// towards the agents it may reach.
+var callPath string
+
 // door is where an agent calls other agents: the address of Tenir's door on
 // every platform. NOTES_DOOR replaces it, for a test.
 const door = "https://agents.tenir-door.svc"
@@ -68,7 +76,8 @@ const maxCalled = 1 << 20
 
 // callClient calls other agents through the door: a test's stand-in, or a
 // client that trusts what SSL_CERT_FILE names, which is the platform's trust
-// bundle in an agent's sandbox.
+// bundle in an agent's sandbox. The call path follows no redirect, whatever
+// client it is given.
 var callClient = &http.Client{Timeout: 60 * time.Second}
 
 var (
@@ -447,7 +456,9 @@ func (s *store) handler() http.Handler {
 			flush()
 		}
 	})
-	mux.HandleFunc("/call/", call)
+	if callPath != "" {
+		mux.HandleFunc(callPath, call)
+	}
 	if exitPath != "" {
 		mux.HandleFunc(exitPath, func(w http.ResponseWriter, r *http.Request) {
 			log.Printf("notes ends its process, as a request to %s asks", exitPath)
@@ -472,7 +483,7 @@ func (s *store) handler() http.Handler {
 	return root
 }
 
-// call is the call path: `/call/<team>/<agent>/<path>?session=<name>` asks
+// call is the call path: `<callPath><team>/<agent>/<path>?session=<name>` asks
 // the agent <team>/<agent> for <path>, with the same method (and body, for a
 // POST), through the door, in the session <name>. It sends `Authorization`
 // with a placeholder, which the platform's egress gateway replaces with a
@@ -498,7 +509,7 @@ func call(w http.ResponseWriter, r *http.Request) {
 		}
 		body = bytes.NewReader(sent)
 	}
-	to := strings.TrimSuffix(env("NOTES_DOOR", door), "/") + strings.TrimPrefix(r.URL.EscapedPath(), "/call")
+	to := strings.TrimSuffix(env("NOTES_DOOR", door), "/") + "/" + strings.TrimPrefix(r.URL.EscapedPath(), callPath)
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, to, body)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -506,7 +517,9 @@ func call(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Header.Set("Authorization", "Bearer placeholder")
 	req.Header.Set("Tenir-Session", session)
-	resp, err := callClient.Do(req)
+	client := *callClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
