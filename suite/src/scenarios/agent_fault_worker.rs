@@ -188,10 +188,40 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     if let Err(e) = &outcome {
         trace.say(format!("FAILED: {e:#}"));
     }
+    leave(cluster, &trace);
     trace.collect(cluster);
     let clean = trace.check_secrets();
     outcome?;
     clean
+}
+
+/// Leaves the platform as the scenarios after this one need it, whatever
+/// came of the steps: caller-a ends every session the scenario may have
+/// opened (204, or 404 for one it never opened or already ended), so that
+/// none of them holds a place or a worker's memory when a step failed
+/// before it ended its own.
+fn leave(cluster: &Cluster, trace: &Trace) {
+    let a = Caller {
+        cluster,
+        namespace: CALLERS,
+        pod: "caller-a",
+    };
+    let mut calls = Calls { trace, n: 1000 };
+    let base = format!("/{TEAM}/{AGENT}/_tenir/session");
+    for name in ["fault-1", "fault-2", "fault-3", "fault-4"] {
+        if let Ok((answer, _)) = patiently(
+            &mut calls,
+            name,
+            &format!("caller-a ends {name}, if it is there"),
+            &a,
+            "DELETE",
+            &base,
+            None,
+        ) && answer.status == 204
+        {
+            trace.say(format!("LEFT: caller-a ended {name}"));
+        }
+    }
 }
 
 /// A session of notes, as Agent Substrate lists it: its state and the
@@ -1354,7 +1384,7 @@ async fn crash(
     block.push(how);
     let mut states = Vec::new();
     let mut crashed = false;
-    let mut reverts = Vec::new();
+    let mut reverts: Vec<String>;
     while killed.elapsed() < Duration::from_secs(40) {
         let now = session(cluster, api, &actor).await?;
         crashed |= matches!(now, Some((ate::ActorState::Crashed, _)));
@@ -1374,9 +1404,12 @@ async fn crash(
         "Agent Substrate reads the session: {}",
         states.join("; ")
     ));
-    // The first request after the crash: the door lets it in from memory,
-    // and the router refuses it itself, with Agent Substrate's words. That
-    // 503 makes the driver read the session, and revert it for the crash.
+    // The first request after the crash takes one of two orders. The door
+    // lets it in from memory, and the router refuses it itself, with Agent
+    // Substrate's words: that 503 makes the driver read the session, and
+    // revert it for the crash. Or the driver's pass has read the crash
+    // first, and reverted the session before the request arrives: the
+    // request is then answered by the session as of its last save.
     let (first, _) = calls.make_in(
         "fault-4",
         "caller-a reads its notes in fault-4 after the crash",
@@ -1387,22 +1420,46 @@ async fn crash(
         true,
     )?;
     let asked = Instant::now();
+    let first_restored = header(&first.headers, "tenir-session-restored").map(str::to_owned);
     block.push(format!(
-        "the first request after the crash, GET /notes at +{:.1} s: {} in {:.3} s, a body of {} bytes: {:?}",
+        "the first request after the crash, GET /notes at +{:.1} s: {} in {:.3} s, Tenir-Session-Restored {first_restored:?}, a body of {} bytes: {:?}",
         killed.elapsed().as_secs_f64(),
         first.status,
         first.seconds,
         first.body.len(),
         first.body.trim()
     ));
-    let said = format!("read session {actor} again after the router's own 503 for it");
-    let looked = lines_said(cluster, &said, &[]).await?;
-    for line in &looked {
-        block.push(format!("  driver: {line}"));
+    let back_at_save = first.status == 200
+        && first.body.contains(CRASH_NOTE)
+        && !first.body.contains(CRASH_NOTE_LOST);
+    block.push(
+        if back_at_save {
+            "order taken: the driver's pass reverted the session before the first request, which read it back at its last save"
+        } else {
+            "order taken: the first request read the router's 503, and the driver reverted the session after it"
+        }
+        .to_owned(),
+    );
+    // The driver's read for the 503 is looked for only in the order where
+    // there is a 503 to read for.
+    let mut looked = Vec::new();
+    if !back_at_save {
+        let said = format!("read session {actor} again after the router's own 503 for it");
+        looked = lines_said(cluster, &said, &[]).await?;
+        for line in &looked {
+            block.push(format!("  driver: {line}"));
+        }
     }
-    while reverts.is_empty() && asked.elapsed() < CRASH_REVERTED_WITHIN {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+    // The driver's log is read afresh after the request, whichever order
+    // it took, and whatever the wait above took: the line of the revert
+    // comes after the revert call returns, which can be after the last read
+    // of the loop before the request.
+    loop {
         reverts = reverts_of(&driver_log(cluster)?, &actor);
+        if !reverts.is_empty() || asked.elapsed() >= CRASH_REVERTED_WITHIN {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let reverted_after = asked.elapsed();
     block.push(format!(
@@ -1444,6 +1501,11 @@ async fn crash(
     ));
     let event = reverted_event(cluster, &actor).await?;
     block.push(format!("the Reverted Event: {event:?}"));
+    // Once more at the end: one revert, and not a second after the first.
+    reverts = reverts_of(&driver_log(cluster)?, &actor);
+    block.push(format!(
+        "the driver's reverts of it at the end: {reverts:?}"
+    ));
     let (ended, _) = patiently(
         calls,
         "fault-4",
@@ -1469,16 +1531,17 @@ async fn crash(
         "Agent Substrate never read {actor} CRASHED, and the driver reverted no crash of it: {states:?}"
     );
     ensure!(
-        first.status == 503
-            && super::sessions::retry_after(&first.headers).is_none()
-            && first.body.contains("ACTOR_STATE_CRASHED"),
-        "the first request after the crash read {} {:?}, not the router's 503 with Agent Substrate's words for a crashed session",
+        back_at_save
+            || (first.status == 503
+                && super::sessions::retry_after(&first.headers).is_none()
+                && first.body.contains("ACTOR_STATE_CRASHED")),
+        "the first request after the crash read {} {:?}, neither the router's 503 with Agent Substrate's words for a crashed session nor the session back at its last save (the note saved before the kill, not the one written after it)",
         first.status,
         first.body.trim()
     );
     ensure!(
-        !reverts.is_empty() && reverted_after < CRASH_REVERTED_WITHIN,
-        "the driver did not revert {actor} within {} s of the first request after the crash, which read the router's 503: {reverts:?}",
+        !reverts.is_empty() && (back_at_save || reverted_after < CRASH_REVERTED_WITHIN),
+        "the driver did not revert {actor} within {} s of the first request after the crash: {reverts:?}",
         CRASH_REVERTED_WITHIN.as_secs()
     );
     ensure!(
