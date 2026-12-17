@@ -1,0 +1,8 @@
+# Growth gives release-helper suspendAfter of zero: the record refuses it, a time must be longer than zero.
+# The error's words are shared with other rules and the report names no field: what shows this rule is the set of changes, which differs without it (the file or platform is kept instead of dropped).
+base: agents
+author: alice
+passes: false
+errors: ["must be longer than zero"]
+expect:
+  - { change: "workload growth/release-helper removed", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

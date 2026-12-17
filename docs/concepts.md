@@ -334,7 +334,7 @@ Every workload is in one of five states, which `tenir status` shows with the rea
 | **draft** | Accepted with everything but scenarios. It runs on best effort and expires. |
 | **kept** | Accepted with scenarios, placed as accepted, its last proof passed, no decision about it is open, and its last run broke no promise. For an agent: its callers let in, and the latest proof of the version that serves passed, whatever a new version beside it comes to. |
 | **unmet** | Accepted with scenarios, and not kept: Tenir is still placing it, its scenarios have not run or have failed, a decision about it is open, or its last run broke a promise. For an agent: it is still tried before it serves, or the latest proof of the version that serves failed or has not run yet. |
-| **retired** | Its file is gone from the record. Tenir takes a task off the platform. It does not take a placed agent off: its status says that its removal waits for retiring to be built, and the agent stays placed as it was accepted. |
+| **retired** | Its file is gone from the record. Tenir takes a task off the platform. It does not take a placed agent that serves its callers off: its status says that its removal waits for retiring to be built, and the agent stays placed as it was accepted. An agent still tried before it serves comes off, since it never served. |
 
 Today a kept workload shows as unmet from the moment a new version merges until Tenir switches to it, although the version that was kept goes on running.
 

@@ -1,0 +1,8 @@
+# Tenir places growth/notes, an accepted agent, for the first time, with the mark trying: growth has an agent placed, so no new team.
+base: agents-placed
+author: tenir[bot]
+passes: true
+expect:
+  - { change: "workload growth/notes placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/notes.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/door/config.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

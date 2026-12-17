@@ -1,0 +1,9 @@
+# Tenir places a trial of growth's digest-bot on a cluster whose charter names no registry: refused, since a trial runs only an image Tenir staged in the charter's registry.
+base: agents-placed-without-a-registry
+author: tenir[bot]
+passes: false
+errors: ["whose charter names no registry"]
+expect:
+  - { change: "workload growth/digest-bot placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/digest-bot.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/door/config.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

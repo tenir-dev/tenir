@@ -1,0 +1,7 @@
+# Growth lists /data twice in what release-helper keeps: the record refuses it, each directory is listed once.
+base: agents
+author: alice
+passes: false
+errors: ["appears more than once"]
+expect:
+  - { change: "workload growth/release-helper removed", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

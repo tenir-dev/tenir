@@ -1,0 +1,9 @@
+# A trial's entry reaches another agent: refused, since a trial reaches neither repositories nor agents.
+base: agents-placed-with-drafts
+author: tenir[bot]
+passes: false
+errors: ["reaches repositories or other agents"]
+expect:
+  - { change: "workload growth/digest-bot placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/digest-bot.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/door/config.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

@@ -5149,6 +5149,11 @@ mod tests {
             not_tried::team_has_no_agent(&team),
             format!("{}: a change needs ops", not_tried::NOT_ALONE),
             not_tried::NO_DRAFT_ALLOCATION.to_owned(),
+            not_tried::NO_REGISTRY.to_owned(),
+            format!(
+                "{}: places a trial of {TEAM}/notes, whose file in the record is not an agent's",
+                not_tried::GATE_REFUSES
+            ),
         ];
         for (i, why) in reasons.iter().enumerate() {
             let card = card_of(Outcome::NotTried(why.clone()));

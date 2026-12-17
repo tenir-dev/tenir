@@ -162,6 +162,9 @@ fn unmet_end(
             Outcome::KeptAgain,
             format!("The keeper has it kept: {}.", because.trim_end_matches('.')),
         ),
+        // An agent that serves stays placed until retiring is built: the
+        // keeper says its removal waits, and the matter is not retired.
+        Some(("retired", because)) if because.contains("removal waits") => return None,
         Some(("retired", _)) => (Outcome::Retired, String::new()),
         None => (
             Outcome::Retired,
@@ -787,6 +790,29 @@ mod tests {
                 .starts_with("growth/release-notes is retired"),
             "{change}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_unmet_matter_of_an_agent_that_stays_placed_does_not_end_as_retired() {
+        let (server, slack) = slack().await;
+        let channels = one("C1");
+        let mut to = Channels {
+            slack: &slack,
+            channels: &channels,
+            act: false,
+            states: None,
+        };
+        let mut ledger = Ledger::default();
+        draw(&to, &[unmet()], &mut ledger, now()).await;
+        let waits = [state(
+            "growth/release-notes",
+            "retired",
+            "its file is gone from the record, and it is placed on lab: its removal waits for retiring to be built, so the agent stays placed as it was accepted",
+        )];
+        to.states = Some(&waits);
+        draw(&to, &[], &mut ledger, now()).await;
+        let calls = calls(&server).await;
+        assert!(!calls.iter().any(|(m, _)| m == "chat.update"), "{calls:?}");
     }
 
     #[tokio::test]

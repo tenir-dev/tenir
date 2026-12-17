@@ -37,6 +37,7 @@ insta.workspace = true
 tenir-secrets.workspace = true
 regex.workspace = true
 tenir-keeper.workspace = true
+tenir-packs.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tower = { workspace = true, features = ["util"] }
 wiremock.workspace = true
