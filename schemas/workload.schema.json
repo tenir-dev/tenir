@@ -417,7 +417,7 @@
       "type": "object",
       "properties": {
         "agents": {
-          "description": "Agents this workload may call, as `team/name`. Each of them lists\nthis workload among its callers. A task's runs and an agent's\nsessions call one at `https://agents.tenir-door.svc/<team>/<name>/`,\nthe door's address on every platform, with an `Authorization` header\nof any value: the egress gateway puts a token for the calling run or\nsession in its place.",
+          "description": "Agents this workload may call, as `team/name`. Each of them lists\nthis workload among its callers. A task's runs and an agent's\nsessions call one at `https://agents.tenir-door.svc/<team>/<name>/`,\nthe door's address on every platform, with an `Authorization` header\nof any value, in whose place the egress gateway puts a token for the\ncalling run or session, and a `Tenir-Session` header that names the\nsession (with `Tenir-Tenant` too, for an agent that serves each\ntenant). A workload that an agent no longer lists keeps the rule, and\nits calls are answered 403 in the session driver's words, which name\nit.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/WorkloadRef"

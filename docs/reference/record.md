@@ -456,7 +456,7 @@ One of: `Workload`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `agents` | list of `WorkloadRef` | no | Agents this workload may call, as `team/name`. Each of them lists this workload among its callers. A task's runs and an agent's sessions call one at `https://agents.tenir-door.svc/<team>/<name>/`, the door's address on every platform, with an `Authorization` header of any value: the egress gateway puts a token for the calling run or session in its place. |
+| `agents` | list of `WorkloadRef` | no | Agents this workload may call, as `team/name`. Each of them lists this workload among its callers. A task's runs and an agent's sessions call one at `https://agents.tenir-door.svc/<team>/<name>/`, the door's address on every platform, with an `Authorization` header of any value, in whose place the egress gateway puts a token for the calling run or session, and a `Tenir-Session` header that names the session (with `Tenir-Tenant` too, for an agent that serves each tenant). A workload that an agent no longer lists keeps the rule, and its calls are answered 403 in the session driver's words, which name it. |
 | `hosts` | list of `Host` | no |  |
 | `model` | `Name` | no | The model credential, by name, out of those the charter gives the team. |
 | `repositories` | list of `GitUrl` | no |  |
@@ -983,7 +983,7 @@ One of: `v1alpha1`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `agents` | list of `WorkloadRef` | no | Agents this workload may call, as `team/name`. Each of them lists this workload among its callers. A task's runs and an agent's sessions call one at `https://agents.tenir-door.svc/<team>/<name>/`, the door's address on every platform, with an `Authorization` header of any value: the egress gateway puts a token for the calling run or session in its place. |
+| `agents` | list of `WorkloadRef` | no | Agents this workload may call, as `team/name`. Each of them lists this workload among its callers. A task's runs and an agent's sessions call one at `https://agents.tenir-door.svc/<team>/<name>/`, the door's address on every platform, with an `Authorization` header of any value, in whose place the egress gateway puts a token for the calling run or session, and a `Tenir-Session` header that names the session (with `Tenir-Tenant` too, for an agent that serves each tenant). A workload that an agent no longer lists keeps the rule, and its calls are answered 403 in the session driver's words, which name it. |
 | `hosts` | list of `Host` | no |  |
 | `model` | `Name` | no | The model credential, by name, out of those the charter gives the team. |
 | `repositories` | list of `GitUrl` | no |  |
