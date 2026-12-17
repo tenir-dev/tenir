@@ -85,7 +85,7 @@ Do this after step 1 above: while Argo CD applies the record, it puts these obje
 kubectl delete namespace tenir-door
 ```
 
-That removes the door and the copy of the pull Secret that you made there. For each team that had an agent, in its runs namespace:
+That removes the door and the copy of the pull Secret that you made there. Each door pod drains as it stops: it tells its callers' connections to move on and waits for the requests it holds, at least 10 seconds and at most 315, and a request still in flight at 315 seconds is cut. With both pods going, no other pod takes a caller's next request, so callers are refused until a door is back. The sessions themselves are not deleted: they stay in Agent Substrate with their kept files, as the paragraph on Agent Substrate below says. For each team that had an agent, in its runs namespace:
 
 ```bash
 kubectl -n tenir-runs-<team> delete deployment,service,networkpolicy,poddisruptionbudget,role,rolebinding,serviceaccount session-driver

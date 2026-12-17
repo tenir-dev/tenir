@@ -74,6 +74,16 @@ A release can render only its own templates, so Tenir moves itself in two steps,
 
 From the `keeper` step on, the gate judges with the new release too: its workflow takes the newest release among the one it names and those the platform files of the base and the head name.
 
+### Where agents serve
+
+A release of Tenir moves the `tenir` component, and whatever runs Tenir's image on the platform moves with it. Where a team has an agent placed, that is more than the keeper: the key relay in each of the door's two pods, and each team's session driver of two pods. Argo CD rolls them as it rolls the keeper, and what a caller may read meanwhile is what it reads when one pod of each goes:
+
+- **A door pod that stops drains.** It tells its callers' connections to move to the other pod and waits for its requests in flight, at least 10 seconds and at most 315. A request in flight at 315 seconds is cut. The door's other pod answers meanwhile.
+- **A session driver's rollout starts a new pod before it stops an old one,** and a new pod is ready for 30 seconds before an old one stops. One of the two pods leads, by the Lease `tenir-session-driver`. When the leader stops it hands the lease back and the other pod takes it within a second or two; a leader that crashes leaves up to 15 seconds. A caller whose request meets no leader reads a 503 with `Retry-After: 2`, the door's own, with `tenir-door-refusal: no-driver`, or the driver's. After a change of leader, an agent that runs `atOnce` sessions refuses to resume a suspended one, 503 with `Retry-After: 5`, for up to its `answerWithin` and 5 seconds. [Your first agent](first-agent.md#6-what-a-caller-reads) lists what a caller reads.
+- **A release of Tenir waits for the drivers only where its change restarts the workers.** The keeper's hold for the session drivers, described under [Agent Substrate](#agent-substrate), is for the steps that restart the pool's workers: Agent Substrate's upgrade, a change of the pool's settings, and a repair that reverts one. The `image` and `keeper` steps do not restart the workers, and ask nothing of the drivers. A release does not start while an upgrade of Agent Substrate is held: held inside the upgrade, nothing else moves.
+
+No scenario of the suite moves a release of Tenir under a serving agent. `agent-remove-tenir` shows the door's and a driver's pods replaced while Tenir is gone, and `agent-upgrade` an upgrade of Agent Substrate.
+
 ### When the new release does not start
 
 If the new keeper never becomes ready, the old one is still running. Each step has 30 minutes from its merge for Argo CD to report it synced and healthy. Past that, the image step fails its checks, and the old keeper undoes its own move: a pull request, rendered by the old release, puts the old image back and opens one decision for ops. The keeper does not try to move itself again until ops have answered it, and then tries again whichever option they took; a pin of `tenir` stops it.
