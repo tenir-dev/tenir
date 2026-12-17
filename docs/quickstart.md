@@ -115,6 +115,7 @@ tenir runs growth/echo
 ## Next
 
 - [Your first workload](guides/first-workload.md): your team's own image, from a Dockerfile to a kept workload, then one that calls a model, and a new version.
+- [Your first agent](guides/first-agent.md): an image that serves HTTP, declared as an agent and called by pods in your cluster.
 - [Tenir on Google Kubernetes Engine](guides/gke.md): the setup that was tested on GKE, step by step, and an upgrade.
 - [Onboarding by hand](guides/onboarding-by-hand.md): each step that `tenir onboard` takes, done yourself, and [what it does not show](guides/onboarding-by-hand.md#what-this-page-does-not-show): a real cluster, a model, notifications, reach and credentials.
 - [Concepts](concepts.md) and [architecture](architecture.md): what you just set up, and how a change flows through it.

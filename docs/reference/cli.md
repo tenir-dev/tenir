@@ -209,6 +209,24 @@ team: growth
 image: ghcr.io/acme/notes-agent:1.0
 ```
 
+With `--agent`, the file says `type: agent` and lists the callers:
+
+```console
+$ tenir declare ghcr.io/acme/notes-agent:1.0 --team growth --agent --caller pod:agent-callers/caller-a --dry-run
+Declare growth/notes-agent on a branch declare/growth/notes-agent
+=== workloads/growth/notes-agent/workload.yaml
+# Declared with tenir declare. Tenir drafts the rest of this file in its card on this pull request.
+kind: Workload
+version: v1alpha1
+type: agent
+team: growth
+image: ghcr.io/acme/notes-agent:1.0
+serve:
+  callers: ["pod:agent-callers/caller-a"]
+```
+
+[Your first agent](../guides/first-agent.md) goes on from there.
+
 ## `tenir follows`
 
 The release the gate judges a change with: the newest of the one given and those the record's platform files name at each revision.
@@ -613,13 +631,15 @@ tenir render --cluster lab --out /tmp/lab-tree
 
 ## `tenir retire`
 
-Retire a workload, in your name; Tenir takes it off the platform.
+Retire a task, in your name; Tenir takes it off the platform.
 
 ```text
 tenir retire [OPTIONS] <WORKLOAD>
 ```
 
-It opens a pull request that deletes the workload's files. Once it merges, the keeper takes the workload off the platform: its AX objects and its CronJob go.
+It opens a pull request that deletes the workload's files. For a task, once it merges, the keeper takes the workload off the platform: its AX objects and its CronJob go.
+
+For an agent, it opens the same pull request, and nothing takes the placed agent off: its status says "its removal waits for retiring to be built, so the agent stays placed as it was accepted". Retiring an agent is not built yet.
 
 | Argument or flag | Meaning |
 | --- | --- |
@@ -689,7 +709,7 @@ Start a run of a workload, through the keeper.
 tenir run [OPTIONS] <WORKLOAD>
 ```
 
-It asks the keeper to start a run from the workload's CronJob, as a Job in the team's runs namespace. The keeper starts none while the charter is held or the workload's runs are paused, by a decision answered `pause` or by a change of the platform that pauses every run. It also starts none before it has read the record, and none while a run of the workload is going. Each refusal says why.
+It asks the keeper to start a run from the workload's CronJob, as a Job in the team's runs namespace. That is a task's. An agent has no CronJob: for one, the keeper answers 404, `growth/notes is not placed on this cluster`, and starts nothing. An agent serves callers, and a caller starts its sessions by calling it: see [your first agent](../guides/first-agent.md#5-call-it). The keeper starts none while the charter is held or the workload's runs are paused, by a decision answered `pause` or by a change of the platform that pauses every run. It also starts none before it has read the record, and none while a run of the workload is going. Each refusal says why.
 
 | Argument or flag | Meaning |
 | --- | --- |
@@ -708,7 +728,7 @@ List a workload's recent runs and their results, through the keeper, and the run
 tenir runs [OPTIONS] <WORKLOAD>
 ```
 
-The workload's own runs come first: those its schedule starts, and those `tenir run` asks for. Then come the runs of its latest proof, each marked as the proof's, with its scenario and whether it passed. They are the runs that kept it, and they are not its own. The keeper reads the proof from its changelog entry in the record.
+A task's own runs come first: those its schedule starts, and those `tenir run` asks for. An agent has no runs of its own: for one, `tenir runs` lists none. Then come the runs of its latest proof, each marked as the proof's, with its scenario and whether it passed. They are the runs that kept it, and they are not its own. The keeper reads the proof from its changelog entry in the record.
 
 A workload that Tenir has just kept may not have run on its own yet. Then the first line says so, and names its proof:
 
