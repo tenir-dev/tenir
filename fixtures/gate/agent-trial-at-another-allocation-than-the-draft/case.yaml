@@ -1,0 +1,8 @@
+# A trial's entry asks for 2 CPU where the charter's draft allocation is 1 CPU and 2Gi: refused, since a trial runs at the draft allocation whatever the declaration asks.
+base: agents-placed-with-drafts
+author: tenir[bot]
+passes: false
+expect:
+  - { change: "workload growth/digest-bot placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }
+  - { change: "generated platform/lab/apps/growth/digest-bot.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/door/config.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
