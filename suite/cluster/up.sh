@@ -68,6 +68,12 @@ if [[ "${TENIR_SUITE_NODES:-1}" -gt 1 ]] && kubectl get nodes -l node-role.kuber
   kubectl taint nodes -l node-role.kubernetes.io/control-plane node-role.kubernetes.io/control-plane- >/dev/null
 fi
 
+# The registry under its address on the cluster's network, which every
+# node's runtime reaches over plain HTTP: the suite's charters name it so,
+# since a worker's own image fetch cannot reach localhost:5001
+# (registry-address.sh says why).
+"${here}/registry-address.sh" "${cluster}" >/dev/null
+
 # Each kind node watches files for its kubelet and kube-proxy, and on one
 # Docker VM they share its inotify instances. Beside another cluster, kind's
 # known issues ask for 512, and at Rancher Desktop's 128 the second cluster's

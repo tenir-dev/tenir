@@ -327,6 +327,30 @@ fn keep_running_images(objects: &mut [Value], running: &Value) {
     }
 }
 
+/// `files` with each charter naming the suite's registry under its address
+/// on the cluster's network instead of this machine's `localhost:5001`, for
+/// its wraps and its mirror alike: a worker of Agent Substrate fetches an
+/// actor's image (a wrapped task, AX's task runner) from its own pod, where
+/// `localhost:5001` is the pod itself, and the nodes' mapping of that name
+/// does not apply. The address is one that this machine, the nodes' runtime
+/// and a worker's fetch all reach (`suite/cluster/registry-address.sh`).
+fn charters_at_the_cluster_registry(mut files: Files) -> anyhow::Result<Files> {
+    let here = format!("{}/", crate::images::registry());
+    let there = format!("{}/", crate::images::cluster_registry()?);
+    for (path, bytes) in &mut files {
+        if !path.starts_with("charter/") {
+            continue;
+        }
+        if let Some(bytes) = bytes
+            && let Ok(text) = std::str::from_utf8(bytes)
+            && text.contains(&here)
+        {
+            *bytes = text.replace(&here, &there).into_bytes();
+        }
+    }
+    Ok(files)
+}
+
 /// A fresh record from the build fixture, the pack images the plan needs in
 /// the kind registry, Tenir installed as `tenir install` has it, and, when
 /// `publish`, the record on the cluster's Git server.
@@ -341,6 +365,7 @@ pub fn prepare_from(
     publish: bool,
     argo: ArgoImages,
 ) -> anyhow::Result<(Record, Inputs)> {
+    let files = charters_at_the_cluster_registry(files)?;
     let sources = files
         .iter()
         .filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v)))

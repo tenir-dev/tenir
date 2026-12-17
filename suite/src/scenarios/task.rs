@@ -274,8 +274,12 @@ impl<'c> Setup<'c> {
         // The keeper runs on this machine and reads the registry at
         // localhost:5001, or the port the run names; its Jobs reach it as
         // kind-registry.
+        let in_cluster = crate::images::cluster_registry()?;
         settings.job_endpoints = vec![
             format!("{}=http://kind-registry:5000", crate::images::registry())
+                .parse()
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            format!("{in_cluster}=http://{in_cluster}")
                 .parse()
                 .map_err(|e| anyhow::anyhow!("{e}"))?,
         ];

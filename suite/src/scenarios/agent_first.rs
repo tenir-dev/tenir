@@ -4286,21 +4286,7 @@ fn judge_refusal(refusal: &str, agent: &str) -> anyhow::Result<()> {
 /// The kind registry's address on the cluster's Docker network: what a pod
 /// reaches, as `<IPv4 address>:5000`.
 fn in_cluster_registry() -> anyhow::Result<String> {
-    let network =
-        std::env::var("KIND_EXPERIMENTAL_DOCKER_NETWORK").unwrap_or_else(|_| "kind".into());
-    let container = if network == "kind" {
-        "kind-registry".to_owned()
-    } else {
-        format!("{network}-registry")
-    };
-    let format = format!("{{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}");
-    let address = command("docker", &["inspect", "-f", &format, &container])?;
-    let address = address.trim();
-    ensure!(
-        address.parse::<std::net::Ipv4Addr>().is_ok(),
-        "{container} has no IPv4 address on {network}: {address:?}"
-    );
-    Ok(format!("{address}:5000"))
+    crate::images::cluster_registry()
 }
 
 const APPLY: [&str; 5] = ["apply", "--server-side", "--force-conflicts", "-f", "-"];
