@@ -1215,6 +1215,14 @@ async fn dead_process(
         ended.status,
         ended.body.trim()
     ));
+    // The last read of the driver's log, after the session's end: an ended
+    // session cannot be reverted again, and a revert's line is written only
+    // after Agent Substrate's call returns. "Exactly one revert, for a
+    // crash" is judged on this read.
+    reverts = reverts_of(&driver_log(cluster)?, &actor);
+    block.push(format!(
+        "the driver's reverts of it after the end: {reverts:?}"
+    ));
     let text = block.join("\n  ") + "\n";
     trace.write("dead-process.txt", &text);
     for line in &block {
@@ -1429,9 +1437,12 @@ async fn crash(
         first.body.len(),
         first.body.trim()
     ));
+    // The door sets the header on every answer after a revert, so the order
+    // where the pass reverted first rests on it as well as on the body.
     let back_at_save = first.status == 200
         && first.body.contains(CRASH_NOTE)
-        && !first.body.contains(CRASH_NOTE_LOST);
+        && !first.body.contains(CRASH_NOTE_LOST)
+        && first_restored.is_some();
     block.push(
         if back_at_save {
             "order taken: the driver's pass reverted the session before the first request, which read it back at its last save"
@@ -1501,11 +1512,6 @@ async fn crash(
     ));
     let event = reverted_event(cluster, &actor).await?;
     block.push(format!("the Reverted Event: {event:?}"));
-    // Once more at the end: one revert, and not a second after the first.
-    reverts = reverts_of(&driver_log(cluster)?, &actor);
-    block.push(format!(
-        "the driver's reverts of it at the end: {reverts:?}"
-    ));
     let (ended, _) = patiently(
         calls,
         "fault-4",

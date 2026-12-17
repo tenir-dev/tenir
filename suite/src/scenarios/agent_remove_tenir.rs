@@ -545,6 +545,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // idle, not to order writes closer than its lines. So each session's
     // last request is given the time of the driver's wait for late lines
     // before the next session is made.
+    // The bound: the door's wait for a late line, at its default batch of one second.
     tokio::time::sleep(DEAD_LINES_LATE).await;
     let one = sessions(cluster, &api, trace, "after kept-suspended's write").await?;
     let kept_suspended = new_session(&none, &one, "the write in kept-suspended")?;
@@ -552,6 +553,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // kept-running's last request: it stays RUNNING while it is quieter
     // than suspendAfter.
     let mut running_last = Instant::now();
+    // The bound: the door's wait for a late line, at its default batch of one second.
     tokio::time::sleep(DEAD_LINES_LATE).await;
     let two = sessions(cluster, &api, trace, "after kept-running's write").await?;
     let kept_running = new_session(&one, &two, "the write in kept-running")?;
