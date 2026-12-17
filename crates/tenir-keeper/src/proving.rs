@@ -531,7 +531,19 @@ where
             // The version that serves, as the record names it: a version
             // beside it is not proven as this one.
             let version = entry.version_name().map_err(Error::Change)?;
-            let placement = placed.map(|n| format!("#{n}")).unwrap_or_default();
+            // The same placement on the same template is the same proof: a
+            // charter change that renders the version as another template,
+            // such as a credential's variable, makes a new proof, whose Job
+            // runs on that template, and nothing of the proof before (its
+            // end, its pauses, its Job) is taken for it.
+            let placement = format!(
+                "{}{}",
+                placed.map(|n| format!("#{n}")).unwrap_or_default(),
+                template
+                    .as_deref()
+                    .map(|t| format!(" on {t}"))
+                    .unwrap_or_default()
+            );
             match self
                 .prove_agent_version(record, platform, trials, entry, &version, &placement)
                 .await?

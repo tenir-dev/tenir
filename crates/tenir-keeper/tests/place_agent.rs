@@ -9534,3 +9534,104 @@ async fn on_a_main_that_does_not_read_no_trial_is_placed() {
     assert!(card_of(&keeper, &helper).is_none());
     assert_eq!(tries.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+/// A verdict counts for the template its runs met. A kept agent whose
+/// charter changes the model credential's variable is rendered as another
+/// template: a second proof's Job starts and runs on it, and its verdict
+/// names the new template; no entry is written for it without a Job, from
+/// the runs of the template before. Fails when the proof's end is
+/// remembered across templates.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_charter_change_of_the_serving_template_proves_the_agent_again_on_it() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let (keeper, tries) = helper_kept(&dir, &record, &door).await;
+    let before = helper_template_of(&helper_entry(&keeper), &main_now(&keeper));
+    let templates = |k: &DoorKeeper| -> Vec<String> {
+        helper_proofs(k)
+            .iter()
+            .filter_map(|(_, e)| tenir_keeper::agent_proof::proven_template(e).map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(templates(&keeper), [before.clone()]);
+    credential_env_changes(&keeper).await;
+    let after = helper_template_of(&helper_entry(&keeper), &main_now(&keeper));
+    assert_ne!(after, before);
+    tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 2).await;
+    ticks_for(&keeper, &door, 3).await;
+    assert_eq!(
+        helper_proofs(&keeper).len(),
+        1,
+        "no entry without its Job's end"
+    );
+    prove_as(&tries, "release-helper", Some(remembered("ppppp")));
+    tick_until(&keeper, &door, 20, |k| helper_proofs(k).len() == 2).await;
+    assert_eq!(
+        templates(&keeper).iter().filter(|t| **t == after).count(),
+        1
+    );
+    assert_eq!(proof_starts(&tries), 2);
+}
+
+/// Going back to an earlier version whose verdict names another template
+/// than the one it serves with is no verdict of it, a name an image gives
+/// being had by another form of the image once the first was dropped: it
+/// is proven once it serves. The keeper restarts before the going back, so
+/// that nothing of the proof it ran before is in memory. Fails when any
+/// verdict under the stem is taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn going_back_holds_to_a_verdict_of_the_same_template() {
+    let record = all_serving();
+    let door = Door::default();
+    let dir = TempDir::new().unwrap();
+    let (keeper, tries) = helper_kept(&dir, &record, &door).await;
+    let first = helper_entry(&keeper);
+    let v1 = first.version_name().unwrap().to_string();
+    let stem = tenir_keeper::agent_proof::stem(&first);
+    *door.actors.lock().unwrap() = Some(BTreeMap::new());
+    owner_edits(&keeper, helper_image("5ce1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| starts(&tries) == 1).await;
+    *door.actors.lock().unwrap() = Some(BTreeMap::from([(
+        "growth".to_owned(),
+        vec![helper_template(&keeper, &v1)],
+    )]));
+    *tries.seen.lock().unwrap() = Some(started_in(900));
+    tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 2).await;
+    prove_as(&tries, "release-helper", Some(remembered("ppppp")));
+    tick_until(&keeper, &door, 20, |k| helper_entry(k).next.is_none()).await;
+    prove_as(&tries, "release-helper", None);
+    // v1's verdict, as if it were of another form under the same name.
+    let main = main_now(&keeper);
+    let (path, text) = main
+        .files
+        .iter()
+        .find(|(p, _)| p.contains(&stem))
+        .map(|(p, t)| (p.clone(), String::from_utf8(t.clone()).unwrap()))
+        .expect("v1's verdict on main");
+    let template = helper_template_of(&first, &main);
+    assert!(text.contains(&template), "{text}");
+    owner_changes(
+        &keeper.host,
+        Files::from([(
+            path,
+            Some(text.replace(&template, "release-helper-0ther").into_bytes()),
+        )]),
+    )
+    .await;
+    drop(keeper);
+    let keeper = reopened(&dir, &door, &tries);
+    owner_edits(&keeper, |t| t.replace("sha256:5ce1a3c5", "sha256:4be1a3c5")).await;
+    tick_until(&keeper, &door, 20, |_| proof_starts(&tries) == 3).await;
+    assert_eq!(helper_entry(&keeper).version_name().unwrap().as_str(), v1);
+    assert_eq!(proven_versions(&tries), [v1]);
+    prove_as(&tries, "release-helper", Some(remembered("ppppp")));
+    tick_until(&keeper, &door, 20, |k| {
+        helper_proofs(k)
+            .iter()
+            .filter(|(id, _)| id.starts_with(&stem))
+            .count()
+            == 2
+    })
+    .await;
+}
