@@ -1,0 +1,6 @@
+kind: Scenario
+version: v1alpha1
+goal: Summarise the open pull requests of acme/app
+runs: 5
+steps:
+  - suspend: true

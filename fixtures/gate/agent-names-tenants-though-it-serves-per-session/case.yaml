@@ -1,0 +1,8 @@
+# Growth names a tenant source for release-helper, which serves per session: the record refuses it, only an agent that serves per tenant has one.
+# The error's words are shared with the rule about a tenant source that is no caller; the kind of file and the set of changes show this one: the file serves per session.
+base: agents
+author: alice
+passes: false
+errors: ["only an agent that serves per tenant has it"]
+expect:
+  - { change: "workload growth/release-helper removed", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

@@ -1,0 +1,7 @@
+# A step of a scenario of release-helper is a request with no check on its answer: the record refuses it.
+base: agents
+author: alice
+passes: false
+errors: ["a request needs a check on its answer"]
+expect:
+  - { change: "workload growth/release-helper changed: scenarios", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

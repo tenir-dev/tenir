@@ -1,0 +1,7 @@
+# A scenario of release-helper has a request and no check on its answer: the record refuses it.
+base: agents
+author: alice
+passes: false
+errors: ["the request needs a check on its answer"]
+expect:
+  - { change: "workload growth/release-helper changed: scenarios", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

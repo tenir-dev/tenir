@@ -1,0 +1,7 @@
+# Growth keeps /data and /data/notes in release-helper: the record refuses it, one lies inside the other.
+base: agents
+author: alice
+passes: false
+errors: ["lie one inside the other"]
+expect:
+  - { change: "workload growth/release-helper removed", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }
