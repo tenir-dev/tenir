@@ -81,7 +81,7 @@ tenir declare registry.example.com/acme/notes:1.0 --team growth --agent \
   --caller pod:agent-callers/caller-a --caller pod:agent-callers/caller-b
 ```
 
-It opens a pull request in your name, from the branch `declare/growth/notes`. The workload is named after the image's last name; `--name` gives it another, at most 40 characters for an agent, and not one that ends in `-tmpl`. `--caller` names who may call the agent: `pod:<namespace>/<account>` for a pod's service account, or `<team>/<name>` for a Tenir task or agent; [who can call an agent today](#5-call-it) says which of them is shown to work. Repeat it for each. Tenir does not guess callers. `--dry-run` prints the file and opens nothing:
+It opens a pull request in your name, from the branch `declare/growth/notes`. The workload is named after the image's last name; `--name` gives it another, at most 40 characters for an agent, and not one that ends in `-tmpl`. `--caller` names who may call the agent: `pod:<namespace>/<account>` for a pod's service account, or `<team>/<name>` for a Tenir task or agent; [who can call an agent](#5-call-it) says how each of them calls. Repeat it for each. Tenir does not guess callers. `--dry-run` prints the file and opens nothing:
 
 ```console
 $ tenir declare registry.example.com/acme/notes:1.0 --team growth --agent --caller pod:agent-callers/caller-a --dry-run
@@ -310,10 +310,10 @@ Who can call an agent:
 
 ### Let a task or an agent call an agent
 
-Two lines in two files, each merged in its own pull request:
+Two lines in two files, in this order, and one pull request may hold both:
 
-1. In the caller's file, name the agent under `reach.agents`: `reach: { agents: [growth/notes] }`.
-2. In the agent's file, list the caller under `serve.callers` as `<team>/<name>`, such as `growth/caller`. A team that lists a caller of another team needs the charter's `callers` to name that team.
+1. In the agent's file, list the caller under `serve.callers` as `<team>/<name>`, such as `growth/caller`. The agent must be accepted already: the gate refuses a `reach.agents` entry that names an agent that is only declared. A caller of another team that the charter's `callers` does not name for the agent's team is a change of the class `reach`, and goes to ops, from the agent's side and from the caller's.
+2. In the caller's file, name the agent under `reach.agents`: `reach: { agents: [growth/notes] }`. The gate refuses the change while the agent does not list the caller. A task that names `reach.agents` has a name of at most 33 characters, since the actor of each of its runs carries the name and an agent tells the task by the text before the last `--`.
 
 The caller needs no token of its own. It sends its request to `https://agents.tenir-door.svc/<team>/<agent>/<path>` with an `Authorization` header of any value, and the egress gateway puts a token for the calling run or session in its place. An agent that serves `per: session` also needs `Tenir-Session`; one that serves `per: tenant` takes no `Tenir-Session`, and the caller is its own tenant unless it sends `Tenir-Tenant` and the agent lists it in `serve.tenantsFrom`.
 
