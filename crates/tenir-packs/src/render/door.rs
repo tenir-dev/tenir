@@ -271,7 +271,7 @@ pub const DEFAULT_ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
 /// The pack's parameter for the API server's issuer, which the keeper fills
 /// from the API server's discovery document.
 pub const ISSUER_PARAMETER: &str = "serviceAccountIssuer";
-/// The templates that render from the issuer, through [`config_of`]: the
+/// The templates that render from the issuer, through the renderer: the
 /// Deployment, whose key relay is given it ([`key_relay_args`]), and the
 /// ConfigMap, whose listeners trust its tokens.
 pub const ISSUER_RENDERS: [&str; 2] = ["door.yaml", "config.yaml"];
