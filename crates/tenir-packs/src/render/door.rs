@@ -271,6 +271,12 @@ pub const DEFAULT_ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
 /// The pack's parameter for the API server's issuer, which the keeper fills
 /// from the API server's discovery document.
 pub const ISSUER_PARAMETER: &str = "serviceAccountIssuer";
+/// The issuer of Agent Substrate's actor tokens, when Agent Substrate runs
+/// in `substrate`: the door tells a pod from an actor by the issuer of its
+/// token, so the API server's issuer must be another.
+pub fn actor_issuer(substrate: &str) -> String {
+    format!("https://idp.{substrate}.svc")
+}
 /// The templates that render from the issuer, through the renderer: the
 /// Deployment, whose key relay is given it ([`key_relay_args`]), and the
 /// ConfigMap, whose listeners trust its tokens.
@@ -1461,7 +1467,7 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
                     // Agent Substrate's actor tokens, for Tenir's tasks and
                     // agents. Its issuer publishes its own keys.
                     "actor": {
-                        "issuer": format!("https://idp.{substrate}.svc"),
+                        "issuer": actor_issuer(substrate),
                         "audiences": [AUDIENCE],
                         "from_headers": bearer(),
                         "forward": false,

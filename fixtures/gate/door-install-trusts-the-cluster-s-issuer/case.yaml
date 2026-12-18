@@ -1,9 +1,10 @@
 # Tenir opens the door's install on a cluster whose API server names its own
 # issuer of service account tokens: the door carries it as
 # serviceAccountIssuer, and the key relay's arguments and Envoy's listeners
-# render from it. The charter asks ops for a platform-install, and the
-# parameter is a change of who may reach the door, reach, which it asks ops
-# for too: the change waits for them.
+# render from it. The install is judged as the install, parameters and all,
+# under the charter's class for a platform-install, which this charter asks
+# ops for: the change waits for them. A charter that lets Tenir install
+# alone lets it set the issuer alone; a later change of it is reach.
 base: agents-before-the-door
 author: tenir[bot]
 approvals: []

@@ -2273,3 +2273,67 @@ fn a_platform_of_tasks_alone_plans_the_same_whatever_the_issuer() {
         assert!(after.is_empty() && after.blocked.is_empty(), "{after:#?}");
     }
 }
+
+#[test]
+fn a_door_is_not_given_agent_substrate_s_own_issuer_of_actor_tokens() {
+    let packs = Index::builtin().unwrap();
+    let actor = with_issuer(tenir_keeper::plan::Issuer::Read(
+        "https://idp.ate-system.svc".into(),
+    ));
+    let held = plan(&agents_only(), &lab(), &packs, &actor);
+    assert!(door(&held).is_none(), "{:#?}", held.components);
+    let why = &held.held["door"];
+    assert!(
+        why.contains("https://idp.ate-system.svc")
+            && why.contains("Agent Substrate's own issuer of actor tokens"),
+        "{why}"
+    );
+    assert_eq!(held.blocked, [format!("The door is not installed: {why}")]);
+    // A door in place keeps the issuer it has, and the status says why.
+    let record = installed_with_door(BTreeMap::from([(
+        "serviceAccountIssuer".to_owned(),
+        text(OWN_ISSUER),
+    )]));
+    let kept = plan(&record, &lab(), &packs, &actor);
+    assert!(kept.is_empty(), "{:#?}", kept.settings);
+    assert!(kept.held.is_empty());
+    assert_eq!(kept.blocked.len(), 1, "{:#?}", kept.blocked);
+    assert!(
+        kept.blocked[0].starts_with("The door keeps the issuer it trusts: the cluster's API server names https://idp.ate-system.svc"),
+        "{:#?}",
+        kept.blocked
+    );
+}
+
+#[test]
+fn an_upgrade_of_the_door_that_changes_its_issuer_says_so() {
+    use tenir_keeper::plan::issuer_words;
+    let packs = Index::builtin().unwrap();
+    let own = plan(
+        &agents_only(),
+        &lab(),
+        &packs,
+        &with_issuer(tenir_keeper::plan::Issuer::Read(OWN_ISSUER.into())),
+    );
+    let mut planned = door(&own).unwrap().clone();
+    // The install names the issuer it trusts; Kubernetes' own is not said.
+    let words = issuer_words(&planned, None).unwrap();
+    assert!(
+        words.contains(&format!("the issuer {OWN_ISSUER}")),
+        "{words}"
+    );
+    let default = plan(&agents_only(), &lab(), &packs, &inputs(true));
+    assert_eq!(issuer_words(door(&default).unwrap(), None), None);
+    // An upgrade from a door with Kubernetes' own issuer.
+    planned.phase = Phase::Upgrade;
+    let before = door(&default).unwrap().component.clone();
+    let words = issuer_words(&planned, Some(&before)).unwrap();
+    assert!(
+        words.contains(&format!(
+            "the issuer {OWN_ISSUER}, which the cluster's API server names now, instead of https://kubernetes.default.svc.cluster.local, Kubernetes' own"
+        )),
+        "{words}"
+    );
+    // An upgrade that keeps the issuer says nothing of it.
+    assert_eq!(issuer_words(&planned, Some(&planned.component)), None);
+}

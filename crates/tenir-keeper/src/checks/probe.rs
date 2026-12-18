@@ -432,8 +432,7 @@ async fn get(address: &str, host: &str, port: u16, path: &str) -> Result<(u16, S
                 break;
             }
             answer.extend_from_slice(&buffer[..read]);
-            // The status line is all a 200 needs.
-            if answer.starts_with(b"HTTP/1.1 200 ") || answer.starts_with(b"HTTP/1.0 200 ") {
+            if answer_complete(&answer) {
                 break;
             }
         }
@@ -442,6 +441,27 @@ async fn get(address: &str, host: &str, port: u16, path: &str) -> Result<(u16, S
     tokio::time::timeout(Duration::from_secs(5), ask)
         .await
         .unwrap_or_else(|_| Err("no answer within 5 seconds".into()))
+}
+
+/// Whether `answer`, the start of an HTTP/1 answer, holds all a check needs:
+/// the status line of a 200, or the head and as many bytes of body as its
+/// `Content-Length` says. A server that keeps the connection open after
+/// either is not waited for.
+pub fn answer_complete(answer: &[u8]) -> bool {
+    if answer.starts_with(b"HTTP/1.1 200 ") || answer.starts_with(b"HTTP/1.0 200 ") {
+        return true;
+    }
+    let Some(end) = answer.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&answer[..end]);
+    let length = head.lines().skip(1).find_map(|h| {
+        let (name, value) = h.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())?
+    });
+    length.is_some_and(|length| answer.len() - (end + 4) >= length)
 }
 
 /// The status and the body of an HTTP/1 answer, as far as `answer` holds
@@ -2618,5 +2638,56 @@ VQQDDAtpc3N1ZXIudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABEM98xrs
                 message: "0/1 nodes are available: 1 Insufficient cpu. preemption: 0/1 nodes are available: 1 No preemption victims found for incoming pod.".into(),
             }]
         );
+    }
+
+    /// A server that answers and keeps the connection open, as one that
+    /// ignores `Connection: close` does: it answers `answer` to the first
+    /// request and holds the connection for a minute.
+    async fn holding(answer: &'static str) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = [0u8; 1024];
+            let _ = stream.read(&mut head).await;
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_read_to_its_length_and_not_to_the_connection_s_end() {
+        let port = holding(
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-type: text/plain\r\ncontent-length: 25\r\n\r\nserving no key set: none\n",
+        )
+        .await;
+        let started = Instant::now();
+        let found = get("127.0.0.1", "door-status.tenir-door.svc", port, "/keys/pod").await;
+        assert_eq!(found, Ok((503, "serving no key set: none\n".to_owned())));
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+        let port = holding("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}").await;
+        let found = get("127.0.0.1", "door-status.tenir-door.svc", port, "/keys/pod").await;
+        assert_eq!(found.map(|(code, _)| code), Ok(200));
+    }
+
+    #[test]
+    fn an_answer_is_complete_at_a_200_or_at_its_length() {
+        assert!(answer_complete(b"HTTP/1.1 200 OK\r\n"));
+        assert!(!answer_complete(b"HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(!answer_complete(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nno"
+        ));
+        assert!(answer_complete(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nnone"
+        ));
+        // Without a length, only the server's end of the connection ends it.
+        assert!(!answer_complete(
+            b"HTTP/1.1 503 Service Unavailable\r\n\r\nnone"
+        ));
     }
 }

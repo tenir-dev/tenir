@@ -81,6 +81,12 @@ fn last(status: &Value) -> String {
     match status["status"].as_str().unwrap_or("") {
         "idle" => format!("idle at {}", short(&field("revision"))),
         "waiting" => format!("waiting on #{}, {}", change(), field("title")),
+        "awaitingIssuer" => format!(
+            "waiting on #{}, {}: {}",
+            change(),
+            field("title"),
+            field("why")
+        ),
         "opened" => format!("opened #{}, {}", change(), field("title")),
         "rebuilt" => format!(
             "built #{} again on the default branch's head, {}",

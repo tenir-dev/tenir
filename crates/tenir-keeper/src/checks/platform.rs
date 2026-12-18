@@ -298,7 +298,9 @@ pub const SAID_CHARS: usize = 300;
 /// evidence, and so in a pull request and a decision: its first line that
 /// says anything, of letters, digits, spaces and `.,:;/'()=+%-` alone, each
 /// other character a `?`, at most [`SAID_CHARS`] of them. It is another
-/// pod's output: nothing in it may format, link or mention.
+/// pod's output: nothing in it may format, link or mention. It holds no
+/// backtick, so the evidence puts it in a code span that it cannot close,
+/// and a URL in it is no link.
 pub fn said(body: &str) -> Option<String> {
     let line = body.lines().map(str::trim).find(|l| !l.is_empty())?;
     let mut words: String = line
@@ -1264,7 +1266,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                             name,
                             Failed,
                             match said(&body) {
-                                Some(words) => format!("{url} answered {code}, saying: {words}"),
+                                Some(words) => format!("{url} answered {code}, saying: `{words}`"),
                                 None => format!("{url} answered {code}"),
                             },
                         ),

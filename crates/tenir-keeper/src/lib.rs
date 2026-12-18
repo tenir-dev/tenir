@@ -174,6 +174,16 @@ impl Checker for NoChecks {
 /// `progressDeadlineSeconds`): an hour holds both, with room for Argo CD.
 pub const ROUTER_WITHIN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+/// How long, at most, a pull request of the door's install that main moved
+/// past waits for the keeper's first read of the cluster's issuer: an hour,
+/// as the door waits for the router. It covers a keeper that restarts while
+/// the API server is briefly out, or a control plane that is restarting;
+/// past it the cause is not one that waiting mends, such as a cluster that
+/// took away the binding that lets every account read the discovery
+/// document, and the pull request is caught up as any other, so that the
+/// rest of the platform moves.
+pub const ISSUER_WAIT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 /// How long a step that restarts the pool's workers waits, by default, for
 /// every team's session driver to have a replica that leads before the
 /// status calls the wait overdue. A rollout of a driver leaves a gap of
@@ -373,6 +383,10 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// What the reads of the issuer found: the last issuer read, kept while
     /// a later read fails.
     issuer_kept: Mutex<issuer::Kept>,
+    /// How long, at most, a pull request of the door's install that main
+    /// moved past waits for a first read of the issuer, rather than being
+    /// caught up as one the record no longer leads to ([`ISSUER_WAIT`]).
+    pub issuer_within: std::time::Duration,
     /// For each of Tenir's pull requests, the head and the approvals at
     /// which the keeper last asked the gate to judge it again.
     asked: Mutex<BTreeMap<u64, (Revision, Vec<String>)>>,
@@ -517,6 +531,7 @@ impl<H, S> Keeper<H, S> {
             images: None,
             issuers: None,
             issuer_kept: Mutex::new(issuer::Kept::default()),
+            issuer_within: ISSUER_WAIT,
             asked: Mutex::new(BTreeMap::new()),
             build_checks: Mutex::new(BTreeMap::new()),
             open_read: Mutex::new(None),
@@ -653,6 +668,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             images: self.images,
             issuers: self.issuers,
             issuer_kept: self.issuer_kept,
+            issuer_within: self.issuer_within,
             asked: self.asked,
             build_checks: self.build_checks,
             open_read: Mutex::new(None),
@@ -730,8 +746,9 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
     }
 
     /// Reads the issuer of the cluster's service account tokens again, for
-    /// this tick's plan. A read that fails after one that worked is said
-    /// once, and the plan keeps the issuer read before.
+    /// this tick's plan. What it finds is logged when it changes; a read
+    /// that fails after one that worked leaves the plan with the issuer
+    /// read before.
     async fn read_issuer(&self) {
         let Some(issuers) = &self.issuers else {
             return;
@@ -742,7 +759,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = kept.clone();
-        kept.take(read);
+        kept.take(read, std::time::Instant::now());
         if kept.issuer() != before.issuer() || kept.failing() != before.failing() {
             match (kept.issuer(), kept.failing()) {
                 (Some(plan::Issuer::Read(issuer)), None) => eprintln!(
@@ -759,20 +776,36 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
         }
     }
 
-    /// Whether `change` is a change of the door while the keeper could not
-    /// read the issuer: it is not closed as one the record no longer leads
-    /// to, since the plan holds the door only until the issuer is read.
-    fn door_waits_for_the_issuer(&self, change: &ChangeStatus) -> bool {
-        matches!(self.inputs_now().issuer, plan::Issuer::Unread(_))
-            && change
-                .change
-                .branch
-                .strip_prefix(&self.branch_prefix)
-                .is_some_and(|entry| {
-                    ["install-door-", "upgrade-door-", "settings-door-"]
-                        .iter()
-                        .any(|stem| entry.starts_with(stem))
-                })
+    /// Why `change`, the door's install that main moved past, waits rather
+    /// than being caught up, if it does: the plan holds the door while the
+    /// keeper has not read the issuer once since it started, and would
+    /// otherwise close the pull request as one it no longer leads to, only
+    /// to open it again once the read works. It waits [`Keeper::issuer_within`]
+    /// at most: past it, the pull request is caught up as any other, so
+    /// that the rest of the platform moves. An upgrade or a settings change
+    /// of a door in place is caught up as before, since the plan keeps the
+    /// door's value while the issuer cannot be read.
+    fn door_waits_for_the_issuer(&self, change: &ChangeStatus) -> Option<String> {
+        let plan::Issuer::Unread(why) = self.inputs_now().issuer else {
+            return None;
+        };
+        let install = change
+            .change
+            .branch
+            .strip_prefix(&self.branch_prefix)
+            .is_some_and(|entry| entry.starts_with("install-door-"));
+        let within = self
+            .issuer_kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unread_for(std::time::Instant::now())
+            .is_none_or(|unread| unread < self.issuer_within);
+        (install && within).then(|| {
+            format!(
+                "it waits until the keeper can read which issuer the cluster's API server names for service account tokens, for {}m at most: {why}",
+                self.issuer_within.as_secs() / 60
+            )
+        })
     }
 
     pub fn with_runs(mut self, runs: Arc<dyn runs::Runs>) -> Self {
@@ -3013,7 +3046,6 @@ where
         }
         self.forget_open();
         self.closed.forget();
-        self.read_issuer().await;
         let head = self.host.head().await?;
         // A commit on main that did not pass the gate never reaches the
         // cluster: the keeper judges it first, and Tenir moves nothing on
@@ -3029,6 +3061,11 @@ where
                 revision: head.0,
                 errors: errors.iter().map(ToString::to_string).collect(),
             });
+        }
+        // The door trusts the issuer the API server names: it is read before
+        // anything is planned, and only where the plan may want a door.
+        if plan::may_want_door(&record, &self.cluster) {
+            self.read_issuer().await;
         }
         self.observe(&record).await;
         let Some(charter) = record.charters.get(&self.cluster) else {
@@ -3156,10 +3193,16 @@ where
                     change: change.change.number,
                     revision: revision.0,
                 });
-            } else if !self.host.behind(&change.head).await?
-                || self.door_waits_for_the_issuer(change)
-            {
+            } else if !self.host.behind(&change.head).await? {
                 return Ok(self.waiting(change.clone()).await);
+            } else if let Some(why) = self.door_waits_for_the_issuer(change) {
+                // Its approvals are judged again as any waiting change's.
+                self.waiting(change.clone()).await;
+                return Ok(Status::AwaitingIssuer {
+                    change: change.change.number,
+                    title: change.title.clone(),
+                    why,
+                });
             } else {
                 self.catch_up(Some(change.clone()));
             }
@@ -5281,6 +5324,12 @@ where
             ),
             None => plan_body(planned),
         };
+        // The issuer the door trusts, when it is not Kubernetes' own or an
+        // upgrade changes it.
+        if let Some(words) = plan::issuer_words(planned, existing.as_ref()) {
+            body.push_str("\n\n");
+            body.push_str(&words);
+        }
         // Values that ops declined in a settings change before, which this
         // change brings: it says so.
         if let Some(words) = plan::plan(record, &self.cluster, &self.packs, &self.inputs_now())

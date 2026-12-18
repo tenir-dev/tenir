@@ -2250,7 +2250,7 @@ async fn a_key_check_that_fails_says_what_the_relay_said() {
     assert_eq!(found.result, CheckResult::Failed, "{}", found.evidence);
     assert_eq!(
         found.evidence,
-        "http://door-status.tenir-door.svc:8090/keys/pod answered 503, saying: serving no key set: the API server's discovery document names the issuer https://issuer.example/v1/clusters/c, not https://kubernetes.default.svc.cluster.local; the keys it serves are another issuer's"
+        "http://door-status.tenir-door.svc:8090/keys/pod answered 503, saying: `serving no key set: the API server's discovery document names the issuer https://issuer.example/v1/clusters/c, not https://kubernetes.default.svc.cluster.local; the keys it serves are another issuer's`"
     );
     // What another pod says cannot format, link or mention, nor run on.
     let (record, mut fake) = with_a_door(&packs);
@@ -2269,7 +2269,7 @@ async fn a_key_check_that_fails_says_what_the_relay_said() {
     assert_eq!(found.result, CheckResult::Failed, "{}", found.evidence);
     assert_eq!(
         found.evidence,
-        "http://door-status.tenir-door.svc:8090/keys/actor answered 502, saying: ?b??click?(https://x.example)?/b? ??ops? ?1 ??now??"
+        "http://door-status.tenir-door.svc:8090/keys/actor answered 502, saying: `?b??click?(https://x.example)?/b? ??ops? ?1 ??now??`"
     );
     let words = tenir_keeper::checks::platform::said(&"y".repeat(400)).unwrap();
     assert_eq!(words.len(), tenir_keeper::checks::platform::SAID_CHARS + 3);

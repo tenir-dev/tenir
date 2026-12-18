@@ -87,12 +87,18 @@ impl Probe for SuiteProbe<'_> {
             // request failed, as the keeper's own probe reads them.
             let mut answer = Vec::new();
             let mut buffer = [0u8; 1024];
+            // It stops at a 200's status line, and at the end of a body of
+            // the length the head gives: a forward that keeps its side open
+            // is not waited for.
             while answer.len() < 4096 {
                 let read = stream.read(&mut buffer).await.map_err(|e| e.to_string())?;
                 if read == 0 {
                     break;
                 }
                 answer.extend_from_slice(&buffer[..read]);
+                if tenir_keeper::checks::probe::answer_complete(&answer) {
+                    break;
+                }
             }
             tenir_keeper::checks::probe::http_answer(&answer)
         };
