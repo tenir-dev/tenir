@@ -416,6 +416,7 @@ const ANSWER_AT_MOST: usize = 4096;
 /// request's host, and its body as far as the first [`ANSWER_AT_MOST`]
 /// bytes of the answer hold it, or why no answer came within 5 seconds.
 async fn get(address: &str, host: &str, port: u16, path: &str) -> Result<(u16, String), String> {
+    let mut answer = Vec::with_capacity(512);
     let ask = async {
         let mut stream = tokio::net::TcpStream::connect((address, port))
             .await
@@ -423,7 +424,6 @@ async fn get(address: &str, host: &str, port: u16, path: &str) -> Result<(u16, S
         let request =
             format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
         stream.write_all(request.as_bytes()).await.map_err(text)?;
-        let mut answer = Vec::with_capacity(512);
         let mut buffer = [0u8; 1024];
         while answer.len() < ANSWER_AT_MOST {
             let room = (ANSWER_AT_MOST - answer.len()).min(buffer.len());
@@ -436,11 +436,17 @@ async fn get(address: &str, host: &str, port: u16, path: &str) -> Result<(u16, S
                 break;
             }
         }
-        http_answer(&answer)
+        Ok::<(), String>(())
     };
-    tokio::time::timeout(Duration::from_secs(5), ask)
-        .await
-        .unwrap_or_else(|_| Err("no answer within 5 seconds".into()))
+    let outcome = tokio::time::timeout(Duration::from_secs(5), ask).await;
+    match outcome {
+        Ok(Ok(())) => http_answer(&answer),
+        Ok(Err(why)) => Err(why),
+        // A server that keeps the connection open after an answer with no
+        // length: what it said in the time is its answer, when it began one.
+        Err(_) if !answer.is_empty() => http_answer(&answer),
+        Err(_) => Err("no answer within 5 seconds".into()),
+    }
 }
 
 /// Whether `answer`, the start of an HTTP/1 answer, holds all a check needs:
@@ -475,8 +481,11 @@ pub fn http_answer(answer: &[u8]) -> Result<(u16, String), String> {
         .nth(1)
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| {
-            let start: String = line.chars().take(64).collect();
-            format!("not an HTTP answer: {start:?}")
+            // Another pod's words: cut as a failed answer's body is.
+            match super::platform::said(line) {
+                Some(words) => format!("not an HTTP answer, it began: `{words}`"),
+                None => "not an HTTP answer".to_owned(),
+            }
         })?;
     let chunked = head.lines().any(|h| {
         h.split_once(':').is_some_and(|(name, value)| {
@@ -2673,6 +2682,27 @@ VQQDDAtpc3N1ZXIudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABEM98xrs
         let port = holding("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}").await;
         let found = get("127.0.0.1", "door-status.tenir-door.svc", port, "/keys/pod").await;
         assert_eq!(found.map(|(code, _)| code), Ok(200));
+    }
+
+    #[tokio::test]
+    async fn an_answer_with_no_length_on_a_connection_kept_open_is_what_came_in_time() {
+        let port =
+            holding("HTTP/1.1 503 Service Unavailable\r\ncontent-type: text/plain\r\n\r\nnone\n")
+                .await;
+        let found = get("127.0.0.1", "door-status.tenir-door.svc", port, "/keys/pod").await;
+        assert_eq!(found, Ok((503, "none\n".to_owned())));
+    }
+
+    #[test]
+    fn what_is_not_an_http_answer_is_cut_as_a_body_is() {
+        assert_eq!(
+            http_answer(b"<b>[x](https://y.example)</b> @ops `run`\r\nmore"),
+            Err(
+                "not an HTTP answer, it began: `?b??x?(https://y.example)?/b? ?ops ?run?`"
+                    .to_owned()
+            )
+        );
+        assert_eq!(http_answer(b""), Err("not an HTTP answer".to_owned()));
     }
 
     #[test]

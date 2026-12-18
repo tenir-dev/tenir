@@ -73,6 +73,7 @@ impl Probe for SuiteProbe<'_> {
             Ok(forward) => forward,
             Err(e) => return Ok(Err(format!("{e:#}"))),
         };
+        let mut answer = Vec::new();
         let ask = async {
             let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", forward.port))
                 .await
@@ -85,7 +86,6 @@ impl Probe for SuiteProbe<'_> {
                 .map_err(|e| e.to_string())?;
             // The head and the start of the body, which says why a
             // request failed, as the keeper's own probe reads them.
-            let mut answer = Vec::new();
             let mut buffer = [0u8; 1024];
             // It stops at a 200's status line, and at the end of a body of
             // the length the head gives: a forward that keeps its side open
@@ -100,11 +100,16 @@ impl Probe for SuiteProbe<'_> {
                     break;
                 }
             }
-            tenir_keeper::checks::probe::http_answer(&answer)
+            Ok::<(), String>(())
         };
-        Ok(tokio::time::timeout(Duration::from_secs(10), ask)
-            .await
-            .unwrap_or_else(|_| Err("no answer within 10 seconds".into())))
+        let outcome = tokio::time::timeout(Duration::from_secs(10), ask).await;
+        Ok(match outcome {
+            Ok(Ok(())) => tenir_keeper::checks::probe::http_answer(&answer),
+            Ok(Err(why)) => Err(why),
+            // What came in the time, from a forward that keeps its side open.
+            Err(_) if !answer.is_empty() => tenir_keeper::checks::probe::http_answer(&answer),
+            Err(_) => Err("no answer within 10 seconds".into()),
+        })
     }
     async fn job(&self, namespace: &str, name: &str) -> Result<Option<JobState>, String> {
         self.kube.job(namespace, name).await

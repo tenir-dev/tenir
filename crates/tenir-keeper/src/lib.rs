@@ -781,8 +781,10 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
     /// keeper has not read the issuer once since it started, and would
     /// otherwise close the pull request as one it no longer leads to, only
     /// to open it again once the read works. It waits [`Keeper::issuer_within`]
-    /// at most: past it, the pull request is caught up as any other, so
-    /// that the rest of the platform moves. An upgrade or a settings change
+    /// at most from the first read that failed: past it, the pull request
+    /// is caught up as any other, so that the rest of the platform moves. A
+    /// keeper that made no read, as on a record that wants no door, does not
+    /// wait. An upgrade or a settings change
     /// of a door in place is caught up as before, since the plan keeps the
     /// door's value while the issuer cannot be read.
     fn door_waits_for_the_issuer(&self, change: &ChangeStatus) -> Option<String> {
@@ -794,16 +796,20 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             .branch
             .strip_prefix(&self.branch_prefix)
             .is_some_and(|entry| entry.starts_with("install-door-"));
-        let within = self
+        // A wait starts with a read that failed: a keeper that has not read
+        // since it started, because the record wants no door, waits for
+        // nothing.
+        let left = self
             .issuer_kept
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .unread_for(std::time::Instant::now())
-            .is_none_or(|unread| unread < self.issuer_within);
-        (install && within).then(|| {
+            .and_then(|unread| self.issuer_within.checked_sub(unread))
+            .filter(|left| !left.is_zero())?;
+        install.then(|| {
             format!(
-                "it waits until the keeper can read which issuer the cluster's API server names for service account tokens, for {}m at most: {why}",
-                self.issuer_within.as_secs() / 60
+                "it waits until the keeper can read which issuer the cluster's API server names for service account tokens, for {}m more at most: {why}",
+                left.as_secs().div_ceil(60)
             )
         })
     }

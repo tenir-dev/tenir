@@ -9987,14 +9987,26 @@ mod issuer {
             "{words}"
         );
 
-        // The read fails again: the keeper plans with the issuer it read,
-        // and nothing opens or closes.
+        // The read fails again while main moved past the install: the keeper
+        // plans with the issuer it read, and builds the install again on
+        // main with it. Nothing else opens or closes.
+        move_main(&keeper.host).await;
         let status = keeper.tick().await;
+        assert_eq!(script.reads(), 3);
         assert!(
-            matches!(status, Status::Waiting { change: c, .. } if c == change),
+            matches!(status, Status::Rebuilt { change: c, .. } if c == change),
             "{status:?}"
         );
-        assert_eq!(pulls(&dir), 1);
+        let platform = on_branch(&keeper.host, &branch, "platform/lab/platform.yaml");
+        assert!(
+            platform.contains(&format!("serviceAccountIssuer: {OWN}")),
+            "{platform}"
+        );
+        assert!(
+            on_branch(&keeper.host, &branch, "NOTES.md").contains("A person's note"),
+            "built on main as it is"
+        );
+        assert_eq!(pulls(&dir), 2, "the door's install and the person's note");
         assert_eq!(
             open(&keeper.host)
                 .await
@@ -10041,7 +10053,7 @@ mod issuer {
             assert_eq!(*c, change);
             assert!(
                 why.starts_with("it waits until the keeper can read which issuer")
-                    && why.contains("60m at most")
+                    && why.contains("m more at most")
                     && why.contains(REFUSED),
                 "{why}"
             );
@@ -10079,6 +10091,109 @@ mod issuer {
                 .iter()
                 .any(|c| c.change.number == change),
             "closed as one the record no longer leads to"
+        );
+        // Released, it recorded no decline: once a read works, the install
+        // opens again.
+        let reading_again = reading(
+            LocalHost::open(
+                dir.path(),
+                "tenir[bot]",
+                Identity {
+                    name: "tenir[bot]".into(),
+                    email: "tenir@example.test".into(),
+                },
+                Box::new(|_| Gate::Pending),
+            )
+            .unwrap(),
+            &Script::new(&[Ok(OWN)]),
+        );
+        let status = reading_again.tick().await;
+        let Status::Opened {
+            change: again,
+            title,
+        } = status
+        else {
+            panic!("the door's install opens again: {status:?}");
+        };
+        assert_ne!(again, change);
+        assert!(title.contains("door"), "{title}");
+    }
+
+    #[tokio::test]
+    async fn a_door_install_main_moved_past_on_a_record_with_no_agent_does_not_wait() {
+        let record = before_the_door();
+        let dir = TempDir::new().unwrap();
+        let first = reading(
+            host_gated(&dir, &record, Gate::Pending),
+            &Script::new(&[Ok(OWN)]),
+        );
+        let Status::Opened { change, .. } = first.tick().await else {
+            panic!("the door's install opens");
+        };
+        // A person takes the last agents away, which moves main past the
+        // install, and the keeper restarts.
+        let agents: Vec<String> = record
+            .workloads
+            .iter()
+            .filter(|(_, dir)| {
+                dir.workload.workload_type == tenir_record::charter::WorkloadType::Agent
+            })
+            .map(|(w, _)| format!("workloads/{}/{}/", w.team, w.name))
+            .collect();
+        assert!(!agents.is_empty());
+        let removed: tenir_githost::Files = record
+            .files
+            .keys()
+            .filter(|path| agents.iter().any(|a| path.starts_with(a.as_str())))
+            .map(|path| (path.clone(), None))
+            .collect();
+        let taken = first
+            .host
+            .open_change_as(
+                NewChange {
+                    branch: "no-agents".into(),
+                    title: "Take the agents away".into(),
+                    body: String::new(),
+                    files: removed,
+                },
+                "alice",
+            )
+            .unwrap();
+        let head = open(&first.host)
+            .await
+            .into_iter()
+            .find(|c| c.change.number == taken.number)
+            .unwrap()
+            .head;
+        first.host.move_main(&head).unwrap();
+        first.host.close(&taken).unwrap();
+        drop(first);
+        let never = Script::new(&[Err(REFUSED)]);
+        let restarted = reading(
+            LocalHost::open(
+                dir.path(),
+                "tenir[bot]",
+                Identity {
+                    name: "tenir[bot]".into(),
+                    email: "tenir@example.test".into(),
+                },
+                Box::new(|_| Gate::Pending),
+            )
+            .unwrap(),
+            &never,
+        );
+        let status = restarted.tick().await;
+        assert_eq!(never.reads(), 0, "no door is wanted, so nothing is read");
+        assert!(
+            !matches!(status, Status::AwaitingIssuer { .. }),
+            "{status:?}"
+        );
+        assert!(
+            !open(&restarted.host)
+                .await
+                .iter()
+                .any(|c| c.change.number == change),
+            "caught up and closed as one the record no longer leads to: {status:?}"
         );
     }
 

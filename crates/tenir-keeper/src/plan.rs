@@ -1255,7 +1255,7 @@ pub(crate) fn settings_words(settings: &Settings, agents: bool) -> Vec<String> {
                     ),
                 };
                 lines.push(format!(
-                    "The door trusts the pod tokens of the issuer {}, which the cluster's API server names now, instead of {}. Until this change merges, the door's key relay serves no key, since the API server names another issuer than the door's: the door refuses every pod's token, so no caller with a pod's token reaches an agent, while actors' tokens still verify and sessions keep running. Once Argo CD applies the change, the door's pods roll, each draining its requests in flight, and they verify the new issuer's tokens.",
+                    "The door trusts the pod tokens of the issuer {}, which the cluster's API server names now, instead of {}. Until this change merges, the door's key relay serves no key, since the API server names another issuer than the door's: the door refuses every pod's token, so no caller with a pod's token reaches an agent, while actors' tokens still verify. Once Argo CD applies the change, the door's pods roll, each draining its requests in flight, and the door verifies the new issuer's pod tokens. Agent Substrate's own API server is another matter: it keeps the issuer it wrote into its settings when it was first installed, so it goes on refusing the new issuer's tokens, the session drivers' and the access Job's among them, until its settings are written again, which Tenir does not do; until then new sessions fail.",
                     issuer(change.to.as_ref()),
                     issuer(change.from.as_ref())
                 ));
