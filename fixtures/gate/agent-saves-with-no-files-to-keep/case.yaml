@@ -1,0 +1,7 @@
+# Growth gives release-helper a save time and no directory to keep: the record refuses it, an agent that keeps no files saves none.
+base: agents
+author: alice
+passes: false
+errors: ["an agent that keeps no files saves none"]
+expect:
+  - { change: "workload growth/release-helper removed", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

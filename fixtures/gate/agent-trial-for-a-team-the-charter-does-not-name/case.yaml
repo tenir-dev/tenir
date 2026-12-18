@@ -1,0 +1,16 @@
+# A trial of claims' declared triage-bot is placed, and the charter of the head names no team claims: refused, a trial runs a declaration of a member of the team.
+base: agents-placed-with-drafts
+author: tenir[bot]
+passes: false
+errors: ["a team the charter does not name"]
+expect:
+  - { change: "charter lab changed: allocations, callers, people", outcome: refused, why: "Tenir never changes a charter: pins and holds are made in a person's name" }
+  - { change: "workload claims/triage-bot placed on lab, with its new team", outcome: needs, class: team, from: [ops], why: "authority.team is ask" }
+  - { change: "generated platform/lab/apps/claims/triage-bot.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/door/config.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/door/network-policy.yaml changed", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-runs-claims/keeper-trial.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-runs-claims/namespace.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-runs-claims/scenario.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-runs-claims/session-driver-workers.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }
+  - { change: "generated platform/lab/system/tenir-runs-claims/session-driver.yaml added", outcome: allowed, why: "it is what its sources render to, which the gate checked" }

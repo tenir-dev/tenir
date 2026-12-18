@@ -1,0 +1,7 @@
+# A check of a scenario of release-helper asks for a body that is not a pattern: the record refuses it.
+base: agents
+author: alice
+passes: false
+errors: ["not a valid pattern"]
+expect:
+  - { change: "workload growth/release-helper changed: scenarios", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

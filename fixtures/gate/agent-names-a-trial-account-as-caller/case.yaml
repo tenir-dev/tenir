@@ -1,0 +1,7 @@
+# Growth lists a team's trial account as a caller of release-helper: the record refuses it, Tenir keeps that account for a draft version on trial.
+base: agents
+author: alice
+passes: false
+errors: ["names a team's trial account"]
+expect:
+  - { change: "workload growth/release-helper removed", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

@@ -1,0 +1,7 @@
+# A scenario of a task checks an answer: the record refuses it, an answer is the check on a request.
+base: agents
+author: alice
+passes: false
+errors: ["an answer is the check on a request"]
+expect:
+  - { change: "workload growth/release-notes changed: scenarios", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

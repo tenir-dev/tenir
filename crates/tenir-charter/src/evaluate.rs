@@ -1457,4 +1457,40 @@ mod tests {
         // The host names that grow with the missing credential follow from it.
         assert_eq!(rules(&gone), ["credential"]);
     }
+
+    /// A task that may reach agents has a name its runs can carry whole: the
+    /// actor of one of its runs is named after it, and a name is never cut.
+    #[test]
+    fn a_task_that_reaches_agents_has_a_name_that_its_runs_carry_whole() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/trees/agents");
+        let (mut record, errors) = Snapshot::from_dir(&root).unwrap();
+        assert!(errors.is_empty(), "{errors:#?}");
+        let task = WorkloadRef::parse("claims/escalations").unwrap();
+        let dir = record.workloads[&task].clone();
+        assert!(!dir.workload.reach.agents.is_empty());
+        let mut why_of = |name: String| {
+            let w = WorkloadRef::parse(&format!("claims/{name}")).unwrap();
+            record.workloads.insert(w.clone(), dir.clone());
+            let judge = Judge {
+                base: &record,
+                head: &record,
+                request: Request {
+                    actor: "carol",
+                    pushers: None,
+                    approvals: &[],
+                    rendered: false,
+                    now: tenir_record::values::Timestamp::parse("2026-11-21T09:00:00Z").unwrap(),
+                },
+            };
+            // A resize leaves the agents it reaches to their own rules.
+            judge.misplaced(&w, &record.workloads[&w], true)
+        };
+        assert_eq!(why_of("a".repeat(WORKLOAD_NAME_MAX_FOR_RUNS)), None);
+        let why = why_of("a".repeat(WORKLOAD_NAME_MAX_FOR_RUNS + 1)).expect("refused");
+        assert!(
+            why.starts_with("it may reach agents, and its name has 34 characters where its runs carry at most 33 whole"),
+            "{why}"
+        );
+    }
 }

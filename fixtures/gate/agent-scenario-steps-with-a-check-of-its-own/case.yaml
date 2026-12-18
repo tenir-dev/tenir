@@ -1,0 +1,7 @@
+# A scenario of release-helper has steps and a check outside them: the record refuses it, each request carries its own check.
+base: agents
+author: alice
+passes: false
+errors: ["with steps, each request carries its own check"]
+expect:
+  - { change: "workload growth/release-helper changed: scenarios", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

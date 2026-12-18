@@ -1,0 +1,7 @@
+# A step of a scenario of release-helper is neither a request nor a suspend: the record refuses it.
+base: agents
+author: alice
+passes: false
+errors: ["a step is a request, or `suspend: true`"]
+expect:
+  - { change: "workload growth/release-helper changed: scenarios", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

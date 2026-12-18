@@ -1,0 +1,8 @@
+kind: Scenario
+version: v1alpha1
+goal: Summarise the open pull requests of acme/app
+runs: 5
+request: { path: /x }
+steps:
+  - request: { method: POST, path: /v1/summaries, body: '{"repository":"acme/app"}' }
+    check: { answer: { status: 200, body: "pull request" } }

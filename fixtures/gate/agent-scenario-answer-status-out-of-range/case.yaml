@@ -1,0 +1,7 @@
+# A check of a scenario of release-helper asks for the status 7: the record refuses it, it is not an HTTP status.
+base: agents
+author: alice
+passes: false
+errors: ["not an HTTP status"]
+expect:
+  - { change: "workload growth/release-helper changed: scenarios", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

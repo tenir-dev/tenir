@@ -1,0 +1,7 @@
+# A scenario of release-helper ends in a suspend: the record refuses it, a suspend at the end proves nothing.
+base: agents
+author: alice
+passes: false
+errors: ["a suspend at the end proves nothing"]
+expect:
+  - { change: "workload growth/release-helper changed: scenarios", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

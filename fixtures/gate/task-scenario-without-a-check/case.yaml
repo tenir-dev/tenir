@@ -1,0 +1,7 @@
+# A scenario of a task has no check: the record refuses it.
+base: agents
+author: alice
+passes: false
+errors: ["missing field `check`"]
+expect:
+  - { change: "workload growth/release-notes changed: scenarios", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

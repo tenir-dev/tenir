@@ -1,0 +1,7 @@
+# A task's file lists callers among what to ask first: the record refuses it, only an agent has callers to ask about.
+base: agents
+author: alice
+passes: false
+errors: ["only an agent has callers to ask about"]
+expect:
+  - { change: "workload growth/release-notes removed", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

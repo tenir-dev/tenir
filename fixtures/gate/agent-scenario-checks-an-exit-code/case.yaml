@@ -1,0 +1,7 @@
+# A scenario of release-helper checks an exit code: the record refuses it, the check on an answer is an answer.
+base: agents
+author: alice
+passes: false
+errors: ["the check on an answer is"]
+expect:
+  - { change: "workload growth/release-helper changed: scenarios", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }

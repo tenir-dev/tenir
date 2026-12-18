@@ -1,0 +1,7 @@
+# A scenario of release-helper has a request and steps: the record refuses it, one or the other.
+base: agents
+author: alice
+passes: false
+errors: ["write one request, or steps: not both"]
+expect:
+  - { change: "workload growth/release-helper changed: scenarios", outcome: allowed, class: workload-new-version, why: "team growth: alice is the author" }
