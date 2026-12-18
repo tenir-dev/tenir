@@ -1,0 +1,52 @@
+Agent Substrate's hack/create-kind-cluster.sh, at the release the
+agent-substrate pack pins: with TENIR_SUITE_ISSUER set, the cluster's API
+server names that issuer for service account tokens, in place of
+Kubernetes' own, https://kubernetes.default.svc.cluster.local, as a managed
+cluster's API server names its own. suite/cluster/up.sh applies it to its
+clone after substrate-nodes.patch, before each cluster. Unset, the script
+makes the cluster upstream's does.
+
+The issuer goes to the API server through kubeadm's ClusterConfiguration.
+kind renders kubeadm's v1beta4 for Kubernetes 1.36 and v1beta3 before it;
+v1beta4 lists the API server's extra arguments, and kind's merge patches
+replace a list whole (with kind's own runtime-config and feature-gates), so
+the patch is a JSON patch that adds one entry, for each version, and kind
+applies only the one whose version matches.
+
+diff --git a/hack/create-kind-cluster.sh b/hack/create-kind-cluster.sh
+index 81dfa9f..8e13bcf 100755
+--- a/hack/create-kind-cluster.sh
++++ b/hack/create-kind-cluster.sh
+@@ -159,6 +159,32 @@ cat <<EOF >> "${ROOT}/bin/kind-config.yaml"
+     cpu: "${ATE_KIND_RESERVED_CPU}"
+ EOF
+ fi
++# Tenir's suite: TENIR_SUITE_ISSUER, when set, is the issuer the API server
++# names for service account tokens, in place of Kubernetes' own, as a
++# managed cluster's API server names its own. kubeadm's v1beta4 lists its
++# extra arguments, and a merge patch would replace the list, so a JSON patch
++# adds one; kubeadm then passes it in place of its own default.
++if [[ -n "${TENIR_SUITE_ISSUER:-}" ]]; then
++cat <<EOF >> "${ROOT}/bin/kind-config.yaml"
++kubeadmConfigPatchesJSON6902:
++- group: kubeadm.k8s.io
++  version: v1beta4
++  kind: ClusterConfiguration
++  patch: |
++    - op: add
++      path: /apiServer/extraArgs/-
++      value:
++        name: service-account-issuer
++        value: "${TENIR_SUITE_ISSUER}"
++- group: kubeadm.k8s.io
++  version: v1beta3
++  kind: ClusterConfiguration
++  patch: |
++    - op: add
++      path: /apiServer/extraArgs/service-account-issuer
++      value: "${TENIR_SUITE_ISSUER}"
++EOF
++fi
+ 
+ echo "Deleting existing kind cluster '${KIND_CLUSTER_NAME}' if it exists..."
+ "${ROOT}"/hack/kind.sh delete cluster --name "${KIND_CLUSTER_NAME}" || true

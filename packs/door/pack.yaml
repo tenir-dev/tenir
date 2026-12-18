@@ -39,7 +39,10 @@ parameters:
   # may name another, which its discovery document shows at
   # /.well-known/openid-configuration. The door trusts tokens of this issuer
   # and of Agent Substrate's, so a change decides who may reach the door.
+  # The keeper reads the issuer there and sets it when it is not the default:
+  # in the door's install, or in a settings change of a door in place.
   - name: serviceAccountIssuer
+    from: cluster.serviceAccountIssuer
     default: https://kubernetes.default.svc.cluster.local
     change: { class: reach, undo: revert }
 moves:

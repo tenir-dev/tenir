@@ -136,6 +136,7 @@ fn inputs() -> Inputs {
         also: vec!["tenir".into()],
         registry_endpoints: Vec::new(),
         registry_read: false,
+        issuer: Default::default(),
     }
 }
 
@@ -1749,9 +1750,9 @@ impl tenir_keeper::checks::platform::Probe for Door {
         _: &str,
         _: u16,
         _: &str,
-    ) -> Result<Result<u16, String>, String> {
+    ) -> Result<Result<(u16, String), String>, String> {
         self.read(namespace);
-        Ok(Ok(200))
+        Ok(Ok((200, String::new())))
     }
     async fn job(
         &self,
@@ -9695,4 +9696,570 @@ async fn after_a_restart_the_last_scenario_taken_away_ends_the_proof_beside() {
     assert_eq!(opened_titles(&statuses), [helper_switch("v5ce1a3c5")]);
     assert!(proven_versions(&tries).is_empty(), "its Job is gone");
     assert_eq!(proof_starts(&tries), 2);
+}
+
+/// The keeper's own reads of the cluster's issuer of service account
+/// tokens, as the door trusts it.
+mod issuer {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use tenir_githost::NewChange;
+    use tenir_keeper::issuer::ReadIssuer;
+
+    use super::*;
+
+    /// The issuer an API server names that keeps no Kubernetes default.
+    const OWN: &str = "https://issuer.example.com/v1/projects/acme/locations/z/clusters/lab";
+    /// Why a read fails, as the cluster's reader says it.
+    const REFUSED: &str = "the API server answered 403 for /.well-known/openid-configuration";
+
+    /// A reader that answers from a script, its last answer over again once
+    /// the script is done, and counts the reads.
+    struct Script {
+        answers: Mutex<VecDeque<Result<String, String>>>,
+        last: Mutex<Result<String, String>>,
+        reads: Mutex<usize>,
+    }
+
+    impl Script {
+        fn new(answers: &[Result<&str, &str>]) -> Arc<Self> {
+            Arc::new(Script {
+                answers: Mutex::new(
+                    answers
+                        .iter()
+                        .map(|a| a.map(str::to_owned).map_err(str::to_owned))
+                        .collect(),
+                ),
+                last: Mutex::new(Err("not read".into())),
+                reads: Mutex::new(0),
+            })
+        }
+
+        fn reads(&self) -> usize {
+            *self.reads.lock().unwrap()
+        }
+    }
+
+    impl ReadIssuer for Script {
+        fn read(&self) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+            *self.reads.lock().unwrap() += 1;
+            let mut last = self.last.lock().unwrap();
+            if let Some(next) = self.answers.lock().unwrap().pop_front() {
+                *last = next;
+            }
+            let answer = last.clone();
+            Box::pin(async move { answer })
+        }
+    }
+
+    /// The fixture's platform with every component the agents need but the
+    /// door, and no agent placed: what the door's install comes after.
+    fn before_the_door() -> Snapshot {
+        let record = placed(&[]);
+        let mut platform = record.platforms[&lab()].clone();
+        platform.components.retain(|c| c.pack.as_str() != "door");
+        let files =
+            tenir_keeper::execute::platform_files(&record, &lab(), &packs(), &platform).unwrap();
+        with(&record, &files)
+    }
+
+    /// A cluster whose workloads are ready, and whose Agent Substrate's
+    /// router runs the list the record gives it.
+    #[derive(Clone)]
+    struct Listed(String);
+
+    impl tenir_keeper::checks::platform::Probe for Listed {
+        async fn workload(
+            &self,
+            _: tenir_packs::model::WorkloadKind,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<tenir_keeper::checks::platform::Workload>, String> {
+            Ok(Some(tenir_keeper::checks::platform::Workload {
+                wanted: 2,
+                ready: 2,
+                images: Vec::new(),
+                pre_stop_sleeps: BTreeMap::new(),
+            }))
+        }
+        async fn missing_crds(&self, _: &[String]) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        async fn trust_bundles(&self, _: &str) -> Result<usize, String> {
+            Ok(1)
+        }
+        async fn http(
+            &self,
+            _: &str,
+            _: &str,
+            _: u16,
+            _: &str,
+        ) -> Result<Result<(u16, String), String>, String> {
+            Ok(Ok((200, String::new())))
+        }
+        async fn deployment_args(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<tenir_keeper::checks::platform::ArgsRolled>, String> {
+            let args = vec![
+                "router".to_owned(),
+                format!("--ingress-allowed-spiffe-ids={}", self.0),
+            ];
+            Ok(Some(tenir_keeper::checks::platform::ArgsRolled {
+                template: Some(args.clone()),
+                pods: vec![("atenet-router-5c8d-a".into(), Some(args))],
+                rolling: None,
+                stalled: None,
+            }))
+        }
+        async fn job(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<tenir_keeper::checks::platform::JobState>, String> {
+            Ok(Some(tenir_keeper::checks::platform::JobState::Complete))
+        }
+        async fn canary(&self) -> Result<Result<String, String>, String> {
+            Ok(Ok("the canary started".into()))
+        }
+        async fn objects(
+            &self,
+            _: &str,
+        ) -> Result<Vec<tenir_keeper::checks::platform::LiveObject>, String> {
+            Ok(Vec::new())
+        }
+        async fn pools(
+            &self,
+            _: &str,
+        ) -> Result<Vec<tenir_keeper::checks::platform::PoolState>, String> {
+            Ok(Vec::new())
+        }
+        async fn rolls(
+            &self,
+            _: &str,
+        ) -> Result<Vec<(String, tenir_keeper::checks::platform::RollState)>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    type Reading = Keeper<
+        LocalHost,
+        GitDir,
+        tenir_keeper::NoEngine,
+        tenir_keeper::checks::platform::PlatformChecks<Listed>,
+    >;
+
+    fn reading(host: LocalHost, script: &Arc<Script>) -> Reading {
+        let source = GitDir(host.repository().to_owned());
+        let head = std::process::Command::new("git")
+            .arg("-C")
+            .arg(host.repository())
+            .args(["show", "main:platform/lab/platform.yaml"])
+            .output()
+            .unwrap();
+        let platform: tenir_record::Platform =
+            serde_saphyr::from_str(&String::from_utf8(head.stdout).unwrap()).unwrap();
+        let list = match &platform
+            .components
+            .iter()
+            .find(|c| c.pack.as_str() == "agent-substrate")
+            .unwrap()
+            .parameters["routerIdentities"]
+        {
+            tenir_record::platform::Parameter::Text(list) => list.clone(),
+            other => panic!("{other:?}"),
+        };
+        let mut checks = tenir_keeper::checks::platform::PlatformChecks::new(Listed(list));
+        checks.attempts = 1;
+        checks.pause = std::time::Duration::ZERO;
+        let script: Arc<dyn ReadIssuer> = script.clone();
+        Keeper::new(lab(), host, source, packs())
+            .with_trials(Arc::new(NoAgentWraps))
+            .with(tenir_keeper::NoEngine, checks, inputs())
+            .with_issuers(script)
+    }
+
+    async fn open(host: &LocalHost) -> Vec<tenir_githost::ChangeStatus> {
+        host.all_open_changes().await.unwrap()
+    }
+
+    fn body(dir: &TempDir, number: u64) -> String {
+        let text = std::fs::read_to_string(dir.path().join("pulls").join(format!("{number}.json")))
+            .unwrap();
+        let pull: serde_json::Value = serde_json::from_str(&text).unwrap();
+        pull["body"].as_str().unwrap().to_owned()
+    }
+
+    /// A file as the branch of a pull request holds it.
+    fn on_branch(host: &LocalHost, branch: &str, path: &str) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(host.repository())
+            .args(["show", &format!("{branch}:{path}")])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// Moves main one commit past every open pull request, as a person's
+    /// change does.
+    async fn move_main(host: &LocalHost) {
+        let change = host
+            .open_change_as(
+                NewChange {
+                    branch: "notes".into(),
+                    title: "A note".into(),
+                    body: String::new(),
+                    files: BTreeMap::from([(
+                        "NOTES.md".to_owned(),
+                        Some(b"A person's note.\n".to_vec()),
+                    )]),
+                },
+                "alice",
+            )
+            .unwrap();
+        let head = open(host)
+            .await
+            .into_iter()
+            .find(|c| c.change.number == change.number)
+            .unwrap()
+            .head;
+        host.move_main(&head).unwrap();
+        host.close(&change).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_keeper_reads_the_issuer_and_gives_it_to_the_door_it_installs() {
+        let record = before_the_door();
+        let dir = TempDir::new().unwrap();
+        let host = host_gated(&dir, &record, Gate::Pending);
+        let script = Script::new(&[Err(REFUSED), Ok(OWN), Err("no answer within 5s")]);
+        let keeper = reading(host, &script);
+
+        // The first read fails: no door is installed, and each agent says
+        // why it waits, with the read's reason.
+        let status = keeper.tick().await;
+        assert!(!matches!(status, Status::Opened { .. }), "{status:?}");
+        assert_eq!(script.reads(), 1);
+        assert_eq!(pulls(&dir), 0);
+        let said = keeper.agents_said();
+        let why = &said[&workload("growth/notes")];
+        assert!(
+            why.starts_with("it waits for the door: the keeper could not read which issuer")
+                && why.contains(REFUSED),
+            "{why}"
+        );
+
+        // The read gives an issuer of the cluster's own: the door's install
+        // carries it, and says so.
+        let status = keeper.tick().await;
+        let Status::Opened { change, title } = status else {
+            panic!("the door's install opens: {status:?}");
+        };
+        assert!(title.contains("door"), "{title}");
+        let opened = open(&keeper.host).await;
+        let branch = opened
+            .iter()
+            .find(|c| c.change.number == change)
+            .unwrap()
+            .change
+            .branch
+            .clone();
+        assert!(branch.starts_with("tenir/install-door-"), "{branch}");
+        let platform = on_branch(&keeper.host, &branch, "platform/lab/platform.yaml");
+        assert!(
+            platform.contains(&format!("serviceAccountIssuer: {OWN}")),
+            "{platform}"
+        );
+        let words = body(&dir, change);
+        assert!(
+            words.contains(&format!(
+                "The door trusts the pod tokens of the issuer {OWN}"
+            )),
+            "{words}"
+        );
+
+        // The read fails again while main moved past the install: the keeper
+        // plans with the issuer it read, and builds the install again on
+        // main with it. Nothing else opens or closes.
+        move_main(&keeper.host).await;
+        let status = keeper.tick().await;
+        assert_eq!(script.reads(), 3);
+        assert!(
+            matches!(status, Status::Rebuilt { change: c, .. } if c == change),
+            "{status:?}"
+        );
+        let platform = on_branch(&keeper.host, &branch, "platform/lab/platform.yaml");
+        assert!(
+            platform.contains(&format!("serviceAccountIssuer: {OWN}")),
+            "{platform}"
+        );
+        assert!(
+            on_branch(&keeper.host, &branch, "NOTES.md").contains("A person's note"),
+            "built on main as it is"
+        );
+        assert_eq!(pulls(&dir), 2, "the door's install and the person's note");
+        assert_eq!(
+            open(&keeper.host)
+                .await
+                .iter()
+                .map(|c| c.change.number)
+                .collect::<Vec<_>>(),
+            [change]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_door_install_main_moved_past_waits_for_a_first_read_for_a_time() {
+        let record = before_the_door();
+        let dir = TempDir::new().unwrap();
+        // A keeper that read the issuer opened the door's install.
+        let first = reading(
+            host_gated(&dir, &record, Gate::Pending),
+            &Script::new(&[Ok(OWN)]),
+        );
+        let Status::Opened { change, .. } = first.tick().await else {
+            panic!("the door's install opens");
+        };
+        drop(first);
+        // A new keeper, as after a restart, whose reads fail, while main
+        // moved past the pull request.
+        let host = LocalHost::open(
+            dir.path(),
+            "tenir[bot]",
+            Identity {
+                name: "tenir[bot]".into(),
+                email: "tenir@example.test".into(),
+            },
+            Box::new(|_| Gate::Pending),
+        )
+        .unwrap();
+        move_main(&host).await;
+        let failing = Script::new(&[Err(REFUSED)]);
+        let restarted = reading(host, &failing);
+        for _ in 0..2 {
+            let status = restarted.tick().await;
+            let Status::AwaitingIssuer { change: c, why, .. } = &status else {
+                panic!("the install waits for the issuer: {status:?}");
+            };
+            assert_eq!(*c, change);
+            assert!(
+                why.starts_with("it waits until the keeper can read which issuer")
+                    && why.contains("m more at most")
+                    && why.contains(REFUSED),
+                "{why}"
+            );
+            assert!(
+                open(&restarted.host)
+                    .await
+                    .iter()
+                    .any(|c| c.change.number == change)
+            );
+        }
+        // Past the wait, it is caught up as any other: the plan holds the
+        // door, so it is closed, and the rest of the platform moves.
+        let mut released = reading(
+            LocalHost::open(
+                dir.path(),
+                "tenir[bot]",
+                Identity {
+                    name: "tenir[bot]".into(),
+                    email: "tenir@example.test".into(),
+                },
+                Box::new(|_| Gate::Pending),
+            )
+            .unwrap(),
+            &Script::new(&[Err(REFUSED)]),
+        );
+        released.issuer_within = std::time::Duration::ZERO;
+        let status = released.tick().await;
+        assert!(
+            !matches!(status, Status::AwaitingIssuer { .. }),
+            "{status:?}"
+        );
+        assert!(
+            !open(&released.host)
+                .await
+                .iter()
+                .any(|c| c.change.number == change),
+            "closed as one the record no longer leads to"
+        );
+        // Released, it recorded no decline: once a read works, the install
+        // opens again.
+        let reading_again = reading(
+            LocalHost::open(
+                dir.path(),
+                "tenir[bot]",
+                Identity {
+                    name: "tenir[bot]".into(),
+                    email: "tenir@example.test".into(),
+                },
+                Box::new(|_| Gate::Pending),
+            )
+            .unwrap(),
+            &Script::new(&[Ok(OWN)]),
+        );
+        let status = reading_again.tick().await;
+        let Status::Opened {
+            change: again,
+            title,
+        } = status
+        else {
+            panic!("the door's install opens again: {status:?}");
+        };
+        assert_ne!(again, change);
+        assert!(title.contains("door"), "{title}");
+    }
+
+    #[tokio::test]
+    async fn a_door_install_main_moved_past_on_a_record_with_no_agent_does_not_wait() {
+        let record = before_the_door();
+        let dir = TempDir::new().unwrap();
+        let first = reading(
+            host_gated(&dir, &record, Gate::Pending),
+            &Script::new(&[Ok(OWN)]),
+        );
+        let Status::Opened { change, .. } = first.tick().await else {
+            panic!("the door's install opens");
+        };
+        // A person takes the last agents away, which moves main past the
+        // install, and the keeper restarts.
+        let agents: Vec<String> = record
+            .workloads
+            .iter()
+            .filter(|(_, dir)| {
+                dir.workload.workload_type == tenir_record::charter::WorkloadType::Agent
+            })
+            .map(|(w, _)| format!("workloads/{}/{}/", w.team, w.name))
+            .collect();
+        assert!(!agents.is_empty());
+        let removed: tenir_githost::Files = record
+            .files
+            .keys()
+            .filter(|path| agents.iter().any(|a| path.starts_with(a.as_str())))
+            .map(|path| (path.clone(), None))
+            .collect();
+        let taken = first
+            .host
+            .open_change_as(
+                NewChange {
+                    branch: "no-agents".into(),
+                    title: "Take the agents away".into(),
+                    body: String::new(),
+                    files: removed,
+                },
+                "alice",
+            )
+            .unwrap();
+        let head = open(&first.host)
+            .await
+            .into_iter()
+            .find(|c| c.change.number == taken.number)
+            .unwrap()
+            .head;
+        first.host.move_main(&head).unwrap();
+        first.host.close(&taken).unwrap();
+        drop(first);
+        let never = Script::new(&[Err(REFUSED)]);
+        let restarted = reading(
+            LocalHost::open(
+                dir.path(),
+                "tenir[bot]",
+                Identity {
+                    name: "tenir[bot]".into(),
+                    email: "tenir@example.test".into(),
+                },
+                Box::new(|_| Gate::Pending),
+            )
+            .unwrap(),
+            &never,
+        );
+        let status = restarted.tick().await;
+        assert_eq!(never.reads(), 0, "no door is wanted, so nothing is read");
+        assert!(
+            !matches!(status, Status::AwaitingIssuer { .. }),
+            "{status:?}"
+        );
+        assert!(
+            !open(&restarted.host)
+                .await
+                .iter()
+                .any(|c| c.change.number == change),
+            "caught up and closed as one the record no longer leads to: {status:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_of_a_door_in_place_is_caught_up_while_the_issuer_cannot_be_read() {
+        let record = placed(&[]);
+        let dir = TempDir::new().unwrap();
+        let host = host_gated(&dir, &record, Gate::Pending);
+        // Tenir's pull request of an upgrade of the door, which the record
+        // no longer leads to, behind main.
+        let upgrade = host
+            .open_change_as(
+                NewChange {
+                    branch: "tenir/upgrade-door-v1-0-1-door".into(),
+                    title: "Move door to v1.0.1: the door step".into(),
+                    body: String::new(),
+                    files: BTreeMap::from([(
+                        "platform/lab/platform.yaml".to_owned(),
+                        Some(
+                            [
+                                record.files["platform/lab/platform.yaml"].as_slice(),
+                                b"# The door moves.\n",
+                            ]
+                            .concat(),
+                        ),
+                    )]),
+                },
+                "tenir[bot]",
+            )
+            .unwrap();
+        move_main(&host).await;
+        let keeper = reading(host, &Script::new(&[Err(REFUSED)]));
+        let status = keeper.tick().await;
+        assert!(
+            !matches!(status, Status::AwaitingIssuer { .. }),
+            "{status:?}"
+        );
+        assert!(
+            !open(&keeper.host)
+                .await
+                .iter()
+                .any(|c| c.change.number == upgrade.number),
+            "{status:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_platform_with_no_agent_never_reads_the_issuer() {
+        let mut record = placed(&[]);
+        record.workloads.retain(|_, dir| {
+            dir.workload.workload_type != tenir_record::charter::WorkloadType::Agent
+        });
+        let mut platform = record.platforms[&lab()].clone();
+        platform.components.retain(|c| c.pack.as_str() != "door");
+        platform.agents.clear();
+        let files =
+            tenir_keeper::execute::platform_files(&record, &lab(), &packs(), &platform).unwrap();
+        let mut all = record.files.clone();
+        all.retain(|path, _| !path.starts_with("workloads/"));
+        let (stripped, _) = Snapshot::from_files(all);
+        let record = with(&stripped, &files);
+        assert!(!tenir_keeper::plan::may_want_door(&record, &lab()));
+        let dir = TempDir::new().unwrap();
+        let script = Script::new(&[Err(REFUSED)]);
+        let keeper = reading(host_gated(&dir, &record, Gate::Pending), &script);
+        keeper.tick().await;
+        assert_eq!(script.reads(), 0);
+    }
 }

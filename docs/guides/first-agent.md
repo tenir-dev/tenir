@@ -172,6 +172,8 @@ The keeper then places the agent, in pull requests of its own. On a cluster that
 | `Build the platform on lab: 7 steps of 4 components` | Agent Substrate, the worker pool and the door, besides Argo CD. No AX: an agent needs none. |
 | `Place growth/notes on lab` | The agent's placement entry, its file, the actor template naming the staged image, and the team's session driver. |
 
+The door trusts the pod tokens of one issuer, the one the cluster's API server names for service account tokens. Kubernetes names `https://kubernetes.default.svc.cluster.local`, and a door on such a cluster carries no setting for it. A managed cluster's API server often names its own: there the keeper reads it from the API server, and the door in Tenir's pull request carries it as `serviceAccountIssuer`, with a line that names it, so ops see which issuer the door will trust when the charter asks them to approve the install. If the keeper cannot read the issuer, it does not install the door, and `tenir status` of the agent says why it waits.
+
 An approval starts no run of the gate; [running the gate again](gate-setup.md#running-the-gate-again-after-an-approval) says what to do. In the scenario, a second agent of the same team, and a change of an agent's callers, asked ops for nothing.
 
 ### The trial before it serves

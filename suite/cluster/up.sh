@@ -57,6 +57,21 @@ git -C "${substrate}" checkout --quiet -- hack/create-kind-cluster.sh
 git -C "${substrate}" apply "${here}/substrate-registry.patch"
 # TENIR_SUITE_NODES kind nodes in all, one when unset (substrate-nodes.patch).
 git -C "${substrate}" apply "${here}/substrate-nodes.patch"
+# TENIR_SUITE_ISSUER, when set, is the issuer the API server names for
+# service account tokens, as a managed cluster's names its own; Kubernetes'
+# own, https://kubernetes.default.svc.cluster.local, when unset
+# (substrate-issuer.patch). The keeper reads it from the API server and
+# gives it to the door it installs. It must be an https address the
+# cluster's pods reach and that serves the discovery document, as a managed
+# cluster's issuer is, such as https://kubernetes.default.svc: Agent
+# Substrate's API server fetches the issuer's keys there, and with a
+# made-up host it refuses every pod's token, so its own install fails
+# (docs/reference/upstream.md).
+if [[ -n "${TENIR_SUITE_ISSUER:-}" && ! "${TENIR_SUITE_ISSUER}" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~%/-]*)?$ ]]; then
+  echo "TENIR_SUITE_ISSUER must be an https URL that the cluster's pods reach, such as https://kubernetes.default.svc" >&2
+  exit 1
+fi
+git -C "${substrate}" apply "${here}/substrate-issuer.patch"
 # The script's kind wrapper finds its tools from the working directory.
 (cd "${substrate}" && KIND_CLUSTER_NAME="${cluster}" hack/create-kind-cluster.sh)
 kubectl config use-context "kind-${cluster}" >/dev/null
@@ -111,5 +126,15 @@ kubectl -n tenir-suite create secret generic git-server-admin \
   --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl apply -f "${here}/git-server.yaml"
 kubectl -n tenir-suite rollout status deployment/git-server --timeout=5m
+
+# The issuer the API server names, as the keeper will read it.
+if [[ -n "${TENIR_SUITE_ISSUER:-}" ]]; then
+  named="$(kubectl get --raw /.well-known/openid-configuration | sed -n 's/.*"issuer":"\([^"]*\)".*/\1/p')"
+  if [[ "${named}" != "${TENIR_SUITE_ISSUER}" ]]; then
+    echo "The API server names the issuer ${named:-(none)}, not TENIR_SUITE_ISSUER=${TENIR_SUITE_ISSUER}" >&2
+    exit 1
+  fi
+  echo "The API server names the issuer ${named} for service account tokens"
+fi
 
 echo "The suite's cluster is up: KUBECONFIG=${KUBECONFIG}, context kind-${cluster}, registry ${registry} and S3 store tenir-any-s3 on network ${network}"

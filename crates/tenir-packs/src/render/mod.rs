@@ -159,6 +159,16 @@ fn check_against(
     mismatches
 }
 
+/// Whether the template `entry` of `pack` renders from the parameter
+/// `parameter` through the renderer, which reads the parameter into values
+/// of its own rather than the template reading `params.<name>`.
+pub fn renders_from(pack: &str, entry: &str, parameter: &str) -> bool {
+    match (pack, parameter) {
+        ("door", door::ISSUER_PARAMETER) => door::ISSUER_RENDERS.contains(&entry),
+        _ => false,
+    }
+}
+
 /// The generated tree of `cluster`. A cluster without a platform file has
 /// none yet.
 pub fn render(

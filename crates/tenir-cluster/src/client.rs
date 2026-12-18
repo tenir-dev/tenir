@@ -57,7 +57,7 @@ pub enum Error {
 /// A cluster client that can only read.
 #[derive(Clone)]
 pub struct Reader {
-    client: Client,
+    pub(crate) client: Client,
 }
 
 /// Who a client acts as, instead of the kubeconfig's own user, by

@@ -289,6 +289,38 @@ fn scrubbed(raw: &str) -> String {
     .into_owned()
 }
 
+/// The most of what a server said, in characters, that a check's evidence
+/// repeats.
+pub const SAID_CHARS: usize = 300;
+
+/// What a server said in the body of an answer that failed, such as the key
+/// relay's reason for serving no key, fit to be repeated in a check's
+/// evidence, and so in a pull request and a decision: its first line that
+/// says anything, of letters, digits, spaces and `.,:;/'()=+%-` alone, each
+/// other character a `?`, at most [`SAID_CHARS`] of them. It is another
+/// pod's output: nothing in it may format, link or mention. It holds no
+/// backtick, so the evidence puts it in a code span that it cannot close,
+/// and a URL in it is no link.
+pub fn said(body: &str) -> Option<String> {
+    let line = body.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut words: String = line
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || " .,:;/'()=+%-".contains(c) {
+                c
+            } else {
+                '?'
+            }
+        })
+        .take(SAID_CHARS + 1)
+        .collect();
+    if words.chars().count() > SAID_CHARS {
+        words = words.chars().take(SAID_CHARS).collect();
+        words.push_str("...");
+    }
+    Some(words)
+}
+
 /// The kubelet's message about a pull, fit to be said: on one line, with
 /// nothing in it that could carry a credential (a URL's user-info, a
 /// query's values, a `Bearer` or `Basic` value, a long token-like word),
@@ -445,14 +477,15 @@ pub trait Probe {
     ) -> impl Future<Output = Result<Vec<String>, String>> + Send;
     /// How many trust bundles the signer publishes.
     fn trust_bundles(&self, signer: &str) -> impl Future<Output = Result<usize, String>> + Send;
-    /// The HTTP status of a GET, or why no answer came.
+    /// The HTTP status of a GET and the start of its body, or why no answer
+    /// came.
     fn http(
         &self,
         namespace: &str,
         service: &str,
         port: u16,
         path: &str,
-    ) -> impl Future<Output = Result<Result<u16, String>, String>> + Send;
+    ) -> impl Future<Output = Result<Result<(u16, String), String>, String>> + Send;
     /// Every pod behind a Service's port, from the endpoint slices that the
     /// cluster's own endpoint slice controller made for it, but the ones
     /// that are terminating; none when the Service is not there.
@@ -1228,8 +1261,15 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                 let url = format!("http://{service}.{namespace}.svc:{port}{path}");
                 (
                     match self.probe.http(namespace, service, *port, path).await {
-                        Ok(Ok(200)) => record(name, Passed, format!("{url} answered 200")),
-                        Ok(Ok(code)) => record(name, Failed, format!("{url} answered {code}")),
+                        Ok(Ok((200, _))) => record(name, Passed, format!("{url} answered 200")),
+                        Ok(Ok((code, body))) => record(
+                            name,
+                            Failed,
+                            match said(&body) {
+                                Some(words) => format!("{url} answered {code}, saying: `{words}`"),
+                                None => format!("{url} answered {code}"),
+                            },
+                        ),
                         Ok(Err(why)) => {
                             record(name, Failed, format!("{url} did not answer: {why}"))
                         }

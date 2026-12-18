@@ -1,0 +1,12 @@
+# Tenir's settings change of a door in place, whose issuer is not the one
+# the cluster's API server names now: serviceAccountIssuer, and the door's
+# Deployment and ConfigMap that render from it. The parameter decides who
+# may reach the door, reach, which the charter asks ops for; ops approved.
+base: agents-tried
+author: tenir[bot]
+approvals: [avery]
+passes: true
+expect:
+  - { change: "component lab/door reconfigured: serviceAccountIssuer", outcome: allowed, class: reach, why: approved by avery }
+  - { change: generated platform/lab/system/door/config.yaml changed, outcome: allowed, why: what its sources render to }
+  - { change: generated platform/lab/system/door/door.yaml changed, outcome: allowed, why: what its sources render to }

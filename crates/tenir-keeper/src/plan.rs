@@ -49,6 +49,30 @@ pub const DOOR_IDENTITY: &str = "spiffe://cluster.local/ns/tenir-door/sa/door";
 /// refuses a change to a StatefulSet's volume claim.
 const MADE_ONCE: [&str; 2] = ["databaseVolumeSize", "databaseStorageClass"];
 
+/// The door's parameter for the issuer of the cluster's service account
+/// tokens, which the door trusts: the planner fills it from what the API
+/// server names ([`Issuer`]).
+pub const DOOR_ISSUER: &str = tenir_packs::render::door::ISSUER_PARAMETER;
+
+/// The issuer of the cluster's service account tokens, as the keeper read
+/// it from the API server's discovery document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Issuer {
+    /// The issuer the API server names.
+    Read(String),
+    /// Why it could not be read: the keeper has not read it once since it
+    /// started.
+    Unread(String),
+}
+
+/// Kubernetes' own issuer, which a cluster whose API server names no other
+/// has, and the door's default.
+impl Default for Issuer {
+    fn default() -> Self {
+        Issuer::Read(tenir_packs::render::door::DEFAULT_ISSUER.to_owned())
+    }
+}
+
 /// What the planner knows about the cluster and Tenir beyond the record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inputs {
@@ -75,6 +99,9 @@ pub struct Inputs {
     /// Whether the keeper reads the registry with its read Secret and never
     /// without it.
     pub registry_read: bool,
+    /// The issuer of the cluster's service account tokens, which the door
+    /// trusts.
+    pub issuer: Issuer,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -230,6 +257,10 @@ pub struct Plan {
     /// brings, for the upgrade's words for ops.
     #[serde(skip)]
     pub declined_before: BTreeMap<String, String>,
+    /// By pack, a component the workloads need that the plan holds instead
+    /// of installing it, and why: what an agent that needs it waits for.
+    #[serde(skip)]
+    pub held: BTreeMap<String, String>,
 }
 
 impl Plan {
@@ -470,12 +501,27 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         }
         wanted.push(("ax", "Tasks are AX tasks.", ax));
     }
+    let platform = record.platforms.get(cluster);
+    let mut blocked = Vec::new();
+    let mut held = BTreeMap::new();
     if agents {
-        wanted.push((
-            "door",
-            "Agents are served through the door.",
-            BTreeMap::new(),
-        ));
+        let found = platform.and_then(|p| p.components.iter().find(|c| c.pack.as_str() == "door"));
+        let substrate = substrate_namespace(packs, platform);
+        match door_parameters(packs, found, &inputs.issuer, &substrate) {
+            DoorIssuer::Set(parameters) => {
+                wanted.push(("door", "Agents are served through the door.", parameters));
+            }
+            DoorIssuer::Kept(parameters, why) => {
+                if let Some(why) = why {
+                    blocked.push(format!("The door keeps the issuer it trusts: {why}"));
+                }
+                wanted.push(("door", "Agents are served through the door.", parameters));
+            }
+            DoorIssuer::Held(why) => {
+                blocked.push(format!("The door is not installed: {why}"));
+                held.insert("door".to_owned(), why);
+            }
+        }
     }
     for name in &inputs.also {
         // Tenir itself runs with the keeper's own image and record.
@@ -512,13 +558,11 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         ));
     }
 
-    let platform = record.platforms.get(cluster);
     // Settings are compared only where agents are or were: a task-only
     // platform plans what it always did.
     let compare = agents || platform.is_some_and(had_agents);
     let mut components = Vec::new();
     let mut settings = Vec::new();
-    let mut blocked = Vec::new();
     let mut declined_before = BTreeMap::new();
     for (pack_name, reason, mut parameters) in wanted {
         let Some(pack) = packs.get(pack_name) else {
@@ -702,6 +746,149 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         summary,
         blocked,
         declined_before,
+        held,
+    }
+}
+
+/// What the plan does with the door's issuer.
+enum DoorIssuer {
+    /// The door's parameters.
+    Set(BTreeMap<String, Parameter>),
+    /// A door in place keeps the parameters it has, and why, when that is
+    /// for more than a read that failed: the next read may work.
+    Kept(BTreeMap<String, Parameter>, Option<String>),
+    /// No door is installed, and why.
+    Held(String),
+}
+
+/// The namespace Agent Substrate runs in: its component's, or its pack's
+/// default.
+fn substrate_namespace(packs: &Index, platform: Option<&tenir_record::Platform>) -> String {
+    let set = platform
+        .and_then(|p| {
+            p.components
+                .iter()
+                .find(|c| c.pack.as_str() == "agent-substrate")
+        })
+        .and_then(|c| match c.parameters.get("namespace") {
+            Some(Parameter::Text(namespace)) if !namespace.is_empty() => Some(namespace.clone()),
+            _ => None,
+        });
+    set.or_else(|| {
+        packs
+            .get("agent-substrate")?
+            .parameters
+            .iter()
+            .find(|p| p.name == "namespace")?
+            .default
+            .clone()
+    })
+    .unwrap_or_else(|| "ate-system".to_owned())
+}
+
+/// The door's parameters for the issuer `issuer` of the cluster's service
+/// account tokens, when `found` is the door in `platform.yaml`, if any, and
+/// Agent Substrate runs in `substrate`: the issuer the API server names
+/// when it is not the pack's default, and nothing when it is, so that a
+/// cluster with Kubernetes' own issuer gets the door it always did.
+///
+/// The issuer is not taken when it cannot be read, or when it is Agent
+/// Substrate's own issuer of actor tokens, since the door tells a pod from
+/// an actor by its token's issuer: a door in place keeps the value it has,
+/// and a new one is not installed, with why. The key relay serves no key
+/// while the API server names another issuer than the door's, so a door
+/// installed on a guess would refuse every pod's token.
+fn door_parameters(
+    packs: &Index,
+    found: Option<&Component>,
+    issuer: &Issuer,
+    substrate: &str,
+) -> DoorIssuer {
+    let default = packs
+        .get("door")
+        .and_then(|pack| pack.parameters.iter().find(|p| p.name == DOOR_ISSUER))
+        .and_then(|p| p.default.clone())
+        .unwrap_or_else(|| tenir_packs::render::door::DEFAULT_ISSUER.to_owned());
+    let actor = tenir_packs::render::door::actor_issuer(substrate);
+    let (refused, said) = match issuer {
+        Issuer::Read(read) if *read == default => return DoorIssuer::Set(BTreeMap::new()),
+        Issuer::Read(read) if *read == actor => (
+            format!(
+                "the cluster's API server names {actor} as the issuer of service account tokens, which is Agent Substrate's own issuer of actor tokens, and the door tells a pod from an actor by the issuer of its token: Tenir does not give the door that issuer"
+            ),
+            true,
+        ),
+        Issuer::Read(read) => {
+            return DoorIssuer::Set(BTreeMap::from([(
+                DOOR_ISSUER.to_owned(),
+                Parameter::Text(read.clone()),
+            )]));
+        }
+        Issuer::Unread(why) => (
+            format!(
+                "the keeper could not read which issuer the cluster's API server names for service account tokens ({why}), and the door trusts the pod tokens of one issuer alone, so Tenir does not install it on a guess. The keeper reads it again at each tick"
+            ),
+            false,
+        ),
+    };
+    match found {
+        Some(door) => DoorIssuer::Kept(
+            door.parameters
+                .get(DOOR_ISSUER)
+                .map(|value| (DOOR_ISSUER.to_owned(), value.clone()))
+                .into_iter()
+                .collect(),
+            said.then_some(refused),
+        ),
+        None => DoorIssuer::Held(refused),
+    }
+}
+
+/// Whether the plan of `cluster` may want the door: the record has an
+/// agent, accepted, declared or placed, or the platform has the door. The
+/// keeper reads the cluster's issuer only then, so that a platform of tasks
+/// alone does what it always did.
+pub fn may_want_door(record: &Snapshot, cluster: &Name) -> bool {
+    record
+        .platforms
+        .get(cluster)
+        .is_some_and(|p| !p.agents.is_empty() || p.component("door").is_some())
+        || record
+            .workloads
+            .values()
+            .any(|dir| dir.workload.workload_type == WorkloadType::Agent)
+}
+
+/// The words for ops of the door's issuer in `planned`, the door's install
+/// or upgrade, when `before` is the door as `platform.yaml` holds it: the
+/// issuer it trusts, when it is not Kubernetes' own, and the one it
+/// trusted before, when an upgrade changes it.
+pub fn issuer_words(planned: &Planned, before: Option<&Component>) -> Option<String> {
+    if planned.component.pack.as_str() != "door" || planned.phase == Phase::Remove {
+        return None;
+    }
+    let to = planned.component.parameters.get(DOOR_ISSUER);
+    let from = before.and_then(|c| c.parameters.get(DOOR_ISSUER));
+    let named = |value: Option<&Parameter>| match value {
+        Some(Parameter::Text(issuer)) => issuer.clone(),
+        _ => format!(
+            "{}, Kubernetes' own",
+            tenir_packs::render::door::DEFAULT_ISSUER
+        ),
+    };
+    match planned.phase {
+        Phase::Install => to.map(|_| {
+            format!(
+                "The door trusts the pod tokens of the issuer {}, which the cluster's API server names in its discovery document for service account tokens, instead of Kubernetes' own default: a pod with a token of that issuer and an account an agent lists may call that agent.",
+                named(to)
+            )
+        }),
+        _ if to == from => None,
+        _ => Some(format!(
+            "The door trusts the pod tokens of the issuer {}, which the cluster's API server names now, instead of {}: this upgrade changes who may reach the door, as a settings change of its issuer would. Until it merges, the door's key relay serves no key, so no caller with a pod's token reaches an agent, while actors' tokens still verify.",
+            named(to),
+            named(from)
+        )),
     }
 }
 
@@ -744,6 +931,7 @@ fn compared(pack: &str, agents: bool) -> &'static [&'static str] {
             "agentTeams",
         ],
         "worker-pool" => &["preStopSeconds", "size", "workerCpu", "workerMemory"],
+        "door" => &[DOOR_ISSUER],
         _ => &[],
     }
 }
@@ -867,9 +1055,14 @@ fn settings_of(
                 .filter(|c| {
                     step.renders.iter().any(|entry| {
                         !entry.starts_with("upstream/")
-                            && packs
+                            && (packs
                                 .file(pack.name.as_str(), &format!("templates/{entry}"))
                                 .is_some_and(|text| uses(text, &c.parameter))
+                                || tenir_packs::render::renders_from(
+                                    pack.name.as_str(),
+                                    entry,
+                                    &c.parameter,
+                                ))
                     })
                 })
                 .map(|c| (c.undo, c.class))
@@ -1053,6 +1246,20 @@ pub(crate) fn settings_words(settings: &Settings, agents: bool) -> Vec<String> {
                     }
                 ),
             }),
+            DOOR_ISSUER => {
+                let issuer = |value: Option<&Parameter>| match value {
+                    Some(Parameter::Text(issuer)) => issuer.clone(),
+                    _ => format!(
+                        "{}, Kubernetes' own",
+                        tenir_packs::render::door::DEFAULT_ISSUER
+                    ),
+                };
+                lines.push(format!(
+                    "The door trusts the pod tokens of the issuer {}, which the cluster's API server names now, instead of {}. Until this change merges, the door's key relay serves no key, since the API server names another issuer than the door's: the door refuses every pod's token, so no caller with a pod's token reaches an agent, while actors' tokens still verify. Once Argo CD applies the change, the door's pods roll, each draining its requests in flight, and the door verifies the new issuer's pod tokens. Agent Substrate's own API server is another matter: it keeps the issuer it wrote into its settings when it was first installed, so it goes on refusing the new issuer's tokens, the session drivers' and the access Job's among them, until its settings are written again, which Tenir does not do; until then new sessions fail.",
+                    issuer(change.to.as_ref()),
+                    issuer(change.from.as_ref())
+                ));
+            }
             _ => pool = true,
         }
     }
@@ -1617,9 +1824,17 @@ pub(crate) fn privileges(pack: &Pack, component: &Component) -> Vec<String> {
             "AX's server reads Secrets in every namespace, as upstream's manifests ask.".into(),
         ],
         "argo-cd" => vec!["Argo CD applies system/ with cluster-wide rights.".into()],
-        "door" => vec![
-            "Its Envoy holds the identity that Agent Substrate's router admits, and sends a request to an actor only as the team's session driver names it.".into(),
-        ],
+        "door" => {
+            let mut lines = vec![
+                "Its Envoy holds the identity that Agent Substrate's router admits, and sends a request to an actor only as the team's session driver names it.".to_owned(),
+            ];
+            if let Some(Parameter::Text(issuer)) = component.parameters.get(DOOR_ISSUER) {
+                lines.push(format!(
+                    "It trusts the pod tokens of the issuer {issuer}, which the cluster's API server names in its discovery document, instead of Kubernetes' own default: a pod with a token of that issuer and a caller's account may reach the agents that list it."
+                ));
+            }
+            lines
+        }
         _ => Vec::new(),
     }
 }
