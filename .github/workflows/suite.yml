@@ -32,6 +32,10 @@ on:
         type: choice
         options: ["1", "2"]
         default: "1"
+      issuer:
+        description: The issuer of service account tokens that the kind cluster's API server names, an https URL, as a managed cluster's API server names its own (suite/cluster/substrate-issuer.patch). Empty keeps Kubernetes' own. A candidate's acceptance ignores it.
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -189,6 +193,7 @@ jobs:
           GOTOOLCHAIN: auto
           SCENARIOS: ${{ matrix.scenarios }}
           TENIR_SUITE_NODES: ${{ matrix.nodes }}
+          TENIR_SUITE_ISSUER: ${{ inputs.issuer }}
         run: |
           # A step's shell is bash -e without pipefail: without this, the
           # status would be tee's (suite run 48793786085 lost a 3 so).

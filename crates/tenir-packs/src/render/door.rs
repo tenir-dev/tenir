@@ -268,6 +268,13 @@ pub const DRIVER_KEEPALIVE_TIMEOUT: &str = "2s";
 pub const DRIVER_DNS_REFRESH: &str = "2s";
 /// The API server's issuer, unless the pack's parameter says another.
 pub const DEFAULT_ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
+/// The pack's parameter for the API server's issuer, which the keeper fills
+/// from the API server's discovery document.
+pub const ISSUER_PARAMETER: &str = "serviceAccountIssuer";
+/// The templates that render from the issuer, through [`config_of`]: the
+/// Deployment, whose key relay is given it ([`key_relay_args`]), and the
+/// ConfigMap, whose listeners trust its tokens.
+pub const ISSUER_RENDERS: [&str; 2] = ["door.yaml", "config.yaml"];
 
 /// How many requests one running session of an agent can usefully have in
 /// flight at the router at once, for a team's budget ([`team_budget`]).
@@ -995,7 +1002,7 @@ pub(super) fn config_of(platform: &Platform, packs: &Index) -> Config {
     }
     let substrate =
         parameter("agent-substrate", "namespace").unwrap_or_else(|| "ate-system".into());
-    let issuer = parameter("door", "serviceAccountIssuer").unwrap_or_else(|| DEFAULT_ISSUER.into());
+    let issuer = parameter("door", ISSUER_PARAMETER).unwrap_or_else(|| DEFAULT_ISSUER.into());
     let keeper = parameter("tenir", "namespace").unwrap_or_else(|| "tenir-system".into());
     let mut config = config(&agents(platform), &substrate, &issuer);
     config.keeper = keeper;

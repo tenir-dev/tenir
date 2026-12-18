@@ -136,6 +136,7 @@ fn inputs() -> Inputs {
         also: vec!["tenir".into()],
         registry_endpoints: Vec::new(),
         registry_read: false,
+        issuer: Default::default(),
     }
 }
 
@@ -1749,9 +1750,9 @@ impl tenir_keeper::checks::platform::Probe for Door {
         _: &str,
         _: u16,
         _: &str,
-    ) -> Result<Result<u16, String>, String> {
+    ) -> Result<Result<(u16, String), String>, String> {
         self.read(namespace);
-        Ok(Ok(200))
+        Ok(Ok((200, String::new())))
     }
     async fn job(
         &self,

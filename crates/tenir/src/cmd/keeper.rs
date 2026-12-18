@@ -320,6 +320,7 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
                 .map(ToString::to_string)
                 .collect(),
             registry_read: args.registry_read.is_some(),
+            issuer: Default::default(),
         };
         let checks = PlatformChecks::new(KubeProbe {
             reader: reader.clone(),
@@ -355,6 +356,11 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
         };
         let mut keeper = Core::new(cluster, github, source, packs)
             .with(ArgoCd::new(&reader).pinning_with(&writer), checks, inputs)
+            // The door trusts the issuer the API server names: the keeper
+            // reads it with its own account at each tick.
+            .with_issuers(std::sync::Arc::new(tenir_keeper::issuer::ClusterIssuer {
+                reader: reader.clone(),
+            }))
             .with_ax(std::sync::Arc::new(tenir_keeper::ax_sync::AxAt(
                 args.ax_endpoint.clone(),
             )))

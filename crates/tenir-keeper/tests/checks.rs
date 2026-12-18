@@ -54,6 +54,7 @@ fn built_with(packs: &Index, tree: &str, also: &[&str]) -> Snapshot {
         also: also.iter().map(|a| (*a).to_owned()).collect(),
         registry_endpoints: Vec::new(),
         registry_read: false,
+        issuer: Default::default(),
     };
     let planned = plan(&record, &lab(), packs, &inputs);
     let platform = record.platforms.get_mut(&lab()).unwrap();
@@ -85,6 +86,8 @@ struct Fake {
     ready: BTreeMap<(String, String), i64>,
     images: BTreeMap<(String, String), Vec<String>>,
     missing: BTreeSet<(String, String)>,
+    /// What a GET answers, by path, where not 200: the status and the body.
+    answers: BTreeMap<String, (u16, String)>,
     extra: Vec<(String, LiveObject)>,
     unreachable: bool,
     canary_fails: bool,
@@ -208,6 +211,7 @@ impl Fake {
             ready: BTreeMap::new(),
             images,
             missing: BTreeSet::new(),
+            answers: BTreeMap::new(),
             extra: Vec::new(),
             unreachable: false,
             canary_fails: false,
@@ -401,13 +405,16 @@ impl Probe for Fake {
         service: &str,
         _: u16,
         path: &str,
-    ) -> Result<Result<u16, String>, String> {
+    ) -> Result<Result<(u16, String), String>, String> {
         let key = (namespace.to_owned(), service.to_owned());
-        let _ = path;
         Ok(if self.missing.contains(&key) {
             Err("connection refused".into())
         } else {
-            Ok(200)
+            Ok(self
+                .answers
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| (200, String::new())))
         })
     }
     async fn endpoints(
@@ -2222,6 +2229,61 @@ async fn a_door_pod_whose_envoy_cannot_pull_says_nothing_of_the_pull_secret() {
         "no key-relay container of tenir-door waits to pull its image"
     );
     assert_eq!(row.len(), 5, "the other checks are asked: {row:#?}");
+}
+
+/// A key relay that serves no key says why, and the check's evidence
+/// repeats it, on one line, of plain characters, so that the undo's pull
+/// request and the decision say why the door failed.
+#[tokio::test]
+async fn a_key_check_that_fails_says_what_the_relay_said() {
+    let packs = Index::builtin().unwrap();
+    let (record, mut fake) = with_a_door(&packs);
+    fake.answers.insert(
+        "/keys/pod".into(),
+        (
+            503,
+            "serving no key set: the API server's discovery document names the issuer https://issuer.example/v1/clusters/c, not https://kubernetes.default.svc.cluster.local; the keys it serves are another issuer's\n".into(),
+        ),
+    );
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    let found = row.iter().find(|r| r.name == "door/pod-keys").unwrap();
+    assert_eq!(found.result, CheckResult::Failed, "{}", found.evidence);
+    assert_eq!(
+        found.evidence,
+        "http://door-status.tenir-door.svc:8090/keys/pod answered 503, saying: serving no key set: the API server's discovery document names the issuer https://issuer.example/v1/clusters/c, not https://kubernetes.default.svc.cluster.local; the keys it serves are another issuer's"
+    );
+    // What another pod says cannot format, link or mention, nor run on.
+    let (record, mut fake) = with_a_door(&packs);
+    fake.answers.insert(
+        "/keys/actor".into(),
+        (
+            502,
+            format!(
+                "\n\n  <b>[click](https://x.example)</b> `@ops` #1 **now**\nsecond line {}",
+                "z".repeat(400)
+            ),
+        ),
+    );
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    let found = row.iter().find(|r| r.name == "door/actor-keys").unwrap();
+    assert_eq!(found.result, CheckResult::Failed, "{}", found.evidence);
+    assert_eq!(
+        found.evidence,
+        "http://door-status.tenir-door.svc:8090/keys/actor answered 502, saying: ?b??click?(https://x.example)?/b? ??ops? ?1 ??now??"
+    );
+    let words = tenir_keeper::checks::platform::said(&"y".repeat(400)).unwrap();
+    assert_eq!(words.len(), tenir_keeper::checks::platform::SAID_CHARS + 3);
+    assert!(words.ends_with("..."));
+    // An answer with no body says only its code, as before.
+    let (record, mut fake) = with_a_door(&packs);
+    fake.answers
+        .insert("/keys/pod".into(), (503, "\r\n".into()));
+    let row = checks(fake).platform(&record, &lab(), &packs).await;
+    let found = row.iter().find(|r| r.name == "door/pod-keys").unwrap();
+    assert_eq!(
+        found.evidence,
+        "http://door-status.tenir-door.svc:8090/keys/pod answered 503"
+    );
 }
 
 #[tokio::test]

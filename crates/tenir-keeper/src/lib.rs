@@ -30,6 +30,7 @@ pub mod evidence;
 pub mod execute;
 pub mod expiry;
 pub mod images;
+pub mod issuer;
 mod leftover;
 pub mod look;
 pub mod r#loop;
@@ -364,6 +365,14 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// always sets it; without it, as in tests that do not look, nothing is
     /// looked for.
     pub images: Option<Arc<dyn images::Images>>,
+    /// Where the keeper reads the issuer of the cluster's service account
+    /// tokens, at each tick, for the door: `tenir keeper` always sets it;
+    /// without it, as in tests that do not look, the planner takes
+    /// `inputs.issuer`.
+    pub issuers: Option<Arc<dyn issuer::ReadIssuer>>,
+    /// What the reads of the issuer found: the last issuer read, kept while
+    /// a later read fails.
+    issuer_kept: Mutex<issuer::Kept>,
     /// For each of Tenir's pull requests, the head and the approvals at
     /// which the keeper last asked the gate to judge it again.
     asked: Mutex<BTreeMap<u64, (Revision, Vec<String>)>>,
@@ -482,6 +491,7 @@ impl<H, S> Keeper<H, S> {
                 also: Vec::new(),
                 registry_endpoints: Vec::new(),
                 registry_read: false,
+                issuer: Default::default(),
             },
             ax: None,
             ax_synced: Mutex::new(None),
@@ -505,6 +515,8 @@ impl<H, S> Keeper<H, S> {
             engine: Arc::new(tenir_engine::NoEngine),
             releases: None,
             images: None,
+            issuers: None,
+            issuer_kept: Mutex::new(issuer::Kept::default()),
             asked: Mutex::new(BTreeMap::new()),
             build_checks: Mutex::new(BTreeMap::new()),
             open_read: Mutex::new(None),
@@ -639,6 +651,8 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             engine: self.engine,
             releases: self.releases,
             images: self.images,
+            issuers: self.issuers,
+            issuer_kept: self.issuer_kept,
             asked: self.asked,
             build_checks: self.build_checks,
             open_read: Mutex::new(None),
@@ -697,7 +711,68 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
         if inputs.today.is_some() {
             inputs.today = Some(jiff::Timestamp::now().strftime("%Y-%m-%d").to_string());
         }
+        if self.issuers.is_some() {
+            inputs.issuer = self
+                .issuer_kept
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .issuer()
+                .unwrap_or_else(|| plan::Issuer::Unread("the keeper has not read it yet".into()));
+        }
         inputs
+    }
+
+    /// The same keeper, reading the issuer of the cluster's service account
+    /// tokens at each tick.
+    pub fn with_issuers(mut self, issuers: Arc<dyn issuer::ReadIssuer>) -> Self {
+        self.issuers = Some(issuers);
+        self
+    }
+
+    /// Reads the issuer of the cluster's service account tokens again, for
+    /// this tick's plan. A read that fails after one that worked is said
+    /// once, and the plan keeps the issuer read before.
+    async fn read_issuer(&self) {
+        let Some(issuers) = &self.issuers else {
+            return;
+        };
+        let read = issuers.read().await;
+        let mut kept = self
+            .issuer_kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = kept.clone();
+        kept.take(read);
+        if kept.issuer() != before.issuer() || kept.failing() != before.failing() {
+            match (kept.issuer(), kept.failing()) {
+                (Some(plan::Issuer::Read(issuer)), None) => eprintln!(
+                    "tenir keeper: the cluster's API server names the issuer {issuer} for service account tokens"
+                ),
+                (Some(plan::Issuer::Read(issuer)), Some(why)) => eprintln!(
+                    "tenir keeper: reading the issuer of service account tokens failed: {why}; the keeper plans with {issuer}, read before"
+                ),
+                (Some(plan::Issuer::Unread(why)), _) => eprintln!(
+                    "tenir keeper: reading the issuer of service account tokens failed: {why}; no door is installed until it is read"
+                ),
+                (None, _) => {}
+            }
+        }
+    }
+
+    /// Whether `change` is a change of the door while the keeper could not
+    /// read the issuer: it is not closed as one the record no longer leads
+    /// to, since the plan holds the door only until the issuer is read.
+    fn door_waits_for_the_issuer(&self, change: &ChangeStatus) -> bool {
+        matches!(self.inputs_now().issuer, plan::Issuer::Unread(_))
+            && change
+                .change
+                .branch
+                .strip_prefix(&self.branch_prefix)
+                .is_some_and(|entry| {
+                    ["install-door-", "upgrade-door-", "settings-door-"]
+                        .iter()
+                        .any(|stem| entry.starts_with(stem))
+                })
     }
 
     pub fn with_runs(mut self, runs: Arc<dyn runs::Runs>) -> Self {
@@ -2938,6 +3013,7 @@ where
         }
         self.forget_open();
         self.closed.forget();
+        self.read_issuer().await;
         let head = self.host.head().await?;
         // A commit on main that did not pass the gate never reaches the
         // cluster: the keeper judges it first, and Tenir moves nothing on
@@ -3080,7 +3156,9 @@ where
                     change: change.change.number,
                     revision: revision.0,
                 });
-            } else if !self.host.behind(&change.head).await? {
+            } else if !self.host.behind(&change.head).await?
+                || self.door_waits_for_the_issuer(change)
+            {
                 return Ok(self.waiting(change.clone()).await);
             } else {
                 self.catch_up(Some(change.clone()));

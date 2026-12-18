@@ -190,15 +190,15 @@ const AGENTS_NEED: [(&str, &str); 3] = [
 ];
 
 /// The changes of the plan that are still to come, by pack, with what each
-/// is: one that ops declined and that the plan still asks, or one
-/// that waits. An agent is not placed while one of the components it needs
-/// has one.
+/// is: one that ops declined and that the plan still asks, one
+/// that waits, or a component the plan holds, with why. An agent is not
+/// placed while one of the components it needs has one.
 pub fn pending(
     record: &Snapshot,
     cluster: &Name,
     plan: &crate::plan::Plan,
 ) -> BTreeMap<String, String> {
-    let mut pending = BTreeMap::new();
+    let mut pending = plan.held.clone();
     for settings in &plan.settings {
         let declined = execute::declined(record, cluster, &settings.stem());
         pending.insert(

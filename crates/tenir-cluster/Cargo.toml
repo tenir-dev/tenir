@@ -17,6 +17,7 @@ readme.workspace = true
 rustls.workspace = true
 futures.workspace = true
 http.workspace = true
+http-body-util.workspace = true
 jiff.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
@@ -24,12 +25,12 @@ serde.workspace = true
 serde_json.workspace = true
 tenir-record.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
 tower.workspace = true
 
 [dev-dependencies]
 insta = { workspace = true, features = ["json"] }
 tempfile.workspace = true
-tokio.workspace = true
 wiremock.workspace = true
 
 [lints]

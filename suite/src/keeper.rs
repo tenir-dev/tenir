@@ -65,7 +65,7 @@ impl Probe for SuiteProbe<'_> {
         service: &str,
         port: u16,
         path: &str,
-    ) -> Result<Result<u16, String>, String> {
+    ) -> Result<Result<(u16, String), String>, String> {
         let forward = match self
             .cluster
             .port_forward(namespace, &format!("svc/{service}"), port)
@@ -83,13 +83,18 @@ impl Probe for SuiteProbe<'_> {
                 .write_all(request.as_bytes())
                 .await
                 .map_err(|e| e.to_string())?;
-            let mut head = [0u8; 64];
-            let read = stream.read(&mut head).await.map_err(|e| e.to_string())?;
-            let line = String::from_utf8_lossy(&head[..read]).into_owned();
-            line.split_whitespace()
-                .nth(1)
-                .and_then(|code| code.parse::<u16>().ok())
-                .ok_or_else(|| format!("not an HTTP answer: {line:?}"))
+            // The head and the start of the body, which says why a
+            // request failed, as the keeper's own probe reads them.
+            let mut answer = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while answer.len() < 4096 {
+                let read = stream.read(&mut buffer).await.map_err(|e| e.to_string())?;
+                if read == 0 {
+                    break;
+                }
+                answer.extend_from_slice(&buffer[..read]);
+            }
+            tenir_keeper::checks::probe::http_answer(&answer)
         };
         Ok(tokio::time::timeout(Duration::from_secs(10), ask)
             .await

@@ -408,9 +408,14 @@ fn text(e: impl Display) -> String {
     e.to_string()
 }
 
+/// The most of an answer [`get`] reads: its head, and the start of a body
+/// that says why a request failed.
+const ANSWER_AT_MOST: usize = 4096;
+
 /// The HTTP status of a GET to `address` on `port`, with `host` as the
-/// request's host, or why no answer came within 5 seconds.
-async fn get(address: &str, host: &str, port: u16, path: &str) -> Result<u16, String> {
+/// request's host, and its body as far as the first [`ANSWER_AT_MOST`]
+/// bytes of the answer hold it, or why no answer came within 5 seconds.
+async fn get(address: &str, host: &str, port: u16, path: &str) -> Result<(u16, String), String> {
     let ask = async {
         let mut stream = tokio::net::TcpStream::connect((address, port))
             .await
@@ -418,17 +423,53 @@ async fn get(address: &str, host: &str, port: u16, path: &str) -> Result<u16, St
         let request =
             format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
         stream.write_all(request.as_bytes()).await.map_err(text)?;
-        let mut head = [0u8; 64];
-        let read = stream.read(&mut head).await.map_err(text)?;
-        let line = String::from_utf8_lossy(&head[..read]).into_owned();
-        line.split_whitespace()
-            .nth(1)
-            .and_then(|code| code.parse::<u16>().ok())
-            .ok_or_else(|| format!("not an HTTP answer: {line:?}"))
+        let mut answer = Vec::with_capacity(512);
+        let mut buffer = [0u8; 1024];
+        while answer.len() < ANSWER_AT_MOST {
+            let room = (ANSWER_AT_MOST - answer.len()).min(buffer.len());
+            let read = stream.read(&mut buffer[..room]).await.map_err(text)?;
+            if read == 0 {
+                break;
+            }
+            answer.extend_from_slice(&buffer[..read]);
+            // The status line is all a 200 needs.
+            if answer.starts_with(b"HTTP/1.1 200 ") || answer.starts_with(b"HTTP/1.0 200 ") {
+                break;
+            }
+        }
+        http_answer(&answer)
     };
     tokio::time::timeout(Duration::from_secs(5), ask)
         .await
         .unwrap_or_else(|_| Err("no answer within 5 seconds".into()))
+}
+
+/// The status and the body of an HTTP/1 answer, as far as `answer` holds
+/// it. A chunked body's first chunk is its body here.
+pub fn http_answer(answer: &[u8]) -> Result<(u16, String), String> {
+    let text = String::from_utf8_lossy(answer);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let line = head.lines().next().unwrap_or_default();
+    let code = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| {
+            let start: String = line.chars().take(64).collect();
+            format!("not an HTTP answer: {start:?}")
+        })?;
+    let chunked = head.lines().any(|h| {
+        h.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.trim().eq_ignore_ascii_case("chunked")
+        })
+    });
+    let body = if chunked {
+        body.split_once("\r\n").map_or("", |(_, rest)| rest)
+    } else {
+        body
+    };
+    Ok((code, body.to_owned()))
 }
 
 /// The label of an endpoint slice that names who made it, and the value the
@@ -1206,7 +1247,7 @@ impl Probe for KubeProbe {
         service: &str,
         port: u16,
         path: &str,
-    ) -> Result<Result<u16, String>, String> {
+    ) -> Result<Result<(u16, String), String>, String> {
         let host = format!("{service}.{namespace}.svc");
         Ok(get(&host, &host, port, path).await)
     }
