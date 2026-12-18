@@ -61,9 +61,14 @@ git -C "${substrate}" apply "${here}/substrate-nodes.patch"
 # service account tokens, as a managed cluster's names its own; Kubernetes'
 # own, https://kubernetes.default.svc.cluster.local, when unset
 # (substrate-issuer.patch). The keeper reads it from the API server and
-# gives it to the door it installs.
+# gives it to the door it installs. It must be an https address the
+# cluster's pods reach and that serves the discovery document, as a managed
+# cluster's issuer is, such as https://kubernetes.default.svc: Agent
+# Substrate's API server fetches the issuer's keys there, and with a
+# made-up host it refuses every pod's token, so its own install fails
+# (docs/reference/upstream.md).
 if [[ -n "${TENIR_SUITE_ISSUER:-}" && ! "${TENIR_SUITE_ISSUER}" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~%/-]*)?$ ]]; then
-  echo "TENIR_SUITE_ISSUER must be an https URL, such as https://issuer.tenir-suite.example/clusters/lab" >&2
+  echo "TENIR_SUITE_ISSUER must be an https URL that the cluster's pods reach, such as https://kubernetes.default.svc" >&2
   exit 1
 fi
 git -C "${substrate}" apply "${here}/substrate-issuer.patch"
