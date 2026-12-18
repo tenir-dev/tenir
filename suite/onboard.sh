@@ -78,6 +78,20 @@
 #
 #   --until <step>   ends once tenir onboard has done the step, and gives no
 #                    approval: the run passes when the step is done
+#   --agent <dir>    goes on, once the task is kept and before anything is
+#                    taken down, to an agent kept and called, as
+#                    docs/guides/first-agent.md has a team and its ops do it,
+#                    with the sample images in <dir>: the OCI layouts that
+#                    the workflow sample-images keeps, as
+#                    `gh run download <run> -n sample-images -D <dir>` leaves
+#                    them. suite/onboard/agent.sh is that part, and says
+#                    its steps. The run passes when the task is kept and
+#                    every step of the agent part passed
+#   --agent-from <step>
+#                    with --agent, on the platform a run kept with
+#                    TENIR_ONBOARD_KEEP=1, whose folder TENIR_ONBOARD_RUN
+#                    names: the agent part again from <step>, with nothing
+#                    reset, installed or onboarded first
 #
 # The seed is Tenir's folder, a TENIR_HOME, as `tenir onboard --until gate`
 # and then `tenir onboard down --yes` leave it: the choices, the two apps
@@ -110,7 +124,10 @@
 #
 # It needs gh signed in as an administrator of the record, curl, python3,
 # kubectl when WHERE names the bucket, and cargo unless TENIR_SUITE_BIN is
-# set. It runs no docker, no kind and no crane when WHERE names the cluster,
+# set. With --agent it needs kubectl and crane too, and gh's account must be
+# the person tenir onboard put in the charter's ops and team; crane runs with
+# a Docker configuration of the run's own, made from --registry-auth, and
+# no credential helper on its PATH. It runs no docker, no kind and no crane when WHERE names the cluster,
 # the registry and the bucket. Two modes
 # need Docker, and kind from v0.33.0 on (KIND names one): --stand-ins, which
 # also needs kubectl and openssl, and --stand-in-cluster. In the environment:
@@ -142,15 +159,23 @@
 #                              [suite/onboard/stand-ins.sh]
 #   TENIR_SUITE_BIN            the suite's binary, whose --check-logs passes the
 #                              logs through the secret filter [built by cargo]
+#   TENIR_ONBOARD_RUN          with --agent-from, the folder of the kept run
+#   TENIR_ONBOARD_AGENT_REPOSITORY
+#                              with --agent, where the sample images go
+#                              [<registry>/team-<team>]
 # and for `seed` alone:
 #   TENIR_ONBOARD_RECORD       the record repository to make, as owner/name
 set -uo pipefail
 suite=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd "${suite}/.." && pwd)
+# The agent part, which runs with --agent.
+# shellcheck source=/dev/null
+source "${suite}/onboard/agent.sh"
 usage="usage: suite/onboard.sh --reset <owner>/<name> WHERE [--until <step>], or suite/onboard.sh seed WHERE,
 where WHERE is --stand-ins, or (--kubeconfig <file> --context <name> | --stand-in-cluster) --registry <path> --registry-auth <file>
 [--registry-read-auth <file>] [--registry-endpoint <url>] [--snapshot-endpoint <url> --snapshot-bucket <name> --snapshot-region <region>
---snapshot-keys <file>] [--image-credential-provider-config <path> --image-credential-provider-bin-dir <path>]"
+--snapshot-keys <file>] [--image-credential-provider-config <path> --image-credential-provider-bin-dir <path>]
+[--agent <dir> [--agent-from <step>]]"
 mode="" reset="" until="" stand_ins="" stand_in_cluster=""
 kubeconfig="" context="" registry="" registry_auth="" registry_read_auth="" registry_endpoint=""
 snapshot_endpoint="" snapshot_bucket="" snapshot_region="" snapshot_keys=""
@@ -170,7 +195,7 @@ while (($# > 0)); do
   --stand-in-cluster) stand_in_cluster=1; shift; continue ;;
   --reset | --until | --kubeconfig | --context | --registry | --registry-auth | --registry-read-auth | --registry-endpoint | \
     --snapshot-endpoint | --snapshot-bucket | --snapshot-region | --snapshot-keys | \
-    --image-credential-provider-config | --image-credential-provider-bin-dir)
+    --image-credential-provider-config | --image-credential-provider-bin-dir | --agent | --agent-from)
     (($# >= 2)) && [[ -n $2 ]] || bad "$1 takes a value"
     ;;
   *) bad "suite/onboard.sh does not take $1" ;;
@@ -190,6 +215,8 @@ while (($# > 0)); do
   --snapshot-keys) snapshot_keys=$2 ;;
   --image-credential-provider-config) image_credential_provider_config=$2 ;;
   --image-credential-provider-bin-dir) image_credential_provider_bin_dir=$2 ;;
+  --agent) agent_dir=$2 ;;
+  --agent-from) agent_from=$2 ;;
   esac
   shift 2
 done
@@ -197,6 +224,17 @@ done
 [[ -n ${mode} ]] || mode=run
 [[ -z ${until} || ${mode} == run ]] || bad "--until is for a run"
 [[ -z ${until} || ${until} =~ ^[a-z-]+$ ]] || bad "--until names a step of tenir onboard, not ${until}"
+if [[ -n ${agent_dir}${agent_from} ]]; then
+  [[ ${mode} == run ]] || bad "--agent is for a run"
+  [[ -n ${agent_dir} ]] || bad "--agent-from goes with --agent <dir>"
+  [[ -z ${until} ]] || bad "--agent goes on once the task is kept, and --until stops before: name one of them"
+  [[ -z ${stand_ins} ]] || bad "--agent needs a registry that the cluster pulls from by its own name: not with --stand-ins"
+  # shellcheck disable=SC2154 # agent_steps is suite/onboard/agent.sh's
+  [[ -z ${agent_from} ]] || agent_step_number "${agent_from}" >/dev/null ||
+    bad "--agent-from names a step of the agent part, one of: ${agent_steps[*]}"
+  [[ -z ${agent_from} || -z ${stand_in_cluster} ]] ||
+    bad "--agent-from goes on on the cluster the kept run used: name it with --kubeconfig and --context"
+fi
 given="${kubeconfig}${context}${registry}${registry_auth}${registry_read_auth}${registry_endpoint}${snapshot_endpoint}${snapshot_bucket}${snapshot_region}${snapshot_keys}${image_credential_provider_config}${image_credential_provider_bin_dir}"
 if [[ -n ${stand_ins} ]]; then
   [[ -z ${given}${stand_in_cluster} ]] || bad "--stand-ins makes the cluster, the registry and the bucket: name none of them with it"
@@ -227,7 +265,16 @@ stand_ins_script=${TENIR_ONBOARD_STAND_INS:-${suite}/onboard/stand-ins.sh}
   exit 2
 }
 run=${work%/}/$(date -u +%Y%m%dT%H%M%SZ)
-if [[ ${mode} == seed ]]; then
+if [[ -n ${agent_from} ]]; then
+  # The kept run's own folder, and a folder of logs of its own.
+  run=${TENIR_ONBOARD_RUN:-}
+  run=${run%/}
+  [[ -n ${run} && -d ${run} ]] || {
+    echo "NOT STARTED: --agent-from goes on in the folder of a kept run, which TENIR_ONBOARD_RUN names" >&2
+    exit 2
+  }
+  logs=${TENIR_ONBOARD_LOGS:-${run}/logs-again-$(date -u +%Y%m%dT%H%M%SZ)}
+elif [[ ${mode} == seed ]]; then
   logs=${run}/logs
 else
   logs=${TENIR_ONBOARD_LOGS:-${run}/logs}
@@ -890,6 +937,19 @@ take_images() {
   images=$(cd "${dir}" && pwd)
 }
 
+# The sample images that --agent names, checked before anything changes,
+# and the tools the agent part needs. Sets agent_dir to the folder's path.
+take_agent() {
+  local wrong tool
+  [[ -d ${agent_dir} ]] || stop "--agent ${agent_dir}: there is no folder there"
+  agent_dir=$(cd "${agent_dir}" && pwd)
+  wrong=$(agent_check_layouts "${agent_dir}") ||
+    stop "--agent ${agent_dir}: ${wrong}: the workflow sample-images keeps the three, and gh run download <run> -n sample-images -D <dir> fetches them"
+  for tool in crane kubectl; do
+    command -v "${tool}" >/dev/null || stop "${tool} is needed with --agent, and it is not on the PATH"
+  done
+}
+
 # Keeps the sign-in that the run renewed, so that the next run starts from
 # it: GitHub takes each refresh token once. Tenir writes a renewed sign-in
 # as a file of its own in place of the link.
@@ -987,9 +1047,14 @@ take_facts "${facts}"
 bot="${slug}[bot]"
 check_where
 [[ -z ${TENIR_ONBOARD_IMAGES:-} ]] || take_images
-[[ -n ${reset} ]] ||
+[[ -z ${agent_dir} ]] || take_agent
+[[ -n ${reset} || -n ${agent_from} ]] ||
   stop "a run moves main of ${record}, the seed's record, back to its first commit ${base:0:7}, with its ruleset lifted meanwhile: run suite/onboard.sh --reset ${record} to agree"
-[[ ${reset} == "${record}" ]] || stop "--reset ${reset}: the seed's record is ${record}, and a run resets that one alone"
+[[ -z ${reset} || ${reset} == "${record}" ]] || stop "--reset ${reset}: the seed's record is ${record}, and a run resets that one alone"
+if [[ -n ${agent_from} ]]; then
+  [[ -x ${run}/bin/tenir && -n "$(field "${run}/home/onboard/${cluster}.json" done.kept.at)" ]] ||
+    stop "TENIR_ONBOARD_RUN ${run}: no run that kept the task on ${cluster} is there, with its tenir and its Tenir folder: --agent-from goes on from one that TENIR_ONBOARD_KEEP=1 kept"
+fi
 gh api "repos/${record}" >"${run}/repo.json" 2>"${run}/gh.err" || stop "reading ${record}: $(tail -n 1 "${run}/gh.err")"
 [[ "$(field "${run}/repo.json" permissions.admin)" == true ]] ||
   stop "gh's account is not an administrator of ${record}, so it cannot lift the record's ruleset"
@@ -1020,11 +1085,19 @@ fi
 mkdir "${seed}/onboard-test.lock" 2>/dev/null ||
   stop "another run uses the seed: if none does, remove ${seed}/onboard-test.lock"
 locked=1
-release
-fresh_path "${run}/bin" "${run}/tools"
-copied=$(copy_seed "${made}" "${seed}" "${run}/home" "${cluster}") ||
-  stop "the seed's onboarding names files that are not there: $(sed -n 's/^missing //p' <<<"${copied}" | tr '\n' ' ')"
-undone=$(sed -n 's/^undone //p' <<<"${copied}")
+undone=""
+if [[ -n ${agent_from} ]]; then
+  # The kept run's install and Tenir folder, as they are.
+  version=$("${run}/bin/tenir" --version 2>/dev/null)
+  version=${version#tenir }
+  fresh_path "${run}/bin" "${run}/tools"
+else
+  release
+  fresh_path "${run}/bin" "${run}/tools"
+  copied=$(copy_seed "${made}" "${seed}" "${run}/home" "${cluster}") ||
+    stop "the seed's onboarding names files that are not there: $(sed -n 's/^missing //p' <<<"${copied}" | tr '\n' ' ')"
+  undone=$(sed -n 's/^undone //p' <<<"${copied}")
+fi
 others=""
 IFS=: read -r -a fresh_dirs <<<"${fresh}"
 for tool in docker kind kubectl crane jq go cargo; do
@@ -1036,7 +1109,7 @@ for tool in docker kind kubectl crane jq go cargo; do
   done
 done
 
-say "the onboarding test of tenir ${version}, on ${record} and the cluster ${cluster}${stand_ins:+ on stand-ins}${stand_in_cluster:+ on a kind cluster that the test makes}${until:+, until the step ${until}}, in ${run}"
+say "the onboarding test of tenir ${version}, on ${record} and the cluster ${cluster}${stand_ins:+ on stand-ins}${stand_in_cluster:+ on a kind cluster that the test makes}${until:+, until the step ${until}}${agent_dir:+, then the agent part}${agent_from:+ again from the step ${agent_from}, on the platform kept}, in ${run}"
 [[ -z ${undone} ]] || say "the seed's steps after the gate are done again: ${undone}"
 [[ ${enforcement} == active ]] ||
   say "the ruleset tenir-gate of ${record} is ${enforcement:-unknown} now, as a run stopped while it was lifted leaves it: this run turns it on again"
@@ -1044,13 +1117,28 @@ say "the onboarding test of tenir ${version}, on ${record} and the cluster ${clu
 [[ -z ${stand_in_cluster} ]] || stand_in_cluster_up
 [[ -z ${images} ]] || export TENIR_IMAGE_REPOSITORY=${registry}/tenir
 person_env "${run}/home" "${kubeconfig}"
-((status != 0)) || reset_record
-if ((status == 0)); then
+task_kept=""
+if [[ -n ${agent_from} ]]; then
+  # Nothing is reset, installed or onboarded: the kept run's platform goes
+  # on from the step asked.
   read -r start start_iso < <(date -u '+%s %Y-%m-%dT%H:%M:%SZ')
-  if line "${run}/bin" && before_onboard; then
-    onboard
-    measure
-    down
+  task_kept=1
+  kept_after="in the run kept in ${run}"
+  agent_part
+  down
+else
+  ((status != 0)) || reset_record
+  if ((status == 0)); then
+    read -r start start_iso < <(date -u '+%s %Y-%m-%dT%H:%M:%SZ')
+    if line "${run}/bin" && before_onboard; then
+      onboard
+      measure
+      if [[ -n ${agent_dir} && -z ${until} ]]; then
+        task_kept=$(field "${run}/home/onboard/${cluster}.json" done.kept.at)
+        [[ -z ${task_kept} ]] || agent_part
+      fi
+      down
+    fi
   fi
 fi
 
@@ -1065,12 +1153,17 @@ fi
   echo "the fresh PATH holds, besides gh:${others:- none of docker, kind, kubectl, crane, jq, go and cargo}"
   echo "Tenir's first pull request: ${first_pr:-none}"
   echo "kept: ${kept_after:-no}"
+  [[ -z ${agent_dir} ]] || agent_summary
   if ((status != 0)) && [[ -n ${until} ]]; then
     echo "result: ${until} not done: ${first_failure}"
+  elif [[ -n ${agent_dir} && -n ${task_kept} && -n ${agent_first_failure} ]]; then
+    echo "result: kept, and the agent part failed at ${agent_first_failure}"
   elif ((status != 0)); then
     echo "result: not kept: ${first_failure}"
   elif [[ -n ${until} ]]; then
     echo "result: ${until} done"
+  elif [[ -n ${agent_dir} ]]; then
+    echo "result: kept, and the agent kept and called"
   else
     echo "result: kept"
   fi
