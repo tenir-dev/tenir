@@ -81,7 +81,7 @@ tenir declare registry.example.com/acme/notes:1.0 --team growth --agent \
   --caller pod:agent-callers/caller-a --caller pod:agent-callers/caller-b
 ```
 
-It opens a pull request in your name, from the branch `declare/growth/notes`. The workload is named after the image's last name; `--name` gives it another, at most 40 characters for an agent, and not one that ends in `-tmpl`. `--caller` names who may call the agent: `pod:<namespace>/<account>` for a pod's service account, or `<team>/<name>` for a Tenir task or agent; [who can call an agent today](#5-call-it) says which of them is shown to work. Repeat it for each. Tenir does not guess callers. `--dry-run` prints the file and opens nothing:
+It opens a pull request in your name, from the branch `declare/growth/notes`. The workload is named after the image's last name; `--name` gives it another, at most 40 characters for an agent, and not one that ends in `-tmpl`. `--caller` names who may call the agent: `pod:<namespace>/<account>` for a pod's service account, or `<team>/<name>` for a Tenir task or agent; [who can call an agent](#5-call-it) says how each of them calls. Repeat it for each. Tenir does not guess callers. `--dry-run` prints the file and opens nothing:
 
 ```console
 $ tenir declare registry.example.com/acme/notes:1.0 --team growth --agent --caller pod:agent-callers/caller-a --dry-run
@@ -223,6 +223,7 @@ A scenario ends with a request: a suspend at the end proves nothing, and the rec
 - `its scenarios passed at <digest12>`, with what the proof saw: kept.
 - `its scenarios failed at <digest12>`, with the first failure: unmet. It is said to the team, and opens no decision: no answer of ops' mends an image.
 - `its scenarios have not passed yet at <digest12>`: unmet, since no proof of this placement has ended.
+- `it is proven again on its new template`: unmet. A change of the charter made the version that serves render as another template than the one its verdict ran on, so that verdict keeps nothing, and the agent reads unmet until a proof of the new template passes.
 - An agent with no scenario reads `draft`: `accepted without scenarios`.
 
 While a proof is under way, the status says `its proof runs`, or `its proof waits for the proof of <agent>` when another agent's Job is running: one proof's Job runs at a time, and a waiting proof holds no other agent's back. What an agent said goes through the secret filter before the record or the team reads it, and a reason quotes at most 80 characters of it.
@@ -301,11 +302,22 @@ An agent that serves `per: session` takes no `Tenir-Tenant`, and the reverse.
 
 A caller's own redirects are its own business: the door does not police an agent's `Location`, so a pod's client must drop `Authorization` when a redirect changes host.
 
-Who can call an agent today:
+Who can call an agent:
 
-- **A pod**, with its projected token, as shown above. This is the caller the suite shows.
-- **An agent that names it in `reach.agents`.** Built, and not yet shown on a cluster.
-- **A task.** Not yet. A task's file may name `reach.agents` and the gate accepts it, but a task's run cannot call an agent today.
+- **A pod**, with its projected token, as shown above.
+- **An agent that names it in `reach.agents`.** One of its sessions calls the agent through the door. The suite shows it on a cluster: in `agent-first`, a session of one agent calls another, which answers `200` and opens a session of its own, and answers `403` once it drops the caller.
+- **A task that names it in `reach.agents`.** A task's run calls the agent the same way. The suite shows it in `agent-called-by-task`: the run reads `status 200`, and `403` once the agent drops the task.
+
+### Let a task or an agent call an agent
+
+Two lines in two files, in this order, and one pull request may hold both:
+
+1. In the agent's file, list the caller under `serve.callers` as `<team>/<name>`, such as `growth/caller`. The agent must be accepted already: the gate refuses a `reach.agents` entry that names an agent that is only declared. A caller of another team that the charter's `callers` does not name for the agent's team is a change of the class `reach`, and goes to ops, from the agent's side and from the caller's.
+2. In the caller's file, name the agent under `reach.agents`: `reach: { agents: [growth/notes] }`. The gate refuses the change while the agent does not list the caller. A task that names `reach.agents` has a name of at most 33 characters, since the actor of each of its runs carries the name and an agent tells the task by the text before the last `--`.
+
+The caller needs no token of its own. It sends its request to `https://agents.tenir-door.svc/<team>/<agent>/<path>` with an `Authorization` header of any value, and the egress gateway puts a token for the calling run or session in its place. An agent that serves `per: session` also needs `Tenir-Session`; one that serves `per: tenant` takes no `Tenir-Session`, and the caller is its own tenant unless it sends `Tenir-Tenant` and the agent lists it in `serve.tenantsFrom`.
+
+A caller that the agent does not list reads `403`, in the session driver's words, which name it: `growth/caller is not among the callers of notes`. A caller that is dropped keeps the rule and reads that `403` from the next placement of the agent on. A trial run of a task does not call the agents it names; only its runs after it is placed do. [The reference for `reach.agents`](../reference/record.md#workloadreach) has the rest.
 
 ## 6. What a caller reads
 
@@ -376,7 +388,7 @@ In the suite, `agent-version` shows this flow on a real Agent Substrate with two
 
 1. **It places the new version beside the one that serves.** The pull request is titled `Place growth/notes's new version beside it on lab`, and is judged as a placement again of the charter's class for it. The agent's file then names both templates, and new sessions still get the version that serves. The status reads `it serves on its version <v>, and its new version <v'>, placed beside it, serves no caller yet`. The agent's file lists the team's trial account among its callers, which the session driver admits on the candidate route alone, so no caller reaches the new version.
 2. **It tries the new version** through the door's candidate route, as it tried the agent before it first served: one Job as `tenir-trial`, at the version's accepted size, reading the ready path. It waits first until the door serves the file and the team's session driver has read it.
-3. **It proves the new version,** when the trial passes and the agent has scenarios, while the version is still beside: one proof's Job, as for the version that serves, runs each scenario in fresh sessions of the new version through its candidate route. The status reads `it serves on its version <v>, and its new version <v'>, placed beside it, serves no caller yet: its trial passed, and its scenarios prove it before new sessions get it`, then what the proof says. Its verdict is written under the new version's own stem, never the one of the version that serves, in a pull request titled `growth/notes passes its scenarios on lab` (or `fails`) that Tenir merges alone. A resize, which keeps the image, is proven under its own verdict too. An agent with no scenario skips this step. If the agent's last scenario is taken away while a new version is beside, a proof that runs ends and the new version is given to new sessions once its trial passed, since nothing is left to prove it with and waiting for a scenario that may never come would leave it beside for good. A failed verdict leaves the new version beside, serving nobody, while the version that serves goes on serving every caller and keeps its own verdict: the status says `its trial passed, and new sessions do not get it`, with the first failure, Tenir says it once on your pull request, and proves the new version again by itself a day later, or at once when an accepted change is placed over it. A proof that decides nothing writes no verdict and runs again after its pause. A charter change between the proof and the switch that renders the version as another template means it is tried and proven again.
+3. **It proves the new version,** when the trial passes and the agent has scenarios, while the version is still beside: one proof's Job, as for the version that serves, runs each scenario in fresh sessions of the new version through its candidate route. The status reads `it serves on its version <v>, and its new version <v'>, placed beside it, serves no caller yet: its trial passed, and its scenarios prove it before new sessions get it`, then what the proof says. Its verdict is written under the new version's own stem, never the one of the version that serves, in a pull request titled `growth/notes passes its scenarios on lab` (or `fails`) that Tenir merges alone. A resize, which keeps the image, is proven under its own verdict too. An agent with no scenario skips this step. If the agent's last scenario is taken away while a new version is beside, a proof that runs ends and the new version is given to new sessions once its trial passed, since nothing is left to prove it with and waiting for a scenario that may never come would leave it beside for good. A failed verdict leaves the new version beside, serving nobody, while the version that serves goes on serving every caller and keeps its own verdict: the status says `its trial passed, and new sessions do not get it`, with the first failure, Tenir says it once on your pull request, and proves the new version again by itself a day later, or at once when an accepted change is placed over it. A proof that decides nothing writes no verdict and runs again after its pause. A charter change between the proof and the switch that renders the version as another template means it is tried and proven again, and one that renders the version that serves as another template makes the agent unmet, with `it is proven again on its new template`, until that proof passes.
 4. **It gives the new version to new sessions,** once main holds a verdict that keeps it, of its placement and of the template it would serve with, in a pull request titled `Give new sessions of growth/notes its new version <v'> on lab`, which Tenir merges alone. The gate checks that only the next version moved and that it is the accepted file. The version that served moves to the entry's `earlier` versions, and the agent's file keeps its template. From then on that verdict keeps the agent: no second proof runs because the version now serves.
 5. **It drops the old version,** once Agent Substrate holds no actor on its template, of any state, in a pull request titled `Drop growth/notes's version <v> on lab` that it merges alone. The session driver then deletes the template. While sessions are still on an earlier version, the status says `it keeps its earlier versions for the sessions on them`, with how many sessions are on each. If Tenir cannot read the actors, it keeps every version, and the status says why.
 
@@ -463,7 +475,6 @@ A caller's `tenir-door-refusal` header says which refusals the door made itself,
 - **A canary agent.**
 - **Checks from live traffic**, such as slow answers or refused sessions, that would turn a kept agent unmet.
 - **A proof on an owner's cadence.** A proof runs when a placement changes, or when a placed agent that has none gets its first scenario, and editing a scenario of one that has been proven starts none.
-- **A task's or an agent's call to an agent, shown end to end.** See [who can call an agent today](#5-call-it).
 - **Callers outside the cluster.**
 - **Ports other than 80**, and WebSockets and other long-lived connections.
 - **Memory that survives a suspend.** Only the kept directories do.
