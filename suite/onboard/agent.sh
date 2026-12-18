@@ -839,21 +839,17 @@ door_call_patiently() {
 
 # 1. The test pushes each layout to the team's path with crane, with a
 # Docker configuration of the run's own made from --registry-auth, which
-# names no credential store, and a PATH that holds no credential helper,
+# names no credential store, and a PATH that holds crane alone,
 # and checks each digest.
 agent_images() {
-  local auth name ref want tagged target got dir
-  for dir in /usr/bin /bin; do
-    if compgen -G "${dir}/docker-credential-*" >/dev/null; then
-      no "${dir} holds a Docker credential helper, which crane could call: the test does not run crane with it on the PATH"
-      return 1
-    fi
-  done
-  ln -sf "$(command -v crane)" "${ad}/crane-bin/crane"
+  local auth name ref want tagged target got
+  # crane is one static binary: its PATH holds it alone, so no credential
+  # helper is there to call, whatever this machine holds.
+  rm -rf "${ad}/crane-bin" && mkdir -p "${ad}/crane-bin" && ln -s "$(command -v crane)" "${ad}/crane-bin/crane"
   mkdir -p "${ad}/crane-docker" && chmod 700 "${ad}/crane-docker"
   auth=$(docker_config "${registry_auth}" push)
   (umask 077 && cp "${auth}" "${ad}/crane-docker/config.json") || { no "writing crane's Docker configuration"; return; }
-  local -a crane=(env -i "HOME=${ad}/crane-home" "PATH=${ad}/crane-bin:/usr/bin:/bin" "DOCKER_CONFIG=${ad}/crane-docker" crane)
+  local -a crane=(env -i "HOME=${ad}/crane-home" "PATH=${ad}/crane-bin" "DOCKER_CONFIG=${ad}/crane-docker" crane)
   for name in "${agent_layouts[@]}"; do
     ref=$(head -n 1 "${agent_dir}/${name}/REFERENCE")
     want=${ref#*@}

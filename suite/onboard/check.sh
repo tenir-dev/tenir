@@ -1264,7 +1264,7 @@ case_agentkept() {
   check "which has auths" says_line "${c}/crane.log" "config: auths"
   check "and names no credential store" says_line "${c}/crane.log" "config: no credential store"
   check "crane's PATH holds no credential helper" says_line "${c}/crane.log" "helpers: none"
-  check "crane's PATH is its own folder and the system's" says_match "${c}/crane.log" "^PATH=${run_dir}/agent/crane-bin:/usr/bin:/bin\$"
+  check "crane's PATH is a folder that holds crane alone" says_match "${c}/crane.log" "^PATH=${run_dir}/agent/crane-bin\$"
   check "the step fails, and says why" says "${c}/out" "FAIL agent step 1, images,"
   check "what a person would look at is kept" kept_for_a_person
   check "the chain stops" summary_says_match "^ +2 charter +NOT RUN .*steps 1 to 6 are a chain, and it stopped at images"
