@@ -83,7 +83,8 @@ pub struct Platform {
 /// places the agent again: a change that is no new version, such as its
 /// callers, the hosts it reaches or its `atOnce`, as soon as it is accepted;
 /// a new version ([`PlacedAgent::new_version`]) beside the one that serves,
-/// as [`PlacedAgent::next`], until its trial passes; its retirement or its
+/// as [`PlacedAgent::next`], until its trial passes and, when the agent has
+/// scenarios, they prove it; its retirement or its
 /// removal once retiring is built.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
