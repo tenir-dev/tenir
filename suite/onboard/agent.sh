@@ -1,6 +1,6 @@
-# shellcheck shell=bash disable=SC2154 # the run's variables are suite/onboard.sh's
 # Copyright The Tenir Authors
 # SPDX-License-Identifier: Apache-2.0
+# shellcheck shell=bash disable=SC2154 # the run's variables are suite/onboard.sh's
 # The agent part of the onboarding test: suite/onboard.sh sources it, and with
 # --agent <dir> runs it once tenir onboard has kept the sample task, before
 # it takes anything down. It does what docs/guides/first-agent.md tells a
@@ -522,11 +522,11 @@ EOF
 # them from the run's state, the seed's facts and the layouts.
 agent_init() {
   ad=${run}/agent
-  alog=${logs}/agent
-  mkdir -p "${ad}" "${alog}" "${ad}/crane-bin" "${ad}/crane-home" || return 1
+  agent_logs=${logs}/agent
+  mkdir -p "${ad}" "${agent_logs}" "${ad}/crane-bin" "${ad}/crane-home" || return 1
   chmod 700 "${ad}"
   agent_out=${ad}/out
-  agent_log=${alog}/00-start.log
+  agent_log=${agent_logs}/00-start.log
   state_file=${run}/home/onboard/${cluster}.json
   team=$(field "${state_file}" chosen.team)
   [[ -n ${team} ]] || team=growth
@@ -591,13 +591,13 @@ t_run() {
   return "${code}"
 }
 # A note in the step's log.
-alog_say() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*" >>"${agent_log}"; }
+note_log() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*" >>"${agent_log}"; }
 # GitHub's answer to the path $1, read by the test into $2.
 gh_read() { bounded 60 gh api "$1" >"$2" 2>"${ad}/gh.err"; }
 # Why the step fails, said once.
 no() {
   agent_why=$*
-  alog_say "FAIL ${agent_why}"
+  note_log "FAIL ${agent_why}"
   return 1
 }
 
@@ -621,7 +621,7 @@ person_change() {
     { no "reading the pull requests of ${head}: $(tail -n 1 "${ad}/gh.err")"; return; }
   IFS=$'\t' read -r number state merged sha <<<"$(agent_py pull "${ad}/pulls-head.json")"
   if [[ ${merged} == merged ]]; then
-    alog_say "#${number} \"${title}\" merged already"
+    note_log "#${number} \"${title}\" merged already"
     agent_pr=${number}
     return 0
   fi
@@ -630,7 +630,7 @@ person_change() {
       { no "reading main of ${record}: $(tail -n 1 "${ad}/gh.err")"; return; }
     main_sha=$(field "${ad}/main.json" object.sha)
     p_gh 60 api -X POST "repos/${record}/git/refs" -f "ref=refs/heads/${head}" -f "sha=${main_sha}" --silent ||
-      alog_say "the branch ${head} is there already: the change goes on it"
+      note_log "the branch ${head} is there already: the change goes on it"
     while (($# >= 2)); do
       path=$1 file=$2
       shift 2
@@ -638,7 +638,7 @@ person_change() {
       if [[ -n ${blob} ]] && cmp -s "${file}" "${ad}/on-branch"; then
         continue
       fi
-      alog_say "the person's ${path}, as it goes in:"
+      note_log "the person's ${path}, as it goes in:"
       sed 's/^/  > /' "${file}" >>"${agent_log}"
       shown_run 60 "gh api -X PUT repos/${record}/contents/${path} (the file above, on ${head})" \
         gh api -X PUT "repos/${record}/contents/${path}" -f "message=${title}" -f "branch=${head}" \
@@ -668,7 +668,7 @@ person_change() {
       { no "tenir/verify gave no verdict on #${number} \"${title}\" at ${sha:0:7} within 20m: it read ${verdict:-nothing}"; return; }
     sleep "${agent_every}"
   done
-  alog_say "tenir/verify passed #${number} at ${sha:0:7}"
+  note_log "tenir/verify passed #${number} at ${sha:0:7}"
   p_gh 120 pr merge "${number}" --repo "${record}" --merge --match-head-commit "${sha}" ||
     { no "merging #${number} \"${title}\": $(tail -n 1 "${agent_out}")"; return; }
 }
@@ -721,10 +721,10 @@ approve_pass() {
     fi
     gh_read "repos/${record}/pulls/${number}/reviews?per_page=100" "${ad}/reviews.json" || continue
     agent_py approved "${ad}/reviews.json" "${login}" "${head}" && continue
-    alog_say "#${number} \"${title}\" waits for ops: ${verdict#ops }"
+    note_log "#${number} \"${title}\" waits for ops: ${verdict#ops }"
     p_gh 60 pr review "${number}" --repo "${record}" --approve \
       --body "Approved by the onboarding test, in my name, as ops: Tenir's own change, all under platform/${cluster}/ and changelog/${cluster}/." ||
-      alog_say "the approval of #${number} did not go through: $(tail -n 1 "${agent_out}")"
+      note_log "the approval of #${number} did not go through: $(tail -n 1 "${agent_out}")"
     agent_approved="${agent_approved} #${number}"
   done < <(agent_py bot-pulls "${ad}/open.json" "${bot}")
   return 0
@@ -737,7 +737,7 @@ wait_until() {
   local limit=$1 what=$2 check=$3 end
   end=$(($(date +%s) + limit))
   agent_last="" agent_stop=""
-  alog_say "waiting, $(took "${limit}") at most, until ${what}"
+  note_log "waiting, $(took "${limit}") at most, until ${what}"
   while :; do
     approve_pass || return 1
     "${check}" && return 0
@@ -803,14 +803,16 @@ door_call() {
   read -r _ call_rc call_status call_seconds <<<"${out}"
   call_head=$(sed -n '/^HEAD$/,/^BODY$/p' "${agent_out}" | sed '1d;$d' | tr -d '\r')
   call_body=$(sed -n '/^BODY$/,$p' "${agent_out}" | sed '1d')
-  alog_say "${method} ${path} from ${pod} in ${session}: ${call_status} in ${call_seconds} s"
+  note_log "${method} ${path} from ${pod} in ${session}: ${call_status} in ${call_seconds} s"
   say "  ${method} ${path} from ${pod}: ${call_status} in ${call_seconds} s"
 }
 
 # door_call, sent again while the answer is a 503 the guide calls passing
 # (a Retry-After, or Agent Substrate's "still resuming": docs/guides/
 # first-agent.md, 6), or no answer at all, $1 tries at most and $2 seconds
-# at most. Sets call_tries and call_total, the sum of curl's times.
+# at most. With call_any_5xx set, any 5xx is sent again, as a session whose
+# worker went may meet the router before another worker holds it. Sets
+# call_tries and call_total, the sum of curl's times.
 door_call_patiently() {
   local tries=$1 limit=$2 wait end
   shift 2
@@ -820,9 +822,9 @@ door_call_patiently() {
     door_call "$@" || return 1
     call_tries=$((call_tries + 1))
     call_total=$(python3 -I -c 'import sys; print("%.3f" % (float(sys.argv[1]) + float(sys.argv[2])))' "${call_total}" "${call_seconds:-0}")
-    if [[ ${call_status} == 503 || ${call_rc} != 0 ]]; then
-      wait=$(printf '%s\n' "${call_head}" | sed -n 's/^[Rr]etry-[Aa]fter: *\([0-9][0-9]*\).*/\1/p' | head -n 1)
-      if [[ -n ${wait} || ${call_body} == *"still resuming"* || ${call_rc} != 0 ]] &&
+    if [[ ${call_status} == 503 || ${call_rc} != 0 || (-n ${call_any_5xx:-} && ${call_status} == 5??) ]]; then
+      wait=$(printf '%s\n' "${call_head}" | grep -i '^retry-after:' | head -n 1 | tr -cd '0-9')
+      if [[ -n ${wait} || ${call_body} == *"still resuming"* || ${call_rc} != 0 || -n ${call_any_5xx:-} ]] &&
         ((call_tries < tries && $(date +%s) < end)); then
         ((${wait:-0} >= 5)) || wait=5
         sleep "${wait}"
@@ -863,7 +865,7 @@ agent_images() {
       { no "crane did not read ${target} back: $(tail -n 1 "${agent_out}")"; return; }
     got=$(tail -n 1 "${agent_out}")
     [[ ${got} == "${want}" ]] || { no "${target} arrived as ${got}, not ${want}"; return; }
-    alog_say "${target} is ${want}"
+    note_log "${target} is ${want}"
   done
   # The node architecture's own image of the second version, which step 10
   # names by its digest, as a staged image is.
@@ -883,13 +885,13 @@ pull_secret_in() {
   local ns=$1 name=$2 file made
   file=$(docker_config "${registry_read_auth:-${registry_auth}}" read)
   say "the person types: kubectl --context ${context} create namespace ${ns}; kubectl -n ${ns} create secret generic ${name} --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=<the registry's credentials> | kubectl apply -f -"
-  alog_say "\$ kubectl -n ${ns} create secret generic ${name} --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=<the registry's credentials> | kubectl apply -f -"
+  note_log "\$ kubectl -n ${ns} create secret generic ${name} --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=<the registry's credentials> | kubectl apply -f -"
   if made=$("${kube[@]}" create namespace "${ns}" --dry-run=client -o yaml) &&
     "${kube[@]}" apply -f - <<<"${made}" >/dev/null &&
     made=$("${kube[@]}" -n "${ns}" create secret generic "${name}" --type=kubernetes.io/dockerconfigjson \
       --from-file=.dockerconfigjson="${file}" --dry-run=client -o yaml) &&
     "${kube[@]}" apply -f - <<<"${made}" >/dev/null; then
-    alog_say "the Secret ${name} is in ${ns}"
+    note_log "the Secret ${name} is in ${ns}"
   else
     no "making the Secret ${name} in ${ns} with kubectl"
   fi
@@ -910,7 +912,7 @@ agent_charter() {
   pull_secret_in tenir-door "${pull_secret}" || return 1
   pull_secret_in "tenir-runs-${team}" "${pull_secret}" || return 1
   if cmp -s "${ad}/charter.yaml" "${ad}/charter.new"; then
-    alog_say "the charter on main lets ${team} run agents already"
+    note_log "the charter on main lets ${team} run agents already"
     agent_note[1]="the charter let ${team} run agents already"
     return 0
   fi
@@ -939,10 +941,10 @@ card_check() {
 wait_card() {
   card_pull=$1 card_since=$2 card_name=$3
   wait_until 1200 "Tenir posts its card on #${card_pull}" card_check || return 1
-  alog_say "Tenir's card on #${card_pull}:"
+  note_log "Tenir's card on #${card_pull}:"
   sed 's/^/  > /' "${ad}/card-${card_name}.md" >>"${agent_log}"
-  cp "${ad}/card-${card_name}.md" "${alog}/card-${card_name}.md"
-  say "the card is on #${card_pull}: ${alog}/card-${card_name}.md"
+  cp "${ad}/card-${card_name}.md" "${agent_logs}/card-${card_name}.md"
+  say "the card is on #${card_pull}: ${agent_logs}/card-${card_name}.md"
 }
 
 # The open declaration of the workload $1 (declare/<team>/<name>): its
@@ -957,7 +959,7 @@ declaration() {
 agent_declare() {
   local number declared
   if main_file "workloads/${team}/notes/workload.yaml" "${ad}/notes.yaml" >/dev/null; then
-    alog_say "${team}/notes is on main: declared and accepted already"
+    note_log "${team}/notes is on main: declared and accepted already"
     agent_note[2]="accepted already"
     return 0
   fi
@@ -1101,7 +1103,7 @@ spec:
 EOF
     done
   } >"${ad}/callers.yaml"
-  alog_say "the callers' pods, as the person writes them:"
+  note_log "the callers' pods, as the person writes them:"
   sed 's/^/  > /' "${ad}/callers.yaml" >>"${agent_log}"
   p_kubectl 120 apply -f "${ad}/callers.yaml" || { no "applying the callers' pods: $(tail -n 1 "${agent_out}")"; return; }
   p_kubectl 330 -n "${agent_callers}" wait --for=condition=Ready pod/caller-a pod/stranger --timeout=300s ||
@@ -1154,11 +1156,11 @@ agent_resume() {
   # suspendAfter later. An idle save of an earlier session, such as step 7's,
   # comes before that.
   idle_from=$(($(date -u +%s) + suspend_after - 5))
-  alog_say "notes' suspendAfter is ${suspend_after} s; the session ${session} started ${before} times"
+  note_log "notes' suspendAfter is ${suspend_after} s; the session ${session} started ${before} times"
   if wait_until "$((suspend_after + 240))" "the session driver suspends the idle session ${session} (a Saved event for an idle suspend)" idle_check; then
-    alog_say "suspended: ${agent_last}"
+    note_log "suspended: ${agent_last}"
   else
-    alog_say "no Saved event for an idle suspend after suspendAfter; the GET's /whoami below says whether it resumed"
+    note_log "no Saved event for an idle suspend after suspendAfter; the GET's /whoami below says whether it resumed"
     agent_why=""
   fi
   door_call_patiently 5 120 caller-a "${session}" GET "${base}/notes" || return 1
@@ -1221,7 +1223,7 @@ agent_task() {
       { no "reading the task's declaration on declare/${team}/caller"; return; }
     declared=${since}
     if agent_py task-reach "${ad}/caller-declared.yaml" "${ad}/caller-declared.new" "${team}/notes" 5m >"${agent_out}"; then
-      alog_say "the person names ${team}/notes in the declaration's reach.agents, and a run's limit:"
+      note_log "the person names ${team}/notes in the declaration's reach.agents, and a run's limit:"
       sed 's/^/  > /' "${ad}/caller-declared.new" >>"${agent_log}"
       shown_run 60 "gh api -X PUT repos/${record}/contents/workloads/${team}/caller/workload.yaml (the file above, on declare/${team}/caller)" \
         gh api -X PUT "repos/${record}/contents/workloads/${team}/caller/workload.yaml" -f "message=${caller} reaches ${team}/notes" \
@@ -1229,7 +1231,7 @@ agent_task() {
         { no "pushing the task's reach onto its declaration: $(tail -n 1 "${agent_out}")"; return; }
       declared=$(date -u +%s)
     else
-      alog_say "the declaration names its reach already: $(cat "${agent_out}")"
+      note_log "the declaration names its reach already: $(cat "${agent_out}")"
     fi
     wait_card "${number}" "${declared}" caller || return 1
     p_tenir 1500 accept "${caller}" || { no "tenir accept ${caller} ended with $?: $(tail -n 2 "${agent_out}" | tr '\n' ' ')"; return; }
@@ -1256,7 +1258,7 @@ agent_task() {
     sleep "${agent_every}"
   done
   p_tenir 120 runs "${caller}" || true
-  alog_say "the run ${job}: ${run_state}, exit ${code}; what it printed:"
+  note_log "the run ${job}: ${run_state}, exit ${code}; what it printed:"
   sed '1d; s/^/  > /' <<<"${lines}" >>"${agent_log}"
   # fixtures/agents/caller/agent prints "status <code>", then "body: <answer>".
   { grep -qx 'status 200' <<<"${lines}" && grep -q '^body: ' <<<"${lines}"; } ||
@@ -1304,7 +1306,7 @@ agent_version() {
   local beside proof
   beside=$(merged_pull "Place ${team}/notes's new version beside it on ${cluster}" "${version_since}")
   proof=$(merged_pull "${team}/notes passes its scenarios on ${cluster}" "${version_since}")
-  alog_say "placed beside: ${beside:-no pull request found}; proven: ${proof:-no pull request found}"
+  note_log "placed beside: ${beside:-no pull request found}; proven: ${proof:-no pull request found}"
   door_call_patiently 5 120 caller-a "${old}" GET "${base}/notes" || return 1
   [[ ${call_status} == 200 && ${call_body} == *"${note}"* ]] ||
     { no "the session ${old}, of the first version, does not read its note after the switch: ${call_status} ${call_body}"; return; }
@@ -1340,13 +1342,16 @@ agent_worker() {
   for w in "${ready[@]}"; do [[ ${w} != "${hostname}" ]] || gone=("${w}"); done
   if ((${#gone[@]} == 0)); then
     gone=("${ready[@]}")
-    ((${#ready[@]} == 1)) || alog_say "/whoami says the host ${hostname:-?}, no worker pod's name: every ready worker pod goes, ${ready[*]}"
+    ((${#ready[@]} == 1)) || note_log "/whoami says the host ${hostname:-?}, no worker pod's name: every ready worker pod goes, ${ready[*]}"
   fi
   local deleted
   deleted=$(date +%s)
   p_kubectl 60 -n tenir-workers delete pod "${gone[@]}" --wait=false || { no "deleting ${gone[*]}: $(tail -n 1 "${agent_out}")"; return; }
-  door_call_patiently 40 900 caller-a "${session}" GET "${base}/notes" || return 1
-  local answered=$(($(date +%s) - deleted))
+  call_any_5xx=1
+  door_call_patiently 40 900 caller-a "${session}" GET "${base}/notes"
+  local code=$? answered=$(($(date +%s) - deleted))
+  call_any_5xx=""
+  ((code == 0)) || return 1
   [[ ${call_status} == 200 && ${call_body} == *"${note}"* ]] ||
     { no "after its worker went, ${session} answered ${call_status}, without its note: ${call_body}"; return; }
   starts_of "${session}" || return 1
@@ -1436,7 +1441,7 @@ agent_part() {
       agent_note[i]="it needs ${missing}, which did not pass"
       continue
     fi
-    agent_log=${alog}/$(printf '%02d' $((i + 1)))-${name}.log
+    agent_log=${agent_logs}/$(printf '%02d' $((i + 1)))-${name}.log
     agent_why="" agent_pr=""
     say "agent step $((i + 1)), ${name}: ${agent_titles[i]}"
     began=$(date +%s)
@@ -1451,7 +1456,7 @@ agent_part() {
       fail "agent step $((i + 1)), ${name}, after $(took "${agent_time[i]}"): ${agent_note[i]}"
       [[ -n ${agent_first_failure} ]] || agent_first_failure="step $((i + 1)), ${name}: ${agent_note[i]}"
       ((i > 5)) || chain_broken=${name}
-      agent_evidence "${alog}/$(printf '%02d' $((i + 1)))-${name}.failed.txt"
+      agent_evidence "${agent_logs}/$(printf '%02d' $((i + 1)))-${name}.failed.txt"
     fi
   done
 }
