@@ -1,0 +1,172 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+name: sample-images
+
+# Keeps Tenir's sample images as OCI layouts, in the artifact sample-images,
+# for a machine that has no Docker: the onboarding test's agent part,
+# suite/onboard.sh --agent <dir>, pushes them from there with crane. Each is
+# built for linux/amd64 and linux/arm64, and nothing is pushed anywhere:
+#
+#   notes-1.0   the sample agent fixtures/agents/notes, with the build
+#               arguments the suite gives it (suite/src/scenarios/
+#               agent_first.rs), read from the suite's own sources so that
+#               they cannot drift: the paths that end its process and that
+#               it answers 503 on itself, and the path that calls another
+#               agent
+#   notes-2.0   the same agent, as a new version: the same build, with
+#               org.opencontainers.image.version 2.0 in place of 1.0, so
+#               that its config, and so its digest, differ while it serves
+#               the same paths, and a session keeps its files across the
+#               switch
+#   caller-1.0  the sample task fixtures/agents/caller, which calls
+#               <team>/notes/whoami through Tenir's door
+#
+# Each layout holds a REFERENCE file, as the release workflow writes one,
+# that names the image by the digest it must arrive under, and the caller's
+# a CALL_PATH file with the path it was built to call. A pull request that
+# changes the samples or this workflow runs it; by hand, the input team names
+# the team whose agent the caller calls.
+on:
+  pull_request:
+    paths:
+      - fixtures/agents/**
+      - .github/workflows/sample-images.yml
+  workflow_dispatch:
+    inputs:
+      team:
+        description: The team whose agent notes the sample task caller calls, as tenir onboard named it.
+        required: false
+        default: growth
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sample-images-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  layouts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The build arguments the suite gives the notes sample, from the
+      # constants it builds it with.
+      - id: args
+        name: The suite's build arguments for notes
+        env:
+          TEAM: ${{ inputs.team || 'growth' }}
+        run: |
+          const() { sed -n "s/^pub(super) const $1: &str = \"\(.*\)\";\$/\1/p" "$2"; }
+          exit_path=$(const EXIT_PATH suite/src/scenarios/agent_fault_worker.rs)
+          answer_503_path=$(const ANSWER_503_PATH suite/src/scenarios/agent_fault_worker.rs)
+          call_path=$(const CALL_PATH suite/src/scenarios/agent_calls_agent.rs)
+          for value in "${exit_path}" "${answer_503_path}" "${call_path}"; do
+            [[ "${value}" =~ ^/[A-Za-z0-9/_-]+$ ]] || { echo "a build argument of the suite's is not a path: '${value}'"; exit 1; }
+          done
+          grep -q 'format!("EXIT_PATH={}", fault_worker::EXIT_PATH)' suite/src/scenarios/agent_first.rs
+          grep -q 'format!("ANSWER_503_PATH={}", fault_worker::ANSWER_503_PATH)' suite/src/scenarios/agent_first.rs
+          grep -q 'format!("CALL_PATH={}", calling::CALL_PATH)' suite/src/scenarios/agent_first.rs
+          [[ "${TEAM}" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || { echo "not a team's name: ${TEAM}"; exit 1; }
+          {
+            echo "notes<<EOF"
+            echo "EXIT_PATH=${exit_path}"
+            echo "ANSWER_503_PATH=${answer_503_path}"
+            echo "CALL_PATH=${call_path}"
+            echo "EOF"
+            echo "caller=CALL_PATH=${TEAM}/notes/whoami"
+          } >> "${GITHUB_OUTPUT}"
+          echo "notes: EXIT_PATH=${exit_path} ANSWER_503_PATH=${answer_503_path} CALL_PATH=${call_path}"
+          echo "caller: CALL_PATH=${TEAM}/notes/whoami"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: notes1
+        name: notes 1.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: fixtures/agents/notes
+          platforms: linux/amd64,linux/arm64
+          push: false
+          provenance: false
+          sbom: false
+          build-args: ${{ steps.args.outputs.notes }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=1.0
+          outputs: type=oci,dest=layouts/notes-1.0,tar=false
+      - id: notes2
+        name: notes 2.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: fixtures/agents/notes
+          platforms: linux/amd64,linux/arm64
+          push: false
+          provenance: false
+          sbom: false
+          build-args: ${{ steps.args.outputs.notes }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=2.0
+          outputs: type=oci,dest=layouts/notes-2.0,tar=false
+      - id: caller
+        name: caller 1.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: fixtures/agents/caller
+          platforms: linux/amd64,linux/arm64
+          push: false
+          provenance: false
+          sbom: false
+          build-args: ${{ steps.args.outputs.caller }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=1.0
+          outputs: type=oci,dest=layouts/caller-1.0,tar=false
+      # REFERENCE names each image by the digest it must arrive under, as
+      # suite/cluster/load-images.sh and suite/onboard.sh --agent read it.
+      # The layout's own index must be that digest, and hold an image for
+      # each of the two platforms; notes' two versions must differ.
+      - name: The layouts, named by their digests
+        env:
+          NOTES1: ${{ steps.notes1.outputs.digest }}
+          NOTES2: ${{ steps.notes2.outputs.digest }}
+          CALLER: ${{ steps.caller.outputs.digest }}
+          CALL: ${{ steps.args.outputs.caller }}
+        run: |
+          check() {
+            python3 -I - "$1" "$2" <<'EOF'
+          import json, os, sys
+          layout, digest = sys.argv[1], sys.argv[2]
+          index = json.load(open(os.path.join(layout, "index.json")))
+          top = [m["digest"] for m in index.get("manifests", [])]
+          if top != [digest]:
+              sys.exit("%s: its index.json names %s, and the build gave %s" % (layout, top, digest))
+          inner = json.load(open(os.path.join(layout, "blobs", *digest.split(":"))))
+          platforms = sorted("%s/%s" % (m["platform"]["os"], m["platform"]["architecture"])
+                             for m in inner.get("manifests", []) if "platform" in m)
+          if platforms != ["linux/amd64", "linux/arm64"]:
+              sys.exit("%s: its index holds %s, not linux/amd64 and linux/arm64" % (layout, platforms))
+          for m in inner["manifests"]:
+              print("%s %s/%s %s" % (os.path.basename(layout), m["platform"]["os"], m["platform"]["architecture"], m["digest"]))
+          EOF
+          }
+          for pair in "notes-1.0 ${NOTES1}" "notes-2.0 ${NOTES2}" "caller-1.0 ${CALLER}"; do
+            read -r name digest <<< "${pair}"
+            [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "the build gave no digest for ${name}"; exit 1; }
+            check "layouts/${name}" "${digest}"
+            echo "tenir-samples/${name%-*}:${name##*-}@${digest}" > "layouts/${name}/REFERENCE"
+            cat "layouts/${name}/REFERENCE"
+          done
+          [[ "${NOTES1}" != "${NOTES2}" ]] || { echo "notes 1.0 and 2.0 have one digest"; exit 1; }
+          echo "${CALL#CALL_PATH=}" > layouts/caller-1.0/CALL_PATH
+          echo "caller calls $(cat layouts/caller-1.0/CALL_PATH)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sample-images
+          path: layouts/
+          retention-days: 30
+          compression-level: 0
+          if-no-files-found: error
