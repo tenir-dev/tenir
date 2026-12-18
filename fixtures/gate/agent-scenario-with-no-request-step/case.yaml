@@ -1,4 +1,5 @@
 # The steps of a scenario of release-helper hold no request: the record refuses it, at least one step must be a request.
+# A list of steps with no request either ends in a suspend or holds a step that is neither, so this case also trips the rule that a suspend at the end proves nothing (the other error named here); no case can show the rule on its own.
 base: agents
 author: alice
 passes: false

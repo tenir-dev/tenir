@@ -1,5 +1,6 @@
 # Tenir places an agent inside the first build, to skip the placement's own
 # approval. A build places nothing, an agent included: the head's platform file is an error.
+# The error is the one a build gives for any placement, a task's included; the kind of entry shows this branch: this platform file lists an agent and no task.
 base: empty
 author: tenir[bot]
 approvals: [avery]

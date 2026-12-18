@@ -1,4 +1,5 @@
 # Growth names a tenant source for release-helper, which serves per session: the record refuses it, only an agent that serves per tenant has one.
+# The error's words are shared with the rule about a tenant source that is no caller; the kind of file and the set of changes show this one: the file serves per session.
 base: agents
 author: alice
 passes: false
