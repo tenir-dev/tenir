@@ -20,9 +20,10 @@
 //! model), since templates cannot change and its sessions run on that
 //! version. A new version is placed beside it instead, as its next version,
 //! held to the accepted file; Tenir alone makes that version the one new
-//! sessions get once its trial passed, and drops an earlier version alone,
-//! each in a change that changes nothing else. An earlier version serves
-//! again, without a trial, when its form is accepted again.
+//! sessions get once its trial passed and, when the agent has scenarios,
+//! once their verdict kept it, and drops an earlier version alone, each in
+//! a change that changes nothing else. An earlier version serves again,
+//! without a trial, when its form is accepted again.
 
 use tenir_record::platform::Placed;
 use tenir_record::workload::Completeness;
@@ -342,7 +343,7 @@ fn version_faults(
         return (faults, false);
     }
     faults.push(format!(
-        "places {w} again with another {} than it was placed with, which is a new version: a new version is placed beside the one that serves, as its next version, and serves new sessions once its trial passes",
+        "places {w} again with another {} than it was placed with, which is a new version: a new version is placed beside the one that serves, as its next version, and serves new sessions once its trial passes and, when the agent has scenarios, once they kept it",
         was.new_version(&entry.form()).join(", ")
     ));
     (faults, false)
@@ -932,7 +933,7 @@ mod tests {
             assert_eq!(
                 errors[0].message,
                 format!(
-                    "places growth/release-helper again with another {fields} than it was placed with, which is a new version: a new version is placed beside the one that serves, as its next version, and serves new sessions once its trial passes"
+                    "places growth/release-helper again with another {fields} than it was placed with, which is a new version: a new version is placed beside the one that serves, as its next version, and serves new sessions once its trial passes and, when the agent has scenarios, once they kept it"
                 )
             );
         }

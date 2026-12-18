@@ -47,6 +47,20 @@
 //!
 //! An entry placed before this release carries no mark, and serves as it
 //! did: nothing of this touches it.
+//!
+//! A new version of an agent that serves is placed beside it, as its next
+//! version, and tried the same way. Once its trial passes, an agent with
+//! scenarios proves it before new sessions get it: one proof's Job, as for
+//! the version that serves, runs each scenario in fresh sessions of the new
+//! version through its candidate route, and its verdict is written under
+//! the new version's own stem by a change Tenir merges alone, before the
+//! switch. Only a verdict that keeps it, of its placement and of the
+//! template it would serve with, opens the switch; a failed one leaves it
+//! beside, serving nobody, said in the status and once on the pull request
+//! that brought the change, and it is proven again by itself a day later;
+//! a proof that decides nothing writes no verdict and runs again after the
+//! proof's own pauses. An agent with no scenario is switched once its trial
+//! passes.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -150,10 +164,51 @@ pub fn switch_title(workload: &WorkloadRef, version: &str, cluster: &tenir_recor
     format!("Give new sessions of {workload} its new version {version} on {cluster}")
 }
 
-/// What the change that gives new sessions an agent's next version says.
-pub fn switch_body(workload: &WorkloadRef, version: &str, serving: &str) -> String {
+/// What the change that gives new sessions an agent's next version says:
+/// `proven` is what its proof's entry says, when the agent has scenarios.
+pub fn switch_body(
+    workload: &WorkloadRef,
+    version: &str,
+    serving: &str,
+    proven: Option<&str>,
+) -> String {
+    let proven = proven
+        .map(|words| format!(" Its scenarios then proved it, each run in a fresh session of {version} through the same route, in the entry that main holds: {words}."))
+        .unwrap_or_default();
     format!(
-        "The trial of `{workload}`'s new version {version}, placed beside its version {serving}, passed: through the door's candidate route, at its accepted size, its ready path answered 200. Tenir makes {version} the version new sessions get, and nothing else changes: {serving} joins the earlier versions, and every session on it stays on it, until it ends or expires, or moves at its next suspend if {version} is marked to move everyone. Once Agent Substrate holds no actor on {serving}'s template, Tenir drops it. The gate checks that only this moves and that the entry is the accepted file, whose new version was placed beside with the charter's approval: this change is Tenir's own."
+        "The trial of `{workload}`'s new version {version}, placed beside its version {serving}, passed: through the door's candidate route, at its accepted size, its ready path answered 200.{proven} Tenir makes {version} the version new sessions get, and nothing else changes: {serving} joins the earlier versions, and every session on it stays on it, until it ends or expires, or moves at its next suspend if {version} is marked to move everyone. Once Agent Substrate holds no actor on {serving}'s template, Tenir drops it. The gate checks that only this moves and that the entry is the accepted file, whose new version was placed beside with the charter's approval: this change is Tenir's own."
+    )
+}
+
+/// What the status of an agent says after [`next_not_serving`] while its
+/// next version, whose trial passed, is proven by the agent's scenarios,
+/// each run in a fresh session of it through its candidate route, before
+/// new sessions get it: the first words of every such status, which a
+/// reader such as the suite waits on.
+pub const PROVEN_FIRST: &str =
+    "its trial passed, and its scenarios prove it before new sessions get it";
+
+/// What the status of an agent says after [`next_not_serving`] once the
+/// agent's scenarios failed its next version: what follows is the verdict,
+/// in the words of [`crate::agent_proof::FAILED`].
+pub const PROOF_FAILED_BESIDE: &str = "its trial passed, and new sessions do not get it";
+
+/// What a next version's owner can do once the agent's scenarios failed it,
+/// and what stays meanwhile: `next` is when Tenir proves it again by itself.
+/// `sessions` is how many sessions each try opens at most.
+pub fn proof_what_next(serving: &str, next: &Timestamp, sessions: u32) -> String {
+    format!(
+        "Meanwhile the agent's version {serving} serves every caller as before, with its own verdict, and the new version stays beside it, serving nobody. Tenir proves it again by itself once a day, next at {next}, and tries and proves at once an accepted change of the agent placed over it; {}. The team is told of this failure once, not at each try. To mend it, change the agent so that its scenarios pass, and have the change accepted. Or accept the agent's form of {serving} again, and Tenir takes the new version off. No decision is opened: no answer of ops' mends an agent.",
+        try_costs(sessions, "the new version")
+    )
+}
+
+/// What each try of a proof costs, `sessions` being how many sessions it
+/// opens at most, of the version `of`: said when a new version's proof
+/// failed and when a proof keeps telling nothing.
+pub fn try_costs(sessions: u32, of: &str) -> String {
+    format!(
+        "each try opens up to {sessions} sessions of {of}, one at a time, which take room from the agent's `atOnce` beside its callers' sessions, so the session driver may suspend a caller's quietest session or refuse a caller's new one for room, and an agent that calls a model spends its tokens in each"
     )
 }
 
@@ -327,18 +382,31 @@ fn take_off_branch(prefix: &str, entry: &PlacedAgent, hash: &str) -> String {
 
 /// The change that placed `entry`, whose file is `file`: the change that
 /// placed it again over an entry tried before it serves, or its first
-/// placement. Its number, which the trial's Job is labelled with, and when
-/// it merged, which the trials' times count from.
+/// placement; for a version that serves new sessions since its switch, the
+/// change that placed it beside the version that served then, whose number
+/// its proof before the switch names. Its number, which the trial's Job is
+/// labelled with, and when it merged, which the trials' times count from.
 pub(crate) async fn placement<H: GitHost + Sync>(
     host: &H,
     prefix: &str,
     entry: &PlacedAgent,
     file: &Workload,
 ) -> Option<(u64, Option<Timestamp>)> {
-    for branch in [
-        materialise::again_branch(prefix, entry),
-        materialise::branch(prefix, &entry.workload, file),
-    ] {
+    // A switch changes nothing of the version but the earlier ones beside
+    // it: as it was placed beside, it had none, and no next version.
+    let beside = (!entry.earlier.is_empty()).then(|| PlacedAgent {
+        earlier: Vec::new(),
+        next: None,
+        ..entry.clone()
+    });
+    for branch in std::iter::once(materialise::again_branch(prefix, entry))
+        .chain(beside.map(|b| materialise::again_branch(prefix, &b)))
+        .chain(std::iter::once(materialise::branch(
+            prefix,
+            &entry.workload,
+            file,
+        )))
+    {
         if let Ok(Some(found)) = host.find_change(&branch).await
             && found.state == State::Merged
         {
@@ -487,6 +555,17 @@ impl Tried<'_> {
     }
 }
 
+/// What the proof of a next version, between its trial's pass and its
+/// switch, leaves.
+enum Beside {
+    /// The switch follows: the agent's scenarios kept the version, with what
+    /// their entry says; or the agent has none, or this keeper runs no
+    /// proof, and the switch follows the trial.
+    Proven(Option<String>),
+    /// The switch waits; the change this step opened or merged, if any.
+    Holds(Option<Status>),
+}
+
 /// What this keeper knows of the agents tried before they serve, in
 /// memory: a restart empties it, reads a refusal back from its comment and
 /// counts the times of the trials from the record.
@@ -614,6 +693,87 @@ where
         Ok(true)
     }
 
+    /// Whether `tried`'s next version may be given to new sessions as far
+    /// as its proof goes: the agent has no scenario, or this keeper runs no
+    /// proof, or main holds a verdict of its scenarios that keeps the
+    /// version, of the change that placed it beside and of the template the
+    /// charter renders it as now.
+    fn proven_now(
+        &self,
+        record: &Snapshot,
+        trials: &dyn Trials,
+        tried: Tried<'_>,
+        placed: Option<u64>,
+    ) -> bool {
+        let w = &tried.entry.workload;
+        if !trials.runs_proofs()
+            || record
+                .workloads
+                .get(w)
+                .is_none_or(|dir| dir.scenarios.is_empty())
+        {
+            return true;
+        }
+        let (Some(number), Some(template)) = (placed, self.template_now(record, tried)) else {
+            return false;
+        };
+        crate::agent_proof::proof_beside(record, &self.cluster, tried.entry, number, &template)
+            .is_some_and(|p| p.outcome == Some(tenir_record::changelog::Outcome::Done))
+    }
+
+    /// A change of Tenir's that gives an agent's next version to new
+    /// sessions, open: whether it must not merge, since the agent has
+    /// scenarios and main holds no verdict of them that keeps the version.
+    /// Tenir closes it, with its own mark and why, and proves the version
+    /// first; its switch opens again once a verdict keeps it.
+    pub(crate) async fn switch_unproven(
+        &self,
+        record: &Snapshot,
+        change: &tenir_githost::ChangeStatus,
+    ) -> Result<bool, Error> {
+        if !change.title.starts_with(SWITCH_TITLE_START)
+            || !is_let_in(&self.branch_prefix, &change.change.branch)
+        {
+            return Ok(false);
+        }
+        let (Some(trials), Some(platform)) = (&self.trials, record.platforms.get(&self.cluster))
+        else {
+            return Ok(false);
+        };
+        let Some(tried) = platform.agents.iter().find_map(|agent| {
+            let next = agent.next.as_deref()?;
+            let hash = crate::trying::entry_hash(next);
+            (let_in_branch(&self.branch_prefix, next, &hash) == change.change.branch)
+                .then_some(Tried { agent, entry: next })
+        }) else {
+            return Ok(false);
+        };
+        let file = record
+            .workloads
+            .get(&tried.entry.workload)
+            .map(|d| &d.workload);
+        let placed = match file {
+            Some(file) => placement(&self.host, &self.branch_prefix, tried.entry, file)
+                .await
+                .map(|(number, _)| number),
+            None => None,
+        };
+        if self.proven_now(record, trials.as_ref(), tried, placed) {
+            return Ok(false);
+        }
+        let version = Tried::name(tried.entry);
+        eprintln!(
+            "tenir keeper: {}: the switch to its new version {version}, #{}, has no verdict of the agent's scenarios that keeps it: closed, and the version is proven first",
+            tried.entry.workload, change.change.number
+        );
+        self.close_let_in(
+            change,
+            &format!("the agent has scenarios, and main holds no verdict of them that keeps its new version {version}, of the change that placed it beside and of the template it would serve with: new sessions get a version only once its scenarios kept it. Tenir proves {version} while it is beside, and opens this change again once a verdict keeps it"),
+        )
+        .await?;
+        Ok(true)
+    }
+
     async fn serving_trial(
         &self,
         record: &Snapshot,
@@ -652,6 +812,7 @@ where
                 if !known.ended {
                     let form = entry.form();
                     end_trial(&self.host, trials, &self.branch_prefix, entry, &form).await;
+                    self.end_proof(trials, entry).await;
                     known.ended = true;
                     self.keep(w, known);
                 }
@@ -726,6 +887,13 @@ where
             }
             if !known.ended {
                 end_trial(&self.host, trials, &self.branch_prefix, entry, file).await;
+                // A next version's proof ends with it: its Job would hold
+                // the platform's one place for proofs and room from
+                // `atOnce`, and could reach the candidate route of what is
+                // placed over it, under the same name.
+                if tried.beside() {
+                    self.end_proof(trials, entry).await;
+                }
                 self.keep(
                     w,
                     Entry {
@@ -774,7 +942,10 @@ where
             }
         }
         if known.passed {
-            return self.let_in(record, platform, tried, let_in, found).await;
+            let placed = known.placed.map(|(number, _)| number);
+            return self
+                .let_in(record, platform, trials, tried, placed, let_in, found)
+                .await;
         }
         if known.placed.is_none() {
             // A placing change the host gives no merge time for counts the
@@ -1029,8 +1200,10 @@ where
                     known.tried_template = self.template_now(record, tried);
                 }
                 known.nothing = None;
+                let placed = known.placed.map(|(number, _)| number);
                 self.keep(w, known);
-                self.let_in(record, platform, tried, let_in, found).await
+                self.let_in(record, platform, trials, tried, placed, let_in, found)
+                    .await
             }
             Verdict::Refused(why) => {
                 let why = tenir_secrets::filter(&why).text;
@@ -1245,19 +1418,35 @@ where
     }
 
     /// Opens the change that lets the callers of `entry`, whose trial
-    /// passed, in: the mark goes, and nothing else.
+    /// passed, in: the mark goes, and nothing else. For a next version, the
+    /// change that gives it to new sessions, once the agent's scenarios
+    /// proved it: `placed` is the change that placed it beside.
+    #[allow(clippy::too_many_arguments)]
     async fn let_in(
         &self,
         record: &Snapshot,
         platform: &Platform,
+        trials: &dyn Trials,
         tried: Tried<'_>,
+        placed: Option<u64>,
         branch: String,
         found: &mut Found,
     ) -> Result<Option<Status>, Error> {
         let w = &tried.agent.workload;
         let cluster = &self.cluster;
-        // A next version's own proof, once it is built, runs here, between
-        // its trial's pass and the switch: the switch waits for it.
+        // A next version is proven by the agent's scenarios between its
+        // trial's pass and the switch: the switch waits for a verdict that
+        // keeps it, on the template that would serve.
+        let mut proven = None;
+        if tried.beside() {
+            match self
+                .proven_beside(record, platform, trials, tried, placed, found)
+                .await?
+            {
+                Beside::Proven(words) => proven = words,
+                Beside::Holds(status) => return Ok(status),
+            }
+        }
         let mut next = platform.clone();
         for placed in &mut next.agents {
             if placed == tried.agent {
@@ -1300,7 +1489,7 @@ where
             let version = Tried::name(tried.entry);
             (
                 switch_title(w, &version, cluster),
-                switch_body(w, &version, &Tried::name(tried.agent)),
+                switch_body(w, &version, &Tried::name(tried.agent), proven.as_deref()),
             )
         } else {
             (let_in_title(w, cluster), let_in_body(w))
@@ -1319,6 +1508,264 @@ where
             change: change.number,
             title,
         }))
+    }
+
+    /// The proof of `tried`'s next version, whose trial passed and which
+    /// the change `placed` placed beside the version that serves, one step:
+    /// its Job run through [`Self::prove_agent_version`], its entry written
+    /// under the version's own stem by a change Tenir merges alone, or that
+    /// entry read from main. Only a verdict that keeps the version, of this
+    /// placement and of the template the charter renders it as now, lets
+    /// the switch follow. A failed verdict leaves the version beside,
+    /// serving nobody, and is said in the agent's status and once on the
+    /// pull request that brought the change; it is proven again by itself
+    /// a day after, as a refused trial is tried again. A proof that decides
+    /// nothing writes no verdict, and runs again after the proof's own
+    /// pauses. The version that serves keeps its own verdict throughout.
+    async fn proven_beside(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        trials: &dyn Trials,
+        tried: Tried<'_>,
+        placed: Option<u64>,
+        found: &mut Found,
+    ) -> Result<Beside, Error> {
+        use crate::agent_proof;
+        use crate::proving::ProofStep;
+        let entry = tried.entry;
+        let w = &entry.workload;
+        let cluster = &self.cluster;
+        let Some(charter) = record.charters.get(cluster) else {
+            return Ok(Beside::Proven(None));
+        };
+        if !trials.runs_proofs() {
+            return Ok(Beside::Proven(None));
+        }
+        // An agent with no scenario has nothing to prove: its new version
+        // is switched once its trial passes. Its last scenario taken away
+        // while the version is beside ends a proof that runs, whose Job
+        // would hold the platform's one place for proofs; waiting for a
+        // scenario that may never come would leave the version beside for
+        // good.
+        if record
+            .workloads
+            .get(w)
+            .is_none_or(|dir| dir.scenarios.is_empty())
+        {
+            // Whatever this keeper remembers: one that restarted knows
+            // nothing of a Job that runs. This is between the trial's pass
+            // and the switch, a tick or two.
+            self.end_proof(trials, entry).await;
+            return Ok(Beside::Proven(None));
+        }
+        let not_serving = tried.not_serving();
+        let say = |found: &mut Found, words: String| {
+            found
+                .said
+                .insert(w.clone(), format!("{not_serving}: {PROVEN_FIRST}: {words}"));
+        };
+        let Some(number) = placed else {
+            say(found, "Tenir cannot find the change that placed it beside, whose number its proof names, so its proof does not run".to_owned());
+            return Ok(Beside::Holds(None));
+        };
+        let Some(template) = self.template_now(record, tried) else {
+            say(
+                found,
+                "the charter renders no template of it now, so its proof cannot run".to_owned(),
+            );
+            return Ok(Beside::Holds(None));
+        };
+        let version = entry.version_name().map_err(Error::Change)?;
+        let now = self.serving_now();
+        // The same placement, on the same template, is the same proof; one
+        // run again a day after a failed one is a proof of its own.
+        let mut placement = format!("#{number} on {template}");
+        let sessions = record
+            .workloads
+            .get(w)
+            .and_then(|dir| agent_proof::plan(entry, dir, "").ok())
+            .map_or(0, |plan| plan.sessions());
+        let failed_before =
+            agent_proof::proof_beside(record, cluster, entry, number, &template).is_some();
+        if let Some(proof) = agent_proof::proof_beside(record, cluster, entry, number, &template) {
+            let words = agent_proof::proof_words(proof);
+            if proof.outcome == Some(tenir_record::changelog::Outcome::Done) {
+                return Ok(Beside::Proven(Some(words)));
+            }
+            let again = later(
+                &agent_proof::finished_at(proof),
+                self.serving_tried_again_after,
+            );
+            if now.as_jiff() < again.as_jiff() {
+                self.say_failed_beside(record, tried, number, &words, &again, sessions)
+                    .await;
+                found.said.insert(
+                    w.clone(),
+                    format!(
+                        "{not_serving}: {PROOF_FAILED_BESIDE}: {} {}, of its new version {version}: {words}; Tenir proves it again by itself at {again}, and at once when an accepted change of the agent is placed over it; {}",
+                        agent_proof::FAILED,
+                        crate::checks::scenario::short(&entry.image),
+                        try_costs(sessions, "the new version")
+                    ),
+                );
+                return Ok(Beside::Holds(None));
+            }
+            placement.push_str(&format!(" after {}", proof.opened_at));
+        }
+        // The change that brings its verdict, merged by Tenir alone.
+        let branch = crate::proving::branch(&self.branch_prefix, entry, Some(number));
+        match self.closed.branch(&self.host, &branch).await? {
+            Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
+            Branch::Open(open) => {
+                if open.gate == tenir_githost::Gate::Passed && charter.bot.matches(&open.author) {
+                    let revision = self.host.merge(&open.change).await?;
+                    return Ok(Beside::Holds(Some(Status::Merged {
+                        change: open.change.number,
+                        revision: revision.0,
+                    })));
+                }
+                say(
+                    found,
+                    match &open.gate {
+                        tenir_githost::Gate::Failed { summary } => format!(
+                            "#{}, which brings its proof, failed its gate: {}",
+                            open.change.number,
+                            crate::draft::shown_within(summary, 300)
+                        ),
+                        _ => format!("its proof waits in #{} for the gate", open.change.number),
+                    },
+                );
+                return Ok(Beside::Holds(None));
+            }
+            Branch::Closed(closed) => {
+                say(
+                    found,
+                    format!(
+                        "#{}, which brings its proof, was closed without a merge; reopen it to keep the proof",
+                        closed.change.number
+                    ),
+                );
+                return Ok(Beside::Holds(None));
+            }
+        }
+        match self
+            .prove_agent_version(record, platform, trials, entry, &version, &placement)
+            .await?
+        {
+            ProofStep::NotRun(why) => {
+                say(found, format!("its proof cannot run: {why}"));
+                Ok(Beside::Holds(None))
+            }
+            // Its Job runs, or waits for the place or its next run: the
+            // switch waits, and the proof's Job keeps the keeper from
+            // idling while it runs ([`Self::agent_proofs`]).
+            ProofStep::Going(words) | ProofStep::Waits(words) => {
+                say(found, words);
+                Ok(Beside::Holds(None))
+            }
+            ProofStep::Ended {
+                plan,
+                seen,
+                opened,
+                finished,
+                ..
+            } => {
+                let mut proof = agent_proof::evidence(
+                    entry,
+                    Some(number),
+                    charter,
+                    &plan,
+                    &seen,
+                    opened,
+                    finished,
+                );
+                proof.reason = agent_proof::beside_reason(entry, &template, number);
+                proof.summary = format!("Prove {w}'s new version {version} with its scenarios");
+                let serving = Tried::name(tried.agent);
+                let status = self
+                    .open_proof(
+                        record,
+                        entry,
+                        branch,
+                        &proof,
+                        Some((&serving, !failed_before)),
+                    )
+                    .await?;
+                Ok(Beside::Holds(Some(status)))
+            }
+        }
+    }
+
+    /// Says once, on the pull request that brought the agent's change, that
+    /// the agent's scenarios failed `tried`'s next version, placed beside by
+    /// the change `placed`, with what the verdict says (`words`), the first
+    /// failure among it: as a refused trial is said. A keeper that restarts
+    /// reads its mark back and says it no more.
+    async fn say_failed_beside(
+        &self,
+        record: &Snapshot,
+        tried: Tried<'_>,
+        placed: u64,
+        words: &str,
+        again: &Timestamp,
+        sessions: u32,
+    ) {
+        let w = &tried.entry.workload;
+        let mark = format!(
+            "<!-- tenir:proof-beside failed {} {placed} -->",
+            crate::trying::entry_hash(tried.entry)
+        );
+        let said = |mark: &str| {
+            if let Ok(mut serving) = self.serving_trial.lock() {
+                serving.held_said.insert(mark.to_owned());
+            }
+        };
+        if self
+            .serving_trial
+            .lock()
+            .is_ok_and(|s| s.held_said.contains(&mark))
+        {
+            return;
+        }
+        let (targets, certain) = self.refusal_targets(w, placed).await;
+        let target = targets.into_iter().next().unwrap_or(ChangeRef {
+            number: placed,
+            branch: String::new(),
+        });
+        let bot = record.charters.get(&self.cluster).map(|c| &c.bot);
+        // Comments that cannot be read say nothing of whether it was said:
+        // nothing is posted, and the next tick reads them again.
+        let Ok(comments) = self.host.comments(&target).await else {
+            return;
+        };
+        if comments
+            .iter()
+            .any(|c| bot.is_some_and(|b| b.matches(&c.author)) && c.body.contains(&mark))
+        {
+            said(&mark);
+            return;
+        }
+        let serving = Tried::name(tried.agent);
+        let found = if certain {
+            String::new()
+        } else {
+            format!("{NO_DECLARATION_FOUND}\n\n")
+        };
+        let body = format!(
+            "`{w}`'s new version {}, placed beside its version {serving} on {}, does not serve: its trial passed, and Tenir then ran the agent's scenarios, each run in a fresh session of the new version through the door's candidate route, before new sessions get it. They failed at {}:\n\n{words}\n\n{}\n\n{found}{mark}",
+            Tried::name(tried.entry),
+            self.cluster,
+            crate::checks::scenario::short(&tried.entry.image),
+            proof_what_next(&serving, again, sessions),
+        );
+        self.say_once(format!(
+            "{w}: {}: {PROOF_FAILED_BESIDE}: {words}",
+            tried.not_serving()
+        ));
+        if self.host.comment(&target, &body).await.is_ok() {
+            said(&mark);
+        }
     }
 
     /// The template the agent's file names for what `tried` tries, as the

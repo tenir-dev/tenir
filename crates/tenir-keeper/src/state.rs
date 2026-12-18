@@ -298,6 +298,10 @@ pub struct ChangelogLine {
 /// How many changelog entries the read endpoints give.
 pub const CHANGELOG_KEPT: usize = 50;
 
+/// What an agent's view says when the verdict of the version that serves
+/// is of another template than the one the charter renders it as now.
+pub const PROVEN_AGAIN: &str = "it is proven again on its new template";
+
 /// How many moves the report keeps, the latest last.
 const MOVES_KEPT: usize = 50;
 
@@ -780,13 +784,56 @@ pub fn workload_views(
             ),
             // An agent placed as accepted, its callers let in, is kept
             // while the latest proof of the placement that serves passed.
+            // While a new version is placed beside it, the version that
+            // serves keeps its own verdict: a proof of the new version
+            // decides whether new sessions get it, and nothing else.
             Completeness::Complete if dir.workload.is_agent() => match agent_on(w) {
                 Some(placed)
                     if !placed.trying
-                        && crate::materialise::agent_placed_as_accepted(placed, &dir.workload) =>
+                        && (crate::materialise::agent_placed_as_accepted(placed, &dir.workload)
+                            || placed.next.as_deref().is_some_and(|next| {
+                                crate::materialise::agent_placed_as_accepted(next, &dir.workload)
+                            })) =>
                 {
-                    let at = short(&placed.image);
+                    // While a version is beside, the verdict is named by the
+                    // version it is of: a resize shares the image's digest
+                    // with the version it resizes.
+                    let at = match placed.next.as_deref().and_then(|n| n.version_name().ok()) {
+                        Some(next) => format!(
+                            "{}, of its version {} that serves, beside which its new version {next} is placed",
+                            short(&placed.image),
+                            placed
+                                .version_name()
+                                .map(|v| v.to_string())
+                                .unwrap_or_default()
+                        ),
+                        None => short(&placed.image),
+                    };
+                    // A verdict counts for the template its runs met, as the
+                    // keeper holds it: one of another template, which a
+                    // charter change renders the version as, keeps nothing,
+                    // and the version is proven again on its new one.
+                    let template = crate::materialise::serving_template(placed, charter);
                     match crate::agent_proof::proof(record, cluster, placed) {
+                        Some(entry)
+                            if crate::agent_proof::proven_template(entry)
+                                .is_some_and(|t| Some(t) != template.as_deref()) =>
+                        {
+                            (
+                                WorkloadState::Unmet,
+                                format!(
+                                    "accepted; {}; {} {at} on its template {}, and the charter now renders it as {}: {PROVEN_AGAIN}",
+                                    agent_words(w, dir),
+                                    if entry.outcome == Some(Outcome::Done) {
+                                        crate::agent_proof::PASSED
+                                    } else {
+                                        crate::agent_proof::FAILED
+                                    },
+                                    crate::agent_proof::proven_template(entry).unwrap_or_default(),
+                                    template.as_deref().unwrap_or("no template")
+                                ),
+                            )
+                        }
                         Some(entry) if entry.outcome == Some(Outcome::Done) => (
                             WorkloadState::Kept,
                             format!(

@@ -1404,6 +1404,136 @@ pub fn proof<'r>(
 /// what it proved.
 const PLACED_BY: &str = ", as placed by #";
 
+/// What the reason of a proof of a version placed beside the one that
+/// serves says before the template the proof ran on.
+const ON_TEMPLATE: &str = ", on the template ";
+
+/// The reason of the proof of `entry`, a version placed beside the one that
+/// serves, by the change `placed`, whose runs met the version on the actor
+/// template `template`: a proof counts for that placement and that template
+/// alone ([`proof_beside`]).
+pub fn beside_reason(entry: &PlacedAgent, template: &str, placed: u64) -> String {
+    format!(
+        "{}'s new version {}, at {}, placed beside the version that serves, before new sessions get it{ON_TEMPLATE}{template}{PLACED_BY}{placed}",
+        entry.workload,
+        entry
+            .version_name()
+            .map(|n| n.to_string())
+            .unwrap_or_default(),
+        entry.image
+    )
+}
+
+/// The reason of the proof of `entry`, the version that serves, placed by
+/// the change `placed` when it is known, whose runs met it on the actor
+/// template `template`.
+pub fn serving_reason(entry: &PlacedAgent, template: &str, placed: Option<u64>) -> String {
+    let placed = placed
+        .map(|n| format!("{PLACED_BY}{n}"))
+        .unwrap_or_default();
+    format!(
+        "{} serves {} on the platform{ON_TEMPLATE}{template}{placed}",
+        entry.workload, entry.image
+    )
+}
+
+/// The template a proof ran on, as its reason names it; nothing for a proof
+/// written before proofs named it.
+pub fn proven_template(proof: &tenir_record::ChangelogEntry) -> Option<&str> {
+    let before = proof
+        .reason
+        .rsplit_once(PLACED_BY)
+        .map_or(proof.reason.as_str(), |(before, _)| before);
+    Some(before.rsplit_once(ON_TEMPLATE)?.1)
+}
+
+/// The latest proof of `entry`, a version placed beside the one that serves
+/// by the change `placed`, that ran on `template`, in `cluster`'s
+/// changelog: a proof of an earlier placement, or of another template that
+/// a charter change since renders the version as, does not count.
+pub fn proof_beside<'r>(
+    record: &'r tenir_record::Snapshot,
+    cluster: &Name,
+    entry: &PlacedAgent,
+    placed: u64,
+    template: &str,
+) -> Option<&'r tenir_record::ChangelogEntry> {
+    let stem = stem(entry);
+    record
+        .changelog
+        .iter()
+        .filter(|((c, id), _)| {
+            c == cluster
+                && id
+                    .as_str()
+                    .strip_prefix(&stem)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+        })
+        .map(|(_, e)| e)
+        .filter(|e| placed_by(e) == Some(placed) && proven_template(e) == Some(template))
+        .max_by_key(|e| e.opened_at)
+}
+
+/// Whether the latest verdict of `entry`, the version that serves, with
+/// the template `template`, placed by the change `placed`, stands, so that
+/// no proof of it runs. A verdict is of this version when it names its
+/// template, or names none, as one written before verdicts named theirs: a
+/// name its image gives can be had by another form of the image once the
+/// first was dropped, and that form's verdict is not this one's. It stands
+/// when it proves that placement; or when it names this template and
+/// another version of the agent was proven after it, so that this version
+/// served before, stopped, and serves new sessions again without a trial.
+/// An earlier version back with no verdict of it is proven as the version
+/// that serves.
+pub fn stands(
+    record: &tenir_record::Snapshot,
+    cluster: &Name,
+    entry: &PlacedAgent,
+    template: Option<&str>,
+    placed: Option<u64>,
+) -> bool {
+    let Some(latest) = proof(record, cluster, entry) else {
+        return false;
+    };
+    let named = proven_template(latest);
+    if named.is_none_or(|t| Some(t) == template) && proves(latest, placed) {
+        return true;
+    }
+    template.is_some() && named == template && proven_after(record, cluster, entry, latest)
+}
+
+/// Whether another version of `entry`'s agent was proven after `proof`, in
+/// `cluster`'s changelog: the version `proof` is of stopped serving new
+/// sessions since, and serves them again.
+pub fn proven_after(
+    record: &tenir_record::Snapshot,
+    cluster: &Name,
+    entry: &PlacedAgent,
+    proof: &tenir_record::ChangelogEntry,
+) -> bool {
+    let own = stem(entry);
+    record.changelog.iter().any(|((c, id), e)| {
+        c == cluster
+            && id.as_str().starts_with("prove-")
+            && e.workloads == [entry.workload.clone()]
+            && !id
+                .as_str()
+                .strip_prefix(&own)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+            && e.opened_at > proof.opened_at
+    })
+}
+
+/// When a proof's last step finished, or when it opened.
+pub fn finished_at(proof: &tenir_record::ChangelogEntry) -> tenir_record::values::Timestamp {
+    proof
+        .steps
+        .iter()
+        .filter_map(|s| s.finished_at)
+        .max()
+        .unwrap_or(proof.opened_at)
+}
+
 /// The number of the change that placed what `proof` proved, as its reason
 /// names it.
 pub fn placed_by(proof: &tenir_record::ChangelogEntry) -> Option<u64> {
@@ -2204,6 +2334,199 @@ mod tests {
         assert_eq!(token["audience"], tenir_packs::render::door::AUDIENCE);
         assert!(pod["containers"][0].get("env").is_none());
         assert!(pod["containers"][0].get("command").is_none());
+    }
+
+    /// A proof of a version placed beside names the change that placed it
+    /// and the template it ran on, and counts for both alone; a serving
+    /// version's proof names no template. Fails when a proof of another
+    /// template or another placement is taken for the version's.
+    #[test]
+    fn a_proof_beside_counts_for_its_placement_and_its_template_alone() {
+        let charter: tenir_record::Charter = tenir_record::from_yaml(include_str!(
+            "../../../fixtures/records/trees/agents-placed/charter/lab.yaml"
+        ))
+        .unwrap();
+        let (entry, _) = notes_entry(|t| t.to_owned());
+        let at = tenir_record::values::Timestamp::parse("2026-12-15T09:00:00Z").unwrap();
+        let p = plan(&[(5, 4)], None);
+        let mut proof = evidence(
+            &entry,
+            Some(12),
+            &charter,
+            &p,
+            &seen(&["ppppp"], None),
+            at,
+            at,
+        );
+        assert_eq!(proven_template(&proof), None);
+        // A serving version's proof names its template too, placed by a
+        // known change or not.
+        for placed in [Some(12), None] {
+            let mut serving = proof.clone();
+            serving.reason = serving_reason(&entry, "growth-notes-abc123", placed);
+            assert_eq!(proven_template(&serving), Some("growth-notes-abc123"));
+            assert_eq!(placed_by(&serving), placed);
+        }
+        proof.reason = beside_reason(&entry, "growth-notes-abc123", 12);
+        assert_eq!(placed_by(&proof), Some(12));
+        assert_eq!(proven_template(&proof), Some("growth-notes-abc123"));
+        let cluster = Name::new("lab").unwrap();
+        let mut record = tenir_record::Snapshot::default();
+        record.changelog.insert(
+            (
+                cluster.clone(),
+                tenir_record::Id::new(format!("{}-1", stem(&entry))).unwrap(),
+            ),
+            proof,
+        );
+        assert!(proof_beside(&record, &cluster, &entry, 12, "growth-notes-abc123").is_some());
+        assert!(proof_beside(&record, &cluster, &entry, 13, "growth-notes-abc123").is_none());
+        assert!(proof_beside(&record, &cluster, &entry, 12, "growth-notes-def456").is_none());
+    }
+
+    /// A verdict of another form under the same name, which the image gives
+    /// both, does not stand for a version back: only one that names the
+    /// template it serves with, and after which another version was proven.
+    /// Fails when any verdict under the stem stands.
+    #[test]
+    fn a_version_back_stands_on_a_verdict_of_its_own_template_alone() {
+        let charter: tenir_record::Charter = tenir_record::from_yaml(include_str!(
+            "../../../fixtures/records/trees/agents-placed/charter/lab.yaml"
+        ))
+        .unwrap();
+        let (entry, _) = notes_entry(|t| t.to_owned());
+        let (other, _) = notes_entry(|t| t.replace("sha256:7a1c", "sha256:8b2d"));
+        let cluster = Name::new("lab").unwrap();
+        let at = |s: &str| tenir_record::values::Timestamp::parse(s).unwrap();
+        let verdict = |of: &PlacedAgent, template: &str, placed: u64, when: &str| {
+            let p = plan(&[(5, 4)], None);
+            let mut v = evidence(
+                of,
+                Some(placed),
+                &charter,
+                &p,
+                &seen(&["ppppp"], None),
+                at(when),
+                at(when),
+            );
+            v.reason = serving_reason(of, template, Some(placed));
+            v
+        };
+        let mut record = tenir_record::Snapshot::default();
+        let add = |record: &mut tenir_record::Snapshot,
+                   of: &PlacedAgent,
+                   v: tenir_record::ChangelogEntry| {
+            let n = record.changelog.len();
+            record.changelog.insert(
+                (
+                    cluster.clone(),
+                    tenir_record::Id::new(format!("{}-{n}", stem(of))).unwrap(),
+                ),
+                v,
+            );
+        };
+        add(
+            &mut record,
+            &entry,
+            verdict(&entry, "notes-aaaa", 1, "2026-12-15T09:00:00Z"),
+        );
+        // Placed back by another change than the one its verdict names.
+        assert!(!stands(
+            &record,
+            &cluster,
+            &entry,
+            Some("notes-aaaa"),
+            Some(7)
+        ));
+        add(
+            &mut record,
+            &other,
+            verdict(&other, "notes-bbbb", 2, "2026-12-15T10:00:00Z"),
+        );
+        assert!(stands(
+            &record,
+            &cluster,
+            &entry,
+            Some("notes-aaaa"),
+            Some(7)
+        ));
+        // Another form under the same name: no verdict of it.
+        assert!(!stands(
+            &record,
+            &cluster,
+            &entry,
+            Some("notes-cccc"),
+            Some(7)
+        ));
+        assert!(!stands(&record, &cluster, &entry, Some("notes-cccc"), None));
+        // Its own placement, its own template.
+        assert!(stands(
+            &record,
+            &cluster,
+            &entry,
+            Some("notes-aaaa"),
+            Some(1)
+        ));
+    }
+
+    /// The guard on the keeper's Jobs in a team's runs namespace admits the
+    /// proof's Job of a version placed beside the one that serves as it
+    /// does a serving version's: its candidate route matches the guard's
+    /// URL, and its version label the guard's label rule, for a resize's
+    /// name, the longest a version gets, with its six hex digits after a
+    /// dash. Fails when either rule holds a next version's name out.
+    #[test]
+    fn the_guard_admits_the_proof_job_of_a_version_placed_beside() {
+        use tenir_packs::render::session_driver as sd;
+        let (first, _) = notes_entry(|t| t.to_owned());
+        let resized = notes_entry(|t| t.replace("memory: 512Mi", "memory: 384Mi")).1;
+        let w = first.workload.clone();
+        let beside = first.beside(&w, &resized.workload).unwrap();
+        let next = beside.next.as_deref().unwrap();
+        let version = next.version_name().unwrap();
+        assert!(version.as_str().contains('-'), "{version}");
+        let p = plan(&[(3, 3)], Some(5_000));
+        let job = serde_json::to_value(job(&ProofJob {
+            workload: &w,
+            tenir_image: "ghcr.io/tenir-dev/tenir:0.8.2",
+            version: &version,
+            plan: &p,
+        }))
+        .unwrap();
+        let url = job["spec"]["template"]["spec"]["containers"][0]["args"][2]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            regex::Regex::new(&sd::trial_url_pattern(&w.team))
+                .unwrap()
+                .is_match(&url),
+            "{url}"
+        );
+        assert!(url.ends_with(&format!("/_candidate/{version}")), "{url}");
+        let rules = sd::trial_rules(
+            &w.team,
+            &sd::On {
+                tenir_image: "ghcr.io/tenir-dev/tenir:0.8.2",
+                substrate_namespace: "ate-system",
+                pull_secret: None,
+                keeper_namespace: "tenir-system",
+                pool_namespace: "tenir-workers",
+            },
+        );
+        let label = "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$";
+        let rule = format!("labels['{}'].matches('{label}')", sd::PROOF_VERSION_LABEL);
+        assert!(
+            rules.iter().any(|(r, _)| r.contains(&rule)),
+            "the guard's label rule changed: look at it again"
+        );
+        let labels = &job["metadata"]["labels"];
+        let named = labels[sd::PROOF_VERSION_LABEL].as_str().unwrap();
+        assert_eq!(named, version.as_str());
+        assert!(
+            regex::Regex::new(label).unwrap().is_match(named) && named.len() <= 63,
+            "{named}"
+        );
     }
 
     #[test]
