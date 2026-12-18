@@ -1,0 +1,18 @@
+# Tenir opens the door's install on a cluster whose API server names its own
+# issuer of service account tokens: the door carries it as
+# serviceAccountIssuer, and the key relay's arguments and Envoy's listeners
+# render from it. The charter asks ops for a platform-install, and the
+# parameter is a change of who may reach the door, reach, which it asks ops
+# for too: the change waits for them.
+base: agents-before-the-door
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: component lab/door installed at v1.0.1, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
+  - { change: component lab/door at step door of its install, outcome: needs, from: [ops], class: platform-install, why: authority.platform-install is ask }
+  - { change: generated platform/lab/REBUILD.md changed, outcome: allowed }
+  - { change: generated platform/lab/system/door/config.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/door/door.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/door/namespace.yaml added, outcome: allowed }
+  - { change: generated platform/lab/system/door/network-policy.yaml added, outcome: allowed }
