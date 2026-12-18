@@ -102,6 +102,7 @@ pub fn inputs() -> anyhow::Result<Inputs> {
         also: Vec::new(),
         registry_endpoints: Vec::new(),
         registry_read: false,
+        issuer: Default::default(),
     })
 }
 
@@ -477,11 +478,13 @@ pub fn keeper_on<'r, 'c>(
         api: crate::substrate::Api::default(),
     });
     checks.attempts = 30;
-    let keeper = Keeper::new(lab(), host, GitDir(bare.clone()), packs()?).with(
-        Engine::new(reader),
-        checks,
-        inputs,
-    );
+    // The keeper reads the issuer the API server names, as in its pod: the
+    // door it installs trusts it (suite/cluster/up.sh, TENIR_SUITE_ISSUER).
+    let keeper = Keeper::new(lab(), host, GitDir(bare.clone()), packs()?)
+        .with(Engine::new(reader), checks, inputs)
+        .with_issuers(std::sync::Arc::new(tenir_keeper::issuer::ClusterIssuer {
+            reader: reader.clone(),
+        }));
     Ok(keeper)
 }
 

@@ -30,6 +30,7 @@ pub mod evidence;
 pub mod execute;
 pub mod expiry;
 pub mod images;
+pub mod issuer;
 mod leftover;
 pub mod look;
 pub mod r#loop;
@@ -172,6 +173,16 @@ impl Checker for NoChecks {
 /// 10 minutes without progress before Kubernetes fails it (its default
 /// `progressDeadlineSeconds`): an hour holds both, with room for Argo CD.
 pub const ROUTER_WITHIN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// How long, at most, a pull request of the door's install that main moved
+/// past waits for the keeper's first read of the cluster's issuer: an hour,
+/// as the door waits for the router. It covers a keeper that restarts while
+/// the API server is briefly out, or a control plane that is restarting;
+/// past it the cause is not one that waiting mends, such as a cluster that
+/// took away the binding that lets every account read the discovery
+/// document, and the pull request is caught up as any other, so that the
+/// rest of the platform moves.
+pub const ISSUER_WAIT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// How long a step that restarts the pool's workers waits, by default, for
 /// every team's session driver to have a replica that leads before the
@@ -364,6 +375,18 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// always sets it; without it, as in tests that do not look, nothing is
     /// looked for.
     pub images: Option<Arc<dyn images::Images>>,
+    /// Where the keeper reads the issuer of the cluster's service account
+    /// tokens, at each tick, for the door: `tenir keeper` always sets it;
+    /// without it, as in tests that do not look, the planner takes
+    /// `inputs.issuer`.
+    pub issuers: Option<Arc<dyn issuer::ReadIssuer>>,
+    /// What the reads of the issuer found: the last issuer read, kept while
+    /// a later read fails.
+    issuer_kept: Mutex<issuer::Kept>,
+    /// How long, at most, a pull request of the door's install that main
+    /// moved past waits for a first read of the issuer, rather than being
+    /// caught up as one the record no longer leads to ([`ISSUER_WAIT`]).
+    pub issuer_within: std::time::Duration,
     /// For each of Tenir's pull requests, the head and the approvals at
     /// which the keeper last asked the gate to judge it again.
     asked: Mutex<BTreeMap<u64, (Revision, Vec<String>)>>,
@@ -482,6 +505,7 @@ impl<H, S> Keeper<H, S> {
                 also: Vec::new(),
                 registry_endpoints: Vec::new(),
                 registry_read: false,
+                issuer: Default::default(),
             },
             ax: None,
             ax_synced: Mutex::new(None),
@@ -505,6 +529,9 @@ impl<H, S> Keeper<H, S> {
             engine: Arc::new(tenir_engine::NoEngine),
             releases: None,
             images: None,
+            issuers: None,
+            issuer_kept: Mutex::new(issuer::Kept::default()),
+            issuer_within: ISSUER_WAIT,
             asked: Mutex::new(BTreeMap::new()),
             build_checks: Mutex::new(BTreeMap::new()),
             open_read: Mutex::new(None),
@@ -639,6 +666,9 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             engine: self.engine,
             releases: self.releases,
             images: self.images,
+            issuers: self.issuers,
+            issuer_kept: self.issuer_kept,
+            issuer_within: self.issuer_within,
             asked: self.asked,
             build_checks: self.build_checks,
             open_read: Mutex::new(None),
@@ -697,7 +727,91 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
         if inputs.today.is_some() {
             inputs.today = Some(jiff::Timestamp::now().strftime("%Y-%m-%d").to_string());
         }
+        if self.issuers.is_some() {
+            inputs.issuer = self
+                .issuer_kept
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .issuer()
+                .unwrap_or_else(|| plan::Issuer::Unread("the keeper has not read it yet".into()));
+        }
         inputs
+    }
+
+    /// The same keeper, reading the issuer of the cluster's service account
+    /// tokens at each tick.
+    pub fn with_issuers(mut self, issuers: Arc<dyn issuer::ReadIssuer>) -> Self {
+        self.issuers = Some(issuers);
+        self
+    }
+
+    /// Reads the issuer of the cluster's service account tokens again, for
+    /// this tick's plan. What it finds is logged when it changes; a read
+    /// that fails after one that worked leaves the plan with the issuer
+    /// read before.
+    async fn read_issuer(&self) {
+        let Some(issuers) = &self.issuers else {
+            return;
+        };
+        let read = issuers.read().await;
+        let mut kept = self
+            .issuer_kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = kept.clone();
+        kept.take(read, std::time::Instant::now());
+        if kept.issuer() != before.issuer() || kept.failing() != before.failing() {
+            match (kept.issuer(), kept.failing()) {
+                (Some(plan::Issuer::Read(issuer)), None) => eprintln!(
+                    "tenir keeper: the cluster's API server names the issuer {issuer} for service account tokens"
+                ),
+                (Some(plan::Issuer::Read(issuer)), Some(why)) => eprintln!(
+                    "tenir keeper: reading the issuer of service account tokens failed: {why}; the keeper plans with {issuer}, read before"
+                ),
+                (Some(plan::Issuer::Unread(why)), _) => eprintln!(
+                    "tenir keeper: reading the issuer of service account tokens failed: {why}; no door is installed until it is read"
+                ),
+                (None, _) => {}
+            }
+        }
+    }
+
+    /// Why `change`, the door's install that main moved past, waits rather
+    /// than being caught up, if it does: the plan holds the door while the
+    /// keeper has not read the issuer once since it started, and would
+    /// otherwise close the pull request as one it no longer leads to, only
+    /// to open it again once the read works. It waits [`Keeper::issuer_within`]
+    /// at most from the first read that failed: past it, the pull request
+    /// is caught up as any other, so that the rest of the platform moves. A
+    /// keeper that made no read, as on a record that wants no door, does not
+    /// wait. An upgrade or a settings change
+    /// of a door in place is caught up as before, since the plan keeps the
+    /// door's value while the issuer cannot be read.
+    fn door_waits_for_the_issuer(&self, change: &ChangeStatus) -> Option<String> {
+        let plan::Issuer::Unread(why) = self.inputs_now().issuer else {
+            return None;
+        };
+        let install = change
+            .change
+            .branch
+            .strip_prefix(&self.branch_prefix)
+            .is_some_and(|entry| entry.starts_with("install-door-"));
+        // A wait starts with a read that failed: a keeper that has not read
+        // since it started, because the record wants no door, waits for
+        // nothing.
+        let left = self
+            .issuer_kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unread_for(std::time::Instant::now())
+            .and_then(|unread| self.issuer_within.checked_sub(unread))
+            .filter(|left| !left.is_zero())?;
+        install.then(|| {
+            format!(
+                "it waits until the keeper can read which issuer the cluster's API server names for service account tokens, for {}m more at most: {why}",
+                left.as_secs().div_ceil(60)
+            )
+        })
     }
 
     pub fn with_runs(mut self, runs: Arc<dyn runs::Runs>) -> Self {
@@ -2954,6 +3068,11 @@ where
                 errors: errors.iter().map(ToString::to_string).collect(),
             });
         }
+        // The door trusts the issuer the API server names: it is read before
+        // anything is planned, and only where the plan may want a door.
+        if plan::may_want_door(&record, &self.cluster) {
+            self.read_issuer().await;
+        }
         self.observe(&record).await;
         let Some(charter) = record.charters.get(&self.cluster) else {
             return Ok(Status::NoCharter {
@@ -3082,6 +3201,14 @@ where
                 });
             } else if !self.host.behind(&change.head).await? {
                 return Ok(self.waiting(change.clone()).await);
+            } else if let Some(why) = self.door_waits_for_the_issuer(change) {
+                // Its approvals are judged again as any waiting change's.
+                self.waiting(change.clone()).await;
+                return Ok(Status::AwaitingIssuer {
+                    change: change.change.number,
+                    title: change.title.clone(),
+                    why,
+                });
             } else {
                 self.catch_up(Some(change.clone()));
             }
@@ -5203,6 +5330,12 @@ where
             ),
             None => plan_body(planned),
         };
+        // The issuer the door trusts, when it is not Kubernetes' own or an
+        // upgrade changes it.
+        if let Some(words) = plan::issuer_words(planned, existing.as_ref()) {
+            body.push_str("\n\n");
+            body.push_str(&words);
+        }
         // Values that ops declined in a settings change before, which this
         // change brings: it says so.
         if let Some(words) = plan::plan(record, &self.cluster, &self.packs, &self.inputs_now())

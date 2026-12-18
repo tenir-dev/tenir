@@ -9,6 +9,7 @@ pub mod client;
 pub mod collect;
 pub mod events;
 pub mod gitops;
+pub mod issuer;
 pub mod jobs;
 pub mod lease;
 pub mod restart;

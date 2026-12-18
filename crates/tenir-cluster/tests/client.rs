@@ -366,3 +366,126 @@ async fn an_unknown_context_is_an_error() {
         .expect("an error");
     assert!(error.to_string().contains("kubeconfig"), "{error}");
 }
+
+/// The issuer of service account tokens, from the API server's discovery
+/// document, read with the reader's own token.
+mod issuer {
+    use std::time::Duration;
+
+    use serde_json::json;
+    use tenir_cluster::issuer::{DISCOVERY_AT_MOST, DISCOVERY_PATH};
+    use wiremock::{MockServer, ResponseTemplate};
+
+    use super::{reader, serve};
+
+    fn document(issuer: &str) -> serde_json::Value {
+        json!({
+            "issuer": issuer,
+            "jwks_uri": format!("{issuer}/openid/v1/jwks"),
+            "response_types_supported": ["id_token"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+        })
+    }
+
+    async fn read(response: ResponseTemplate) -> Result<String, String> {
+        let server = MockServer::start().await;
+        serve(&server, DISCOVERY_PATH, response).await;
+        let (reader, _dir) = reader(&server).await;
+        reader
+            .service_account_issuer_within(Duration::from_millis(500))
+            .await
+    }
+
+    #[tokio::test]
+    async fn kubernetes_own_issuer_is_read() {
+        let found = read(
+            ResponseTemplate::new(200)
+                .set_body_json(document("https://kubernetes.default.svc.cluster.local")),
+        )
+        .await;
+        assert_eq!(
+            found,
+            Ok("https://kubernetes.default.svc.cluster.local".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_issuer_the_api_server_names_itself_is_read() {
+        let issuer = "https://issuer.example.com/v1/projects/p/locations/z/clusters/c";
+        let found = read(ResponseTemplate::new(200).set_body_json(document(issuer))).await;
+        assert_eq!(found, Ok(issuer.to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_not_followed() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            DISCOVERY_PATH,
+            ResponseTemplate::new(302).insert_header("location", "/elsewhere"),
+        )
+        .await;
+        serve(
+            &server,
+            "/elsewhere",
+            ResponseTemplate::new(200).set_body_json(document("https://elsewhere.example")),
+        )
+        .await;
+        let (reader, _dir) = reader(&server).await;
+        let found = reader
+            .service_account_issuer_within(Duration::from_millis(500))
+            .await;
+        let why = found.expect_err("a redirect is no answer");
+        assert!(why.contains("answered 302"), "{why}");
+        let asked: Vec<String> = server
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .iter()
+            .map(|r| r.url.path().to_owned())
+            .collect();
+        assert_eq!(asked, [DISCOVERY_PATH]);
+    }
+
+    #[tokio::test]
+    async fn an_issuer_that_is_not_https_is_refused() {
+        let found = read(
+            ResponseTemplate::new(200).set_body_json(document("http://kubernetes.default.svc")),
+        )
+        .await;
+        let why = found.expect_err("not https");
+        assert!(why.contains("not an https URL"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_answer_is_refused() {
+        let mut body = document("https://kubernetes.default.svc.cluster.local");
+        body["padding"] = json!("x".repeat(DISCOVERY_AT_MOST));
+        let found = read(ResponseTemplate::new(200).set_body_json(body)).await;
+        let why = found.expect_err("too large");
+        assert!(
+            why.contains(&format!("over {DISCOVERY_AT_MOST} bytes")),
+            "{why}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_does_not_come_in_time_is_none() {
+        let found = read(
+            ResponseTemplate::new(200)
+                .set_body_json(document("https://kubernetes.default.svc.cluster.local"))
+                .set_delay(Duration::from_secs(3)),
+        )
+        .await;
+        let why = found.expect_err("too late");
+        assert!(why.contains("did not answer"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_said() {
+        let found = read(ResponseTemplate::new(403)).await;
+        let why = found.expect_err("refused");
+        assert!(why.contains("answered 403"), "{why}");
+    }
+}

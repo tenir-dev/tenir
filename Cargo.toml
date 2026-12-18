@@ -25,6 +25,7 @@ clap = { version = "4.6", features = ["derive", "env"] }
 croner = { version = "5.0.1", default-features = false, features = ["std", "jiff"] }
 futures = "0.3.34"
 http = "1.5.0"
+http-body-util = "0.1.5"
 insta = "1.49.0"
 jiff = { version = "1.0.0", features = ["serde"] }
 k8s-openapi = { version = "0.29.0", features = ["v1_36"] }

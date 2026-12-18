@@ -408,9 +408,15 @@ fn text(e: impl Display) -> String {
     e.to_string()
 }
 
+/// The most of an answer [`get`] reads: its head, and the start of a body
+/// that says why a request failed.
+const ANSWER_AT_MOST: usize = 4096;
+
 /// The HTTP status of a GET to `address` on `port`, with `host` as the
-/// request's host, or why no answer came within 5 seconds.
-async fn get(address: &str, host: &str, port: u16, path: &str) -> Result<u16, String> {
+/// request's host, and its body as far as the first [`ANSWER_AT_MOST`]
+/// bytes of the answer hold it, or why no answer came within 5 seconds.
+async fn get(address: &str, host: &str, port: u16, path: &str) -> Result<(u16, String), String> {
+    let mut answer = Vec::with_capacity(512);
     let ask = async {
         let mut stream = tokio::net::TcpStream::connect((address, port))
             .await
@@ -418,17 +424,81 @@ async fn get(address: &str, host: &str, port: u16, path: &str) -> Result<u16, St
         let request =
             format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
         stream.write_all(request.as_bytes()).await.map_err(text)?;
-        let mut head = [0u8; 64];
-        let read = stream.read(&mut head).await.map_err(text)?;
-        let line = String::from_utf8_lossy(&head[..read]).into_owned();
-        line.split_whitespace()
-            .nth(1)
-            .and_then(|code| code.parse::<u16>().ok())
-            .ok_or_else(|| format!("not an HTTP answer: {line:?}"))
+        let mut buffer = [0u8; 1024];
+        while answer.len() < ANSWER_AT_MOST {
+            let room = (ANSWER_AT_MOST - answer.len()).min(buffer.len());
+            let read = stream.read(&mut buffer[..room]).await.map_err(text)?;
+            if read == 0 {
+                break;
+            }
+            answer.extend_from_slice(&buffer[..read]);
+            if answer_complete(&answer) {
+                break;
+            }
+        }
+        Ok::<(), String>(())
     };
-    tokio::time::timeout(Duration::from_secs(5), ask)
-        .await
-        .unwrap_or_else(|_| Err("no answer within 5 seconds".into()))
+    let outcome = tokio::time::timeout(Duration::from_secs(5), ask).await;
+    match outcome {
+        Ok(Ok(())) => http_answer(&answer),
+        Ok(Err(why)) => Err(why),
+        // A server that keeps the connection open after an answer with no
+        // length: what it said in the time is its answer, when it began one.
+        Err(_) if !answer.is_empty() => http_answer(&answer),
+        Err(_) => Err("no answer within 5 seconds".into()),
+    }
+}
+
+/// Whether `answer`, the start of an HTTP/1 answer, holds all a check needs:
+/// the status line of a 200, or the head and as many bytes of body as its
+/// `Content-Length` says. A server that keeps the connection open after
+/// either is not waited for.
+pub fn answer_complete(answer: &[u8]) -> bool {
+    if answer.starts_with(b"HTTP/1.1 200 ") || answer.starts_with(b"HTTP/1.0 200 ") {
+        return true;
+    }
+    let Some(end) = answer.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&answer[..end]);
+    let length = head.lines().skip(1).find_map(|h| {
+        let (name, value) = h.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())?
+    });
+    length.is_some_and(|length| answer.len() - (end + 4) >= length)
+}
+
+/// The status and the body of an HTTP/1 answer, as far as `answer` holds
+/// it. A chunked body's first chunk is its body here.
+pub fn http_answer(answer: &[u8]) -> Result<(u16, String), String> {
+    let text = String::from_utf8_lossy(answer);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let line = head.lines().next().unwrap_or_default();
+    let code = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| {
+            // Another pod's words: cut as a failed answer's body is.
+            match super::platform::said(line) {
+                Some(words) => format!("not an HTTP answer, it began: `{words}`"),
+                None => "not an HTTP answer".to_owned(),
+            }
+        })?;
+    let chunked = head.lines().any(|h| {
+        h.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.trim().eq_ignore_ascii_case("chunked")
+        })
+    });
+    let body = if chunked {
+        body.split_once("\r\n").map_or("", |(_, rest)| rest)
+    } else {
+        body
+    };
+    Ok((code, body.to_owned()))
 }
 
 /// The label of an endpoint slice that names who made it, and the value the
@@ -1206,7 +1276,7 @@ impl Probe for KubeProbe {
         service: &str,
         port: u16,
         path: &str,
-    ) -> Result<Result<u16, String>, String> {
+    ) -> Result<Result<(u16, String), String>, String> {
         let host = format!("{service}.{namespace}.svc");
         Ok(get(&host, &host, port, path).await)
     }
@@ -2577,5 +2647,77 @@ VQQDDAtpc3N1ZXIudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABEM98xrs
                 message: "0/1 nodes are available: 1 Insufficient cpu. preemption: 0/1 nodes are available: 1 No preemption victims found for incoming pod.".into(),
             }]
         );
+    }
+
+    /// A server that answers and keeps the connection open, as one that
+    /// ignores `Connection: close` does: it answers `answer` to the first
+    /// request and holds the connection for a minute.
+    async fn holding(answer: &'static str) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = [0u8; 1024];
+            let _ = stream.read(&mut head).await;
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_read_to_its_length_and_not_to_the_connection_s_end() {
+        let port = holding(
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-type: text/plain\r\ncontent-length: 25\r\n\r\nserving no key set: none\n",
+        )
+        .await;
+        let started = Instant::now();
+        let found = get("127.0.0.1", "door-status.tenir-door.svc", port, "/keys/pod").await;
+        assert_eq!(found, Ok((503, "serving no key set: none\n".to_owned())));
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+        let port = holding("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}").await;
+        let found = get("127.0.0.1", "door-status.tenir-door.svc", port, "/keys/pod").await;
+        assert_eq!(found.map(|(code, _)| code), Ok(200));
+    }
+
+    #[tokio::test]
+    async fn an_answer_with_no_length_on_a_connection_kept_open_is_what_came_in_time() {
+        let port =
+            holding("HTTP/1.1 503 Service Unavailable\r\ncontent-type: text/plain\r\n\r\nnone\n")
+                .await;
+        let found = get("127.0.0.1", "door-status.tenir-door.svc", port, "/keys/pod").await;
+        assert_eq!(found, Ok((503, "none\n".to_owned())));
+    }
+
+    #[test]
+    fn what_is_not_an_http_answer_is_cut_as_a_body_is() {
+        assert_eq!(
+            http_answer(b"<b>[x](https://y.example)</b> @ops `run`\r\nmore"),
+            Err(
+                "not an HTTP answer, it began: `?b??x?(https://y.example)?/b? ?ops ?run?`"
+                    .to_owned()
+            )
+        );
+        assert_eq!(http_answer(b""), Err("not an HTTP answer".to_owned()));
+    }
+
+    #[test]
+    fn an_answer_is_complete_at_a_200_or_at_its_length() {
+        assert!(answer_complete(b"HTTP/1.1 200 OK\r\n"));
+        assert!(!answer_complete(b"HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(!answer_complete(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nno"
+        ));
+        assert!(answer_complete(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nnone"
+        ));
+        // Without a length, only the server's end of the connection ends it.
+        assert!(!answer_complete(
+            b"HTTP/1.1 503 Service Unavailable\r\n\r\nnone"
+        ));
     }
 }

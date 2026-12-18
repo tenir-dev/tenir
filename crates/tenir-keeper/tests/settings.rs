@@ -54,6 +54,7 @@ fn inputs() -> Inputs {
         also: Vec::new(),
         registry_endpoints: Vec::new(),
         registry_read: false,
+        issuer: Default::default(),
     }
 }
 
@@ -2207,8 +2208,14 @@ impl Probe for Cluster {
     async fn trust_bundles(&self, _: &str) -> Result<usize, String> {
         Ok(1)
     }
-    async fn http(&self, _: &str, _: &str, _: u16, _: &str) -> Result<Result<u16, String>, String> {
-        Ok(Ok(200))
+    async fn http(
+        &self,
+        _: &str,
+        _: &str,
+        _: u16,
+        _: &str,
+    ) -> Result<Result<(u16, String), String>, String> {
+        Ok(Ok((200, String::new())))
     }
     async fn deployment_args(
         &self,

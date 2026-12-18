@@ -1,0 +1,13 @@
+# Ops set the door's serviceAccountIssuer themselves, with the files it
+# renders to. Tenir sets it from what the cluster's API server names, in a
+# pull request of its own: a person's change of what the record renders is
+# refused, as every generated file written by hand is.
+base: agents-tried
+head: door-issuer-changed-by-tenir
+author: avery
+approvals: [avery]
+passes: false
+expect:
+  - { change: "component lab/door reconfigured: serviceAccountIssuer", outcome: refused, class: reach, why: Tenir writes platform.yaml }
+  - { change: generated platform/lab/system/door/config.yaml changed, outcome: refused, why: never by hand }
+  - { change: generated platform/lab/system/door/door.yaml changed, outcome: refused, why: never by hand }

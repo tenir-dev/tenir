@@ -79,6 +79,15 @@ pub enum Status {
         late: bool,
         why: String,
     },
+    /// The door's install is open, main moved past it, and the keeper has not
+    /// read the cluster's issuer since it started, so the plan holds the
+    /// door: the pull request is left open, for a time, rather than closed
+    /// and opened again.
+    AwaitingIssuer {
+        change: u64,
+        title: String,
+        why: String,
+    },
     /// The change's pull request was closed without a merge, so it is not
     /// opened again until a person reopens it.
     Declined {
