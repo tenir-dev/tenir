@@ -91,7 +91,10 @@
 #                    with --agent, on the platform a run kept with
 #                    TENIR_ONBOARD_KEEP=1, whose folder TENIR_ONBOARD_RUN
 #                    names: the agent part again from <step>, with nothing
-#                    reset, installed or onboarded first
+#                    reset, installed or onboarded first. It keeps the
+#                    platform and the run's Tenir folder at its end, as if
+#                    TENIR_ONBOARD_KEEP=1 were set: take them down with the
+#                    command it prints
 #
 # The seed is Tenir's folder, a TENIR_HOME, as `tenir onboard --until gate`
 # and then `tenir onboard down --yes` leave it: the choices, the two apps
@@ -259,6 +262,9 @@ seed=${seed%/}
 work=${TENIR_ONBOARD_WORK:-${HOME}/.cache/tenir-onboard-test}
 limit=${TENIR_ONBOARD_LIMIT:-10800}
 keep=${TENIR_ONBOARD_KEEP:-}
+# Going on from a step keeps the platform and the run's Tenir folder, as the
+# run that kept them did, whatever TENIR_ONBOARD_KEEP says.
+[[ -z ${agent_from} ]] || keep=1
 stand_ins_script=${TENIR_ONBOARD_STAND_INS:-${suite}/onboard/stand-ins.sh}
 [[ ${limit} =~ ^[1-9][0-9]*$ ]] || {
   echo "TENIR_ONBOARD_LIMIT is a number of seconds, not ${limit}" >&2
@@ -970,6 +976,8 @@ keep_sign_in() {
 # shellcheck disable=SC2329 # the EXIT trap runs it
 cleanup() {
   [[ -z ${server} ]] || kill "${server}" 2>/dev/null
+  # The agent part's copy of the registry's push credentials, for crane.
+  rm -rf "${run}/agent/crane-docker"
   if [[ -s ${run}/onboard.pid && ! -e ${run}/onboard.ended ]]; then
     kill -TERM "$(cat "${run}/onboard.pid")" 2>/dev/null
   fi

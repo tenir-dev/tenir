@@ -142,18 +142,18 @@ The agent part has twelve steps, each with its own log under `logs/agent/`, whic
 5. Tenir tries the agent, lets its callers in by itself, and the door serves it.
 6. A scenario that keeps a note, suspends the session and reads the note back, with `pass: 3 of 3`, proves the agent, and its status says kept, with the resume time the proof measured.
 7. Pods call it through the door with `curl`: 201 and 200 for a caller it lists, 403 for one it does not.
-8. A session left idle for its `suspendAfter` is suspended, and one GET resumes it with its note. The time `curl` measured in the pod goes into the summary, beside the 8 seconds Tenir promises; over that, the step fails.
-9. The sample task `caller`, listed among the agent's callers and naming it in `reach.agents`, is declared, accepted and placed, and its run prints the agent's answer.
+8. A session left idle for its `suspendAfter` is suspended, and one GET resumes it with its note. The GET is sent again at once on Agent Substrate's `still resuming`, or after the door's `Retry-After`, and timed inside the pod from the first request sent to the answer. The summary gives that time, the number of requests, and the agent's `resumeWithin` beside the 8 seconds Tenir drafts; over `resumeWithin`, the step fails.
+9. The sample task `caller` is listed among the agent's callers, declared, and, once Tenir's card is there, its drafted file, with the agent named in `reach.agents`, is pushed onto the declaration, as the guide has a team change a draft. It is accepted and placed, and its run ends with 0, which the sample does only on the agent's answer.
 10. The second image, named by its digest, is placed beside, proven and given to new sessions; a session of the first version still reads its note.
-11. The worker pod that holds a session is deleted, and the next call of that session answers with its note.
+11. With a second worker ready, the worker pod that holds a session is deleted, and the next call of that session answers with its note from another worker. Where `/whoami` does not name the worker, one ready worker goes at a time, each followed by a call, until the session's process has started again; the summary says which pod held it and how many went.
 12. `tenir status` says the agent and the task are kept.
 
 Every wait has a limit and says, on it, what it last read. A step that fails keeps the workloads' status, Tenir's open pull requests with the gate's verdict on each, and the last lines of the keeper's log beside its log. Steps 1 to 6 are a chain; each later step runs once what it stands on passed, and the last always runs. The summary lists each step with its result and its time, and the run exits with 0 only when the task is kept and every step passed. It needs `crane` and `kubectl` besides what a run needs.
 
-To run a failed run again from a step, keep its platform with `TENIR_ONBOARD_KEEP=1`, then name its folder and the step:
+To run a failed run again from a step, keep its platform with `TENIR_ONBOARD_KEEP=1`, then name its folder and the step. Going on from a step keeps the platform and the run's Tenir folder at its end too, whatever `TENIR_ONBOARD_KEEP` says, and prints the command that takes them down:
 
 ```bash
-TENIR_ONBOARD_KEEP=1 TENIR_ONBOARD_RUN=~/.cache/tenir-onboard-test/<run> TENIR_ONBOARD_SEED=~/onboard-seed \
+TENIR_ONBOARD_RUN=~/.cache/tenir-onboard-test/<run> TENIR_ONBOARD_SEED=~/onboard-seed \
   suite/onboard.sh WHERE --agent ~/samples --agent-from <step>
 ```
 

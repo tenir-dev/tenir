@@ -23,12 +23,13 @@
 #    7 call      pods call it through the door: 201 and 200 for a caller it
 #                lists, 403 for one it does not
 #    8 resume    a session left idle is suspended, and one GET resumes it,
-#                timed against the 8 seconds Tenir promises
+#                timed in the pod against the agent's resumeWithin
 #    9 task      the sample task caller calls it, and its run says so
 #   10 version   a new image, placed beside, proven and given to new
 #                sessions; an old session keeps its note
-#   11 worker    the worker pod that holds a session is deleted; the next
-#                call of that session answers with its note
+#   11 worker    with a second worker ready, the worker pod that holds a
+#                session is deleted; the next call of that session answers
+#                with its note, from another worker
 #   12 end       tenir status of the agent and of the task: kept
 #
 # A step that fails keeps, beside its log, what a person would look at: the
@@ -44,13 +45,14 @@
 # request merged, its file on main) goes on. To run a failed run again from
 # a step, on the platform it kept with TENIR_ONBOARD_KEEP=1:
 #
-#   TENIR_ONBOARD_KEEP=1 TENIR_ONBOARD_RUN=<the run's folder> \
+#   TENIR_ONBOARD_RUN=<the run's folder> \
 #     suite/onboard.sh --reset <record> --agent <dir> --agent-from <step> WHERE
 #
 # with the same WHERE as the run. It resets nothing, installs nothing and
 # does not run tenir onboard: it goes on from <step> in the run's own
 # folder, Tenir's folder and install, and its logs go to a new folder of
-# the run's.
+# the run's. It takes nothing down at its end, whatever TENIR_ONBOARD_KEEP
+# says, and prints the command that does.
 #
 # In the environment, optionally:
 #   TENIR_ONBOARD_AGENT_REPOSITORY  where the test pushes the sample images,
@@ -167,10 +169,13 @@ def load(path):
         return None
 
 def epoch(text):
-    text = (text or "").strip()
-    if not text:
+    """Seconds since the epoch of an RFC 3339 time in UTC, such as GitHub's
+    2026-12-18T10:00:00Z or jiff's 2026-12-17T00:04:20.484012659Z; 0 for a
+    text that is not one."""
+    try:
+        return calendar.timegm(time.strptime((text or "").strip()[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
         return 0
-    return calendar.timegm(time.strptime(text[:19], "%Y-%m-%dT%H:%M:%S"))
 
 def seconds(text):
     total, rest = 0, text.strip().strip("\"'")
@@ -342,17 +347,84 @@ elif what == "pass":
     write(out, lines)
 
 elif what == "task-reach":
-    # A task's declaration with the agent it reaches and its run's limit,
-    # as the suite's agent-called-by-task adds them.
+    # A task's drafted file with the agent it reaches, as the guide's "Let a
+    # task or an agent call an agent" has a team add it, and a run's limit
+    # when the draft has none.
     src, out, agent, within = args
     lines = lines_of(src)
-    for key in ("reach", "run"):
-        if top(lines, key)[0] is not None:
-            die("the declaration has %s already, which this test does not edit" % key)
-    while lines and lines[-1] == "":
-        lines.pop()
-    lines += ["reach:", "  agents: [%s]" % agent, "run:", "  finishWithin: %s" % within]
+    at, end = top(lines, "reach")
+    if at is None:
+        while lines and lines[-1] == "":
+            lines.pop()
+        lines += ["reach:", "  agents: [%s]" % agent]
+    elif re.match(r"^reach:\s*\{\s*\}\s*$", lines[at]):
+        lines[at:at + 1] = ["reach:", "  agents: [%s]" % agent]
+    elif lines[at].strip() == "reach:":
+        if add_to_list(lines, at + 1, end, "agents", agent, flow_quote=False) is None:
+            indent = re.match(r"^(\s*)", lines[at + 1]).group(1) if end > at + 1 else "  "
+            lines.insert(at + 1, "%sagents: [%s]" % (indent, agent))
+    else:
+        flow = re.match(r"^reach:\s*\{(.*)\}\s*$", lines[at])
+        if not flow:
+            die("the task's reach is %r, a form this test does not edit" % lines[at])
+        if "agents:" in flow.group(1):
+            die("the task's reach names agents already: %r" % lines[at])
+        lines[at] = "reach: {%s, agents: [%s] }" % (flow.group(1).rstrip(), agent)
+    at, end = top(lines, "run")
+    if at is None:
+        while lines and lines[-1] == "":
+            lines.pop()
+        lines += ["run:", "  finishWithin: %s" % within]
+    elif not any(re.match(r"^\s+finishWithin:", l) for l in lines[at:end]) and "finishWithin" not in lines[at]:
+        die("the task's run names no finishWithin, in a form this test does not edit")
     write(out, lines)
+
+elif what == "drafted":
+    # The file $2 that Tenir's card $1 drafted, as tenir accept reads it
+    # (crates/tenir-githost/src/drafted.rs, Draft::read): after the card's
+    # last mark, the marker that names the file, then a fenced block.
+    lines = [l[:-1] if l.endswith("\r") else l for l in open(args[0]).read().split("\n")]
+    marks = [i for i, l in enumerate(lines) if l.strip() == "<!-- tenir:declaration drafted -->"]
+    if not marks:
+        die("the card holds no draft")
+    want = "<!-- tenir:drafted-file %s -->" % args[1]
+    rest = lines[marks[-1] + 1:]
+    for i, line in enumerate(rest):
+        if line.strip() != want:
+            continue
+        fence = re.match(r"^(`{3,})", rest[i + 1] if i + 1 < len(rest) else "")
+        if not fence:
+            die("the card's file %s has no fenced block" % args[1])
+        text = []
+        for body in rest[i + 2:]:
+            if body == fence.group(1):
+                open(args[2], "w").write("".join(t + "\n" for t in text))
+                sys.exit(0)
+            text.append(body)
+        die("the card's file %s is not closed" % args[1])
+    die("the card drafts no %s" % args[1])
+
+elif what == "whoami":
+    # The starts and the host name of the notes sample's /whoami, which it
+    # writes with Go's encoding/json (fixtures/agents/notes/main.go).
+    try:
+        found = json.loads(open(args[0]).read())
+    except ValueError:
+        sys.exit(1)
+    print("%s\t%s" % (found.get("starts", ""), found.get("hostname", "")))
+
+elif what == "resume-within":
+    # The agent's serve.resumeWithin in seconds, or the drafted default of 8s
+    # (crates/tenir-keeper/src/draft.rs, PROPOSED_RESUME).
+    lines = lines_of(args[0])
+    at, end = top(lines, "serve")
+    found = None
+    if at is not None:
+        for line in lines[at + 1:end]:
+            m = re.match(r"^\s+resumeWithin:\s*(\S+)", line)
+            if m:
+                found = seconds(m.group(1))
+    print(found or 8)
 
 elif what == "suspend-after":
     # The agent's serve.suspendAfter in seconds, or the default of 10m
@@ -496,7 +568,8 @@ elif what == "run-of":
     for run in found.get("runs") or []:
         if run.get("job") == args[1]:
             result = run.get("result") or {}
-            print("%s\t%s" % (run.get("state", ""), result.get("exitCode", "")))
+            code = result.get("exitCode")
+            print("%s\t%s" % (run.get("state", ""), "" if code is None else code))
             print(result.get("logTail", ""))
             sys.exit(0)
     sys.exit(1)
@@ -505,7 +578,7 @@ elif what == "door-seen":
     # When the door was seen to serve the agent, from its status, in the
     # keeper's words (crates/tenir-keeper/src/served.rs): "the door was seen
     # to serve it at <time>:".
-    m = re.search(r"the door was seen to serve it at (\S+?):", open(args[0]).read())
+    m = re.search(r"the door was seen to serve it at (\S+Z): every door pod", open(args[0]).read())
     print(epoch(m.group(1)) if m else 0)
 
 elif what == "epoch":
@@ -678,16 +751,20 @@ person_change() {
 # Whether the title $1 is one of Tenir's that ops approve here: the agent
 # platform's build and the placements of the team's agent and task, in the
 # words the keeper gives them. Everything else that waits for ops stops the
-# run.
+# run. The components are named as platform.yaml names them: the worker
+# pool is tenir-workers (crates/tenir-keeper/src/plan.rs, component_name).
 approvable() {
-  local t=$1 c=${cluster} w="${team}/notes" k="${team}/caller" parts="(agent-substrate|worker-pool|door)"
+  local t=$1 c=${cluster} w="${team}/notes" k="${team}/caller" parts="(agent-substrate|tenir-workers|door)"
   # The build of an empty platform: crates/tenir-keeper/src/build.rs, "{}: {steps} steps of {} components".
   [[ ${t} =~ ^Build\ the\ platform\ on\ ${c}:\ [0-9]+\ steps?\ of\ [0-9]+\ components?$ ]] && return 0
-  # A component installed step by step, and a change of its settings:
-  # crates/tenir-keeper/src/changelog.rs ("Install {} {}", "Change {}'s
-  # settings") and crates/tenir-keeper/src/lib.rs ("{}: the {} step",
-  # "Change {}'s settings on {}").
+  # A component installed step by step, such as the door: crates/tenir-
+  # keeper/src/changelog.rs ("{verb} {} {}") and lib.rs ("{}: the {} step").
   [[ ${t} =~ ^Install\ ${parts}\ [^\ ]+:\ the\ [a-z0-9-]+\ step$ ]] && return 0
+  # A change of a component's settings, such as the pool's size and hook,
+  # or Agent Substrate's router identities and teams: lib.rs ("Change {}'s
+  # settings on {}"); and one that pauses the schedules first, then goes
+  # step by step: changelog.rs ("Change {}'s settings"), lib.rs ("{}: the
+  # {} step", its first step being plan::PAUSE_STEP, "pause").
   [[ ${t} =~ ^Change\ ${parts}\'s\ settings\ on\ ${c}$ ]] && return 0
   [[ ${t} =~ ^Change\ ${parts}\'s\ settings:\ the\ [a-z0-9-]+\ step$ ]] && return 0
   # Placements: crates/tenir-keeper/src/materialise.rs ("Place {workload}
@@ -770,9 +847,22 @@ status_of() {
     sed 's/^/  | /' "${file}.new" >>"${agent_log}"
   fi
   mv -f "${file}.new" "${file}"
-  # "<workload> is <state>: <because>" (crates/tenir/src/cmd/status.rs, workload).
-  agent_state=$(sed -n "1s/^${w//\//\\/} is \([a-z]*\): .*/\1/p" "${file}")
-  agent_because=$(sed -n "1s/^${w//\//\\/} is [a-z]*: //p" "${file}")
+  status_split "${w}" "${file}"
+}
+
+# The state and the reason on the first line of `tenir status <workload>`,
+# "<workload> is <state>: <because>" (crates/tenir/src/cmd/status.rs,
+# workload), of the workload $1 in the file $2. Sets agent_state and
+# agent_because, empty when the line is not that.
+status_split() {
+  local first
+  first=$(head -n 1 "$2")
+  agent_state="" agent_because=""
+  [[ ${first} == "$1 is "*": "* ]] || return 0
+  first=${first#"$1 is "}
+  agent_state=${first%%: *}
+  agent_because=${first#*: }
+  [[ ${agent_state} =~ ^[a-z]+$ ]] || agent_state="" agent_because=""
 }
 
 # --- Calls through the door, from a pod ----------------------------------
@@ -842,6 +932,13 @@ door_call_patiently() {
 # names no credential store, and a PATH that holds crane alone,
 # and checks each digest.
 agent_images() {
+  local code
+  agent_images_push
+  code=$?
+  rm -rf "${ad}/crane-docker"
+  return "${code}"
+}
+agent_images_push() {
   local auth name ref want tagged target got
   # crane is one static binary: its PATH holds it alone, so no credential
   # helper is there to call, whatever this machine holds.
@@ -878,19 +975,27 @@ agent_images() {
 # makes it: applied, so that a run again finds it as it left it. Nothing of
 # the credentials is printed.
 pull_secret_in() {
-  local ns=$1 name=$2 file made
-  file=$(docker_config "${registry_read_auth:-${registry_auth}}" read)
-  say "the person types: kubectl --context ${context} create namespace ${ns}; kubectl -n ${ns} create secret generic ${name} --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=<the registry's credentials> | kubectl apply -f -"
-  note_log "\$ kubectl -n ${ns} create secret generic ${name} --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=<the registry's credentials> | kubectl apply -f -"
-  if made=$("${kube[@]}" create namespace "${ns}" --dry-run=client -o yaml) &&
-    "${kube[@]}" apply -f - <<<"${made}" >/dev/null &&
-    made=$("${kube[@]}" -n "${ns}" create secret generic "${name}" --type=kubernetes.io/dockerconfigjson \
-      --from-file=.dockerconfigjson="${file}" --dry-run=client -o yaml) &&
-    "${kube[@]}" apply -f - <<<"${made}" >/dev/null; then
-    note_log "the Secret ${name} is in ${ns}"
-  else
-    no "making the Secret ${name} in ${ns} with kubectl"
+  local ns=$1 name=$2 file code
+  if [[ -n "$(bounded 60 "${kube[@]}" -n "${ns}" get secret "${name}" --ignore-not-found -o name 2>/dev/null </dev/null)" ]]; then
+    say "the Secret ${name} is in ${ns} already: the test leaves it as it is"
+    note_log "the Secret ${name} is in ${ns} already: the test leaves it as it is"
+    return 0
   fi
+  file=$(docker_config "${registry_read_auth:-${registry_auth}}" read)
+  say "the person types: kubectl --context ${context} create namespace ${ns}; kubectl -n ${ns} create secret generic ${name} --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=<the registry's credentials>"
+  note_log "\$ kubectl -n ${ns} create secret generic ${name} --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=<the registry's credentials>"
+  # Written into files of the run's own, readable by this user alone, and
+  # applied from there, so that no command's input is left to chance; the
+  # Secret's file goes at once.
+  (umask 077 && bounded 60 "${kube[@]}" create namespace "${ns}" --dry-run=client -o yaml >"${ad}/namespace.yaml" </dev/null) &&
+    bounded 60 "${kube[@]}" apply -f "${ad}/namespace.yaml" >/dev/null </dev/null &&
+    (umask 077 && bounded 60 "${kube[@]}" -n "${ns}" create secret generic "${name}" --type=kubernetes.io/dockerconfigjson \
+      --from-file=.dockerconfigjson="${file}" --dry-run=client -o yaml >"${ad}/secret.yaml" </dev/null) &&
+    bounded 60 "${kube[@]}" apply -f "${ad}/secret.yaml" >/dev/null </dev/null
+  code=$?
+  rm -f "${ad}/secret.yaml"
+  ((code == 0)) || { no "making the Secret ${name} in ${ns} with kubectl"; return; }
+  note_log "the Secret ${name} is in ${ns}"
 }
 
 # 2. Ops let the team run agents: the charter's mayRun entry, the team's
@@ -1104,9 +1209,21 @@ EOF
   p_kubectl 120 apply -f "${ad}/callers.yaml" || { no "applying the callers' pods: $(tail -n 1 "${agent_out}")"; return; }
   p_kubectl 330 -n "${agent_callers}" wait --for=condition=Ready pod/caller-a pod/stranger --timeout=300s ||
     { no "the callers' pods are not ready within 5m: $(tail -n 1 "${agent_out}")"; return; }
-  local base=/${team}/notes session=s1-${rid} note="a note of ${rid}"
+  local base=/${team}/notes session=s1-${rid} note="a note of ${rid}" issuer
+  # The door trusts the tokens of the issuer its serviceAccountIssuer names,
+  # https://kubernetes.default.svc.cluster.local unless the platform names
+  # another (packs/door/pack.yaml); a managed cluster's tokens may carry
+  # another, which a refused call then shows.
+  issuer=$(bounded 60 "${kube[@]}" get --raw /.well-known/openid-configuration 2>/dev/null </dev/null |
+    python3 -I -c 'import json, sys
+try:
+    print(json.load(sys.stdin).get("issuer", ""))
+except ValueError:
+    pass')
+  note_log "the cluster's service account tokens carry the issuer ${issuer:-that it does not say}"
   door_call_patiently 5 120 caller-a "${session}" POST "${base}/notes" "${note}" || return 1
-  [[ ${call_status} == 201 ]] || { no "caller-a's POST ${base}/notes: ${call_status}, not 201: ${call_body}"; return; }
+  [[ ${call_status} == 201 ]] ||
+    { no "caller-a's POST ${base}/notes: ${call_status}, not 201: ${call_body} (the cluster's tokens carry the issuer ${issuer:-unknown})"; return; }
   local wrote="POST ${call_status} in ${call_seconds} s"
   door_call_patiently 5 120 caller-a "${session}" GET "${base}/notes" || return 1
   [[ ${call_status} == 200 && ${call_body} == *"${note}"* ]] ||
@@ -1122,10 +1239,11 @@ EOF
 # The starts that /whoami of the session $1 counts: how many times a
 # process started against its directory (fixtures/agents/notes/README.md).
 starts_of() {
-  agent_starts=""
+  agent_starts="" agent_host=""
   door_call_patiently 5 120 caller-a "$1" GET "/${team}/notes/whoami" || return 1
   [[ ${call_status} == 200 ]] || { no "GET /whoami in $1: ${call_status}: ${call_body}"; return; }
-  agent_starts=$(printf '%s' "${call_body}" | sed -n 's/.*"starts": *\([0-9][0-9]*\).*/\1/p')
+  printf '%s' "${call_body}" >"${ad}/whoami.json"
+  IFS=$'\t' read -r agent_starts agent_host <<<"$(agent_py whoami "${ad}/whoami.json")"
 }
 
 # 8. A session left idle for its suspendAfter is suspended by the session
@@ -1141,9 +1259,10 @@ idle_check() {
   ((saved >= idle_from))
 }
 agent_resume() {
-  local base=/${team}/notes session=r-${rid} note="kept across a suspend of ${rid}" before after suspend_after
+  local base=/${team}/notes session=r-${rid} note="kept across a suspend of ${rid}" before after suspend_after within
   main_file "workloads/${team}/notes/workload.yaml" "${ad}/notes.yaml" >/dev/null || { no "reading notes' file on main"; return; }
   suspend_after=$(agent_py suspend-after "${ad}/notes.yaml")
+  within=$(agent_py resume-within "${ad}/notes.yaml")
   door_call_patiently 5 120 caller-a "${session}" POST "${base}/notes" "${note}" || return 1
   [[ ${call_status} == 201 ]] || { no "caller-a's POST in ${session}: ${call_status}: ${call_body}"; return; }
   starts_of "${session}" || return 1
@@ -1152,25 +1271,53 @@ agent_resume() {
   # suspendAfter later. An idle save of an earlier session, such as step 7's,
   # comes before that.
   idle_from=$(($(date -u +%s) + suspend_after - 5))
-  note_log "notes' suspendAfter is ${suspend_after} s; the session ${session} started ${before} times"
+  note_log "notes' suspendAfter is ${suspend_after} s, its resumeWithin ${within} s; the session ${session} started ${before} times"
   if wait_until "$((suspend_after + 240))" "the session driver suspends the idle session ${session} (a Saved event for an idle suspend)" idle_check; then
     note_log "suspended: ${agent_last}"
   else
     note_log "no Saved event for an idle suspend after suspendAfter; the GET's /whoami below says whether it resumed"
     agent_why=""
   fi
-  door_call_patiently 5 120 caller-a "${session}" GET "${base}/notes" || return 1
-  local status=${call_status} total=${call_total} tries=${call_tries} body=${call_body}
-  agent_resume_line="the resume: one GET of ${session} after an idle suspend answered ${status} in ${total} s (${tries} request(s), curl's own time in the pod), against the ${agent_promise} s Tenir promises"
+  door_resume "${session}" "${base}/notes" || return 1
+  agent_resume_line="the resume: one GET of ${session} after an idle suspend answered ${resume_status} ${resume_seconds} s after its first request was sent, as the pod measured it, in ${resume_tries} request(s)${resume_before:+ (before the answer: ${resume_before})}; the agent's resumeWithin is ${within} s, and Tenir drafts ${agent_promise} s"
+  say "  ${agent_resume_line}"
+  note_log "${agent_resume_line}"
   starts_of "${session}" || return 1
   after=${agent_starts}
-  [[ ${status} == 200 ]] || { no "the GET that resumes ${session}: ${status}: ${body}"; return; }
-  [[ ${body} == *"${note}"* ]] || { no "the note written before the suspend is not read back in ${session}: ${body}"; return; }
+  [[ ${resume_status} == 200 ]] || { no "the GET that resumes ${session}: ${resume_status}: ${resume_body}"; return; }
+  [[ ${resume_body} == *"${note}"* ]] || { no "the note written before the suspend is not read back in ${session}: ${resume_body}"; return; }
   [[ -n ${before} && -n ${after} && ${after} -gt ${before} ]] ||
     { no "the GET did not resume a suspended session: its process started ${before:-?} times before and ${after:-?} after"; return; }
-  python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= float(sys.argv[2]) else 1)' "${total}" "${agent_promise}" ||
-    { no "the resume took ${total} s, over the ${agent_promise} s Tenir promises"; return; }
-  agent_note[7]="resumed in ${total} s"
+  python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= float(sys.argv[2]) else 1)' "${resume_seconds}" "${within}" ||
+    { no "the resume took ${resume_seconds} s, over the agent's resumeWithin of ${within} s"; return; }
+  agent_note[7]="resumed in ${resume_seconds} s, ${resume_tries} request(s)"
+}
+
+# One GET of the session $1 at the path $2 that waits as a caller waits:
+# sent again at once on Agent Substrate's 503 "still resuming", since the
+# router holds a request itself, or after the Retry-After the door gives,
+# ten requests at most. It is timed inside the pod, from /proc/uptime, from
+# the first request sent to the last answer received, so that neither
+# kubectl exec's start nor a wait between requests is left out. Sets
+# resume_status, resume_seconds, resume_tries, resume_before (what came
+# before the last answer) and resume_body.
+door_resume() {
+  local session=$1 path=$2 script first
+  [[ ${session} =~ ^[A-Za-z0-9._-]+$ && ${path} =~ ^/[A-Za-z0-9/._-]+$ ]] || { no "a resume this test does not send"; return; }
+  script="d=\$(mktemp -d); t0=\$(cut -d' ' -f1 /proc/uptime); n=0; seen=''"
+  script="${script}; while :; do n=\$((n+1)); code=\$(curl --silent --show-error --max-time 70 --cacert /run/door/ca.pem -o \"\$d/body\" -D \"\$d/head\" -w '%{http_code}' -H 'Tenir-Session: ${session}' -H \"Authorization: Bearer \$(cat /run/door/token)\" '${agent_door}${path}'); rc=\$?"
+  script="${script}; if [ \$n -lt 10 ] && [ \"\$code\" = 503 ]; then if grep -qi 'still resuming' \"\$d/body\"; then seen=\"\$seen still-resuming\"; continue; fi; ra=\$(grep -i '^retry-after:' \"\$d/head\" | tr -cd 0-9); if [ -n \"\$ra\" ]; then seen=\"\$seen 503-retry-after-\$ra\"; sleep \"\$ra\"; continue; fi; fi; break; done"
+  script="${script}; t1=\$(cut -d' ' -f1 /proc/uptime); echo \"RESUME \$rc \$code \$n \$t0 \$t1\$seen\"; echo BODY; cat \"\$d/body\" 2>/dev/null"
+  shown_run 900 "kubectl -n ${agent_callers} exec caller-a -- sh -c '<GET ${agent_door}${path} in ${session}, sent again on 503 as a caller does, timed in the pod>'" \
+    "${kube[@]}" -n "${agent_callers}" exec caller-a -c caller -- sh -c "${script}"
+  first=$(head -n 1 "${agent_out}")
+  [[ ${first} == "RESUME "* ]] || { no "the timed GET in ${session} gave no answer: $(tail -n 2 "${agent_out}" | tr '\n' ' ')"; return; }
+  local _ rc t0 t1 rest
+  read -r _ rc resume_status resume_tries t0 t1 rest <<<"${first}"
+  resume_before=${rest}
+  resume_seconds=$(python3 -I -c 'import sys; print("%.2f" % (float(sys.argv[2]) - float(sys.argv[1])))' "${t0}" "${t1}")
+  resume_body=$(sed -n '/^BODY$/,$p' "${agent_out}" | sed '1d')
+  ((rc == 0)) || { no "the timed GET in ${session}: curl ended with ${rc}"; return; }
 }
 
 # 9. The sample task caller, named in notes' serve.callers and naming notes
@@ -1206,30 +1353,38 @@ agent_task() {
   fi
   if ! main_file "workloads/${team}/caller/workload.yaml" "${ad}/caller.yaml" >/dev/null; then
     number=$(declaration caller)
+    declared=${since}
     if [[ -z ${number} ]]; then
+      declared=$(date -u +%s)
       p_tenir 300 declare "${caller_image}" --team "${team}" || { no "tenir declare of the task ended with $?: $(tail -n 1 "${agent_out}")"; return; }
       number=$(declaration caller)
       [[ -n ${number} ]] || { no "tenir declare opened no pull request from declare/${team}/caller"; return; }
     fi
-    # The team adds to its declaration the agent it reaches and a run's
-    # limit, at once, before Tenir drafts it, as the suite's
-    # agent-called-by-task does; a declaration that has them already is left.
-    local blob
-    blob=$(branch=declare/${team}/caller main_file "workloads/${team}/caller/workload.yaml" "${ad}/caller-declared.yaml") ||
+    # In the guide's order ("To change the draft, copy the drafted
+    # workload.yaml from the card onto the pull request's branch, change it
+    # there, and push"): the card first, then the drafted file with the
+    # agent it reaches, pushed onto the declaration. tenir accept then leaves
+    # that file as the person pushed it, since it is neither the draft nor
+    # the file the draft was made on (crates/tenir-githost/src/drafted.rs,
+    # lacks), and commits any other drafted file the head lacks.
+    wait_card "${number}" "${declared}" caller || return 1
+    local path=workloads/${team}/caller/workload.yaml blob
+    agent_py drafted "${ad}/card-caller.md" "${path}" "${ad}/caller-drafted.yaml" >"${agent_out}" ||
+      { no "Tenir's card on #${number}: $(cat "${agent_out}")"; return; }
+    agent_py task-reach "${ad}/caller-drafted.yaml" "${ad}/caller-declared.new" "${team}/notes" 5m >"${agent_out}" ||
+      { no "the task's drafted file: $(cat "${agent_out}")"; return; }
+    blob=$(branch=declare/${team}/caller main_file "${path}" "${ad}/caller-on-branch.yaml") ||
       { no "reading the task's declaration on declare/${team}/caller"; return; }
-    declared=${since}
-    if agent_py task-reach "${ad}/caller-declared.yaml" "${ad}/caller-declared.new" "${team}/notes" 5m >"${agent_out}"; then
-      note_log "the person names ${team}/notes in the declaration's reach.agents, and a run's limit:"
+    if cmp -s "${ad}/caller-declared.new" "${ad}/caller-on-branch.yaml"; then
+      note_log "the declaration holds the drafted file with ${team}/notes in its reach already"
+    else
+      note_log "the person copies the drafted file from the card, names ${team}/notes in its reach.agents, and pushes it:"
       sed 's/^/  > /' "${ad}/caller-declared.new" >>"${agent_log}"
-      shown_run 60 "gh api -X PUT repos/${record}/contents/workloads/${team}/caller/workload.yaml (the file above, on declare/${team}/caller)" \
-        gh api -X PUT "repos/${record}/contents/workloads/${team}/caller/workload.yaml" -f "message=${caller} reaches ${team}/notes" \
+      shown_run 60 "gh api -X PUT repos/${record}/contents/${path} (the file above, on declare/${team}/caller)" \
+        gh api -X PUT "repos/${record}/contents/${path}" -f "message=${caller} reaches ${team}/notes" \
         -f "branch=declare/${team}/caller" -f "content=$(base64 <"${ad}/caller-declared.new" | tr -d '\n')" -f "sha=${blob}" --silent ||
         { no "pushing the task's reach onto its declaration: $(tail -n 1 "${agent_out}")"; return; }
-      declared=$(date -u +%s)
-    else
-      note_log "the declaration names its reach already: $(cat "${agent_out}")"
     fi
-    wait_card "${number}" "${declared}" caller || return 1
     p_tenir 1500 accept "${caller}" || { no "tenir accept ${caller} ended with $?: $(tail -n 2 "${agent_out}" | tr '\n' ' ')"; return; }
   fi
   wait_until 3600 "Tenir places ${caller}" task_placed_check || return 1
@@ -1240,8 +1395,7 @@ agent_task() {
     (($(date +%s) < end)) || { no "tenir run ${caller} was refused for 10m: $(tail -n 1 "${agent_out}")"; return; }
     sleep "${agent_every}"
   done
-  # crates/tenir/src/cmd/run.rs: "{workload} runs as {job}; see it with tenir runs {workload}".
-  job=$(sed -n "s/^${caller//\//\\/} runs as \([^;]*\); .*/\1/p" "${agent_out}" | head -n 1)
+  job=$(job_of "${caller}" "${agent_out}")
   [[ -n ${job} ]] || { no "tenir run named no Job: $(tail -n 1 "${agent_out}")"; return; }
   end=$(($(date +%s) + 420))
   while :; do
@@ -1256,11 +1410,31 @@ agent_task() {
   p_tenir 120 runs "${caller}" || true
   note_log "the run ${job}: ${run_state}, exit ${code}; what it printed:"
   sed '1d; s/^/  > /' <<<"${lines}" >>"${agent_log}"
-  # fixtures/agents/caller/agent prints "status <code>", then "body: <answer>".
-  { grep -qx 'status 200' <<<"${lines}" && grep -q '^body: ' <<<"${lines}"; } ||
-    { no "the run ${job} did not print the agent's answer with status 200: $(sed '1d' <<<"${lines}" | tail -n 3 | tr '\n' ' ')"; return; }
-  [[ ${run_state} == succeeded ]] || { no "the run ${job} ${run_state}"; return; }
-  agent_note[8]="the run ${job}: status 200, $(grep -m 1 '^body: ' <<<"${lines}" | cut -c1-120)"
+  # fixtures/agents/caller/agent prints "status <code>", then "body:
+  # <answer>", and exits 0 only on an answer 2xx. The keeper keeps the last
+  # 20 lines of the task's log, from the worker pool's log, which can lose
+  # lines (crates/tenir-keeper/src/run.rs, tail): the run passes on its exit
+  # code 0, and fails on a status line that is not 200.
+  [[ ${run_state} == succeeded && ${code} == 0 ]] || { no "the run ${job} ${run_state}, exit ${code:-unknown}: $(sed '1d' <<<"${lines}" | tail -n 3 | tr '\n' ' ')"; return; }
+  if grep -q '^status ' <<<"${lines}" && ! grep -qx 'status 200' <<<"${lines}"; then
+    no "the run ${job} printed $(grep -m 1 '^status ' <<<"${lines}"), not status 200"
+    return
+  fi
+  if grep -qx 'status 200' <<<"${lines}"; then
+    agent_note[8]="the run ${job}: status 200, $(grep -m 1 '^body: ' <<<"${lines}" | cut -c1-120)"
+  else
+    agent_note[8]="the run ${job} exited 0, which the caller does only on an answer 2xx; its log as the keeper kept it holds no status line"
+  fi
+}
+
+# The Job that `tenir run` of the workload $1 says, in the file $2:
+# "{workload} runs as {job}; see it with tenir runs {workload}"
+# (crates/tenir/src/cmd/run.rs).
+job_of() {
+  local line
+  line=$(grep -m 1 -F "$1 runs as " "$2") || return 0
+  line=${line#"$1 runs as "}
+  printf '%s\n' "${line%%; see it with tenir runs *}"
 }
 
 # 10. A new version: the team names the second image by its digest; Tenir
@@ -1319,42 +1493,64 @@ agent_version() {
 # another worker (crates/tenir-sessions: a draining worker's sessions are
 # suspended; docs/guides/first-agent.md, 7).
 agent_worker() {
-  local base=/${team}/notes session=w-${rid} note="a note of ${rid} before its worker goes" hostname before after
-  local -a ready=() gone=()
+  local base=/${team}/notes session=w-${rid} note="a note of ${rid} before its worker goes" before after pod gone="" deleted=0 since_deleted
+  local -a ready=() candidates=()
   door_call_patiently 5 120 caller-a "${session}" POST "${base}/notes" "${note}" || return 1
   [[ ${call_status} == 201 ]] || { no "caller-a's POST in ${session}: ${call_status}: ${call_body}"; return; }
-  door_call_patiently 5 120 caller-a "${session}" GET "${base}/whoami" || return 1
-  hostname=$(printf '%s' "${call_body}" | sed -n 's/.*"hostname": *"\([^"]*\)".*/\1/p')
-  before=$(printf '%s' "${call_body}" | sed -n 's/.*"starts": *\([0-9][0-9]*\).*/\1/p')
+  starts_of "${session}" || return 1
+  before=${agent_starts}
+  ready_workers || return 1
+  ready=("${agent_workers[@]}")
+  # As agent-fault-worker does: a second ready worker, for the session to
+  # resume on.
+  ((${#ready[@]} >= 2)) ||
+    { no "the pool has ${#ready[@]} ready worker pod(s), ${ready[*]:-none}: deleting the session's worker leaves it nowhere to resume, so the step needs two or more"; return; }
+  # The worker that holds the session is the one /whoami's host name names,
+  # when it names one; the test reads no list of Agent Substrate's, whose
+  # API is not one a script calls. Otherwise each ready worker goes in turn,
+  # one at a time, until the session's process has started again.
+  for pod in "${ready[@]}"; do [[ ${pod} != "${agent_host}" ]] || candidates=("${pod}"); done
+  if ((${#candidates[@]} == 0)); then
+    candidates=("${ready[@]}")
+    note_log "/whoami's host name, ${agent_host:-none}, names no worker pod: the test cannot tell which worker holds ${session}, and deletes one ready worker at a time, calling after each, until its process has started again"
+  fi
+  for pod in "${candidates[@]}"; do
+    ready_workers || return 1
+    local others=0 w
+    for w in "${agent_workers[@]}"; do [[ ${w} == "${pod}" ]] || others=$((others + 1)); done
+    ((others >= 1)) || { no "no ready worker besides ${pod} to resume ${session} on"; return; }
+    since_deleted=$(date +%s)
+    p_kubectl 60 -n tenir-workers delete pod "${pod}" --wait=false || { no "deleting ${pod}: $(tail -n 1 "${agent_out}")"; return; }
+    deleted=$((deleted + 1))
+    call_any_5xx=1
+    door_call_patiently 40 900 caller-a "${session}" GET "${base}/notes"
+    local code=$?
+    call_any_5xx=""
+    ((code == 0)) || return 1
+    [[ ${call_status} == 200 && ${call_body} == *"${note}"* ]] ||
+      { no "after ${pod} went, ${session} answered ${call_status}, without its note: ${call_body}"; return; }
+    local answered=$(($(date +%s) - since_deleted))
+    starts_of "${session}" || return 1
+    after=${agent_starts}
+    if [[ -n ${before} && -n ${after} && ${after} -gt ${before} ]]; then
+      gone=${pod}
+      break
+    fi
+    note_log "${session} still runs in the process it ran in before ${pod} went: ${pod} did not hold it"
+  done
+  [[ -n ${gone} ]] ||
+    { no "${deleted} worker pod(s) deleted, ${candidates[*]}, and ${session}'s process never started again: its worker was not among them"; return; }
+  agent_note[10]="${gone} held ${session} (${deleted} worker pod(s) deleted); the session answered with its note $(took "${answered}") after it went, from another worker"
+}
+
+# The worker pods that are ready and not marked for deletion. Sets
+# agent_workers.
+ready_workers() {
+  agent_workers=()
   bounded 60 "${kube[@]}" -n tenir-workers get pods \
     -o 'jsonpath={range .items[*]}{.metadata.name}{" "}{.metadata.deletionTimestamp}{" "}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' \
-    >"${ad}/workers.txt" 2>&1
-  read -r -a ready <<<"$(awk 'NF == 2 && $2 == "True" { print $1 }' "${ad}/workers.txt" | tr '\n' ' ')"
-  ((${#ready[@]} > 0)) || { no "no ready worker pod in tenir-workers: $(tr '\n' ' ' <"${ad}/workers.txt")"; return; }
-  # Which worker holds the session: the one /whoami names, when it names
-  # one; else the only one; else every ready one, said so, since the test
-  # reads no Agent Substrate list.
-  local w
-  for w in "${ready[@]}"; do [[ ${w} != "${hostname}" ]] || gone=("${w}"); done
-  if ((${#gone[@]} == 0)); then
-    gone=("${ready[@]}")
-    ((${#ready[@]} == 1)) || note_log "/whoami says the host ${hostname:-?}, no worker pod's name: every ready worker pod goes, ${ready[*]}"
-  fi
-  local deleted
-  deleted=$(date +%s)
-  p_kubectl 60 -n tenir-workers delete pod "${gone[@]}" --wait=false || { no "deleting ${gone[*]}: $(tail -n 1 "${agent_out}")"; return; }
-  call_any_5xx=1
-  door_call_patiently 40 900 caller-a "${session}" GET "${base}/notes"
-  local code=$? answered=$(($(date +%s) - deleted))
-  call_any_5xx=""
-  ((code == 0)) || return 1
-  [[ ${call_status} == 200 && ${call_body} == *"${note}"* ]] ||
-    { no "after its worker went, ${session} answered ${call_status}, without its note: ${call_body}"; return; }
-  starts_of "${session}" || return 1
-  after=${agent_starts}
-  [[ -n ${before} && -n ${after} && ${after} -gt ${before} ]] ||
-    { no "the session answered, and its process did not start again: started ${before:-?} times before, ${after:-?} after"; return; }
-  agent_note[10]="deleted ${gone[*]}; ${session} answered with its note $(took "${answered}") later, after ${call_tries} request(s)"
+    >"${ad}/workers.txt" 2>&1 </dev/null || { no "listing the worker pods: $(tail -n 1 "${ad}/workers.txt")"; return; }
+  read -r -a agent_workers <<<"$(awk 'NF == 2 && $2 == "True" { print $1 }' "${ad}/workers.txt" | tr '\n' ' ')"
 }
 
 # 12. The agent and the task, as tenir status says them.
