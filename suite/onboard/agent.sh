@@ -613,6 +613,7 @@ agent_init() {
   # of Tenir's opened before it is not this run's.
   [[ -s ${ad}/since ]] || date -u +%s >"${ad}/since"
   since=$(cat "${ad}/since")
+  agent_issuer=$(head -n 1 "${ad}/issuer" 2>/dev/null)
   digest_caller=$(sed -n '1s/.*@//p' "${agent_dir}/caller-1.0/REFERENCE")
   notes_v1=${agent_repo}/notes:1.0 notes_v2=${agent_repo}/notes:2.0 caller_image=${agent_repo}/caller:1.0
   call_path=$(head -n 1 "${agent_dir}/caller-1.0/CALL_PATH")
@@ -1004,6 +1005,16 @@ pull_secret_in() {
 # team's runs namespace.
 agent_charter() {
   local path=charter/${cluster}.yaml
+  # The issuer the cluster's service account tokens carry, kept for the
+  # summary and for a failure of the door's install.
+  bounded 60 "${kube[@]}" get --raw /.well-known/openid-configuration 2>/dev/null </dev/null |
+    python3 -I -c 'import json, sys
+try:
+    print(json.load(sys.stdin).get("issuer", ""))
+except ValueError:
+    pass' >"${ad}/issuer"
+  agent_issuer=$(head -n 1 "${ad}/issuer")
+  note_log "the cluster's issuer of service account tokens: ${agent_issuer:-not said}"
   main_file "${path}" "${ad}/charter.yaml" >/dev/null || { no "reading ${path} on main"; return; }
   agent_py people "${ad}/charter.yaml" "${team}" "${login}" >"${agent_out}" ||
     { no "gh is signed in as ${login}, and the charter's people are: $(cat "${agent_out}"); the test acts as one person in ops and in ${team}"; return; }
@@ -1209,21 +1220,10 @@ EOF
   p_kubectl 120 apply -f "${ad}/callers.yaml" || { no "applying the callers' pods: $(tail -n 1 "${agent_out}")"; return; }
   p_kubectl 330 -n "${agent_callers}" wait --for=condition=Ready pod/caller-a pod/stranger --timeout=300s ||
     { no "the callers' pods are not ready within 5m: $(tail -n 1 "${agent_out}")"; return; }
-  local base=/${team}/notes session=s1-${rid} note="a note of ${rid}" issuer
-  # The door trusts the tokens of the issuer its serviceAccountIssuer names,
-  # https://kubernetes.default.svc.cluster.local unless the platform names
-  # another (packs/door/pack.yaml); a managed cluster's tokens may carry
-  # another, which a refused call then shows.
-  issuer=$(bounded 60 "${kube[@]}" get --raw /.well-known/openid-configuration 2>/dev/null </dev/null |
-    python3 -I -c 'import json, sys
-try:
-    print(json.load(sys.stdin).get("issuer", ""))
-except ValueError:
-    pass')
-  note_log "the cluster's service account tokens carry the issuer ${issuer:-that it does not say}"
+  local base=/${team}/notes session=s1-${rid} note="a note of ${rid}"
   door_call_patiently 5 120 caller-a "${session}" POST "${base}/notes" "${note}" || return 1
   [[ ${call_status} == 201 ]] ||
-    { no "caller-a's POST ${base}/notes: ${call_status}, not 201: ${call_body} (the cluster's tokens carry the issuer ${issuer:-unknown})"; return; }
+    { no "caller-a's POST ${base}/notes: ${call_status}, not 201: ${call_body} (the cluster's tokens carry the issuer ${agent_issuer:-not said})"; return; }
   local wrote="POST ${call_status} in ${call_seconds} s"
   door_call_patiently 5 120 caller-a "${session}" GET "${base}/notes" || return 1
   [[ ${call_status} == 200 && ${call_body} == *"${note}"* ]] ||
@@ -1260,6 +1260,7 @@ idle_check() {
 }
 agent_resume() {
   local base=/${team}/notes session=r-${rid} note="kept across a suspend of ${rid}" before after suspend_after within
+  local measured=yes kept=yes resumed=yes seen
   main_file "workloads/${team}/notes/workload.yaml" "${ad}/notes.yaml" >/dev/null || { no "reading notes' file on main"; return; }
   suspend_after=$(agent_py suspend-after "${ad}/notes.yaml")
   within=$(agent_py resume-within "${ad}/notes.yaml")
@@ -1279,45 +1280,79 @@ agent_resume() {
     agent_why=""
   fi
   door_resume "${session}" "${base}/notes" || return 1
-  agent_resume_line="the resume: one GET of ${session} after an idle suspend answered ${resume_status} ${resume_seconds} s after its first request was sent, as the pod measured it, in ${resume_tries} request(s)${resume_before:+ (before the answer: ${resume_before})}; the agent's resumeWithin is ${within} s, and Tenir drafts ${agent_promise} s"
-  say "  ${agent_resume_line}"
-  note_log "${agent_resume_line}"
+  seen=${resume_before# }
+  # Timed as Tenir's own resume check times one (crates/tenir-keeper/src/
+  # agent_proof.rs, resume_from): only on a clean line, nothing but Agent
+  # Substrate's "still resuming" before the agent's answer; anything else
+  # is the platform's wait, not measured.
+  measured=$(resume_measured "${resume_rc}" "${resume_status}" "${seen}")
+  [[ ${resume_body} == *"${note}"* ]] || kept=no
   starts_of "${session}" || return 1
   after=${agent_starts}
-  [[ ${resume_status} == 200 ]] || { no "the GET that resumes ${session}: ${resume_status}: ${resume_body}"; return; }
-  [[ ${resume_body} == *"${note}"* ]] || { no "the note written before the suspend is not read back in ${session}: ${resume_body}"; return; }
-  [[ -n ${before} && -n ${after} && ${after} -gt ${before} ]] ||
+  [[ -n ${before} && -n ${after} && ${after} -gt ${before} ]] || resumed=no
+  agent_resume_line="the resume of ${session}: ${resume_status} after ${resume_seconds} s from the first request sent to the answer, as the pod measured it, in ${resume_tries} request(s)${seen:+, after: ${seen}}; $([[ ${kept} == yes ]] && echo "with its note" || echo "without its note"); its process $([[ ${resumed} == yes ]] && echo "started again" || echo "did not start again"); $([[ ${measured} == yes ]] && echo "measured" || echo "not measured"); the agent's resumeWithin is ${within} s, and the longest Tenir drafts ${agent_promise} s"
+  say "  ${agent_resume_line}"
+  note_log "${agent_resume_line}"
+  [[ ${resume_rc} == 0 ]] || { no "the GET that resumes ${session} gave no answer: curl ended with ${resume_rc}: ${resume_error}"; return; }
+  [[ ${resume_status} == 200 ]] || { no "the GET that resumes ${session}: ${resume_status} after ${seen:-nothing else}: ${resume_body}"; return; }
+  [[ ${kept} == yes ]] || { no "the note written before the suspend is not read back in ${session}: ${resume_body}"; return; }
+  [[ ${resumed} == yes ]] ||
     { no "the GET did not resume a suspended session: its process started ${before:-?} times before and ${after:-?} after"; return; }
+  [[ ${measured} == yes ]] ||
+    { no "the resume was not measured: ${seen} came before the agent's answer, ${resume_seconds} s after the first request; the session resumed with its note"; return; }
   python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= float(sys.argv[2]) else 1)' "${resume_seconds}" "${within}" ||
     { no "the resume took ${resume_seconds} s, over the agent's resumeWithin of ${within} s"; return; }
-  agent_note[7]="resumed in ${resume_seconds} s, ${resume_tries} request(s)"
+  agent_note[7]="resumed with its note in ${resume_seconds} s, ${resume_tries} request(s), measured"
+}
+
+# Whether a resume is measured, as Tenir's own resume check says
+# (crates/tenir-keeper/src/agent_proof.rs, resume_from): curl's exit $1 is
+# 0, the answer $2 is the agent's 200, and what came before it, $3, is
+# nothing but Agent Substrate's "still resuming". Prints yes or no.
+resume_measured() {
+  local kind
+  [[ $1 == 0 && $2 == 200 ]] || { echo no; return 0; }
+  for kind in $3; do
+    [[ ${kind} == still-resuming ]] || { echo no; return 0; }
+  done
+  echo yes
 }
 
 # One GET of the session $1 at the path $2 that waits as a caller waits:
-# sent again at once on Agent Substrate's 503 "still resuming", since the
-# router holds a request itself, or after the Retry-After the door gives,
-# ten requests at most. It is timed inside the pod, from /proc/uptime, from
-# the first request sent to the last answer received, so that neither
-# kubectl exec's start nor a wait between requests is left out. Sets
-# resume_status, resume_seconds, resume_tries, resume_before (what came
-# before the last answer) and resume_body.
+# sent again at once on a 503 of Agent Substrate's ("still resuming", "no
+# worker has room") or any other 503 that is not the agent's, and after
+# the Retry-After a 503 of the door's or the driver's asks, ten requests at
+# most. It is timed inside the pod, from /proc/uptime (agent_clock names
+# another file, for a test), from the first request sent to the last
+# answer received, so that neither kubectl exec's start nor a wait between
+# requests is left out. Sets resume_rc, resume_status, resume_seconds,
+# resume_tries, resume_before (the kinds of 503 before the last answer:
+# still-resuming, no-room, retry-after:<n>, other-503), resume_error
+# (curl's own words) and resume_body.
 door_resume() {
-  local session=$1 path=$2 script first
-  [[ ${session} =~ ^[A-Za-z0-9._-]+$ && ${path} =~ ^/[A-Za-z0-9/._-]+$ ]] || { no "a resume this test does not send"; return; }
-  script="d=\$(mktemp -d); t0=\$(cut -d' ' -f1 /proc/uptime); n=0; seen=''"
-  script="${script}; while :; do n=\$((n+1)); code=\$(curl --silent --show-error --max-time 70 --cacert /run/door/ca.pem -o \"\$d/body\" -D \"\$d/head\" -w '%{http_code}' -H 'Tenir-Session: ${session}' -H \"Authorization: Bearer \$(cat /run/door/token)\" '${agent_door}${path}'); rc=\$?"
-  script="${script}; if [ \$n -lt 10 ] && [ \"\$code\" = 503 ]; then if grep -qi 'still resuming' \"\$d/body\"; then seen=\"\$seen still-resuming\"; continue; fi; ra=\$(grep -i '^retry-after:' \"\$d/head\" | tr -cd 0-9); if [ -n \"\$ra\" ]; then seen=\"\$seen 503-retry-after-\$ra\"; sleep \"\$ra\"; continue; fi; fi; break; done"
-  script="${script}; t1=\$(cut -d' ' -f1 /proc/uptime); echo \"RESUME \$rc \$code \$n \$t0 \$t1\$seen\"; echo BODY; cat \"\$d/body\" 2>/dev/null"
+  local session=$1 path=$2 script first clock=${agent_clock:-/proc/uptime}
+  [[ ${session} =~ ^[A-Za-z0-9._-]+$ && ${path} =~ ^/[A-Za-z0-9/._-]+$ && ${clock} =~ ^/[A-Za-z0-9/._-]+$ ]] ||
+    { no "a resume this test does not send"; return; }
+  # Every 503 here is not the agent's: notes answers a GET of its notes with
+  # 200, or 503 only once its store broke, which /healthz would have shown.
+  # The kinds are Tenir's trial's (crates/tenir-keeper/src/agent_trial/
+  # table.rs, classify and next): "still resuming" and "no worker has room"
+  # are sent again at once; a 503 with Retry-After after what it asks.
+  script="d=\$(mktemp -d); t0=\$(cut -d' ' -f1 ${clock}); n=0; seen=''"
+  script="${script}; while :; do n=\$((n+1)); code=\$(curl --silent --show-error --max-time 70 --cacert /run/door/ca.pem -o \"\$d/body\" -D \"\$d/head\" -w '%{http_code}' -H 'Tenir-Session: ${session}' -H \"Authorization: Bearer \$(cat /run/door/token)\" '${agent_door}${path}' 2>\"\$d/err\"); rc=\$?"
+  script="${script}; if [ \$rc -eq 0 ] && [ \"\$code\" = 503 ] && [ \$n -lt 10 ]; then ra=\$(grep -i '^retry-after:' \"\$d/head\" | tr -cd 0-9)"
+  script="${script}; if grep -qi 'still resuming' \"\$d/body\"; then seen=\"\$seen still-resuming\"; elif grep -qi 'no worker has room' \"\$d/body\"; then seen=\"\$seen no-room\"; elif [ -n \"\$ra\" ]; then seen=\"\$seen retry-after:\$ra\"; sleep \"\$ra\"; else seen=\"\$seen other-503\"; fi; continue; fi; break; done"
+  script="${script}; t1=\$(cut -d' ' -f1 ${clock}); echo \"RESUME \$rc \$code \$n \$t0 \$t1\$seen\"; echo ERROR; cat \"\$d/err\" 2>/dev/null; echo BODY; cat \"\$d/body\" 2>/dev/null"
   shown_run 900 "kubectl -n ${agent_callers} exec caller-a -- sh -c '<GET ${agent_door}${path} in ${session}, sent again on 503 as a caller does, timed in the pod>'" \
     "${kube[@]}" -n "${agent_callers}" exec caller-a -c caller -- sh -c "${script}"
   first=$(head -n 1 "${agent_out}")
   [[ ${first} == "RESUME "* ]] || { no "the timed GET in ${session} gave no answer: $(tail -n 2 "${agent_out}" | tr '\n' ' ')"; return; }
-  local _ rc t0 t1 rest
-  read -r _ rc resume_status resume_tries t0 t1 rest <<<"${first}"
+  local _ t0 t1 rest
+  read -r _ resume_rc resume_status resume_tries t0 t1 rest <<<"${first}"
   resume_before=${rest}
   resume_seconds=$(python3 -I -c 'import sys; print("%.2f" % (float(sys.argv[2]) - float(sys.argv[1])))' "${t0}" "${t1}")
+  resume_error=$(sed -n '/^ERROR$/,/^BODY$/p' "${agent_out}" | sed '1d;$d' | tr '\n' ' ')
   resume_body=$(sed -n '/^BODY$/,$p' "${agent_out}" | sed '1d')
-  ((rc == 0)) || { no "the timed GET in ${session}: curl ended with ${rc}"; return; }
 }
 
 # 9. The sample task caller, named in notes' serve.callers and naming notes
@@ -1500,7 +1535,7 @@ agent_worker() {
   starts_of "${session}" || return 1
   before=${agent_starts}
   ready_workers || return 1
-  ready=("${agent_workers[@]}")
+  ready=(${agent_workers[@]+"${agent_workers[@]}"})
   # As agent-fault-worker does: a second ready worker, for the session to
   # resume on.
   ((${#ready[@]} >= 2)) ||
@@ -1509,15 +1544,15 @@ agent_worker() {
   # when it names one; the test reads no list of Agent Substrate's, whose
   # API is not one a script calls. Otherwise each ready worker goes in turn,
   # one at a time, until the session's process has started again.
-  for pod in "${ready[@]}"; do [[ ${pod} != "${agent_host}" ]] || candidates=("${pod}"); done
+  for pod in ${ready[@]+"${ready[@]}"}; do [[ ${pod} != "${agent_host}" ]] || candidates=("${pod}"); done
   if ((${#candidates[@]} == 0)); then
-    candidates=("${ready[@]}")
+    candidates=(${ready[@]+"${ready[@]}"})
     note_log "/whoami's host name, ${agent_host:-none}, names no worker pod: the test cannot tell which worker holds ${session}, and deletes one ready worker at a time, calling after each, until its process has started again"
   fi
-  for pod in "${candidates[@]}"; do
+  for pod in ${candidates[@]+"${candidates[@]}"}; do
     ready_workers || return 1
     local others=0 w
-    for w in "${agent_workers[@]}"; do [[ ${w} == "${pod}" ]] || others=$((others + 1)); done
+    for w in ${agent_workers[@]+"${agent_workers[@]}"}; do [[ ${w} == "${pod}" ]] || others=$((others + 1)); done
     ((others >= 1)) || { no "no ready worker besides ${pod} to resume ${session} on"; return; }
     since_deleted=$(date +%s)
     p_kubectl 60 -n tenir-workers delete pod "${pod}" --wait=false || { no "deleting ${pod}: $(tail -n 1 "${agent_out}")"; return; }
@@ -1539,7 +1574,7 @@ agent_worker() {
     note_log "${session} still runs in the process it ran in before ${pod} went: ${pod} did not hold it"
   done
   [[ -n ${gone} ]] ||
-    { no "${deleted} worker pod(s) deleted, ${candidates[*]}, and ${session}'s process never started again: its worker was not among them"; return; }
+    { no "${deleted} worker pod(s) deleted, ${candidates[*]:-none}, and ${session}'s process never started again: its worker was not among them"; return; }
   agent_note[10]="${gone} held ${session} (${deleted} worker pod(s) deleted); the session answered with its note $(took "${answered}") after it went, from another worker"
 }
 
@@ -1587,10 +1622,49 @@ for p in json.load(open(sys.argv[1])):
       echo "== #${agent_pr}"
       bounded 60 gh pr view "${agent_pr}" --repo "${record}" --json state,title,mergedAt,headRefOid,statusCheckRollup 2>&1
     fi
+    echo "== the worker pool's pods that wait, and the nodes' room"
+    bounded 60 "${kube[@]}" -n tenir-workers get pods --field-selector=status.phase=Pending -o wide 2>&1
+    bounded 60 "${kube[@]}" describe nodes 2>&1 | sed -n '/^Name:/p;/^Allocatable:/,/^System Info:/p;/^Allocated resources:/,/^Events:/p'
     echo "== the keeper's last lines"
     bounded 60 "${kube[@]}" -n tenir-system logs deploy/tenir-keeper --tail=150 2>&1
   } >"${file}" </dev/null
   say "  what a person would look at: ${file}"
+}
+
+# What a failed step adds about the platform: a pull request of Tenir's
+# since the part started that says the door's install or the pool's change
+# failed its checks (crates/tenir-keeper/src/lib.rs, "{}: the {} step
+# failed its checks"), with the cluster's issuer for the door. Prints a
+# clause, or nothing.
+platform_failed() {
+  local found=""
+  gh_read "repos/${record}/pulls?state=all&sort=created&direction=desc&per_page=100" "${ad}/all.json" || return 0
+  found=$(python3 -I - "${ad}/all.json" "${bot}" "${since}" <<'EOF'
+import calendar, json, re, sys, time
+pulls, bot, since = json.load(open(sys.argv[1])), sys.argv[2].lower(), int(sys.argv[3])
+def epoch(t):
+    try:
+        return calendar.timegm(time.strptime((t or "")[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return 0
+for p in pulls:
+    title = p.get("title", "")
+    if (p.get("user") or {}).get("login", "").lower() != bot or epoch(p.get("created_at")) < since:
+        continue
+    if re.fullmatch(r"Install door \S+: the door step failed its checks", title):
+        print("door\t#%s \"%s\"" % (p["number"], title))
+    elif re.fullmatch(r"Change tenir-workers's settings: the pool step failed its checks", title):
+        print("pool\t#%s \"%s\"" % (p["number"], title))
+EOF
+)
+  if grep -q '^door' <<<"${found}"; then
+    printf '; the door did not install, as %s says, and the cluster'"'"'s tokens carry the issuer %s' \
+      "$(grep -m 1 '^door' <<<"${found}" | cut -f2)" "${agent_issuer:-it does not say}"
+  fi
+  if grep -q '^pool' <<<"${found}"; then
+    printf '; the worker pool did not grow, as %s says: its Pending pods and the nodes'"'"' room are in the evidence' \
+      "$(grep -m 1 '^pool' <<<"${found}" | cut -f2)"
+  fi
 }
 
 # Whether every step that the step $1 (from 0) needs passed.
@@ -1644,7 +1718,7 @@ agent_part() {
     else
       agent_result[i]=FAIL
       agent_time[i]=$(($(date +%s) - began))
-      agent_note[i]=${agent_why:-it failed}
+      agent_note[i]="${agent_why:-it failed}$(platform_failed)"
       fail "agent step $((i + 1)), ${name}, after $(took "${agent_time[i]}"): ${agent_note[i]}"
       [[ -n ${agent_first_failure} ]] || agent_first_failure="step $((i + 1)), ${name}: ${agent_note[i]}"
       ((i > 5)) || chain_broken=${name}
@@ -1657,6 +1731,7 @@ agent_part() {
 agent_summary() {
   local i
   echo "the agent part${agent_from:+, again from the step ${agent_from}}: the sample images in ${agent_repo:-none}"
+  [[ -z ${agent_issuer:-} ]] || echo "the cluster's issuer of service account tokens: ${agent_issuer}"
   for i in "${!agent_steps[@]}"; do
     printf '  %2d %-8s %-8s %8s  %s\n' $((i + 1)) "${agent_steps[i]}" "${agent_result[i]:-NOT RUN}" \
       "$(took "${agent_time[i]:-0}")" "${agent_note[i]:-}"

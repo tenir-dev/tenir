@@ -842,6 +842,11 @@ measure() {
 # itself. The cluster, the registry and the bucket stay: they are the
 # person's, or the stand-ins, which the test takes down itself.
 down() {
+  if [[ -n ${agent_from} ]]; then
+    say "what onboarding installed stays, as --agent-from keeps the platform it goes on on. To take it off:"
+    say "  TENIR_HOME=${run}/home ${run}/bin/tenir onboard down --yes --kubeconfig ${kubeconfig} --context ${context}"
+    return 0
+  fi
   if [[ ${keep} == 1 ]]; then
     say "what onboarding installed stays, with TENIR_ONBOARD_KEEP=1. To take it off:"
     say "  TENIR_HOME=${run}/home ${run}/bin/tenir onboard down --yes --kubeconfig ${kubeconfig} --context ${context}"

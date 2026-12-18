@@ -1298,9 +1298,132 @@ case_agentfromkeeps() {
   check "it installs and onboards nothing" never_onboarded
   check "it runs the step asked alone" says_match "$(echo "${kept_run}"/logs-again-*/summary.txt)" "^ +11 worker +EARLIER "
   check "it takes nothing down" not_down
-  check "it says how to take it down" says "${c}/out" "what onboarding installed stays, with TENIR_ONBOARD_KEEP=1. To take it off:"
+  check "it says the platform stays, and why" says "${c}/out" "what onboarding installed stays, as --agent-from keeps the platform it goes on on. To take it off:"
+  check "and how to take it down" says "${c}/out" "onboard down --yes --kubeconfig ${c}/where/kubeconfig --context lab"
   check "the run's Tenir folder stays" [ -d "${kept_run}/home" ]
   check "its logs go to a folder of their own" [ -f "$(echo "${kept_run}"/logs-again-*/agent/12-end.log)" ]
+}
+
+# The resume's GET, timed in the pod, run as kubectl exec runs it: the
+# script the part writes goes to sh with a stand-in curl, which answers
+# from a list and moves a stand-in clock on, for each kind of answer Tenir's
+# own resume check tells apart, in Agent Substrate's own words
+# (crates/tenir-keeper/src/agent_trial/table.rs).
+case_agentresume() {
+  c=${work}/agentresume
+  mkdir -p "${c}/bin"
+  local resuming no_room
+  resuming=$(sed -n 's/^ *const RESUMING: &str = "\(.*\)";$/\1/p' "${root}/crates/tenir-keeper/src/agent_trial/table.rs")
+  no_room=$(sed -n 's/^ *const NO_ROOM: &str = "\(.*\)";$/\1/p' "${root}/crates/tenir-keeper/src/agent_trial/table.rs")
+  # kubectl exec: the sh -c text, run here, with the pod's token at a file
+  # of the case's.
+  cat >"${c}/bin/kubectl" <<'EOF'
+#!/bin/sh
+while [ $# -gt 0 ] && [ "$1" != -c ] || [ "$2" = caller ]; do shift; done
+shift
+echo "a stand-in token" >"${CASE}/token"
+script=$(printf '%s' "$1" | sed "s#/run/door/token#${CASE}/token#g")
+PATH="${CASE}/curl:/usr/bin:/bin" exec sh -c "${script}"
+EOF
+  mkdir -p "${c}/curl"
+  # curl: the next answer of the list, each line "status|seconds|retry-after|body|exit|error".
+  cat >"${c}/curl/curl" <<'EOF'
+#!/bin/sh
+n=$(($(cat "${CASE}/count" 2>/dev/null || echo 0) + 1))
+echo "${n}" >"${CASE}/count"
+while [ $# -gt 0 ]; do
+  case "$1" in -o) body=$2; shift ;; -D) head=$2; shift ;; esac
+  shift
+done
+IFS='|' read -r status seconds after said rc error <<LINE
+$(sed -n "${n}p" "${CASE}/answers")
+LINE
+awk -v s="${seconds:-0}" '{ printf "%.2f 0\n", $1 + s }' "${CASE}/uptime" >"${CASE}/uptime.new" && mv "${CASE}/uptime.new" "${CASE}/uptime"
+if [ "${rc:-0}" != 0 ]; then
+  echo "${error}" >&2
+  printf 000
+  exit "${rc}"
+fi
+{ printf 'HTTP/1.1 %s\r\n' "${status}"; [ -z "${after}" ] || printf 'Retry-After: %s\r\n' "${after}"; printf '\r\n'; } >"${head}"
+printf '%s\n' "${said}" >"${body}"
+printf '%s' "${status}"
+EOF
+  chmod +x "${c}/bin/kubectl" "${c}/curl/curl"
+  # One run of door_resume for the answers $1..., its readings into the file
+  # named by the last word's case.
+  resume_case() {
+    local name=$1
+    shift
+    printf '%s\n' "$@" >"${c}/answers"
+    rm -f "${c}/count"
+    echo "100.00 5" >"${c}/uptime"
+    # shellcheck disable=SC2016 # the script is run by the shell under test
+    CASE=${c} "${shell}" -c '
+      set -u
+      source "$1/suite/onboard/agent.sh"
+      say() { :; }; took() { echo "$1s"; }
+      c=$2 ad=$2 agent_log=$2/log agent_out=$2/out agent_callers=agent-callers agent_clock=$2/uptime
+      kube=("$2/bin/kubectl")
+      door_resume r-x /growth/notes/notes || echo "failed: ${agent_why}"
+      echo "rc ${resume_rc}"; echo "status ${resume_status}"; echo "tries ${resume_tries}"
+      echo "seconds ${resume_seconds}"; echo "before ${resume_before# }"; echo "error ${resume_error}"
+      echo "body ${resume_body}"
+      echo "measured $(resume_measured "${resume_rc}" "${resume_status}" "${resume_before}")"
+    ' resume "${root}" "${c}" >"${c}/${name}" 2>&1
+  }
+  resume_case resuming "503|9||${resuming}|0|" '200|2.25||["kept across a suspend"]|0|'
+  resume_case retry '503|0|1|growth'"'"'s session driver has not read this agent'"'"'s file: try again later|0|' '200|1||["kept"]|0|'
+  resume_case noroom "503|5||${no_room}|0|" '200|1||["kept"]|0|'
+  resume_case error '000|3|||7|curl: (7) Failed to connect to agents.tenir-door.svc port 443'
+  local -a ten=()
+  for _ in 1 2 3 4 5 6 7 8 9 10; do ten+=('503|1||upstream connect error|0|'); done
+  resume_case ten "${ten[@]}"
+  name=agentresume
+  check "the product's words are found" [ -n "${resuming}" ] && [ -n "${no_room}" ]
+  check "still resuming, then the agent: two requests" says_line "${c}/resuming" "tries 2"
+  check "timed from the first request sent to the answer" says_line "${c}/resuming" "seconds 11.25"
+  check "with what came before" says_line "${c}/resuming" "before still-resuming"
+  check "and the agent's answer" says_line "${c}/resuming" 'body ["kept across a suspend"]'
+  check "which is measured" says_line "${c}/resuming" "measured yes"
+  check "a Retry-After is waited for, and said" says_line "${c}/retry" "before retry-after:1"
+  check "and makes the time not measured" says_line "${c}/retry" "measured no"
+  check "the router's no room is sent again at once, and said" says_line "${c}/noroom" "before no-room"
+  check "and not measured" says_line "${c}/noroom" "measured no"
+  check "a curl error is kept, in curl's words" says_line "${c}/error" "error curl: (7) Failed to connect to agents.tenir-door.svc port 443 "
+  check "with its exit" says_line "${c}/error" "rc 7"
+  check "and is not measured" says_line "${c}/error" "measured no"
+  check "ten 503s end it, the last one the answer" says_line "${c}/ten" "tries 10"
+  check "its status 503" says_line "${c}/ten" "status 503"
+  check "nine said before it" says_line "${c}/ten" "before other-503 other-503 other-503 other-503 other-503 other-503 other-503 other-503 other-503"
+  check "not measured" says_line "${c}/ten" "measured no"
+}
+
+# With no ready worker in the pool, step 11 fails and says so, and the run
+# goes on: under the system's bash, whose 3.2 on macOS takes an empty
+# array for an unset one.
+case_agentnoworker() {
+  c=${work}/agentnoworker
+  mkdir -p "${c}"
+  printf '#!/bin/sh\necho "worker-a 2026-12-18T10:00:00Z True"\necho "worker-b  False"\n' >"${c}/kubectl"
+  chmod +x "${c}/kubectl"
+  # shellcheck disable=SC2016 # the script is run by the shell under test
+  /bin/bash -c '
+    set -uo pipefail
+    source "$1/suite/onboard/agent.sh"
+    say() { :; }
+    c=$2 ad=$2 agent_log=$2/log agent_out=$2/out rid=x team=growth
+    kube=("$2/kubectl")
+    door_call_patiently() { call_status=201 call_body=""; call_tries=1; }
+    starts_of() { agent_starts=1 agent_host=x; }
+    agent_worker
+    echo "ended with $?"
+    echo "why: ${agent_why}"
+    echo "the run goes on"
+  ' noworker "${root}" "${c}" >"${c}/out" 2>&1
+  name=agentnoworker
+  check "the step ends with 1" says_line "${c}/out" "ended with 1"
+  check "and says why" says_line "${c}/out" "why: the pool has 0 ready worker pod(s), none: deleting the session's worker leaves it nowhere to resume, so the step needs two or more"
+  check "and the run goes on" says_line "${c}/out" "the run goes on"
 }
 
 # The agent part's own pieces, run alone: the edits of the record's files
@@ -1350,7 +1473,7 @@ serve:
   ready: /healthz
   callers:
   - pod:agent-callers/caller-a
-  resumeWithin: 8s
+  resumeWithin: 3s
 keep:
   files:
   - /data
@@ -1418,18 +1541,20 @@ json.dump({"items": events}, open(os.path.join(out, "events.json"), "w"))
 # crates/tenir/src/cmd/run.rs: what tenir run prints.
 runs_as = found("crates/tenir/src/cmd/run.rs", r'"(\{\} runs as \{\}; see it with tenir runs \{\})",')
 write("run.txt", runs_as.replace("{}", "growth/caller", 1).replace("{}", "caller-manual-x7k2p", 1).replace("{}", "growth/caller", 1) + "\n")
-# crates/tenir-githost/src/drafted.rs, Draft::section: Tenir's card with
-# its drafted file, as tenir accept reads it.
-mark = found("crates/tenir-githost/src/drafted.rs", r'pub const MARK: &str = "([^"]*)";')
-on = found("crates/tenir-githost/src/drafted.rs", r'const ON: &str = "([^"]*)";')
-file_mark = found("crates/tenir-githost/src/drafted.rs", r'const FILE: &str = "([^"]*)";')
-close = found("crates/tenir-githost/src/drafted.rs", r'const CLOSE: &str = "([^"]*)";')
-task = "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: registry.test/agents/tenir/caller@sha256:%s\nrun: { finishWithin: 7m }\nallocation: { cpu: 250m, memory: 256Mi, atOnce: 1 }\n" % ("ab" * 32)
-path = "workloads/growth/caller/workload.yaml"
-card = ("growth/caller · proposed\nan earlier card's words, quoted: %s\n\n%s\n\n<details>\n<summary>The drafted files</summary>\n\n%s%s%s\n"
-        "\n`%s`:\n\n%s%s%s\n```yaml\n%s```\n\n</details>\n") % (mark, mark, on, "1" * 40, close, path, file_mark, path, close, task)
+# Tenir's card with its drafted file, as the product's own test of the card
+# writes one (crates/tenir-keeper/src/snapshots/tenir_keeper__draft__tests__the_card.snap),
+# and the same card for a task that reaches nothing, whose drafted file
+# says `reach: {}` (suite/src/scenarios/conflict_reach.rs reads that form).
+snap = source("crates/tenir-keeper/src/snapshots/tenir_keeper__draft__tests__the_card.snap")
+card = snap.split("---\n", 2)[2]
+drafted = re.search(r"<!-- tenir:drafted-file workloads/growth/release-notes/workload.yaml -->\n```yaml\n(.*?)```\n", card, re.S).group(1)
+assert drafted.startswith("# Drafted by Tenir from a trial run.") and "\nreach:\n  model: growth-openai\n" in drafted
+reach = re.search(r"\nreach:\n(  .*\n)+", drafted).group(0)
+empty = drafted.replace(reach, "\nreach: {}\n")
 write("card.md", card)
-write("caller-drafted-want.yaml", task)
+write("card-empty.md", card.replace(drafted, empty))
+write("caller-drafted-want.yaml", drafted)
+write("caller-empty-want.yaml", empty)
 # fixtures/agents/notes/main.go: /whoami, as Go's encoding/json writes a map.
 write("whoami.json", json.dumps({"hostname": "notes--cd34", "id": "5f0e", "starts": 3, "uptime_seconds": 0.42}, separators=(",", ":"), sort_keys=True))
 # crates/tenir-keeper/src/runs.rs, RunSummary, and run.rs, RunResult, as
@@ -1490,10 +1615,13 @@ EOF
     cmp -s "${c}/pass.new" "${c}/pass.again" && echo "pass-same"
     echo "suspend $(agent_py suspend-after "${c}/notes-flow.yaml") $(agent_py suspend-after "${c}/notes-block.yaml")"
     echo "within $(agent_py resume-within "${c}/notes-block.yaml") $(agent_py resume-within "${c}/notes-flow.yaml")"
-    agent_py drafted "${c}/card.md" workloads/growth/caller/workload.yaml "${c}/caller-drafted.yaml"; echo "drafted $?"
+    agent_py drafted "${c}/card.md" workloads/growth/release-notes/workload.yaml "${c}/caller-drafted.yaml"; echo "drafted $?"
     cmp -s "${c}/caller-drafted.yaml" "${c}/caller-drafted-want.yaml" && echo "drafted-same"
+    agent_py drafted "${c}/card-empty.md" workloads/growth/release-notes/workload.yaml "${c}/caller-empty.yaml"
+    cmp -s "${c}/caller-empty.yaml" "${c}/caller-empty-want.yaml" && echo "drafted-empty-same"
     agent_py drafted "${c}/card.md" workloads/growth/other/workload.yaml "${c}/none.yaml" >/dev/null || echo "drafted-none"
     agent_py task-reach "${c}/caller-drafted.yaml" "${c}/caller.new" growth/notes 5m; echo "reach $?"
+    agent_py task-reach "${c}/caller-empty.yaml" "${c}/caller-empty.new" growth/notes 5m; echo "reach-empty $?"
     agent_py task-reach "${c}/caller.yaml" "${c}/caller-min.new" growth/notes 5m; echo "reach-min $?"
     for v in ops passed refused pending other-app; do echo "verdict-$v $(agent_py verdict "${c}/$v.json" 1)"; done
     echo "card $(agent_py card "${c}/comments.json" "tenir-alice[bot]" "$(agent_py epoch 2026-12-18T09:30:00Z)" | tail -n 1)"
@@ -1528,7 +1656,7 @@ EOF
   check "a caller goes into a flow list" says_line "${c}/flow.new" '  callers: ["pod:agent-callers/caller-a", "growth/caller"]'
   check "and into a block list" says "${c}/block.new" "  - pod:agent-callers/caller-a
   - growth/caller
-  resumeWithin: 8s"
+  resumeWithin: 3s"
   check "once" says_line "${c}/out" "callers-same"
   check "a folded image is read whole" says_line "${c}/out" "image-of registry.test/agents/notes@sha256:1111111111111111111111111111111111111111111111111111111111111111"
   check "and replaced on one line" says_line "${c}/out" "image-of-new registry.test/agents/team-growth/notes@sha256:2222"
@@ -1539,14 +1667,22 @@ serve:"
   check "the pass rule is added once" says_line "${c}/out" "pass-same"
   check "it is added at the end" says_line "${c}/pass.new" "pass: 3 of 3"
   check "suspendAfter is read, and 10m without it" says_line "${c}/out" "suspend 45 600"
-  check "resumeWithin is read, and 8s without it" says_line "${c}/out" "within 8 8"
+  check "resumeWithin is read, and 8s without it" says_line "${c}/out" "within 3 8"
   check "the drafted file is read from Tenir's card, after its last mark, as tenir accept reads it" says_line "${c}/out" "drafted-same"
   check "a file the card does not draft is not found" says_line "${c}/out" "drafted-none"
-  check "the drafted task names the agent it reaches" says "${c}/caller.new" "run: { finishWithin: 7m }
-allocation: { cpu: 250m, memory: 256Mi, atOnce: 1 }
-reach:
-  agents: [growth/notes]"
+  check "a card that reaches nothing is read too" says_line "${c}/out" "drafted-empty-same"
+  check "the drafted task names the agent it reaches, beside what it reached" says "${c}/caller.new" "reach:
+  agents: [growth/notes]
+  model: growth-openai
+  hosts:"
   check "and keeps its own run's limit" silent "${c}/caller.new" "finishWithin: 5m"
+  check "and the rest of its file" says "${c}/caller.new" "# Drafted by Tenir from a trial run. Change what you know better; what you write stays.
+kind: Workload"
+  check "a drafted task that reaches nothing names the agent in place of its empty reach" says "${c}/caller-empty.new" "  finishWithin: 7m
+reach:
+  agents: [growth/notes]
+allocation:"
+  check "and no empty reach is left" silent "${c}/caller-empty.new" "reach: {}"
   check "a file without a run gets one" says "${c}/caller-min.new" "run:
   finishWithin: 5m"
   check "the gate waiting for ops is read as tenir onboard reads it" says_line "${c}/out" "verdict-ops ops component lab/ax installed at 28c414720e32 [platform-install, undo revert]; component lab/ax at step server of its install [platform-install, undo revert]"
@@ -1587,7 +1723,7 @@ if ((${#cases[@]} == 0)); then
     standinskept standinsfail standinsandwhere nowhere noregistry halfbucket nobucket nosecret provider halfprovider readauth nokubeconfig credstore
     incluster inclusterread inclusterandcontext nodes nodestoken nodesplain nodesnone nodeshalf
     agentnovalue agentnodir agentnolayout agentempty agentuntil agentseed agentstandins agentnocrane agentfromalone
-    agentfromunknown agentfromnorun agentfromnotkept agentfromkeeps agentnokept agentkept agentparts)
+    agentfromunknown agentfromnorun agentfromnotkept agentfromkeeps agentnokept agentkept agentparts agentresume agentnoworker)
 fi
 echo "suite/onboard.sh with ${shell}: $("${shell}" --version | head -n 1)"
 for name in "${cases[@]}"; do
