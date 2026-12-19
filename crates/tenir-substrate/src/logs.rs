@@ -164,13 +164,20 @@ pub fn exit_lines(lines: &[LogLine], spec: &ExitSpec<'_>) -> Option<ExitLines> {
 /// come before the record that the command started. A line the agent prints
 /// in the runner's format, or in gVisor's, is not part of its output.
 pub fn output(lines: &[LogLine], found: &ExitLines) -> String {
-    lines[..found.ended]
-        .iter()
-        .filter(|l| !l.container.is_empty() && l.container != SANDBOX)
-        .filter(|l| !is_runner_record(&l.message) && !is_gvisor_log(&l.message))
+    output_lines(&lines[..found.ended])
         .map(|l| l.message.as_str())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The lines of the agent's output among an actor's lines, in their order:
+/// without the runner's records, gVisor's and Agent Substrate's own. The
+/// rule of [`output`], for lines that hold no exit record yet.
+pub fn output_lines(lines: &[LogLine]) -> impl Iterator<Item = &LogLine> {
+    lines
+        .iter()
+        .filter(|l| !l.container.is_empty() && l.container != SANDBOX)
+        .filter(|l| !is_runner_record(&l.message) && !is_gvisor_log(&l.message))
 }
 
 /// The container of gVisor's sandbox, beside the actor's own.
