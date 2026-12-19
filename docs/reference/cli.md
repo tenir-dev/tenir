@@ -756,7 +756,7 @@ Show the platform, or one workload's card, state, runs and decisions, through th
 tenir status [OPTIONS] [WORKLOAD]
 ```
 
-Without a workload, it shows the platform as the keeper last saw it: its last tick, each component with its version and why it is there, what the charter's pins hold back, the open decisions, Tenir's pull requests that a person closed, and every workload's state. For a closed pull request it says how to let Tenir go on: reopen it. If its branch was deleted, GitHub's "Restore branch" on the pull request comes first. If the record holds the decline, its changelog entry goes from `main` first, in a pull request. When the keeper has nothing else to do, its line says that it waits on a person, and a workload whose placement was closed names that pull request. While GitHub says that the rate limit of Tenir's app is reached, it also says until when the keeper's requests to GitHub wait: GitHub names the time, and the keeper goes on then. With a workload, it shows that workload's card, its state and why, its recent runs and its open decisions. A workload that has not run on its own yet has its latest proof named among its recent runs.
+Without a workload, it shows the platform as the keeper last saw it: its last tick, each component with its version and why it is there, what the charter's pins hold back, the open decisions, Tenir's pull requests that a person closed, and every workload's state. For a closed pull request it says how to let Tenir go on: reopen it. If its branch was deleted, GitHub's "Restore branch" on the pull request comes first. If the record holds the decline, its changelog entry goes from `main` first, in a pull request. When the keeper has nothing else to do, its line says that it waits on a person, and a workload whose placement was closed names that pull request. When the door's install waits until the keeper can read which issuer the cluster's API server names for service account tokens, its line reads `waiting on #<n>, <title>: <why>`, with the time left. The keeper waits for that read for an hour at most, and then catches the change up like any pull request the record no longer leads to. While GitHub says that the rate limit of Tenir's app is reached, it also says until when the keeper's requests to GitHub wait: GitHub names the time, and the keeper goes on then. With a workload, it shows that workload's card, its state and why, its recent runs and its open decisions. A workload that has not run on its own yet has its latest proof named among its recent runs.
 
 | Argument or flag | Meaning |
 | --- | --- |
@@ -1002,7 +1002,7 @@ tenir help install
 
 ## Commands Tenir runs itself
 
-Eight more commands are hidden from `tenir --help`. Tenir's own Jobs and pods run them; people do not.
+Ten more commands are hidden from `tenir --help`. Tenir's own Jobs and pods run them; people do not.
 
 | Command | What runs it | What it does |
 | --- | --- | --- |
@@ -1013,6 +1013,7 @@ Eight more commands are hidden from `tenir --help`. Tenir's own Jobs and pods ru
 | `tenir session-driver --team <TEAM> [OPTIONS]` | The pods of a team's session driver | Creates the templates and sessions of the team's agents in Agent Substrate, and answers the door about each request for one of them. |
 | `tenir key-relay --issuer <ISSUER> [OPTIONS]` | The door's pods, beside Envoy | Serves the API server's signing keys to the door's Envoy on the pod's loopback address, and nothing else. |
 | `tenir agent-trial --url <URL> --ready <PATH> [OPTIONS]` | A declared agent's trial Job, in the team's runs namespace | Calls the draft version's ready path once through the door's candidate route with the pod's token, again while the router says the session is still resuming or the door or the session driver answers in the agent's stead, ends the session, and prints what it saw as one line for the keeper: each answer's status, times, class and a short excerpt. |
+| `tenir agent-proof --url <URL> --plan <PLAN> [OPTIONS]` | A placed agent's proof Job, in the team's runs namespace | Proves the agent's version with its scenarios through the door's candidate route, as the team's scenario account with the pod's token, each run in a session of its own, and prints what it saw as one line for the keeper. |
 | `tenir restart-deployment --namespace <NAMESPACE> --name <NAME> --reason <REASON>` | The Job that follows a change of the credential provider's policy | Restarts a Deployment, stamping the reason on its pod template. |
 | `tenir engine-job --keeper <KEEPER> --job <JOB> --token <TOKEN> --key <KEY> --url <URL> --model <MODEL> [OPTIONS]` | A pod the keeper starts | Runs one engine job against the model, through OpenAI's API or Anthropic's, and hands its answer back to the keeper. |
 

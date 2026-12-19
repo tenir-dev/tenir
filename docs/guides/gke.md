@@ -2,7 +2,7 @@
 
 This guide takes you from a Google Cloud project to a task that Tenir keeps on Google Kubernetes Engine (GKE), and then through an upgrade. It is for ops who want to try Tenir on GKE.
 
-Everything here was tested, except where a section says it was not. Onboarding was run with the released `tenir` 0.8.2, on 2026-12-10, on a cluster of two nodes. The upgrade was run with test builds of Tenir, on 2026-12-04, on a cluster of one node. The commands and outputs are the ones from those runs, with names replaced by placeholders such as `<project>`. The agent's run was made on 2026-12-19, with a build of `main`, on a cluster of one node. What was not tested is listed at the end.
+What is here was tested, except where a section says it was not; the list at the end gathers what was not. Onboarding was run with the released `tenir` 0.8.2, on 2026-12-10, on a cluster of two nodes. The upgrade was run with test builds of Tenir, on 2026-12-04, on a cluster of one node. The commands and outputs are the ones from those runs, with names replaced by placeholders such as `<project>`. The agent's run was made on 2026-12-19, with a build of `main`, on a cluster of one node. What was not tested is listed at the end.
 
 ## What was tested
 
