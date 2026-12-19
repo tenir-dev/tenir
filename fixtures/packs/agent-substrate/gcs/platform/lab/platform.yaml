@@ -1,7 +1,7 @@
 kind: Platform
 version: v1alpha1
 cluster: lab
-release: 0.8.2
+release: 0.9.0
 components:
   - name: agent-substrate
     pack: agent-substrate

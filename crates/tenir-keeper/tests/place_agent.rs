@@ -40,7 +40,7 @@ use tenir_record::{Id, Name, Snapshot};
 
 /// The keeper's image in the fixture: the `tenir` component's, which the
 /// door's key relay and every session driver run.
-const KEEPER_IMAGE: &str = "ghcr.io/tenir-dev/tenir:0.8.2";
+const KEEPER_IMAGE: &str = "ghcr.io/tenir-dev/tenir:0.9.0";
 /// When the fixture's agent was placed.
 const PLACED_AT: &str = "2026-12-10T09:00:00Z";
 
@@ -1520,7 +1520,7 @@ async fn a_pull_secret_missing_in_a_team_s_runs_namespace_is_said_in_its_agents_
             .unwrap_or_else(|| panic!("{agent}: {said:#?}"));
         assert_eq!(
             words,
-            "its team's session driver waits until its pods can pull Tenir's image: pod session-driver-0 (session-driver) in namespace tenir-runs-growth cannot pull ghcr.io/tenir-dev/tenir:0.8.2: 401 Unauthorized. The charter's registry.pullSecret names the Secret acme-registry-pull: if it is not in namespace tenir-runs-growth, the user makes it there (Tenir writes none); the pull is retried by itself"
+            "its team's session driver waits until its pods can pull Tenir's image: pod session-driver-0 (session-driver) in namespace tenir-runs-growth cannot pull ghcr.io/tenir-dev/tenir:0.9.0: 401 Unauthorized. The charter's registry.pullSecret names the Secret acme-registry-pull: if it is not in namespace tenir-runs-growth, the user makes it there (Tenir writes none); the pull is retried by itself"
         );
     }
     assert!(!said.contains_key(&workload("claims/intake")), "{said:#?}");

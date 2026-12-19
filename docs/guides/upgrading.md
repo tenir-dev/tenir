@@ -13,11 +13,11 @@ This guide explains how Tenir moves itself, and the components it keeps, to newe
 
 ## What a release pins
 
-Each pack under `packs/` names the version it installs in `pin`. Tenir 0.8.2 pins:
+Each pack under `packs/` names the version it installs in `pin`. Tenir 0.9.0 pins:
 
 | Component | Pack | Pinned at | Needs |
 | --- | --- | --- | --- |
-| Tenir itself | `tenir` | release `v0.8.2` | |
+| Tenir itself | `tenir` | release `v0.9.0` | |
 | Argo CD, when the cluster has no GitOps engine | `argo-cd` | release `v3.6.1` | |
 | Agent Substrate | `agent-substrate` | release `v1.0.1` | |
 | The door, for agents | `door` | release `v1.0.1` | Agent Substrate `v1.0.x` |
