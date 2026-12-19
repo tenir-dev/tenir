@@ -3865,8 +3865,14 @@ fn tenir_image_held(cluster: &Cluster, trace: &Trace, named: &str, id: &str) -> 
 fn pods_naming_otherwise(cluster: &Cluster, named: &str) -> anyhow::Result<Vec<String>> {
     let built = std::env::var("TENIR_SUITE_IMAGE").context("TENIR_SUITE_IMAGE is not set")?;
     let repository = image_repository(&built);
-    let pods: Value =
-        serde_json::from_str(&cluster.kubectl(&["get", "pods", "-A", "-o", "json"])?)?;
+    let pods: Value = serde_json::from_str(&cluster.kubectl(&[
+        "--request-timeout=30s",
+        "get",
+        "pods",
+        "-A",
+        "-o",
+        "json",
+    ])?)?;
     let mut otherwise = Vec::new();
     for pod in pods["items"].as_array().into_iter().flatten() {
         let spec = &pod["spec"];
@@ -3894,17 +3900,31 @@ fn pods_naming_otherwise(cluster: &Cluster, named: &str) -> anyhow::Result<Vec<S
 /// it, so that a stray name fails the scenario at once with its pod instead
 /// of at the wait's limit.
 async fn stray_image_name(cluster: &Cluster, named: &str) -> anyhow::Error {
+    // A look that fails is said and tried again; only a run of failures ends
+    // the scenario, so that one failed `kubectl` does not.
+    const FAILURES: usize = 5;
+    let mut failed = 0;
     loop {
         tokio::time::sleep(Duration::from_secs(10)).await;
         match pods_naming_otherwise(cluster, named) {
-            Ok(otherwise) if otherwise.is_empty() => {}
+            Ok(otherwise) if otherwise.is_empty() => failed = 0,
             Ok(otherwise) => {
                 return anyhow::anyhow!(
                     "pods name this checkout's image otherwise than {named}, so their nodes' kubelets pulled it and will pull the published {named} for the next pod that names the tag: {}",
                     otherwise.join("; ")
                 );
             }
-            Err(e) => return e.context("looking for pods that name this checkout's image"),
+            Err(e) => {
+                failed += 1;
+                println!(
+                    "  looking for pods that name this checkout's image failed ({failed} in a row): {e:#}"
+                );
+                if failed >= FAILURES {
+                    return e.context(format!(
+                        "looking for pods that name this checkout's image failed {FAILURES} times in a row"
+                    ));
+                }
+            }
         }
     }
 }
