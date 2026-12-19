@@ -13,7 +13,7 @@ Everything here was tested, except where a section says it was not. Onboarding w
 | The bucket for snapshots | Onboarding: a Cloud Storage bucket, through its S3 interface, which refused Agent Substrate's uploads ([#184](https://github.com/tenir-dev/tenir/issues/184)). The upgrade: RustFS, an S3-compatible store, run in the cluster over plain HTTP |
 | Onboarding | `tenir onboard` 0.8.2, from the cluster with nothing of Tenir's on it to the sample task kept, with the registry's Secrets made with `kubectl` and the images copied with `tenir copy-images` |
 | An upgrade | Agent Substrate from v1.0.0 to v1.0.1, with Tenir moving itself first, in 40 minutes |
-| An agent | The onboarding test with its agent part, on one `e2-standard-8`-class node of 12 CPUs and 32 GB, Kubernetes 1.37.3, Artifact Registry as the registry, Agent Substrate v1.0.1, RustFS 1.0.7 in the cluster as the store, a build of `main` at `5fa04b2`: from the empty cluster to an agent kept and called, in 1 hour 17 minutes. [Agents on GKE](#agents-on-gke) says what it showed |
+| An agent | The onboarding test with its agent part, on one node of 12 CPUs and 32 GB, Kubernetes 1.37.3, Artifact Registry as the registry, Agent Substrate v1.0.1, RustFS 1.0.7 in the cluster as the store, a build of `main` at `5fa04b2`: from the empty cluster to an agent kept and called, in 1 hour 17 minutes. [Agents on GKE](#agents-on-gke) says what it showed |
 
 ## 1. Make the cluster and the registry
 
