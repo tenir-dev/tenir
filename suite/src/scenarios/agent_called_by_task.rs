@@ -62,7 +62,7 @@ use tenir_record::values::WorkloadRef;
 
 use super::{
     AGENT, CARD_WITHIN, ONE_STATUS, Placed, RUNS, TEAM, Trace, common, lab, place_again,
-    place_notes,
+    place_notes, stray_image_name,
 };
 use crate::cluster::Cluster;
 use crate::keeper::tick_once;
@@ -123,7 +123,10 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
 
     // 1. notes, placed and let in.
     let Placed {
-        mut keeper, local, ..
+        mut keeper,
+        local,
+        tenir,
+        ..
     } = place_notes(cluster, trace, Ok).await?;
     let task = WorkloadRef::parse(&format!("{TEAM}/{TASK}")).map_err(|e| anyhow::anyhow!(e))?;
 
@@ -289,7 +292,10 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
 
     // The build of AX and the task's placement; ops approve what is theirs.
     let built = Instant::now();
-    let opened = crate::keeper::drive_until(
+    // AX's pods, the wrap's Job and the run driver name the checkout's image
+    // as the release's tag it is loaded under: a pod that names it by the
+    // repository it was built into fails the scenario here, with its name.
+    let build = crate::keeper::drive_until(
         &keeper,
         cluster,
         "avery",
@@ -297,9 +303,11 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         Some(ONE_STATUS),
         &|_| false,
         true,
-    )
-    .await?
-    .0;
+    );
+    let opened = tokio::select! {
+        done = build => done?.0,
+        stray = stray_image_name(cluster, &tenir) => return Err(stray),
+    };
     for title in &opened {
         trace.say(format!("the keeper opened: {title}"));
     }

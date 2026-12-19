@@ -57,17 +57,6 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         println!("  Agent Substrate installed by hand");
     }
     let (record, inputs) = common::prepare(cluster, true)?;
-    // Nothing else that Tenir would find: the published record holds no
-    // platform, so Argo CD does not put these back.
-    cluster.kubectl(&[
-        "delete",
-        "namespace",
-        "ax-system",
-        "tenir-workers",
-        "--ignore-not-found",
-        "--timeout=10m",
-    ])?;
-    println!("  no AX and no worker pool on the cluster");
 
     let reader = cluster.keeper_reader().await?;
     let (keeper, bare, _dir) = common::keeper(cluster, &reader, record, inputs)?;
