@@ -25,7 +25,7 @@ use tenir_record::Name;
 use tenir_record::actor;
 pub use tenir_substrate::guest::Ran;
 use tenir_substrate::{
-    ActorRef, ExitLines, ExitSpec, LogLine, actor_lines, exit_lines, output, usage,
+    ActorRef, ExitLines, ExitSpec, LogLine, actor_lines, exit_lines, output, output_lines, usage,
 };
 use tokio::time::Instant;
 
@@ -541,7 +541,6 @@ async fn follow(
     let mut kept: Vec<LogLine> = Vec::new();
     let mut seen: std::collections::BTreeSet<(String, String, String)> =
         std::collections::BTreeSet::new();
-    let mut tail_start = 0;
     loop {
         if began.elapsed() >= run.deadline {
             result.outcome = Outcome::Deadline;
@@ -589,13 +588,16 @@ async fn follow(
                     if let Some(start) = start {
                         result.ready_after_seconds = since(resumed, &lines[start]);
                     }
-                    tail_start = start.unwrap_or(0);
                     if let Some((own, found)) = first_exit(lines, &spec) {
                         result.outcome = Outcome::Exited;
                         result.exit_code = Some(found.exit.code);
                         result.ready_after_seconds = since(resumed, &own[found.started]);
                         result.ran_for_seconds = between(&own[found.started], &own[found.ended]);
-                        result.log_tail = tail(&own[found.started..=found.ended]);
+                        // The agent's lines can come before the runner's
+                        // record that the command started: the tail is read
+                        // as the output is, then the exit record.
+                        result.log_tail =
+                            tail(output_lines(&own[..found.ended]).chain([&own[found.ended]]));
                         result.output = output(&own, &found);
                         return Some(actor.clone());
                     }
@@ -624,7 +626,7 @@ async fn follow(
         }
         tokio::time::sleep(run.poll).await;
     }
-    result.log_tail = tail(&kept[tail_start..]);
+    result.log_tail = tail(output_lines(&kept));
     actor
 }
 
@@ -675,9 +677,9 @@ fn since(then: jiff::Timestamp, to: &LogLine) -> Option<f64> {
 }
 
 /// The last lines of the task's log, at most [`TAIL_BYTES`].
-fn tail(lines: &[LogLine]) -> String {
+fn tail<'a>(lines: impl IntoIterator<Item = &'a LogLine>) -> String {
     let text = lines
-        .iter()
+        .into_iter()
         .map(|l| l.message.as_str())
         .collect::<Vec<_>>()
         .join("\n");
@@ -1117,6 +1119,65 @@ mod tests {
         );
         assert!(!result.usage_complete);
         assert!(result.log_tail.contains("still thinking"));
+    }
+
+    /// The worker's log as Agent Substrate wrote it on a kind cluster: the
+    /// agent printed its two lines 44 ms before the runner's record that it
+    /// started the command, since the agent's stream and the runner's are
+    /// read apart. The run's log keeps them.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_s_log_keeps_the_lines_the_agent_wrote_before_the_start_record() {
+        let log = include_str!("../../tenir-substrate/tests/fixtures/output-before-start.log")
+            .replace("cfe43292-542b-4a07-b0e0-6b536bf3fd83", UID)
+            .replace("echo-s91f434-20261123t160946-d0d8-tmpl-5b8411c2", TEMPLATE);
+        let ax = FakeAx::new(&[], vec![TaskState::Working]);
+        let logs = FakeLogs::new(vec![
+            Some(log.lines().map(str::to_owned).collect()),
+            Some(vec![usage_record("final", 0.1, 30_000_000)]),
+        ]);
+        let result = drive(&ax, &logs, &run(1800)).await;
+        assert_eq!(
+            (result.outcome, result.exit_code),
+            (Outcome::Exited, Some(0)),
+            "{result:?}"
+        );
+        assert!(
+            result
+                .log_tail
+                .starts_with("# Result\nThe goal was: Write the release notes"),
+            "{}",
+            result.log_tail
+        );
+        assert!(
+            result
+                .log_tail
+                .ends_with(r#"msg="task command completed successfully" pid=8"#),
+            "the exit record ends it: {}",
+            result.log_tail
+        );
+        assert!(
+            !result.log_tail.contains("cli.go"),
+            "gVisor's own lines are not the agent's: {}",
+            result.log_tail
+        );
+    }
+
+    /// A run that ends without an exit record keeps the agent's lines from
+    /// before the runner's start record too.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_without_an_exit_keeps_the_lines_before_the_start_record() {
+        let ax = FakeAx::new(&[], vec![TaskState::Working]);
+        let logs = FakeLogs::new(vec![Some(vec![
+            line("error: no model credential", "2026-11-20T07:00:09.990Z"),
+            started(),
+            line("still thinking", "2026-11-20T07:00:11Z"),
+        ])]);
+        let result = drive(&ax, &logs, &run(60)).await;
+        assert_eq!(result.outcome, Outcome::Deadline, "{result:?}");
+        assert_eq!(
+            result.log_tail, "error: no model credential\nstill thinking",
+            "the agent's lines, without the runner's record"
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -17,6 +17,7 @@ pub mod usage;
 pub use control::{Control, Error as ControlError};
 pub use logs::{
     ActorRef, Exit, ExitLines, ExitSpec, LogLine, actor_lines, exit_lines, exit_record, output,
+    output_lines,
 };
 pub use pools::{Pool, pools, worker_logs};
 pub use settings::{Difference, Settings};
