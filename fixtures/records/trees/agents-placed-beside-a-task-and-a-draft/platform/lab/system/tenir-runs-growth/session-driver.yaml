@@ -135,7 +135,7 @@ spec:
               fieldPath: metadata.namespace
         - name: TENIR_TEAM
           value: growth
-        image: ghcr.io/tenir-dev/tenir:0.8.2
+        image: ghcr.io/tenir-dev/tenir:0.9.0
         livenessProbe:
           failureThreshold: 3
           httpGet:
