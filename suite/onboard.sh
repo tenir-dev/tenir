@@ -959,6 +959,14 @@ take_agent() {
   for tool in crane kubectl; do
     command -v "${tool}" >/dev/null || stop "${tool} is needed with --agent, and it is not on the PATH"
   done
+  # The team the caller image calls is the run's: the seed's, or the kept
+  # run's with --agent-from.
+  local state=${seed}/onboard/${cluster}.json team
+  [[ -z ${agent_from} ]] || state=${TENIR_ONBOARD_RUN%/}/home/onboard/${cluster}.json
+  team=$(field "${state}" chosen.team)
+  if wrong=$(caller_team_wrong "${agent_dir}" "${team:-growth}"); then
+    stop "--agent ${agent_dir}: ${wrong}"
+  fi
 }
 
 # Keeps the sign-in that the run renewed, so that the next run starts from
@@ -1166,7 +1174,7 @@ fi
   echo "the fresh PATH holds, besides gh:${others:- none of docker, kind, kubectl, crane, jq, go and cargo}"
   echo "Tenir's first pull request: ${first_pr:-none}"
   echo "kept: ${kept_after:-no}"
-  [[ -z ${agent_dir} ]] || agent_summary
+  [[ -z ${agent_dir} ]] || agent_summary | log_safe
   if ((status != 0)) && [[ -n ${until} ]]; then
     echo "result: ${until} not done: ${first_failure}"
   elif [[ -n ${agent_dir} && -n ${task_kept} && -n ${agent_first_failure} ]]; then

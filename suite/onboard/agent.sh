@@ -94,6 +94,15 @@ agent_dir="" agent_from=""
 agent_result=() agent_time=() agent_note=()
 agent_first_failure="" agent_resume_line="" agent_proof_line=""
 
+# Whether the caller image of the layouts $1 calls another team's notes
+# than the team $2: prints why, and succeeds then.
+caller_team_wrong() {
+  local path
+  path=$(head -n 1 "$1/caller-1.0/CALL_PATH" 2>/dev/null)
+  [[ ${path} == "$2/notes/"* ]] && return 1
+  echo "the caller image calls ${path:-nothing}, not $2's notes: run the workflow sample-images with its input team set to $2"
+}
+
 # The step number of the step named $1, from 1, or nothing.
 agent_step_number() {
   local i
@@ -616,7 +625,6 @@ agent_init() {
   agent_issuer=$(head -n 1 "${ad}/issuer" 2>/dev/null)
   digest_caller=$(sed -n '1s/.*@//p' "${agent_dir}/caller-1.0/REFERENCE")
   notes_v1=${agent_repo}/notes:1.0 notes_v2=${agent_repo}/notes:2.0 caller_image=${agent_repo}/caller:1.0
-  call_path=$(head -n 1 "${agent_dir}/caller-1.0/CALL_PATH")
   kube=(kubectl --kubeconfig "${kubeconfig}" --context "${context}")
 }
 
@@ -631,7 +639,7 @@ shown_run() {
   printf '%s $ %s\n' "$(date -u +%H:%M:%SZ)" "${shown}" >>"${agent_log}"
   bounded "${limit}" "$@" >"${agent_out}" 2>&1 </dev/null
   code=$?
-  sed 's/^/  | /' "${agent_out}" >>"${agent_log}"
+  sed 's/^/  | /' "${agent_out}" | log_safe >>"${agent_log}"
   printf '  (ended with %s after %s)\n' "${code}" "$(took $(($(date +%s) - began)))" >>"${agent_log}"
   ((code != 124)) || echo "  (stopped after ${limit}s)" >>"${agent_log}"
   return "${code}"
@@ -660,12 +668,19 @@ t_run() {
   printf '%s (the test) $ %s\n' "$(date -u +%H:%M:%SZ)" "${shown}" >>"${agent_log}"
   bounded "${limit}" "$@" >"${agent_out}" 2>&1 </dev/null
   code=$?
-  sed 's/^/  | /' "${agent_out}" >>"${agent_log}"
+  sed 's/^/  | /' "${agent_out}" | log_safe >>"${agent_log}"
   printf '  (ended with %s after %s)\n' "${code}" "$(took $(($(date +%s) - began)))" >>"${agent_log}"
   return "${code}"
 }
+# What goes into a log, with an image named by its digest kept apart from a
+# URL before it on the same line: the secret filter's rule for a password in
+# a URL (crates/tenir-secrets/src/additional_rules.toml,
+# url-embedded-passwords) reads "https://<host>/<path>:<tag>@sha256:…" with
+# no space between as one. A space before the digest's @ breaks that, and
+# changes nothing a person reads.
+log_safe() { sed '/:\/\//s/@sha256:/ @sha256:/g'; }
 # A note in the step's log.
-note_log() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*" >>"${agent_log}"; }
+note_log() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*" | log_safe >>"${agent_log}"; }
 # GitHub's answer to the path $1, read by the test into $2.
 gh_read() { bounded 60 gh api "$1" >"$2" 2>"${ad}/gh.err"; }
 # Why the step fails, said once.
@@ -713,16 +728,20 @@ person_change() {
         continue
       fi
       note_log "the person's ${path}, as it goes in:"
-      sed 's/^/  > /' "${file}" >>"${agent_log}"
+      sed 's/^/  > /' "${file}" | log_safe >>"${agent_log}"
       shown_run 60 "gh api -X PUT repos/${record}/contents/${path} (the file above, on ${head})" \
         gh api -X PUT "repos/${record}/contents/${path}" -f "message=${title}" -f "branch=${head}" \
         -f "content=$(base64 <"${file}" | tr -d '\n')" ${blob:+-f "sha=${blob}"} --silent ||
         { no "writing ${path} on ${head}: $(tail -n 1 "${agent_out}")"; return; }
     done
-    p_gh 60 api -X POST "repos/${record}/pulls" -f "title=${title}" -f "head=${head}" -f base=main -f "body=${body}" ||
+    # Of GitHub's answer, only what the test reads: no whole API answer goes
+    # into a log.
+    p_gh 60 api -X POST "repos/${record}/pulls" -f "title=${title}" -f "head=${head}" -f base=main -f "body=${body}" \
+      --jq '"\(.number) \(.head.sha)"' ||
       { no "opening the pull request \"${title}\": $(tail -n 1 "${agent_out}")"; return; }
-    number=$(field "${agent_out}" number)
-    sha=$(field "${agent_out}" head.sha)
+    read -r number sha <"${agent_out}"
+    [[ ${number} =~ ^[0-9]+$ && ${sha} =~ ^[0-9a-f]{40}$ ]] ||
+      { no "GitHub's answer to the pull request \"${title}\" names no number and head: $(head -c 200 "${agent_out}")"; return; }
   fi
   agent_pr=${number}
   # The gate judges it; the person is in ops and in the team, so it needs
@@ -843,9 +862,9 @@ status_of() {
   first=$(head -n 1 "${file}.new")
   if [[ ${first} != "$(head -n 1 "${file}" 2>/dev/null)" ]]; then
     say "the person types: tenir status ${w}"
-    say "  | ${first}"
+    say "  | $(log_safe <<<"${first}")"
     printf '%s $ tenir status %s\n' "$(date -u +%H:%M:%SZ)" "${w}" >>"${agent_log}"
-    sed 's/^/  | /' "${file}.new" >>"${agent_log}"
+    sed 's/^/  | /' "${file}.new" | log_safe >>"${agent_log}"
   fi
   mv -f "${file}.new" "${file}"
   status_split "${w}" "${file}"
@@ -1054,9 +1073,14 @@ wait_card() {
   card_pull=$1 card_since=$2 card_name=$3
   wait_until 1200 "Tenir posts its card on #${card_pull}" card_check || return 1
   note_log "Tenir's card on #${card_pull}:"
-  sed 's/^/  > /' "${ad}/card-${card_name}.md" >>"${agent_log}"
-  cp "${ad}/card-${card_name}.md" "${agent_logs}/card-${card_name}.md"
+  keep_card "${card_name}"
   say "the card is on #${card_pull}: ${agent_logs}/card-${card_name}.md"
+}
+
+# Tenir's card ${ad}/card-$1.md, kept in the step's log and beside it.
+keep_card() {
+  sed 's/^/  > /' "${ad}/card-$1.md" | log_safe >>"${agent_log}"
+  log_safe <"${ad}/card-$1.md" >"${agent_logs}/card-$1.md"
 }
 
 # The open declaration of the workload $1 (declare/<team>/<name>): its
@@ -1216,7 +1240,7 @@ EOF
     done
   } >"${ad}/callers.yaml"
   note_log "the callers' pods, as the person writes them:"
-  sed 's/^/  > /' "${ad}/callers.yaml" >>"${agent_log}"
+  sed 's/^/  > /' "${ad}/callers.yaml" | log_safe >>"${agent_log}"
   p_kubectl 120 apply -f "${ad}/callers.yaml" || { no "applying the callers' pods: $(tail -n 1 "${agent_out}")"; return; }
   p_kubectl 330 -n "${agent_callers}" wait --for=condition=Ready pod/caller-a pod/stranger --timeout=300s ||
     { no "the callers' pods are not ready within 5m: $(tail -n 1 "${agent_out}")"; return; }
@@ -1375,8 +1399,7 @@ task_placed_check() {
 }
 agent_task() {
   local caller=${team}/caller number declared job end run_state code lines
-  [[ ${call_path} == "${team}/notes/"* ]] ||
-    { no "the caller image calls ${call_path}, not ${team}'s notes: run the workflow sample-images with team ${team}"; return; }
+  agent_why=$(caller_team_wrong "${agent_dir}" "${team}") && { no "${agent_why}"; return; }
   main_file "workloads/${team}/notes/workload.yaml" "${ad}/notes.yaml" >/dev/null || { no "reading notes' file on main"; return; }
   agent_py callers "${ad}/notes.yaml" "${ad}/notes.new" "${caller}" >"${agent_out}" || { no "notes' file: $(cat "${agent_out}")"; return; }
   if ! cmp -s "${ad}/notes.yaml" "${ad}/notes.new"; then
@@ -1414,7 +1437,7 @@ agent_task() {
       note_log "the declaration holds the drafted file with ${team}/notes in its reach already"
     else
       note_log "the person copies the drafted file from the card, names ${team}/notes in its reach.agents, and pushes it:"
-      sed 's/^/  > /' "${ad}/caller-declared.new" >>"${agent_log}"
+      sed 's/^/  > /' "${ad}/caller-declared.new" | log_safe >>"${agent_log}"
       shown_run 60 "gh api -X PUT repos/${record}/contents/${path} (the file above, on declare/${team}/caller)" \
         gh api -X PUT "repos/${record}/contents/${path}" -f "message=${caller} reaches ${team}/notes" \
         -f "branch=declare/${team}/caller" -f "content=$(base64 <"${ad}/caller-declared.new" | tr -d '\n')" -f "sha=${blob}" --silent ||
@@ -1590,11 +1613,21 @@ ready_workers() {
 
 # 12. The agent and the task, as tenir status says them.
 agent_end() {
-  local w bad=""
-  for w in "${team}/notes" "${team}/caller"; do
-    p_tenir 120 status "${w}" || true
-    head -n 1 "${agent_out}" | grep -q "^${w} is kept: " || bad="${bad} $(head -n 1 "${agent_out}");"
-  done
+  local bad="" task_ran=yes
+  p_tenir 120 status "${team}/notes" || true
+  head -n 1 "${agent_out}" | grep -q "^${team}/notes is kept: " || bad="${bad} $(head -n 1 "${agent_out}");"
+  # The task is asked of only once its step passed: without it, the keeper
+  # knows no such workload, and its refusal tells nothing.
+  case "${agent_result[8]:-}" in
+  PASS | EARLIER)
+    p_tenir 120 status "${team}/caller" || true
+    head -n 1 "${agent_out}" | grep -q "^${team}/caller is kept: " || bad="${bad} $(head -n 1 "${agent_out}");"
+    ;;
+  *) task_ran="" ;;
+  esac
+  if [[ -z ${task_ran} ]]; then
+    { no "${bad:+not kept:${bad%;}; }the task's step, task, did not pass, so ${team}/caller is not there to be kept"; return; }
+  fi
   [[ -z ${bad} ]] || { no "not kept:${bad%;}"; return; }
   agent_note[11]="${team}/notes and ${team}/caller are kept"
 }
@@ -1620,14 +1653,15 @@ for p in json.load(open(sys.argv[1])):
     fi
     if [[ -n ${agent_pr:-} ]]; then
       echo "== #${agent_pr}"
-      bounded 60 gh pr view "${agent_pr}" --repo "${record}" --json state,title,mergedAt,headRefOid,statusCheckRollup 2>&1
+      bounded 60 gh pr view "${agent_pr}" --repo "${record}" --json state,title,mergedAt,headRefOid,statusCheckRollup \
+        --jq '"state: \(.state)", "title: \(.title)", "merged at: \(.mergedAt)", "head: \(.headRefOid)", (.statusCheckRollup[] | "check: \(.name // .context) \(.conclusion // .state)")' 2>&1
     fi
     echo "== the worker pool's pods that wait, and the nodes' room"
     bounded 60 "${kube[@]}" -n tenir-workers get pods --field-selector=status.phase=Pending -o wide 2>&1
     bounded 60 "${kube[@]}" describe nodes 2>&1 | sed -n '/^Name:/p;/^Allocatable:/,/^System Info:/p;/^Allocated resources:/,/^Events:/p'
     echo "== the keeper's last lines"
     bounded 60 "${kube[@]}" -n tenir-system logs deploy/tenir-keeper --tail=150 2>&1
-  } >"${file}" </dev/null
+  } </dev/null | log_safe >"${file}"
   say "  what a person would look at: ${file}"
 }
 

@@ -1426,6 +1426,132 @@ case_agentnoworker() {
   check "and the run goes on" says_line "${c}/out" "the run goes on"
 }
 
+# A pull request in the person's name, made against a stand-in of GitHub that
+# answers its creation as GitHub does, in one line whose body names an image
+# by its digest, then a note and a card of the same shape: no line of the
+# step's logs is read by the secret filter's rule for a password in a URL,
+# taken from the filter's own rules.
+case_agentlogs() {
+  c=${work}/agentlogs
+  mkdir -p "${c}/bin" "${c}/logs"
+  cat >"${c}/bin/gh" <<'EOF'
+#!/bin/sh
+image="registry.test/team-growth/notes:2.0@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+sha=3333333333333333333333333333333333333333
+case "$*" in
+"api repos/alice/record/pulls?state=all&head=alice:"*) echo '[]' ;;
+"api repos/alice/record/git/ref/heads/main") echo '{"object": {"sha": "1111111111111111111111111111111111111111"}}' ;;
+"api -X POST repos/alice/record/git/refs "*) ;;
+"api repos/alice/record/contents/"*)
+  echo '{"message": "Not Found"}'
+  exit 1
+  ;;
+"api -X PUT repos/alice/record/contents/"*) ;;
+"api -X POST repos/alice/record/pulls "*)
+  case "$*" in
+  *"--jq "*) echo "7 ${sha}" ;;
+  *) echo "{\"url\":\"https://api.github.com/repos/alice/record/pulls/7\",\"html_url\":\"https://github.com/alice/record/pull/7\",\"number\":7,\"title\":\"growth/notes: its version 2.0\",\"body\":\"${image}\",\"head\":{\"ref\":\"b\",\"sha\":\"${sha}\"}}" ;;
+  esac
+  ;;
+"api repos/alice/record/pulls/7") echo "{\"head\": {\"sha\": \"${sha}\"}}" ;;
+"api repos/alice/record/commits/${sha}/check-runs?"*)
+  echo '{"check_runs": [{"name": "tenir/verify", "app": {"id": 1}, "status": "completed", "conclusion": "success"}]}'
+  ;;
+"pr merge 7 --repo alice/record --merge --match-head-commit ${sha}") echo "Merged pull request #7" ;;
+*)
+  echo "stand-in gh: no $*" >&2
+  exit 1
+  ;;
+esac
+EOF
+  chmod +x "${c}/bin/gh"
+  printf 'image: registry.test/agents/team-growth/notes@sha256:2222\n' >"${c}/notes.new"
+  printf 'notes · proposed\nServes: https://registry.test/agents/tenir/notes:stage-2222@sha256:2222222222222222222222222222222222222222222222222222222222222222\n' >"${c}/card-notes.md"
+  # shellcheck disable=SC2016,SC2031 # the script is run by the shell under test, with the stand-in gh first
+  env PATH="${c}/bin:${system}:$(dirname "$(command -v python3)")" "${shell}" -c '
+    set -u
+    source "$1/suite/onboard/agent.sh"
+    say() { :; }
+    took() { echo "$1s"; }
+    field() { python3 -I -c "import json, sys
+v = json.load(open(sys.argv[1]))
+for k in sys.argv[2].split(\".\"):
+    v = v[k]
+print(v)" "$1" "$2" 2>/dev/null; }
+    ad=$2 agent_logs=$2/logs agent_log=$2/logs/10-version.log agent_out=$2/out
+    record=alice/record owner=alice branch=main verify_app=1 agent_every=1
+    person_change onboard-test/x/notes-2.0 "growth/notes: its version 2.0" "growth gives notes a new image" \
+      workloads/growth/notes/workload.yaml "$2/notes.new"
+    echo "person_change ended with $? as #${agent_pr:-none}"
+    note_log "pushed to https://registry.test/v2/agents/notes:stage-2222@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    keep_card notes
+  ' agentlogs "${root}" "${c}" >"${c}/out" 2>&1
+  # The rule, as the filter holds it.
+  python3 -I - "${root}/crates/tenir-secrets/src/additional_rules.toml" "${c}/logs" >"${c}/found" <<'EOF'
+import os, re, sys
+rules = open(sys.argv[1]).read()
+block = rules[rules.index('id = "url-embedded-passwords"'):]
+quote = "'" * 3
+start = block.index("regex = " + quote) + len("regex = " + quote)
+rule = re.compile(block[start:block.index(quote, start)])
+for name in sorted(os.listdir(sys.argv[2])):
+    for n, line in enumerate(open(os.path.join(sys.argv[2], name)), 1):
+        if rule.search(line):
+            print("%s:%d" % (name, n))
+EOF
+  name=agentlogs
+  check "the pull request is made and merged against the stand-in" says_line "${c}/out" "person_change ended with 0 as #7"
+  check "the step's log keeps what the test reads of GitHub's answer" says "${c}/logs/10-version.log" "  | 7 3333333333333333333333333333333333333333"
+  check "and not GitHub's whole answer" silent "${c}/logs/10-version.log" '"html_url"'
+  check "a note naming an image by its digest after a URL is kept" says "${c}/logs/10-version.log" "pushed to https://registry.test/v2/agents/notes:stage-2222 @sha256:2222"
+  check "and the card" says "${c}/logs/card-notes.md" "Serves: https://registry.test/agents/tenir/notes:stage-2222 @sha256:2222"
+  check "the filter's rule for a password in a URL reads no line of the logs" [ ! -s "${c}/found" ]
+}
+
+# Step 12 after the task's step did not pass: it says the agent's state, and
+# of the task only that its step did not pass.
+case_agentendtask() {
+  c=${work}/agentendtask
+  mkdir -p "${c}"
+  # shellcheck disable=SC2016 # the script is run by the shell under test
+  "${shell}" -c '
+    set -u
+    source "$1/suite/onboard/agent.sh"
+    say() { :; }
+    ad=$2 agent_log=$2/log agent_out=$2/tenir.out team=growth
+    p_tenir() {
+      shift
+      echo "tenir $*" >>"${ad}/asked"
+      case "$*" in
+      *caller*) echo "growth/caller is kept: its scenarios passed" ;;
+      *) echo "growth/notes is kept: accepted; placed on lab" ;;
+      esac >"${agent_out}"
+    }
+    agent_result[8]=FAIL
+    agent_end
+    echo "failed: $? ${agent_why}"
+    agent_result[8]=PASS
+    agent_end
+    echo "passed: $? ${agent_note[11]}"
+  ' agentendtask "${root}" "${c}" >"${c}/out" 2>&1
+  name=agentendtask
+  check "with the task's step failed, it fails for that alone, in plain words" says_line "${c}/out" "failed: 1 the task's step, task, did not pass, so growth/caller is not there to be kept"
+  check "and asks after the task only once its step passed" [ "$(grep -c caller "${c}/asked")" = 1 ]
+  check "with the task's step passed, both are kept" says_line "${c}/out" "passed: 0 growth/notes and growth/caller are kept"
+}
+
+# The caller image built for another team than the run's: the run does not
+# start.
+case_agentteam() {
+  setup agentteam kept
+  layouts "${c}/samples"
+  echo other/notes/whoami >"${c}/samples/caller-1.0/CALL_PATH"
+  bake "${here}/standins/crane.sh" "${c}/bin/crane"
+  ARGS="${record_reset} --agent ${c}/samples"
+  said="NOT STARTED: --agent ${c}/samples: the caller image calls other/notes/whoami, not growth's notes: run the workflow sample-images with its input team set to growth"
+  refused_agent
+}
+
 # The agent part's own pieces, run alone: the edits of the record's files
 # in the forms Tenir writes them, and its readings of GitHub's and the
 # cluster's answers.
@@ -1723,7 +1849,7 @@ if ((${#cases[@]} == 0)); then
     standinskept standinsfail standinsandwhere nowhere noregistry halfbucket nobucket nosecret provider halfprovider readauth nokubeconfig credstore
     incluster inclusterread inclusterandcontext nodes nodestoken nodesplain nodesnone nodeshalf
     agentnovalue agentnodir agentnolayout agentempty agentuntil agentseed agentstandins agentnocrane agentfromalone
-    agentfromunknown agentfromnorun agentfromnotkept agentfromkeeps agentnokept agentkept agentparts agentresume agentnoworker)
+    agentfromunknown agentfromnorun agentfromnotkept agentfromkeeps agentnokept agentkept agentparts agentresume agentnoworker agentlogs agentendtask agentteam)
 fi
 echo "suite/onboard.sh with ${shell}: $("${shell}" --version | head -n 1)"
 for name in "${cases[@]}"; do
