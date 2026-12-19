@@ -1105,13 +1105,751 @@ case_credstore() {
   check "tenir onboard never runs" never_onboarded
 }
 
+# Three sample layouts in the folder $1, as the workflow sample-images keeps
+# them, with the caller's CALL_PATH; with $2, one of them, notes-2.0, is not
+# a layout.
+layouts() {
+  local name digest
+  for name in notes-1.0 notes-2.0 caller-1.0; do
+    mkdir -p "$1/${name}/blobs/sha256"
+    [[ ${2:-} == "${name}" ]] && continue
+    digest=$(printf '%s' "${name}" | sums | cut -c1-64)
+    echo '{"imageLayoutVersion": "1.0.0"}' >"$1/${name}/oci-layout"
+    echo "{\"schemaVersion\": 2, \"manifests\": [{\"digest\": \"sha256:${digest}\"}]}" >"$1/${name}/index.json"
+    echo "tenir-samples/${name%-*}:${name##*-}@sha256:${digest}" >"$1/${name}/REFERENCE"
+  done
+  echo growth/notes/whoami >"$1/caller-1.0/CALL_PATH"
+}
+
+# An --agent that is refused before anything changes: it ends with 2, says
+# $1, writes nothing on the record and never onboards.
+refused_agent() {
+  run "$@"
+  check "it ends with 2" status_is 2
+  check "it says why" says "${c}/out" "${said}"
+  check "it changes nothing on the record" no_writes
+  check "tenir onboard never runs" never_onboarded
+}
+
+case_agentnovalue() {
+  setup agentnovalue kept
+  WHERE="${WHERE} --agent"
+  said="--agent takes a value"
+  refused_agent
+}
+
+case_agentnodir() {
+  setup agentnodir kept
+  ARGS="${record_reset} --agent ${c}/nowhere"
+  said="NOT STARTED: --agent ${c}/nowhere: there is no folder there"
+  refused_agent
+}
+
+case_agentnolayout() {
+  setup agentnolayout kept
+  layouts "${c}/samples" notes-2.0
+  ARGS="${record_reset} --agent ${c}/samples"
+  said="NOT STARTED: --agent ${c}/samples: notes-2.0 is not an OCI layout there: the workflow sample-images keeps the three"
+  refused_agent
+}
+
+case_agentempty() {
+  setup agentempty kept
+  mkdir -p "${c}/samples"
+  ARGS="${record_reset} --agent ${c}/samples"
+  said="notes-1.0 is not an OCI layout there; notes-2.0 is not an OCI layout there; caller-1.0 is not an OCI layout there; caller-1.0 has no CALL_PATH"
+  refused_agent
+}
+
+case_agentuntil() {
+  setup agentuntil kept
+  layouts "${c}/samples"
+  ARGS="${record_reset} --agent ${c}/samples --until context"
+  said="--agent goes on once the task is kept, and --until stops before: name one of them"
+  refused_agent
+}
+
+case_agentseed() {
+  setup agentseed kept
+  layouts "${c}/samples"
+  ARGS="seed --agent ${c}/samples"
+  said="--agent is for a run"
+  refused_agent TENIR_ONBOARD_RECORD=alice/onboard-test
+}
+
+case_agentstandins() {
+  setup agentstandins kept
+  layouts "${c}/samples"
+  WHERE="--stand-ins"
+  ARGS="${record_reset} --agent ${c}/samples"
+  said="--agent needs a registry that the cluster pulls from by its own name: not with --stand-ins"
+  refused_agent
+}
+
+case_agentnocrane() {
+  setup agentnocrane kept
+  layouts "${c}/samples"
+  ARGS="${record_reset} --agent ${c}/samples"
+  said="NOT STARTED: crane is needed with --agent, and it is not on the PATH"
+  refused_agent
+}
+
+case_agentfromalone() {
+  setup agentfromalone kept
+  ARGS="${record_reset} --agent-from charter"
+  said="--agent-from goes with --agent <dir>"
+  refused_agent
+}
+
+case_agentfromunknown() {
+  setup agentfromunknown kept
+  layouts "${c}/samples"
+  ARGS="${record_reset} --agent ${c}/samples --agent-from nowhere"
+  said="--agent-from names a step of the agent part, one of: images charter declare approve served proven call resume task version worker end"
+  refused_agent
+}
+
+case_agentfromnorun() {
+  setup agentfromnorun kept
+  layouts "${c}/samples"
+  ARGS="${record_reset} --agent ${c}/samples --agent-from charter"
+  said="NOT STARTED: --agent-from goes on in the folder of a kept run, which TENIR_ONBOARD_RUN names"
+  refused_agent
+}
+
+case_agentfromnotkept() {
+  setup agentfromnotkept kept
+  layouts "${c}/samples"
+  bake "${here}/standins/crane.sh" "${c}/bin/crane"
+  mkdir -p "${c}/kept-run/bin"
+  ARGS="${record_reset} --agent ${c}/samples --agent-from charter"
+  said="NOT STARTED: TENIR_ONBOARD_RUN ${c}/kept-run: no run that kept the task on onboard-test is there"
+  refused_agent TENIR_ONBOARD_RUN="${c}/kept-run"
+  check "it makes no Tenir folder in it" [ ! -e "${c}/kept-run/home" ]
+}
+
+# With --agent, a run whose task is not kept runs no step of the agent part.
+case_agentnokept() {
+  setup agentnokept nokept
+  layouts "${c}/samples"
+  bake "${here}/standins/crane.sh" "${c}/bin/crane"
+  ARGS="${record_reset} --agent ${c}/samples"
+  run
+  check "it ends with 1" status_is 1
+  check "tenir onboard is typed as without --agent" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement $(as_typed "${WHERE}")"
+  check "no image is pushed" [ ! -e "${c}/crane.log" ]
+  check "the summary lists the agent part, not run" summary_says "the agent part: the sample images in none"
+  check "its steps did not run" summary_says_match "^ +1 images +NOT RUN "
+  check "the result is the task's" summary_says "result: not kept: tenir onboard ended with 0, without the step kept done"
+  check "it takes Tenir off the cluster" down_ran
+}
+
+kept_for_a_person() { compgen -G "${c}/work/*/logs/agent/01-images.failed.txt" >/dev/null; }
+
+# With --agent and the task kept, the agent part runs before Tenir is taken
+# off: here crane has no registry to push to, so its first step fails, the
+# chain stops, and the last step still says what tenir status says.
+case_agentkept() {
+  setup agentkept kept
+  layouts "${c}/samples"
+  bake "${here}/standins/crane.sh" "${c}/bin/crane"
+  ARGS="${record_reset} --agent ${c}/samples"
+  run
+  local run_dir="${c}/work/[0-9TZ]*"
+  check "it ends with 1" status_is 1
+  check "tenir onboard is typed as without --agent" says_line "${c}/tenir.log" "argv: onboard --yes --approve build,placement $(as_typed "${WHERE}")"
+  check "it says the agent part starts, as gh's account in ops and in growth" says "${c}/out" "the agent part, from step 1: team growth, the sample images in registry.test/agents/team-growth, as alice in ops and in growth"
+  check "the test pushes the first layout to the team's path with crane" says_match "${c}/crane.log" "^argv: push ${c}/samples/notes-1.0 registry.test/agents/team-growth/notes:1.0\$"
+  check "crane runs with a Docker configuration of the run's own" says_match "${c}/crane.log" "^DOCKER_CONFIG=${run_dir}/agent/crane-docker\$"
+  check "which has auths" says_line "${c}/crane.log" "config: auths"
+  check "and names no credential store" says_line "${c}/crane.log" "config: no credential store"
+  check "crane's PATH holds no credential helper" says_line "${c}/crane.log" "helpers: none"
+  check "crane's PATH is a folder that holds crane alone" says_match "${c}/crane.log" "^PATH=${run_dir}/agent/crane-bin\$"
+  check "the step fails, and says why" says "${c}/out" "FAIL agent step 1, images,"
+  check "what a person would look at is kept" kept_for_a_person
+  check "the chain stops" summary_says_match "^ +2 charter +NOT RUN .*steps 1 to 6 are a chain, and it stopped at images"
+  check "a step that needs one that did not pass does not run" summary_says_match "^ +7 call +NOT RUN .*it needs served"
+  check "the last step runs, and says the agent is not kept" summary_says_match "^ +12 end +FAIL "
+  check "the result says the task was kept, and where the agent part failed" summary_says "result: kept, and the agent part failed at step 1, images: crane did not push notes-1.0 to registry.test/agents/team-growth/notes:1.0"
+  check "the step's log keeps the command and its time" says_match "$(echo "${c}"/work/*/logs/agent/01-images.log)" "^  \\(ended with 1 after [0-9]+s\\)\$"
+  check "the logs, the agent part's among them, pass the secret filter" says_match "${c}/checker.log" "^argv: --check-logs ${run_dir}/logs\$"
+  check "then Tenir is taken off the cluster" down_ran
+  check "the copy of the push credentials is gone" [ -z "$(find "${c}/work" -path '*/agent/crane-docker*' -print)" ]
+}
+
+# --agent-from goes on in a kept run's folder, and keeps the platform and
+# the run's Tenir folder at its end without TENIR_ONBOARD_KEEP=1.
+case_agentfromkeeps() {
+  setup agentfromkeeps kept
+  layouts "${c}/samples"
+  bake "${here}/standins/crane.sh" "${c}/bin/crane"
+  ARGS="${record_reset} --agent ${c}/samples"
+  run TENIR_ONBOARD_KEEP=1
+  local kept_run
+  kept_run=$(echo "${c}"/work/[0-9]*)
+  check "the first run keeps its Tenir folder" [ -d "${kept_run}/home" ]
+  : >"${c}/gh/calls.log"
+  : >"${c}/tenir.log"
+  ARGS="--agent ${c}/samples --agent-from end"
+  run TENIR_ONBOARD_RUN="${kept_run}"
+  check "it ends with 1, its last step failing on the stand-ins" status_is 1
+  check "it says it goes on from the step, on the platform kept" says "${c}/out" "then the agent part again from the step end, on the platform kept, in ${kept_run}"
+  check "it resets nothing" no_writes
+  check "it installs and onboards nothing" never_onboarded
+  check "it runs the step asked alone" says_match "$(echo "${kept_run}"/logs-again-*/summary.txt)" "^ +11 worker +EARLIER "
+  check "it takes nothing down" not_down
+  check "it says the platform stays, and why" says "${c}/out" "what onboarding installed stays, as --agent-from keeps the platform it goes on on. To take it off:"
+  check "and how to take it down" says "${c}/out" "onboard down --yes --kubeconfig ${c}/where/kubeconfig --context lab"
+  check "the run's Tenir folder stays" [ -d "${kept_run}/home" ]
+  check "its logs go to a folder of their own" [ -f "$(echo "${kept_run}"/logs-again-*/agent/12-end.log)" ]
+}
+
+# The resume's GET, timed in the pod, run as kubectl exec runs it: the
+# script the part writes goes to sh with a stand-in curl, which answers
+# from a list and moves a stand-in clock on, for each kind of answer Tenir's
+# own resume check tells apart, in Agent Substrate's own words
+# (crates/tenir-keeper/src/agent_trial/table.rs).
+case_agentresume() {
+  c=${work}/agentresume
+  mkdir -p "${c}/bin"
+  local resuming no_room
+  resuming=$(sed -n 's/^ *const RESUMING: &str = "\(.*\)";$/\1/p' "${root}/crates/tenir-keeper/src/agent_trial/table.rs")
+  no_room=$(sed -n 's/^ *const NO_ROOM: &str = "\(.*\)";$/\1/p' "${root}/crates/tenir-keeper/src/agent_trial/table.rs")
+  # kubectl exec: the sh -c text, run here, with the pod's token at a file
+  # of the case's.
+  cat >"${c}/bin/kubectl" <<'EOF'
+#!/bin/sh
+while [ $# -gt 0 ] && [ "$1" != -c ] || [ "$2" = caller ]; do shift; done
+shift
+echo "a stand-in token" >"${CASE}/token"
+script=$(printf '%s' "$1" | sed "s#/run/door/token#${CASE}/token#g")
+PATH="${CASE}/curl:/usr/bin:/bin" exec sh -c "${script}"
+EOF
+  mkdir -p "${c}/curl"
+  # curl: the next answer of the list, each line "status|seconds|retry-after|body|exit|error".
+  cat >"${c}/curl/curl" <<'EOF'
+#!/bin/sh
+n=$(($(cat "${CASE}/count" 2>/dev/null || echo 0) + 1))
+echo "${n}" >"${CASE}/count"
+while [ $# -gt 0 ]; do
+  case "$1" in -o) body=$2; shift ;; -D) head=$2; shift ;; esac
+  shift
+done
+IFS='|' read -r status seconds after said rc error <<LINE
+$(sed -n "${n}p" "${CASE}/answers")
+LINE
+awk -v s="${seconds:-0}" '{ printf "%.2f 0\n", $1 + s }' "${CASE}/uptime" >"${CASE}/uptime.new" && mv "${CASE}/uptime.new" "${CASE}/uptime"
+if [ "${rc:-0}" != 0 ]; then
+  echo "${error}" >&2
+  printf 000
+  exit "${rc}"
+fi
+{ printf 'HTTP/1.1 %s\r\n' "${status}"; [ -z "${after}" ] || printf 'Retry-After: %s\r\n' "${after}"; printf '\r\n'; } >"${head}"
+printf '%s\n' "${said}" >"${body}"
+printf '%s' "${status}"
+EOF
+  chmod +x "${c}/bin/kubectl" "${c}/curl/curl"
+  # One run of door_resume for the answers $1..., its readings into the file
+  # named by the last word's case.
+  resume_case() {
+    local name=$1
+    shift
+    printf '%s\n' "$@" >"${c}/answers"
+    rm -f "${c}/count"
+    echo "100.00 5" >"${c}/uptime"
+    # shellcheck disable=SC2016 # the script is run by the shell under test
+    CASE=${c} "${shell}" -c '
+      set -u
+      source "$1/suite/onboard/agent.sh"
+      say() { :; }; took() { echo "$1s"; }
+      c=$2 ad=$2 agent_log=$2/log agent_out=$2/out agent_callers=agent-callers agent_clock=$2/uptime
+      kube=("$2/bin/kubectl")
+      door_resume r-x /growth/notes/notes || echo "failed: ${agent_why}"
+      echo "rc ${resume_rc}"; echo "status ${resume_status}"; echo "tries ${resume_tries}"
+      echo "seconds ${resume_seconds}"; echo "before ${resume_before# }"; echo "error ${resume_error}"
+      echo "body ${resume_body}"
+      echo "measured $(resume_measured "${resume_rc}" "${resume_status}" "${resume_before}")"
+    ' resume "${root}" "${c}" >"${c}/${name}" 2>&1
+  }
+  resume_case resuming "503|9||${resuming}|0|" '200|2.25||["kept across a suspend"]|0|'
+  resume_case retry '503|0|1|growth'"'"'s session driver has not read this agent'"'"'s file: try again later|0|' '200|1||["kept"]|0|'
+  resume_case noroom "503|5||${no_room}|0|" '200|1||["kept"]|0|'
+  resume_case error '000|3|||7|curl: (7) Failed to connect to agents.tenir-door.svc port 443'
+  local -a ten=()
+  for _ in 1 2 3 4 5 6 7 8 9 10; do ten+=('503|1||upstream connect error|0|'); done
+  resume_case ten "${ten[@]}"
+  name=agentresume
+  check "the product's words are found" [ -n "${resuming}" ] && [ -n "${no_room}" ]
+  check "still resuming, then the agent: two requests" says_line "${c}/resuming" "tries 2"
+  check "timed from the first request sent to the answer" says_line "${c}/resuming" "seconds 11.25"
+  check "with what came before" says_line "${c}/resuming" "before still-resuming"
+  check "and the agent's answer" says_line "${c}/resuming" 'body ["kept across a suspend"]'
+  check "which is measured" says_line "${c}/resuming" "measured yes"
+  check "a Retry-After is waited for, and said" says_line "${c}/retry" "before retry-after:1"
+  check "and makes the time not measured" says_line "${c}/retry" "measured no"
+  check "the router's no room is sent again at once, and said" says_line "${c}/noroom" "before no-room"
+  check "and not measured" says_line "${c}/noroom" "measured no"
+  check "a curl error is kept, in curl's words" says_line "${c}/error" "error curl: (7) Failed to connect to agents.tenir-door.svc port 443 "
+  check "with its exit" says_line "${c}/error" "rc 7"
+  check "and is not measured" says_line "${c}/error" "measured no"
+  check "ten 503s end it, the last one the answer" says_line "${c}/ten" "tries 10"
+  check "its status 503" says_line "${c}/ten" "status 503"
+  check "nine said before it" says_line "${c}/ten" "before other-503 other-503 other-503 other-503 other-503 other-503 other-503 other-503 other-503"
+  check "not measured" says_line "${c}/ten" "measured no"
+}
+
+# With no ready worker in the pool, step 11 fails and says so, and the run
+# goes on: under the system's bash, whose 3.2 on macOS takes an empty
+# array for an unset one.
+case_agentnoworker() {
+  c=${work}/agentnoworker
+  mkdir -p "${c}"
+  printf '#!/bin/sh\necho "worker-a 2026-12-18T10:00:00Z True"\necho "worker-b  False"\n' >"${c}/kubectl"
+  chmod +x "${c}/kubectl"
+  # shellcheck disable=SC2016 # the script is run by the shell under test
+  /bin/bash -c '
+    set -uo pipefail
+    source "$1/suite/onboard/agent.sh"
+    say() { :; }
+    c=$2 ad=$2 agent_log=$2/log agent_out=$2/out rid=x team=growth
+    kube=("$2/kubectl")
+    door_call_patiently() { call_status=201 call_body=""; call_tries=1; }
+    starts_of() { agent_starts=1 agent_host=x; }
+    agent_worker
+    echo "ended with $?"
+    echo "why: ${agent_why}"
+    echo "the run goes on"
+  ' noworker "${root}" "${c}" >"${c}/out" 2>&1
+  name=agentnoworker
+  check "the step ends with 1" says_line "${c}/out" "ended with 1"
+  check "and says why" says_line "${c}/out" "why: the pool has 0 ready worker pod(s), none: deleting the session's worker leaves it nowhere to resume, so the step needs two or more"
+  check "and the run goes on" says_line "${c}/out" "the run goes on"
+}
+
+# A pull request in the person's name, made against a stand-in of GitHub that
+# answers its creation as GitHub does, in one line whose body names an image
+# by its digest, then a note and a card of the same shape: no line of the
+# step's logs is read by the secret filter's rule for a password in a URL,
+# taken from the filter's own rules.
+case_agentlogs() {
+  c=${work}/agentlogs
+  mkdir -p "${c}/bin" "${c}/logs"
+  cat >"${c}/bin/gh" <<'EOF'
+#!/bin/sh
+image="registry.test/team-growth/notes:2.0@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+sha=3333333333333333333333333333333333333333
+case "$*" in
+"api repos/alice/record/pulls?state=all&head=alice:"*) echo '[]' ;;
+"api repos/alice/record/git/ref/heads/main") echo '{"object": {"sha": "1111111111111111111111111111111111111111"}}' ;;
+"api -X POST repos/alice/record/git/refs "*) ;;
+"api repos/alice/record/contents/"*)
+  echo '{"message": "Not Found"}'
+  exit 1
+  ;;
+"api -X PUT repos/alice/record/contents/"*) ;;
+"api -X POST repos/alice/record/pulls "*)
+  case "$*" in
+  *"--jq "*) echo "7 ${sha}" ;;
+  *) echo "{\"url\":\"https://api.github.com/repos/alice/record/pulls/7\",\"html_url\":\"https://github.com/alice/record/pull/7\",\"number\":7,\"title\":\"growth/notes: its version 2.0\",\"body\":\"${image}\",\"head\":{\"ref\":\"b\",\"sha\":\"${sha}\"}}" ;;
+  esac
+  ;;
+"api repos/alice/record/pulls/7") echo "{\"head\": {\"sha\": \"${sha}\"}}" ;;
+"api repos/alice/record/commits/${sha}/check-runs?"*)
+  echo '{"check_runs": [{"name": "tenir/verify", "app": {"id": 1}, "status": "completed", "conclusion": "success"}]}'
+  ;;
+"pr merge 7 --repo alice/record --merge --match-head-commit ${sha}") echo "Merged pull request #7" ;;
+*)
+  echo "stand-in gh: no $*" >&2
+  exit 1
+  ;;
+esac
+EOF
+  chmod +x "${c}/bin/gh"
+  printf 'image: registry.test/agents/team-growth/notes@sha256:2222\n' >"${c}/notes.new"
+  printf 'notes · proposed\nServes: https://registry.test/agents/tenir/notes:stage-2222@sha256:2222222222222222222222222222222222222222222222222222222222222222\n' >"${c}/card-notes.md"
+  # shellcheck disable=SC2016,SC2031 # the script is run by the shell under test, with the stand-in gh first
+  env PATH="${c}/bin:${system}:$(dirname "$(command -v python3)")" "${shell}" -c '
+    set -u
+    source "$1/suite/onboard/agent.sh"
+    say() { :; }
+    took() { echo "$1s"; }
+    field() { python3 -I -c "import json, sys
+v = json.load(open(sys.argv[1]))
+for k in sys.argv[2].split(\".\"):
+    v = v[k]
+print(v)" "$1" "$2" 2>/dev/null; }
+    ad=$2 agent_logs=$2/logs agent_log=$2/logs/10-version.log agent_out=$2/out
+    record=alice/record owner=alice branch=main verify_app=1 agent_every=1
+    person_change onboard-test/x/notes-2.0 "growth/notes: its version 2.0" "growth gives notes a new image" \
+      workloads/growth/notes/workload.yaml "$2/notes.new"
+    echo "person_change ended with $? as #${agent_pr:-none}"
+    note_log "pushed to https://registry.test/v2/agents/notes:stage-2222@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    keep_card notes
+  ' agentlogs "${root}" "${c}" >"${c}/out" 2>&1
+  # The rule, as the filter holds it.
+  python3 -I - "${root}/crates/tenir-secrets/src/additional_rules.toml" "${c}/logs" >"${c}/found" <<'EOF'
+import os, re, sys
+rules = open(sys.argv[1]).read()
+block = rules[rules.index('id = "url-embedded-passwords"'):]
+quote = "'" * 3
+start = block.index("regex = " + quote) + len("regex = " + quote)
+rule = re.compile(block[start:block.index(quote, start)])
+for name in sorted(os.listdir(sys.argv[2])):
+    for n, line in enumerate(open(os.path.join(sys.argv[2], name)), 1):
+        if rule.search(line):
+            print("%s:%d" % (name, n))
+EOF
+  name=agentlogs
+  check "the pull request is made and merged against the stand-in" says_line "${c}/out" "person_change ended with 0 as #7"
+  check "the step's log keeps what the test reads of GitHub's answer" says "${c}/logs/10-version.log" "  | 7 3333333333333333333333333333333333333333"
+  check "and not GitHub's whole answer" silent "${c}/logs/10-version.log" '"html_url"'
+  check "a note naming an image by its digest after a URL is kept" says "${c}/logs/10-version.log" "pushed to https://registry.test/v2/agents/notes:stage-2222 @sha256:2222"
+  check "and the card" says "${c}/logs/card-notes.md" "Serves: https://registry.test/agents/tenir/notes:stage-2222 @sha256:2222"
+  check "the filter's rule for a password in a URL reads no line of the logs" [ ! -s "${c}/found" ]
+}
+
+# Step 12 after the task's step did not pass: it says the agent's state, and
+# of the task only that its step did not pass.
+case_agentendtask() {
+  c=${work}/agentendtask
+  mkdir -p "${c}"
+  # shellcheck disable=SC2016 # the script is run by the shell under test
+  "${shell}" -c '
+    set -u
+    source "$1/suite/onboard/agent.sh"
+    say() { :; }
+    ad=$2 agent_log=$2/log agent_out=$2/tenir.out team=growth
+    p_tenir() {
+      shift
+      echo "tenir $*" >>"${ad}/asked"
+      case "$*" in
+      *caller*) echo "growth/caller is kept: its scenarios passed" ;;
+      *) echo "growth/notes is kept: accepted; placed on lab" ;;
+      esac >"${agent_out}"
+    }
+    agent_result[8]=FAIL
+    agent_end
+    echo "failed: $? ${agent_why}"
+    agent_result[8]=PASS
+    agent_end
+    echo "passed: $? ${agent_note[11]}"
+  ' agentendtask "${root}" "${c}" >"${c}/out" 2>&1
+  name=agentendtask
+  check "with the task's step failed, it fails for that alone, in plain words" says_line "${c}/out" "failed: 1 the task's step, task, did not pass, so growth/caller is not there to be kept"
+  check "and asks after the task only once its step passed" [ "$(grep -c caller "${c}/asked")" = 1 ]
+  check "with the task's step passed, both are kept" says_line "${c}/out" "passed: 0 growth/notes and growth/caller are kept"
+}
+
+# The caller image built for another team than the run's: the run does not
+# start.
+case_agentteam() {
+  setup agentteam kept
+  layouts "${c}/samples"
+  echo other/notes/whoami >"${c}/samples/caller-1.0/CALL_PATH"
+  bake "${here}/standins/crane.sh" "${c}/bin/crane"
+  ARGS="${record_reset} --agent ${c}/samples"
+  said="NOT STARTED: --agent ${c}/samples: the caller image calls other/notes/whoami, not growth's notes: run the workflow sample-images with its input team set to growth"
+  refused_agent
+}
+
+# The agent part's own pieces, run alone: the edits of the record's files
+# in the forms Tenir writes them, and its readings of GitHub's and the
+# cluster's answers.
+case_agentparts() {
+  c=${work}/agentparts
+  mkdir -p "${c}"
+  # The charter as tenir onboard writes it: tenir init's template with the
+  # person as ops and as the team, the shares, and the registry from
+  # preflight (crates/tenir/src/cmd/onboard/record.rs, charter_for; init.rs,
+  # from_preflight).
+  python3 -I - "${root}/crates/tenir/assets/init/charter.yaml" "${c}/charter.yaml" <<'EOF'
+import re, sys
+text = open(sys.argv[1]).read()
+text = text.replace("__CLUSTER__", "lab").replace("__BOT__", "tenir-alice[bot]").replace("__OPS__", "alice")
+people = text[text.index("people:\n"):text.index("mayRun:\n")]
+text = text.replace(people, "people:\n  ops: [alice]\n  teams:\n    growth: [alice]\n")
+shares = text[text.index("allocations:\n"):text.index("# What each team's workloads may reach")]
+text = text.replace(shares, 'allocations:\n  growth: { cpu: "1", memory: 1Gi, atOnce: 1 }\n  draft: { cpu: 500m, memory: 512Mi, atOnce: 1, expiresAfter: 72h }\n')
+example = "# The registry Tenir pushes wrapped images to, and the Secrets you make for it\n# in tenir-system, for example:\n# registry: { wraps: registry.example.com/acme/agents, pushSecret: tenir-registry-push }\n"
+assert example in text
+text = text.replace(example, "# The registry Tenir pushes wrapped images to, from preflight.\nregistry: { wraps: registry.test/agents, mirror: registry.test/agents, pushSecret: tenir-registry-push }\n")
+open(sys.argv[2], "w").write(text)
+EOF
+  cat >"${c}/notes-flow.yaml" <<'EOF'
+kind: Workload
+version: v1alpha1
+type: agent
+team: growth
+image: >-
+  registry.test/agents/notes@sha256:1111111111111111111111111111111111111111111111111111111111111111
+serve:
+  per: session
+  ready: /healthz
+  callers: ["pod:agent-callers/caller-a"]
+  suspendAfter: 45s
+EOF
+  cat >"${c}/notes-block.yaml" <<'EOF'
+kind: Workload
+version: v1alpha1
+type: agent
+team: growth
+image: registry.test/agents/notes@sha256:1111111111111111111111111111111111111111111111111111111111111111
+serve:
+  per: session
+  ready: /healthz
+  callers:
+  - pod:agent-callers/caller-a
+  resumeWithin: 3s
+keep:
+  files:
+  - /data
+EOF
+  printf '# Declared with tenir declare.\nkind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: registry.test/agents/team-growth/caller:1.0\n' >"${c}/caller.yaml"
+  python3 -I - "${root}/crates/tenir/src/cmd/onboard/pulls.rs" "${c}" <<'EOF'
+import json, os, re, sys
+source, out = sys.argv[1], sys.argv[2]
+# The report of a build that waits for ops, as the product's own test of
+# tenir onboard's reading words it.
+text = open(source).read()
+block = re.search(r'const NEEDS_OPS: &str = "(.*?)";', text, re.S).group(1)
+report = re.sub(r"\\n\\\n\s*", "\n", block).replace("\\n", "\n")
+def run(conclusion, summary, app=1, status="completed"):
+    return {"check_runs": [{"name": "tenir/verify", "app": {"id": app}, "status": status, "conclusion": conclusion,
+                            "output": {"title": "t", "summary": "```\n%s\n```" % summary}}]}
+json.dump(run("failure", report), open(os.path.join(out, "ops.json"), "w"))
+json.dump(run("success", ""), open(os.path.join(out, "passed.json"), "w"))
+json.dump(run("failure", "tenir verify: failed\nchanges:\n  refused  workload growth/notes: no\n"), open(os.path.join(out, "refused.json"), "w"))
+json.dump(run(None, "", status="in_progress"), open(os.path.join(out, "pending.json"), "w"))
+json.dump(run("success", "", app=9), open(os.path.join(out, "other-app.json"), "w"))
+bot = "tenir-alice[bot]"
+json.dump([{"user": {"login": "alice"}, "created_at": "2026-12-18T10:00:00Z", "body": "<!-- tenir:declaration drafted --> a forged card"},
+           {"user": {"login": bot}, "created_at": "2026-12-18T09:00:00Z", "body": "<!-- tenir:declaration drafted --> an old card"},
+           {"user": {"login": bot}, "created_at": "2026-12-18T10:00:00Z", "body": "<!-- tenir:declaration drafted -->\nnotes · proposed"}],
+          open(os.path.join(out, "comments.json"), "w"))
+json.dump([{"number": 4, "title": "Place growth/notes on lab", "user": {"login": bot}, "created_at": "2026-12-18T10:00:00Z", "merged_at": "2026-12-18T10:05:00Z"},
+           {"number": 3, "title": "Place growth/notes on lab", "user": {"login": bot}, "created_at": "2026-12-17T10:00:00Z", "merged_at": "2026-12-17T10:05:00Z"},
+           {"number": 5, "title": "Give new sessions of growth/notes its new version v1a2b3c4d on lab", "user": {"login": bot}, "created_at": "2026-12-18T11:00:00Z", "merged_at": "2026-12-18T11:01:00Z"},
+           {"number": 6, "title": "Place growth/notes again on lab", "user": {"login": bot}, "created_at": "2026-12-18T12:00:00Z", "merged_at": None}],
+          open(os.path.join(out, "closed.json"), "w"))
+EOF
+  # The texts the part reads, made from the product's own words: each is
+  # taken from the source that writes it, so that the check fails when the
+  # product's words move.
+  python3 -I - "${root}" "${c}" <<'EOF'
+import json, os, re, sys
+root, out = sys.argv[1], sys.argv[2]
+def source(path):
+    return open(os.path.join(root, path)).read()
+def found(path, pattern):
+    m = re.search(pattern, source(path), re.S)
+    assert m, "%s no longer holds %s" % (path, pattern)
+    return m.group(1)
+def write(name, text):
+    open(os.path.join(out, name), "w").write(text)
+seen = "2026-12-17T00:04:20.484012659Z"
+# crates/tenir-keeper/src/served.rs: the door seen to serve an agent.
+served = found("crates/tenir-keeper/src/served.rs", r'"(the door was seen to serve it at \{seen\}: [^"]*)"')
+served = served.replace("{seen}", seen).replace("{version}", "7f3c2a1b").replace("{}", "60")
+# crates/tenir/src/cmd/status.rs: the first line of tenir status <workload>,
+# with an agent's reason as crates/tenir-keeper/src/state.rs words it.
+line = found("crates/tenir/src/cmd/status.rs", r'"(\{\} is \{\}: \{\})",')
+passed = found("crates/tenir-keeper/src/agent_proof.rs", r'pub const PASSED: &str = "([^"]*)";')
+because = "accepted; placed on lab; %s; %s 745ae41c0f95: keep-a-note, 3 of 3 runs passed" % (served, passed)
+write("status.txt", line.replace("{}", "growth/notes", 1).replace("{}", "kept", 1).replace("{}", because, 1) + "\n\nCard\n")
+write("status-other.txt", "tenir: the keeper refused it (404 Not Found): growth/notes is not known\n")
+# crates/tenir-sessions/src/driver.rs, saved_said, with Debug's names of
+# SuspendFor.
+said = found("crates/tenir-sessions/src/driver.rs", r'format!\("(saved session \{actor\} to storage, synchronously \(\{why:\?\}\))"')
+events = [{"reason": "Saved", "message": said.replace("{actor}", "notes--ab12").replace("{why:?}", "Scenario"), "lastTimestamp": "2026-12-18T10:09:00Z"},
+          {"reason": "Saved", "message": said.replace("{actor}", "notes--cd34").replace("{why:?}", "Idle"), "eventTime": "2026-12-18T10:05:00.123456Z",
+           "series": {"lastObservedTime": "2026-12-18T10:07:00.000000Z"}}]
+json.dump({"items": events}, open(os.path.join(out, "events.json"), "w"))
+# crates/tenir/src/cmd/run.rs: what tenir run prints.
+runs_as = found("crates/tenir/src/cmd/run.rs", r'"(\{\} runs as \{\}; see it with tenir runs \{\})",')
+write("run.txt", runs_as.replace("{}", "growth/caller", 1).replace("{}", "caller-manual-x7k2p", 1).replace("{}", "growth/caller", 1) + "\n")
+# Tenir's card with its drafted file, as the product's own test of the card
+# writes one (crates/tenir-keeper/src/snapshots/tenir_keeper__draft__tests__the_card.snap),
+# and the same card for a task that reaches nothing, whose drafted file
+# says `reach: {}` (suite/src/scenarios/conflict_reach.rs reads that form).
+snap = source("crates/tenir-keeper/src/snapshots/tenir_keeper__draft__tests__the_card.snap")
+card = snap.split("---\n", 2)[2]
+drafted = re.search(r"<!-- tenir:drafted-file workloads/growth/release-notes/workload.yaml -->\n```yaml\n(.*?)```\n", card, re.S).group(1)
+assert drafted.startswith("# Drafted by Tenir from a trial run.") and "\nreach:\n  model: growth-openai\n" in drafted
+reach = re.search(r"\nreach:\n(  .*\n)+", drafted).group(0)
+empty = drafted.replace(reach, "\nreach: {}\n")
+write("card.md", card)
+write("card-empty.md", card.replace(drafted, empty))
+write("caller-drafted-want.yaml", drafted)
+write("caller-empty-want.yaml", empty)
+# fixtures/agents/notes/main.go: /whoami, as Go's encoding/json writes a map.
+write("whoami.json", json.dumps({"hostname": "notes--cd34", "id": "5f0e", "starts": 3, "uptime_seconds": 0.42}, separators=(",", ":"), sort_keys=True))
+# crates/tenir-keeper/src/runs.rs, RunSummary, and run.rs, RunResult, as
+# tenir runs --json prints them.
+json.dump({"workload": "growth/caller", "runs": [
+    {"job": "caller-manual-x7k2p", "started": "2026-12-18T10:00:00Z", "state": "succeeded",
+     "result": {"workload": "growth/caller", "run": "x", "outcome": "exited", "exitCode": 0, "logTail": "status 200\nbody: {\"id\":\"5f0e\"}"}},
+    {"job": "caller-manual-old", "state": "running", "result": None}], "proof": None},
+    open(os.path.join(out, "runs.json"), "w"), indent=2)
+# The keeper's titles that wait for ops, made from their sources.
+build = found("crates/tenir-keeper/src/build.rs", r'"(\{\}: \{steps\} steps of \{\} components)"')
+summary = found("crates/tenir-keeper/src/build.rs", r'summary: format!\("(Build the platform on \{\})"')
+verb = found("crates/tenir-keeper/src/changelog.rs", r'summary: format!\(\s*"(\{verb\} \{\} \{\})"')
+setting = found("crates/tenir-keeper/src/changelog.rs", r'summary: format!\("(Change \{\}\'s settings)"')
+step = found("crates/tenir-keeper/src/lib.rs", r'let title = format!\("(\{\}: the \{\} step)", entry.summary, first.id\)')
+settings_on = found("crates/tenir-keeper/src/lib.rs", r'"(Change \{\}\'s settings on \{\})",\s*settings.component.name')
+lifted = found("crates/tenir-keeper/src/lib.rs", r'"(\{\}: the pause lifted)"')
+failed = found("crates/tenir-keeper/src/lib.rs", r'"(\{\}: the \{\} step failed its checks)", entry.summary, step.id')
+pause = found("crates/tenir-keeper/src/plan.rs", r'pub const PAUSE_STEP: &str = "([^"]*)";')
+pool = found("crates/tenir-keeper/src/plan.rs", r'"worker-pool" => "([^"]*)"')
+place = found("crates/tenir-keeper/src/materialise.rs", r'format!\("(Place \{workload\} on \{cluster\})"\)')
+again = found("crates/tenir-keeper/src/materialise.rs", r'format!\("(Place \{workload\} again on \{cluster\})"\)')
+beside = found("crates/tenir-keeper/src/materialise.rs", r'format!\("(Place \{workload\}\'s new version beside it on \{cluster\})"\)')
+def f(text, *values):
+    for v in values:
+        text = re.sub(r"\{[a-z.:?]*\}", v.replace("\\", "\\\\"), text, count=1)
+    return text
+yes = [f(build, f(summary, "lab"), "2", "1"),
+       f(step, f(verb, "Install", "door", "0.9.0"), "door"),
+       f(settings_on, pool, "lab"), f(settings_on, "agent-substrate", "lab"),
+       f(step, f(setting, pool), pause), f(step, f(setting, pool), "pool"),
+       f(place, "growth/notes", "lab"), f(again, "growth/notes", "lab"), f(beside, "growth/notes", "lab"),
+       f(place, "growth/caller", "lab")]
+no = [f(lifted, f(setting, pool)), f(failed, f(verb, "Install", "door", "0.9.0"), "door"),
+      f(settings_on, "worker-pool", "lab"), f(settings_on, "ax", "lab"), f(build, f(summary, "lab-2"), "2", "1"),
+      "A decision for ops: retry?", f(place, "other/notes", "lab")]
+write("titles-yes.txt", "\n".join(yes) + "\n")
+write("titles-no.txt", "\n".join(no) + "\n")
+EOF
+  # shellcheck disable=SC2016 # the script is run by the shell under test
+  "${shell}" -c '
+    source "$1/suite/onboard/agent.sh"
+    c=$2 cluster=lab team=growth
+    agent_py charter "${c}/charter.yaml" "${c}/charter.new" growth >"${c}/pull-secret"; echo "charter $?"
+    agent_py charter "${c}/charter.new" "${c}/charter.again" growth >/dev/null; echo "again $?"
+    cmp -s "${c}/charter.new" "${c}/charter.again" && echo "charter-same"
+    agent_py people "${c}/charter.yaml" growth alice >/dev/null && echo "alice-in"
+    agent_py people "${c}/charter.yaml" growth bob >/dev/null || echo "bob-out"
+    agent_py callers "${c}/notes-flow.yaml" "${c}/flow.new" growth/caller; echo "flow $?"
+    agent_py callers "${c}/notes-block.yaml" "${c}/block.new" growth/caller; echo "block $?"
+    agent_py callers "${c}/block.new" "${c}/block.again" growth/caller
+    cmp -s "${c}/block.new" "${c}/block.again" && echo "callers-same"
+    agent_py image "${c}/notes-flow.yaml" "${c}/image.new" registry.test/agents/team-growth/notes@sha256:2222
+    echo "image-of $(agent_py image-of "${c}/notes-flow.yaml")"
+    echo "image-of-new $(agent_py image-of "${c}/image.new")"
+    agent_py pass "${c}/notes-block.yaml" "${c}/pass.new" "3 of 3"
+    agent_py pass "${c}/pass.new" "${c}/pass.again" "3 of 3"
+    cmp -s "${c}/pass.new" "${c}/pass.again" && echo "pass-same"
+    echo "suspend $(agent_py suspend-after "${c}/notes-flow.yaml") $(agent_py suspend-after "${c}/notes-block.yaml")"
+    echo "within $(agent_py resume-within "${c}/notes-block.yaml") $(agent_py resume-within "${c}/notes-flow.yaml")"
+    agent_py drafted "${c}/card.md" workloads/growth/release-notes/workload.yaml "${c}/caller-drafted.yaml"; echo "drafted $?"
+    cmp -s "${c}/caller-drafted.yaml" "${c}/caller-drafted-want.yaml" && echo "drafted-same"
+    agent_py drafted "${c}/card-empty.md" workloads/growth/release-notes/workload.yaml "${c}/caller-empty.yaml"
+    cmp -s "${c}/caller-empty.yaml" "${c}/caller-empty-want.yaml" && echo "drafted-empty-same"
+    agent_py drafted "${c}/card.md" workloads/growth/other/workload.yaml "${c}/none.yaml" >/dev/null || echo "drafted-none"
+    agent_py task-reach "${c}/caller-drafted.yaml" "${c}/caller.new" growth/notes 5m; echo "reach $?"
+    agent_py task-reach "${c}/caller-empty.yaml" "${c}/caller-empty.new" growth/notes 5m; echo "reach-empty $?"
+    agent_py task-reach "${c}/caller.yaml" "${c}/caller-min.new" growth/notes 5m; echo "reach-min $?"
+    for v in ops passed refused pending other-app; do echo "verdict-$v $(agent_py verdict "${c}/$v.json" 1)"; done
+    echo "card $(agent_py card "${c}/comments.json" "tenir-alice[bot]" "$(agent_py epoch 2026-12-18T09:30:00Z)" | tail -n 1)"
+    echo "merged $(agent_py merged "${c}/closed.json" "tenir-alice[bot]" "$(agent_py epoch 2026-12-18T00:00:00Z)" "Place growth/notes on lab" | cut -f1)"
+    echo "switch $(agent_py merged "${c}/closed.json" "tenir-alice[bot]" 0 "Give new sessions of growth/notes its new version v[0-9a-f]+ on lab" | cut -f1)"
+    echo "again $(agent_py merged "${c}/closed.json" "tenir-alice[bot]" 0 "Place growth/notes again on lab" | cut -f1)"
+    echo "idle $(agent_py saved-idle "${c}/events.json") $(agent_py epoch 2026-12-18T10:07:00Z)"
+    echo "seen $(agent_py door-seen "${c}/status.txt") $(agent_py epoch 2026-12-17T00:04:20Z)"
+    echo "epoch-bad $(agent_py epoch 2026-12-17T00)"
+    status_split growth/notes "${c}/status.txt"; echo "state ${agent_state}"; echo "because ${agent_because}"
+    status_split growth/notes "${c}/status-other.txt"; echo "state-other [${agent_state}]"
+    echo "job $(job_of growth/caller "${c}/run.txt")"
+    echo "whoami $(agent_py whoami "${c}/whoami.json" | tr "\t" " ")"
+    agent_py run-of "${c}/runs.json" caller-manual-x7k2p >"${c}/run-of.txt"; echo "run-of $?"
+    agent_py run-of "${c}/runs.json" caller-manual-old >"${c}/run-old.txt"; echo "run-old $?"
+    agent_py run-of "${c}/runs.json" nowhere >/dev/null || echo "run-none"
+    while IFS= read -r t; do if approvable "$t"; then echo "approve: $t"; else echo "leave: $t"; fi; done <"${c}/titles-yes.txt"
+    while IFS= read -r t; do if approvable "$t"; then echo "approve: $t"; else echo "leave: $t"; fi; done <"${c}/titles-no.txt"
+    echo "steps $(agent_step_number images) $(agent_step_number end) $(agent_step_number nowhere || echo none)"
+  ' agentparts "${root}" "${c}" >"${c}/out" 2>&1
+  check "the charter's edit goes through, and names the pull Secret" says_line "${c}/out" "charter 0"
+  check "it adds agents to mayRun, after the task" says "${c}/charter.new" "  - { type: task, sandbox: gvisor }
+  - { type: agent, sandbox: gvisor }"
+  check "it adds the registry's pullSecret" says_line "${c}/charter.new" "registry: { wraps: registry.test/agents, mirror: registry.test/agents, pushSecret: tenir-registry-push, pullSecret: tenir-registry-pull }"
+  check "it names the pull Secret it added" says_line "${c}/pull-secret" "tenir-registry-pull"
+  check "it adds the team's callers" says "${c}/charter.new" "callers:
+  growth:
+    namespaces: [agent-callers]"
+  check "it changes nothing the second time" says_line "${c}/out" "charter-same"
+  check "it reads alice in ops and in growth" says_line "${c}/out" "alice-in"
+  check "and bob in neither" says_line "${c}/out" "bob-out"
+  check "a caller goes into a flow list" says_line "${c}/flow.new" '  callers: ["pod:agent-callers/caller-a", "growth/caller"]'
+  check "and into a block list" says "${c}/block.new" "  - pod:agent-callers/caller-a
+  - growth/caller
+  resumeWithin: 3s"
+  check "once" says_line "${c}/out" "callers-same"
+  check "a folded image is read whole" says_line "${c}/out" "image-of registry.test/agents/notes@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+  check "and replaced on one line" says_line "${c}/out" "image-of-new registry.test/agents/team-growth/notes@sha256:2222"
+  check "the rest of the file stays" says "${c}/image.new" "type: agent
+team: growth
+image: registry.test/agents/team-growth/notes@sha256:2222
+serve:"
+  check "the pass rule is added once" says_line "${c}/out" "pass-same"
+  check "it is added at the end" says_line "${c}/pass.new" "pass: 3 of 3"
+  check "suspendAfter is read, and 10m without it" says_line "${c}/out" "suspend 45 600"
+  check "resumeWithin is read, and 8s without it" says_line "${c}/out" "within 3 8"
+  check "the drafted file is read from Tenir's card, after its last mark, as tenir accept reads it" says_line "${c}/out" "drafted-same"
+  check "a file the card does not draft is not found" says_line "${c}/out" "drafted-none"
+  check "a card that reaches nothing is read too" says_line "${c}/out" "drafted-empty-same"
+  check "the drafted task names the agent it reaches, beside what it reached" says "${c}/caller.new" "reach:
+  agents: [growth/notes]
+  model: growth-openai
+  hosts:"
+  check "and keeps its own run's limit" silent "${c}/caller.new" "finishWithin: 5m"
+  check "and the rest of its file" says "${c}/caller.new" "# Drafted by Tenir from a trial run. Change what you know better; what you write stays.
+kind: Workload"
+  check "a drafted task that reaches nothing names the agent in place of its empty reach" says "${c}/caller-empty.new" "  finishWithin: 7m
+reach:
+  agents: [growth/notes]
+allocation:"
+  check "and no empty reach is left" silent "${c}/caller-empty.new" "reach: {}"
+  check "a file without a run gets one" says "${c}/caller-min.new" "run:
+  finishWithin: 5m"
+  check "the gate waiting for ops is read as tenir onboard reads it" says_line "${c}/out" "verdict-ops ops component lab/ax installed at 28c414720e32 [platform-install, undo revert]; component lab/ax at step server of its install [platform-install, undo revert]"
+  check "a pass is read" says_line "${c}/out" "verdict-passed passed"
+  check "a refusal is a failure" says_match "${c}/out" "^verdict-refused failed "
+  check "a run under way is pending" says_line "${c}/out" "verdict-pending pending"
+  check "another app's check is not the gate's" says_line "${c}/out" "verdict-other-app pending"
+  check "the card is Tenir's latest, not a person's or an older one" says_line "${c}/out" "card notes · proposed"
+  check "a merged pull request opened before the part started is not this run's" says_line "${c}/out" "merged 4"
+  check "a version's switch is found by its title" says_line "${c}/out" "switch 5"
+  check "a pull request not merged is not found" says_line "${c}/out" "again "
+  check "an idle suspend's time is read from the driver's own words, and its series" says_match "${c}/out" "^idle ([0-9]+) \\1\$"
+  check "the time the door was seen to serve is read whole, from the keeper's own words" says_match "${c}/out" "^seen ([1-9][0-9]+) \\1\$"
+  check "a time that does not read is 0, not a failure" says_line "${c}/out" "epoch-bad 0"
+  check "tenir status's first line gives the state" says_line "${c}/out" "state kept"
+  check "and the reason, whole" says_match "${c}/out" "^because accepted; placed on lab; the door was seen to serve it at 2026-12-17T00:04:20.484012659Z: every door pod .*; its scenarios passed at 745ae41c0f95: "
+  check "an answer that is not a status gives no state" says_line "${c}/out" "state-other []"
+  check "tenir run's Job is read" says_line "${c}/out" "job caller-manual-x7k2p"
+  check "/whoami's starts and host name are read" says_line "${c}/out" "whoami 3 notes--cd34"
+  check "a run's state, exit code and lines are read" says_line "${c}/run-of.txt" "succeeded	0"
+  check "with the lines it printed" says_line "${c}/run-of.txt" "status 200"
+  check "a run with no result has no exit code" says_line "${c}/run-old.txt" "running	"
+  check "a run not listed is not found" says_line "${c}/out" "run-none"
+  while IFS= read -r t; do
+    check "ops approve \"${t}\"" says_line "${c}/out" "approve: ${t}"
+  done <"${c}/titles-yes.txt"
+  while IFS= read -r t; do
+    check "the run stops at \"${t}\"" says_line "${c}/out" "leave: ${t}"
+  done <"${c}/titles-no.txt"
+  check "the steps are numbered" says_line "${c}/out" "steps 1 12 none"
+}
+
 cases=("$@")
 if ((${#cases[@]} == 0)); then
   cases=(kept renewed moved pastgate leftopen lifted failed waits nokept nopull tampered secret slow keep downfails
     nomove norestore stopped liftlost noonboard liftrefused url urlwrongpin pinned wrongpin usage noreset wrongreset noseed
     notseed nogate version twoclusters signedout notadmin diverged nodocker nodockerstandins images noimages locked seed seedthere until untilnot standins
     standinskept standinsfail standinsandwhere nowhere noregistry halfbucket nobucket nosecret provider halfprovider readauth nokubeconfig credstore
-    incluster inclusterread inclusterandcontext nodes nodestoken nodesplain nodesnone nodeshalf)
+    incluster inclusterread inclusterandcontext nodes nodestoken nodesplain nodesnone nodeshalf
+    agentnovalue agentnodir agentnolayout agentempty agentuntil agentseed agentstandins agentnocrane agentfromalone
+    agentfromunknown agentfromnorun agentfromnotkept agentfromkeeps agentnokept agentkept agentparts agentresume agentnoworker agentlogs agentendtask agentteam)
 fi
 echo "suite/onboard.sh with ${shell}: $("${shell}" --version | head -n 1)"
 for name in "${cases[@]}"; do

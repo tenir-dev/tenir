@@ -122,6 +122,43 @@ Its logs pass through the secret filter. It exits with 0 once the task is kept, 
 
 A run renews the seed's sign-in once that sign-in is eight hours old. GitHub takes each refresh token once, so the seed keeps the new one. A registry keeps the images that a run copied, so a second run to the same one takes less time than a first. A release's acceptance run ends with this test, with `TENIR_ONBOARD_SEED` and `TENIR_ONBOARD_RESET` set.
 
+### The agent part
+
+With `--agent <dir>`, a run goes on once the sample task is kept, before it takes anything down, to an agent kept and called. It does what [your first agent](../guides/first-agent.md) has a team and its ops do, as the person that `tenir onboard` put in the charter's ops and in the team, which must be `gh`'s account. `<dir>` holds the sample images as OCI layouts, from the workflow `sample-images`:
+
+```bash
+gh run download <run> --repo tenir-dev/tenir -n sample-images -D ~/samples
+TENIR_ONBOARD_SEED=~/onboard-seed suite/onboard.sh --reset <owner>/<name> WHERE --agent ~/samples
+```
+
+The workflow builds the sample agent `notes` with the build arguments the suite gives it, a second version of it that differs only in its version label and so in its digest, and the sample task `caller`, for `linux/amd64` and `linux/arm64`. It runs on a pull request that changes `fixtures/agents/` or the workflow, and by hand, where its input `team` names the team whose agent `caller` calls (`growth`, as `tenir onboard` names it, by default). It pushes nothing.
+
+Before anything changes, the run checks the three layouts, that `crane` and `kubectl` are there, and that `caller` calls the run's team; otherwise it does not start, and says which input of the workflow to use. The agent part has twelve steps, each with its own log under `logs/agent/`, which holds every command with its output and the time it took. No whole answer of GitHub's API goes into a log, only what the test reads of it:
+
+1. The test pushes the layouts with `crane` to the team's own path of the registry, `<registry>/team-<team>` unless `TENIR_ONBOARD_AGENT_REPOSITORY` names another, and checks each digest. `crane` runs with a Docker configuration of the run's own, made from `--registry-auth`, and a PATH with no credential helper on it.
+2. The test reads the issuer that the cluster's service account tokens carry, for the summary. Ops let the team run agents: a pull request to the charter, in the person's name, adds the `mayRun` entry for agents, the team's `callers` in `agent-callers` and the registry's `pullSecret`, and the person makes that Secret in `tenir-door` and the team's runs namespace with `kubectl`. It merges once `tenir/verify` passes.
+3. `tenir declare --agent`, Tenir's card, `tenir accept`.
+4. Ops approve Tenir's pull requests for the agent platform's build and the agent's placement, with `gh pr review --approve`: only Tenir's own, only those titles, and only when every file is under `platform/<cluster>/` or `changelog/<cluster>/`. Anything else that waits for ops stops the run and is named.
+5. Tenir tries the agent, lets its callers in by itself, and the door serves it.
+6. A scenario that keeps a note, suspends the session and reads the note back, with `pass: 3 of 3`, proves the agent, and its status says kept, with the resume time the proof measured.
+7. Pods call it through the door with `curl`: 201 and 200 for a caller it lists, 403 for one it does not.
+8. A session left idle for its `suspendAfter` is suspended, and one GET resumes it with its note. The GET is sent again at once on any 503 that is not the agent's, and after what a `Retry-After` asks, and timed inside the pod from the first request sent to the answer. As Tenir's own resume check, the time counts only when nothing but Agent Substrate's `still resuming` came before the agent's answer; otherwise the step fails as not measured, and the summary says so, with the time all the same. A measured time over the agent's `resumeWithin` fails the step. The summary says separately whether the note was read back and the session's process started again.
+9. The sample task `caller` is listed among the agent's callers, declared, and, once Tenir's card is there, its drafted file, with the agent named in `reach.agents`, is pushed onto the declaration, as the guide has a team change a draft. It is accepted and placed, and its run ends with 0, which the sample does only on the agent's answer.
+10. The second image, named by its digest, is placed beside, proven and given to new sessions; a session of the first version still reads its note.
+11. With a second worker ready, the worker pod that holds a session is deleted, and the next call of that session answers with its note from another worker. Where `/whoami` does not name the worker, one ready worker goes at a time, each followed by a call, until the session's process has started again; the summary says which pod held it and how many went.
+12. `tenir status` says the agent and the task are kept.
+
+Every wait has a limit and says, on it, what it last read. A step that fails keeps the workloads' status, Tenir's open pull requests with the gate's verdict on each, and the last lines of the keeper's log beside its log. Steps 1 to 6 are a chain; each later step runs once what it stands on passed, and the last always runs. The summary lists each step with its result and its time, and the run exits with 0 only when the task is kept and every step passed. It needs `crane` and `kubectl` besides what a run needs.
+
+To run a failed run again from a step, keep its platform with `TENIR_ONBOARD_KEEP=1`, then name its folder and the step. Going on from a step keeps the platform and the run's Tenir folder at its end too, whatever `TENIR_ONBOARD_KEEP` says, and prints the command that takes them down:
+
+```bash
+TENIR_ONBOARD_RUN=~/.cache/tenir-onboard-test/<run> TENIR_ONBOARD_SEED=~/onboard-seed \
+  suite/onboard.sh WHERE --agent ~/samples --agent-from <step>
+```
+
+It resets, installs and onboards nothing, and a step that finds its work done goes on. The steps are named `images`, `charter`, `declare`, `approve`, `served`, `proven`, `call`, `resume`, `task`, `version`, `worker` and `end`.
+
 `suite/onboard/check.sh` runs the test against stand-ins of `tenir`, `gh`, Docker and the secret filter. Each case takes a few seconds:
 
 - the task kept;
@@ -129,7 +166,8 @@ A run renews the seed's sign-in once that sign-in is eight hours old. GitHub tak
 - a run stopped while the ruleset is lifted;
 - a renewed sign-in;
 - a seed made in another folder, or taken past the gate;
-- the making of the seed.
+- the making of the seed;
+- each way `--agent` is refused before anything changes, a run with `--agent` whose task is not kept or whose first agent step fails, and the agent part's own edits of the record's files and readings of GitHub's answers.
 
 `BASH_UNDER_TEST=/bin/bash` runs the cases with macOS's own bash 3.2. The `onboard` workflow runs the cases on every pull request that changes the test.
 
