@@ -340,7 +340,7 @@ Today a kept workload shows as unmet from the moment a new version merges until 
 
 ## Packs and components
 
-A **component** is one piece of the platform: Agent Substrate, the worker pool, AX, Argo CD (only when the cluster has no GitOps engine), and Tenir itself. `platform.yaml` lists each one with its version, its parameters, the reason it is there and the workloads that need it.
+A **component** is one piece of the platform: Agent Substrate, the worker pool, the door (for a platform that has agents), AX, Argo CD (only when the cluster has no GitOps engine), and Tenir itself. `platform.yaml` lists each one with its version, its parameters, the reason it is there and the workloads that need it.
 
 A **pack** is what Tenir knows about one component, shipped inside a Tenir release:
 

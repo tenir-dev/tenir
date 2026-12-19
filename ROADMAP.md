@@ -11,7 +11,7 @@ Where Tenir is going, in order. Plans change when users ask for something else.
 ## Next
 
 - **A first production-like cluster:** more than one node, with a private registry and a real snapshot store. Tenir has run on two nodes of GKE, with a private registry. Snapshots have been written only on a cluster of one node, to a small S3-compatible store inside it; a provider's bucket is not proven yet ([#184](https://github.com/tenir-dev/tenir/issues/184)).
-- **Agents as long-running services** on Agent Substrate, not only as tasks.
+- **What of agents as long-running services is not built:** taking a placed agent off the platform when it is retired, a canary agent, checks from live traffic, callers outside the cluster, ports other than 80 and WebSockets, memory that survives a suspend, and backups of kept files, among others, as [your first agent](docs/guides/first-agent.md#what-is-not-built) lists.
 
 ## Later
 
