@@ -2,7 +2,7 @@
 
 This guide takes you from a Google Cloud project to a task that Tenir keeps on Google Kubernetes Engine (GKE), and then through an upgrade. It is for ops who want to try Tenir on GKE.
 
-What is here was tested, except where a section says it was not; the list at the end gathers what was not. Onboarding was run with the released `tenir` 0.8.2, on 2026-12-10, on a cluster of two nodes. The upgrade was run with test builds of Tenir, on 2026-12-04, on a cluster of one node. The commands and outputs are the ones from those runs, with names replaced by placeholders such as `<project>`. The agent's run was made on 2026-12-19, with a build of `main`, on a cluster of one node. What was not tested is listed at the end.
+What is here was tested, except where a section says it was not; the list at the end gathers what was not. Onboarding was run with the released `tenir` 0.8.2, on 2026-12-10, on a cluster of two nodes. The upgrade was run with test builds of Tenir, on 2026-12-04, on a cluster of one node. The commands and outputs are the ones from those runs, with names replaced by placeholders such as `<project>`. The agent's run was made on 2026-12-19, with a build of `main`, on a cluster of one node.
 
 ## What was tested
 
@@ -530,7 +530,7 @@ What the cluster needs, as found:
 - **The snapshot store.** Cloud Storage's S3 interface still refuses Agent Substrate's uploads ([#184](https://github.com/tenir-dev/tenir/issues/184)), so the store was RustFS 1.0.7, run inside the cluster over plain HTTP, named through the charter's `snapshotStorage` settings.
 - **The database volume.** Agent Substrate's database volume asks for 500Gi unless the charter names a size, and a cloud account's disk quota may refuse that: the build then waits 30 minutes and is undone ([#361](https://github.com/tenir-dev/tenir/issues/361)). The charter of this run named `databaseVolume: { size: "50Gi" }`.
 - **Room.** With the sample task, the agent, the task that calls it and the draft's room, the worker pool grew to five workers, and the whole platform asked for about 7 CPUs.
-- **Workflow minutes.** A private record on GitHub's runners spends the account's workflow minutes for every change the gate judges ([#367](https://github.com/tenir-dev/tenir/issues/367)).
+- **Workflow minutes.** A private record on GitHub's runners spends the account's workflow minutes for every change the gate judges. When the minutes run out, the gate's run does not start, and the status still says that the pull request waits for the gate ([#367](https://github.com/tenir-dev/tenir/issues/367)).
 
 This run did not show more than one node (a session resumed on another node), a store outside the cluster or over TLS, Cloud Storage as the store, the 8-second promise under load or with a large image, callers outside the cluster, or a second team's agent. A new version going back, held, refused or failing its proof is shown by the keeper's own tests only.
 
@@ -588,7 +588,7 @@ If a step fails, answering `retry` runs the step again: Tenir deletes its Jobs, 
 
 ## 6. What is not proven on GKE
 
-- More than two nodes, or nodes of other sizes.
+- More than two nodes, or nodes of other sizes. The sizes tried: two nodes of 4 vCPUs and 16 GB, one of 8 vCPUs and 32 GB, and one of 12 CPUs and 32 GB.
 - A sandbox snapshotted on one node and resumed on another. In the onboarding test, no snapshot was written, since Cloud Storage refused the upload. In the agents' run, one node held every session.
 - An upgrade that changes the database, as a minor release would. The tested upgrade was a patch release, so the schema stayed the same.
 - An undo or a restore. No step failed in the tested upgrade ([#193](https://github.com/tenir-dev/tenir/issues/193)).

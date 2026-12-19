@@ -38,7 +38,7 @@ These are the qualities Tenir's architecture must keep, most important first. Ea
 
 ## What is not built yet
 
-- Taking a placed agent off the platform when it is retired, a canary agent, and callers outside the cluster. Agents that serve requests and stay reachable are built, as [your first agent](../guides/first-agent.md) shows; these are what of them is left.
+- Taking a placed agent off the platform when it is retired, a canary agent, and callers outside the cluster. Agents that serve requests and stay reachable are built, as [your first agent](../guides/first-agent.md) shows; among what is left are these, and [your first agent](../guides/first-agent.md#what-is-not-built) lists more.
 - A command that proposes a new version or a changed target of a workload. Today you edit the workload file in a pull request.
 - Scenario runs on a schedule, and a new proof when a scenario changes.
 - Git hosts other than GitHub, and GitOps engines other than Argo CD.
