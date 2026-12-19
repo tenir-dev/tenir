@@ -116,10 +116,17 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     );
 
     // The old version keeps running: a run on demand prints what it did.
-    println!(
-        "  {}",
-        tenir(&["run", "growth/echo", "--keeper", &setup.url])?
-    );
+    let started = tenir(&["run", "growth/echo", "--keeper", &setup.url])?;
+    println!("  {started}");
+    // The run this started, by the Job's name in `growth/echo runs as <job>;
+    // …`: the namespace may hold older runs of echo from a scenario before.
+    let job = started
+        .split_once(" runs as ")
+        .and_then(|(_, rest)| rest.split(';').next())
+        .map(str::trim)
+        .filter(|job| !job.is_empty())
+        .with_context(|| format!("no Job named in {started:?}"))?
+        .to_owned();
     let url = setup.url.clone();
     let finished = crate::cluster::wait_until(
         "the run of growth/echo on demand",
@@ -132,11 +139,10 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
                 &url,
                 "--json",
             ])?)?;
-            let done = runs
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|r| r["state"] != "running" && !r["result"].is_null());
+            // `tenir runs --json` prints the workload, its runs and its proof.
+            let done = runs["runs"].as_array().into_iter().flatten().find(|r| {
+                r["job"] == job.as_str() && r["state"] != "running" && !r["result"].is_null()
+            });
             Ok(match done {
                 Some(run) => Ok(run.clone()),
                 None => Err(format!("{runs}")),

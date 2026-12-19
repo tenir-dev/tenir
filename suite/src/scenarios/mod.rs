@@ -35,14 +35,18 @@ use anyhow::bail;
 use crate::cluster::Cluster;
 
 /// In the order a fresh cluster needs them: the hold before anything is
-/// built, the removal after the build, the adoption over the Agent
-/// Substrate the build left, and the first task on the platform.
+/// built, the removal of Tenir right after the build, whose AX it needs, the
+/// failed build (which prunes AX), the adoption over the Agent Substrate the
+/// build left, and the first task on the platform. A scenario that starts
+/// from a fresh record starts without AX and the worker pool
+/// (`common::take_the_task_side_away`); the scenarios of `agent-first`'s
+/// platform go on from it and are not reordered.
 pub const ALL: &[&str] = &[
     "argo-cd-reads-the-record",
     "hold",
     "build-from-empty",
-    "build-fails-midway",
     "remove-keeper",
+    "build-fails-midway",
     "adopt-existing",
     "first-task",
     "fault-version",

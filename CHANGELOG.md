@@ -77,6 +77,7 @@ On 2026-12-19, on a GKE cluster of one node of 12 CPUs and 32 GB, with Kubernete
   - The GKE guide no longer says that everything in it was tested: its way to snapshots on Cloud Storage was not.
   - The roadmap says two GKE nodes, and the docs index no longer counts seven decision records.
   - Onboarding by hand names its own read Secret, and the CLI reference lists the hidden command `sample-image`.
+- **A run's log, which `tenir runs` shows and the engine explains a failure with, keeps the agent's first lines**, which the worker's log can hold before the runner's record that the command started. It holds the agent's own lines, as a run's output does, and the runner's exit record when the command exited.
 
 ### Known limits
 

@@ -360,6 +360,28 @@ fn charters_renamed(mut files: Files, here: &str, there: &str) -> Files {
     files
 }
 
+/// What a scenario before may have left that a fresh record does not hold:
+/// AX and the worker pool. The keeper surveys `ax-system`, finds an AX its
+/// record does not hold and calls it foreign, so the build stops at once.
+/// Both packs lay down a namespace and everything else of them in it; the
+/// only objects outside the two namespaces are AX's ClusterRole and
+/// ClusterRoleBinding `ax-server`, which a build applies again and the
+/// survey does not read, so they stay. Agent Substrate (`ate-system`) stays:
+/// a build takes it over, and `substrate-upgrade` removes it when it needs
+/// the cluster without it.
+pub fn take_the_task_side_away(cluster: &Cluster) -> anyhow::Result<()> {
+    cluster.kubectl(&[
+        "delete",
+        "namespace",
+        "ax-system",
+        "tenir-workers",
+        "--ignore-not-found",
+        "--timeout=10m",
+    ])?;
+    println!("  no AX and no worker pool on the cluster");
+    Ok(())
+}
+
 /// A fresh record from the build fixture, the pack images the plan needs in
 /// the kind registry, Tenir installed as `tenir install` has it, and, when
 /// `publish`, the record on the cluster's Git server.
@@ -399,6 +421,7 @@ pub fn prepare_from(
     let record = Record::create(&files)?;
     if publish {
         record.publish(cluster)?;
+        take_the_task_side_away(cluster)?;
     }
     install_tenir(cluster, &inputs.keeper_image, argo)?;
     println!("  Tenir is installed");
