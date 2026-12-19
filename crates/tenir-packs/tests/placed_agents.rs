@@ -25,7 +25,7 @@ use tenir_record::values::{ImageRef, WorkloadRef};
 use tenir_record::{Name, RecordPath, Snapshot};
 
 /// The keeper's own image in the fixture, which every driver runs.
-const KEEPER_IMAGE: &str = "ghcr.io/tenir-dev/tenir:0.8.2";
+const KEEPER_IMAGE: &str = "ghcr.io/tenir-dev/tenir:0.9.0";
 
 const NOTES: &str = "ghcr.io/acme/agents/notes@sha256:7a1c3e5f90b2d4f6a8c0e1b3d5f7092a4c6e8f0b1d3f5a7c9e0b2d4f6a8c1e3f";
 const INTAKE: &str = "ghcr.io/acme/agents/intake@sha256:c4e6a8b0d2f4a6c8e0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a4c6";

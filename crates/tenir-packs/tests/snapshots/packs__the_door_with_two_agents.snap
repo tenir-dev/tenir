@@ -1664,7 +1664,7 @@ spec:
         - "65536"
         - --issuer
         - https://kubernetes.default.svc.cluster.local
-        image: ghcr.io/tenir-dev/tenir:0.8.2
+        image: ghcr.io/tenir-dev/tenir:0.9.0
         name: key-relay
         resources:
           limits:
