@@ -2,7 +2,7 @@
 
 This guide takes you from a Google Cloud project to a task that Tenir keeps on Google Kubernetes Engine (GKE), and then through an upgrade. It is for ops who want to try Tenir on GKE.
 
-Everything here was tested, except where a section says it was not. Onboarding was run with the released `tenir` 0.8.2, on 2026-12-10, on a cluster of two nodes. The upgrade was run with test builds of Tenir, on 2026-12-04, on a cluster of one node. The commands and outputs are the ones from those runs, with names replaced by placeholders such as `<project>`. What was not tested is listed at the end.
+Everything here was tested, except where a section says it was not. Onboarding was run with the released `tenir` 0.8.2, on 2026-12-10, on a cluster of two nodes. The upgrade was run with test builds of Tenir, on 2026-12-04, on a cluster of one node. The commands and outputs are the ones from those runs, with names replaced by placeholders such as `<project>`. The agent's run was made on 2026-12-19, with a build of `main`, on a cluster of one node. What was not tested is listed at the end.
 
 ## What was tested
 
@@ -13,6 +13,7 @@ Everything here was tested, except where a section says it was not. Onboarding w
 | The bucket for snapshots | Onboarding: a Cloud Storage bucket, through its S3 interface, which refused Agent Substrate's uploads ([#184](https://github.com/tenir-dev/tenir/issues/184)). The upgrade: RustFS, an S3-compatible store, run in the cluster over plain HTTP |
 | Onboarding | `tenir onboard` 0.8.2, from the cluster with nothing of Tenir's on it to the sample task kept, with the registry's Secrets made with `kubectl` and the images copied with `tenir copy-images` |
 | An upgrade | Agent Substrate from v1.0.0 to v1.0.1, with Tenir moving itself first, in 40 minutes |
+| An agent | The onboarding test with its agent part, on one `e2-standard-8`-class node of 12 CPUs and 32 GB, Kubernetes 1.37.3, Artifact Registry as the registry, Agent Substrate v1.0.1, RustFS 1.0.7 in the cluster as the store, a build of `main` at `5fa04b2`: from the empty cluster to an agent kept and called, in 1 hour 17 minutes. [Agents on GKE](#agents-on-gke) says what it showed |
 
 ## 1. Make the cluster and the registry
 
@@ -512,6 +513,27 @@ Each `e2-standard-4` node had about 3.3 CPUs free: 3392m on one and 3203m on the
 
 `atelet` ran on both nodes, and on both it loaded the nodes' image credential provider (`Loaded image credential providers … providers: ["auth-provider-gcp"]`). Each pulled from the private repository through it (`Resolved image credentials from credential provider`): the first node AX's canary image, the second the sample's wrapped image, for its two runs. Preflight adds the nodes' room together, and does not check that one node has room for the database, which asks 2010m CPU alone; here each node had.
 
+### Agents on GKE
+
+On 2026-12-19 the onboarding test with its agent part, `suite/onboard.sh --agent`, ran on a GKE cluster, from an empty cluster to an agent kept and called, with nothing done by hand: two commands typed by the test, 1 hour 17 minutes. The cluster had one node of 12 CPUs and 32 GB, Kubernetes 1.37.3. The registry was Artifact Registry, read as the rest of this guide describes. Agent Substrate was v1.0.1, as Tenir's pack installs it, and Tenir was the build of `main` at `5fa04b2`. The sample task was kept 16 minutes 33 seconds after the start. The test then took the [first-agent guide](first-agent.md)'s steps, with real pull requests on a private record: the charter's change, `tenir declare --agent`, the card, `tenir accept`, five of Tenir's pull requests approved as ops (15 minutes 58 seconds until the agent was placed), the trial and the callers let in, the door seen to serve it, and a scenario added, after which the agent was kept, 3 runs of 3.
+
+What it showed:
+
+- **Calls.** From a pod named in the agent's callers, through the door: `POST` gave `201` and `GET` `200`. From a pod the agent does not list: `403`. From a task of the same team named in `serve.callers`: its run got status `200` with the agent's answer.
+- **Suspend and resume.** A session left idle for its `suspendAfter`, 10 minutes, was suspended. One `GET` resumed it with the note it had kept, 0.15 seconds from the request sent to the answer, in one request. Tenir's own proof read the agent's ready path 0.1 seconds after a suspend, within its `resumeWithin` of 8 seconds.
+- **A new version.** A new image was placed beside the one that serves, proven by its scenarios, then given to new sessions. A session of the first version kept its note.
+- **A replaced worker.** The worker pod that held a session was deleted. The next call of that session answered with its note 4 seconds later, from another worker.
+- **The issuer.** The cluster's API server names its own issuer of service account tokens. Tenir read it, and the door's install carried it, as the [security model](../security-model.md#ax-and-agent-substrate) and the packs reference describe. This was the first run on a cluster whose issuer is not Kubernetes' own.
+
+What the cluster needs, as found:
+
+- **The snapshot store.** Cloud Storage's S3 interface still refuses Agent Substrate's uploads ([#184](https://github.com/tenir-dev/tenir/issues/184)), so the store was RustFS 1.0.7, run inside the cluster over plain HTTP, named through the charter's `snapshotStorage` settings.
+- **The database volume.** Agent Substrate's database volume asks for 500Gi unless the charter names a size, and a cloud account's disk quota may refuse that: the build then waits 30 minutes and is undone ([#361](https://github.com/tenir-dev/tenir/issues/361)). The charter of this run named `databaseVolume: { size: "50Gi" }`.
+- **Room.** With the sample task, the agent, the task that calls it and the draft's room, the worker pool grew to five workers, and the whole platform asked for about 7 CPUs.
+- **Workflow minutes.** A private record on GitHub's runners spends the account's workflow minutes for every change the gate judges ([#367](https://github.com/tenir-dev/tenir/issues/367)).
+
+This run did not show more than one node (a session resumed on another node), a store outside the cluster or over TLS, Cloud Storage as the store, the 8-second promise under load or with a large image, callers outside the cluster, or a second team's agent. A new version going back, held, refused or failing its proof is shown by the keeper's own tests only.
+
 ## 5. Upgrade
 
 A newer Tenir release can pin newer components. The keeper then moves itself and the platform, one pull request per step. [Upgrading](upgrading.md) explains how. On GKE:
@@ -567,11 +589,12 @@ If a step fails, answering `retry` runs the step again: Tenir deletes its Jobs, 
 ## 6. What is not proven on GKE
 
 - More than two nodes, or nodes of other sizes.
-- A sandbox snapshotted on one node and resumed on another. In the test, no snapshot was written, since Cloud Storage refused the upload.
+- A sandbox snapshotted on one node and resumed on another. In the onboarding test, no snapshot was written, since Cloud Storage refused the upload. In the agents' run, one node held every session.
 - An upgrade that changes the database, as a minor release would. The tested upgrade was a patch release, so the schema stayed the same.
 - An undo or a restore. No step failed in the tested upgrade ([#193](https://github.com/tenir-dev/tenir/issues/193)).
 - A bucket of a real provider, over TLS. The tested store ran in the cluster over plain HTTP.
-- Snapshots written through the charter's new settings. The S3 way of step 2 ran, with Cloud Storage's S3 interface, which refused the uploads ([#184](https://github.com/tenir-dev/tenir/issues/184)); the GCS way has not run.
+- Snapshots to Cloud Storage. The S3 way of step 2 ran with Cloud Storage's S3 interface, which refused the uploads ([#184](https://github.com/tenir-dev/tenir/issues/184)); the GCS way has not run. Through the charter's `snapshotStorage` settings, the agents' run wrote its snapshots to RustFS in the cluster.
+- What [Agents on GKE](#agents-on-gke) lists as not shown: the 8-second promise under load or with a large image, callers outside the cluster, a second team's agent.
 - The step `images` reading a private mirror on the cluster ([#268](https://github.com/tenir-dev/tenir/issues/268)): the tested 0.8.2 read it as anyone, so it could not check the Artifact Registry repository.
 - A Kubernetes other than GKE, on Google or anywhere else, apart from kind.
 
