@@ -890,8 +890,17 @@ async fn place_notes<'c>(
             .flatten()
             .context("the fixture's declaration")?,
     )?;
-    let (record, inputs) =
+    let (record, mut inputs) =
         common::prepare_from(cluster, files, true, common::ArgoImages::Installed)?;
+    // This checkout's image goes by one name in these scenarios: the
+    // release's tag it is loaded under. `prepare_from` gives the keeper the
+    // name the suite built it into, and the keeper renders that name into
+    // AX's `tenirImage` (its database's init container, the wrap and the run
+    // driver's Jobs, the credential restart): a pod that names it so makes
+    // its node's kubelet pull it, and from then on that kubelet verifies the
+    // tag against ghcr.io for the next pod, which does not exist for a
+    // release not published yet.
+    inputs.keeper_image = tenir.clone();
     registry_secrets(cluster)?;
     trace.say("ops made tenir-registry-push and tenir-registry-pull in tenir-system, as onboarding asks, and nowhere else");
 
@@ -908,8 +917,9 @@ async fn place_notes<'c>(
     // charter's registry reached over plain HTTP.
     //
     // The stage Job runs this checkout's image as loaded, under the
-    // release's tag, never as the keeper names it (`TENIR_SUITE_IMAGE`, in
-    // the kind registry): a kubelet that pulls that image with the Job's
+    // release's tag, which is also the name the keeper's inputs carry here,
+    // never the name it was built into (`TENIR_SUITE_IMAGE`, in the kind
+    // registry): a kubelet that pulls that image with the Job's
     // pull Secret records the pull, and from then on verifies the image on
     // that node for every pod; the door's key relay, which has no such
     // Secret, then pulls the release's tag from ghcr.io, the published
@@ -3833,6 +3843,26 @@ fn tenir_image_held(cluster: &Cluster, trace: &Trace, named: &str, id: &str) -> 
             "before the build, {node} holds {named} as {held}, not this checkout's {id}: the door's key relay or the driver on {node} would run another image"
         );
     }
+    let otherwise = pods_naming_otherwise(cluster, named)?;
+    let built = std::env::var("TENIR_SUITE_IMAGE").context("TENIR_SUITE_IMAGE is not set")?;
+    let repository = image_repository(&built);
+    ensure!(
+        otherwise.is_empty(),
+        "before the build, pods named this checkout's image otherwise than {named}, so their nodes' kubelets pulled it and will pull the published {named} for the door and the driver: {}",
+        otherwise.join("; ")
+    );
+    trace.say(format!(
+        "before the build, each of the nodes {} holds {named} as this checkout's image {id}, and no pod has named that image otherwise ({repository} or another tag): no kubelet pulled it, so none will pull the published {named} for the door's key relay or the driver",
+        nodes.join(", ")
+    ));
+    Ok(())
+}
+
+/// The containers of pods in the cluster that name this checkout's image by
+/// the repository it was built into (`TENIR_SUITE_IMAGE`) and not as
+/// `named`, the release's tag it is loaded under, as `<namespace>/<pod> on
+/// <node> names <image>`.
+fn pods_naming_otherwise(cluster: &Cluster, named: &str) -> anyhow::Result<Vec<String>> {
     let built = std::env::var("TENIR_SUITE_IMAGE").context("TENIR_SUITE_IMAGE is not set")?;
     let repository = image_repository(&built);
     let pods: Value =
@@ -3855,16 +3885,28 @@ fn tenir_image_held(cluster: &Cluster, trace: &Trace, named: &str, id: &str) -> 
             }
         }
     }
-    ensure!(
-        otherwise.is_empty(),
-        "before the build, pods named this checkout's image otherwise than {named}, so their nodes' kubelets pulled it and will pull the published {named} for the door and the driver: {}",
-        otherwise.join("; ")
-    );
-    trace.say(format!(
-        "before the build, each of the nodes {} holds {named} as this checkout's image {id}, and no pod has named that image otherwise ({repository} or another tag): no kubelet pulled it, so none will pull the published {named} for the door's key relay or the driver",
-        nodes.join(", ")
-    ));
-    Ok(())
+    Ok(otherwise)
+}
+
+/// Looks, every 10 s and for as long as it is polled, for a pod that names
+/// this checkout's image otherwise than `named`, and gives the failure that
+/// names it. For a build that waits on pods (AX's, the wrap's), run beside
+/// it, so that a stray name fails the scenario at once with its pod instead
+/// of at the wait's limit.
+async fn stray_image_name(cluster: &Cluster, named: &str) -> anyhow::Error {
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        match pods_naming_otherwise(cluster, named) {
+            Ok(otherwise) if otherwise.is_empty() => {}
+            Ok(otherwise) => {
+                return anyhow::anyhow!(
+                    "pods name this checkout's image otherwise than {named}, so their nodes' kubelets pulled it and will pull the published {named} for the next pod that names the tag: {}",
+                    otherwise.join("; ")
+                );
+            }
+            Err(e) => return e.context("looking for pods that name this checkout's image"),
+        }
+    }
 }
 
 /// An image's repository: its name without tag or digest.

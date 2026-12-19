@@ -132,7 +132,8 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
                 &url,
                 "--json",
             ])?)?;
-            let done = runs
+            // `tenir runs --json` prints the workload, its runs and its proof.
+            let done = runs["runs"]
                 .as_array()
                 .into_iter()
                 .flatten()
