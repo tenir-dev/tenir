@@ -2,7 +2,7 @@
 
 This guide takes you from a Google Cloud project to a task that Tenir keeps on Google Kubernetes Engine (GKE), and then through an upgrade. It is for ops who want to try Tenir on GKE.
 
-What is here was tested, except where a section says it was not; the list at the end gathers what was not. Onboarding was run with the released `tenir` 0.8.2, on 2026-12-10, on a cluster of two nodes. The upgrade was run with test builds of Tenir, on 2026-12-04, on a cluster of one node. The commands and outputs are the ones from those runs, with names replaced by placeholders such as `<project>`. The agent's run was made on 2026-12-19, with a build of `main`, on a cluster of one node.
+What is here was tested, except where a section says it was not; the list at the end gathers what was not. Onboarding was run with the released `tenir` 0.8.2, on 2026-12-10, on a cluster of two nodes. The upgrade was run with test builds of Tenir, on 2026-12-04, on a cluster of one node. The commands and outputs are the ones from those runs, with names replaced by placeholders such as `<project>`. The agent's run was made on 2026-12-19, with a build of `main`, on a cluster of one node, and made again the same day with the release's candidate build, `tenir 0.9.0`, on a new cluster.
 
 ## What was tested
 
@@ -13,7 +13,7 @@ What is here was tested, except where a section says it was not; the list at the
 | The bucket for snapshots | Onboarding: a Cloud Storage bucket, through its S3 interface, which refused Agent Substrate's uploads ([#184](https://github.com/tenir-dev/tenir/issues/184)). The upgrade: RustFS, an S3-compatible store, run in the cluster over plain HTTP |
 | Onboarding | `tenir onboard` 0.8.2, from the cluster with nothing of Tenir's on it to the sample task kept, with the registry's Secrets made with `kubectl` and the images copied with `tenir copy-images` |
 | An upgrade | Agent Substrate from v1.0.0 to v1.0.1, with Tenir moving itself first, in 40 minutes |
-| An agent | The onboarding test with its agent part, on one node of 12 CPUs and 32 GB, Kubernetes 1.37.3, Artifact Registry as the registry, Agent Substrate v1.0.1, RustFS 1.0.7 in the cluster as the store, a build of `main` at `5fa04b2`: from the empty cluster to an agent kept and called, in 1 hour 17 minutes. [Agents on GKE](#agents-on-gke) says what it showed |
+| An agent | The onboarding test with its agent part, on one node of 12 CPUs and 32 GB, Kubernetes 1.37.3, Artifact Registry as the registry, Agent Substrate v1.0.1, RustFS 1.0.7 in the cluster as the store, a build of `main` at `5fa04b2`: from the empty cluster to an agent kept and called, in 1 hour 17 minutes. Then the same with the release's candidate build, `tenir 0.9.0`, on a new cluster: all twelve agent steps passed. [Agents on GKE](#agents-on-gke) says what they showed |
 
 ## 1. Make the cluster and the registry
 
@@ -348,7 +348,7 @@ This way has not been tried with Tenir yet.
 
 ### Snapshots in an S3 bucket
 
-Any bucket that speaks S3 and that the cluster reaches, except, for now, Cloud Storage's S3 interface. The onboarding test of 0.8.2 gave a Cloud Storage bucket and its HMAC keys, with `AWS_ENDPOINT_URL=https://storage.googleapis.com`. Preflight was met, but the plugin's upload of the first snapshot got `403` from Cloud Storage, and Agent Substrate marked the snapshot's sandbox as crashed; the bucket stayed empty. The same keys put and deleted an object with the AWS CLI from a pod, so the keys and their rights were sound: the fault is in how the plugin signs its requests ([#184](https://github.com/tenir-dev/tenir/issues/184)). The task was still kept: its runs do not need a snapshot. For a bucket on Google Cloud, use [Snapshots on GCS](#snapshots-on-gcs) instead.
+Any bucket that speaks S3 and that the cluster reaches, except, for now, Cloud Storage's S3 interface. The onboarding test of 0.8.2 gave a Cloud Storage bucket and its HMAC keys, with `AWS_ENDPOINT_URL=https://storage.googleapis.com`. Preflight was met, but the plugin's upload of the first snapshot got `403` from Cloud Storage, and Agent Substrate marked the snapshot's sandbox as crashed; the bucket stayed empty. The same keys put and deleted an object with the AWS CLI from a pod, so the keys and their rights were sound: the fault is in how the plugin signs its requests ([#184](https://github.com/tenir-dev/tenir/issues/184), upstream [agent-substrate/substrate#4086](https://github.com/agent-substrate/substrate/issues/4086)). The task was still kept: its runs do not need a snapshot. For a bucket on Google Cloud, use [Snapshots on GCS](#snapshots-on-gcs) instead.
 
 The upgrade's test ran its own store in the cluster: RustFS 1.0.7 in its own namespace, over plain HTTP, at `http://<service>.<namespace>.svc.cluster.local:9000`. Agent Substrate wrote its snapshots there and deleted them when the tasks ended. The test's store had no volume, so it kept nothing across a restart. That is fine for a test, and not for keeping snapshots.
 
@@ -532,7 +532,9 @@ What the cluster needs, as found:
 - **Room.** With the sample task, the agent, the task that calls it and the draft's room, the worker pool grew to five workers, and the whole platform asked for about 7 CPUs.
 - **Workflow minutes.** A private record on GitHub's runners spends the account's workflow minutes for every change the gate judges. When the minutes run out, the gate's run does not start, and the status still says that the pull request waits for the gate ([#367](https://github.com/tenir-dev/tenir/issues/367)).
 
-This run did not show more than one node (a session resumed on another node), a store outside the cluster or over TLS, Cloud Storage as the store, the 8-second promise under load or with a large image, callers outside the cluster, or a second team's agent. A new version going back, held, refused or failing its proof is shown by the keeper's own tests only.
+The same day, the same test ran again with the release's candidate build, `tenir 0.9.0`, on a new cluster of the same shape, with nothing done by hand. The sample task was kept 15 minutes 37 seconds after the start, and all twelve steps of the agent part passed. The idle session resumed with its note 0.16 seconds from the request sent to the answer.
+
+These runs did not show more than one node (a session resumed on another node), a store outside the cluster or over TLS, Cloud Storage as the store, the 8-second promise under load or with a large image, callers outside the cluster, or a second team's agent. A new version going back, held, refused or failing its proof is shown by the keeper's own tests only.
 
 ## 5. Upgrade
 
@@ -588,12 +590,12 @@ If a step fails, answering `retry` runs the step again: Tenir deletes its Jobs, 
 
 ## 6. What is not proven on GKE
 
-- More than two nodes, or nodes of other sizes. The sizes tried: two nodes of 4 vCPUs and 16 GB, one of 8 vCPUs and 32 GB, and one of 12 CPUs and 32 GB.
-- A sandbox snapshotted on one node and resumed on another. In the onboarding test, no snapshot was written, since Cloud Storage refused the upload. In the agents' run, one node held every session.
+- More than two nodes, or nodes of other sizes. The sizes tried: two nodes of 4 vCPUs and 16 GB, one of 8 vCPUs and 32 GB, and one of 12 CPUs and 32 GB, in two runs.
+- A sandbox snapshotted on one node and resumed on another. In the onboarding test, no snapshot was written, since Cloud Storage refused the upload. In the agents' runs, one node held every session.
 - An upgrade that changes the database, as a minor release would. The tested upgrade was a patch release, so the schema stayed the same.
 - An undo or a restore. No step failed in the tested upgrade ([#193](https://github.com/tenir-dev/tenir/issues/193)).
 - A bucket of a real provider, over TLS. The tested store ran in the cluster over plain HTTP.
-- Snapshots to Cloud Storage. The S3 way of step 2 ran with Cloud Storage's S3 interface, which refused the uploads ([#184](https://github.com/tenir-dev/tenir/issues/184)); the GCS way has not run. Through the charter's `snapshotStorage` settings, the agents' run wrote its snapshots to RustFS in the cluster.
+- Snapshots to Cloud Storage. The S3 way of step 2 ran with Cloud Storage's S3 interface, which refused the uploads ([#184](https://github.com/tenir-dev/tenir/issues/184)); the GCS way has not run. Through the charter's `snapshotStorage` settings, the agents' runs wrote their snapshots to RustFS in the cluster.
 - What [Agents on GKE](#agents-on-gke) lists as not shown: the 8-second promise under load or with a large image, callers outside the cluster, a second team's agent.
 - The step `images` reading a private mirror on the cluster ([#268](https://github.com/tenir-dev/tenir/issues/268)): the tested 0.8.2 read it as anyone, so it could not check the Artifact Registry repository.
 - A Kubernetes other than GKE, on Google or anywhere else, apart from kind.

@@ -34,7 +34,7 @@ A record describes the decision as the code holds it. When the code changes what
 | --- | --- | --- |
 | [0001](0001-code-decides-the-model-drafts.md) | Code decides and applies; the model drafts, explains and authors. | Accepted |
 | [0002](0002-no-cluster-wide-write.md) | Tenir never holds cluster-wide write access. | Accepted |
-| [0003](0003-the-repository-ci-is-the-gate.md) | The repository's CI is the gate. | Accepted, amended on 2026-11-21 |
+| [0003](0003-the-repository-ci-is-the-gate.md) | The repository's CI is the gate. | Accepted, amended on 2026-11-21, 2026-11-28 and 2026-12-01 |
 | [0004](0004-a-run-does-not-need-tenir.md) | A run does not need Tenir. | Accepted |
 | [0005](0005-one-release-one-set-of-pins.md) | One Tenir release carries one set of pins. | Accepted |
 | [0006](0006-outside-systems-through-adapters.md) | Outside systems are touched through adapters. | Accepted |
