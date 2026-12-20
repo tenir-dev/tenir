@@ -144,8 +144,21 @@ fn gate() -> Box<GateFn> {
                 .map(|p| p.release.clone())
                 .unwrap_or_default()
         };
-        // The gate judges with the newer of the base's release and the head's.
-        let packs = packs_for(&release(&base).max(release(&head)));
+        // The gate judges with the newer of the base's release and the head's,
+        // compared by their numbers as `tenir follows` does, so that 0.10.0
+        // is newer than 0.9.0.
+        let numbers = |s: &str| -> Vec<u64> {
+            s.split('.')
+                .map(|part| part.parse().unwrap_or_default())
+                .collect()
+        };
+        let (base, head) = (release(&base), release(&head));
+        let newer = if numbers(&head) > numbers(&base) {
+            head
+        } else {
+            base
+        };
+        let packs = packs_for(&newer);
         let asked = tenir_packs::gate::Asked {
             actor: input.actor,
             pushers: Some(input.pushers),

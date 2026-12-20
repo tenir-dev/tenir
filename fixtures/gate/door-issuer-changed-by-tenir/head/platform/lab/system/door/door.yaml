@@ -146,7 +146,7 @@ spec:
         - "65536"
         - --issuer
         - https://issuer.example.com/v1/projects/acme/locations/europe-west1/clusters/lab
-        image: ghcr.io/tenir-dev/tenir:0.8.2
+        image: ghcr.io/tenir-dev/tenir:0.9.0
         name: key-relay
         resources:
           limits:

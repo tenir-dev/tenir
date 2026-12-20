@@ -1,7 +1,7 @@
 kind: Platform
 version: v1alpha1
 cluster: lab
-release: "0.8.2"
+release: "0.9.0"
 components:
 - name: agent-substrate
   pack: agent-substrate
@@ -20,9 +20,9 @@ components:
   - growth/release-helper
 - name: tenir
   pack: tenir
-  version: v0.8.2
+  version: v0.9.0
   parameters:
-    image: ghcr.io/tenir-dev/tenir:0.8.2
+    image: ghcr.io/tenir-dev/tenir:0.9.0
     recordRepository: https://github.com/acme/record.git
   reason: Ops set the keeper up to carry it.
   workloads:
