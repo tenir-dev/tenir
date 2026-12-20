@@ -1438,6 +1438,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "granit-parser"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c0c9c8d86604ffb2ea33fd74af1c56902afeabd6570996f27088cd56cbcdaec"
+dependencies = [
+ "smallvec",
+]
+
+[[package]]
 name = "h2"
 version = "0.4.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2111,7 +2120,7 @@ dependencies = [
  "rustls-platform-verifier",
  "secrecy",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 2.2.0",
  "serde_json",
  "thiserror",
  "tokio",
@@ -3427,7 +3436,24 @@ dependencies = [
  "annotate-snippets",
  "base64 0.23.1",
  "encoding_rs_io",
- "granit-parser",
+ "granit-parser 2.2.0",
+ "nohash-hasher",
+ "num-traits",
+ "serde_core",
+ "smallvec",
+ "zmij",
+]
+
+[[package]]
+name = "serde-saphyr"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5587fbafefea75483aab6909a20bb990d235b20b98e9d021e41c761cc9b38d02"
+dependencies = [
+ "annotate-snippets",
+ "base64 0.23.1",
+ "encoding_rs_io",
+ "granit-parser 3.1.1",
  "nohash-hasher",
  "num-traits",
  "serde_core",
@@ -3762,7 +3788,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -3785,7 +3811,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "sha2 0.11.3",
  "socket2",
@@ -3821,7 +3847,7 @@ dependencies = [
  "jiff 1.1.1",
  "reqwest",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "tempfile",
  "tenir-charter",
@@ -3852,7 +3878,7 @@ name = "tenir-charter"
 version = "0.9.0"
 dependencies = [
  "serde",
- "serde-saphyr",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "tenir-packs",
  "tenir-record",
@@ -3967,7 +3993,7 @@ dependencies = [
  "ring",
  "rustls",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
@@ -4018,7 +4044,7 @@ dependencies = [
  "minijinja",
  "regex",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
@@ -4037,7 +4063,7 @@ dependencies = [
  "regex",
  "schemars",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "serde_path_to_error",
  "sha2 0.11.3",
@@ -4068,7 +4094,7 @@ dependencies = [
  "regex",
  "rustls",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
@@ -4122,7 +4148,7 @@ dependencies = [
  "protox",
  "rcgen",
  "rustls",
- "serde-saphyr",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "tempfile",
  "tenir-ax",
@@ -4148,7 +4174,7 @@ dependencies = [
  "kube",
  "reqwest",
  "rustls",
- "serde-saphyr",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
