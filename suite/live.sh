@@ -111,7 +111,8 @@ else
   # A worker of Agent Substrate fetches a run's image from its own pod, where
   # localhost is the pod: it needs the registry's address on the cluster's
   # network.
-  wrapped="$("${suite}/cluster/registry-address.sh" "${cluster}")/${wrapped#*/}"
+  inside="$("${suite}/cluster/registry-address.sh" "${cluster}")"
+  wrapped="${inside}/${wrapped#*/}"
   echo "the Tenir image: ${image}"
   echo "the Python image: ${python_image}, wrapped as ${wrapped}"
   echo "the echo image: ${echo_image}"
@@ -129,6 +130,12 @@ else
 
   cluster_env=(TENIR_TEST_KUBECONFIG="${KUBECONFIG}" TENIR_TEST_CONTEXT="${context}")
   wrap_env=(TENIR_TEST_REGISTRY_PATH="${registry}/tenir" TENIR_TEST_WRAP_ENDPOINT="${registry}=http://kind-registry:5000")
+  # A charter whose tasks run names the registry so too. The trial's Jobs
+  # reach it there, and the declared image, named as this machine names it, by
+  # the registry's name in the cluster.
+  charter_env=(TENIR_TEST_REGISTRY_PATH="${inside}/tenir"
+    TENIR_TEST_WRAP_ENDPOINT="${registry}=http://kind-registry:5000,${inside}=http://${inside}"
+    TENIR_TEST_HOST_ENDPOINT="${inside}=http://${registry}")
   placed_env=(TENIR_TEST_AX="${ax}" TENIR_TEST_TENIR_IMAGE="${image}"
     TENIR_TEST_WRAPPED_IMAGE="${wrapped}" TENIR_TEST_WORKLOAD_IMAGE="${python_image}")
 
@@ -150,8 +157,8 @@ else
     "run_room|tenir-keeper|run_room_live|${cluster_env[*]} ${placed_env[*]}"
     "schedule|tenir-keeper|schedule_live|${cluster_env[*]} ${placed_env[*]}"
     "wrap_job|tenir-keeper|wrap_job|${cluster_env[*]} TENIR_TEST_TENIR_IMAGE=${image} TENIR_TEST_WRAP_IMAGE=${python_image} TENIR_TEST_WRAP_RUNNER=${runner} TENIR_TEST_WRAP_TO=${registry}/tenir ${wrap_env[*]}"
-    "accept|tenir-keeper|accept_live|${cluster_env[*]} TENIR_TEST_AX=${ax} TENIR_TEST_TENIR_IMAGE=${image} TENIR_TEST_WORKLOAD_IMAGE=${echo_image} ${wrap_env[*]}"
-    "trial|tenir-keeper|trial_live|${cluster_env[*]} TENIR_TEST_AX=${ax} TENIR_TEST_TENIR_IMAGE=${image} TENIR_TEST_TRIAL_IMAGE=${echo_image} ${wrap_env[*]}"
+    "accept|tenir-keeper|accept_live|${cluster_env[*]} TENIR_TEST_AX=${ax} TENIR_TEST_TENIR_IMAGE=${image} TENIR_TEST_WORKLOAD_IMAGE=${echo_image} ${charter_env[*]}"
+    "trial|tenir-keeper|trial_live|${cluster_env[*]} TENIR_TEST_AX=${ax} TENIR_TEST_TENIR_IMAGE=${image} TENIR_TEST_TRIAL_IMAGE=${echo_image} ${charter_env[*]}"
     "engine|tenir-keeper|engine_live|${cluster_env[*]} TENIR_TEST_TENIR_IMAGE=${image} TENIR_TEST_WORKLOAD_IMAGE=${python_image}"
   )
 fi

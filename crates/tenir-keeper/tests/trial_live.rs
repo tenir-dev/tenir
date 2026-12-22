@@ -11,9 +11,10 @@
 //! `http://127.0.0.1:18080` through a port-forward, `TENIR_TEST_TENIR_IMAGE`
 //! a Tenir image with this checkout's run driver and wrap, and
 //! `TENIR_TEST_TRIAL_IMAGE` the image to declare. `TENIR_TEST_REGISTRY_PATH`
-//! is the charter's registry, such as `localhost:5001/tenir`, and
-//! `TENIR_TEST_WRAP_ENDPOINT`, such as `localhost:5001=http://kind-registry:5000`,
-//! where pods reach it.
+//! is the charter's registry, under a name that a worker's own pod reaches it
+//! by. `TENIR_TEST_WRAP_ENDPOINT` says where the trial's Jobs reach a
+//! registry, such as `localhost:5001=http://kind-registry:5000`, with a comma
+//! between two, and `TENIR_TEST_HOST_ENDPOINT` where this machine does.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -250,7 +251,11 @@ async fn a_declaration_is_wrapped_tried_and_drafted() {
     let kubeconfig = Path::new(&kubeconfig);
     let mut settings = TrialSettings::new(tenir, ax);
     settings.job_ax = "http://ax-server.ax-system.svc:8080".into();
-    settings.job_endpoints = vec![endpoint.parse().unwrap()];
+    let endpoints = |list: &str| list.split(',').map(|e| e.parse().unwrap()).collect();
+    settings.job_endpoints = endpoints(&endpoint);
+    if let Some(here) = var("TENIR_TEST_HOST_ENDPOINT") {
+        settings.endpoints = endpoints(&here);
+    }
     let trials = ClusterTrials {
         reader: Reader::from_kubeconfig(kubeconfig, Some(&context))
             .await
