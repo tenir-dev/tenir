@@ -10,12 +10,12 @@ here="$(cd "$(dirname "$0")" && pwd)"
 
 kubectl create namespace "${ns}"; kubectl create namespace tenir-door; kubectl create namespace growth
 kubectl -n growth create serviceaccount assistant; kubectl -n growth create serviceaccount stranger
-{ version sa-a "${blind}"; echo ---; version sa-b "${blind}"; } > "${OUT}/versions.yaml"
+{ version sa-a; echo ---; version sa-b; } > "${OUT}/versions.yaml"
 for _ in 1 2 3 4 5 6; do kubectl apply -f "${OUT}/versions.yaml" && break; sleep 10; done
 { objectives sa-a; objectives sa-b; } | kubectl apply -f -
 for v in sa-a sa-b; do
-  kubectl -n "${ns}" wait llmisvc/$v --for=condition=WorkloadsReady --timeout=300s && fact "$v: WorkloadsReady" || fact "$v: workloads NOT ready in 300 s"
-  kubectl -n "${ns}" wait llmisvc/$v --for=condition=SchedulerWorkloadReady --timeout=180s && fact "$v: picker ready"
+  kubectl -n "${ns}" wait llmisvc/$v --for=condition=Ready --timeout=300s && fact "$v: Ready" || fact "$v: NOT ready in 300 s"
+  kubectl -n "${ns}" rollout status deployment/$v-router --timeout=180s && fact "$v: router ready" || { kubectl -n "${ns}" logs deployment/$v-router --tail=30; fact "$v: router NOT ready"; }
   kubectl -n "${ns}" get llmisvc/$v -o json | jq -r '.status.conditions[] | "FACT '$v' condition \(.type)=\(.status) \(.reason // "") \(.message // "")"' | tee -a "${OUT}/facts.txt"
 done
 kubectl -n "${ns}" get all,sa,role,rolebinding,secret,inferencepools.inference.networking.k8s.io,inferenceobjectives.llm-d.ai -o name | sort | sed 's/^/FACT object /' | tee -a "${OUT}/facts.txt"
@@ -55,15 +55,11 @@ for size in 1000 40000 400000 1000000 3000000; do
 done
 
 fact "each class: $(python3 "${here}/load.py" "${url}" "${PRIVATE}/assistant.token" 20 6 "${OUT}/classes.jsonl" chat,documents,batch,none)"
-kubectl create clusterrolebinding metrics-reader --clusterrole=cluster-admin --serviceaccount=growth:assistant >/dev/null
 epp() { # version
-  local pod; pod="$(kubectl -n "${ns}" get pods -o name | grep "$1.*router-scheduler" | head -1)"
+  local pod; pod="$(kubectl -n "${ns}" get pods -o name | grep "$1-router" | head -1)"
   kubectl -n "${ns}" port-forward "${pod}" 19090:9090 >/dev/null 2>&1 & local pf=$!
   sleep 3
-  for scheme in http https; do
-    curl -sk -m 10 -H "Authorization: Bearer $(kubectl -n growth create token assistant)" "${scheme}://localhost:19090/metrics" > "${OUT}/metrics-$1.txt"
-    grep -q llm_d "${OUT}/metrics-$1.txt" && break
-  done
+  curl -s -m 10 http://localhost:19090/metrics > "${OUT}/metrics-$1.txt"
   kill $pf
 }
 epp sa-a
@@ -88,13 +84,13 @@ weights sa-a=100 sa-b=0; sleep 100
 fact "back, and the version at weight 0: $(python3 "${here}/load.py" "${url}" "${PRIVATE}/assistant.token" 20 10 "${OUT}/back.jsonl" chat)"
 
 # The picker down, drained and then killed, under load.
-picker="$(kubectl -n "${ns}" get deploy -o name | grep 'sa-a.*router-scheduler')"
+picker="$(kubectl -n "${ns}" get deploy -o name | grep 'sa-a-router')"
 for how in drained killed; do
   python3 "${here}/load.py" "${url}" "${PRIVATE}/assistant.token" 150 5 "${OUT}/picker-${how}.jsonl" chat,documents > "${OUT}/picker-${how}.txt" & load=$!
   sleep 15; down=$(date +%s)
   kubectl -n "${ns}" scale "${picker}" --replicas=0 >/dev/null
   if [[ "${how}" == killed ]]; then
-    kubectl -n "${ns}" get pods -o name | grep 'sa-a.*router-scheduler' | xargs -r kubectl -n "${ns}" delete --grace-period=0 --force >/dev/null 2>&1
+    kubectl -n "${ns}" get pods -o name | grep 'sa-a-router' | xargs -r kubectl -n "${ns}" delete --grace-period=0 --force >/dev/null 2>&1
   fi
   sleep 80; kubectl -n "${ns}" scale "${picker}" --replicas=1 >/dev/null; wait $load
   fact "picker ${how}: $(cat "${OUT}/picker-${how}.txt")"
@@ -107,6 +103,16 @@ print("FACT not answered:", [(round(r["at"] - down, 1), r.get("code"), r.get("er
 print("FACT slower than 1 s to the first token:", [(round(r["at"] - down, 1), r["ttft"]) for r in slow][:12], "in all", len(slow))
 PY
   kubectl -n "${ns}" rollout status "${picker}" --timeout=180s
+done
+# A pod of the model leaves while it streams, as on a node that is drained,
+# then one is killed with no grace at all.
+for how in drained killed; do
+  python3 "${here}/load.py" "${url}" "${PRIVATE}/assistant.token" 60 5 "${OUT}/pod-${how}.jsonl" chat 100 > "${OUT}/pod-${how}.txt" & load=$!
+  sleep 15; pod="$(kubectl -n "${ns}" get pods -o name | grep 'sa-a-kserve' | head -1)"
+  if [[ "${how}" == killed ]]; then kubectl -n "${ns}" delete "${pod}" --grace-period=0 --force >/dev/null 2>&1; else kubectl -n "${ns}" delete "${pod}" --wait=false >/dev/null; fi
+  wait $load
+  fact "one of two model pods ${how}: $(cat "${OUT}/pod-${how}.txt")"
+  kubectl -n "${ns}" rollout status deployment/sa-a-kserve --timeout=180s
 done
 kubectl -n tenir-door logs deployment/door --tail=-1 > "${OUT}/door.log"
 grep -v '"why":"via_upstream"' "${OUT}/door.log" | tail -30
