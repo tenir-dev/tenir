@@ -17,7 +17,7 @@ use tenir_packs::render::door;
 use tenir_packs::{Index, Pack, render};
 use tenir_record::changelog::{CheckRecord, CheckResult};
 use tenir_record::layout::RecordPath;
-use tenir_record::platform::Component;
+use tenir_record::platform::{Component, Parameter};
 use tenir_record::{Name, Snapshot};
 
 use super::waits::{self, Cause, StepWait, Waiting};
@@ -991,6 +991,55 @@ enum PullRead {
 }
 
 impl<P: Probe + Sync> PlatformChecks<P> {
+    /// What of KServe's kinds the cluster has from someone else.
+    async fn kserve_there(&self, component: &Component) -> Found {
+        const OWN: [&str; 3] = [
+            "clusterstoragecontainers.serving.kserve.io",
+            "inferenceservices.serving.kserve.io",
+            "llminferenceservices.serving.kserve.io",
+        ];
+        // Those of a model's router, which a cluster may bring without KServe,
+        // as GKE does.
+        const ROUTER: [&str; 2] = [
+            "inferenceobjectives.llm-d.ai",
+            "inferencepools.inference.networking.k8s.io",
+        ];
+        let there = match self.kinds_there(&[&OWN[..], &ROUTER[..]].concat()).await {
+            Ok(there) => there,
+            Err(e) => {
+                return Found::Foreign {
+                    difference: format!("whether the cluster has a KServe could not be read: {e}"),
+                };
+            }
+        };
+        let (router, own): (Vec<String>, Vec<String>) = there
+            .into_iter()
+            .partition(|kind| ROUTER.contains(&kind.as_str()));
+        if !own.is_empty() {
+            return Found::Foreign {
+                difference: format!(
+                    "a KServe that Tenir did not install is on the cluster, with the kinds {}: this release's pack would replace its settings",
+                    own.join(", ")
+                ),
+            };
+        }
+        let named: Vec<&str> = match component.parameters.get("crdsInCluster") {
+            Some(Parameter::Text(names)) => names.split(',').collect(),
+            _ => Vec::new(),
+        };
+        if router.iter().all(|kind| named.contains(&kind.as_str())) {
+            return Found::Nothing;
+        }
+        Found::Foreign {
+            difference: format!(
+                "the cluster already has the kinds {}, and Tenir applies none over them. Set the parameter crdsInCluster of the component {} to \"{}\": Tenir then uses them as they are, and never upgrades or removes them",
+                router.join(", "),
+                component.name,
+                router.join(","),
+            ),
+        }
+    }
+
     /// Which of these custom resource definitions the cluster has.
     async fn kinds_there(&self, names: &[&str]) -> Result<Vec<String>, String> {
         let names: Vec<String> = names.iter().map(ToString::to_string).collect();
@@ -2526,7 +2575,7 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
             .filter_map(|r| r.claims.as_ref())
             .map(|claims| {
                 claims.claim(pack, |name| match component.parameters.get(name) {
-                    Some(tenir_record::platform::Parameter::Text(text)) => Some(text.clone()),
+                    Some(Parameter::Text(text)) => Some(text.clone()),
                     _ => None,
                 })
             })
@@ -2680,7 +2729,7 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
                 Ok(there) if there.is_empty() => Found::Nothing,
                 Ok(there) => Found::Foreign {
                     difference: format!(
-                        "the cluster already has a cert-manager, with the kind {}: Tenir uses the one that is there, never upgrades or removes it, and installs no second one",
+                        "the cluster already has a cert-manager, with the kind {}, and Tenir installs none over it. Take the component cert-manager out of the platform file: KServe then takes its certificate from the one that is there, which Tenir never upgrades or removes",
                         there.join(", ")
                     ),
                 },
@@ -2690,25 +2739,7 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
                     ),
                 },
             },
-            "kserve" => match self
-                .kinds_there(&[
-                    "clusterstoragecontainers.serving.kserve.io",
-                    "inferenceservices.serving.kserve.io",
-                    "llminferenceservices.serving.kserve.io",
-                ])
-                .await
-            {
-                Ok(there) if there.is_empty() => Found::Nothing,
-                Ok(there) => Found::Foreign {
-                    difference: format!(
-                        "a KServe that Tenir did not install is on the cluster, with the kinds {}: this release's pack would replace its settings",
-                        there.join(", ")
-                    ),
-                },
-                Err(e) => Found::Foreign {
-                    difference: format!("whether the cluster has a KServe could not be read: {e}"),
-                },
-            },
+            "kserve" => self.kserve_there(component).await,
             _ => Found::Nothing,
         }
     }

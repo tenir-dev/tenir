@@ -1,0 +1,63 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+# What KServe's controller writes, apart from its own settings: a model's
+# Deployment, its Services and the certificate it makes for each, and what it
+# says of the model. The rights are bound in each namespace that holds models,
+# by a RoleBinding that comes with the first model there, and nowhere else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: tenir-kserve-models
+rules:
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch, update]
+  - apiGroups: [""]
+    resources: [secrets, services]
+    verbs: [create, delete, patch, update]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [create, delete, patch, update]
+  - apiGroups: [serving.kserve.io]
+    resources: [llminferenceservices]
+    verbs: [create, delete, patch, update]
+  - apiGroups: [serving.kserve.io]
+    resources: [llminferenceservices/finalizers]
+    verbs: [update]
+  - apiGroups: [serving.kserve.io]
+    resources: [llminferenceservices/status]
+    verbs: [patch, update]
+---
+# Its presets, in its own namespace: it marks each one that a model uses.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tenir-kserve-presets
+  namespace: kserve
+rules:
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch, update]
+  - apiGroups: [serving.kserve.io]
+    resources: [llminferenceserviceconfigs]
+    verbs: [patch, update]
+  - apiGroups: [serving.kserve.io]
+    resources: [llminferenceserviceconfigs/finalizers]
+    verbs: [update]
+  - apiGroups: [serving.kserve.io]
+    resources: [llminferenceserviceconfigs/status]
+    verbs: [patch, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tenir-kserve-presets
+  namespace: kserve
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tenir-kserve-presets
+subjects:
+  - kind: ServiceAccount
+    name: llmisvc-controller-manager
+    namespace: kserve
