@@ -4,6 +4,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Fixed
+
+- `tenir preflight --charter` judges only the packs that the workload types in the charter's `mayRun` need: a charter that allows agents and no tasks is no longer refused for what AX asks of a cluster, nor is AX's room counted.
+
 ## [0.9.0] - 2026-12-19
 
 **0.9.0 keeps agents as long-running services: a team declares an image that serves HTTP, and Tenir drafts it, tries it, places it behind the door with the team's session driver, and proves it with its scenarios. A platform that runs 0.8.2 moves to it with no change to its charter or its record, and a platform of tasks alone keeps its plan.** The keeper of 0.8.2 finds 0.9.0 among the tags of the repository its own image comes from and opens Tenir's move. Every record file valid before stays valid; a task whose `run` is empty loses its empty `run:` key when Tenir next writes its file.
