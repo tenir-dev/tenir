@@ -93,15 +93,18 @@ spec:
         env:
           - { name: VLLM_CPU_KVCACHE_SPACE, value: "1" }
           - { name: HF_HUB_OFFLINE, value: "1" }
-          - { name: VLLM_ADDITIONAL_ARGS, value: "--max-model-len 4096 --dtype bfloat16" }
+          - { name: VLLM_ADDITIONAL_ARGS, value: "--max-model-len 4096 --dtype bfloat16 --enable-force-include-usage --load-format safetensors" }
+          - { name: VLLM_NO_USAGE_STATS, value: "1" }
+          - { name: USER, value: vllm }
+        securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532 }
         resources: { requests: { cpu: "2", memory: 4Gi }, limits: { cpu: "3", memory: 8Gi } }
 YAML
 for _ in 1 2 3 4 5 6; do kubectl apply -f "${OUT}/served.yaml" && break; sleep 10; done
 began=$(date +%s)
-kubectl -n "${ns}" wait llmisvc/served --for=condition=WorkloadsReady --timeout=900s \
-  && fact "served from the volume, ready $(( $(date +%s) - began )) s after it was applied" || fact "NOT served in 900 s"
+kubectl -n "${ns}" wait llmisvc/served --for=condition=WorkloadsReady --timeout=600s \
+  && fact "served from the volume, ready $(( $(date +%s) - began )) s after it was applied" || fact "NOT served in 600 s"
 kubectl -n "${ns}" get deploy served-kserve -o yaml > "${OUT}/served-deployment.yaml"
-kubectl -n "${ns}" get pods --show-labels
+kubectl -n "${ns}" get pods --show-labels; kubectl -n "${ns}" describe pods -l app.kubernetes.io/name=served | tail -25
 kubectl -n "${ns}" get deploy served-kserve -o json | jq -c '.spec.template.spec | {init:[.initContainers[]?.name], volumes, mounts:[.containers[0].volumeMounts[]]}' | sed 's/^/FACT pod /' | tee -a "${OUT}/facts.txt"
 kubectl -n "${ns}" logs deploy/served-kserve > "${OUT}/engine.log"
 grep -iE 'access-log|version|kv-transfer|error|non-default' "${OUT}/engine.log" | head -20
@@ -112,6 +115,7 @@ except Exception as e: print("refused:", e)' 2>&1 | tail -1)"
 kubectl -n "${ns}" port-forward "${pod}" 18000:8000 >/dev/null 2>&1 & sleep 3
 for scheme in http https; do curl -sk -m 5 "${scheme}://localhost:18000/health" -o /dev/null -w '%{http_code}' | grep -q 200 && break; done
 fact "the engine answers on ${scheme}: $(curl -sk -m 60 "${scheme}://localhost:18000/v1/chat/completions" -H 'Content-Type: application/json' -d '{"model":"support-assistant","temperature":0,"max_tokens":24,"messages":[{"role":"user","content":"What is the capital of France?"}]}' | jq -c '{model,usage,said:.choices[0].message.content}')"
+fact "a stream that did not ask for its token count ends with: $(curl -sk -m 60 "${scheme}://localhost:18000/v1/chat/completions" -H 'Content-Type: application/json' -d '{"model":"support-assistant","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"Hello"}]}' | grep usage | tail -1 | cut -c1-300)"
 curl -sk -m 10 "${scheme}://localhost:18000/v1/models" | jq -c '.data[] | {id,root,max_model_len}' | sed 's/^/FACT /' | tee -a "${OUT}/facts.txt"
 curl -sk -m 10 "${scheme}://localhost:18000/metrics" > "${OUT}/engine-metrics.txt"
 grep -oE '^vllm:[a-z_]+' "${OUT}/engine-metrics.txt" | sort -u | tr '\n' ' '
