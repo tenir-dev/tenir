@@ -223,10 +223,29 @@ async fn an_engine_job_reaches_only_the_keeper_and_its_model_and_its_answer_is_v
     tokio::spawn(async move { axum::serve(endpoints, app).await.unwrap() });
 
     // The pod cannot reach the API or AX; it can reach the keeper. Tenir's
-    // namespace enforces the restricted Pod Security level.
-    let probe_pod = format!(
-        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: tenir-engine-probe\n  namespace: tenir-system\n  labels: {{ tenir.dev/engine-job: probe }}\nspec:\n  serviceAccountName: tenir-engine\n  automountServiceAccountToken: false\n  restartPolicy: Never\n  securityContext: {{ runAsNonRoot: true, runAsUser: 10001, seccompProfile: {{ type: RuntimeDefault }} }}\n  containers:\n    - name: probe\n      image: {probe}\n      securityContext: {{ allowPrivilegeEscalation: false, capabilities: {{ drop: [ALL] }} }}\n      command: [python3, -c, \"import socket\\nfor h, p in [('kubernetes.default.svc', 443), ('ax-server.ax-system.svc', 8080), ('{host}', {port})]:\\n    try:\\n        socket.create_connection((h, p), 3).close(); print(h, 'open')\\n    except OSError as e:\\n        print(h, 'closed', e)\"]\n",
+    // namespace enforces the restricted Pod Security level. A cluster may let a
+    // new pod through until its network has read the policy, so what must be
+    // closed gets 30 s to close, and the output says how long it was open.
+    let program = format!(
+        r#"import socket, time
+def ask(h, p):
+    try:
+        socket.create_connection((h, p), 3).close()
+        return 'open'
+    except OSError as e:
+        return 'closed ' + str(e)
+start = time.time()
+for h, p in [('kubernetes.default.svc', 443), ('ax-server.ax-system.svc', 8080)]:
+    while (seen := ask(h, p)) == 'open' and time.time() - start < 30:
+        print('for', round(time.time() - start, 1), 's, a connection went through to', h)
+        time.sleep(0.5)
+    print(h, seen)
+print('{host}', ask('{host}', {port}))
+"#,
         port = keeper.rsplit(':').next().unwrap()
+    );
+    let probe_pod = format!(
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: tenir-engine-probe\n  namespace: tenir-system\n  labels: {{ tenir.dev/engine-job: probe }}\nspec:\n  serviceAccountName: tenir-engine\n  automountServiceAccountToken: false\n  restartPolicy: Never\n  securityContext: {{ runAsNonRoot: true, runAsUser: 10001, seccompProfile: {{ type: RuntimeDefault }} }}\n  containers:\n    - name: probe\n      image: {probe}\n      securityContext: {{ allowPrivilegeEscalation: false, capabilities: {{ drop: [ALL] }} }}\n      command: [python3, -c, {program:?}]\n"
     );
     k(
         &[
