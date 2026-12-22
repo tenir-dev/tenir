@@ -16,16 +16,13 @@
     },
     "askFirst": {
       "description": "What Tenir must ask the owner before changing. Without it, a task\nasks about its image, model, tools, hosts and repositories, and an\nagent about its image, model, tools, hosts, agents and callers. A\nmodel has none: its team accepts each change of its file.",
-      "type": [
-        "array",
-        "null"
-      ],
+      "type": "array",
       "items": {
         "$ref": "#/$defs/AskFirst"
       }
     },
     "image": {
-      "description": "The image of a task or an agent, which must have one. A declaration\nmay name a tag; an accepted workload is\npinned by digest. Where the charter names a registry, an accepted\nagent's image is under it: Tenir copies a declared image there by its\ndigest, and the gate refuses an agent's file that names an image\noutside it. A model has `model` instead.",
+      "description": "The image of a task or an agent, which must have one. A declaration\nmay name a tag; an accepted workload is pinned by digest. Where the charter names a registry, an accepted\nagent's image is under it: Tenir copies a declared image there by its\ndigest, and the gate refuses an agent's file that names an image\noutside it. A model has `model` instead.",
       "anyOf": [
         {
           "$ref": "#/$defs/ImageRef"
@@ -96,10 +93,7 @@
     },
     "traffic": {
       "description": "The classes of a model's calls, by their names. The order is their\npriority: when there is no room for all, the first class is served\nfirst. A model has at least one class with an `slo`, and only a model\nhas any.",
-      "type": [
-        "object",
-        "null"
-      ],
+      "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/TrafficClass"
       },
@@ -205,6 +199,11 @@
       "type": "string",
       "pattern": "^(/[A-Za-z0-9._-]+)+/?$"
     },
+    "Latency": {
+      "description": "A short time such as 50ms, 1s or 1.5s.",
+      "type": "string",
+      "pattern": "^[0-9]+(\\.[0-9]{1,3})?(ms|s)$"
+    },
     "Model": {
       "description": "The model to serve.",
       "type": "object",
@@ -282,6 +281,11 @@
           "const": "tenant"
         }
       ]
+    },
+    "Percent": {
+      "description": "A share of the calls, such as 99% or 99.5%.",
+      "type": "string",
+      "pattern": "^[0-9]{1,3}(\\.[0-9]{1,2})?%$"
     },
     "Quantity": {
       "description": "A Kubernetes quantity such as 4, 500m or 8Gi.",
@@ -440,24 +444,70 @@
       },
       "additionalProperties": false
     },
+    "Shape": {
+      "description": "What a call of a class looks like, in tokens. A token is about four\ncharacters of English.",
+      "type": "object",
+      "properties": {
+        "gap": {
+          "description": "For a conversation: how long passes between an answer and the next\ncall.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output": {
+          "description": "How long the answer is.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "prompt": {
+          "description": "How long the prompt is: a number, or a range such as `30000-100000`.",
+          "$ref": "#/$defs/Tokens"
+        },
+        "sharedPrefix": {
+          "description": "How much of the prompt's start every call of the class shares, such\nas the instructions. Left out when they share none.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "turns": {
+          "description": "For a conversation: how many calls it makes, each with what was said\nbefore.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "prompt"
+      ]
+    },
     "Slo": {
       "description": "What the calls of a class are promised. It has all three.",
       "type": "object",
       "properties": {
         "goodput": {
           "description": "The share of the calls that must meet both.",
-          "type": "string",
-          "pattern": "^[0-9]{1,3}(\\.[0-9]{1,2})?%$"
+          "$ref": "#/$defs/Percent"
         },
         "tpot": {
           "description": "The longest time for each token after the first.",
-          "type": "string",
-          "pattern": "^[0-9]+(\\.[0-9]{1,3})?(ms|s)$"
+          "$ref": "#/$defs/Latency"
         },
         "ttft": {
           "description": "The longest time to the first token of the answer.",
-          "type": "string",
-          "pattern": "^[0-9]+(\\.[0-9]{1,3})?(ms|s)$"
+          "$ref": "#/$defs/Latency"
         }
       },
       "additionalProperties": false,
@@ -467,68 +517,26 @@
         "goodput"
       ]
     },
+    "Tokens": {
+      "description": "How many tokens: a number, or a range such as 30000-100000.",
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 1
+        },
+        {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(-[1-9][0-9]*)?$"
+        }
+      ]
+    },
     "TrafficClass": {
       "description": "One class of calls to a model. It has `shape`, and either `slo` or\n`sheddable: true`.",
       "type": "object",
       "properties": {
         "shape": {
           "description": "What a call of the class looks like, roughly. Tenir measures the\nmodel with calls of this shape.",
-          "type": "object",
-          "properties": {
-            "gap": {
-              "description": "For a conversation: how long passes between an answer and the next\ncall.",
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/Duration"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "output": {
-              "description": "How long the answer is.",
-              "type": "integer",
-              "format": "uint32",
-              "default": null,
-              "minimum": 0
-            },
-            "prompt": {
-              "description": "How long the prompt is: a number, or a range such as `30000-100000`.",
-              "anyOf": [
-                {
-                  "type": "integer",
-                  "minimum": 1
-                },
-                {
-                  "type": "string",
-                  "pattern": "^[1-9][0-9]*(-[1-9][0-9]*)?$"
-                }
-              ]
-            },
-            "sharedPrefix": {
-              "description": "How much of the prompt's start every call of the class shares, such\nas the instructions. Left out when they share none.",
-              "type": [
-                "integer",
-                "null"
-              ],
-              "format": "uint32",
-              "minimum": 0
-            },
-            "turns": {
-              "description": "For a conversation: how many calls it makes, each with what was said\nbefore.",
-              "type": [
-                "integer",
-                "null"
-              ],
-              "format": "uint32",
-              "minimum": 0
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "prompt"
-          ]
+          "$ref": "#/$defs/Shape"
         },
         "sheddable": {
           "description": "Promises nothing: the calls are answered when there is room, and\nrefused first when there is none.",

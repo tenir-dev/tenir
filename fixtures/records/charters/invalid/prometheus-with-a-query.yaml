@@ -1,4 +1,4 @@
-# expect: mustReuse.prometheus | it has a query
+# expect: mustReuse.prometheus | something follows its path
 kind: Charter
 version: v1alpha1
 cluster: lab

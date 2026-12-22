@@ -816,10 +816,11 @@ impl PrometheusAddress {
             return wrong("it is neither http:// nor https://");
         };
         if rest.contains('@') {
-            return wrong("it holds a user or a password, which never go in the record");
+            // The address is left out: a refusal is published on the change.
+            return Err("it holds a user or a password, which never go in the record: give the address alone, such as http://prometheus.monitoring.svc:9090".into());
         }
         if rest.contains(['?', '#']) {
-            return wrong("it has a query");
+            return wrong("something follows its path");
         }
         let (origin, path) = rest.split_once('/').unwrap_or((rest, ""));
         if let Err(why) = StorageEndpoint::parse(&format!("{scheme}://{origin}")) {
@@ -847,7 +848,7 @@ string_deserialize!(PrometheusAddress);
 string_schema!(
     PrometheusAddress,
     "^https?://[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(:[1-9][0-9]{0,4})?(/[A-Za-z0-9._-]+)*/?$",
-    "Where the cluster's Prometheus answers, such as http://prometheus.monitoring.svc:9090."
+    "Where the cluster's Prometheus answers, such as `http://prometheus.monitoring.svc:9090`."
 );
 
 /// Where a model's files are: `hf://owner/model` on Hugging Face, with a

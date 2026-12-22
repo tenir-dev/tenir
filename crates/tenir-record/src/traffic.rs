@@ -330,7 +330,7 @@ struct ShapeFile {
         deserialize_with = "tokens",
         skip_serializing_if = "Option::is_none"
     )]
-    #[schemars(required, with = "u32")]
+    #[schemars(with = "u32")]
     output: Option<u32>,
     /// For a conversation: how many calls it makes, each with what was said
     /// before.
@@ -424,7 +424,10 @@ impl JsonSchema for Shape {
     }
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        ShapeFile::json_schema(generator)
+        let mut schema = ShapeFile::json_schema(generator);
+        // Read as optional only to say in its own words that it lacks one.
+        schema.insert("required".into(), serde_json::json!(["prompt", "output"]));
+        schema
     }
 }
 

@@ -277,6 +277,7 @@ impl Sandbox {
 pub struct GpuType {
     /// The labels of the nodes that have this GPU: a node with all of them
     /// is one.
+    #[serde(deserialize_with = "labels")]
     pub nodes: BTreeMap<String, String>,
     /// The memory of one GPU.
     pub memory: Quantity,
@@ -286,6 +287,45 @@ pub struct GpuType {
     pub cpu_per_gpu: Quantity,
     /// How much of the node's memory goes with each GPU.
     pub memory_per_gpu: Quantity,
+}
+
+/// The labels of a node. `nvidia.com/gpu.present: true`, as people copy it
+/// from the cluster, is a boolean to YAML and not the text that a label
+/// holds, so the answer says to quote it.
+fn labels<'de, D: serde::Deserializer<'de>>(from: D) -> Result<BTreeMap<String, String>, D::Error> {
+    struct Value(String);
+    impl<'de> Deserialize<'de> for Value {
+        fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+            struct Quoted;
+            impl serde::de::Visitor<'_> for Quoted {
+                type Value = Value;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a label's value, in quotes")
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Value, E> {
+                    Ok(Value(v.to_owned()))
+                }
+                fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Value, E> {
+                    Err(E::custom(unquoted(v)))
+                }
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Value, E> {
+                    Err(E::custom(unquoted(v)))
+                }
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Value, E> {
+                    Err(E::custom(unquoted(v)))
+                }
+                fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Value, E> {
+                    Err(E::custom(unquoted(v)))
+                }
+            }
+            from.deserialize_any(Quoted)
+        }
+    }
+    fn unquoted(value: impl std::fmt::Display) -> String {
+        format!("a label's value is text: write it in quotes, as \"{value}\"")
+    }
+    let read = BTreeMap::<String, Value>::deserialize(from)?;
+    Ok(read.into_iter().map(|(key, Value(v))| (key, v)).collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -309,8 +349,8 @@ pub struct Allocation {
     /// allocation has it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gpus: BTreeMap<Name, u32>,
-    /// What proving the team's models may cost. Only a team's allocation has
-    /// it.
+    /// What proving the team's models may cost. Without it, Tenir asks ops
+    /// before each proof. Only a team's allocation has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proofs: Option<Proofs>,
 }
@@ -1324,14 +1364,44 @@ impl Charter {
                     );
                 }
             }
+            // Two types on the same nodes would count one GPU twice.
+            if let Some((other, _)) = self
+                .gpus
+                .iter()
+                .take_while(|(other, _)| *other != name)
+                .find(|(_, other)| !gpu.nodes.is_empty() && other.nodes == gpu.nodes)
+            {
+                errors.push(
+                    format!("{field}.nodes"),
+                    format!("are the nodes of {other} too: give each type a label that only its own nodes have"),
+                );
+            }
+            // An amount with its unit forgotten, or with another one's.
             for (key, amount) in [
                 ("memory", &gpu.memory),
-                ("cpuPerGpu", &gpu.cpu_per_gpu),
                 ("memoryPerGpu", &gpu.memory_per_gpu),
             ] {
-                if amount.millis() == 0 {
-                    errors.push(format!("{field}.{key}"), "must be more than zero");
+                if amount < &Quantity::parse("1Gi").expect("a quantity") {
+                    errors.push(
+                        format!("{field}.{key}"),
+                        format!(
+                            "{} is less than 1Gi: write the unit too, such as 80Gi",
+                            amount.as_str()
+                        ),
+                    );
                 }
+            }
+            let cpu = &gpu.cpu_per_gpu;
+            if cpu.millis() == 0 {
+                errors.push(format!("{field}.cpuPerGpu"), "must be more than zero");
+            } else if cpu >= &Quantity::parse("1k").expect("a quantity") {
+                errors.push(
+                    format!("{field}.cpuPerGpu"),
+                    format!(
+                        "{} is an amount of memory: CPU is counted in cores, such as \"20\"",
+                        cpu.as_str()
+                    ),
+                );
             }
             if gpu.per_node == 0 {
                 errors.push(format!("{field}.perNode"), "must be at least 1");

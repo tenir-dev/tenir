@@ -5,7 +5,7 @@ cluster: lab
 release: 0.9.0
 models:
   - team: support
-    name: support-assistant-for-enterpris
+    name: support-assistant-for-customers
     servedName: support-assistant
     callers: [growth/triage]
     classes:

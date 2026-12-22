@@ -9,7 +9,8 @@ use tenir_record::charter::WorkloadType;
 use tenir_record::{RecordError, RecordPath, Snapshot};
 
 /// What Tenir says of a model until it serves one.
-pub const NOT_READY: &str = "models are not ready in this build of Tenir";
+pub const NOT_READY: &str =
+    "models are not ready in this build of Tenir: leave it out of this change";
 
 /// One error for each file of `head` that asks for a model: a workload that
 /// is one, and a platform that places one.

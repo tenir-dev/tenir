@@ -26,10 +26,7 @@
     },
     "messages": {
       "description": "The messages that a model's scenario sends, the last one a user's.\nIts `check` is `output`, on the answer to them.",
-      "type": [
-        "array",
-        "null"
-      ],
+      "type": "array",
       "items": {
         "$ref": "#/$defs/Message"
       }

@@ -118,7 +118,8 @@ pub struct ModelVersion {
     /// Eight characters computed from the version's settings, which are every
     /// field but `replicas`, `weight` and `phase`. Tenir writes it.
     pub id: String,
-    /// Where the model's files are, at one commit for good.
+    /// Where the model's files are. A source on Hugging Face names one
+    /// commit, so its files never change.
     pub source: ModelSource,
     /// The GPUs of one copy.
     pub gpu: ModelGpu,
@@ -153,6 +154,7 @@ pub struct ModelGpu {
     /// The type, by its name in the charter's `gpus`.
     #[serde(rename = "type")]
     pub kind: Name,
+    /// How many of them one copy has.
     pub count: u32,
 }
 
@@ -162,7 +164,7 @@ pub struct ModelGpu {
 )]
 #[serde(rename_all = "camelCase")]
 pub enum Router {
-    /// Any copy, in turn.
+    /// Any copy.
     Blind,
     /// The copy that most likely read the start of the prompt before.
     CacheAware,

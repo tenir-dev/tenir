@@ -234,7 +234,7 @@
           "$ref": "#/$defs/Quantity"
         },
         "proofs": {
-          "description": "What proving the team's models may cost. Only a team's allocation has\nit.",
+          "description": "What proving the team's models may cost. Without it, Tenir asks ops\nbefore each proof. Only a team's allocation has it.",
           "anyOf": [
             {
               "$ref": "#/$defs/Proofs"
@@ -681,7 +681,7 @@
       ]
     },
     "PrometheusAddress": {
-      "description": "Where the cluster's Prometheus answers, such as http://prometheus.monitoring.svc:9090.",
+      "description": "Where the cluster's Prometheus answers, such as `http://prometheus.monitoring.svc:9090`.",
       "type": "string",
       "pattern": "^https?://[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(:[1-9][0-9]{0,4})?(/[A-Za-z0-9._-]+)*/?$"
     },
