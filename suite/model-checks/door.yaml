@@ -1,0 +1,30 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: door, namespace: tenir-door }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: door } }
+  template:
+    metadata: { labels: { app: door } }
+    spec:
+      containers:
+        - name: envoy
+          image: docker.io/envoyproxy/envoy:distroless-v1.38.1
+          args: [-c, /etc/door/bootstrap.json, --log-level, info, --concurrency, "2"]
+          ports: [ { containerPort: 8080 }, { containerPort: 19000 } ]
+          readinessProbe: { httpGet: { path: /ready, port: 19000 }, periodSeconds: 2 }
+          resources: { requests: { cpu: 100m, memory: 128Mi }, limits: { memory: 512Mi } }
+          volumeMounts: [ { name: config, mountPath: /etc/door } ]
+      volumes: [ { name: config, configMap: { name: door } } ]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: models, namespace: tenir-door }
+spec:
+  type: NodePort
+  selector: { app: door }
+  ports:
+    - { name: http, port: 8080, nodePort: 30080 }
+    - { name: admin, port: 19000, nodePort: 30190 }
