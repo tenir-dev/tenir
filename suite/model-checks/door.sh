@@ -85,14 +85,24 @@ fact "back, and the version at weight 0: $(python3 "${here}/load.py" "${url}" "$
 
 # The picker down, drained and then killed, under load.
 picker="$(kubectl -n "${ns}" get deploy -o name | grep 'sa-a-router')"
-for how in drained killed; do
+# Too much for two pods of 8 at once: batch is refused, chat is not.
+fact "more than the model can take: $(python3 "${here}/load.py" "${url}" "${PRIVATE}/assistant.token" 25 14 "${OUT}/full.jsonl" chat,batch 100)"
+python3 - "${OUT}/full.jsonl" <<'PY' | tee -a "${OUT}/facts.txt"
+import collections, json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+print("FACT refused by class:", dict(collections.Counter((r["class"], r.get("code")) for r in rows)), next((r.get("body") for r in rows if r.get("code") == 429), None))
+PY
+sleep 15
+
+for how in frozen drained killed; do
   python3 "${here}/load.py" "${url}" "${PRIVATE}/assistant.token" 150 5 "${OUT}/picker-${how}.jsonl" chat,documents > "${OUT}/picker-${how}.txt" & load=$!
   sleep 15; down=$(date +%s)
+  [[ "${how}" == frozen ]] && docker exec model-checks-control-plane pkill -STOP -x epp && sleep 60
   kubectl -n "${ns}" scale "${picker}" --replicas=0 >/dev/null
   if [[ "${how}" == killed ]]; then
     kubectl -n "${ns}" get pods -o name | grep 'sa-a-router' | xargs -r kubectl -n "${ns}" delete --grace-period=0 --force >/dev/null 2>&1
   fi
-  sleep 80; kubectl -n "${ns}" scale "${picker}" --replicas=1 >/dev/null; wait $load
+  [[ "${how}" == frozen ]] || sleep 80; kubectl -n "${ns}" scale "${picker}" --replicas=1 >/dev/null; wait $load
   fact "picker ${how}: $(cat "${OUT}/picker-${how}.txt")"
   python3 - "${OUT}/picker-${how}.jsonl" "${down}" <<'PY' | tee -a "${OUT}/facts.txt"
 import json, sys
@@ -115,7 +125,15 @@ for how in drained killed; do
   kubectl -n "${ns}" rollout status deployment/sa-a-kserve --timeout=180s
 done
 kubectl -n tenir-door logs deployment/door --tail=-1 > "${OUT}/door.log"
-grep -v '"why":"via_upstream"' "${OUT}/door.log" | tail -30
+python3 - "${OUT}/door.log" <<'PY' | tee -a "${OUT}/facts.txt"
+import collections, json, sys
+c = collections.Counter()
+for l in open(sys.argv[1]):
+    if l.startswith("{"):
+        r = json.loads(l); p = r.get("picked")
+        c["no pick" if not p else "as picked" if p == r.get("host") else "elsewhere"] += 1
+print("FACT where requests went against the router's pick:", dict(c))
+PY
 curl -s "http://${node}:30190/stats" | grep -E 'ext_proc|membership|override' > "${OUT}/door-stats.txt"
 grep -E 'failure_mode_allowed|streams_failed|streams_started' "${OUT}/door-stats.txt" | sed 's/^/FACT door /' | tee -a "${OUT}/facts.txt"
 fact "the whole cluster asks for: $(kubectl describe node | grep -A6 'Allocated resources' | grep -E 'cpu|memory' | tr -s ' ' | tr '\n' ';')"

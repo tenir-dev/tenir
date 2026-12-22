@@ -18,7 +18,7 @@ def picker(v):
 def route(cls):
     clusters = []
     for v, w in weights.items():
-        headers = [{"remove": "x-llm-d-inference-objective"}, {"remove": "x-gateway-inference-objective"}]
+        headers = [{"remove": h} for h in ("x-llm-d-inference-objective", "x-gateway-inference-objective", "x-gateway-destination-endpoint")]
         if cls:
             headers.append({"append": {"header": {"key": "x-llm-d-inference-objective", "value": f"{v}-{cls}"}, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"}})
         clusters.append({"name": f"{v}-pods", "weight": int(w), "response_headers_to_add": [{"header": {"key": "x-version", "value": v}}],
@@ -29,7 +29,10 @@ def route(cls):
     match = {"prefix": "/v1/"}
     if cls:
         match["headers"] = [{"name": "tenir-class", "string_match": {"exact": cls}}]
-    return {"match": match, "route": {"weighted_clusters": {"clusters": clusters}, "timeout": "0s", "idle_timeout": "300s"}}
+    return {"match": match, "route": {"weighted_clusters": {"clusters": clusters}, "timeout": "0s", "idle_timeout": "300s",
+        "retry_policy": {"retry_on": "connect-failure,refused-stream", "num_retries": 2,
+                         "retry_host_predicate": [{"name": "envoy.retry_host_predicates.previous_hosts", "typed_config": {
+                             "@type": T + "extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate"}}]}}}
 
 routes = {"version_info": "1", "resources": [{"@type": T + "config.route.v3.RouteConfiguration", "name": "models", "virtual_hosts": [
     {"name": "models", "domains": ["*"], "routes": [route(c) for c in ("chat", "documents", "batch", None)]}]}]}
@@ -77,6 +80,8 @@ rbac = {"@type": T + "extensions.filters.http.rbac.v3.RBAC", "rules": {"action":
     "principals": [{"metadata": {"filter": "envoy.filters.http.jwt_authn", "path": [{"key": "caller"}, {"key": "sub"}],
                                   "value": {"string_match": {"exact": "system:serviceaccount:growth:assistant"}}}}]}}}}
 ext_proc = {"@type": T + "extensions.filters.http.ext_proc.v3.ExternalProcessor", "failure_mode_allow": True, "route_cache_action": "RETAIN",
+    # Without this the router's choice is dropped, in silence.
+    "metadata_options": {"receiving_namespaces": {"untyped": ["envoy.lb"]}},
     "grpc_service": {"envoy_grpc": {"cluster_name": f"{first}-picker"}, "timeout": "10s"}, "message_timeout": "10s",
     "processing_mode": {"request_header_mode": "SEND", "response_header_mode": "SEND", "request_body_mode": "FULL_DUPLEX_STREAMED",
                         "response_body_mode": "FULL_DUPLEX_STREAMED", "request_trailer_mode": "SEND", "response_trailer_mode": "SEND"}}
