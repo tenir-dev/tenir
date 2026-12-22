@@ -194,7 +194,7 @@ fn no_result(plan: &Plan, group: &Group, name: &str, found: &Found, some_asked: 
     }
     too_small()
         .or_else(|| found.trouble.clone())
-        .unwrap_or_else(|| format!("its machine, for the group {}, left no result", group.name))
+        .unwrap_or_else(|| format!("the machine of the group {} left no result", group.name))
 }
 
 fn logs(found: &Found, tried: &Tried) -> Row {
@@ -208,12 +208,12 @@ fn logs(found: &Found, tried: &Tried) -> Row {
         .flat_map(|r| r.leaks.iter().map(String::as_str))
         .collect();
     let (outcome, why) = match leaks.as_slice() {
-        [] if of_this.is_empty() => (Outcome::NotRun, "there are none".to_owned()),
+        [] if of_this.is_empty() => (Outcome::NotRun, "there are no logs".to_owned()),
         [] => (Outcome::Passed, String::new()),
-        [first] => (Outcome::Failed, format!("not kept: {first}")),
+        [first] => (Outcome::Failed, format!("a log is not kept: {first}")),
         [first, more @ ..] => (
             Outcome::Failed,
-            format!("not kept: {first}, and {} more places", more.len()),
+            format!("logs are not kept: {first}, and {} more places", more.len()),
         ),
     };
     Row {
@@ -606,7 +606,7 @@ mod tests {
         let gone = rows(&plan, &found, &tried(), false);
         assert_eq!(
             find(&gone, "hold").why,
-            "its machine, for the group build, left no result"
+            "the machine of the group build left no result"
         );
     }
 
@@ -617,8 +617,8 @@ mod tests {
         found.results[2].leaks = vec!["console.log:7: github-pat".into()];
         let rows = rows(&plan, &found, &tried(), false);
         assert_eq!(
-            find(&rows, "logs").why,
-            "not kept: console.log:7: github-pat"
+            find(&rows, LOGS.0).why,
+            "a log is not kept: console.log:7: github-pat"
         );
         assert_eq!(verdict(&rows), "Not accepted");
     }

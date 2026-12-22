@@ -61,7 +61,7 @@ const BESIDES: &[(&str, &str)] = &[
 ];
 
 /// The table's last line: what the runs' logs hold, not a check of its own.
-const LOGS: (&str, &str) = ("logs", "The logs that are kept hold no secret");
+const LOGS: (&str, &str) = ("no-secret-in-logs", "The logs that are kept hold no secret");
 
 /// What a check shows, in the words the table reads it out with.
 fn says(name: &str) -> &'static str {

@@ -165,8 +165,8 @@ pub fn group(name: &str, logs: &Path) -> anyhow::Result<ExitCode> {
         run.none_runs(&taken, &why)?;
     } else {
         let recorder = Recorder::start(run.cluster.as_ref(), &logs.join("cluster"))?;
-        for at in taken {
-            run.check(at)?;
+        for at in &taken {
+            run.check(*at)?;
         }
         let used = recorder.stop();
         run.results.peak_memory = used.peak_memory;
@@ -174,7 +174,12 @@ pub fn group(name: &str, logs: &Path) -> anyhow::Result<ExitCode> {
     }
     run.results.leaks = clean(logs)?;
     run.save()?;
-    let ended = |outcome| run.results.checks.iter().any(|c| c.outcome == outcome);
+    // The checks nobody asked for are for the table to count.
+    let ended = |outcome| {
+        taken
+            .iter()
+            .any(|at| run.results.checks[*at].outcome == outcome)
+    };
     Ok(ExitCode::from(
         if ended(Outcome::Failed) || !run.results.leaks.is_empty() {
             1
@@ -350,6 +355,7 @@ impl Run<'_> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env("TENIR_SUITE_STALL", STALL)
+            .env("TENIR_LIVE_LOGS", self.logs.join("live"))
             .process_group(0)
             .spawn()
             .with_context(|| format!("starting {name}"))?;

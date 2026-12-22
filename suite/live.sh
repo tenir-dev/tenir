@@ -91,7 +91,8 @@ else
   pinned="$(sed -n 's/^  runnerLayer: //p' packs/ax/pack.yaml)"
   tagged="${pinned%@*}"
   runner="${registry}/tenir/ax-runner-layer:${tagged##*:}@${pinned#*@}"
-  [[ "$(crane digest "${runner%@*}")" == "${pinned#*@}" ]] \
+  # The suite copies a pack's image by its digest, and gives it no tag.
+  crane digest "${registry}/tenir/ax-runner-layer@${pinned#*@}" >/dev/null 2>&1 \
     || { echo "the runner layer ${pinned} is not in ${registry}/tenir: run the suite's scenarios first" >&2; exit 1; }
   # The wrapped image, and the original it was made from: the Python image
   # for this machine's architecture, pinned, as the record names it.
