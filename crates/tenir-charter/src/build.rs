@@ -15,12 +15,13 @@ pub const BOOTSTRAP: &[&str] = &["argo-cd", "tenir"];
 /// Whether a cluster's platform, as one revision holds it, is empty: there is
 /// no platform file, or the one there holds only components of the packs
 /// `argo-cd` and `tenir`, none under a change, with no build under way and
-/// nothing placed. A cluster whose platform was removed down to those counts
+/// no task or agent placed. A cluster whose platform was removed down to those counts
 /// too: nothing runs on it.
 pub fn empty(platform: Option<&Platform>) -> bool {
     platform.is_none_or(|p| {
         p.build.is_none()
             && p.workloads.is_empty()
+            && p.agents.is_empty()
             && p.components
                 .iter()
                 .all(|c| BOOTSTRAP.contains(&c.pack.as_str()) && c.change.is_none())
@@ -65,5 +66,7 @@ mod tests {
         let building =
             "build: { entry: build-lab-0-1-0, from: 06da3b73fc9aacf144a061f1c9beb110949f1814 }\n";
         assert!(!empty(Some(&platform(ARGO_CD, building))));
+        let agent = "agents:\n  - workload: growth/helper\n    image: ghcr.io/acme/helper@sha256:9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0\n    serve: { per: session, ready: /healthz, callers: [pod:helpdesk/web] }\n    allocation: { cpu: 500m, memory: 1Gi, atOnce: 10 }\n    placedAt: 2026-12-10T09:00:00Z\n";
+        assert!(!empty(Some(&platform(&format!("{ARGO_CD}{TENIR}"), agent))));
     }
 }

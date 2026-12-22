@@ -6,18 +6,22 @@
 //! ordered plan of the packs' steps. Pure: the same record, packs and
 //! inputs give the same plan.
 //!
-//! The components follow the workload types. The first accepted workload that
-//! runs in a gVisor sandbox needs Agent Substrate and a worker pool, and Argo
-//! CD when the cluster has no GitOps engine. The first task also needs AX, and
-//! the first agent the door. A platform whose last task retires proposes to
-//! remove AX, and one whose last agent retires, the door; Agent Substrate and
-//! the worker pool go when no workload needs them. Components install in the
-//! order of their packs' needs and each pack's steps in its own order.
+//! The components follow the workload types, by the table in
+//! [`tenir_packs::needs`]. The first accepted workload of any type needs Argo
+//! CD when the cluster has no GitOps engine. The first that runs in a gVisor
+//! sandbox needs Agent Substrate and a worker pool. The first task also needs
+//! AX, and the first agent the door. A platform whose last task retires
+//! proposes to remove AX, and one whose last agent retires, the door; Agent
+//! Substrate and the worker pool go when no workload needs them. Components
+//! install in the order of their packs' needs and each pack's steps in its
+//! own order.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
+use tenir_packs::index::WORKER_POOL;
 use tenir_packs::mirror::{self, Copy};
+use tenir_packs::needs::{self, AGENT_SUBSTRATE, ARGO_CD, AX, DOOR, Needs};
 use tenir_packs::sizing::worker_pool;
 use tenir_packs::{Index, Pack};
 use tenir_record::charter::{Charter, Pin, RegistryUse, SnapshotStorage, WorkloadType};
@@ -271,6 +275,17 @@ impl Plan {
 
 /// The plan for `cluster`.
 pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -> Plan {
+    plan_by(needs::of, record, cluster, packs, inputs)
+}
+
+/// The plan, with what each workload type needs read from `table`.
+fn plan_by(
+    table: fn(WorkloadType) -> &'static [&'static str],
+    record: &Snapshot,
+    cluster: &Name,
+    packs: &Index,
+    inputs: &Inputs,
+) -> Plan {
     let Some(charter) = record.charters.get(cluster) else {
         return Plan::default();
     };
@@ -287,16 +302,23 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     let more_than_declared = |dir: &tenir_record::snapshot::WorkloadDir| {
         dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
     };
+    // The pool holds only the types that run in it.
+    let in_pool = |kind: WorkloadType| table(kind).contains(&WORKER_POOL);
+    let sized = |a: &&tenir_record::platform::PlacedAgent| {
+        a.trial.is_none() && in_pool(WorkloadType::Agent)
+    };
     let allocations: Vec<WorkloadAllocation> = record
         .workloads
         .iter()
         .filter(|(workload, dir)| {
-            more_than_declared(dir) && !placed_agents.iter().any(|a| &a.workload == *workload)
+            more_than_declared(dir)
+                && in_pool(dir.workload.workload_type)
+                && !placed_agents.iter().any(|a| &a.workload == *workload)
         })
         .filter_map(|(_, dir)| dir.workload.allocation.clone())
         // A trial's entry runs one session in the room the pool keeps for
         // trials, the draft allocation, below.
-        .chain(placed_agents.iter().filter(|a| a.trial.is_none()).map(|a| {
+        .chain(placed_agents.iter().filter(sized).map(|a| {
             let file = record
                 .workloads
                 .get(&a.workload)
@@ -323,45 +345,60 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
         }))
         .collect();
     let may_run = |kind: WorkloadType| charter.may_run.iter().any(|m| m.kind == kind);
-    let tasks = may_run(WorkloadType::Task)
-        && record
-            .workloads
-            .values()
-            .any(|dir| dir.workload.workload_type == WorkloadType::Task && more_than_declared(dir));
+    // The types with a workload on the cluster: accepted, of a type that the
+    // charter allows, or an agent that is placed.
+    let mut kinds: BTreeSet<WorkloadType> = record
+        .workloads
+        .values()
+        .filter(|dir| may_run(dir.workload.workload_type) && more_than_declared(dir))
+        .map(|dir| dir.workload.workload_type)
+        .collect();
+    if !placed_agents.is_empty() {
+        kinds.insert(WorkloadType::Agent);
+    }
+    let needs = Needs::by(table, kinds.iter().copied());
+    let tasks = kinds.contains(&WorkloadType::Task);
+    let agents = kinds.contains(&WorkloadType::Agent);
     let mut agent_teams = if may_run(WorkloadType::Agent) {
         agent_teams(record)
     } else {
         BTreeSet::new()
     };
     agent_teams.extend(placed_agents.iter().map(|a| a.workload.team.to_string()));
-    let agents = !agent_teams.is_empty();
-    if !tasks && !agents {
-        // No workload is left, so the planner wants no Agent Substrate and
-        // would change none of its settings: its router would still list
+    let platform = record.platforms.get(cluster);
+    // Settings changes of components that no workload needs, and why a
+    // removal waits.
+    let mut settings: Vec<Settings> = Vec::new();
+    let mut blocked: Vec<String> = Vec::new();
+    if !needs.contains(AGENT_SUBSTRATE) {
+        // No workload left needs Agent Substrate, so the planner wants none
+        // and would change none of its settings: its router would still list
         // the door when the door's removal comes. A settings change takes
         // the door off the router's list first, as when the last agent
         // retires beside tasks: the router drops the door,
         // then the door goes, then the worker pool and Agent Substrate.
         // When that change cannot be planned, the door's removal waits, and
         // the plan says why.
-        let settings: Vec<Settings> = record
-            .platforms
-            .get(cluster)
-            .filter(|p| had_agents(p))
-            .and_then(|p| door_leaves_the_router(record, packs, p))
-            .into_iter()
-            .collect();
+        settings.extend(
+            platform
+                .filter(|p| had_agents(p))
+                .and_then(|p| door_leaves_the_router(record, packs, p)),
+        );
+        blocked.extend(
+            router_keeps_the_door(record, cluster, packs, inputs)
+                .map(|why| format!("The door's removal waits: {why}")),
+        );
+    }
+    if needs.is_empty() {
+        // No workload of any type is left.
         return Plan {
             summary: settings
                 .iter()
                 .flat_map(|s| settings_words(s, !placed_agents.is_empty()))
                 .collect(),
             settings,
-            components: removals(record, cluster, packs, tasks, agents),
-            blocked: router_keeps_the_door(record, cluster, packs, inputs)
-                .map(|why| format!("The door's removal waits: {why}"))
-                .into_iter()
-                .collect(),
+            components: removals(record, cluster, packs, &needs),
+            blocked,
             ..Plan::default()
         };
     }
@@ -378,29 +415,30 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     let ax_identity = "spiffe://cluster.local/ns/ax-system/sa/ax-server";
     let mut wanted: Vec<(&str, &str, BTreeMap<String, Parameter>)> = Vec::new();
     let text = |s: &str| Parameter::Text(s.to_owned());
-    if !inputs.gitops_present && charter.must_reuse.gitops.is_none() {
+    if needs.contains(ARGO_CD) && !inputs.gitops_present && charter.must_reuse.gitops.is_none() {
         wanted.push((
-            "argo-cd",
+            ARGO_CD,
             "The cluster has no GitOps engine.",
             BTreeMap::from([("recordRepository".into(), text(&inputs.record_repository))]),
         ));
     }
+    let (with_ax, with_door) = (needs.contains(AX), needs.contains(DOOR));
     // The router lists AX's server while there are tasks, the keeper, and the
     // door once the record has an agent. AX's server owns Agent Substrate
     // while AX is there.
     let mut identities = Vec::new();
-    if tasks {
+    if with_ax {
         identities.push(ax_identity);
     }
     identities.push(inputs.keeper_identity.as_str());
-    if agents {
+    if with_door {
         identities.push(DOOR_IDENTITY);
     }
     let mut substrate = BTreeMap::from([
         ("routerIdentities".to_owned(), text(&identities.join(","))),
         (
             "globalOwners".to_owned(),
-            text(if tasks {
+            text(if with_ax {
                 "system:serviceaccount:ax-system:ax-server"
             } else {
                 ""
@@ -462,15 +500,17 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             substrate.insert("databaseStorageClass".into(), text(class.as_str()));
         }
     }
-    wanted.push((
-        "agent-substrate",
-        match (tasks, agents) {
-            (true, true) => "Tasks and agents run in gVisor sandboxes on Agent Substrate.",
-            (false, true) => "Agents run in gVisor sandboxes on Agent Substrate.",
-            _ => "Tasks run in gVisor sandboxes on Agent Substrate.",
-        },
-        substrate,
-    ));
+    if needs.contains(AGENT_SUBSTRATE) {
+        wanted.push((
+            AGENT_SUBSTRATE,
+            match (tasks, agents) {
+                (true, true) => "Tasks and agents run in gVisor sandboxes on Agent Substrate.",
+                (false, true) => "Agents run in gVisor sandboxes on Agent Substrate.",
+                _ => "Tasks run in gVisor sandboxes on Agent Substrate.",
+            },
+            substrate,
+        ));
+    }
     let mut pool = BTreeMap::from([
         (
             "size".to_owned(),
@@ -481,30 +521,30 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     ]);
     // Workers that host sessions hold SIGTERM back, so that sessions are
     // suspended before a worker ends.
-    if agents {
+    if agents && in_pool(WorkloadType::Agent) {
         pool.insert("preStopSeconds".into(), text(&DRAIN_SECONDS.to_string()));
     }
-    wanted.push((
-        "worker-pool",
-        match (tasks, agents) {
-            (true, true) => "The accepted workloads' runs and sessions, and AX's canary task.",
-            (false, true) => "The agents' sessions.",
-            _ => "The accepted workloads' runs, and AX's canary task.",
-        },
-        pool,
-    ));
+    if needs.contains(WORKER_POOL) {
+        wanted.push((
+            WORKER_POOL,
+            match (tasks, agents) {
+                (true, true) => "The accepted workloads' runs and sessions, and AX's canary task.",
+                (false, true) => "The agents' sessions.",
+                _ => "The accepted workloads' runs, and AX's canary task.",
+            },
+            pool,
+        ));
+    }
     // AX comes with the first task, and the door with the first agent.
-    if tasks {
+    if with_ax {
         let mut ax = BTreeMap::from([("tenirImage".to_owned(), text(&inputs.keeper_image))]);
         if let Some(class) = &inputs.default_storage_class {
             ax.insert("storageClass".into(), text(class));
         }
-        wanted.push(("ax", "Tasks are AX tasks.", ax));
+        wanted.push((AX, "Tasks are AX tasks.", ax));
     }
-    let platform = record.platforms.get(cluster);
-    let mut blocked = Vec::new();
     let mut held = BTreeMap::new();
-    if agents {
+    if with_door {
         let found = platform.and_then(|p| p.components.iter().find(|c| c.pack.as_str() == "door"));
         let substrate = substrate_namespace(packs, platform);
         match door_parameters(packs, found, &inputs.issuer, &substrate) {
@@ -523,6 +563,8 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
             }
         }
     }
+    // Tenir, which every type needs too, comes through here: ops set the
+    // keeper up to carry it.
     for name in &inputs.also {
         // Tenir itself runs with the keeper's own image and record.
         let parameters = if name == "tenir" {
@@ -562,7 +604,6 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     // platform plans what it always did.
     let compare = agents || platform.is_some_and(had_agents);
     let mut components = Vec::new();
-    let mut settings = Vec::new();
     let mut declined_before = BTreeMap::new();
     for (pack_name, reason, mut parameters) in wanted {
         let Some(pack) = packs.get(pack_name) else {
@@ -706,7 +747,7 @@ pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -
     }
     order(&mut components, packs);
     // What no workload needs any more comes out, after what is installed.
-    components.extend(removals(record, cluster, packs, tasks, agents));
+    components.extend(removals(record, cluster, packs, &needs));
     let copies = charter
         .registry()
         .and_then(|registry| registry.mirror())
@@ -1664,31 +1705,23 @@ pub fn rolling_with(
     Ok(rolling)
 }
 
-/// When the last workload that needs them is gone: AX with the last task,
-/// the door with the last agent, and Agent Substrate and the worker pool
-/// with the last workload of either, removed in the reverse of their
-/// install. Argo CD stays: it applies the record.
-fn removals(
-    record: &Snapshot,
-    cluster: &Name,
-    packs: &Index,
-    tasks: bool,
-    agents: bool,
-) -> Vec<Planned> {
+/// What no workload needs any more, as `needs` says: AX goes with the last
+/// task, the door with the last agent, and Agent Substrate and the worker
+/// pool with the last workload of either, in the order of
+/// [`needs::REMOVED`]. Argo CD stays: it applies the record.
+fn removals(record: &Snapshot, cluster: &Name, packs: &Index, needs: &Needs) -> Vec<Planned> {
     let Some(platform) = record.platforms.get(cluster) else {
         return Vec::new();
     };
     let mut components = Vec::new();
-    for name in ["ax", "door", "tenir-workers", "agent-substrate"] {
-        let needed = match name {
-            "ax" => tasks,
-            "door" => agents,
-            _ => tasks || agents,
-        };
-        if needed {
+    for pack in needs::REMOVED {
+        if needs.contains(pack) {
             continue;
         }
-        let Some(found) = platform.component(name).filter(|c| c.change.is_none()) else {
+        let Some(found) = platform
+            .component(component_name(pack))
+            .filter(|c| c.change.is_none())
+        else {
             continue;
         };
         let Some(pack) = packs.get(found.pack.as_str()) else {
@@ -1774,7 +1807,7 @@ fn summary(
     }
     if components
         .iter()
-        .any(|c| c.component.pack.as_str() == "worker-pool")
+        .any(|c| c.component.pack.as_str() == WORKER_POOL && c.phase != Phase::Remove)
     {
         lines.push(format!(
             "The worker pool holds {} workers of {} CPU and {} memory each.",
@@ -1836,5 +1869,138 @@ pub(crate) fn privileges(pack: &Pack, component: &Component) -> Vec<String> {
             lines
         }
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A made-up table: agents need no pack of their own, so nothing of them
+    /// runs on Agent Substrate.
+    fn agents_need_nothing(kind: WorkloadType) -> &'static [&'static str] {
+        match kind {
+            WorkloadType::Task => needs::of(kind),
+            WorkloadType::Agent => &[],
+        }
+    }
+
+    fn lab() -> Name {
+        Name::new("lab").unwrap()
+    }
+
+    /// The `agents` tree on an empty platform, with its workloads of the
+    /// types in `kinds`.
+    fn record(kinds: &[WorkloadType]) -> Snapshot {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/trees/agents");
+        let (mut record, errors) = Snapshot::from_dir(&root).unwrap();
+        assert!(errors.is_empty(), "{errors:#?}");
+        record
+            .workloads
+            .retain(|_, dir| kinds.contains(&dir.workload.workload_type));
+        assert!(!record.workloads.is_empty());
+        let platform = record.platforms.get_mut(&lab()).unwrap();
+        platform.components.clear();
+        platform.workloads.clear();
+        platform.agents.clear();
+        record
+    }
+
+    fn inputs() -> Inputs {
+        Inputs {
+            keeper_image: "ghcr.io/tenir-dev/tenir:0.3.0".into(),
+            keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
+            record_repository: "https://github.com/acme/record.git".into(),
+            default_storage_class: None,
+            gitops_present: false,
+            today: None,
+            also: vec!["tenir".into()],
+            registry_endpoints: Vec::new(),
+            registry_read: false,
+            issuer: Issuer::default(),
+        }
+    }
+
+    fn phases(plan: &Plan) -> Vec<(&str, Phase)> {
+        plan.components
+            .iter()
+            .map(|p| (p.component.name.as_str(), p.phase))
+            .collect()
+    }
+
+    #[test]
+    fn a_type_that_needs_no_agent_substrate_gets_argo_cd_and_tenir_alone() {
+        let packs = Index::builtin().unwrap();
+        let plan = plan_by(
+            agents_need_nothing,
+            &record(&[WorkloadType::Agent]),
+            &lab(),
+            &packs,
+            &inputs(),
+        );
+        assert_eq!(
+            phases(&plan),
+            [("argo-cd", Phase::Install), ("tenir", Phase::Install)]
+        );
+        assert!(plan.settings.is_empty() && plan.blocked.is_empty());
+        assert!(
+            plan.summary.iter().all(|l| !l.contains("worker pool")),
+            "{:#?}",
+            plan.summary
+        );
+    }
+
+    #[test]
+    fn what_the_types_left_do_not_need_goes_and_the_router_drops_the_door_first() {
+        let packs = Index::builtin().unwrap();
+        let mut record = record(&[WorkloadType::Agent]);
+        let built = plan(&record, &lab(), &packs, &inputs());
+        record.platforms.get_mut(&lab()).unwrap().components = built
+            .components
+            .iter()
+            .map(|p| p.component.clone())
+            .collect();
+        let after = plan_by(agents_need_nothing, &record, &lab(), &packs, &inputs());
+        assert_eq!(
+            phases(&after),
+            [
+                ("door", Phase::Remove),
+                ("tenir-workers", Phase::Remove),
+                ("agent-substrate", Phase::Remove),
+            ],
+            "Argo CD and Tenir stay"
+        );
+        let [router] = after.settings.as_slice() else {
+            panic!("{:#?}", after.settings);
+        };
+        assert_eq!(router.component.name.as_str(), "agent-substrate");
+        assert_eq!(router.changes.len(), 1);
+        assert_eq!(router.changes[0].parameter, "routerIdentities");
+        assert!(
+            after.summary.iter().all(|l| !l.contains("pool holds")),
+            "{:#?}",
+            after.summary
+        );
+    }
+
+    #[test]
+    fn the_pool_is_sized_from_the_types_that_run_in_it() {
+        let packs = Index::builtin().unwrap();
+        let size = |plan: &Plan| {
+            plan.components
+                .iter()
+                .find(|p| p.component.name.as_str() == "tenir-workers")
+                .expect("the worker pool is planned")
+                .component
+                .parameters["size"]
+                .clone()
+        };
+        let both = record(&[WorkloadType::Task, WorkloadType::Agent]);
+        let tasks = plan(&record(&[WorkloadType::Task]), &lab(), &packs, &inputs());
+        let beside = plan_by(agents_need_nothing, &both, &lab(), &packs, &inputs());
+        assert_eq!(size(&beside), size(&tasks));
+        assert_ne!(size(&plan(&both, &lab(), &packs, &inputs())), size(&tasks));
+        assert!(phases(&beside).iter().all(|(name, _)| *name != "door"));
     }
 }
