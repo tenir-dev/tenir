@@ -363,6 +363,15 @@ pub enum PlatformCheckKind {
         /// `listener_manager.lds.version_text` and
         /// `cluster_manager.cds.version_text`, as `<readout>: "<version>"`.
         loaded: String,
+        /// Whether the readout of the clusters alone is asked. A door whose
+        /// listeners are in its bootstrap file has them from its start, so
+        /// no version of them moves with the routes.
+        #[serde(
+            rename = "clustersOnly",
+            default,
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        clusters_only: bool,
         #[serde(rename = "configMap")]
         config_map: String,
         key: String,

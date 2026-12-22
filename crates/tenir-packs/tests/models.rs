@@ -1,7 +1,8 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The packs that only models need, rendered: cert-manager and KServe.
+//! The packs that only models need, rendered: cert-manager, KServe and the
+//! door in front of models.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -550,7 +551,12 @@ fn a_kind_the_cluster_has_is_left_alone() {
     let with = |names: &str| {
         inference_kinds(&rendered(|files| {
             platform(files, |text| {
-                format!("{text}    parameters: {{ crdsInCluster: \"{names}\" }}\n")
+                let reason = "    reason: Models run under KServe.\n";
+                assert!(text.contains(reason));
+                text.replace(
+                    reason,
+                    &format!("{reason}    parameters: {{ crdsInCluster: \"{names}\" }}\n"),
+                )
             });
         }))
     };
@@ -605,4 +611,316 @@ fn kubernetes_types_take_the_kinds_and_the_checks() {
     kinds.sort();
     checked.sort();
     assert_eq!(kinds, checked);
+}
+
+/// Every object of the door, by its file: the pack's, and those that follow
+/// the models.
+fn door(tree: &Generated) -> Vec<(String, Value)> {
+    let mut all = objects(tree, "model-door");
+    all.extend(
+        tree.files
+            .iter()
+            .filter(|(path, _)| path.to_string().starts_with("platform/lab/models/"))
+            .flat_map(|(path, bytes)| {
+                serde_saphyr::from_multiple::<Value>(std::str::from_utf8(bytes).unwrap())
+                    .unwrap()
+                    .into_iter()
+                    .map(move |object| (path.to_string(), object))
+            }),
+    );
+    all
+}
+
+/// What CI's job `door` gives the real Envoy, and what a reviewer reads.
+#[test]
+fn the_door_in_front_of_models() {
+    let mut tree = rendered(|_| {});
+    tree.files.retain(|path, _| {
+        let path = path.to_string();
+        path.contains("/system/model-door/") || path.contains("/models/")
+    });
+    let paths: Vec<String> = tree.files.keys().map(ToString::to_string).collect();
+    assert_eq!(
+        paths,
+        [
+            "platform/lab/system/model-door/certificate.yaml",
+            "platform/lab/system/model-door/config.yaml",
+            "platform/lab/system/model-door/door.yaml",
+            "platform/lab/system/model-door/namespace.yaml",
+            "platform/lab/system/model-door/network-policy.yaml",
+            "platform/lab/models/door/door-routes.yaml",
+            "platform/lab/models/door/network-policy.yaml",
+        ]
+    );
+    insta::assert_snapshot!(tree.to_text());
+}
+
+#[test]
+fn kubernetes_accepts_the_door_s_objects() {
+    use k8s_openapi::api::apps::v1::Deployment;
+    use k8s_openapi::api::batch::v1::Job;
+    use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Service, ServiceAccount};
+    use k8s_openapi::api::networking::v1::NetworkPolicy;
+    use k8s_openapi::api::policy::v1::PodDisruptionBudget;
+    use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
+
+    /// The object as its type reads it and writes it again: a field that the
+    /// type does not have is lost.
+    fn again<T: serde::de::DeserializeOwned + serde::Serialize>(object: &Value) -> Value {
+        serde_json::to_value(serde_json::from_value::<T>(object.clone()).unwrap()).unwrap()
+    }
+    /// Every field of `object` is in `read`. Kubernetes leaves out what is
+    /// empty.
+    fn within(object: &Value, read: &Value, at: &str) {
+        match (object, read) {
+            (Value::Object(fields), Value::Object(read)) => {
+                for (key, value) in fields {
+                    let empty = value.as_array().is_some_and(Vec::is_empty)
+                        || value.as_object().is_some_and(serde_json::Map::is_empty);
+                    match read.get(key) {
+                        Some(read) => within(value, read, &format!("{at}.{key}")),
+                        None => assert!(empty, "{at}.{key} is no field"),
+                    }
+                }
+            }
+            (Value::Array(items), Value::Array(read)) => {
+                assert_eq!(items.len(), read.len(), "{at}");
+                for (i, (item, read)) in items.iter().zip(read).enumerate() {
+                    within(item, read, &format!("{at}[{i}]"));
+                }
+            }
+            _ => assert_eq!(object, read, "{at}"),
+        }
+    }
+    let tree = rendered(|_| {});
+    let mut certificates = 0;
+    for (file, object) in door(&tree) {
+        let kind = object["kind"].as_str().unwrap();
+        let read = match kind {
+            "ConfigMap" => again::<ConfigMap>(&object),
+            "Deployment" => again::<Deployment>(&object),
+            "Job" => again::<Job>(&object),
+            "Namespace" => again::<Namespace>(&object),
+            "NetworkPolicy" => again::<NetworkPolicy>(&object),
+            "PodDisruptionBudget" => again::<PodDisruptionBudget>(&object),
+            "Role" => again::<Role>(&object),
+            "RoleBinding" => again::<RoleBinding>(&object),
+            "Service" => again::<Service>(&object),
+            "ServiceAccount" => again::<ServiceAccount>(&object),
+            "Certificate" | "Issuer" => {
+                assert_eq!(object["apiVersion"], "cert-manager.io/v1");
+                certificates += 1;
+                continue;
+            }
+            _ => panic!("{file}: {kind}"),
+        };
+        within(&object, &read, &format!("{file} {kind}"));
+        // Its namespace refuses a pod that the restricted level does not take.
+        let pod = &object["spec"]["template"]["spec"];
+        if pod.is_object() {
+            assert_eq!(pod["securityContext"]["runAsNonRoot"], true);
+            assert_eq!(
+                pod["securityContext"]["seccompProfile"]["type"],
+                "RuntimeDefault"
+            );
+            for containers in ["containers", "initContainers"] {
+                for container in pod[containers].as_array().into_iter().flatten() {
+                    let context = &container["securityContext"];
+                    assert_eq!(context["allowPrivilegeEscalation"], false);
+                    assert_eq!(context["capabilities"]["drop"], json!(["ALL"]));
+                }
+            }
+        }
+    }
+    assert_eq!(certificates, 4);
+}
+
+/// The renderer, the pack and the certificate name the door alike.
+#[test]
+fn the_door_has_one_name() {
+    use tenir_packs::render::{door, model_door};
+    let tree = rendered(|_| {});
+    let all = self::door(&tree);
+    for (file, object) in &all {
+        if object["kind"] != "Namespace" {
+            assert_eq!(
+                object["metadata"]["namespace"],
+                model_door::NAMESPACE,
+                "{file}"
+            );
+        }
+    }
+    assert_eq!(
+        model_door::HOST,
+        format!("{}.{}.svc", model_door::SERVICE, model_door::NAMESPACE)
+    );
+    assert_eq!(
+        model_door::AUDIENCE,
+        format!("https://{}", model_door::HOST)
+    );
+    assert!(
+        object(&all, "Certificate", "door-serving")["spec"]["dnsNames"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(model_door::HOST))
+    );
+    assert_eq!(
+        object(&all, "Service", model_door::SERVICE)["spec"]["ports"][0]["port"],
+        443
+    );
+    let pod = &object(&all, "Deployment", model_door::DEPLOYMENT)["spec"]["template"]["spec"];
+    assert_eq!(pod["serviceAccountName"], model_door::ACCOUNT);
+    let mounts: BTreeMap<&str, &str> = pod["containers"][0]["volumeMounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["name"].as_str().unwrap(),
+                m["mountPath"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(mounts["routes"], model_door::ROUTES_DIR);
+    let volumes = pod["volumes"].as_array().unwrap();
+    let routes = volumes.iter().find(|v| v["name"] == "routes").unwrap();
+    assert_eq!(routes["configMap"]["name"], model_door::ROUTES_CONFIG_MAP);
+    let kustomization = object(&all, "ConfigMap", "door-ca-source")["data"]["kustomization.yaml"]
+        .as_str()
+        .unwrap();
+    assert!(kustomization.contains(&format!("- name: {}\n", model_door::CA_CONFIG_MAP)));
+
+    // The keeper asks the pods for the version that the routes' ConfigMap has.
+    let packs = packs();
+    let pack = packs.get(model_door::PACK).unwrap();
+    let held = pack
+        .checks
+        .iter()
+        .find(|c| c.id.as_str() == "routes")
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&held.check).unwrap(),
+        json!({ "routesHeld": {
+            "namespace": model_door::NAMESPACE,
+            "service": door::STATUS_SERVICE,
+            "port": door::STATUS_PORT,
+            "path": door::STATUS_ROUTES,
+            "loaded": door::STATUS_LOADED,
+            "clustersOnly": true,
+            "configMap": model_door::ROUTES_CONFIG_MAP,
+            "key": door::ROUTES_VERSION_KEY,
+        } })
+    );
+    let version = object(&all, "ConfigMap", model_door::ROUTES_CONFIG_MAP)["data"]
+        [door::ROUTES_VERSION_KEY]
+        .as_str()
+        .unwrap();
+    assert_eq!(version.trim().len(), 64);
+}
+
+#[test]
+fn a_change_of_the_issuer_rolls_the_door_and_one_of_a_model_does_not() {
+    let digest = |tree: &Generated| {
+        object(&door(tree), "Deployment", "door")["spec"]["template"]["metadata"]["annotations"]
+            ["tenir.dev/config"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let routes = |tree: &Generated| {
+        object(&door(tree), "ConfigMap", "door-routes")["data"]["routes-version"].clone()
+    };
+    let tree = rendered(|_| {});
+    let elsewhere = rendered(|files| {
+        platform(files, |text| {
+            text.replace(
+                "    reason: Models are served through the door.\n",
+                "    reason: Models are served through the door.\n    parameters: { serviceAccountIssuer: \"https://issuer.example\" }\n",
+            )
+        });
+    });
+    assert_ne!(digest(&elsewhere), digest(&tree));
+    assert_eq!(routes(&elsewhere), routes(&tree));
+    let moved_issuer = door(&elsewhere);
+    let relay = &object(&moved_issuer, "Deployment", "door")["spec"]["template"]["spec"]["initContainers"]
+        [0]["args"];
+    assert!(
+        relay
+            .as_array()
+            .unwrap()
+            .contains(&json!("https://issuer.example")),
+        "{relay}"
+    );
+    let moved = rendered(|files| {
+        platform(files, |text| {
+            text.replace("weight: 20", "weight: 40")
+                .replace("weight: 80", "weight: 60")
+        });
+    });
+    assert_eq!(digest(&moved), digest(&tree));
+    assert_ne!(routes(&moved), routes(&tree));
+    assert_eq!(objects(&moved, "model-door"), objects(&tree, "model-door"));
+}
+
+/// The door is there before the first model, and nobody reaches it. Without
+/// the pack, a model renders nothing of the door's.
+#[test]
+fn the_door_without_a_model_and_a_model_without_the_door() {
+    let empty = rendered(|files| {
+        platform(files, |text| {
+            text.split_once("models:\n").unwrap().0.to_owned()
+        });
+    });
+    let all = door(&empty);
+    assert_eq!(
+        object(&all, "NetworkPolicy", "door-callers")["spec"]["ingress"],
+        json!([])
+    );
+    let routes = object(&all, "ConfigMap", "door-routes")["data"]["routes.yaml"]
+        .as_str()
+        .unwrap();
+    assert!(routes.contains("The door knows no model at this address"));
+
+    let none = rendered(|files| {
+        platform(files, |text| {
+            let (before, rest) = text.split_once("  - name: model-door\n").unwrap();
+            let (_, models) = rest.split_once("models:\n").unwrap();
+            format!("{before}models:\n{models}")
+        });
+    });
+    assert!(door(&none).is_empty());
+}
+
+/// The images of the door: the pack's own, by their digests, and Tenir's.
+#[test]
+fn the_door_s_images_are_pinned() {
+    let tree = rendered(|_| {});
+    let packs = packs();
+    let mut found = BTreeSet::new();
+    for (_, object) in door(&tree) {
+        for containers in ["containers", "initContainers"] {
+            for container in object["spec"]["template"]["spec"][containers]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                found.insert(container["image"].as_str().unwrap().to_owned());
+            }
+        }
+    }
+    let pinned: BTreeSet<String> = packs
+        .get("model-door")
+        .unwrap()
+        .images
+        .values()
+        .map(ToString::to_string)
+        .collect();
+    let others: Vec<&String> = found.difference(&pinned).collect();
+    assert_eq!(others.len(), 1, "{others:?}");
+    assert!(others[0].starts_with("ghcr.io/tenir-dev/tenir:"));
+    assert!(pinned.is_subset(&found));
+    assert_eq!(
+        packs.get("model-door").unwrap().images["kubectl"],
+        packs.get("kserve").unwrap().images["kubectl"]
+    );
 }
