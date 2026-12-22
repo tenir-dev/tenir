@@ -338,7 +338,7 @@ mod tests {
     }
 
     #[test]
-    fn a_private_repositorys_runner_is_too_small_and_the_reason_says_by_how_much() {
+    fn a_runner_that_is_too_small_says_by_how_much() {
         let plan = Plan::read().unwrap();
         let build = plan.group("build").unwrap();
         let machine = |cpus, memory| Machine {
