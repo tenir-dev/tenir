@@ -235,7 +235,11 @@ pub fn card(
             )
         },
     );
-    let image = workload.image.to_string();
+    let image = workload
+        .image
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
     let card = vec![
         row("Runs", format!("{} as a task, {when}", image_name(&image))),
         row("Keeps true", keeps),
@@ -266,7 +270,11 @@ fn agent_card(workload: &Workload, scenarios: &[String]) -> (Vec<Row>, Vec<Row>)
         tenir_record::agent::Per::Session => "session",
         tenir_record::agent::Per::Tenant => "tenant",
     };
-    let image = workload.image.to_string();
+    let image = workload
+        .image
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
     let callers = if serve.callers.is_empty() {
         "nobody yet".to_owned()
     } else {

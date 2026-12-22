@@ -4,7 +4,7 @@
   "type": "object",
   "properties": {
     "check": {
-      "description": "How a run of a task is judged, or the answer to an agent's single\nrequest. An agent's steps carry a check each.",
+      "description": "How a run of a task is judged, the answer to an agent's single\nrequest, or a model's answer. An agent's steps carry a check each.",
       "anyOf": [
         {
           "$ref": "#/$defs/Check"
@@ -15,11 +15,24 @@
       ]
     },
     "goal": {
-      "description": "What the agent is asked to achieve.",
-      "type": "string"
+      "description": "What the agent is asked to achieve. The scenario of a task or an\nagent must have it. For a model it is a note that nobody sends.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "kind": {
       "$ref": "#/$defs/ScenarioKind"
+    },
+    "messages": {
+      "description": "The messages that a model's scenario sends, the last one a user's.\nIts `check` is `output`, on the answer to them.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "$ref": "#/$defs/Message"
+      }
     },
     "request": {
       "description": "The request of an agent's scenario that has one request and no\nsteps.",
@@ -62,8 +75,7 @@
   "additionalProperties": false,
   "required": [
     "kind",
-    "version",
-    "goal"
+    "version"
   ],
   "$defs": {
     "AnswerCheck": {
@@ -110,7 +122,7 @@
           ]
         },
         {
-          "description": "A regular expression that the agent's output must match.",
+          "description": "A regular expression that the output of a task's agent, or a model's\nanswer, must match.",
           "type": "object",
           "properties": {
             "output": {
@@ -150,7 +162,38 @@
           "required": [
             "answer"
           ]
+        },
+        {
+          "description": "A task of the model's own team, as `team/name`, that puts its own\nquestions to the model and exits with 0 when the answers are good.",
+          "type": "object",
+          "properties": {
+            "task": {
+              "$ref": "#/$defs/WorkloadRef"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "task"
+          ]
         }
+      ]
+    },
+    "Message": {
+      "description": "One message of a conversation with a model.",
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "role": {
+          "description": "Who says it.",
+          "$ref": "#/$defs/Role"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "content"
       ]
     },
     "Method": {
@@ -187,6 +230,26 @@
       "additionalProperties": false,
       "required": [
         "path"
+      ]
+    },
+    "Role": {
+      "description": "Who says a message to a model.",
+      "oneOf": [
+        {
+          "description": "The instructions that the conversation starts with.",
+          "type": "string",
+          "const": "system"
+        },
+        {
+          "description": "Whoever asks.",
+          "type": "string",
+          "const": "user"
+        },
+        {
+          "description": "The model, in an answer it gave before.",
+          "type": "string",
+          "const": "assistant"
+        }
       ]
     },
     "ScenarioKind": {
@@ -238,6 +301,11 @@
       "enum": [
         "v1alpha1"
       ]
+    },
+    "WorkloadRef": {
+      "description": "A workload by team and name, such as growth/release-notes.",
+      "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
     }
   }
 }

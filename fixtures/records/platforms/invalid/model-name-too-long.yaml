@@ -6,6 +6,10 @@ release: 0.9.0
 models:
   - team: support
     name: support-assistant-for-enterpris
+    servedName: support-assistant
+    callers: [growth/triage]
+    classes:
+      - { name: chat, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
     versions:
       - id: 5e4673b0
         source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5

@@ -635,7 +635,14 @@ pub fn card(
             });
         }
     };
-    line("image", workload.image.to_string());
+    line(
+        "image",
+        workload
+            .image
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+    );
     if let Some(placed) = placed {
         line("wrapped", placed.image.to_string());
         line("command", placed.command.join(" "));

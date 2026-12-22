@@ -1,0 +1,10 @@
+# expect: traffic.chat.shape.prompt | must be at least 1
+# expect: traffic.chat.shape.output | must be at least 1
+# expect: traffic.chat.shape.sharedPrefix | leave it out when the calls share no start
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model: { source: hf://Qwen/Qwen3-8B }
+traffic:
+  chat: { shape: { prompt: 0, output: 0, sharedPrefix: 0 }, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }

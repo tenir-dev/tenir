@@ -22,6 +22,7 @@ pub mod platform;
 pub mod scenario;
 pub mod schema;
 pub mod snapshot;
+pub mod traffic;
 pub mod values;
 pub mod workload;
 

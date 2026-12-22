@@ -981,6 +981,170 @@ string_schema!(
     "Where a model's files are: hf://owner/model:revision, s3://bucket/folder or pvc://claim/folder."
 );
 
+/// A value that a file may write as text or as a number, as text. `form` is
+/// what the field holds, for a value that is neither.
+pub(crate) fn scalar<'de, D: Deserializer<'de>>(
+    d: D,
+    form: &'static str,
+) -> Result<String, D::Error> {
+    struct Scalar(&'static str);
+    impl serde::de::Visitor<'_> for Scalar {
+        type Value = String;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str(self.0)
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
+            Ok(v.to_owned())
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+    }
+    d.deserialize_any(Scalar(form))
+}
+
+/// `text` as a number of thousandths: digits, and at most three more after a
+/// point.
+fn thousandths(text: &str) -> Option<u64> {
+    let digits = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit());
+    let (whole, part) = text.split_once('.').unwrap_or((text, "0"));
+    if !digits(whole) || !digits(part) || part.len() > 3 {
+        return None;
+    }
+    whole
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1000)?
+        .checked_add(format!("{part:0<3}").parse().ok()?)
+}
+
+/// How long an answer may take to begin or to go on, such as `50ms`, `1s` or
+/// `1.5s`.
+#[derive(Debug, Clone)]
+pub struct Latency {
+    text: String,
+    micros: u64,
+}
+
+impl Latency {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let not = || {
+            format!(
+                "{text:?} is not a time such as 50ms, 1s or 1.5s: write it in seconds, s, or thousandths of a second, ms"
+            )
+        };
+        let micros = if let Some(millis) = text.strip_suffix("ms") {
+            thousandths(millis)
+        } else {
+            text.strip_suffix('s')
+                .and_then(thousandths)
+                .and_then(|millis| millis.checked_mul(1000))
+        };
+        match micros {
+            None => Err(not()),
+            Some(0) => Err(format!(
+                "{text:?} is no time at all: write one such as 50ms or 1s"
+            )),
+            Some(micros) => Ok(Self {
+                text: text.to_owned(),
+                micros,
+            }),
+        }
+    }
+
+    /// The time in millionths of a second.
+    pub fn micros(&self) -> u64 {
+        self.micros
+    }
+}
+
+impl PartialEq for Latency {
+    fn eq(&self, other: &Self) -> bool {
+        self.micros == other.micros
+    }
+}
+
+impl Eq for Latency {}
+
+text_value!(Latency);
+
+impl<'de> Deserialize<'de> for Latency {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = scalar(d, "a time such as 50ms, 1s or 1.5s")?;
+        Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+string_schema!(
+    Latency,
+    "^[0-9]+(\\.[0-9]{1,3})?(ms|s)$",
+    "A short time such as 50ms, 1s or 1.5s."
+);
+
+/// A share of the calls, such as `99%` or `99.5%`.
+#[derive(Debug, Clone)]
+pub struct Percent {
+    text: String,
+    hundredths: u32,
+}
+
+impl Percent {
+    /// The whole.
+    const ALL: u32 = 10_000;
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let hundredths = text
+            .strip_suffix('%')
+            .and_then(thousandths)
+            .filter(|n| n % 10 == 0)
+            .and_then(|n| u32::try_from(n / 10).ok())
+            .filter(|n| (1..=Self::ALL).contains(n));
+        match hundredths {
+            Some(hundredths) => Ok(Self {
+                text: text.to_owned(),
+                hundredths,
+            }),
+            None => Err(format!(
+                "{text:?} is not a share of the calls such as 99% or 99.5%: write it with its %, more than 0% and at most 100%"
+            )),
+        }
+    }
+
+    /// The share in hundredths of a percent: 9950 for `99.5%`.
+    pub fn hundredths(&self) -> u32 {
+        self.hundredths
+    }
+}
+
+impl PartialEq for Percent {
+    fn eq(&self, other: &Self) -> bool {
+        self.hundredths == other.hundredths
+    }
+}
+
+impl Eq for Percent {}
+
+text_value!(Percent);
+
+impl<'de> Deserialize<'de> for Percent {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = scalar(d, "a share of the calls such as 99%")?;
+        Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+string_schema!(
+    Percent,
+    "^[0-9]{1,3}(\\.[0-9]{1,2})?%$",
+    "A share of the calls, such as 99% or 99.5%."
+);
+
 /// A login on the Git host, such as `alice`, or an app's bot such as
 /// `tenir[bot]`. Logins compare without regard to case, as GitHub's do.
 #[derive(Debug, Clone)]
@@ -1352,6 +1516,70 @@ string_schema!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_is_in_seconds_or_thousandths_and_a_share_has_its_percent_sign() {
+        for (text, micros) in [
+            ("50ms", 50_000),
+            ("7.5ms", 7_500),
+            ("1s", 1_000_000),
+            ("1.5s", 1_500_000),
+            ("90s", 90_000_000),
+        ] {
+            let time = Latency::parse(text).unwrap();
+            assert_eq!((time.micros(), time.to_string().as_str()), (micros, text));
+        }
+        assert_eq!(Latency::parse("1s"), Latency::parse("1000ms"));
+        for bad in [
+            "", "s", "1", "1m", "0s", "0.0ms", "1.2345s", "-1s", "1 s", "1.s", ".5s",
+        ] {
+            assert!(Latency::parse(bad).is_err(), "{bad}");
+        }
+        for (text, hundredths) in [
+            ("99%", 9_900),
+            ("99.5%", 9_950),
+            ("99.99%", 9_999),
+            ("100%", 10_000),
+        ] {
+            let share = Percent::parse(text).unwrap();
+            assert_eq!(
+                (share.hundredths(), share.to_string().as_str()),
+                (hundredths, text)
+            );
+        }
+        for bad in [
+            "", "%", "99", "0.99", "0%", "101%", "99.999%", "99 %", "-1%",
+        ] {
+            assert!(Percent::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The script that starts a model's server reads the source as shell
+    /// text, so no source holds a character that a shell acts on.
+    #[test]
+    fn no_source_holds_a_character_that_a_shell_acts_on() {
+        for shell in [
+            ' ', '\t', '\n', '$', '`', '"', '\'', '\\', ';', '&', '|', '<', '>', '(', ')', '{',
+            '}', '[', ']', '*', '?', '!', '#', '~', '^', '%', ',', '@',
+        ] {
+            for source in [
+                format!("hf://Qwen/Qwen3{shell}8B"),
+                format!("hf://Qwen/Qwen3-8B:v1{shell}x"),
+                format!("s3://acme/qwen{shell}x"),
+                format!("pvc://acme/qwen{shell}x"),
+                format!("pvc://ac{shell}me/qwen"),
+            ] {
+                assert!(ModelSource::parse(&source).is_err(), "{source:?}");
+            }
+        }
+        for plus in [
+            "hf://Qwen/Qwen3-8B:v1+cu130",
+            "s3://acme/qwen+awq",
+            "pvc://acme/qwen+awq",
+        ] {
+            assert!(ModelSource::parse(plus).is_ok(), "{plus}");
+        }
+    }
 
     #[test]
     fn a_model_s_source_names_an_owner_and_a_model_a_bucket_or_a_claim() {

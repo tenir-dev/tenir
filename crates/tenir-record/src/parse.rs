@@ -39,6 +39,21 @@ impl std::error::Error for FieldError {}
 
 /// A record type that checks its meaning after its shape has been read.
 pub trait Validate {
+    /// What the document holds that such a file has not, told before its
+    /// shape is read, so that each field is named and answered with what to
+    /// write instead. Nothing, for a type whose shape says enough.
+    fn misplaced(document: &serde_json::Value) -> Vec<FieldError> {
+        let _ = document;
+        Vec::new()
+    }
+
+    /// Gives back what the document's text says and its fields, once read,
+    /// do not: the order of a map's keys. Nothing, for most types.
+    fn restore(&mut self, text: &str) -> Result<(), FieldError> {
+        let _ = text;
+        Ok(())
+    }
+
     /// Every meaning error, each with the path of its field.
     fn validate(&self) -> Vec<FieldError>;
 }
@@ -48,11 +63,16 @@ pub trait Validate {
 /// meaning errors are all reported.
 pub fn from_yaml<T: DeserializeOwned + Validate>(text: &str) -> Result<T, Vec<FieldError>> {
     let value = yaml_value(text).map_err(|e| vec![e])?;
-    let typed: T = serde_path_to_error::deserialize(value).map_err(|e| {
+    let misplaced = T::misplaced(&value);
+    if !misplaced.is_empty() {
+        return Err(misplaced);
+    }
+    let mut typed: T = serde_path_to_error::deserialize(value).map_err(|e| {
         let field = e.path().to_string();
         let field = if field == "." { String::new() } else { field };
         vec![FieldError::new(field, e.inner().to_string())]
     })?;
+    typed.restore(text).map_err(|e| vec![e])?;
     let errors = typed.validate();
     if errors.is_empty() {
         Ok(typed)

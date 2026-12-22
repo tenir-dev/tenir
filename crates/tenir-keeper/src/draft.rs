@@ -83,7 +83,8 @@ pub fn without_digest(card: &str) -> Option<tenir_githost::drafted::Draft> {
             && std::str::from_utf8(bytes)
                 .ok()
                 .and_then(|text| from_yaml::<Workload>(text).ok())
-                .is_some_and(|workload| workload.image.digest().is_none())
+                .and_then(|workload| workload.image)
+                .is_some_and(|image| image.digest().is_none())
     });
     unpinned.then_some(draft)
 }
@@ -271,17 +272,30 @@ pub fn size(result: Option<&RunResult>, draft: &Allocation) -> Sized {
     }
 }
 
+/// Whether the file names an image, and not by its digest.
+pub fn unpinned(workload: &Workload) -> bool {
+    workload
+        .image
+        .as_ref()
+        .is_some_and(|image| image.digest().is_none())
+}
+
+/// The file's image as a card shows it.
+fn image_of(workload: &Workload) -> &str {
+    workload.image.as_ref().map_or("", ImageRef::as_str)
+}
+
 /// The declaration with what is missing filled in: the image pinned to the
 /// digest the trial read, a finish time and an allocation of one run at once.
 pub fn complete(declared: &Workload, found: &Found, sized: &Sized) -> Workload {
     let mut workload = declared.clone();
-    if workload.image.digest().is_none()
+    if unpinned(&workload)
         && let Some(pinned) = found
             .inspection
             .as_ref()
             .and_then(|i| ImageRef::parse(&i.pinned).ok())
     {
-        workload.image = pinned;
+        workload.image = Some(pinned);
     }
     if workload.run.finish_within.is_none() {
         workload.run.finish_within = Some(sized.finish_within.clone());
@@ -699,11 +713,11 @@ pub fn complete_agent(
     let mut warnings = Vec::new();
     let inspection = found.inspection.as_ref();
     if let Some(staged) = found.staged.as_ref().and_then(|s| ImageRef::parse(s).ok()) {
-        workload.image = staged;
-    } else if workload.image.digest().is_none()
+        workload.image = Some(staged);
+    } else if unpinned(&workload)
         && let Some(pinned) = inspection.and_then(|i| ImageRef::parse(&i.pinned).ok())
     {
-        workload.image = pinned;
+        workload.image = Some(pinned);
     }
     let mut serve = workload.serve.take().unwrap_or_default();
     if let Some(i) = inspection {
@@ -869,7 +883,8 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
     let _ = writeln!(
         out,
         "Serves:          {} as an agent, one copy per {},",
-        w.image, serve.per
+        image_of(w),
+        serve.per
     );
     let _ = writeln!(
         out,
@@ -881,12 +896,12 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
     let staged = match card.charter.registry() {
         Some(registry) => format!(
             "{} copied into {} by its digest, nothing added",
-            declared.image,
+            image_of(declared),
             registry.wraps()
         ),
         None => format!(
             "not staged: the charter names no registry, so the nodes pull {} from where its owner keeps it",
-            w.image
+            image_of(w)
         ),
     };
     let _ = writeln!(out, "Staged:          {staged}");
@@ -894,12 +909,10 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
     // cannot run it. Said when it is true: the image was staged, or the
     // draft names the inspected manifest. An image declared by an index
     // digest and not staged keeps the whole index.
-    if let Some(i) = card
-        .found
-        .inspection
-        .as_ref()
-        .filter(|i| card.found.staged.is_some() || w.image.digest() == Some(i.digest.as_str()))
-    {
+    if let Some(i) = card.found.inspection.as_ref().filter(|i| {
+        card.found.staged.is_some()
+            || w.image.as_ref().and_then(ImageRef::digest) == Some(i.digest.as_str())
+    }) {
         let _ = writeln!(
             out,
             "                 for {}/{} alone: nodes of another architecture cannot run it",
@@ -1125,7 +1138,7 @@ pub fn card(card: &Card<'_>) -> String {
         Some(schedule) => format!("on the schedule `{schedule}`"),
         None => "on demand".to_owned(),
     };
-    let _ = writeln!(out, "Runs:            {} as a task, {when}", w.image);
+    let _ = writeln!(out, "Runs:            {} as a task, {when}", image_of(w));
     let finish = w
         .run
         .finish_within
@@ -1574,7 +1587,7 @@ mod tests {
         assert_eq!(names, ["exits", "says-its-goal"]);
         let n = |name: &str| Name::new(name).unwrap();
         let notes = &found.scenarios[&n("says-its-goal")];
-        assert_eq!(notes.goal, "Write the notes");
+        assert_eq!(notes.goal.as_deref(), Some("Write the notes"));
         assert_eq!(notes.settings["LANGUAGE"], "en");
         assert_eq!(found.scenarios[&n("exits")].runs, Some(3));
         let hosts: Vec<&str> = found.hosts.iter().map(Host::as_str).collect();
@@ -1660,7 +1673,7 @@ mod tests {
         };
         let sized = size(None, &draft());
         let completed = complete(&declared, &found, &sized);
-        assert!(completed.image.digest().is_some(), "pinned");
+        assert!(completed.image.unwrap().digest().is_some(), "pinned");
         assert_eq!(completed.run.finish_within.unwrap().to_string(), "20m");
         assert_eq!(completed.allocation.unwrap().at_once, 1);
         let reread: Workload =
