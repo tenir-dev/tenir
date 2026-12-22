@@ -157,16 +157,16 @@ pub trait Checker {
         async { None }
     }
 
-    /// Whether a pod of the step waits for a node: its record, `Failed`,
-    /// with the scheduler's message for one such pod and the nodes' room
-    /// beside it. Nothing when no pod waits, or when it is not asked.
-    fn unschedulable(
+    /// What a step that is not ready waits for, in the cluster's own words,
+    /// or what is still waiting where the cluster gives no reason. Nothing
+    /// when nothing waits, or when it is not asked.
+    fn held(
         &self,
         _cluster: &Name,
         _component: &Component,
         _pack: &Pack,
         _step: &Step,
-    ) -> impl Future<Output = Option<CheckRecord>> + Send {
+    ) -> impl Future<Output = Option<crate::checks::waits::StepWait>> + Send {
         async { None }
     }
 

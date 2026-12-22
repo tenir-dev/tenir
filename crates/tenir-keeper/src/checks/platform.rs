@@ -20,6 +20,7 @@ use tenir_record::layout::RecordPath;
 use tenir_record::platform::Component;
 use tenir_record::{Name, Snapshot};
 
+use super::waits::{self, Cause, StepWait, Waiting};
 use crate::adopt::Found;
 use crate::execute::Checker;
 use crate::now;
@@ -259,7 +260,7 @@ pub fn judge(image: &str, cause: Option<&str>) -> PullCause {
 /// more token characters with a digit in it, between dots or slashes, that
 /// is not an image's `sha256:` digest. A registry's host and a path stay,
 /// and so do words like `no basic auth credentials`.
-fn scrubbed(raw: &str) -> String {
+pub(super) fn scrubbed(raw: &str) -> String {
     static USERINFO: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]*@").expect("the pattern")
     });
@@ -634,15 +635,11 @@ pub trait Probe {
     fn capacity(&self) -> impl Future<Output = Result<Room, String>> + Send {
         async { Err("this probe reads no room".to_owned()) }
     }
-    /// The pods of `namespace` that wait for a node: `Pending`, with the
-    /// scheduler's condition `PodScheduled` false for `Unschedulable`, each
-    /// with the scheduler's message. Pods being deleted are left out.
-    fn unschedulable(
-        &self,
-        namespace: &str,
-    ) -> impl Future<Output = Result<Vec<Unscheduled>, String>> + Send {
+    /// What `namespace` holds, as far as a wait can be told from it: its
+    /// pods, its volume claims and its events.
+    fn seen(&self, namespace: &str) -> impl Future<Output = Result<waits::Seen, String>> + Send {
         let _ = namespace;
-        async { Ok(Vec::new()) }
+        async { Ok(waits::Seen::default()) }
     }
     /// The Lease `name` in `namespace`, as it is now: nothing when there is
     /// none. A probe that cannot read leases says so, which makes the
@@ -744,15 +741,6 @@ impl Room {
             ),
         }
     }
-}
-
-/// A pod that waits for a node, with the scheduler's message.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Unscheduled {
-    pub pod: String,
-    /// The scheduler's message, such as `0/1 nodes are available: 1
-    /// Insufficient cpu. preemption: …`.
-    pub message: String,
 }
 
 pub struct PlatformChecks<P> {
@@ -2490,15 +2478,16 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
         self.probe.capacity().await.ok()
     }
 
-    /// The first pod of the step's namespaces that waits for a node, with
-    /// the scheduler's message and the nodes' room beside it.
-    async fn unschedulable(
+    /// Looks through the step's namespaces, which are those of the workloads
+    /// and the Jobs its checks name, and beside a pod that fits on no node
+    /// says the nodes' room.
+    async fn held(
         &self,
         cluster: &Name,
         component: &Component,
         pack: &Pack,
         step: &Step,
-    ) -> Option<CheckRecord> {
+    ) -> Option<StepWait> {
         let checks = render::checks(cluster, component, pack).ok()?;
         let mut namespaces: Vec<&str> = Vec::new();
         for check in checks.iter().filter(|c| step.checks.contains(&c.id)) {
@@ -2511,32 +2500,42 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
                 namespaces.push(namespace);
             }
         }
+        let mut best: Option<Waiting> = None;
         for namespace in namespaces {
-            let Ok(waiting) = self.probe.unschedulable(namespace).await else {
+            let Ok(seen) = self.probe.seen(namespace).await else {
                 continue;
             };
-            let Some(first) = waiting.first() else {
-                continue;
-            };
-            let room = match self.probe.capacity().await {
-                Ok(room) => room.free_words(),
-                Err(e) => format!("the nodes' room could not be read: {e}"),
-            };
-            let more = match waiting.len() {
-                1 => String::new(),
-                n => format!(" ({} more of the namespace's pods wait for a node)", n - 1),
-            };
-            return Some(record(
-                "scheduled".to_owned(),
-                CheckResult::Failed,
-                format!(
-                    "pod {namespace}/{} cannot be scheduled{more}: the scheduler says {}; {room}",
-                    first.pod,
-                    kubelet_message(&first.message)
-                ),
-            ));
+            let found = waits::first(namespace, &seen, jiff::Timestamp::now(), |pulls| {
+                self.judged(namespace, pulls)
+            });
+            if let Some(found) = found
+                && best.as_ref().is_none_or(|b| found.before(b))
+            {
+                best = Some(found);
+            }
         }
-        None
+        let mut waiting = best?;
+        if waiting.cause == Cause::Room
+            && let Ok(room) = self.probe.capacity().await
+        {
+            waiting.what = format!("{}, and {}", waiting.what, room.free_words());
+        }
+        let choice = pack
+            .requires
+            .iter()
+            .filter_map(|r| r.claims.as_ref())
+            .map(|claims| {
+                claims.claim(pack, |name| match component.parameters.get(name) {
+                    Some(tenir_record::platform::Parameter::Text(text)) => Some(text.clone()),
+                    _ => None,
+                })
+            })
+            .find(|claim| claim.from_parameters)
+            .map(|claim| waits::SizeChoice {
+                charter: format!("charter/{cluster}.yaml"),
+                size: claim.size,
+            });
+        Some(StepWait::of(waiting, choice.as_ref()))
     }
 
     /// Only the session driver's pods, by its label, and only their

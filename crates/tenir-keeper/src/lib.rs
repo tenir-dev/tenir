@@ -292,6 +292,9 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// neither the record nor an open change holds it
     /// ([`Self::room_said`]).
     room_said: Mutex<Option<(Id, String)>>,
+    /// What the build under way waits for, as this tick saw it
+    /// ([`Self::build_waits`]).
+    build_waits: Mutex<Option<state::BuildWaits>>,
     /// What this keeper saw serve the placed agents ([`served`]): a cache
     /// that a restart empties, which only makes it ask the cluster again.
     serving: Mutex<served::Serving>,
@@ -484,6 +487,7 @@ impl<H, S> Keeper<H, S> {
             driver_pass: served::DRIVER_PASS,
             trial_read_within: agent_trial::TRIAL_READ_WITHIN,
             room_said: Mutex::new(None),
+            build_waits: Mutex::new(None),
             serving: Mutex::new(served::Serving::default()),
             serving_trial: Mutex::new(serving_trial::Serving::default()),
             serving_first_pause: serving_trial::FIRST_PAUSE,
@@ -632,6 +636,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             driver_pass: self.driver_pass,
             trial_read_within: self.trial_read_within,
             room_said: self.room_said,
+            build_waits: self.build_waits,
             serving: self.serving,
             serving_trial: self.serving_trial,
             serving_first_pause: self.serving_first_pause,
@@ -953,6 +958,12 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             .and_then(|said| said.as_ref().map(|(_, words)| words.clone()))
     }
 
+    /// What the build under way waits for, as the last tick saw it: nothing
+    /// when no build is under way, or when nothing of it waits.
+    pub fn build_waits(&self) -> Option<state::BuildWaits> {
+        self.build_waits.lock().ok().and_then(|w| w.clone())
+    }
+
     /// What the last tick saw of the workloads and the platform, once.
     pub fn last_views(&self) -> Option<state::Views> {
         self.views.lock().ok().and_then(|mut v| v.take())
@@ -995,6 +1006,9 @@ where
     }
 
     pub async fn tick(&self) -> Status {
+        if let Ok(mut waits) = self.build_waits.lock() {
+            *waits = None;
+        }
         if let Some(sign_in) = &self.sign_in
             && let Some(why) = sign_in.missing()
         {
