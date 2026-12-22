@@ -508,7 +508,7 @@ What a call of a class looks like, in tokens. A token is about four characters o
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `gap` | `Duration` | no | For a conversation: how long passes between an answer and the next call. |
-| `output` | integer | no | How long the answer is. |
+| `output` | integer | yes | How long the answer is. |
 | `prompt` | `Tokens` | yes | How long the prompt is: a number, or a range such as `30000-100000`. |
 | `sharedPrefix` | integer | no | How much of the prompt's start every call of the class shares, such as the instructions. Left out when they share none. |
 | `turns` | integer | no | For a conversation: how many calls it makes, each with what was said before. |
