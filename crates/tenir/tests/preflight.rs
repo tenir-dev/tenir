@@ -168,6 +168,16 @@ fn the_parts_already_there_are_counted_once() {
         empty.contains("the platform needs 10200m CPU and 22.2 GiB: 2310m CPU and 1.8 GiB for agent-substrate, "),
         "{empty}"
     );
+    // The databases' volumes are still to be asked for, and what a cluster
+    // does not show of them is no pass.
+    for words in [
+        "  unknown  agent-substrate/default-storage-class: a volume of 500Gi will be asked for, from standard ",
+        "ask for less with --database-volume-size",
+        "  unknown  ax/default-storage-class: a volume of 10Gi will be asked for, from standard ",
+        ": Tenir could not check agent-substrate/trust-bundle-projection, agent-substrate/default-storage-class, agent-substrate/snapshot-storage, ax/default-storage-class and worker-pool/memory-pressure, so check each yourself, as its line above says.\n",
+    ] {
+        assert!(empty.contains(words), "{words:?} is not in {empty}");
+    }
 }
 
 /// The charter gives the snapshot storage, as it gives the database volume:
@@ -213,7 +223,11 @@ fn something_not_met_exits_with_1() {
         ),
         "{text}"
     );
-    assert!(text.ends_with("8 met, 1 not met, 3 unknown.\n"), "{text}");
+    // What could not be checked is named, and reads as no pass.
+    assert!(
+        text.ends_with("\n8 met, 1 not met, 3 unknown: Tenir could not check agent-substrate/trust-bundle-projection, agent-substrate/snapshot-storage and worker-pool/memory-pressure, so check each yourself, as its line above says.\n"),
+        "{text}"
+    );
 }
 
 #[test]

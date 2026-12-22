@@ -137,7 +137,7 @@ Rust is pinned in [`rust-toolchain.toml`](rust-toolchain.toml); `rustup` picks i
 | Command | What it does |
 | --- | --- |
 | `tenir onboard` | Takes your own cluster, through a context of your kubeconfig, and a registry of yours to a task that Tenir keeps; `tenir onboard discover` first, which only reads. It creates no cluster and no registry. |
-| `tenir preflight` | Reads what a cluster offers and judges it against what every pack needs. |
+| `tenir preflight` | Reads what a cluster offers and judges it against what the platform needs. |
 | `tenir init` | Writes the starting files of a record repository: the charter, the gate's workflow, code owners. |
 | `tenir install` | Prints the manifests that start Tenir on a cluster, or applies them; with `--uninstall`, prints how to remove Tenir. |
 | `tenir copy-images` | Copies every image the release runs into a registry of yours, by digest. |
