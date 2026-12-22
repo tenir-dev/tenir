@@ -36,6 +36,7 @@ pub mod look;
 pub mod r#loop;
 pub mod materialise;
 pub mod matters;
+pub mod model;
 pub mod notify;
 pub mod plan;
 pub mod proving;

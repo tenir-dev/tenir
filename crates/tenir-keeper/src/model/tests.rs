@@ -1,0 +1,420 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Real checkpoints, read from memory: `tests/fixtures/models/README.md`
+//! says where each file is from and which are trimmed.
+
+use std::path::PathBuf;
+
+use super::*;
+
+const GIB: u64 = 1 << 30;
+
+/// A fixture as its hub serves it: every file is listed, and only those
+/// that the fixture holds can be read.
+fn fixture(folder: &str, name: &str, commit: &str) -> InMemory {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/models")
+        .join(folder);
+    let list = std::fs::read_to_string(root.join("files.json")).unwrap();
+    let mut source = InMemory::new(name, commit);
+    for mut file in hub::listed(&list) {
+        let held = [file.path.clone(), format!("{}.header", file.path)]
+            .iter()
+            .find_map(|held| std::fs::read(root.join(held)).ok())
+            .unwrap_or_default();
+        // A trimmed index is as large as what is left of it.
+        if file.path.ends_with(".index.json") {
+            file.size = held.len() as u64;
+        }
+        source = source.with(file, &held);
+    }
+    source
+}
+
+fn qwen_27b() -> InMemory {
+    fixture(
+        "qwen3.6-27b-fp8",
+        "Qwen/Qwen3.6-27B-FP8",
+        "a56219b8202864dc6d3e565be5ff1eea01f54cb4",
+    )
+}
+
+fn smollm() -> InMemory {
+    fixture(
+        "smollm2-135m-instruct",
+        "HuggingFaceTB/SmolLM2-135M-Instruct",
+        "12fd25f77366fa6b3b4b768ec3050bf629380bac",
+    )
+}
+
+fn node(gpus: u32, gib: u64) -> Node {
+    Node {
+        gpu_bytes: gib * GIB,
+        gpus,
+    }
+}
+
+fn traffic(prompt_tokens: u64, answer_tokens: u64) -> Traffic {
+    Traffic {
+        prompt_tokens,
+        answer_tokens,
+    }
+}
+
+fn file(path: &str, size: u64) -> File {
+    File {
+        path: path.into(),
+        size,
+        hash: "git:00".into(),
+    }
+}
+
+/// A checkpoint of one plain model, `x/y`, with these other files.
+fn with_config(config: &str, others: &[(&str, &[u8])]) -> InMemory {
+    let mut source = InMemory::new("x/y", "c0")
+        .with(file("config.json", config.len() as u64), config.as_bytes());
+    for (path, content) in others {
+        source = source.with(file(path, content.len() as u64), content);
+    }
+    source
+}
+
+const LLAMA: &str = r#"{"architectures":["LlamaForCausalLM"],"num_hidden_layers":4,
+    "num_attention_heads":8,"hidden_size":512,"max_position_embeddings":4096}"#;
+
+async fn refused(source: &InMemory) -> Refusal {
+    read(source, "main").await.unwrap_err()
+}
+
+#[tokio::test]
+async fn a_hybrid_model_counts_only_its_full_attention_layers() {
+    let c = read(&qwen_27b(), "main").await.unwrap();
+    assert_eq!(c.commit, "a56219b8202864dc6d3e565be5ff1eea01f54cb4");
+    assert_eq!(c.architecture, "Qwen3_5ForConditionalGeneration");
+    assert_eq!((c.files.len(), c.weight_files.len()), (80, 66));
+    assert!(c.only_safetensors);
+    assert_eq!((c.kv_heads, c.head_dim), (4, 256));
+    assert_eq!((c.longest_context, c.mtp_layers), (262_144, 1));
+    assert_eq!(c.quantization.as_deref(), Some("fp8"));
+    assert_eq!(
+        c.layer_types[..4],
+        [
+            "linear_attention",
+            "linear_attention",
+            "linear_attention",
+            "full_attention"
+        ]
+    );
+    assert_eq!((c.kv.layers, c.kv.of_layers), (16, 64));
+    assert_eq!(c.kv.bytes_per_token, 64 * 1024);
+    assert_eq!((&c.kv.recent, &c.kv.at_most), (&None, &None));
+    // Its index gives no size, so this is the size of its 66 files.
+    assert_eq!(c.weights_bytes, 30_866_866_928);
+}
+
+#[tokio::test]
+async fn the_27b_fits_one_gpu_of_80_gib() {
+    let c = read(&qwen_27b(), "main").await.unwrap();
+    let fit = fit(&c, node(8, 80), traffic(130_000, 1_000)).unwrap();
+    assert_eq!((fit.gpus, fit.max_model_len), (1, 131_072));
+    assert_eq!(fit.cache_bytes, 76 * GIB - 30_866_866_928);
+    assert_eq!(fit.cache_tokens, Some(774_192));
+}
+
+#[tokio::test]
+async fn a_smaller_gpu_takes_the_fewest_that_hold_it() {
+    let c = read(&qwen_27b(), "main").await.unwrap();
+    let gpus = |node| fit(&c, node, traffic(130_000, 1_000)).map(|f| f.gpus);
+    assert_eq!(gpus(node(8, 24)), Ok(2));
+    assert_eq!(gpus(node(8, 16)), Ok(4));
+    // Three GPUs are used as two, and eight as four: it has four KV heads.
+    assert!(gpus(node(3, 16)).is_err());
+    assert!(gpus(node(8, 9)).is_err());
+}
+
+#[tokio::test]
+async fn the_4b_takes_its_size_from_its_index() {
+    let source = fixture(
+        "qwen3.5-4b",
+        "Qwen/Qwen3.5-4B",
+        "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+    );
+    let c = read(&source, "main").await.unwrap();
+    assert_eq!(c.weights_bytes, 9_319_737_856);
+    assert_eq!((c.kv.layers, c.kv.of_layers), (8, 32));
+    assert_eq!(c.kv.bytes_per_token, 32 * 1024);
+    assert_eq!(c.quantization, None);
+}
+
+#[tokio::test]
+async fn a_dense_model_counts_every_layer() {
+    let source = fixture(
+        "qwen2.5-7b-instruct",
+        "Qwen/Qwen2.5-7B-Instruct",
+        "a09a35458c702b33eeacc393d103063234e8bc28",
+    );
+    let c = read(&source, "main").await.unwrap();
+    assert_eq!(c.weights_bytes, 15_231_233_024);
+    assert_eq!((c.kv.layers, c.kv.of_layers), (28, 28));
+    assert_eq!((c.kv_heads, c.head_dim), (4, 128));
+    assert_eq!(c.kv.bytes_per_token, 57_344);
+    // It has a window's size and does not use it.
+    assert_eq!((&c.kv.recent, &c.kv.at_most), (&None, &None));
+}
+
+#[tokio::test]
+async fn a_single_file_gives_its_size_in_its_header() {
+    let c = read(&smollm(), "main").await.unwrap();
+    assert_eq!(c.weight_files, ["model.safetensors"]);
+    assert_eq!(c.weights_bytes, 269_030_016);
+    assert_eq!((c.kv_heads, c.head_dim), (3, 64));
+    assert_eq!(c.kv.bytes_per_token, 23_040);
+    // Its three KV heads cannot be split in two.
+    let e = fit(&c, node(8, 4), traffic(1_000, 1_000)).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "`HuggingFaceTB/SmolLM2-135M-Instruct` needs 4.3 GiB of GPU memory on one node: 0.3 GiB for its weights, 4.0 GiB to work in and 0.1 GiB to hold one request of 2,048 tokens; it can use only one of a node's 8 GPUs, which has 4.0 GiB; choose a smaller or more compressed version of the model, or ask ops for GPUs with more memory"
+    );
+}
+
+#[tokio::test]
+async fn the_longest_length_is_rounded_up_and_never_past_the_models_own() {
+    let source = with_config(LLAMA, &[("a.safetensors", b"."), ("b.safetensors", b".")]);
+    let c = read(&source, "main").await.unwrap();
+    assert_eq!(c.weights_bytes, 2);
+    let len =
+        |prompt, answer| fit(&c, node(1, 80), traffic(prompt, answer)).map(|f| f.max_model_len);
+    assert_eq!(len(1_000, 24), Ok(1_024));
+    assert_eq!(len(1_000, 25), Ok(2_048));
+    assert_eq!(len(4_000, 96), Ok(4_096));
+    assert_eq!(
+        len(4_000, 97).unwrap_err().to_string(),
+        "the longest prompt of 4,000 tokens and its answer of 97 are more than the 4,096 tokens that `x/y` can read; declare a shorter prompt or answer, or choose a model that reads more"
+    );
+    assert!(len(u64::MAX, 1).is_err());
+
+    let odd = LLAMA.replace("4096", "3000");
+    let source = with_config(&odd, &[("a.safetensors", b"."), ("b.safetensors", b".")]);
+    let c = read(&source, "main").await.unwrap();
+    let len = |prompt| fit(&c, node(1, 80), traffic(prompt, 0)).map(|f| f.max_model_len);
+    assert_eq!(len(2_900), Ok(3_000));
+}
+
+#[tokio::test]
+async fn a_model_that_does_not_fit_says_so_with_its_numbers() {
+    let c = read(&qwen_27b(), "main").await.unwrap();
+    let said = |node| {
+        fit(&c, node, traffic(100_000, 2_000))
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(
+        said(node(1, 24)),
+        "`Qwen/Qwen3.6-27B-FP8` needs 39.0 GiB of GPU memory on one node: 28.8 GiB for its weights, 4.0 GiB to work in and 6.3 GiB to hold one request of 102,400 tokens; a node that Tenir may use here has one GPU of 24.0 GiB; choose a smaller or more compressed version of the model, or ask ops for GPUs with more memory"
+    );
+    // Its weights fit here, so a shorter request would help.
+    assert!(said(node(1, 36)).contains("; choose a smaller or more compressed version of the model, declare a shorter prompt or answer, or ask ops"));
+    assert!(
+        said(node(2, 16))
+            .contains("; a node that Tenir may use here has 2 GPUs of 16.0 GiB, 32.0 GiB in all; ")
+    );
+    assert!(
+        said(node(8, 10))
+            .contains("; it can use only 4 of a node's 8 GPUs of 10.0 GiB, 40.0 GiB in all; ")
+    );
+    assert!(said(node(0, 80)).contains("; a node that Tenir may use here has no GPU; "));
+}
+
+#[tokio::test]
+async fn a_repository_that_is_not_there_may_be_private() {
+    let gone = InMemory::new("x/y", "c0").failing(SourceError::NoRepository);
+    assert_eq!(
+        refused(&gone).await.to_string(),
+        "Hugging Face shows Tenir no model `x/y`: either it does not exist, or it is private and Tenir has no token to see it with; check the name, and if it is private, ask ops to give Tenir a token that can read it"
+    );
+    assert_eq!(
+        refused(&gone.with_credential()).await.to_string(),
+        "Hugging Face shows Tenir no model `x/y`: either it does not exist, or it is private and Tenir's token cannot see it; check the name, and if it is private, ask ops to give Tenir the token of an account that can"
+    );
+}
+
+#[tokio::test]
+async fn a_revision_that_is_not_there_is_named() {
+    let e = read(&qwen_27b(), "v2`").await.unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "`Qwen/Qwen3.6-27B-FP8` has no revision `v2'` on Hugging Face; use a branch, a tag or a full commit from the model's page"
+    );
+}
+
+#[tokio::test]
+async fn a_gated_repository_asks_for_a_token_or_for_access() {
+    let gated = smollm().failing_reads(SourceError::Gated);
+    assert_eq!(
+        refused(&gated).await.to_string(),
+        "`HuggingFaceTB/SmolLM2-135M-Instruct` is open only to accounts that were given access, and Tenir has no Hugging Face token; ask for access on the model's page, then ask ops to give Tenir a token of that account"
+    );
+    assert_eq!(
+        refused(&gated.with_credential()).await.to_string(),
+        "`HuggingFaceTB/SmolLM2-135M-Instruct` is open only to accounts that were given access, and the account of Tenir's Hugging Face token is not one of them; ask for access on the model's page with that account, or ask ops to give Tenir a token of an account that has it"
+    );
+    let stale = smollm().failing(SourceError::CredentialRefused);
+    assert_eq!(
+        refused(&stale).await.to_string(),
+        "Hugging Face does not accept the token that Tenir reads `HuggingFaceTB/SmolLM2-135M-Instruct` with, which may have expired; ask ops to give Tenir a new one"
+    );
+}
+
+#[tokio::test]
+async fn pickled_weights_are_refused() {
+    let source = fixture(
+        "open-llama-3b",
+        "openlm-research/open_llama_3b",
+        "141067009124b9c0aea62c76b3eb952174864057",
+    );
+    assert_eq!(
+        refused(&source).await.to_string(),
+        "`openlm-research/open_llama_3b` has its weights in `pytorch_model.bin`, and Tenir serves only weights in safetensors files, which cannot hold code; choose a version of the model that has `.safetensors` files, or convert it to one"
+    );
+    let none = with_config(LLAMA, &[("onnx/model.safetensors", b".")]);
+    assert_eq!(
+        refused(&none).await,
+        Refusal::NotSafetensors {
+            model: "x/y".into(),
+            found: vec![]
+        }
+    );
+    let index = br#"{"weight_map":{"a":"1.safetensors","b":"2.bin","c":"3.bin"}}"#;
+    let mixed = with_config(LLAMA, &[("model.safetensors.index.json", index)]);
+    let said = refused(&mixed).await.to_string();
+    assert!(
+        said.contains(" has its weights in `2.bin` and 1 more file, "),
+        "{said}"
+    );
+}
+
+/// A copy in another format beside the safetensors is never fetched, and is
+/// no reason to refuse.
+#[tokio::test]
+async fn a_pickled_copy_beside_safetensors_is_left_alone() {
+    let source = with_config(
+        LLAMA,
+        &[
+            ("a.safetensors", b"."),
+            ("b.safetensors", b"."),
+            ("pytorch_model.bin", b"."),
+        ],
+    );
+    let c = read(&source, "main").await.unwrap();
+    assert!(!c.only_safetensors);
+    assert_eq!(c.weight_files, ["a.safetensors", "b.safetensors"]);
+}
+
+#[tokio::test]
+async fn a_model_that_needs_its_own_code_is_refused() {
+    let config = LLAMA
+        .replace("LlamaForCausalLM", "InternLM2ForCausalLM")
+        .replacen('{', r#"{"auto_map":{"AutoModel":"modeling.X"},"#, 1);
+    let source = with_config(&config, &[("a.safetensors", b".")]);
+    assert_eq!(
+        refused(&source).await.to_string(),
+        "`x/y` loads only with Python code from its own repository, for its architecture `InternLM2ForCausalLM`, and Tenir runs no code that comes with a model; choose a model that loads without it"
+    );
+}
+
+#[tokio::test]
+async fn a_hub_without_an_answer_is_nobodys_mistake() {
+    let silent = smollm().failing(SourceError::NoAnswer("the hub answered 503".into()));
+    let e = refused(&silent).await;
+    assert!(e.can_pass());
+    assert_eq!(
+        e.to_string(),
+        "Hugging Face gave no answer about `HuggingFaceTB/SmolLM2-135M-Instruct` that Tenir can use; nothing is wrong with what you declared, and it is worth asking again in a few minutes"
+    );
+    assert!(!refused(&with_config("{}", &[])).await.can_pass());
+}
+
+#[tokio::test]
+async fn a_file_tenir_cannot_use_is_named() {
+    let weights: (&str, &[u8]) = ("a.safetensors", b".");
+    let lying: &[u8] = &[255, 0, 0, 0, 0, 0, 0, 0, b'{', b'}'];
+    let index = br#"{"weight_map":{"a":"a.safetensors","b":"gone.safetensors"}}"#;
+    let large = InMemory::new("x/y", "c0")
+        .with(file("config.json", 2 << 20), b"")
+        .with(file("a.safetensors", 1), b".");
+    for (source, says) in [
+        (
+            with_config("{", &[weights]),
+            "Tenir cannot use `config.json` of `x/y`: it is not a JSON object, as a model's configuration is; check the file on the model's page, or choose another version of the model",
+        ),
+        (
+            large,
+            "Tenir cannot use `config.json` of `x/y`: it is larger than any Tenir reads; ",
+        ),
+        (
+            InMemory::new("x/y", "c0").with(file("adapter_model.safetensors", 1), b"."),
+            "Tenir cannot use `config.json` of `x/y`: it is not there, so this may be an addition to another model and not a whole one; ",
+        ),
+        (
+            with_config(LLAMA, &[weights]),
+            "Tenir cannot use `a.safetensors` of `x/y`: it is too short for a safetensors file; ",
+        ),
+        (
+            with_config(LLAMA, &[("a.safetensors", lying)]),
+            "Tenir cannot use `a.safetensors` of `x/y`: its header is longer than the file itself; ",
+        ),
+        (
+            with_config(LLAMA, &[weights, ("model.safetensors.index.json", index)]),
+            "Tenir cannot use `gone.safetensors` of `x/y`: the weights need it and it is not there; ",
+        ),
+    ] {
+        let said = refused(&source).await.to_string();
+        assert!(said.starts_with(says), "{said}");
+    }
+}
+
+/// An index that says far less than its files hold was not written for them.
+#[tokio::test]
+async fn an_index_that_lies_about_the_size_is_not_believed() {
+    let index = br#"{"metadata":{"total_size":1},"weight_map":{"a":"a.safetensors"}}"#;
+    let source = with_config(
+        LLAMA,
+        &[
+            ("a.safetensors", &[0; 1000]),
+            ("model.safetensors.index.json", index),
+        ],
+    );
+    assert_eq!(read(&source, "main").await.unwrap().weights_bytes, 1000);
+}
+
+/// The hub itself, without a token. Run it by name, with `--ignored`.
+#[tokio::test]
+#[ignore = "asks huggingface.co"]
+async fn the_hub_answers_as_the_fixtures_say_live() {
+    for source in [qwen_27b(), smollm()] {
+        let kept = read(&source, "main").await.unwrap();
+        let hub = Hub::new(&kept.model, None).unwrap();
+        let live = read(&hub, &kept.commit).await.unwrap();
+        assert_eq!(live.weights_bytes, kept.weights_bytes);
+        assert_eq!(live.kv, kept.kv);
+        assert_eq!(live.weight_files.len(), kept.weight_files.len());
+    }
+    let refused = |name: &'static str, revision: &'static str| async move {
+        read(&Hub::new(name, None).unwrap(), revision)
+            .await
+            .unwrap_err()
+    };
+    assert!(matches!(
+        refused("Qwen/Qwen3.5-4B", "no-such-branch").await,
+        Refusal::NoRevision { .. }
+    ));
+    assert!(matches!(
+        refused("Qwen/no-such-model-of-theirs", "main").await,
+        Refusal::NoRepository { .. }
+    ));
+    assert!(matches!(
+        refused("meta-llama/Llama-3.1-8B-Instruct", "main").await,
+        Refusal::Gated { .. }
+    ));
+}

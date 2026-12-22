@@ -13,6 +13,7 @@ extend-exclude = [
   "crates/tenir-secrets/src/*.toml",
   "fixtures/secrets/",
   "crates/tenir-substrate/tests/fixtures/",
+  "crates/tenir-keeper/tests/fixtures/models/*/",
   "schemas/",
   "*.snap",
   "Cargo.lock",

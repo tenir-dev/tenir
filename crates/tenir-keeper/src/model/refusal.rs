@@ -1,0 +1,256 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Why a checkpoint cannot be served, in words for the team that asked.
+
+use std::fmt;
+
+use crate::draft::shown;
+
+/// Why Tenir cannot go on with a checkpoint. Its text is one sentence: what
+/// was found, and what to do next. What comes from the checkpoint or from
+/// the declaration is in a code span, so nothing in it renders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The repository is not there, or it is private: the source answers
+    /// the same for both.
+    NoRepository { model: String, has_token: bool },
+    /// The repository has no such branch, tag or commit.
+    NoRevision { model: String, revision: String },
+    /// The files are only for accounts that were given access. Tenir has no
+    /// token, or the token's account has no access.
+    Gated { model: String, has_token: bool },
+    /// The source does not accept the token itself.
+    TokenRefused { model: String },
+    /// The weights are in another format, in the files `found`.
+    NotSafetensors { model: String, found: Vec<String> },
+    /// Loading it would run Python files of the checkpoint.
+    NeedsItsCode { model: String, architecture: String },
+    /// It does not fit one node.
+    DoesNotFit(Box<Short>),
+    /// The longest prompt and its answer are more than the model reads.
+    PromptTooLong {
+        model: String,
+        prompt: u64,
+        answer: u64,
+        reads: u64,
+    },
+    /// The source gave no usable answer, though it was asked again. Not the
+    /// team's mistake. `detail` is for a log, and is not in the sentence.
+    NoAnswer { model: String, detail: String },
+    /// A file is missing, broken, or says what Tenir cannot use. `why` ends
+    /// a sentence that names the file.
+    Unreadable {
+        model: String,
+        file: String,
+        why: String,
+    },
+}
+
+/// The numbers of a model that does not fit, for the most GPUs of one node
+/// that it can be spread over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Short {
+    pub model: String,
+    pub weights_bytes: u64,
+    pub working_bytes: u64,
+    /// The longest request, in tokens, and what its cache takes.
+    pub tokens: u64,
+    pub cache_bytes: u64,
+    /// The cache is counted as the most it can be.
+    pub at_most: bool,
+    pub gpus: u32,
+    pub gpu_bytes: u64,
+    /// The GPUs of one node, of which the model can use `gpus`.
+    pub gpus_per_node: u32,
+}
+
+impl Refusal {
+    /// Asking again later can work, with nothing changed in the declaration.
+    pub fn can_pass(&self) -> bool {
+        matches!(self, Self::NoAnswer { .. })
+    }
+}
+
+/// `n` with a comma between its thousands.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut text = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+/// Tenths of a GiB.
+fn gib(tenths: u128) -> String {
+    format!("{}.{} GiB", tenths / 10, tenths % 10)
+}
+
+/// What is needed, rounded up, so that it never reads as less than it is.
+fn needed(bytes: u64) -> String {
+    gib((u128::from(bytes) * 10).div_ceil(1 << 30))
+}
+
+/// What there is, rounded down.
+fn there(bytes: u64) -> String {
+    gib(u128::from(bytes) * 10 / (1 << 30))
+}
+
+impl fmt::Display for Short {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let before = self.weights_bytes.saturating_add(self.working_bytes);
+        let all = before.saturating_add(self.cache_bytes);
+        let has = self.gpu_bytes.saturating_mul(self.gpus.into());
+        write!(
+            f,
+            "{} needs {} of GPU memory on one node: {} for its weights, {} to work in and {}{} to hold one request of {} tokens; ",
+            shown(&self.model),
+            needed(all),
+            needed(self.weights_bytes),
+            needed(self.working_bytes),
+            if self.at_most { "up to " } else { "" },
+            needed(self.cache_bytes),
+            grouped(self.tokens),
+        )?;
+        let gpu = there(self.gpu_bytes);
+        match (self.gpus, self.gpus_per_node) {
+            (0, _) | (_, 0) => write!(f, "a node that Tenir may use here has no GPU")?,
+            (1, 1) => write!(f, "a node that Tenir may use here has one GPU of {gpu}")?,
+            (1, node) => write!(
+                f,
+                "it can use only one of a node's {node} GPUs, which has {gpu}"
+            )?,
+            (gpus, node) if gpus == node => write!(
+                f,
+                "a node that Tenir may use here has {gpus} GPUs of {gpu}, {} in all",
+                there(has)
+            )?,
+            (gpus, node) => write!(
+                f,
+                "it can use only {gpus} of a node's {node} GPUs of {gpu}, {} in all",
+                there(has)
+            )?,
+        }
+        let shorter = if before < has {
+            "declare a shorter prompt or answer, "
+        } else {
+            ""
+        };
+        write!(
+            f,
+            "; choose a smaller or more compressed version of the model, {shorter}or ask ops for GPUs with more memory"
+        )
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoRepository { model, has_token } => {
+                let (cannot, ask) = if *has_token {
+                    (
+                        "and Tenir's token cannot see it",
+                        "the token of an account that can",
+                    )
+                } else {
+                    (
+                        "and Tenir has no token to see it with",
+                        "a token that can read it",
+                    )
+                };
+                write!(
+                    f,
+                    "Hugging Face shows Tenir no model {}: either it does not exist, or it is private {cannot}; check the name, and if it is private, ask ops to give Tenir {ask}",
+                    shown(model)
+                )
+            }
+            Self::NoRevision { model, revision } => write!(
+                f,
+                "{} has no revision {} on Hugging Face; use a branch, a tag or a full commit from the model's page",
+                shown(model),
+                shown(revision)
+            ),
+            Self::Gated {
+                model,
+                has_token: false,
+            } => write!(
+                f,
+                "{} is open only to accounts that were given access, and Tenir has no Hugging Face token; ask for access on the model's page, then ask ops to give Tenir a token of that account",
+                shown(model)
+            ),
+            Self::Gated {
+                model,
+                has_token: true,
+            } => write!(
+                f,
+                "{} is open only to accounts that were given access, and the account of Tenir's Hugging Face token is not one of them; ask for access on the model's page with that account, or ask ops to give Tenir a token of an account that has it",
+                shown(model)
+            ),
+            Self::TokenRefused { model } => write!(
+                f,
+                "Hugging Face does not accept the token that Tenir reads {} with, which may have expired; ask ops to give Tenir a new one",
+                shown(model)
+            ),
+            Self::NotSafetensors { model, found } => {
+                write!(f, "{} ", shown(model))?;
+                match found.as_slice() {
+                    [] => write!(f, "has no weights that Tenir can find")?,
+                    [one] => write!(f, "has its weights in {}", shown(one))?,
+                    [one, rest @ ..] => {
+                        write!(
+                            f,
+                            "has its weights in {} and {} more",
+                            shown(one),
+                            rest.len()
+                        )?;
+                        write!(f, " file{}", if rest.len() == 1 { "" } else { "s" })?;
+                    }
+                }
+                write!(
+                    f,
+                    ", and Tenir serves only weights in safetensors files, which cannot hold code; choose a version of the model that has `.safetensors` files, or convert it to one"
+                )
+            }
+            Self::NeedsItsCode {
+                model,
+                architecture,
+            } => write!(
+                f,
+                "{} loads only with Python code from its own repository, for its architecture {}, and Tenir runs no code that comes with a model; choose a model that loads without it",
+                shown(model),
+                shown(architecture)
+            ),
+            Self::DoesNotFit(short) => short.fmt(f),
+            Self::PromptTooLong {
+                model,
+                prompt,
+                answer,
+                reads,
+            } => write!(
+                f,
+                "the longest prompt of {} tokens and its answer of {} are more than the {} tokens that {} can read; declare a shorter prompt or answer, or choose a model that reads more",
+                grouped(*prompt),
+                grouped(*answer),
+                grouped(*reads),
+                shown(model)
+            ),
+            Self::NoAnswer { model, .. } => write!(
+                f,
+                "Hugging Face gave no answer about {} that Tenir can use; nothing is wrong with what you declared, and it is worth asking again in a few minutes",
+                shown(model)
+            ),
+            Self::Unreadable { model, file, why } => write!(
+                f,
+                "Tenir cannot use {} of {}: {why}; check the file on the model's page, or choose another version of the model",
+                shown(file),
+                shown(model)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
