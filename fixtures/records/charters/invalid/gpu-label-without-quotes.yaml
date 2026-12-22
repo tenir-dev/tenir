@@ -1,4 +1,4 @@
-# expect: gpus.nvidia-h100-80gb.nodes | write it in quotes, as "true"
+# expect: gpus.nvidia-h100-80gb.nodes.nvidia.com/gpu.present | write it in quotes, as "true"
 kind: Charter
 version: v1alpha1
 cluster: lab
