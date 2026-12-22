@@ -762,11 +762,15 @@ mod tests {
     }
 
     /// A line of the actor's own container, as the worker's log labels it.
+    /// The worker's record of a line of text. Its clock counts nanoseconds,
+    /// so its time is one after the round time given.
     fn line(message: &str, time: &str) -> String {
+        let time: jiff::Timestamp = time.parse().unwrap();
+        let time = time + Duration::from_nanos(1);
         serde_json::json!({
             "labels": { "ate.actor.container.name": "guest", "ate.actor.uid": UID,
                 "ate.atespace": "growth", "ate.template.name": TEMPLATE },
-            "message": message, "time": time,
+            "message": message, "time": format!("{time:.9}"),
         })
         .to_string()
     }

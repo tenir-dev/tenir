@@ -90,7 +90,7 @@ pub struct LogLine {
 }
 
 /// The actor's own lines in a worker pod's log, in order, each as the actor
-/// printed it as far as the worker's record tells ([`printed`]).
+/// printed it as far as the worker's record tells (`printed`).
 ///
 /// The log may carry the kubelet's times. They are the lines' times then,
 /// since a line of JSON may have a `time` of the agent's own in place of the
@@ -327,7 +327,7 @@ pub fn output(lines: &[LogLine], found: &ExitLines) -> String {
 /// rule of [`output`], for lines that hold no exit record yet.
 ///
 /// The agent may log in the runner's format, or in gVisor's. A line in the
-/// runner's is the runner's when it holds one of [`RUNNER_MESSAGES`]. gVisor
+/// runner's is the runner's when it holds one of `RUNNER_MESSAGES`. gVisor
 /// logs while it sets the sandbox up, before the runner's first record, and
 /// each of its commands after that starts with a banner: a line in its
 /// format is gVisor's before that record, and later when it carries the
@@ -361,7 +361,7 @@ pub fn output_lines(lines: &[LogLine]) -> impl Iterator<Item = &LogLine> {
 /// The container of gVisor's sandbox, beside the actor's own.
 const SANDBOX: &str = "_sandbox";
 
-/// The AX commit that [`RUNNER_MESSAGES`] was read at.
+/// The AX commit that `RUNNER_MESSAGES` was read at.
 pub const RUNNER_MESSAGES_AT: &str = "28c414720e32";
 
 /// Every message that AX's runner logs, from its code: `cmd/ax-task-runner`,
