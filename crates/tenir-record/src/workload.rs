@@ -145,10 +145,11 @@ struct WorkloadFile {
     /// `workloads/<team>/<name>/`.
     team: Name,
     /// The image of a task or an agent, which must have one. A declaration
-    /// may name a tag; an accepted workload is pinned by digest. Where the charter names a registry, an accepted
-    /// agent's image is under it: Tenir copies a declared image there by its
-    /// digest, and the gate refuses an agent's file that names an image
-    /// outside it. A model has `model` instead.
+    /// may name a tag; an accepted workload is pinned by digest. Where the
+    /// charter names a registry, an accepted agent's image is under it: Tenir
+    /// copies a declared image there by its digest, and the gate refuses an
+    /// agent's file that names an image outside it. A model has `model`
+    /// instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     image: Option<ImageRef>,
     /// The model to serve. Only a model has it, and must.
@@ -163,9 +164,9 @@ struct WorkloadFile {
     #[schemars(with = "Option<Serve>")]
     serve: Option<ServeFile>,
     /// The classes of a model's calls, by their names. The order is their
-    /// priority: when there is no room for all, the first class is served
-    /// first. A model has at least one class with an `slo`, and only a model
-    /// has any.
+    /// priority: when there is no room for all, the first class with an `slo`
+    /// is served first, and a sheddable one after all of those. A model has at
+    /// least one class with an `slo`, and only a model has any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Traffic")]
     traffic: Option<Traffic>,
@@ -191,11 +192,7 @@ struct WorkloadFile {
     /// asks about its image, model, tools, hosts and repositories, and an
     /// agent about its image, model, tools, hosts, agents and callers. A
     /// model has none: its team accepts each change of its file.
-    #[serde(
-        default,
-        deserialize_with = "said",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<AskFirst>")]
     ask_first: Option<Vec<AskFirst>>,
     /// What runs while a decision about the workload is open. A model has
@@ -217,7 +214,10 @@ fn said<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T
 
 /// The model to serve.
 #[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(
+    deny_unknown_fields,
+    expecting = "the model with its source, such as { source: hf://Qwen/Qwen3-8B }"
+)]
 #[schemars(rename = "Model")]
 struct ModelFile {
     /// Where the model's files are. A declaration may leave the revision of
@@ -268,7 +268,11 @@ struct ModelAllocation {
 impl<'de> Deserialize<'de> for AllocationFile {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
-        #[serde(deny_unknown_fields, rename_all = "camelCase")]
+        #[serde(
+            deny_unknown_fields,
+            rename_all = "camelCase",
+            expecting = "what the workload may use: { cpu: 500m, memory: 1Gi, atOnce: 1 }, or { gpus: { nvidia-h100-80gb: 1 } } for a model"
+        )]
         struct Any {
             cpu: Option<Quantity>,
             memory: Option<Quantity>,
@@ -435,7 +439,19 @@ impl JsonSchema for Workload {
     }
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        WorkloadFile::json_schema(generator)
+        let mut schema = WorkloadFile::json_schema(generator);
+        // Both are read as optional, since each type must have its own.
+        for (key, value) in [
+            (
+                "if",
+                serde_json::json!({ "properties": { "type": { "const": "model" } } }),
+            ),
+            ("then", serde_json::json!({ "required": ["model"] })),
+            ("else", serde_json::json!({ "required": ["image"] })),
+        ] {
+            schema.insert(key.into(), value);
+        }
+        schema
     }
 }
 
@@ -1271,6 +1287,15 @@ fn a_model(errors: &mut Errors, document: &Value) {
             "model",
             "must say which model to serve: write model: { source: hf://Qwen/Qwen3-8B }, or your own",
         );
+    } else if document
+        .get("model")
+        .and_then(Value::as_object)
+        .is_some_and(|model| model.get("source").is_none_or(Value::is_null))
+    {
+        errors.push(
+            "model.source",
+            "must say where the model's files are: write source: hf://Qwen/Qwen3-8B, or your own",
+        );
     }
     for key in keys(document) {
         let why = match key {
@@ -1346,9 +1371,22 @@ fn keys(value: &Value) -> impl Iterator<Item = &str> {
         .flat_map(|map| map.keys().map(String::as_str))
 }
 
+/// Each caller is in the list once, in a workload's file and in what is
+/// placed of it.
+pub(crate) fn callers_once(errors: &mut Errors, field: &str, callers: &[Caller]) {
+    for (i, caller) in callers.iter().enumerate() {
+        if callers[..i].contains(caller) {
+            errors.push(
+                format!("{field}[{i}]"),
+                format!("{caller} appears more than once"),
+            );
+        }
+    }
+}
+
 /// What is wrong with a list of callers, of an agent or of a model.
 fn validate_callers(errors: &mut Errors, callers: &[Caller]) {
-    duplicates(errors, "serve.callers", callers);
+    callers_once(errors, "serve.callers", callers);
     // A team's trial account is Tenir's, for a draft version on trial alone:
     // an agent that named it would let a trial's Job reach it.
     for (i, caller) in callers.iter().enumerate() {

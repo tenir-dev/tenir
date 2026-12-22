@@ -43,7 +43,7 @@ use crate::name::Name;
 use crate::parse::Errors;
 use crate::traffic::{PlacedClass, check_classes};
 use crate::values::{ModelSource, Quantity, WorkloadRef};
-use crate::workload::Workload;
+use crate::workload::{Workload, callers_once};
 
 /// The most characters in a model's name. The cluster runs each version
 /// under the name and the version's id, and other names are made from that
@@ -244,20 +244,30 @@ impl PlacedModel {
     /// accepted file's. The callers are compared as a set, and the classes
     /// in their order, which is their priority.
     ///
-    /// The source is held when one of the versions has it: while a new
-    /// version is proven, the one that serves still has the old one. The
-    /// shape of the classes and the GPUs that the file allows are in no
-    /// entry, so a change of them is not told here.
+    /// The source is held when a version that stays has it, and no version
+    /// that is being proven has another: while a new one is proven, the one
+    /// that serves still has the old source. So a file that is put back while
+    /// its change is proven differs until that version is gone.
+    ///
+    /// An empty answer is not yet "equal". The GPUs that the file allows and
+    /// the lengths of its shapes are in no entry: whoever judges a placement
+    /// compares them with the versions' GPUs and `maxModelLen`.
     pub fn differs(&self, accepted: &Workload) -> Vec<&'static str> {
         let Some(model) = &accepted.model else {
             return vec!["type"];
         };
         let set = |callers: &[Caller]| callers.iter().cloned().collect::<BTreeSet<_>>();
+        let accepted_source = |v: &ModelVersion| v.source == model.source;
+        let held = self
+            .versions
+            .iter()
+            .any(|v| v.phase != ModelPhase::Leaving && accepted_source(v))
+            && self
+                .versions
+                .iter()
+                .all(|v| v.phase != ModelPhase::Proving || accepted_source(v));
         [
-            (
-                "model.source",
-                !self.versions.iter().any(|v| v.source == model.source),
-            ),
+            ("model.source", !held),
             ("model.name", Some(&self.served_name) != model.name.as_ref()),
             ("serve.callers", set(&self.callers) != set(&model.callers)),
             ("traffic", self.classes != classes_of(model)),
@@ -291,14 +301,7 @@ impl PlacedModel {
                 "must have at least one caller: a model that nobody may call is not placed",
             );
         }
-        for (i, caller) in self.callers.iter().enumerate() {
-            if self.callers[..i].contains(caller) {
-                errors.push(
-                    format!("{field}.callers[{i}]"),
-                    format!("{caller} appears more than once"),
-                );
-            }
-        }
+        callers_once(errors, &format!("{field}.callers"), &self.callers);
         check_classes(
             errors,
             &format!("{field}.classes"),

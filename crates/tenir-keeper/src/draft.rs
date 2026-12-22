@@ -137,6 +137,10 @@ pub fn labelled(labels: &BTreeMap<String, String>) -> Labelled {
             fields.insert("kind".into(), "Scenario".into());
             fields.insert("version".into(), "v1alpha1".into());
             match from_yaml::<Scenario>(&serde_json::Value::Object(fields).to_string()) {
+                // An image is a task's or an agent's.
+                Ok(scenario) if scenario.is_for_model() => out.notes.push(format!(
+                    "the label {key} asks a model, and an image is run: give it a goal, and a check of what the run did"
+                )),
                 Ok(scenario) => {
                     out.scenarios.insert(name, scenario);
                 }
@@ -1574,6 +1578,7 @@ mod tests {
             ),
             ("dev.tenir.scenario.exits", "{ goal: Finish, runs: 3, check: { exitCode: 0 } }"),
             ("dev.tenir.scenario.no-check", "{ goal: Finish }"),
+            ("dev.tenir.scenario.asks-a-model", "{ check: { task: growth/quality } }"),
             ("dev.tenir.scenario.Not_A_Name", "{ goal: Finish, check: { exitCode: 0 } }"),
             ("dev.tenir.reach.hosts", "api.openai.com, api.github.com,, https://nope"),
             ("dev.tenir.pass", "2 of 3"),
@@ -1592,7 +1597,7 @@ mod tests {
         assert_eq!(found.scenarios[&n("exits")].runs, Some(3));
         let hosts: Vec<&str> = found.hosts.iter().map(Host::as_str).collect();
         assert_eq!(hosts, ["api.openai.com", "api.github.com"]);
-        assert_eq!(found.notes.len(), 3, "{:#?}", found.notes);
+        assert_eq!(found.notes.len(), 4, "{:#?}", found.notes);
         assert_eq!(found.pass, Some(PassRule { passes: 2, runs: 3 }));
         let mut every = Workload::clone(&tenir_record::parse::from_yaml(
             "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/notes:1.0\n",

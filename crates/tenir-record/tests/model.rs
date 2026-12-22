@@ -9,9 +9,9 @@ mod common;
 use std::collections::BTreeMap;
 
 use tenir_record::charter::WorkloadType;
-use tenir_record::model::PlacedModel;
+use tenir_record::model::{ModelPhase, PlacedModel};
 use tenir_record::platform::Platform;
-use tenir_record::values::WorkloadRef;
+use tenir_record::values::{ModelSource, WorkloadRef};
 use tenir_record::{Completeness, Scenario, Snapshot, Workload, from_yaml};
 
 fn text(name: &str) -> String {
@@ -143,6 +143,42 @@ fn an_entry_tells_what_its_file_changed() {
     order.classes.swap(0, 1);
     assert_eq!(order.differs(&file), ["traffic"]);
 
+    // While a new source is proven, the one that serves has the old one.
+    let old = |phase| {
+        let mut version = entry.versions[0].clone();
+        version.source = ModelSource::parse("s3://acme-models/another").unwrap();
+        version.phase = phase;
+        version
+    };
+    let new = |phase| {
+        let mut version = entry.versions[0].clone();
+        version.phase = phase;
+        version
+    };
+    use ModelPhase::{Leaving, Proving, Serving};
+    for (versions, differs) in [
+        (vec![old(Serving), new(Proving)], false),
+        (vec![old(Leaving), new(Serving)], false),
+        (vec![new(Serving)], false),
+        // The team put its file back, and the change it left is still there.
+        (vec![new(Serving), old(Proving)], true),
+        // What answers is not what the team accepted.
+        (vec![new(Leaving), old(Serving)], true),
+        (vec![old(Serving)], true),
+        (vec![], true),
+    ] {
+        let mut placed = entry.clone();
+        placed.versions = versions;
+        let told = placed.differs(&file);
+        assert_eq!(
+            told == ["model.source"],
+            differs,
+            "{told:?}: {:?}",
+            placed.versions
+        );
+        assert_eq!(told.is_empty(), !differs, "{told:?}");
+    }
+
     let task: Workload = from_yaml(&text("release-notes.yaml")).unwrap();
     assert_eq!(entry.differs(&task), ["type"]);
     assert!(
@@ -196,14 +232,16 @@ fn a_scenario_suits_one_type_of_workload() {
 /// runs in the cluster, and its questions come from its own team's task.
 #[test]
 fn a_model_s_folder_and_its_task_are_held_to_its_team() {
-    let errors = |folder: &str, task: &str| {
+    let errors_of = |team: &str, folder: &str, task: &str| {
         let files = BTreeMap::from([
             (
-                format!("workloads/support/{folder}/workload.yaml"),
-                text("model.yaml").into_bytes(),
+                format!("workloads/{team}/{folder}/workload.yaml"),
+                text("model.yaml")
+                    .replace("team: support\n", &format!("team: {team}\n"))
+                    .into_bytes(),
             ),
             (
-                format!("workloads/support/{folder}/scenarios/quality/scenario.yaml"),
+                format!("workloads/{team}/{folder}/scenarios/quality/scenario.yaml"),
                 format!("kind: Scenario\nversion: v1alpha1\ncheck: {{ task: {task} }}\n")
                     .into_bytes(),
             ),
@@ -211,7 +249,13 @@ fn a_model_s_folder_and_its_task_are_held_to_its_team() {
         let (_, errors) = Snapshot::from_files(files);
         errors.iter().map(ToString::to_string).collect::<Vec<_>>()
     };
+    let errors = |folder: &str, task: &str| errors_of("support", folder, task);
     assert_eq!(errors("answers", "support/quality"), Vec::<String>::new());
+    // Its namespace is named after its team.
+    let team = "t".repeat(51);
+    let named = errors_of(&team, "answers", &format!("{team}/quality"));
+    assert_eq!(named.len(), 1, "{named:#?}");
+    assert!(named[0].contains("51 characters"), "{named:#?}");
     let other = errors("answers", "growth/quality");
     assert_eq!(other.len(), 1, "{other:#?}");
     assert!(

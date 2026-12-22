@@ -350,7 +350,7 @@ One of: `task` or `agent` or `model`.
 | `run` | `Run` | no | How a task runs. An agent and a model have `serve` instead. |
 | `serve` | `Serve` | no | How an agent is called, per session or per tenant, or who may call a model, which has `callers` here and nothing else. A task has none. |
 | `team` | `Name` | yes | The team that owns the workload. It names the directory: `workloads/<team>/<name>/`. |
-| `traffic` | map of `TrafficClass` | no | The classes of a model's calls, by their names. The order is their priority: when there is no room for all, the first class is served first. A model has at least one class with an `slo`, and only a model has any. |
+| `traffic` | map of `TrafficClass` | no | The classes of a model's calls, by their names. The order is their priority: when there is no room for all, the first class with an `slo` is served first, and a sheddable one after all of those. A model has at least one class with an `slo`, and only a model has any. |
 | `type` | `WorkloadType` | yes |  |
 | `version` | `Version` | yes |  |
 | `whileOpen` | `WhileOpen` | no | What runs while a decision about the workload is open. A model has none: it goes on answering. |
