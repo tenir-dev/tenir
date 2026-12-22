@@ -623,9 +623,39 @@ fn judge(check: &str, code: Option<i32>, lines: &[String]) -> (Outcome, String) 
                     .collect::<Vec<_>>()
                     .join(" ")
             });
-            (outcome, why)
+            // The keeper undoes such a build whole, so by now the cluster no
+            // longer shows what was wrong with it. The log does.
+            match held_back(lines) {
+                Some(told) if why.contains("held back by a decision") => {
+                    (outcome, format!("{why}: {told}"))
+                }
+                _ => (outcome, why),
+            }
         }
     }
+}
+
+/// Why the keeper's last decision was to undo a step, from what a scenario
+/// printed of it: the pod that found no node, or else the decision's words.
+fn held_back(lines: &[String]) -> Option<String> {
+    let at = lines
+        .iter()
+        .rposition(|l| l.trim_start().starts_with("the decision: "))?;
+    let pending = lines[at..]
+        .iter()
+        .position(|l| l.trim() == "why pods are pending:")
+        .and_then(|heading| lines.get(at + heading + 1))
+        .and_then(|l| l.trim().split_once(": "));
+    if let Some((pod, why)) = pending {
+        let why = why.split(" preemption:").next().unwrap_or(why);
+        return Some(format!(
+            "the pod {pod} finds no node: {}",
+            why.trim_end_matches('.')
+        ));
+    }
+    lines[at]
+        .split_once("the decision: ")
+        .map(|(_, d)| d.to_owned())
 }
 
 /// A reason as one line that a person can read: the keeper's status as what it
@@ -761,6 +791,14 @@ mod tests {
         assert_eq!(
             judge("hold", Some(3), &said),
             (Outcome::NotRun, "no counters".into())
+        );
+        // A build that was undone says what was wrong with it.
+        let said = lines(
+            "  the decision: The pool step failed its checks\n    why pods are pending:\n      tenir-workers/w-1: 0/1 nodes are available: 1 Insufficient cpu. preemption: none.\nFAIL hold: tenir-workers is held back by a decision\nfailed: hold",
+        );
+        assert_eq!(
+            judge("hold", Some(1), &said).1,
+            "tenir-workers is held back by a decision: the pod tenir-workers/w-1 finds no node: 0/1 nodes are available: 1 Insufficient cpu"
         );
         // A process that dies without a word is a failure, not a pass.
         assert_eq!(judge("hold", None, &[]).0, Outcome::Failed);

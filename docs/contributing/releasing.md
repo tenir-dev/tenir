@@ -73,7 +73,7 @@ What to do then depends on the reason:
 
 - **The candidate is at fault.** Fix it in the pull request, then start again from step 2. A new commit needs a new candidate, and no result carries over from the old one.
 - **Something outside it failed**, such as a download. On the run's page, choose *Re-run failed jobs*. Only the groups that did not pass run again, and the table says which checks passed on a later try.
-- **The machine was too small, or the time ran out.** Change what the group asks for in [`suite/acceptance/groups.yaml`](../../suite/acceptance/groups.yaml), as [Where the acceptance runs](#where-the-acceptance-runs) says. Never take the check out.
+- **The machine was too small, or the time ran out.** Change what the group asks for in [`suite/acceptance/groups.yaml`](../../suite/acceptance/groups.yaml), as [The acceptance run](#the-acceptance-run) says. Never take the check out.
 
 When a reason is not enough, the artifact `acceptance-logs-<group>` holds the group's logs. Each check has a log of its own. After a failure, `cluster/<check>.txt` holds the cluster at that moment, and `cluster/events.txt` everything the cluster reported from the start.
 
@@ -106,9 +106,9 @@ curl -fsSL https://dl.tenir.dev/latest
 
 If the workflow failed before the release was published, never move the tag. That version is skipped: the next patch release replaces it, and its notes say so.
 
-## Where the acceptance runs
+## The acceptance run
 
-[`suite/acceptance/groups.yaml`](../../suite/acceptance/groups.yaml) is the one place that says it. It puts the checks in groups. Each group has a machine to itself and runs beside the others, and the file gives its runner, the CPUs and memory it needs, its cluster's nodes, its time and its checks. A scenario that no group names fails the suite's own tests, so a new one cannot be forgotten.
+[`suite/acceptance/groups.yaml`](../../suite/acceptance/groups.yaml) is the one place that says where each check runs. It puts the checks in groups. Each group has a machine to itself and runs beside the others, and the file gives its runner, the CPUs and memory it needs, its cluster's nodes, its time and its checks. A scenario that no group names fails the suite's own tests, so a new one cannot be forgotten.
 
 To move the acceptance to another kind of machine, change `runner` at the top of that file. A group can name a runner of its own. A private repository's `ubuntu-latest` has 2 CPUs where a public one's has 4, so when a repository turns private this line has to name a runner with 4 CPUs and 16 GB.
 
