@@ -742,6 +742,7 @@ growth/echo has not run on its own yet. Its proof passed on 2026-11-30 at 09:29:
 | --- | --- |
 | `<WORKLOAD>` | The workload, as `<team>/<name>`. |
 | `--keeper <KEEPER>` | See [Through the keeper](#through-the-keeper). |
+| `--log <RUN>` | Print the end of the log of this run of the workload's own, as the task printed it: at most 20 lines and 4 KiB, through the secret filter, with the runner's record of the exit last. `<RUN>` is the run's name, as `tenir runs` lists it. On a terminal, control characters show as `^[` and the like. [What a run's log holds](upstream.md#what-a-runs-log-holds) says which lines cannot come back as they were printed. |
 | `--json` | Print the same as JSON: `{"workload", "runs", "proof"}`, where `runs` are the workload's own runs and `proof` is its latest proof, with each scenario and its runs, or `null`. |
 
 ```bash

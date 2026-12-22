@@ -122,7 +122,9 @@ images() {
     awk -v n="$name" '$1 == n {found = 1} END {exit !found}' "$W/images.txt" && continue
     crane copy "$image" "$REG/${name##*/}@${image#*@}" > /dev/null 2> "$W/crane.err" || { tail -3 "$W/crane.err"; fail "copying $name"; }
     echo "copied $name"
-  done < <(sed -n '/^images:/,/^[^ #]/s/^  [A-Za-z]*: //p' "$root"/packs/*/pack.yaml | sort -u)
+    # Not those of the packs that only models need: this platform has none, and a
+    # model server's image is 18 GB for its two architectures.
+  done < <(find "$root/packs" -name pack.yaml ! -path '*/cert-manager/*' ! -path '*/kserve/*' -exec sed -n '/^images:/,/^[^ #]/s/^  [A-Za-z]*: //p' {} \; | sort -u)
 }
 
 record() {

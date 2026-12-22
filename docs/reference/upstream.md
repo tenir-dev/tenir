@@ -60,9 +60,32 @@ The runner first logs `msg="started task command" pid=<pid> command="[…]"`. Th
 
 The command's own output goes into the same stream, so an agent can print a line that looks like the record. Tenir's run driver accepts only a line in the runner's exact format whose `pid` equals the one in `started task command`, takes the first such line, and maps `completed successfully` to exit code 0. A run's result is therefore only as trustworthy as the agent that reports it. The [security model](../security-model.md) lists this.
 
-The command's output and the runner's records reach the log as two streams, read apart, so their order in the log is not always the order in which they were written: on the suite's kind cluster an agent's lines came 44 ms before the runner's `started task command`. Tenir takes as the output every line of the actor's own container before the exit record, without the runner's records (a time, a level and a message, in Go's text format), gVisor's set-up lines (`I1123 16:09:47.343126  53 cli.go:282] …`) and Agent Substrate's own records of the actor, which carry no container. A line an agent prints in either of those formats is not part of its output. A run's log, which `tenir runs --json` shows and the engine explains a failed run with, is the end of that output followed by the exit record, so the lines an agent printed before `started task command`, often its start-up error, are in it.
+The command and the runner write to one stream, and the runner logs `started task command` once the command runs, so an agent's first lines can come before it: on the suite's kind cluster they came 44 ms before. The lines an agent printed before that record, often its start-up error, are part of its output. An agent that ends without a newline has the exit record on the same line as its last words; Tenir reads the two apart.
 
 The lines are also in the worker pod's own log, labelled with the actor (`ate.actor.name`, `ate.actor.uid`, `ate.atespace`). One worker's log mixes every actor that ran on it. Reading it needs `get` on `pods/log` in the worker namespace, which reaches every actor's output on that worker pool, whichever team it belongs to. Today every team's runs share one worker pool, so the run driver of one team could read another team's runs; the [security model](../security-model.md) lists this.
+
+## What a run's log holds
+
+Tenir takes as a run's output every line that the actor's own container wrote before the exit record, in order, without three kinds of lines that are not the agent's:
+
+- the runner's records: a time, a level and one of the messages in the runner's code, in Go's text format. An agent that logs in the same format keeps its lines, unless a line carries one of those messages;
+- gVisor's log lines (`I1123 16:09:47.343126  53 cli.go:282] …`), from the set-up before the runner's first record and from each gVisor command after it. An agent's own lines in that format stay;
+- Agent Substrate's own records of the actor, which name no container.
+
+A scenario's `output` check judges the whole output, before the secret filter. A run's log is the end of the output followed by the exit record, at most 20 lines and 4 KiB, through the secret filter. A line cut at the 4 KiB starts with `…`. `tenir runs --log <run>`, `tenir runs --json` and the console show the run's log, and the engine explains a failed run with it.
+
+Tenir reads each line from the record that Agent Substrate's worker made of it. The worker puts a line of text in the record's `message`, so text comes back exactly as it was printed, spaces included. An array, a number and broken JSON are text to it. A line that is a JSON object becomes the record itself, with the worker's labels and a time added. Tenir takes those off again, but the record does not hold everything, so some lines come back changed:
+
+| What the agent prints | What the log shows |
+| --- | --- |
+| An empty line | Nothing. The worker writes no record of it. |
+| A JSON object | The same keys and values, with the keys sorted and no spaces around them. A key written twice keeps its last value. Numbers keep their digits. A character written as an escape can come back as itself, and `\u003c`, `\u003e` and `\u0026` always do. |
+| `{"message":"text"}`, with no other key | `text`. The worker's record of the two is the same. |
+| A JSON object with a `time` to the nanosecond, within a minute of when it was printed | The object without its `time`, which has the form of the one the worker adds. A `time` to the second or the millisecond stays. |
+| A JSON object with keys that start with `ate.`, at its top or in its `labels` | The object without those keys. The worker keeps them for itself. |
+| A JSON object with `labels` | Its labels, with each value as text. `labels` that are not an object are gone. Labels under `logging.googleapis.com/labels` come back under `labels`. |
+
+A scenario that checks a line of JSON should therefore match one key and its value, such as `"starts":1`, and not the order of the keys or the spaces between them. Nothing in the log tells that an empty line was there.
 
 ## Usage records
 

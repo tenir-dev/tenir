@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use tenir_keeper::run::{PoolLogs, WorkerLogs};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
@@ -31,6 +31,8 @@ async fn a_pod_whose_log_cannot_be_read_is_skipped() {
         .await;
     Mock::given(method("GET"))
         .and(path("/api/v1/namespaces/tenir-workers/pods/worker-a/log"))
+        // With the kubelet's time of each line.
+        .and(query_param("timestamps", "true"))
         .respond_with(ResponseTemplate::new(200).set_body_string("a line of worker-a\n"))
         .mount(&server)
         .await;

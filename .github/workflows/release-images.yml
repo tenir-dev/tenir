@@ -4,8 +4,8 @@ name: release-images
 
 # Exports Tenir's images as files: one artifact, tenir-images-<version>, that
 # holds Tenir's own image of a release and every image the packs pin at the
-# commit it runs on, each an OCI layout in a folder of its own with a
-# REFERENCE file that names it. A machine that cannot read Tenir's private
+# commit it runs on, but those for models, each an OCI layout in a folder of
+# its own with a REFERENCE file that names it. A machine that cannot read Tenir's private
 # packages downloads it with `gh run download` and pushes the same digests
 # into a registry of its own: `tenir copy-images --from-layouts`, or `tenir
 # onboard --images-from`. docs/contributing/releasing.md says how.
@@ -62,8 +62,12 @@ jobs:
           digest="$(crane digest "${ref}")"
           crane pull --format=oci "${ref}@${digest}" "layouts/tenir-${RELEASE}"
           echo "${ref}@${digest}" > "layouts/tenir-${RELEASE}/REFERENCE"
-          # Every image the packs pin, by its digest.
+          # Every image the packs pin, by its digest, but those of the packs
+          # that only models need: no charter can allow a model yet, so
+          # `tenir copy-images` copies none of them, and a model server's
+          # image alone is 18 GB for its two architectures.
           .github/packs/images.sh | while read -r pack name ref; do
+            case "${pack}" in cert-manager|kserve) continue ;; esac
             if [[ "${TENIR_ONLY}" == "true" ]]; then
               case "${ref}" in ghcr.io/tenir-dev/*) ;; *) continue ;; esac
             fi
