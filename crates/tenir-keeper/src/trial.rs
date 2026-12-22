@@ -35,7 +35,7 @@ use tenir_oci::registry::CredentialSource;
 use tenir_oci::wrap::Endpoint;
 use tenir_packs::mirror;
 use tenir_packs::render::TaskTemplate;
-use tenir_record::charter::{Charter, DRAFT};
+use tenir_record::charter::{Charter, DRAFT, WorkloadType};
 use tenir_record::platform::{Parameter, Platform};
 use tenir_record::{Name, Snapshot};
 
@@ -505,28 +505,35 @@ impl ClusterTrials {
                     &self.settings.registry_read,
                     &self.settings.endpoints,
                 );
-                let inspected = if declaration.declared.is_agent() {
-                    tenir_oci::inspect::inspect_agent(image, &architecture, read, endpoints).await
-                } else {
-                    tenir_oci::inspect(image, &architecture, read, endpoints).await
+                let inspected = match declaration.declared.workload_type {
+                    WorkloadType::Agent => {
+                        tenir_oci::inspect::inspect_agent(image, &architecture, read, endpoints)
+                            .await
+                    }
+                    WorkloadType::Task => {
+                        tenir_oci::inspect(image, &architecture, read, endpoints).await
+                    }
                 };
                 match inspected {
                     Ok(inspection) => Some(inspection),
                     Err(e) => {
-                        let why = if declaration.declared.is_agent() {
-                            // What the image's config says reaches the
-                            // comment fenced and cut, as the stage's log does.
-                            let said: String = e
-                                .to_string()
-                                .chars()
-                                .take(STAGE_TAIL_CHARS_MAX + 1)
-                                .collect();
-                            format!(
-                                "Tenir could not read the image:\n\n```text\n{}\n```",
-                                fenced_tail(&format!("{said}."))
-                            )
-                        } else {
-                            format!("Tenir could not read the image: {e}.")
+                        let why = match declaration.declared.workload_type {
+                            WorkloadType::Agent => {
+                                // What the image's config says reaches the
+                                // comment fenced and cut, as the stage's log does.
+                                let said: String = e
+                                    .to_string()
+                                    .chars()
+                                    .take(STAGE_TAIL_CHARS_MAX + 1)
+                                    .collect();
+                                format!(
+                                    "Tenir could not read the image:\n\n```text\n{}\n```",
+                                    fenced_tail(&format!("{said}."))
+                                )
+                            }
+                            WorkloadType::Task => {
+                                format!("Tenir could not read the image: {e}.")
+                            }
                         };
                         notes.push(why.clone());
                         unread = Some(why);
@@ -639,8 +646,9 @@ impl ClusterTrials {
         record: &Snapshot,
         cluster: &Name,
     ) -> Progress {
-        if declaration.declared.is_agent() {
-            return self.stage(declaration, record, cluster).await;
+        match declaration.declared.workload_type {
+            WorkloadType::Agent => return self.stage(declaration, record, cluster).await,
+            WorkloadType::Task => {}
         }
         let Some(charter) = record.charters.get(cluster) else {
             return done(vec!["The cluster has no charter.".into()]);

@@ -250,7 +250,7 @@ impl PlacedAgent {
         accepted: &Workload,
         at: Option<Timestamp>,
     ) -> Result<Self, String> {
-        if !accepted.is_agent() {
+        if !accepted.workload_type.has_sessions() {
             return Err(format!("{workload} is not an agent"));
         }
         Ok(Self {
@@ -279,7 +279,7 @@ impl PlacedAgent {
     /// by their names in the workload file; empty when the entry is the
     /// accepted file's.
     pub fn differs(&self, accepted: &Workload) -> Vec<&'static str> {
-        if !accepted.is_agent() {
+        if !accepted.workload_type.has_sessions() {
             return vec!["type"];
         }
         let mut differs = Vec::new();
@@ -350,7 +350,7 @@ impl PlacedAgent {
     /// stay out of reach and counted under `atOnce`, and nothing ends a
     /// session yet.
     pub fn new_version(&self, accepted: &Workload) -> Vec<&'static str> {
-        if !accepted.is_agent() {
+        if !accepted.workload_type.has_sessions() {
             return vec!["type"];
         }
         let serve = accepted.serve.as_ref();
@@ -385,7 +385,7 @@ impl PlacedAgent {
     /// change would be no new version alone, so that a status can say what
     /// of a mixed change waits with the new version.
     pub fn besides_new_version(&self, accepted: &Workload) -> Vec<&'static str> {
-        if !accepted.is_agent() {
+        if !accepted.workload_type.has_sessions() {
             return Vec::new();
         }
         let mut rest = accepted.clone();

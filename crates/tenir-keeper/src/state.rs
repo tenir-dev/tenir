@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tenir_githost::Gate;
+use tenir_record::charter::WorkloadType;
 use tokio::sync::RwLock;
 
 /// The outcome of one tick.
@@ -578,50 +579,54 @@ pub fn card(
         line("wrapped", placed.image.to_string());
         line("command", placed.command.join(" "));
     }
-    if let Some(serve) = workload.serve.as_ref().filter(|_| workload.is_agent()) {
-        let per = text(&serve.per);
-        let within = |what: &str, d: &Option<tenir_record::values::Duration>| {
-            d.as_ref()
-                .map(|d| format!("{what} {}", text(d)))
-                .unwrap_or_default()
-        };
-        let targets = [
-            within("resumes within", &serve.resume_within),
-            within("answers within", &serve.answer_within),
-        ]
-        .iter()
-        .filter(|t| !t.is_empty())
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-        line(
-            "serves",
-            format!(
-                "an agent, one copy per {per}{}",
-                if targets.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {targets}")
-                }
-            ),
-        );
-        line("callers", joined(&serve.callers));
-        line("keeps", joined(workload.kept_files()));
-    } else if workload.is_agent() {
-        line("serves", "an agent, one copy per session".to_owned());
-    } else {
-        let when = workload
-            .run
-            .schedule
-            .as_ref()
-            .map_or("on demand".to_owned(), |s| format!("on {}", text(s)));
-        let within = workload
-            .run
-            .finish_within
-            .as_ref()
-            .map(|d| format!(", within {}", text(d)))
-            .unwrap_or_default();
-        line("runs", format!("{when}{within}"));
+    match (workload.workload_type, workload.serve.as_ref()) {
+        (WorkloadType::Agent, Some(serve)) => {
+            let per = text(&serve.per);
+            let within = |what: &str, d: &Option<tenir_record::values::Duration>| {
+                d.as_ref()
+                    .map(|d| format!("{what} {}", text(d)))
+                    .unwrap_or_default()
+            };
+            let targets = [
+                within("resumes within", &serve.resume_within),
+                within("answers within", &serve.answer_within),
+            ]
+            .iter()
+            .filter(|t| !t.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+            line(
+                "serves",
+                format!(
+                    "an agent, one copy per {per}{}",
+                    if targets.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {targets}")
+                    }
+                ),
+            );
+            line("callers", joined(&serve.callers));
+            line("keeps", joined(workload.kept_files()));
+        }
+        (WorkloadType::Agent, None) => {
+            line("serves", "an agent, one copy per session".to_owned());
+        }
+        (WorkloadType::Task, _) => {
+            let when = workload
+                .run
+                .schedule
+                .as_ref()
+                .map_or("on demand".to_owned(), |s| format!("on {}", text(s)));
+            let within = workload
+                .run
+                .finish_within
+                .as_ref()
+                .map(|d| format!(", within {}", text(d)))
+                .unwrap_or_default();
+            line("runs", format!("{when}{within}"));
+        }
     }
     if let Some(model) = &workload.reach.model {
         line("model", model.to_string());
@@ -631,20 +636,23 @@ pub fn card(
     if let Some(a) = &workload.allocation {
         line(
             "allocation",
-            if workload.is_agent() {
-                format!(
-                    "{} CPU, {} memory per session, {} running at once",
-                    a.cpu.as_str(),
-                    a.memory.as_str(),
-                    a.at_once
-                )
-            } else {
-                format!(
-                    "{} CPU, {} memory, {} at once",
-                    a.cpu.as_str(),
-                    a.memory.as_str(),
-                    a.at_once
-                )
+            match workload.workload_type {
+                WorkloadType::Agent => {
+                    format!(
+                        "{} CPU, {} memory per session, {} running at once",
+                        a.cpu.as_str(),
+                        a.memory.as_str(),
+                        a.at_once
+                    )
+                }
+                WorkloadType::Task => {
+                    format!(
+                        "{} CPU, {} memory, {} at once",
+                        a.cpu.as_str(),
+                        a.memory.as_str(),
+                        a.at_once
+                    )
+                }
             },
         );
     }
@@ -760,8 +768,9 @@ pub fn workload_views(
         let names: Vec<&tenir_record::Name> = dir.scenarios.keys().collect();
         let on = placed(w);
         let open_decisions = decisions(w);
-        let (state, because) = match dir.workload.completeness(dir.scenarios.len()) {
-            Completeness::Declared => (
+        let completeness = dir.workload.completeness(dir.scenarios.len());
+        let (state, because) = match (completeness, dir.workload.workload_type) {
+            (Completeness::Declared, WorkloadType::Task | WorkloadType::Agent) => (
                 WorkloadState::Proposed,
                 if agent_on(w).is_some() {
                     format!(
@@ -776,18 +785,20 @@ pub fn workload_views(
                     )
                 },
             ),
-            _ if !dir.workload.is_agent() && agent_on(w).is_some() => (
+            (Completeness::Draft | Completeness::Complete, WorkloadType::Task)
+                if agent_on(w).is_some() =>
+            (
                 WorkloadState::Unmet,
                 format!(
                     "it is a task now, and it is placed on {cluster} as an agent: {}",
                     removal(w)
                 ),
             ),
-            Completeness::Draft if dir.workload.is_agent() => (
+            (Completeness::Draft, WorkloadType::Agent) => (
                 WorkloadState::Draft,
                 format!("accepted without scenarios; {}", agent_words(w, dir)),
             ),
-            Completeness::Draft => (
+            (Completeness::Draft, WorkloadType::Task) => (
                 WorkloadState::Draft,
                 "accepted without scenarios: it runs on best effort and expires unless its owner adds scenarios".to_owned(),
             ),
@@ -796,7 +807,7 @@ pub fn workload_views(
             // While a new version is placed beside it, the version that
             // serves keeps its own verdict: a proof of the new version
             // decides whether new sessions get it, and nothing else.
-            Completeness::Complete if dir.workload.is_agent() => match agent_on(w) {
+            (Completeness::Complete, WorkloadType::Agent) => match agent_on(w) {
                 Some(placed)
                     if !placed.trying
                         && (crate::materialise::agent_placed_as_accepted(placed, &dir.workload)
@@ -880,7 +891,7 @@ pub fn workload_views(
                     format!("accepted; {}", agent_words(w, dir)),
                 ),
             },
-            Completeness::Complete => match on {
+            (Completeness::Complete, WorkloadType::Task) => match on {
                 Some(p) if crate::materialise::placed_as_accepted(p, &dir.workload) => {
                     let stem = crate::checks::scenario::stem(p);
                     let proof = record
