@@ -59,6 +59,8 @@ def clusters_of(v):
         {"name": f"{v}-picker", "type": "STRICT_DNS", "connect_timeout": "0.5s", "dns_refresh_rate": "2s", "respect_dns_ttl": False,
          "typed_extension_protocol_options": h2,
          "common_lb_config": {"healthy_panic_threshold": {"value": 0}},
+         # A router that stopped answering keeps its streams open for ever.
+         "close_connections_on_host_health_failure": True,
          "transport_socket_matches": [
              {"name": "health", "match": {"health": True}, "transport_socket": {"name": "envoy.transport_sockets.raw_buffer", "typed_config": {
                  "@type": T + "extensions.transport_sockets.raw_buffer.v3.RawBuffer"}}},

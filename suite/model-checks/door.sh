@@ -95,7 +95,7 @@ PY
 sleep 15
 
 for how in frozen drained killed; do
-  python3 "${here}/load.py" "${url}" "${PRIVATE}/assistant.token" 150 5 "${OUT}/picker-${how}.jsonl" chat,documents > "${OUT}/picker-${how}.txt" & load=$!
+  python3 "${here}/load.py" "${url}" "${PRIVATE}/assistant.token" 150 5 "${OUT}/picker-${how}.jsonl" chat,documents 100 > "${OUT}/picker-${how}.txt" & load=$!
   sleep 15; down=$(date +%s)
   [[ "${how}" == frozen ]] && docker exec model-checks-control-plane pkill -STOP -x epp && sleep 60
   kubectl -n "${ns}" scale "${picker}" --replicas=0 >/dev/null
