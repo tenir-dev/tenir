@@ -55,6 +55,17 @@ rules:
       - storage.k8s.io
     resources: ["*"]
     verbs: [get, list, watch]
+{%- if "kserve" in installed %}
+  # What a model is served with. None of these groups holds secrets.
+  - apiGroups:
+      - cert-manager.io
+      - inference.networking.k8s.io
+      - keda.sh
+      - llm-d.ai
+      - serving.kserve.io
+    resources: ["*"]
+    verbs: [get, list, watch]
+{%- endif %}
   - nonResourceURLs: [/version, /api, /api/*, /apis, /apis/*]
     verbs: [get]
 ---

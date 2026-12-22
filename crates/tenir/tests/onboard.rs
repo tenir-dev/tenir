@@ -6527,8 +6527,10 @@ async fn down_removes_only_what_tenir_installed_and_a_run_again_installs_it() {
         [
             format!("DELETE {argo}/applications/tenir-system"),
             format!("DELETE {argo}/applications/tenir-apps"),
+            format!("DELETE {argo}/applications/tenir-models"),
             format!("DELETE {argo}/appprojects/tenir-system"),
             format!("DELETE {argo}/appprojects/tenir-apps"),
+            format!("DELETE {argo}/appprojects/tenir-models"),
             "DELETE /api/v1/namespaces/tenir-system".to_owned(),
             format!("DELETE {reader}"),
             "DELETE /apis/rbac.authorization.k8s.io/v1/clusterroles/tenir-reader".to_owned(),

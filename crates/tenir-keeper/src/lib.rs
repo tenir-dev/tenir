@@ -235,6 +235,9 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// The GitOps engine's application for `apps/`, where the placed
     /// workloads' objects render.
     pub apps: AppRef,
+    /// The GitOps engine's application for `models/`, which only a platform
+    /// that can serve a model has.
+    pub models: AppRef,
     /// How long a step's objects have, from the merge of the step's pull
     /// request, to be applied synced and healthy: past it, the step fails
     /// its checks. A step that waited for ops' approval has all of it once
@@ -476,6 +479,10 @@ impl<H, S> Keeper<H, S> {
                 namespace: "argocd".into(),
                 name: "tenir-apps".into(),
             },
+            models: AppRef {
+                namespace: "argocd".into(),
+                name: "tenir-models".into(),
+            },
             apply_within: APPLY_WITHIN,
             router_within: ROUTER_WITHIN,
             router_since: Mutex::new(BTreeMap::new()),
@@ -625,6 +632,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             gitops,
             app: self.app,
             apps: self.apps,
+            models: self.models,
             apply_within: self.apply_within,
             router_within: self.router_within,
             router_since: self.router_since,
