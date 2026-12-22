@@ -5,7 +5,7 @@ release: 0.2.0
 components:
   - name: cert-manager
     pack: cert-manager
-    version: v1.17.0
+    version: v1.21.4
     reason: KServe's webhook takes its certificate from cert-manager.
   - name: kserve
     pack: kserve
