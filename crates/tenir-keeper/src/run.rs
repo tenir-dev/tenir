@@ -12,6 +12,7 @@
 //! stops at its deadline. Tasks that earlier runs of the same workload left
 //! behind are deleted first, so runs of one workload must not overlap.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -34,6 +35,8 @@ pub const EXIT_CODE_FROM: &str = "the task's own log, which the agent can also w
 /// How much of the end of the task's log a result keeps.
 const TAIL_LINES: usize = 20;
 const TAIL_BYTES: usize = 4096;
+/// What stands for the start of a line that the tail cuts.
+const CUT: &str = "…";
 
 pub use tenir_packs::render::TaskTemplate;
 
@@ -170,7 +173,8 @@ pub fn run_id(now: jiff::Timestamp, salt: u32) -> String {
     )
 }
 
-/// The worker pool's log: every worker's lines since a time.
+/// The worker pool's log: every worker's lines since a time, each after the
+/// kubelet's time of it.
 pub trait WorkerLogs {
     fn read(&self, since: Duration) -> impl Future<Output = Result<String, String>> + Send;
 }
@@ -189,6 +193,9 @@ impl WorkerLogs for PoolLogs {
         let selector = ListParams::default().labels(&format!("ate.dev/worker-pool={}", self.pool));
         let params = LogParams {
             since_seconds: Some(i64::try_from(since.as_secs()).unwrap_or(i64::MAX).max(1)),
+            // The kubelet's time of each line: a line of JSON can have a
+            // `time` of the task's own in place of the worker's.
+            timestamps: true,
             ..LogParams::default()
         };
         // A worker whose log cannot be read is skipped: one bad pod does not
@@ -539,8 +546,9 @@ async fn follow(
     // Every line read so far: a log that rotates between reads keeps the
     // runner's start record, and the agent's output, here.
     let mut kept: Vec<LogLine> = Vec::new();
-    let mut seen: std::collections::BTreeSet<(String, String, String)> =
-        std::collections::BTreeSet::new();
+    // Each line by its time, actor and text, and by its place among the lines
+    // of one read that share all three: no line the agent prints twice is lost.
+    let mut seen: BTreeSet<(String, String, String, usize)> = BTreeSet::new();
     loop {
         if began.elapsed() >= run.deadline {
             result.outcome = Outcome::Deadline;
@@ -574,9 +582,12 @@ async fn follow(
             match read_log(logs, began).await {
                 Ok(text) => {
                     lost = 0;
+                    let mut alike: BTreeMap<(String, String, String), usize> = BTreeMap::new();
                     for line in actor_lines(&text, actor) {
                         let key = (line.time.clone(), line.actor.clone(), line.message.clone());
-                        if seen.insert(key) {
+                        let nth = alike.entry(key.clone()).or_default();
+                        *nth += 1;
+                        if seen.insert((key.0, key.1, key.2, *nth)) {
                             kept.push(line);
                         }
                     }
@@ -676,7 +687,8 @@ fn since(then: jiff::Timestamp, to: &LogLine) -> Option<f64> {
     Some(to.duration_since(then).as_secs_f64().max(0.0))
 }
 
-/// The last lines of the task's log, at most [`TAIL_BYTES`].
+/// The last lines of the task's log, at most [`TAIL_BYTES`]. A line that is
+/// cut starts with `…`, so that nobody takes its end for the whole line.
 fn tail<'a>(lines: impl IntoIterator<Item = &'a LogLine>) -> String {
     let text = lines
         .into_iter()
@@ -684,16 +696,21 @@ fn tail<'a>(lines: impl IntoIterator<Item = &'a LogLine>) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     let text = tenir_secrets::filter(&text).text;
-    let tail: Vec<_> = text.lines().rev().take(TAIL_LINES).collect();
-    let text = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+    let mut tail: Vec<&str> = text.rsplit('\n').take(TAIL_LINES).collect();
+    tail.reverse();
+    let text = tail.join("\n");
     if text.len() <= TAIL_BYTES {
         return text;
     }
-    let mut cut = text.len() - TAIL_BYTES;
-    while !text.is_char_boundary(cut) {
-        cut += 1;
+    let mut start = text.len() - TAIL_BYTES;
+    if text.as_bytes()[start - 1] == b'\n' {
+        return text[start..].to_owned();
     }
-    text[cut..].to_owned()
+    start += CUT.len();
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{CUT}{}", &text[start..])
 }
 
 #[cfg(test)]
@@ -975,6 +992,115 @@ mod tests {
         let (runner, evidence) = check("task command completed");
         assert!(!runner, "only the runner's own line holds it: {evidence}");
         assert!(!check("started task command").0);
+    }
+
+    /// The worker's records of a task that printed one line of each kind
+    /// (`tenir-substrate`'s `tests/output.rs`), through a run, to what a
+    /// scenario judges and what people read.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_s_output_and_log_hold_the_task_s_own_lines() {
+        use crate::checks::scenario::judge;
+        use tenir_record::scenario::Check;
+        let log = include_str!("../../tenir-substrate/tests/fixtures/task-lines.log");
+        let ax = FakeAx::new(&[], vec![TaskState::Working]);
+        let logs = FakeLogs::new(vec![
+            Some(log.lines().map(str::to_owned).collect()),
+            Some(vec![usage_record("final", 1.0, 1)]),
+        ]);
+        let result = drive(&ax, &logs, &run(1800)).await;
+        // Its last line had no newline, and its exit is read all the same.
+        assert_eq!(result.outcome, Outcome::Exited, "{result:?}");
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.usage_complete);
+
+        let check = |pattern: &str| judge(&Check::Output(pattern.into()), &result, None).0;
+        assert!(check(r#"^\{"id":"x","starts":1\}$"#));
+        assert!(check("^no newline at the end$"));
+        assert!(
+            !check("ate\\."),
+            "nothing of the worker's: {}",
+            result.output
+        );
+
+        // The line of 5000 characters is cut, and says so.
+        assert_eq!(result.log_tail.len(), TAIL_BYTES);
+        let shown: Vec<&str> = result.log_tail.split('\n').collect();
+        assert_eq!(shown.len(), 4, "{shown:?}");
+        assert!(shown[0].starts_with("…yyy"));
+        assert!(shown[1].starts_with(r#"{"deep":[[["#));
+        assert_eq!(shown[2], "no newline at the end");
+        assert!(shown[3].contains("task command completed successfully"));
+    }
+
+    /// An image's digest stays in the log, and a password in a URL does not;
+    /// the spaces of a line and a line of spaces stay as they are.
+    #[test]
+    fn the_tail_keeps_every_line_as_it_is_but_for_a_secret() {
+        let digest = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        let image = format!("https://ghcr.io/tenir-dev/tenir:0.9.0@sha256:{digest}");
+        let printed = [
+            "  first  ",
+            "    ",
+            &image,
+            "redis://:hunter2@cache:6379",
+            r#"{"a":1}"#,
+            "ends in a return\r",
+        ];
+        let lines: Vec<LogLine> = printed
+            .iter()
+            .map(|message| LogLine {
+                time: String::new(),
+                message: (*message).to_owned(),
+                actor: UID.into(),
+                container: "guest".into(),
+            })
+            .collect();
+        let want = printed
+            .join("\n")
+            .replace("hunter2", "[REDACTED_SECRET:url-embedded-passwords:1]");
+        assert_eq!(tail(&lines), want);
+    }
+
+    /// A task may print the same line twice in one tick of the clock, and a
+    /// line of JSON with an old time of its own: each is there once, in place.
+    #[tokio::test(start_paused = true)]
+    async fn lines_that_look_alike_all_stay_in_their_order() {
+        let at = "2026-11-20T07:00:11.000000001Z";
+        let stamp = |line: String, at: &str| format!("{at} {line}");
+        let labels = serde_json::json!({ "ate.actor.container.name": "guest",
+            "ate.actor.uid": UID, "ate.atespace": "growth", "ate.template.name": TEMPLATE });
+        let dated = serde_json::json!({ "n": 1, "time": "1999-01-01T00:00:00Z", "labels": labels });
+        let first = vec![
+            stamp(started(), "2026-11-20T07:00:10.000000000Z"),
+            stamp(line("again", at), at),
+            stamp(line("again", at), at),
+        ];
+        let then = vec![
+            stamp(dated.to_string(), "2026-11-20T07:00:12.000000000Z"),
+            stamp(
+                line("last", "2026-11-20T07:00:13Z"),
+                "2026-11-20T07:00:13.000000000Z",
+            ),
+            stamp(
+                line(
+                    r#"time=2026-11-20T07:00:14.000Z level=INFO msg="task command completed successfully" pid=9"#,
+                    "2026-11-20T07:00:14Z",
+                ),
+                "2026-11-20T07:00:14.000000000Z",
+            ),
+        ];
+        let ax = FakeAx::new(&[], vec![TaskState::Working]);
+        let logs = FakeLogs::new(vec![
+            Some(first),
+            Some(then),
+            Some(vec![usage_record("final", 1.0, 1)]),
+        ]);
+        let result = drive(&ax, &logs, &run(1800)).await;
+        assert_eq!(
+            result.output,
+            "again\nagain\n{\"n\":1,\"time\":\"1999-01-01T00:00:00Z\"}\nlast"
+        );
+        assert_eq!(result.ran_for_seconds, Some(4.0));
     }
 
     #[tokio::test(start_paused = true)]

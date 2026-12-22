@@ -4,6 +4,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Fixed
+
+- **A run's log shows what the task printed.** A line of JSON comes back, without what Agent Substrate's worker added to it, and a scenario's `output` check judges it with the rest. Its keys come back sorted and without spaces, and an empty line still cannot come back: the worker keeps neither. [What a run's log holds](docs/reference/upstream.md#what-a-runs-log-holds) lists the rest. An agent's lines in the format of the runner's log or gVisor's stay, two alike lines both stay, and a run whose last line has no newline is read as ended. The secret filter no longer takes an image's digest after a URL for a password. `tenir runs <workload> --log <run>` prints the end of a run's log (#355, #365).
+
 ## [0.9.0] - 2026-12-19
 
 **0.9.0 keeps agents as long-running services: a team declares an image that serves HTTP, and Tenir drafts it, tries it, places it behind the door with the team's session driver, and proves it with its scenarios. A platform that runs 0.8.2 moves to it with no change to its charter or its record, and a platform of tasks alone keeps its plan.** The keeper of 0.8.2 finds 0.9.0 among the tags of the repository its own image comes from and opens Tenir's move. Every record file valid before stays valid; a task whose `run` is empty loses its empty `run:` key when Tenir next writes its file.
