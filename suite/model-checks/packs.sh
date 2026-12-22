@@ -85,16 +85,21 @@ fact "refused to the controller: $(grep -ciE 'forbidden|cannot (list|watch|get|c
 grep -iE 'forbidden|"level":"error"' "${OUT}/controller-all.log" | head -8 | cut -c1-500 | sed 's/^/FACT log /' | tee -a "${OUT}/facts.txt"
 kubectl -n "${ns}" delete llmisvc/sa-a --timeout=120s && fact "the model leaves" || fact "the model does NOT leave"
 
+# Another user's authority: its key is a Secret beside cert-manager.
+kubectl -n cert-manager create secret generic a-users-authority --from-literal=key=x
 for part in kserve cert-manager; do
   sudo rm -rf "${record}/platform/lab/system/${part}"; commit "without ${part}"
   kubectl -n argocd annotate application tenir-system argocd.argoproj.io/refresh=hard --overwrite >/dev/null; sleep 10
   if took=$(settled 420); then fact "${part} removed after ${took} s"; else fact "${part} NOT removed: $(app '{.status.sync.status} {.status.health.status} {.status.operationState.phase} {.status.operationState.message}' | head -c 1500)"; fi
   kubectl -n argocd get application tenir-system -o json > "${OUT}/after-${part}.yaml"
   jq -r '.status.operationState.syncResult.resources[]? | "FACT pruned: \(.kind) \(.name) \(.status) \(.message)"' "${OUT}/after-${part}.yaml" | grep -i "definition\|namespace" | tee -a "${OUT}/facts.txt"
+  fact "namespaces after ${part}: $(kubectl get namespace -o name | sed 's|.*/||' | tr '\n' ' ')"
+  fact "application after ${part}: $(kubectl -n argocd get application tenir-system -o jsonpath='{.status.sync.status} {.status.health.status}')"
   for wait in 0 60; do
     sleep "${wait}"
     fact "left of ${part} after ${wait} s more: $(kubectl get crd,clusterrole,clusterrolebinding,validatingwebhookconfiguration,mutatingwebhookconfiguration,namespace -o name | grep -E "kserve|llm-d|inference|$([[ ${part} == kserve ]] && echo none || echo cert-manager)" | sed 's|.*/||' | tr '\n' ' ' | head -c 900)"
   done
   kubectl get crd -o json | jq -r '.items[] | select(.metadata.name | test("kserve|llm-d|inference|cert-manager")) | "FACT kind \(.metadata.name) deleted=\(.metadata.deletionTimestamp // "no") finalizers=\(.metadata.finalizers // []) keep=\(.metadata.annotations["helm.sh/resource-policy"] // "") tracked=\(.metadata.annotations["argocd.argoproj.io/tracking-id"] // "no") \([.status.conditions[]? | select(.type == "Terminating") | .message] | join(" "))"' | cut -c1-600 | tee -a "${OUT}/facts.txt"
 done
+fact "the other user's key: $(kubectl -n cert-manager get secret a-users-authority -o name 2>&1 | head -c 200)"
 ! grep -q "NOT" "${OUT}/facts.txt"
