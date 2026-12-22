@@ -204,13 +204,12 @@ fn a_webhook_answers_before_what_it_admits_is_applied() {
     );
     let kserve = BTreeMap::from([
         wave("namespace.yaml", 100),
-        wave("clusterstoragecontainers.yaml", 100),
         wave("llminferenceserviceconfigs.yaml", 100),
         wave("llminferenceservices.yaml", 100),
         wave("inference-kinds.yaml", 100),
+        wave("rights.yaml", 101),
         wave("controller.yaml", 101),
         wave("webhook-check.yaml", 102),
-        wave("storage-container.yaml", 103),
         wave("preset.yaml", 103),
     ]);
     assert_eq!(waves(&tree, "kserve"), kserve);
@@ -288,6 +287,16 @@ fn the_object_a_check_sends_goes_through_the_webhook() {
                 .unwrap()
                 .contains(&json!("--dry-run=server"))
         );
+        // With a setting of the connection, kubectl asks localhost and not the
+        // cluster its pod runs in, and the Job never completes.
+        assert_eq!(
+            pod["containers"][0]["args"],
+            json!([
+                "create",
+                "--dry-run=server",
+                "--filename=/check/object.yaml"
+            ])
+        );
         assert_eq!(
             object(&objects, "Role", job)["rules"],
             json!([{ "apiGroups": [group], "resources": [resource], "verbs": ["create"] }])
@@ -351,11 +360,12 @@ fn rights(rules: &Value) -> BTreeSet<String> {
     rights
 }
 
+/// KServe's controller reads across the cluster and writes a model's objects
+/// only where a RoleBinding lets it: in the namespaces that hold models.
 #[test]
-fn kserve_s_controller_writes_only_what_a_model_without_a_router_needs() {
+fn kserve_s_controller_writes_only_where_models_are() {
     let tree = rendered(|_| {});
     let kserve = objects(&tree, "kserve");
-    let role = object(&kserve, "ClusterRole", "kserve-llmisvc-manager-role");
     let packs = packs();
     let upstream: Vec<Value> =
         serde_saphyr::from_multiple(packs.file("kserve", "upstream/controller.yaml").unwrap())
@@ -364,42 +374,81 @@ fn kserve_s_controller_writes_only_what_a_model_without_a_router_needs() {
         .iter()
         .find(|o| o["kind"] == "ClusterRole")
         .unwrap();
-    let (granted, theirs) = (rights(&role["rules"]), rights(&upstream["rules"]));
-    let beyond: Vec<&String> = granted.difference(&theirs).collect();
-    assert!(beyond.is_empty(), "upstream grants none of {beyond:?}");
+    let theirs = rights(&upstream["rules"]);
+    let of = |kind: &str, name: &str| rights(&object(&kserve, kind, name)["rules"]);
+    let everywhere = of("ClusterRole", "kserve-llmisvc-manager-role");
+    let models = of("ClusterRole", "tenir-kserve-models");
+    let presets = of("Role", "tenir-kserve-presets");
+    for granted in [&everywhere, &models, &presets] {
+        let beyond: Vec<&String> = granted.difference(&theirs).collect();
+        assert!(beyond.is_empty(), "upstream grants none of {beyond:?}");
+    }
 
     let writes = |right: &&String| {
         let verb = right.split(' ').nth(1).unwrap();
         !["get", "list", "watch"].contains(&verb)
     };
-    let written: BTreeSet<&str> = granted
-        .iter()
-        .filter(writes)
-        .map(|right| right.split(' ').next().unwrap())
-        .collect();
+    let written = |granted: &BTreeSet<String>| -> Vec<String> {
+        let kinds: BTreeSet<&str> = granted
+            .iter()
+            .filter(writes)
+            .map(|right| right.split(' ').next().unwrap())
+            .collect();
+        kinds.into_iter().map(ToOwned::to_owned).collect()
+    };
     assert_eq!(
-        written.into_iter().collect::<Vec<_>>(),
+        written(&everywhere),
         [
-            "/configmaps",
+            "apiextensions.k8s.io/customresourcedefinitions/status",
+            "authentication.k8s.io/tokenreviews",
+            "authorization.k8s.io/subjectaccessreviews",
+        ]
+    );
+    assert_eq!(
+        written(&models),
+        [
             "/events",
             "/secrets",
             "/services",
-            "apiextensions.k8s.io/customresourcedefinitions/status",
             "apps/deployments",
-            "authentication.k8s.io/tokenreviews",
-            "authorization.k8s.io/subjectaccessreviews",
-            "serving.kserve.io/llminferenceserviceconfigs",
-            "serving.kserve.io/llminferenceserviceconfigs/finalizers",
-            "serving.kserve.io/llminferenceserviceconfigs/status",
             "serving.kserve.io/llminferenceservices",
             "serving.kserve.io/llminferenceservices/finalizers",
             "serving.kserve.io/llminferenceservices/status",
         ]
     );
-    // It loses writes alone: a kind it lists or watches from its start and
-    // may no longer read would keep it from starting.
+    assert_eq!(
+        written(&presets),
+        [
+            "/events",
+            "serving.kserve.io/llminferenceserviceconfigs",
+            "serving.kserve.io/llminferenceserviceconfigs/finalizers",
+            "serving.kserve.io/llminferenceserviceconfigs/status",
+        ]
+    );
+    // Nothing here binds a model's rights: each namespace of models does.
+    let bound: BTreeSet<(&str, &str)> = kserve
+        .iter()
+        .filter(|(_, o)| o["roleRef"].is_object())
+        .map(|(_, o)| {
+            (
+                o["kind"].as_str().unwrap(),
+                o["roleRef"]["name"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        bound.into_iter().collect::<Vec<_>>(),
+        [
+            ("ClusterRoleBinding", "kserve-llmisvc-manager-role"),
+            ("RoleBinding", "kserve-webhook-check"),
+            ("RoleBinding", "llmisvc-leader-election-role"),
+            ("RoleBinding", "tenir-kserve-presets"),
+        ]
+    );
+    // Across the cluster it loses writes alone: a kind it lists or watches from
+    // its start and may no longer read would keep it from starting.
     let lost: Vec<&String> = theirs
-        .difference(&granted)
+        .difference(&everywhere)
         .filter(|right| !writes(right) && !right.contains("coordination.k8s.io/leases"))
         .collect();
     assert!(lost.is_empty(), "{lost:?}");
@@ -437,6 +486,12 @@ fn kserve_s_settings_are_those_of_models_alone() {
         serde_json::from_str::<Value>(settings[kept].as_str().unwrap())
             .unwrap_or_else(|e| panic!("{kept}: {e}"));
     }
+    let storage: Value =
+        serde_json::from_str(settings["storageInitializer"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        storage["enableModelcar"], false,
+        "a model that names an image would run it"
+    );
     // Off unless the settings turn it on.
     assert!(
         settings.values().all(|text| !text

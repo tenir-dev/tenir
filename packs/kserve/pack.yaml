@@ -5,8 +5,8 @@ name: kserve
 pin:
   release: v0.21.0
   # KServe's webhook and its kinds' conversion take their certificate from
-  # cert-manager. On a cluster that has its own, that pack is no component,
-  # and the need holds all the same.
+  # cert-manager. On a cluster that has its own, that pack is no component, and
+  # nothing here compares that one's version with this.
   needs:
     cert-manager: v1.21.x
 # KServe's controller for language models, LLMInferenceService, with its kinds
@@ -15,7 +15,7 @@ pin:
 # installed. Only models need it.
 #
 # The files under upstream/ are what KServe v0.21.0's published charts render
-# with `helm template <chart> --namespace kserve`, unchanged and split by what a
+# with `helm template kserve-llmisvc <chart> --namespace kserve`, unchanged and split by what a
 # step applies, with upstream's licence in LICENSE. The charts are the release's
 # own assets, not the ones in the tag's source, which still name images of the
 # release candidate:
@@ -25,9 +25,10 @@ pin:
 #   out, which halves what every record holds;
 # - helm-chart-kserve-llmisvc-resources-v0.21.0.tgz (sha256
 #   2ae1edda48da4907d5d333972e60178cc8847a2db56f676d3adb6507777dd361):
-#   controller.yaml and storage-container.yaml, and the kinds in
-#   templates/inference-kinds.yaml. Left out: InferencePool's older version and
-#   InferenceModelRewrite, which the controller does without;
+#   controller.yaml, and the kinds in templates/inference-kinds.yaml. Left out:
+#   InferencePool's older version and InferenceModelRewrite, which the
+#   controller does without, and ClusterStorageContainer with its one object,
+#   which only KServe's other controllers read;
 # - helm-chart-kserve-runtime-configs-v0.21.0.tgz (sha256
 #   6252708fa5bb8b3d80623706d48bff636a7cba9b264c40dcded848e9fa5148af), with
 #   kserve.llmisvcConfigs.enabled=true: preset.yaml. Left out: the twelve
@@ -36,6 +37,10 @@ pin:
 #   up only when a model uses what it is for
 #   (pkg/controller/v1alpha2/llmisvc/config_merge.go).
 #
+# The preset starts the server through a shell, with `eval`: the model's name and
+# every argument of the server are read as shell text there. What renders a model
+# has to keep both to characters a shell does not read.
+#
 # Models' pods serve plain HTTP: KServe's enableLLMInferenceServiceTLS is off
 # where the settings do not name it, and they do not.
 #
@@ -43,8 +48,8 @@ pin:
 # settings and presets there, and its webhook's certificate names it.
 images:
   controller: docker.io/kserve/llmisvc-controller:v0.21.0@sha256:be2261cc76509324d80a5b9998cd35c9d9e8d681453f21223c37fe0b5ea9f52c
-  # What fetches a model's files before its server starts. KServe's settings and
-  # its storage container name it.
+  # What fetches a model's files before its server starts. KServe's settings
+  # name it.
   storageInitializer: docker.io/kserve/storage-initializer:v0.21.0@sha256:3a3a6a8053478c8d8d90f96fc5e54c1892c07784102dda70104374d4f89a3672
   # The model server the preset runs: vLLM as llm-d builds it, for NVIDIA GPUs.
   server: ghcr.io/llm-d/llm-d-cuda:v0.9.0@sha256:094fb7bc018af54cb6a93999f72b0f38b7c89960f285f3718fbd95adc192fc27
@@ -63,9 +68,11 @@ parameters:
   # The names, separated by commas, of the kinds in
   # templates/inference-kinds.yaml that the cluster has from someone else, such
   # as GKE's own inferencepools.inference.networking.k8s.io. Tenir uses those
-  # and never applies, upgrades or removes them. It is set when KServe is
-  # installed and stays: naming one that Tenir applied would remove it, and
-  # every object of its kind.
+  # and never applies, upgrades or removes them. The keeper does not install this
+  # pack while the cluster has one that is not named here
+  # (crates/tenir-keeper/src/checks/platform.rs, `survey`). The value stays as it
+  # was at the install: naming one that Tenir applied would remove it, and every
+  # object of its kind.
   - name: crdsInCluster
     from: cluster.crds
     default: ""
@@ -84,7 +91,6 @@ steps:
       undo: revert
       renders:
         - namespace.yaml
-        - upstream/clusterstoragecontainers.yaml
         - upstream/llminferenceserviceconfigs.yaml
         - upstream/llminferenceservices.yaml
         - inference-kinds.yaml
@@ -92,7 +98,7 @@ steps:
     - id: controller
       class: platform-install
       undo: revert
-      renders: [upstream/controller.yaml]
+      renders: [rights.yaml, upstream/controller.yaml]
       checks: [controller]
     - id: webhook
       class: platform-install
@@ -104,7 +110,7 @@ steps:
     - id: presets
       class: platform-install
       undo: revert
-      renders: [upstream/storage-container.yaml, upstream/preset.yaml]
+      renders: [upstream/preset.yaml]
       checks: [controller]
   upgrade:
     - id: kinds
@@ -112,7 +118,6 @@ steps:
       undo: restore
       renders:
         - namespace.yaml
-        - upstream/clusterstoragecontainers.yaml
         - upstream/llminferenceserviceconfigs.yaml
         - upstream/llminferenceservices.yaml
         - inference-kinds.yaml
@@ -120,7 +125,7 @@ steps:
     - id: controller
       class: platform-upgrade
       undo: restore
-      renders: [upstream/controller.yaml]
+      renders: [rights.yaml, upstream/controller.yaml]
       checks: [controller]
     - id: webhook
       class: platform-upgrade
@@ -130,12 +135,14 @@ steps:
     - id: presets
       class: platform-upgrade
       undo: restore
-      renders: [upstream/storage-container.yaml, upstream/preset.yaml]
+      renders: [upstream/preset.yaml]
       checks: [controller]
   # Argo CD deletes in the reverse order of the waves: the preset first, while
-  # the controller still runs. KServe holds a preset that a model refers to, and
-  # deleting the kinds deletes every model on the cluster, so the models go
-  # before this step.
+  # the controller still runs. KServe holds this preset for as long as the
+  # cluster has any LLMInferenceService, and a preset that someone else made has a
+  # finalizer that only the controller takes off, so its kind would stay in
+  # deletion. Deleting the kinds deletes every model on the cluster. So every model
+  # and every other preset goes before this step.
   remove:
     - id: kserve
       class: platform-remove
@@ -149,47 +156,36 @@ patches:
   - target: CustomResourceDefinition/llminferenceserviceconfigs.serving.kserve.io
     patch:
       - { op: add, path: /metadata/annotations/argocd.argoproj.io~1sync-options, value: ServerSideApply=true }
-  # The controller's rights across the cluster. Upstream's are broad: with them
-  # it can write every role, role binding and cluster role binding, service
-  # account, ingress, autoscaler, gateway and route. Those serve a router, an
-  # autoscaler, several workers per replica and claimed devices, which Tenir's
-  # models do not use. For these the controller keeps its reads, since it lists
-  # and watches some of the kinds from its start and looks for leftovers to
-  # delete, and loses its writes. What it can still do in every namespace:
-  # - read, create, change and delete Secrets, Services and Deployments, which
-  #   it makes for a model wherever the model is;
-  # - read, create and change ConfigMaps;
-  # - read Pods, and everything listed below with get, list and watch alone.
-  # A change that lets a model use one of the others gives its writes back here.
+  # The controller's rights across the cluster. Upstream's are enough to become
+  # its administrator: with them it writes every Secret, Deployment, role, role
+  # binding and cluster role binding, in every namespace. Here it reads across the
+  # cluster, since it lists and watches its kinds from its start, and writes a
+  # model's objects only in the namespaces that hold models
+  # (templates/rights.yaml). Roles, service accounts, ingresses, autoscalers,
+  # gateways and routes serve a router, an autoscaler, several workers per replica
+  # and claimed devices, which Tenir's models do not use: it writes none of them,
+  # and still reads them, to look for leftovers. ConfigMaps it would write only for
+  # a certificate bundle that the settings do not name.
+  # It can still read every Secret and ConfigMap on the cluster.
+  # A change that lets a model use one of the others gives its writes back, in
+  # templates/rights.yaml.
   - target: ClusterRole/kserve-llmisvc-manager-role
     patch:
       - op: replace
         path: /rules
         value:
           - apiGroups: [""]
-            resources: [configmaps]
-            verbs: [create, get, list, patch, update, watch]
-          - apiGroups: [""]
-            resources: [events]
-            verbs: [create, patch, update]
-          - apiGroups: [""]
-            resources: [pods, serviceaccounts]
+            resources: [configmaps, pods, secrets, serviceaccounts, services]
             verbs: [get, list, watch]
-          - apiGroups: [""]
-            resources: [secrets, services]
-            verbs: [create, delete, get, list, patch, update, watch]
           - apiGroups: [apps]
             resources: [deployments]
-            verbs: [create, delete, get, list, patch, update, watch]
+            verbs: [get, list, watch]
           - apiGroups: [serving.kserve.io]
             resources: [llminferenceserviceconfigs, llminferenceservices]
-            verbs: [create, delete, get, list, patch, update, watch]
-          - apiGroups: [serving.kserve.io]
-            resources: [llminferenceserviceconfigs/finalizers, llminferenceservices/finalizers]
-            verbs: [update]
+            verbs: [get, list, watch]
           - apiGroups: [serving.kserve.io]
             resources: [llminferenceserviceconfigs/status, llminferenceservices/status]
-            verbs: [get, patch, update]
+            verbs: [get]
           - apiGroups: [serving.kserve.io]
             resources: [localmodelcaches, localmodelnamespacecaches]
             verbs: [get, list, watch]
@@ -246,16 +242,31 @@ patches:
             resources: [resourceclaims, resourceclaimtemplates]
             verbs: [get, list, watch]
   # The webhook refuses the deletion of a preset KServe knows by name, which
-  # would hold up this pack's removal. One that a model refers to is still held.
+  # would hold up this pack's removal. It is still held while a model is there.
   - target: Deployment/llmisvc-controller-manager
     patch:
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value: { name: PREVENT_WELL_KNOWN_CONFIG_DELETION, value: "false" }
   # The settings of KServe's other controllers, which this pack does not
-  # install. They name images that nothing here runs, by tag alone.
+  # install. They name images that nothing here runs, by tag alone. And no model
+  # comes as an image (`oci://`): its address would name an image that runs beside
+  # the server, and nothing would pin it.
   - target: ConfigMap/inferenceservice-config
     patch:
+      - op: replace
+        path: /data/storageInitializer
+        value: |-
+          {
+              "image" : "kserve/storage-initializer:v0.21.0",
+              "memoryRequest": "100Mi",
+              "memoryLimit": "1Gi",
+              "cpuRequest": "100m",
+              "cpuLimit": "1",
+              "caBundleConfigMapName": "",
+              "caBundleVolumeMountPath": "/etc/ssl/custom-certs",
+              "enableModelcar": false
+          }
       - { op: remove, path: /data/_example }
       - { op: remove, path: /data/agent }
       - { op: remove, path: /data/batcher }
@@ -268,7 +279,6 @@ checks:
   - id: kinds
     check:
       crds:
-        - clusterstoragecontainers.serving.kserve.io
         - inferenceobjectives.llm-d.ai
         - inferencepools.inference.networking.k8s.io
         - llminferenceserviceconfigs.serving.kserve.io

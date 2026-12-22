@@ -73,10 +73,11 @@ spec:
       containers:
         - name: ask
           image: {{ images.kubectl }}
+          # No --request-timeout: with any setting of the connection given, kubectl
+          # does not look for the cluster its pod runs in, and asks localhost.
           args:
             - create
             - --dry-run=server
-            - --request-timeout=30s
             - --filename=/check/object.yaml
           securityContext:
             allowPrivilegeEscalation: false

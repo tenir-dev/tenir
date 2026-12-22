@@ -979,7 +979,7 @@ async fn the_survey_installs_no_second_cert_manager_and_no_second_kserve() {
         (
             "cert-manager",
             &["certificates.cert-manager.io"][..],
-            "Tenir uses the one that is there, never upgrades or removes it",
+            "Take the component cert-manager out of the platform file",
         ),
         (
             "kserve",
@@ -1000,6 +1000,7 @@ async fn the_survey_installs_no_second_cert_manager_and_no_second_kserve() {
             let mut fake = Fake::healthy(&packs);
             fake.missing_kinds = kinds
                 .iter()
+                .chain(&ROUTER_KINDS)
                 .filter(|kind| Some(**kind) != but)
                 .map(ToString::to_string)
                 .collect();
@@ -1020,6 +1021,72 @@ async fn the_survey_installs_no_second_cert_manager_and_no_second_kserve() {
             "{pack}"
         );
     }
+}
+
+/// The kinds of a model's router, which a cluster may have without KServe.
+const ROUTER_KINDS: [&str; 2] = [
+    "inferenceobjectives.llm-d.ai",
+    "inferencepools.inference.networking.k8s.io",
+];
+
+/// A cluster that brings a kind of a model's router, as GKE does, keeps it:
+/// KServe is installed only once the platform file names each one that is
+/// there, and the message says what to write.
+#[tokio::test]
+async fn the_survey_applies_no_router_kind_over_the_cluster_s_own() {
+    use tenir_keeper::adopt::Found;
+    let packs = Index::builtin().unwrap();
+    let survey = async |there: &[&str], named: &str| {
+        let mut fake = Fake::healthy(&packs);
+        fake.missing_kinds = [
+            "clusterstoragecontainers.serving.kserve.io",
+            "inferenceservices.serving.kserve.io",
+            "llminferenceservices.serving.kserve.io",
+        ]
+        .iter()
+        .chain(&ROUTER_KINDS)
+        .filter(|kind| !there.contains(kind))
+        .map(ToString::to_string)
+        .collect();
+        let component = serde_json::from_value(serde_json::json!({
+            "name": "kserve",
+            "pack": "kserve",
+            "version": packs.get("kserve").unwrap().pin.version(),
+            "parameters": { "crdsInCluster": named },
+            "reason": "A model needs it.",
+        }))
+        .unwrap();
+        checks(fake)
+            .survey(&lab(), &component, packs.get("kserve").unwrap())
+            .await
+    };
+    let [objectives, pools] = ROUTER_KINDS;
+    let both = ROUTER_KINDS.join(",");
+    for (there, named, set) in [
+        (&[pools][..], "", pools),
+        (&[objectives], "", objectives),
+        (&[pools], objectives, pools),
+        (&ROUTER_KINDS, pools, both.as_str()),
+        // The renderer splits at the commas alone, so a space hides a name.
+        (
+            &ROUTER_KINDS,
+            "inferenceobjectives.llm-d.ai, inferencepools.inference.networking.k8s.io",
+            both.as_str(),
+        ),
+    ] {
+        let Found::Foreign { difference } = survey(there, named).await else {
+            panic!("{there:?} with {named:?} is applied over");
+        };
+        assert!(
+            difference.contains(&format!(
+                "crdsInCluster of the component kserve to \"{set}\""
+            )),
+            "{difference}"
+        );
+    }
+    assert_eq!(survey(&[pools], pools).await, Found::Nothing);
+    assert_eq!(survey(&ROUTER_KINDS, &both).await, Found::Nothing);
+    assert_eq!(survey(&[], "").await, Found::Nothing);
 }
 
 /// What the install step's check of its Job, and the words about its tries,
