@@ -51,7 +51,13 @@ pub const DOOR_IDENTITY: &str = "spiffe://cluster.local/ns/tenir-door/sa/door";
 /// installer makes once, on a new install: an upgrade keeps them as the
 /// platform was installed, whatever the charter says now, since Kubernetes
 /// refuses a change to a StatefulSet's volume claim.
-const MADE_ONCE: [&str; 2] = ["databaseVolumeSize", "databaseStorageClass"];
+/// So are the kinds that the cluster had from someone else: an upgrade that
+/// forgot them would apply Tenir's over them.
+const MADE_ONCE: [&str; 3] = [
+    "databaseVolumeSize",
+    "databaseStorageClass",
+    "crdsInCluster",
+];
 
 /// The door's parameter for the issuer of the cluster's service account
 /// tokens, which the door trusts: the planner fills it from what the API

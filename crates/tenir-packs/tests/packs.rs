@@ -1569,6 +1569,18 @@ fn ax_from_the_charter_s_registry() {
     );
 }
 
+/// Tenir knows the runner's own log lines by their messages, read from AX's
+/// code at the pinned commit. When the pin moves, read them again there, and
+/// name the new commit beside them.
+#[test]
+fn the_runner_s_messages_were_read_at_the_pinned_commit() {
+    let packs = Index::builtin().unwrap();
+    assert_eq!(
+        packs.get("ax").unwrap().pin.commit.as_deref(),
+        Some(tenir_substrate::RUNNER_MESSAGES_AT)
+    );
+}
+
 #[test]
 fn only_labelled_clients_in_tenir_s_namespaces_reach_ax() {
     let policy = &objects(

@@ -16,7 +16,7 @@ use tenir_record::layout::{RecordPath, RelPath, Tree};
 use tenir_record::patch::{LocalPatch, PatchOp};
 use tenir_record::platform::{Component, Parameter, Phase, Platform};
 
-use tenir_record::values::RegistryPath;
+use tenir_record::values::{ImageRef, RegistryPath};
 
 use super::waiting::Waiting;
 use super::{Generated, Marks, RenderError, patch, yaml};
@@ -658,8 +658,10 @@ fn mark_rolled(object: &mut Map<String, Value>, release: &str) {
 const CLUSTER_KINDS: &[&str] = &[
     "APIService",
     "CertificateSigningRequest",
+    "ClusterIssuer",
     "ClusterRole",
     "ClusterRoleBinding",
+    "ClusterStorageContainer",
     "ClusterTrustBundle",
     "CSIDriver",
     "CustomResourceDefinition",
@@ -690,32 +692,127 @@ fn default_namespace(objects: &mut [Map<String, Value>], namespace: &str) {
     }
 }
 
-/// Points every `image` that names a pack image by its tag alone, as upstream
-/// manifests do, at the pinned image, or at its copy in the charter's mirror.
-fn pin_images(value: &mut Map<String, Value>, pack: &Pack, registry: Option<&RegistryPath>) {
-    for (key, inner) in value.iter_mut() {
-        match inner {
-            Value::String(image) if key == "image" => {
-                if let Some(pinned) = pack.images.values().find(|i| {
-                    let tagged = match i.tag() {
-                        Some(tag) => format!("{}:{tag}", i.name()),
-                        None => i.name().to_owned(),
-                    };
-                    *image == tagged || *image == i.to_string()
-                }) {
-                    *image = mirror::pulled(pinned, registry);
-                }
-            }
-            Value::Object(map) => pin_images(map, pack, registry),
-            Value::Array(items) => {
-                for item in items {
-                    if let Value::Object(map) = item {
-                        pin_images(map, pack, registry);
-                    }
-                }
-            }
-            _ => {}
+/// Points every text that names a pack image by its tag alone, as upstream
+/// manifests do, at the pinned image, or at its copy in the charter's mirror:
+/// an `image` field, an argument such as `--solver-image=<image>`, or JSON
+/// inside a ConfigMap.
+fn pin_images(object: &mut Map<String, Value>, pack: &Pack, registry: Option<&RegistryPath>) {
+    let images: Vec<PinnedImage> = pack
+        .images
+        .values()
+        .map(|image| PinnedImage::new(image, registry))
+        .collect();
+    pin_members(object, &images);
+}
+
+fn pin_members(members: &mut Map<String, Value>, images: &[PinnedImage]) {
+    for (key, value) in members.iter_mut() {
+        // A field that is an image and nothing else may leave the tag out.
+        if key == "image"
+            && let Value::String(text) = value
+            && let Some(image) = images.iter().find(|i| i.untagged.contains(text))
+        {
+            text.clone_from(&image.pulled);
+            continue;
         }
+        pin_value(value, images);
+    }
+}
+
+fn pin_value(value: &mut Value, images: &[PinnedImage]) {
+    match value {
+        Value::String(text) => {
+            for image in images {
+                if let Some(pinned) = image.pin(text) {
+                    *text = pinned;
+                }
+            }
+        }
+        Value::Object(members) => pin_members(members, images),
+        Value::Array(items) => items.iter_mut().for_each(|item| pin_value(item, images)),
+        _ => {}
+    }
+}
+
+/// A pack image, by the ways a manifest may name it.
+struct PinnedImage {
+    /// How the cluster pulls it.
+    pulled: String,
+    /// What a text may hold among others: `<name>:<tag>`, or, for an image
+    /// pinned without a tag, `<name>@<digest>`. A name on Docker Hub also
+    /// goes without its registry.
+    mentions: Vec<String>,
+    /// The digest a mention may give after its tag already.
+    digest: String,
+    /// The names alone, of an image pinned without a tag.
+    untagged: Vec<String>,
+}
+
+impl PinnedImage {
+    fn new(image: &ImageRef, registry: Option<&RegistryPath>) -> Self {
+        let mut names = vec![image.name().to_owned()];
+        if let Some(short) = image.name().strip_prefix("docker.io/") {
+            names.push(short.to_owned());
+            names.extend(short.strip_prefix("library/").map(str::to_owned));
+        }
+        let digest = image
+            .digest()
+            .map(|digest| format!("@{digest}"))
+            .unwrap_or_default();
+        let after = match image.tag() {
+            Some(tag) => format!(":{tag}"),
+            None => digest.clone(),
+        };
+        Self {
+            pulled: mirror::pulled(image, registry),
+            mentions: names.iter().map(|name| format!("{name}{after}")).collect(),
+            digest,
+            untagged: if image.tag().is_none() {
+                names
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    /// The text with every mention of the image pinned, or `None` when it has
+    /// none. A mention stands alone: a longer name that ends with this one, a
+    /// longer tag that starts with this one, and the same tag at another
+    /// digest are other images.
+    fn pin(&self, text: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut rest = text;
+        let mut before = None;
+        while let Some((at, mention)) = self
+            .mentions
+            .iter()
+            .filter_map(|mention| rest.find(mention.as_str()).map(|at| (at, mention)))
+            .min_by_key(|(at, _)| *at)
+        {
+            let mut end = at + mention.len();
+            if rest[end..].starts_with(&self.digest) {
+                end += self.digest.len();
+            }
+            let starts = !rest[..at]
+                .chars()
+                .next_back()
+                .or(before)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || "._-/:@".contains(c));
+            let ends = !rest[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || "._-@/".contains(c));
+            out.push_str(&rest[..at]);
+            if starts && ends {
+                out.push_str(&self.pulled);
+            } else {
+                out.push_str(&rest[at..end]);
+            }
+            before = rest[..end].chars().next_back();
+            rest = &rest[end..];
+        }
+        out.push_str(rest);
+        (out != text).then_some(out)
     }
 }
 
@@ -1041,4 +1138,145 @@ fn name_of(object: &Map<String, Value>) -> Option<&str> {
 
 fn kind_of(object: &Map<String, Value>) -> Option<&str> {
     object.get("kind")?.as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIGEST: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+    fn pinned(image: &str, mirror: Option<&str>, value: Value) -> Value {
+        let pack: Pack = tenir_record::from_yaml(&format!(
+            "kind: Pack\nname: fake\npin: {{ release: v1 }}\nimages: {{ one: \"{image}@{DIGEST}\" }}\n"
+        ))
+        .expect("a pack");
+        let mirror = mirror.map(|path| RegistryPath::parse(path).expect("a registry"));
+        let Value::Object(mut object) = value else {
+            unreachable!()
+        };
+        pin_images(&mut object, &pack, mirror.as_ref());
+        Value::Object(object)
+    }
+
+    #[test]
+    fn an_image_is_pinned_wherever_a_text_names_it() {
+        let one = "quay.io/acme/one:v1.2";
+        let settings =
+            |image: &str| format!("{{\n  \"image\" : \"{image}\",\n  \"cpu\": \"1\"\n}}");
+        let object = |image: &str| {
+            json!({
+                "image": image,
+                "args": ["--v=2", format!("--solver-image={image}"), image],
+                "data": { "settings": settings(image), "two": format!("{image},{image} {image}") },
+            })
+        };
+        let whole = format!("{one}@{DIGEST}");
+        assert_eq!(pinned(one, None, object(one)), object(&whole));
+        assert_eq!(
+            pinned(one, None, object(&whole)),
+            object(&whole),
+            "a text that gives the digest already stays"
+        );
+        let copy = format!("mirror.test/tenir/one:v1.2@{DIGEST}");
+        for found in [one, &whole] {
+            assert_eq!(
+                pinned(one, Some("mirror.test/tenir"), object(found)),
+                object(&copy)
+            );
+        }
+    }
+
+    #[test]
+    fn another_image_is_left_alone() {
+        let other = format!("quay.io/acme/one:v1.2@sha256:{}", "2".repeat(64));
+        for text in [
+            "quay.io/acme/one:v1.20",
+            "quay.io/acme/one:v1.2-rc1",
+            "quay.io/acme/one:v1.2.1",
+            "mirror.test/quay.io/acme/one:v1.2",
+            "xquay.io/acme/one:v1.2",
+            "quay.io/acme/one",
+            &other,
+        ] {
+            let object = json!({ "image": text, "args": [format!("--image={text}")] });
+            assert_eq!(
+                pinned("quay.io/acme/one:v1.2", None, object.clone()),
+                object
+            );
+        }
+        // One left alone does not hide the next.
+        let object = |last: &str| json!({ "args": [format!("quay.io/acme/one:v1.20,{last}")] });
+        assert_eq!(
+            pinned(
+                "quay.io/acme/one:v1.2",
+                None,
+                object("quay.io/acme/one:v1.2")
+            ),
+            object(&format!("quay.io/acme/one:v1.2@{DIGEST}"))
+        );
+    }
+
+    #[test]
+    fn docker_hub_s_images_go_without_their_registry() {
+        for (image, short) in [
+            ("docker.io/acme/one:v1", "acme/one:v1"),
+            ("docker.io/library/one:v1", "one:v1"),
+        ] {
+            for text in [image, short] {
+                let object = |image: &str| json!({ "data": { "one": format!("\"{image}\"") } });
+                assert_eq!(
+                    pinned(image, None, object(text)),
+                    object(&format!("{image}@{DIGEST}"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_alone_is_an_image_only_in_an_image_field() {
+        let object = |image: &str| json!({ "image": image, "name": "docker.io/acme/one" });
+        assert_eq!(
+            pinned("docker.io/acme/one", None, object("acme/one")),
+            object(&format!("docker.io/acme/one@{DIGEST}"))
+        );
+        // With its digest it is one anywhere.
+        let whole = format!("docker.io/acme/one@{DIGEST}");
+        assert_eq!(
+            pinned(
+                "docker.io/acme/one",
+                Some("mirror.test/tenir"),
+                json!({ "image": whole, "args": [format!("--image={whole}")] })
+            ),
+            json!({
+                "image": format!("mirror.test/tenir/one@{DIGEST}"),
+                "args": [format!("--image=mirror.test/tenir/one@{DIGEST}")],
+            })
+        );
+    }
+
+    #[test]
+    fn a_cluster_wide_object_gets_no_namespace() {
+        for (kind, namespace) in [
+            ("ClusterIssuer", None),
+            ("ClusterStorageContainer", None),
+            ("CustomResourceDefinition", None),
+            ("Issuer", Some("acme")),
+            ("LLMInferenceServiceConfig", Some("acme")),
+        ] {
+            let Value::Object(object) = json!({ "kind": kind, "metadata": { "name": "one" } })
+            else {
+                unreachable!()
+            };
+            let mut objects = [object];
+            default_namespace(&mut objects, "acme");
+            assert_eq!(
+                objects[0]["metadata"]
+                    .get("namespace")
+                    .and_then(Value::as_str),
+                namespace,
+                "{kind}"
+            );
+        }
+    }
 }

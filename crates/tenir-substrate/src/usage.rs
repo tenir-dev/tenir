@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::logs::ActorRef;
+use crate::logs::{ActorRef, stamped};
 
 pub const USAGE_MESSAGE: &str = "Actor usage sampled";
 
@@ -34,7 +34,7 @@ pub fn usage(worker_log: &str, actor: &ActorRef) -> Usage {
     let mut records = 0;
     for entry in worker_log
         .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|l| serde_json::from_str::<Value>(stamped(l).1).ok())
     {
         if entry["msg"].as_str() != Some(USAGE_MESSAGE) || !actor.matches(&entry) {
             continue;
