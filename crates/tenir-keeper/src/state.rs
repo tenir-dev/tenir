@@ -681,7 +681,7 @@ pub fn card(
         (WorkloadType::Agent, None) => {
             line("serves", "an agent, one copy per session".to_owned());
         }
-        // What a model serves is not in its file yet.
+        // Told once a model can be placed.
         (WorkloadType::Model, _) => {}
         (WorkloadType::Task, _) => {
             let when = workload

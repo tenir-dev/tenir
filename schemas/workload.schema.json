@@ -22,7 +22,7 @@
       }
     },
     "image": {
-      "description": "The image of a task or an agent, which must have one. A declaration\nmay name a tag; an accepted workload is pinned by digest. Where the charter names a registry, an accepted\nagent's image is under it: Tenir copies a declared image there by its\ndigest, and the gate refuses an agent's file that names an image\noutside it. A model has `model` instead.",
+      "description": "The image of a task or an agent, which must have one. A declaration\nmay name a tag; an accepted workload is pinned by digest. Where the\ncharter names a registry, an accepted agent's image is under it: Tenir\ncopies a declared image there by its digest, and the gate refuses an\nagent's file that names an image outside it. A model has `model`\ninstead.",
       "anyOf": [
         {
           "$ref": "#/$defs/ImageRef"
@@ -92,7 +92,7 @@
       "$ref": "#/$defs/Name"
     },
     "traffic": {
-      "description": "The classes of a model's calls, by their names. The order is their\npriority: when there is no room for all, the first class is served\nfirst. A model has at least one class with an `slo`, and only a model\nhas any.",
+      "description": "The classes of a model's calls, by their names. The order is their\npriority: when there is no room for all, the first class with an `slo`\nis served first, and a sheddable one after all of those. A model has at\nleast one class with an `slo`, and only a model has any.",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/TrafficClass"
@@ -113,12 +113,29 @@
     }
   },
   "additionalProperties": false,
+  "else": {
+    "required": [
+      "image"
+    ]
+  },
+  "if": {
+    "properties": {
+      "type": {
+        "const": "model"
+      }
+    }
+  },
   "required": [
     "kind",
     "version",
     "type",
     "team"
   ],
+  "then": {
+    "required": [
+      "model"
+    ]
+  },
   "$defs": {
     "AskFirst": {
       "oneOf": [
