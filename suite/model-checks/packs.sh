@@ -13,6 +13,9 @@ record=/tmp/record; mkdir -p "${record}"
 find "${record}" -type f | sed "s|${record}/||" | sort | tee "${OUT}/rendered.txt"
 git -C "${record}" init -q -b main
 commit() { sudo chown -R "$(id -u)" "${record}"; git -C "${record}" add -A; git -C "${record}" -c user.name=c -c user.email=c@example.com commit -qm "$1"; sudo chown -R 999:999 "${record}"; }
+# Something else of the platform, which stays when both packs have left.
+mkdir -p "${record}/platform/lab/system/rest"
+printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: { name: rest, namespace: argocd }\ndata: { is: here }\n' > "${record}/platform/lab/system/rest/rest.yaml"
 commit first
 
 cat > "${OUT}/kind.yaml" <<YAML
@@ -86,6 +89,12 @@ for part in kserve cert-manager; do
   sudo rm -rf "${record}/platform/lab/system/${part}"; commit "without ${part}"
   kubectl -n argocd annotate application tenir-system argocd.argoproj.io/refresh=hard --overwrite >/dev/null; sleep 10
   if took=$(settled 420); then fact "${part} removed after ${took} s"; else fact "${part} NOT removed: $(app '{.status.sync.status} {.status.health.status} {.status.operationState.phase} {.status.operationState.message}' | head -c 1500)"; fi
-  fact "left of ${part}: $(kubectl get crd,clusterrole,clusterrolebinding,validatingwebhookconfiguration,mutatingwebhookconfiguration,namespace -o name | grep -E "kserve|cert-manager|llm-d|inference" | tr '\n' ' ' | head -c 900)"
+  kubectl -n argocd get application tenir-system -o json > "${OUT}/after-${part}.yaml"
+  jq -r '.status.operationState.syncResult.resources[]? | "FACT pruned: \(.kind) \(.name) \(.status) \(.message)"' "${OUT}/after-${part}.yaml" | grep -i "definition\|namespace" | tee -a "${OUT}/facts.txt"
+  for wait in 0 60; do
+    sleep "${wait}"
+    fact "left of ${part} after ${wait} s more: $(kubectl get crd,clusterrole,clusterrolebinding,validatingwebhookconfiguration,mutatingwebhookconfiguration,namespace -o name | grep -E "kserve|llm-d|inference|$([[ ${part} == kserve ]] && echo none || echo cert-manager)" | sed 's|.*/||' | tr '\n' ' ' | head -c 900)"
+  done
+  kubectl get crd -o json | jq -r '.items[] | select(.metadata.name | test("kserve|llm-d|inference|cert-manager")) | "FACT kind \(.metadata.name) deleted=\(.metadata.deletionTimestamp // "no") finalizers=\(.metadata.finalizers // []) keep=\(.metadata.annotations["helm.sh/resource-policy"] // "") tracked=\(.metadata.annotations["argocd.argoproj.io/tracking-id"] // "no") \([.status.conditions[]? | select(.type == "Terminating") | .message] | join(" "))"' | cut -c1-600 | tee -a "${OUT}/facts.txt"
 done
 ! grep -q "NOT" "${OUT}/facts.txt"
