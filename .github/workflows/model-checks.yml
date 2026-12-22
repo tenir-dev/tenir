@@ -10,7 +10,7 @@ permissions:
   contents: read
 jobs:
   check:
-    strategy: { fail-fast: false, matrix: { of: [door] } }
+    strategy: { fail-fast: false, matrix: { of: [packs] } }
     name: ${{ matrix.of }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -20,9 +20,12 @@ jobs:
       - name: Tools
         run: |
           mkdir -p "${OUT}" "${PRIVATE}"; nproc; free -h; df -h /
-          curl -fsSL -o kind https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64
+          curl -fsSL -o kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
           sudo install kind /usr/local/bin/kind; kind version; kubectl version --client; helm version
-      - run: suite/model-checks/up.sh
+      - if: matrix.of != 'packs'
+        run: suite/model-checks/up.sh
+      - if: matrix.of == 'packs'
+        run: cargo build -p tenir && target/debug/tenir --version
       - run: suite/model-checks/${{ matrix.of }}.sh
       - if: always()
         name: What the cluster says
