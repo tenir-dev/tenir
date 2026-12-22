@@ -406,7 +406,7 @@
           "$ref": "#/$defs/ModelGpu"
         },
         "id": {
-          "description": "Eight characters computed from every field below down to `mtp`. Tenir\nwrites it.",
+          "description": "Eight characters computed from the version's settings, which are every\nfield but `replicas`, `weight` and `phase`. Tenir writes it.",
           "type": "string"
         },
         "kvCache": {

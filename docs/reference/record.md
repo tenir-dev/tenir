@@ -938,7 +938,7 @@ One way of running a model.
 | --- | --- | --- | --- |
 | `cpuTier` | `Quantity` | no | The memory outside the GPU that keeps prompts already read, for each copy. Left out when there is none. |
 | `gpu` | `ModelGpu` | yes | The GPUs of one copy. |
-| `id` | string | yes | Eight characters computed from every field below down to `mtp`. Tenir writes it. |
+| `id` | string | yes | Eight characters computed from the version's settings, which are every field but `replicas`, `weight` and `phase`. Tenir writes it. |
 | `kvCache` | `KvCache` | no | How the prompts already read are stored on the GPU. Left out when it is the engine's own choice. |
 | `maxModelLen` | integer | yes | The longest prompt and answer together, in tokens. |
 | `mtp` | integer | no | How many tokens the model guesses ahead at each step. Left out when it guesses none. |
