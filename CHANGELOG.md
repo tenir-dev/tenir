@@ -7,6 +7,7 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 ### Fixed
 
 - `tenir preflight --charter` judges only the packs that the workload types in the charter's `mayRun` need: a charter that allows agents and no tasks is no longer refused for AX's volume or for its nodes' architecture, and AX's room is not counted. The registry is still judged for every type, since Tenir copies each one's images there.
+- A first build that cannot work says why, in the cluster's own words. While a step waits, `tenir status` and `tenir onboard` name the one thing that explains the wait, such as a volume refused for a quota, a pod that fits on no node, an image that cannot be pulled or a container that keeps crashing, with what to do about it; the pull request that undoes the build, and its decision, open with the same words, where they said only that Argo CD did not finish the step's wave ([#361](https://github.com/tenir-dev/tenir/issues/361)). `tenir preflight` reports a volume that a database will ask for as `unknown`, not `met`, since Tenir cannot know whether the quota on the cluster's disks allows it, and names `--database-volume-size`, the flag that asks for less; its last line names every requirement it could not check. `tenir onboard discover` shows the volume's size among the choices ([#295](https://github.com/tenir-dev/tenir/issues/295)).
 
 ## [0.9.0] - 2026-12-19
 
