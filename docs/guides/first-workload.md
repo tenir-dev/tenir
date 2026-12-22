@@ -39,7 +39,7 @@ Its [`agent`](../../fixtures/agents/echo/agent) is a shell script: it reads its 
 | Its `ENTRYPOINT` and `CMD` | Every run runs the image's own command. Tenir reads it when it wraps the image, and the keeper checks that the placed workload runs it before Argo CD applies it. |
 | Its architecture | Tenir reads the image for the architecture of the cluster's nodes. Build it for theirs, `linux/amd64` or `linux/arm64`, or as an index that holds both. |
 | Its exit code | The keeper checks every run's exit code. A run that does not exit with 0 breaks the workload's promise, and `tenir status` says so. |
-| What it prints | A scenario's `output` check matches it. The end of the log goes into each run's result, and Tenir shows it through the secret filter. |
+| What it prints | A scenario's `output` check matches it. Its last lines, with AX's runner's line that the command ended, go into each run's result, at most 20 lines and 4 KiB, through the secret filter. |
 | Its labels | The draft, below. |
 
 A run of a scenario gets the scenario's goal in the environment variable `TENIR_GOAL`, and the scenario's `settings` as environment variables of their own. A run on the workload's schedule, or one that `tenir run` starts, gets no goal: the agent does its work without one, as `echo` does with "nothing in particular".

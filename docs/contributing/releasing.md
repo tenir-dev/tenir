@@ -22,9 +22,11 @@ How a release of Tenir is made, and what it carries. Releases are made by the re
 3. Once the acceptance has passed, squash-merge the pull request, check that the merge commit's tree is the tree of the head that was tried, and tag the merge commit:
 
    ```bash
-   git tag -s v0.4.1 -m "Tenir 0.4.1"
+   git tag -a v0.4.1 -m "Tenir 0.4.1"
    git push origin v0.4.1
    ```
+
+   The tags so far are annotated and not signed. `git tag -s` makes a signed one instead, where the person who tags has a signing key set up.
 
 4. The release workflow checks that the tag matches the version in `Cargo.toml`, runs the full CI on the tagged commit, builds the binaries and the image, and publishes the release only if every step passed. Then it copies the release to `dl.tenir.dev`.
 
@@ -61,6 +63,8 @@ A release's acceptance needs every scenario run, `conflict-allocation` and `engi
 - **The rest**, on the machine that holds the keys and the seed: `suite/acceptance.sh v<version> --candidate <run> --except cluster` runs the gate's proofs, the live contract test, and the onboarding test, `suite/onboard.sh`. The onboarding test copies the packs' images from `ghcr.io/tenir-dev`, without signing in. The onboarding test installs the candidate with its line, from the candidate's files served on that machine, and runs `tenir onboard` until the sample task is kept. It needs the test's seed in `TENIR_ONBOARD_SEED`, and its record in `TENIR_ONBOARD_RESET`, which the test resets, as [Testing](testing.md#the-onboarding-test) says. The candidate's image goes to `TENIR_IMAGE_REPOSITORY`, a repository that the gate's runner can pull, such as a registry on that machine.
 
 Without `--only` or `--except`, one machine runs every part. For a published release, the onboarding test installs from `dl.tenir.dev`.
+
+As the suite workflow is written, the cluster part tries no agent and cannot pass ([#369](https://github.com/tenir-dev/tenir/issues/369)). It runs on one node, where a full run leaves the seven agent scenarios out without counting them as not run, and its scenarios include `rebuild-from-record`, which failed there for want of room and has no recorded pass on GitHub's runners: it needs about 6 CPUs and a runner has 4, as [Testing](testing.md#the-end-to-end-suite) says. The onboarding part cannot ask for the onboarding test's agent part either. So 0.9.0 was tried another way before its tag. The suite workflow ran the scenarios on its code, with kind clusters of two nodes: 25 of the 26 passed, and `rebuild-from-record` failed for want of room. The onboarding test with its agent part, `suite/onboard.sh --agent`, took a GKE cluster from empty to an agent kept and called with the candidate's `tenir 0.9.0`, and every step passed.
 
 ## dl.tenir.dev
 
