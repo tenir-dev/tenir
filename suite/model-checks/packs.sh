@@ -58,10 +58,18 @@ if took=$(settled 900); then fact "one sync, everything in sync and healthy afte
 kubectl -n argocd get application tenir-system -o json > "${OUT}/application-after.json"
 jq -r '.status.resources[] | select(.status != "Synced" or (.health.status // "Healthy") != "Healthy") | "FACT not settled: \(.kind) \(.namespace // "")/\(.name) \(.status) \(.health.status // "") \(.health.message // "")"' "${OUT}/application-after.json" | tee -a "${OUT}/facts.txt"
 kubectl get jobs -A | tee "${OUT}/jobs.txt"
+for job in cert-manager/cert-manager-webhook-check kserve/kserve-webhook-check; do
+  fact "log of ${job}: $(kubectl -n "${job%/*}" logs "job/${job#*/}" --tail=5 2>&1 | tail -3 | tr '\n' ' ' | cut -c1-400)"
+done
 sleep 60; fact "a minute later: $(app '{.status.sync.status} {.status.health.status}'), and synced $(app '{.status.history[*].id}' | wc -w) time(s)"
 fact "restarts: $(kubectl get pods -n kserve -o jsonpath='{range .items[*]}{.metadata.name}={.status.containerStatuses[0].restartCount} {end}')"
 
 kubectl create namespace "${ns}"
+# What the first model of a team brings: KServe may write here, and nowhere else.
+kubectl -n "${ns}" create rolebinding kserve --clusterrole=tenir-kserve-models --serviceaccount=kserve:llmisvc-controller-manager
+for where in default kserve "${ns}"; do for what in secrets deployments.apps roles.rbac.authorization.k8s.io; do
+  fact "KServe may create ${what%%.*} in ${where}: $(kubectl auth can-i create "${what}" -n "${where}" --as=system:serviceaccount:kserve:llmisvc-controller-manager 2>/dev/null)"
+done; done
 version sa-a | awk '/^---$/ { exit } { print }' > "${OUT}/model.yaml"
 kubectl apply -f "${OUT}/model.yaml"
 kubectl -n "${ns}" wait llmisvc/sa-a --for=condition=Ready --timeout=300s && fact "a model is Ready with the rights the pack leaves" || fact "the model is NOT ready"
