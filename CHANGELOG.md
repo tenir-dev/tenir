@@ -4,6 +4,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Fixed
+
+- **What Tenir says of its own state is true when it is read** ([#286](https://github.com/tenir-dev/tenir/issues/286), [#287](https://github.com/tenir-dev/tenir/issues/287), [#294](https://github.com/tenir-dev/tenir/issues/294)). `tenir hold`, `release`, `pin`, `decide` and `retire` read as done when they had only opened a pull request. They now say first what is so, such as "Tenir is not held on lab yet.", then name the pull request to merge, with its link; Slack and the console say the same. `tenir retire` of an agent that serves said on GitHub that it was retired: it now says that the agent stays placed and keeps serving. The console said "Tenir has nothing to do right now." with a decision open: it now counts the open decisions, the approvals, the unmet workloads and the changes that someone closed, and so does `tenir status`. `tenir status` prints under each option of a decision the command that takes it, and gives the last tick's time to the second. An approval that GitHub did not take, on a person's own pull request, is no longer called one. Exit codes, JSON output and flags are as they were.
+
 ## [0.9.0] - 2026-12-19
 
 **0.9.0 keeps agents as long-running services: a team declares an image that serves HTTP, and Tenir drafts it, tries it, places it behind the door with the team's session driver, and proves it with its scenarios. A platform that runs 0.8.2 moves to it with no change to its charter or its record, and a platform of tasks alone keeps its plan.** The keeper of 0.8.2 finds 0.9.0 among the tags of the repository its own image comes from and opens Tenir's move. Every record file valid before stays valid; a task whose `run` is empty loses its empty `run:` key when Tenir next writes its file.

@@ -171,9 +171,13 @@ A decision is a file under `decisions/` that Tenir opens when it needs a crew to
 
 Who may use it: the crew that owns the decision, as its `owner` names it.
 
-```bash
-tenir decide upgrade-ax-28c414720e32-prove-check retry
+```console
+$ tenir decide upgrade-ax-28c414720e32-prove-check retry
+upgrade-ax-28c414720e32-prove-check is not answered yet. To answer it with retry, merge #41: https://github.com/acme/record/pull/41
+Until then Tenir does not act on it. Merge #41 yourself once the gate has passed.
 ```
+
+`tenir status` prints this command for each option of an open decision, ready to paste.
 
 ## `tenir declare`
 
@@ -345,7 +349,7 @@ Stop every change Tenir makes to a cluster, in your name; ops only.
 tenir hold [OPTIONS] --cluster <CLUSTER>
 ```
 
-It opens a pull request that sets the charter's `state` to `held`. Once it has merged, the keeper opens and merges nothing, and the gate fails every pull request from Tenir. Runs go on. [`tenir release`](#tenir-release) undoes it.
+It opens a pull request that sets the charter's `state` to `held`. Until you merge it, Tenir is not held and can still change the cluster. Once it has merged, the gate fails every pull request from Tenir, and from its next pass on the keeper opens and merges nothing. Scheduled runs go on; a run that someone asks for does not start. [`tenir release`](#tenir-release) undoes it.
 
 | Flag | Meaning |
 | --- | --- |
@@ -354,9 +358,13 @@ It opens a pull request that sets the charter's `state` to `held`. Once it has m
 
 Who may use it: ops only.
 
-```bash
-tenir hold --cluster lab
+```console
+$ tenir hold --cluster lab
+Tenir is not held on lab yet. To hold it, merge #42: https://github.com/acme/record/pull/42
+Until then Tenir can still change lab. Merge #42 yourself once the gate has passed.
 ```
+
+`tenir status` says `held by ops` once the keeper has read it. On a cluster that is held already, the command says so, and that its pull request changes nothing.
 
 ## `tenir keeper`
 
@@ -545,8 +553,10 @@ It opens a pull request that adds the pin to the charter's `pins`, editing the c
 
 Who may use it: ops only.
 
-```bash
-tenir pin ax 28c414720e32 --cluster lab --until 2027-01-31 --reason "Stay on the commit our scenarios passed on"
+```console
+$ tenir pin ax 28c414720e32 --cluster lab --until 2027-01-31 --reason "Stay on the commit our scenarios passed on"
+ax is not pinned yet. To pin it at 28c414720e32 until 2027-01-31, merge #43: https://github.com/acme/record/pull/43
+Until then Tenir can still change ax. Merge #43 yourself once the gate has passed.
 ```
 
 ## `tenir preflight`
@@ -595,7 +605,7 @@ Let Tenir change a held cluster again, in your name; ops only.
 tenir release [OPTIONS] --cluster <CLUSTER>
 ```
 
-It opens a pull request that sets the charter's `state` back to `active`. Once it has merged, the keeper goes on from where it stopped.
+It opens a pull request that sets the charter's `state` back to `active`. Until you merge it, Tenir stays held. Once it has merged, the keeper goes on from where it stopped, from its next pass.
 
 | Flag | Meaning |
 | --- | --- |
@@ -604,8 +614,10 @@ It opens a pull request that sets the charter's `state` back to `active`. Once i
 
 Who may use it: ops only.
 
-```bash
-tenir release --cluster lab
+```console
+$ tenir release --cluster lab
+Tenir is still held on lab. To release it, merge #44: https://github.com/acme/record/pull/44
+Until then it changes nothing there. Merge #44 yourself once the gate has passed.
 ```
 
 ## `tenir render`
@@ -650,8 +662,10 @@ An agent still tried before it serves comes off as a task does: once its files a
 
 Who may use it: a member of the workload's team.
 
-```bash
-tenir retire growth/notes-agent
+```console
+$ tenir retire growth/notes-agent
+growth/notes-agent is not retired yet. To retire it, merge #45: https://github.com/acme/record/pull/45
+Until then it stays as it is. Merge #45 yourself once the gate has passed.
 ```
 
 ## `tenir login`
@@ -756,7 +770,7 @@ Show the platform, or one workload's card, state, runs and decisions, through th
 tenir status [OPTIONS] [WORKLOAD]
 ```
 
-Without a workload, it shows the platform as the keeper last saw it: its last tick, each component with its version and why it is there, what the charter's pins hold back, the open decisions, Tenir's pull requests that a person closed, and every workload's state. For a closed pull request it says how to let Tenir go on: reopen it. If its branch was deleted, GitHub's "Restore branch" on the pull request comes first. If the record holds the decline, its changelog entry goes from `main` first, in a pull request. When the keeper has nothing else to do, its line says that it waits on a person, and a workload whose placement was closed names that pull request. When a door install that is already open, and that `main` moved past, waits until the keeper can read which issuer the cluster's API server names for service account tokens, its line reads `waiting on #<n>, <title>: <why>`, with the time left. The keeper waits for that read for an hour at most, and then catches the change up like any pull request the record no longer leads to. While GitHub says that the rate limit of Tenir's app is reached, it also says until when the keeper's requests to GitHub wait: GitHub names the time, and the keeper goes on then. With a workload, it shows that workload's card, its state and why, its recent runs and its open decisions. A workload that has not run on its own yet has its latest proof named among its recent runs.
+Without a workload, it shows the platform as the keeper last saw it: its last tick, to the second, how many decisions, approvals and unmet workloads are open beside it, each component with its version and why it is there, what the charter's pins hold back, the open decisions, Tenir's pull requests that a person closed, and every workload's state. For a closed pull request it says how to let Tenir go on: reopen it. If its branch was deleted, GitHub's "Restore branch" on the pull request comes first. If the record holds the decline, its changelog entry goes from `main` first, in a pull request. Each option of an open decision has under it the `tenir decide` command that takes it. The keeper's line says `idle` only when nothing is open. When the keeper has nothing else to do than a pull request that a person closed, its line says that it waits on a person, and a workload whose placement was closed names that pull request. When a door install that is already open, and that `main` moved past, waits until the keeper can read which issuer the cluster's API server names for service account tokens, its line reads `waiting on #<n>, <title>: <why>`, with the time left. The keeper waits for that read for an hour at most, and then catches the change up like any pull request the record no longer leads to. While GitHub says that the rate limit of Tenir's app is reached, it also says until when the keeper's requests to GitHub wait: GitHub names the time, and the keeper goes on then. With a workload, it shows that workload's card, its state and why, its recent runs and its open decisions. A workload that has not run on its own yet has its latest proof named among its recent runs.
 
 | Argument or flag | Meaning |
 | --- | --- |

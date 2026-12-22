@@ -56,7 +56,7 @@ async fn home_for_a_member_of_a_team_puts_what_waits_for_them_first() {
     assert!(read.contains("Waiting for others: 1 decision, for ops; 1 change waits for approval"));
     // Growth first, the reader's team; claims after.
     assert!(read.find("growth, your team").unwrap() < read.find("\nclaims").unwrap());
-    assert!(read.contains("Tenir has nothing to do right now. platform"));
+    assert!(!read.contains("Tenir has nothing to do right now."));
     // Text from the keeper is text.
     assert!(html.contains("&lt;script&gt;alert(1)&lt;&#x2f;script&gt;"));
     assert!(!html.contains("<script>alert"));
@@ -88,8 +88,10 @@ async fn home_with_nothing_waiting_and_no_workload() {
     let mut quiet = views();
     quiet.matters.clear();
     quiet.workloads.clear();
+    quiet.decisions.clear();
     let (world, _) = console(quiet).await;
     let (_, _, read) = page(&world, "alice", "/").await;
+    assert!(read.contains("Tenir has nothing to do right now."));
     assert!(read.contains("Nothing waits for anyone."));
     assert!(
         read.contains("Nothing runs here yet. Point Tenir at an image and it proposes the rest.")
@@ -271,7 +273,7 @@ async fn the_platform_says_what_tenir_built_and_what_it_wants_from_ops() {
     let (world, _) = console(views()).await;
     let (_, _, read) = page(&world, "avery", "/platform").await;
     insta::assert_snapshot!("platform", read);
-    assert!(read.contains("Tenir has nothing to do right now."));
+    assert!(!read.contains("Tenir has nothing to do right now."));
     assert!(read.find("Waiting for ops").unwrap() < read.find("Components").unwrap());
     assert!(read.contains("ax | 28c414720e32 | Tasks are AX tasks."));
     assert!(read.contains("pinned at 28c414720e32 until 2026-12-31"));
@@ -300,7 +302,9 @@ async fn a_held_platform_says_so_first() {
         .unwrap();
     assert_eq!(
         read.lines().nth(first + 1),
-        Some("Ops hold Tenir. Runs continue, and changes wait."),
+        Some(
+            "Ops hold Tenir: it changes nothing until they release it. Scheduled runs go on. 1 change waits for approval and 1 workload is unmet."
+        ),
         "the sentence about Tenir comes first"
     );
 }

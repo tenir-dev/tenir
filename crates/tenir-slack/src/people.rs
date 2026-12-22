@@ -22,6 +22,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use tenir_api::said::{ACCEPT_IT, MERGE_IT_YOURSELF, Said};
 use tenir_api::signin::{self, SignIn};
 use tenir_chat::{Listing, Request};
 use tenir_githost::NewChange;
@@ -44,7 +45,7 @@ pub trait Hands: Send + Sync {
     fn record<'a>(&'a self, token: &'a str) -> Done<'a, Snapshot>;
     /// Opens a change as the person: its number and its address.
     fn open<'a>(&'a self, token: &'a str, change: &'a NewChange) -> Done<'a, (u64, String)>;
-    fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()>;
+    fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, bool>;
     fn merge<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()>;
     /// Accepts a declaration as `tenir accept` does: its number. `bot` is
     /// the charter's, whose card holds Tenir's draft.
@@ -88,7 +89,7 @@ impl Hands for GitHubHands {
         })
     }
 
-    fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()> {
+    fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, bool> {
         Box::pin(async move {
             tenir_githost::github::approve_as_person(
                 &self.api,
@@ -533,36 +534,46 @@ impl People {
         let login = Login::parse(&sign_in.login).map_err(|e| format!("your login: {e}"))?;
         let token = sign_in.token.as_str();
         if let Request::Approve { change } = request {
-            self.hands.approve(token, *change).await?;
-            return Ok(format!(
-                "{login} approved #{change}. It counts where the charter names {login} for it."
-            )
+            return Ok(if self.hands.approve(token, *change).await? {
+                format!(
+                    "{login} approved #{change}. It counts where the charter names {login} for it."
+                )
+            } else {
+                format!(
+                    "#{change} is not approved: GitHub took no approval from {login}. It takes none from the person who opened it."
+                )
+            }
             .into());
         }
         let record = self.hands.record(token).await?;
         let refused = |e: anyhow::Error| format!("I did not act in your name: {e}");
         let workload = |w: &str| WorkloadRef::parse(w).map_err(|e| format!("{w}: {e}"));
-        let (change, merge) = match request {
+        let (change, said, merge) = match request {
             Request::Decide { decision, option } => (
                 tenir_api::actions::decide(&record, &login, decision, option, Timestamp::now())
                     .map_err(refused)?,
+                Some(Said::decide(&record, decision, option)),
                 true,
             ),
             Request::Hold => (
                 tenir_api::actions::hold(&record, &login).map_err(refused)?,
+                Some(Said::hold(&record)),
                 true,
             ),
             Request::Release => (
                 tenir_api::actions::release(&record, &login).map_err(refused)?,
+                Some(Said::release(&record)),
                 true,
             ),
             Request::NewVersion { workload: w, image } => (
                 tenir_api::actions::new_version(&record, &login, &workload(w)?, image)
                     .map_err(refused)?,
+                Some(Said::new_version(&workload(w)?)),
                 false,
             ),
             Request::Retire { workload: w } => (
                 tenir_api::actions::retire(&record, &login, &workload(w)?).map_err(refused)?,
+                Some(Said::retire(&record, &workload(w)?)),
                 false,
             ),
             Request::Declare { image, team, name } => {
@@ -573,6 +584,7 @@ impl People {
                 (
                     tenir_api::actions::declare(&record, &login, image, &team, &name)
                         .map_err(refused)?,
+                    None,
                     false,
                 )
             }
@@ -597,11 +609,15 @@ impl People {
         let (number, url) = self.hands.open(token, &change).await?;
         // Each reply about the pull request opens it from a button.
         let about = |text: String| Reply::to(text, "Open on GitHub", url.as_str());
+        // The state comes first, in words that stay true in the thread. A
+        // declaration has none to say but that it is open.
+        let opened = format!("{login} opened #{number}, {}.", change.title);
+        let Some(said) = said else {
+            return Ok(about(format!("{opened} {ACCEPT_IT}")));
+        };
+        let open = format!("{}\n{opened}", said.until(number));
         if !merge {
-            return Ok(about(format!(
-                "{login} opened #{number}, {}.",
-                change.title
-            )));
+            return Ok(about(format!("{open} {MERGE_IT_YOURSELF}")));
         }
         // An answer, a hold and a release are the person's to merge once
         // the gate has passed them.
@@ -609,24 +625,17 @@ impl People {
         loop {
             if let Ok(standing) = self.keeper.standing(number).await {
                 if standing.gate == "passed" {
-                    self.hands.merge(token, number).await?;
-                    return Ok(about(format!(
-                        "{login}: {}, #{number}, merged.",
-                        change.title
-                    )));
+                    self.hands.merge(token, number).await.map_err(|e| {
+                        format!("{open} The gate passed it, and it could not be merged: {e}")
+                    })?;
+                    return Ok(about(said.merged(number, Some(login.as_str())).join("\n")));
                 }
                 if standing.gate != "pending" {
-                    return Ok(about(format!(
-                        "{login} opened #{number}, {}. The gate: {}",
-                        change.title, standing.gate
-                    )));
+                    return Ok(about(format!("{open} The gate: {}", standing.gate)));
                 }
             }
             if tokio::time::Instant::now() >= deadline {
-                return Ok(about(format!(
-                    "{login} opened #{number}, {}. It waits for the gate; merge it there once it passes.",
-                    change.title
-                )));
+                return Ok(about(format!("{open} {MERGE_IT_YOURSELF}")));
             }
             tokio::time::sleep(Duration::from_secs(5).min(self.patience)).await;
         }
@@ -731,6 +740,9 @@ mod tests {
         done: Mutex<Vec<String>>,
         /// The fixture tree it holds: `lab` unless a test says another.
         tree: Option<&'static str>,
+        /// Whether every pull request is the person's own, on which GitHub
+        /// takes no approval.
+        own: bool,
     }
 
     impl Hands for Fake {
@@ -752,13 +764,13 @@ mod tests {
                 Ok((40, "https://github.com/example/record/pull/40".into()))
             })
         }
-        fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()> {
+        fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, bool> {
             Box::pin(async move {
                 self.done
                     .lock()
                     .unwrap()
                     .push(format!("approve #{number} with {token}"));
-                Ok(())
+                Ok(!self.own)
             })
         }
         fn merge<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()> {
@@ -938,7 +950,9 @@ mod tests {
             .find(|(p, _)| p == "/chat.postMessage")
             .unwrap();
         assert!(
-            last["text"].as_str().unwrap().starts_with("alice: "),
+            last["text"].as_str().unwrap().starts_with(
+                "20261120-growth-memory is answered: raise-allocation. alice's #40 is merged."
+            ),
             "{last}"
         );
         // The merged pull request opens from a button beside the line.
@@ -1272,6 +1286,65 @@ mod tests {
             w.hands.done.lock().unwrap().len(),
             2,
             "two pull requests, no more"
+        );
+    }
+
+    fn signed_in(w: &World, login: &str) -> SignIn {
+        SignIn {
+            login: login.into(),
+            client_id: "Iv1.client".into(),
+            github: w.github.uri(),
+            token: "ghu_known".into(),
+            refresh_token: None,
+            expires_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hold_says_what_is_so_before_and_after_its_merge() {
+        let w = world("avery").await;
+        let avery = signed_in(&w, "avery");
+        let held = w.people.carry(&avery, &Request::Hold).await.unwrap();
+        assert_eq!(
+            held.text,
+            "Tenir is held on lab. avery's #40 is merged.\nIt changes nothing from its next pass on. Scheduled runs go on."
+        );
+        // The gate has not passed it in the time Slack waits.
+        w.keeper.reset().await;
+        let waits = w.people.carry(&avery, &Request::Hold).await.unwrap();
+        assert_eq!(
+            waits.text,
+            "Tenir is not held on lab until #40 is merged.\navery opened #40, Hold lab. Merge it on GitHub yourself once the gate has passed: Tenir merges only its own pull requests."
+        );
+    }
+
+    #[tokio::test]
+    async fn an_approval_that_github_does_not_take_is_not_called_one() {
+        let mut w = world("alice").await;
+        let alice = signed_in(&w, "alice");
+        let own = Arc::new(Fake {
+            own: true,
+            ..Fake::default()
+        });
+        w.people = People::new(
+            Slack::new(reqwest::Client::new(), Token::new("xoxb"), None).at(&w.slack.uri()),
+            Keeper::new(reqwest::Client::new(), &w.keeper.uri(), None),
+            own,
+            SignInAt {
+                github: w.github.uri(),
+                api: w.github.uri(),
+                client_id: "Iv1.client".into(),
+            },
+            Duration::from_millis(50),
+        );
+        let said = w
+            .people
+            .carry(&alice, &Request::Approve { change: 16 })
+            .await
+            .unwrap();
+        assert_eq!(
+            said.text,
+            "#16 is not approved: GitHub took no approval from alice. It takes none from the person who opened it."
         );
     }
 }

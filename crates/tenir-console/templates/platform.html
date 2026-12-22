@@ -16,7 +16,7 @@
     <button type="submit">{% if held %}Release Tenir{% else %}Hold Tenir{% endif %}</button>
   </form>
   {%- elif shell.ops %}
-  <p class="why-not">Holding and releasing Tenir, and pinning a component, are done in your own name, which is off in this console: run <code>tenir hold</code>, <code>tenir release</code> or <code>tenir pin</code>, or change the charter in Git.</p>
+  <p class="why-not">Holding and releasing Tenir, and pinning a component, are done in your own name, which is off in this console: run <code>tenir hold --cluster {{ shell.cluster }}</code>, or <code>tenir release</code> or <code>tenir pin</code> in the same way, or change the charter in Git.</p>
   {%- else %}
   <p class="why-not">Holding and releasing Tenir, and pinning a component, belong to ops.</p>
   {%- endif %}

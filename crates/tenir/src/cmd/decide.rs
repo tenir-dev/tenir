@@ -8,6 +8,7 @@
 
 use std::process::ExitCode;
 
+use tenir_api::said::Said;
 use tenir_record::values::Timestamp;
 
 use super::on::On;
@@ -32,7 +33,7 @@ pub fn run(args: &Decide) -> anyhow::Result<ExitCode> {
         &args.option,
         Timestamp::now(),
     )?;
-    let opened = session.open(change)?;
-    println!("{} is answered: {}, in {opened}", args.id, args.option);
+    let said = Said::decide(&record, &args.id, &args.option);
+    println!("{}", session.open(change, &said)?);
     Ok(ExitCode::SUCCESS)
 }

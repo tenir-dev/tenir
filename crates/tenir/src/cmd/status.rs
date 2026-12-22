@@ -12,8 +12,10 @@ use std::process::ExitCode;
 
 use anyhow::{Context, anyhow};
 use serde_json::Value;
+use tenir_chat::open::Open;
+use tenir_keeper::decisions::Item;
 use tenir_keeper::runs::RunSummary;
-use tenir_keeper::state::{ComponentView, WorkloadView};
+use tenir_keeper::state::{ComponentView, WorkloadState, WorkloadView};
 use tenir_record::values::WorkloadRef;
 
 #[derive(Debug, clap::Args)]
@@ -43,19 +45,32 @@ pub fn run(args: &Status) -> anyhow::Result<ExitCode> {
         .enable_all()
         .build()
         .context("starting the async runtime")?;
-    let (status, body): (reqwest::StatusCode, Value) = runtime.block_on(async {
-        // The port-forward, when there is one, stays open until the answer
-        // is read.
-        let reached = super::login::reach(&keeper).await?;
-        let url = format!("{}{at}", reached.address().trim_end_matches('/'));
-        let answer = reqwest::Client::new()
-            .get(&url)
-            .send()
-            .await
-            .with_context(|| super::login::unreached(&keeper, &reached))?;
-        let status = answer.status();
-        anyhow::Ok((status, answer.json().await.unwrap_or(Value::Null)))
-    })?;
+    let (status, body, platform_too): (reqwest::StatusCode, Value, Value) =
+        runtime.block_on(async {
+            // The port-forward, when there is one, stays open until the answer
+            // is read.
+            let reached = super::login::reach(&keeper).await?;
+            let url = format!("{}{at}", reached.address().trim_end_matches('/'));
+            let answer = reqwest::Client::new()
+                .get(&url)
+                .send()
+                .await
+                .with_context(|| super::login::unreached(&keeper, &reached))?;
+            let status = answer.status();
+            let body: Value = answer.json().await.unwrap_or(Value::Null);
+            // A workload's answer names its open decisions without their
+            // options: those are in the platform's.
+            let asks = !args.json
+                && body["workload"]["decisions"]
+                    .as_array()
+                    .is_some_and(|d| !d.is_empty());
+            let platform = if asks {
+                options_of(reached.address()).await
+            } else {
+                Value::Null
+            };
+            anyhow::Ok((status, body, platform))
+        })?;
     if !status.is_success() {
         let why = body["error"].as_str().unwrap_or("no reason given");
         return Err(anyhow!("the keeper refused it ({status}): {why}"));
@@ -67,11 +82,72 @@ pub fn run(args: &Status) -> anyhow::Result<ExitCode> {
     print!(
         "{}",
         match &args.workload {
-            Some(_) => workload(&body)?,
+            Some(_) => workload(&body, &platform_too)?,
             None => platform(&body)?,
         }
     );
     Ok(ExitCode::SUCCESS)
+}
+
+/// The keeper's report on the platform, for its decisions' options. Without
+/// it, the status names the command and where the options are.
+async fn options_of(address: &str) -> Value {
+    let url = format!("{}/status", address.trim_end_matches('/'));
+    match reqwest::Client::new().get(&url).send().await {
+        Ok(answer) => answer.json().await.unwrap_or(Value::Null),
+        Err(_) => Value::Null,
+    }
+}
+
+/// A time to the second: the keeper's clock gives it with nine decimals.
+fn to_the_second(at: &str) -> String {
+    at.parse::<jiff::Timestamp>()
+        .ok()
+        .and_then(|at| jiff::Timestamp::from_second(at.as_second()).ok())
+        .map_or_else(|| at.to_owned(), |at| at.to_string())
+}
+
+/// A decision's options, each with the command that takes it under it. An
+/// option reads `<option>: <what it does> (<what it costs>)`.
+fn options(out: &mut String, id: &str, options: &[String]) {
+    for option in options {
+        let _ = writeln!(out, "    {option}");
+        if let Some((name, _)) = option.split_once(':') {
+            let _ = writeln!(out, "      tenir decide {id} {name}");
+        }
+    }
+    if options.is_empty() {
+        let _ = writeln!(
+            out,
+            "    Answer it: tenir decide {id} <option>. `tenir status` lists its options."
+        );
+    }
+}
+
+/// What is open on the platform, as the keeper's report lists it.
+fn open<'a>(
+    decisions: &[Item],
+    workloads: &'a [WorkloadView],
+    closed: &'a [tenir_keeper::branch::ClosedLine],
+) -> Open<'a> {
+    let mut choices = 0;
+    let mut approvals = Vec::new();
+    for item in decisions {
+        match item {
+            Item::Choice { .. } => choices += 1,
+            Item::Change { change, .. } => approvals.push(*change),
+        }
+    }
+    Open::new(
+        choices,
+        approvals,
+        workloads
+            .iter()
+            .filter(|w| w.state == WorkloadState::Unmet)
+            .map(|w| w.workload.as_str())
+            .collect(),
+        closed.iter().map(|c| c.title.as_str()).collect(),
+    )
 }
 
 /// The keeper's last tick in a few words.
@@ -199,18 +275,41 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
         serde_json::from_value(report["workloads"].clone()).unwrap_or_default();
     let closed: Vec<tenir_keeper::branch::ClosedLine> =
         serde_json::from_value(report["closed"].clone()).unwrap_or_default();
+    let decisions: Vec<Item> =
+        serde_json::from_value(report["decisions"].clone()).unwrap_or_default();
+    let status = &report["last"];
+    let idle = status["status"].as_str() == Some("idle");
+    let mut said = waiting_on_a_person(status, &closed).unwrap_or_else(|| last(status));
+    let mut open = open(&decisions, &workloads, &closed).beside(
+        status["status"].as_str().unwrap_or(""),
+        status["change"].as_u64(),
+        &said,
+    );
+    if idle {
+        // The first line says it of the closed ones already.
+        open.closed.clear();
+    }
+    let open = open.words();
+    if idle && closed.is_empty() && open.is_some() {
+        said = format!(
+            "with nothing to do on its own at {}",
+            short(status["revision"].as_str().unwrap_or(""))
+        );
+    }
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{}: Tenir {}, {}; {} ticks, the last at {}",
+        "{}: Tenir {}, {said}; {} ticks, the last at {}",
         report["cluster"]
             .as_str()
             .context("the keeper's report has no cluster")?,
         report["version"].as_str().unwrap_or("?"),
-        waiting_on_a_person(&report["last"], &closed).unwrap_or_else(|| last(&report["last"])),
         report["ticks"].as_u64().unwrap_or_default(),
-        report["at"].as_str().unwrap_or("-"),
+        to_the_second(report["at"].as_str().unwrap_or("-")),
     );
+    if let Some(open) = open {
+        let _ = writeln!(out, "{open}.");
+    }
     if let Some(missing) = report["registryUnread"].as_str() {
         let _ = writeln!(
             out,
@@ -249,32 +348,31 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
         }
         out.push('\n');
     }
-    let decisions: Vec<tenir_keeper::decisions::Item> =
-        serde_json::from_value(report["decisions"].clone()).unwrap_or_default();
     if !decisions.is_empty() {
         out.push_str("Open decisions\n");
         for d in &decisions {
             match d {
-                tenir_keeper::decisions::Item::Change {
+                Item::Change {
                     change,
                     title,
                     waits_for,
                     ..
                 } => {
-                    let _ = writeln!(out, "  #{change} {title}\n    waits for {waits_for}");
+                    let _ = writeln!(
+                        out,
+                        "  #{change} {title}\n    waits for {waits_for}\n    Approve #{change} on GitHub."
+                    );
                 }
-                tenir_keeper::decisions::Item::Choice {
+                Item::Choice {
                     id,
                     owner,
                     question,
-                    options,
+                    options: choices,
                     fallback,
                     ..
                 } => {
                     let _ = writeln!(out, "  {id} for {owner}: {question}");
-                    for option in options {
-                        let _ = writeln!(out, "    {option}");
-                    }
+                    options(&mut out, id, choices);
                     let _ = writeln!(out, "    Until it is answered: {fallback}");
                 }
             }
@@ -316,8 +414,9 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
     Ok(out)
 }
 
-/// One workload, from the keeper's answer.
-pub fn workload(body: &Value) -> anyhow::Result<String> {
+/// One workload, from the keeper's answer, and its decisions' options from
+/// the platform's report.
+pub fn workload(body: &Value, platform: &Value) -> anyhow::Result<String> {
     let view: WorkloadView =
         serde_json::from_value(body["workload"].clone()).context("the keeper's answer")?;
     let mut out = String::new();
@@ -400,12 +499,22 @@ pub fn workload(body: &Value) -> anyhow::Result<String> {
     if view.decisions.is_empty() {
         out.push_str("  None.\n");
     }
+    let all: Vec<Item> = serde_json::from_value(platform["decisions"].clone()).unwrap_or_default();
     for d in &view.decisions {
         let _ = writeln!(
             out,
-            "  {} for {}, opened {}\n    {}\n    Until it is answered: {}",
-            d.id, d.owner, d.opened_at, d.question, d.fallback
+            "  {} for {}, opened {}\n    {}",
+            d.id,
+            d.owner,
+            to_the_second(&d.opened_at),
+            d.question
         );
+        let choices = all.iter().find_map(|item| match item {
+            Item::Choice { id, options, .. } if *id == d.id => Some(options.as_slice()),
+            _ => None,
+        });
+        options(&mut out, &d.id, choices.unwrap_or_default());
+        let _ = writeln!(out, "    Until it is answered: {}", d.fallback);
     }
     Ok(out)
 }
@@ -467,7 +576,7 @@ mod tests {
                 }],
             },
         });
-        let out = workload(&body).unwrap();
+        let out = workload(&body, &Value::Null).unwrap();
         assert!(
             out.contains("  It has not run on its own yet. Its proof passed on 2026-11-30 at 09:29:21Z: says-its-goal, 2 of 2 runs.\n"),
             "{out}"
@@ -475,7 +584,7 @@ mod tests {
         let mut alone = body.clone();
         alone.as_object_mut().unwrap().remove("proof");
         assert!(
-            workload(&alone)
+            workload(&alone, &Value::Null)
                 .unwrap()
                 .contains("  It has not run yet.\n")
         );
@@ -568,6 +677,40 @@ mod tests {
                 Some(waiting)
             ),
             format!("lab: Tenir 0.6.2, waiting on #81, Place iota/notes on lab{tail}")
+        );
+    }
+
+    #[test]
+    fn a_time_is_given_to_the_second() {
+        assert_eq!(
+            to_the_second("2026-12-10T13:49:49.966731426Z"),
+            "2026-12-10T13:49:49Z"
+        );
+        assert_eq!(
+            to_the_second("2026-12-10T13:49:49Z"),
+            "2026-12-10T13:49:49Z"
+        );
+        assert_eq!(to_the_second("-"), "-");
+    }
+
+    /// Without the platform's report, the options are not known here: the
+    /// command says so, rather than name one.
+    #[test]
+    fn a_decision_whose_options_are_not_read_says_where_they_are() {
+        let body = json!({
+            "workload": {
+                "workload": "growth/echo", "state": "unmet", "because": "a decision is open: Raise it?",
+                "decisions": [{
+                    "id": "d-1", "owner": "ops", "question": "Raise it?",
+                    "fallback": "Runs continue.", "openedAt": "2026-11-30T09:28:58.123456789Z",
+                }],
+            },
+            "runs": [],
+        });
+        assert!(
+            workload(&body, &Value::Null).unwrap().ends_with(
+                "Open decisions\n  d-1 for ops, opened 2026-11-30T09:28:58Z\n    Raise it?\n    Answer it: tenir decide d-1 <option>. `tenir status` lists its options.\n    Until it is answered: Runs continue.\n"
+            )
         );
     }
 

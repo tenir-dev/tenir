@@ -4,9 +4,10 @@
 //! The sentence about Tenir, from the keeper's last pass, as Home ends with
 //! it and the Platform page begins with it.
 
-use crate::keeper::Closed;
+use crate::keeper::{Closed, DecisionItem, Status};
 use serde::Serialize;
 use serde_json::Value;
+use tenir_chat::open::Open;
 
 /// The sentence, and the record's errors when the record has some.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -52,12 +53,71 @@ fn waits_on_people(closed: &[Closed]) -> Option<String> {
     }
 }
 
-/// The sentence for the keeper's last pass, and the changes that people
-/// closed without a merge, which Tenir would go on with.
-pub fn sentence(last: &Value, closed: &[Closed]) -> Sentence {
-    let text = match field(last, "status") {
-        "idle" => waits_on_people(closed)
-            .unwrap_or_else(|| "Tenir has nothing to do right now.".to_owned()),
+/// The sentence for the keeper's last pass, and what is open beside it:
+/// decisions, workloads that are unmet, and changes that people closed
+/// without a merge. A keeper with nothing to do says so only when nothing
+/// waits for anyone.
+pub fn sentence(status: &Status) -> Sentence {
+    let last = &status.last;
+    let pass = said_of(last);
+    let mut open = open(status).beside(field(last, "status"), last["change"].as_u64(), &pass);
+    let text = if field(last, "status") == "idle" {
+        // What people closed is named with the way on, not only counted.
+        open.closed.clear();
+        match (open.words(), waits_on_people(&status.closed)) {
+            (None, None) => pass,
+            (None, Some(closed)) => closed,
+            (Some(open), None) => format!("{open}. Tenir has nothing to do on its own."),
+            (Some(open), Some(closed)) => format!("{open}. {closed}"),
+        }
+    } else {
+        match open.words() {
+            Some(open) => format!("{pass} {open}."),
+            None => pass,
+        }
+    };
+    let errors = if field(last, "status") == "invalid" {
+        last["errors"]
+            .as_array()
+            .map(|e| {
+                e.iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Sentence { text, errors }
+}
+
+/// What is open on the cluster, as the keeper's report lists it.
+pub fn open(status: &Status) -> Open<'_> {
+    let mut decisions = 0;
+    let mut approvals = Vec::new();
+    for item in &status.decisions {
+        match item {
+            DecisionItem::Choice { .. } => decisions += 1,
+            DecisionItem::Change { change, .. } => approvals.push(*change),
+        }
+    }
+    Open::new(
+        decisions,
+        approvals,
+        status
+            .workloads
+            .iter()
+            .filter(|w| w.state == "unmet")
+            .map(|w| w.workload.as_str())
+            .collect(),
+        status.closed.iter().map(|c| c.title.as_str()).collect(),
+    )
+}
+
+/// The keeper's last pass, in a sentence.
+fn said_of(last: &Value) -> String {
+    match field(last, "status") {
+        "idle" => "Tenir has nothing to do right now.".to_owned(),
         "waiting" => format!(
             "A change waits: #{}, {}, {}.",
             last["change"].as_u64().unwrap_or_default(),
@@ -95,7 +155,8 @@ pub fn sentence(last: &Value, closed: &[Closed]) -> Sentence {
             field(last, "workload"),
             field(last, "why")
         ),
-        "held" => "Ops hold Tenir. Runs continue, and changes wait.".to_owned(),
+        "held" => "Ops hold Tenir: it changes nothing until they release it. Scheduled runs go on."
+            .to_owned(),
         "refused" => format!(
             "A commit on main did not pass the gate, so the cluster stays on {}, and changes wait: {}.",
             field(last, "applied").chars().take(12).collect::<String>(),
@@ -136,20 +197,7 @@ pub fn sentence(last: &Value, closed: &[Closed]) -> Sentence {
             field(last, "error").trim_end_matches('.')
         ),
         _ => "Tenir is starting.".to_owned(),
-    };
-    let errors = if field(last, "status") == "invalid" {
-        last["errors"]
-            .as_array()
-            .map(|e| {
-                e.iter()
-                    .filter_map(|x| x.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    Sentence { text, errors }
+    }
 }
 
 #[cfg(test)]
@@ -157,9 +205,17 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn after(last: &Value, closed: &[Closed]) -> Sentence {
+        sentence(&Status {
+            last: last.clone(),
+            closed: closed.to_vec(),
+            ..Status::default()
+        })
+    }
+
     #[test]
     fn each_report_of_the_keeper_has_its_sentence() {
-        let says = |last: Value| sentence(&last, &[]).text;
+        let says = |last: Value| after(&last, &[]).text;
         assert_eq!(
             says(json!({ "status": "idle", "revision": "3f9c2e1" })),
             "Tenir has nothing to do right now."
@@ -210,7 +266,7 @@ mod tests {
         );
         assert_eq!(
             says(json!({ "status": "held", "cluster": "lab" })),
-            "Ops hold Tenir. Runs continue, and changes wait."
+            "Ops hold Tenir: it changes nothing until they release it. Scheduled runs go on."
         );
         assert_eq!(
             says(json!({ "status": "heldBack", "component": "ax" })),
@@ -245,7 +301,7 @@ mod tests {
             says(json!({ "status": "failed", "error": "the record could not be fetched." })),
             "Tenir's last pass failed: the record could not be fetched."
         );
-        let invalid = sentence(
+        let invalid = after(
             &json!({ "status": "invalid", "revision": "abc", "errors": ["charter/lab.yaml: people.ops: at least one person must be ops"] }),
             &[],
         );
@@ -258,7 +314,7 @@ mod tests {
 
     /// A keeper with nothing to do but what people closed without a merge
     /// waits on them: the sentence names each change and how to let Tenir go
-    /// on, in the keeper's words. Any other last pass reads as before.
+    /// on, in the keeper's words. After any other pass it counts them.
     #[test]
     fn an_idle_keeper_waits_on_whoever_closed_its_changes() {
         let idle = json!({ "status": "idle", "revision": "aa5236b" });
@@ -276,20 +332,109 @@ mod tests {
             ),
         }));
         assert_eq!(
-            sentence(&idle, std::slice::from_ref(&placement)).text,
+            after(&idle, std::slice::from_ref(&placement)).text,
             "Tenir waits on a person for a change: Place iota/echo on lab. #79 was closed without a merge. To let Tenir go on, reopen it. If GitHub cannot, because its branch was deleted, use \"Restore branch\" on the pull request first."
         );
         assert_eq!(
-            sentence(&idle, &[placement.clone(), recorded]).text,
+            after(&idle, &[placement.clone(), recorded]).text,
             "Tenir waits on people for 2 changes. Place iota/echo on lab: #79 was closed without a merge. To let Tenir go on, reopen it. If GitHub cannot, because its branch was deleted, use \"Restore branch\" on the pull request first. ax v1: the server step: The record holds that decline, in changelog/lab/install-ax-v1.yaml. To let Tenir go on, remove that file from main in a pull request, then reopen the change's pull request. If GitHub cannot reopen it, because its branch was deleted, use \"Restore branch\" on the pull request first."
         );
         assert_eq!(
-            sentence(
+            after(
                 &json!({ "status": "waiting", "change": 80, "title": "t", "gate": { "result": "pending" } }),
                 &[placement],
             )
             .text,
-            "A change waits: #80, t, for its checks."
+            "A change waits: #80, t, for its checks. 1 change was closed without a merge."
+        );
+    }
+
+    /// "Nothing to do" never stands above what waits for someone, in any
+    /// state of the keeper, and what a sentence says already is not counted
+    /// again.
+    #[test]
+    fn what_waits_for_people_is_counted_after_every_pass() {
+        let choice = |id: &str| DecisionItem::Choice {
+            id: id.into(),
+            owner: "ops".into(),
+            question: "Raise it?".into(),
+            options: Vec::new(),
+            fallback: String::new(),
+            opened_at: String::new(),
+        };
+        let unmet = |name: &str| crate::keeper::Workload {
+            workload: name.into(),
+            state: "unmet".into(),
+            ..Default::default()
+        };
+        let says = |last: Value, decisions: Vec<DecisionItem>, workloads: Vec<_>| {
+            sentence(&Status {
+                last,
+                decisions,
+                workloads,
+                ..Status::default()
+            })
+            .text
+        };
+        let idle = || json!({ "status": "idle", "revision": "aa5236b" });
+        assert_eq!(
+            says(idle(), vec![choice("a")], vec![]),
+            "1 decision waits for an answer. Tenir has nothing to do on its own."
+        );
+        assert_eq!(
+            says(
+                idle(),
+                vec![choice("a"), choice("b"), choice("c")],
+                vec![unmet("growth/x")]
+            ),
+            "3 decisions wait for an answer and 1 workload is unmet. Tenir has nothing to do on its own."
+        );
+        assert_eq!(
+            says(idle(), vec![], vec![unmet("growth/x")]),
+            "1 workload is unmet. Tenir has nothing to do on its own."
+        );
+        let kept = crate::keeper::Workload {
+            state: "kept".into(),
+            ..unmet("growth/x")
+        };
+        assert_eq!(
+            says(idle(), vec![], vec![kept]),
+            "Tenir has nothing to do right now."
+        );
+        assert_eq!(
+            says(json!({ "status": "held" }), vec![choice("a")], vec![]),
+            "Ops hold Tenir: it changes nothing until they release it. Scheduled runs go on. 1 decision waits for an answer."
+        );
+        assert_eq!(
+            says(
+                json!({ "status": "merged", "change": 17 }),
+                vec![choice("a")],
+                vec![unmet("growth/x")]
+            ),
+            "Tenir merged a change: #17. 1 decision waits for an answer and 1 workload is unmet."
+        );
+        assert_eq!(
+            says(
+                json!({ "status": "materialising", "workload": "growth/x", "why": "its gateway waits" }),
+                vec![],
+                vec![unmet("growth/x")]
+            ),
+            "A workload is on its way onto the platform: growth/x, its gateway waits."
+        );
+        let closed = Closed {
+            number: Some(79),
+            title: "Place growth/x on lab".into(),
+            way_back: "To let Tenir go on, reopen it.".into(),
+        };
+        assert_eq!(
+            sentence(&Status {
+                last: idle(),
+                workloads: vec![unmet("growth/x")],
+                closed: vec![closed],
+                ..Status::default()
+            })
+            .text,
+            "1 workload is unmet. Tenir waits on a person for a change: Place growth/x on lab. To let Tenir go on, reopen it."
         );
     }
 }

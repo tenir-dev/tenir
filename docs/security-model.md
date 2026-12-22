@@ -220,7 +220,7 @@ A workload's **reach** is everything its agent may contact, and nothing else is 
 
 ## Hold
 
-`tenir hold --cluster lab` is ops' brake. Once it merges, the keeper opens and merges nothing and changes nothing in AX, and the gate refuses every change from Tenir and every new workload. The gate runs again when the default branch moves, so a hold reaches every open pull request at once. Runs go on, because CronJobs do not need the keeper. `tenir release --cluster lab` lifts it.
+`tenir hold --cluster lab` is ops' brake. It opens a pull request, and until ops merge it Tenir is not held. Once it merges, the keeper opens and merges nothing and changes nothing in AX, and the gate refuses every change from Tenir and every new workload. The gate runs again when the default branch moves, so a hold reaches every open pull request at once. Scheduled runs go on, because CronJobs do not need the keeper. `tenir release --cluster lab` lifts it.
 
 ## The console
 
