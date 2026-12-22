@@ -1,0 +1,9 @@
+# The longest prompt of the class batch and its answer do not fit in what the version reads.
+base: models-accepted
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers placed on lab, with its new team", outcome: needs, class: team, from: [ops], why: "authority.team is ask" }
+errors: ["whose maxModelLen is 8192, and a call of its class batch takes up to 30500 tokens, the prompt and the answer together: it needs a version with a maxModelLen of 30500 at least"]

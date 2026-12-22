@@ -1,0 +1,8 @@
+# Growth's models may hold two H100s together, and the charter would give them one.
+base: models-accepted
+modelsServed: true
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: allocations", outcome: refused, why: "growth's models may hold 2 nvidia-h100-80gb, and allocations.growth.gpus would give them 1" }

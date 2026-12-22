@@ -6,6 +6,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
+use tenir_charter::evaluate::verdict_as_if_models_were_served;
 use tenir_charter::{Outcome, Report, Request, Revision, verdict};
 use tenir_packs::Index;
 use tenir_packs::render::ArgoCd;
@@ -38,6 +39,10 @@ struct Case {
     /// one, so that no verdict turns with the day the tests run.
     #[serde(default = "judged_at")]
     now: String,
+    /// The case is about the rules of a model: it is judged as if this build
+    /// served one, which only a test can ask for.
+    #[serde(default, rename = "modelsServed")]
+    models_served: bool,
 }
 
 fn judged_at() -> String {
@@ -108,7 +113,12 @@ fn run(name: &str) -> (Case, Report) {
         !(case.pushers_unknown && case.pushed.is_some()),
         "{name}: pushed and pushersUnknown"
     );
-    let report = verdict(
+    let judge = if case.models_served {
+        verdict_as_if_models_were_served
+    } else {
+        verdict
+    };
+    let report = judge(
         Revision {
             snapshot: &base,
             errors: &base_errors,

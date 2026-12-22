@@ -1,0 +1,12 @@
+# The team retired it: the model goes, and its GPUs are free.
+base: models-serving
+remove:
+  - workloads/growth/answers/workload.yaml
+  - workloads/growth/answers/scenarios/eval/scenario.yaml
+modelsServed: true
+author: tenir[bot]
+approvals: [alice]
+passes: true
+expect:
+  - { change: "workload growth/answers removed", outcome: allowed, why: "team growth: approved by alice" }
+  - { change: "workload growth/answers taken off lab", outcome: allowed, class: workload-same-version }

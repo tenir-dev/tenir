@@ -1,0 +1,10 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.9.0
+agents:
+  - workload: growth/answers
+    image: ghcr.io/acme/agents/answers@sha256:9f2c1b7e4a3d5f6081726354a5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e
+    serve: { per: session, ready: /healthz, callers: ["pod:helpdesk/web"] }
+    allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+    trying: true

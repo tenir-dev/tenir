@@ -1,0 +1,8 @@
+# The model may run on H100s, which the charter would no longer describe.
+base: models-accepted
+modelsServed: true
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: allocations, gpus", outcome: refused, why: "model growth/answers: gpus no longer describes nvidia-h100-80gb, which it runs on or may run on. growth's models may hold 2 nvidia-h100-80gb, and allocations.growth.gpus would give them none" }

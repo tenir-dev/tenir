@@ -1,0 +1,8 @@
+# Growth has a model on the platform: the namespace of the second one is there.
+base: models-serving
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/notes placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }

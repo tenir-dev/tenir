@@ -329,6 +329,8 @@ list_errors() {
   python3 -I - "$1" <<'EOF'
 import re, sys
 for line in open(sys.argv[1]):
+    if re.match(r'^modelsServed:\s*true\b', line):
+        print('models are not ready in this build of Tenir')
     m = re.match(r'^errors:\s*\[(.*)\]\s*$', line)
     if m:
         body = m.group(1)
@@ -376,6 +378,9 @@ run_case() {
   local author expect branch="case/$name" into=$R
   author=$(mapped "$(field "$y" author)")
   expect=$(field "$y" passes)
+  # The rules of a model are judged as if a release served one only in
+  # tenir-charter's own tests: the gate of a real release refuses the case.
+  [ "$(field "$y" modelsServed)" = true ] && expect=false
   [ $unknown = true ] && into=$FORK
   # The author pushes the head; each other pusher pushes once more, empty.
   # A case that changes nothing is one empty commit.

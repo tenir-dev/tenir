@@ -1,0 +1,8 @@
+# support/triage calls the model, and the charter would no longer let it.
+base: models-accepted
+modelsServed: true
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: callers", outcome: refused, why: "model growth/answers: callers.growth no longer lets support/triage call it" }

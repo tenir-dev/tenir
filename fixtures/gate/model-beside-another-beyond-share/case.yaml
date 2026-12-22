@@ -1,0 +1,8 @@
+# One H100 is inside the share alone, and not beside the two that growth's other model may hold.
+base: models-accepted
+modelsServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/notes declared", outcome: needs, from: [ops], why: "with growth's other models it may hold 3 nvidia-h100-80gb, and the charter gives growth's models 2 for all of them (allocations.growth.gpus): none is left for this one" }

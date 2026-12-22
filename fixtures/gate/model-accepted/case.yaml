@@ -1,0 +1,9 @@
+# A complete model, with a scenario that a task of its team puts to it. The task takes all of
+# growth's CPU and memory: a model counts on neither, and its two GPUs are inside growth's two.
+base: models
+modelsServed: true
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/answers declared", outcome: allowed, class: workload-new-version, why: "alice is the author" }

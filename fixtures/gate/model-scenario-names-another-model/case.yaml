@@ -1,0 +1,8 @@
+# What puts the questions is a task, and growth/answers is a model.
+base: models-accepted
+modelsServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/notes declared", outcome: refused, why: "scenario eval has growth/answers put its questions to the model, and growth/answers is a model: name a task" }

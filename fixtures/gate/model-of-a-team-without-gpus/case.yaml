@@ -1,0 +1,8 @@
+# The charter gives claims no GPU: ops are asked for its first one.
+base: models
+modelsServed: true
+author: carol
+approvals: []
+passes: false
+expect:
+  - { change: "workload claims/notes declared", outcome: needs, from: [ops], why: "it may hold 1 nvidia-l4, and the charter gives claims's models none (allocations.claims.gpus): none is left for this one" }
