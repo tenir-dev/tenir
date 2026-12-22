@@ -1863,6 +1863,10 @@ pub(crate) fn privileges(pack: &Pack, component: &Component) -> Vec<String> {
             "AX's server reads Secrets in every namespace, as upstream's manifests ask.".into(),
         ],
         "argo-cd" => vec!["Argo CD applies system/ with cluster-wide rights.".into()],
+        "kserve" => vec![
+            "KServe's controller reads every Secret on the cluster, so whoever controls it can take over the cluster. It writes only in the namespaces that hold models.".into(),
+            "Once it is installed, Argo CD applies models/ through a project of its own, only in those namespaces, and the keeper reads the kinds a model is served with and pins that application.".into(),
+        ],
         "door" => {
             let mut lines = vec![
                 "Its Envoy holds the identity that Agent Substrate's router admits, and sends a request to an actor only as the team's session driver names it.".to_owned(),
