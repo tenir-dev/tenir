@@ -137,7 +137,7 @@ enum Command {
         after_help = "Example:\n  tenir pin ax 28c414720e32 --cluster lab --until 2027-01-31"
     )]
     Pin(cmd::pin::Pin),
-    /// Read what a cluster offers and judge it against what every pack needs.
+    /// Read what a cluster offers and judge it against what the platform needs.
     #[command(
         after_help = "Example:\n  tenir preflight --context lab --registry registry.example.com/acme/agents"
     )]

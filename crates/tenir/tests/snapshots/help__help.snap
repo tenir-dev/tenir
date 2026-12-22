@@ -8,7 +8,7 @@ Usage: tenir [COMMAND]
 
 Start here:
   onboard      Take your own cluster and registry, with a signed-in gh, to a task that Tenir keeps; `discover` first, which only reads
-  preflight    Read what a cluster offers and judge it against what every pack needs
+  preflight    Read what a cluster offers and judge it against what the platform needs
   login        Sign in through the `tenir` GitHub App's device flow
   logout       Sign out: remove the sign-in this machine keeps
   whoami       Who this machine is signed in as
