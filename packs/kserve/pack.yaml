@@ -258,7 +258,7 @@ patches:
         path: /data/storageInitializer
         value: |-
           {
-              "image" : "kserve/storage-initializer:v0.21.0",
+              "image" : "{{ images.storageInitializer }}",
               "memoryRequest": "100Mi",
               "memoryLimit": "1Gi",
               "cpuRequest": "100m",
