@@ -210,9 +210,10 @@ pub fn evaluate(
 }
 
 /// The room the whole platform needs, as one requirement: the nodes must
-/// have free what every pack's pods request, each pack's `room`, and what
+/// have free what the pods of `packs` request, each pack's `room`, and what
 /// the worker pool's workers request. `pool` is the pool that the charter's
-/// allocations make room for ([`crate::sizing::charter_pool`]). Without a
+/// allocations make room for ([`crate::sizing::charter_pool`]), of no workers
+/// when no workload that it allows runs in one. Without a
 /// charter, the pool is counted at its least, one worker for AX's canary,
 /// and the reason says that the allocations add more. The packs named in
 /// `there` are on the cluster already: their pods' requests are among those
@@ -321,13 +322,16 @@ fn summed<'a>(
             memory(worker_memory)
         )
     };
-    parts.push(match pool {
-        Pool::Charter(_) => workers("the charter's allocations size it"),
-        Pool::Planned(_) => workers("the plan sizes it"),
-        Pool::Least => {
-            format!("{spent} for the worker pool at its least, one worker for AX's canary")
-        }
-    });
+    // A platform whose workloads need no pool has one of no workers.
+    if size.replicas > 0 {
+        parts.push(match pool {
+            Pool::Charter(_) => workers("the charter's allocations size it"),
+            Pool::Planned(_) => workers("the plan sizes it"),
+            Pool::Least => {
+                format!("{spent} for the worker pool at its least, one worker for AX's canary")
+            }
+        });
+    }
     for part in beside {
         cpu_millis += part.cpu_millis;
         memory_bytes += part.memory_bytes;
@@ -1171,8 +1175,7 @@ mod tests {
         assert_eq!(status, Status::Unknown);
         assert!(
             why.starts_with("a volume of 10Gi will be asked for, from premium-rwo ")
-                && why.ends_with("the platform is not built: have the quota raised"),
-            "{why}"
+                && why.ends_with("the platform is not built: have the quota raised")
         );
         // Without a volume to claim, a default StorageClass is all it takes.
         assert_eq!(
@@ -1188,10 +1191,7 @@ mod tests {
             Some(&claim("100Gi", None)),
             &observed,
         );
-        assert!(
-            smaller.starts_with("a volume of 100Gi will be asked for"),
-            "{smaller}"
-        );
+        assert!(smaller.starts_with("a volume of 100Gi will be asked for"));
     }
 
     /// A volume claimed from a class it names needs that class, and no
@@ -1214,10 +1214,9 @@ mod tests {
             )
         };
         let (status, why) = judged("budget-ssd");
-        assert_eq!(status, Status::Unknown, "{why}");
+        assert_eq!(status, Status::Unknown);
         assert!(
-            why.starts_with("a volume of 100Gi will be asked for, from the StorageClass budget-ssd (provisioner pd.csi.storage.gke.io), and Tenir cannot know"),
-            "{why}"
+            why.starts_with("a volume of 100Gi will be asked for, from the StorageClass budget-ssd (provisioner pd.csi.storage.gke.io), and Tenir cannot know")
         );
         assert_eq!(
             judged("premium-rwo"),
