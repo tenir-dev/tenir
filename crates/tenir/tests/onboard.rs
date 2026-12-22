@@ -6600,7 +6600,12 @@ impl wiremock::Respond for Stood {
                 if s.refused == Some(name.as_str()) {
                     return status(403, "Forbidden");
                 }
-                if s.missing.contains(&name.as_str()) || (at == TENIR_NAMESPACE && s.tenir.is_none()) {
+                let missing = if at == TENIR_NAMESPACE {
+                    s.tenir.is_none()
+                } else {
+                    s.missing.contains(&name.as_str())
+                };
+                if missing {
                     return status(404, "NotFound");
                 }
                 if at == TENIR_NAMESPACE {
@@ -6744,9 +6749,9 @@ impl Sample {
 }
 
 /// What `down` says once it is done, from its first line on.
-fn account(said: &str) -> &str {
+fn told(said: &str) -> &str {
     said.split_once("through the context k3s-lab.\n")
-        .map(|(_, account)| account)
+        .map(|(_, told)| told)
         .unwrap_or_else(|| panic!("nothing was removed: {said}"))
 }
 
@@ -6775,7 +6780,7 @@ async fn down_removes_only_what_tenir_installed_and_a_run_again_installs_it() {
     let said = sample.taken_down();
     assert_eq!(stood.deleted(), everything_of_tenir_s());
     assert_eq!(
-        account(&said),
+        told(&said),
         format!(
             "Tenir is off lab.\n\
              Removed: the keeper, with its namespace tenir-system and the Secrets in it; its rights on the cluster; Argo CD's applications and projects of the record.\n\
@@ -6858,7 +6863,7 @@ async fn down_before_anything_is_built_says_that_nothing_is() {
     let said = sample.taken_down();
     assert_eq!(stood.deleted(), everything_of_tenir_s());
     assert!(
-        account(&said).ends_with(
+        told(&said).ends_with(
             "Stays: Argo CD, the registry and the record. Nothing of the platform is on lab.\n\
              Next: nothing needs doing. tenir onboard puts Tenir back. It gives the command that makes the registry's Secret tenir-registry-push again.\n"
         ),
@@ -6884,7 +6889,7 @@ async fn down_takes_off_an_install_that_stopped_part_way() {
     let said = sample.taken_down();
     assert_eq!(stood.deleted().len(), 3, "{:?}", stood.deleted());
     assert!(
-        account(&said).starts_with(
+        told(&said).starts_with(
             "Tenir is off lab.\n\
              Removed: the keeper, with its namespace tenir-system and the Secrets in it; Argo CD's applications and projects of the record.\n"
         ),
@@ -6928,7 +6933,7 @@ async fn down_says_that_a_failed_build_s_undo_waits() {
     assert!(said.starts_with(first), "{said}");
     assert_eq!(stood.deleted(), everything_of_tenir_s());
     assert!(
-        account(&said).ends_with(&format!(
+        told(&said).ends_with(&format!(
             "Stays: Agent Substrate, AX and Argo CD. The registry and the record stay too. Not ready: Deployment ax-server in ax-system, 0 of 1 pods ready.\n\
              Next: run tenir onboard. It puts Tenir back, and asks you to approve #3, which undoes the failed build. It gives the command that makes the registry's Secret tenir-registry-push again. To remove what stays too: {EMPTY}\n"
         )),
@@ -6968,11 +6973,11 @@ async fn down_in_the_middle_of_a_build_says_that_it_stops() {
         ),
         "{said}"
     );
-    let account = account(&said);
+    let told = told(&said);
     assert!(
-        account.contains("Not ready: StatefulSet ax-postgres in ax-system, 0 of 1 pods ready. 1 scheduled task stays, but may fail until that is ready.\n")
-            && account.contains("Next: run tenir onboard. It puts Tenir back, which goes on with the build."),
-        "{account}"
+        told.contains("Not ready: StatefulSet ax-postgres in ax-system, 0 of 1 pods ready. 1 scheduled task stays, but may fail until that is ready.\n")
+            && told.contains("Next: run tenir onboard. It puts Tenir back, which goes on with the build."),
+        "{told}"
     );
 }
 
@@ -6999,12 +7004,12 @@ async fn down_in_the_middle_of_an_upgrade_says_that_the_tasks_stay_paused() {
         ),
         "{said}"
     );
-    let account = account(&said);
+    let told = told(&said);
     assert!(
-        account.contains(" 1 scheduled task is paused, and stays so.\n")
-            && !account.contains("as before")
-            && account.contains("Next: run tenir onboard. It puts Tenir back, which goes on with what was under way."),
-        "{account}"
+        told.contains(" 1 scheduled task is paused, and stays so.\n")
+            && !told.contains("as before")
+            && told.contains("Next: run tenir onboard. It puts Tenir back, which goes on with what was under way."),
+        "{told}"
     );
 }
 
@@ -7083,8 +7088,11 @@ async fn down_that_is_refused_part_way_says_what_went() {
         s.refused = None;
         s.missing = vec!["tenir-system", "tenir-apps"];
     });
-    let output = sample.run(&["down", "--yes"]);
-    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+    let said = sample.taken_down();
+    assert!(
+        said.contains("\nTenir is off lab.\nRemoved: the keeper, "),
+        "{said}"
+    );
 }
 
 /// Kubernetes takes its time to delete a namespace: `down` waits for it, a
