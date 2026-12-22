@@ -139,7 +139,7 @@ A check whose needs are not met is not run, and its line says what was missing.
 
 ## What the release workflow keeps
 
-A manual run of the release workflow builds everything and publishes nothing, which is also how a change to the workflow itself is tried. With `candidate` set, it builds the macOS binary too, and keeps the files the release would publish, as the artifact `candidate`, and its image, as the OCI layout `image`, for 7 days. A tagged release keeps its image as the OCI layout `image` too, for 90 days, the longest GitHub allows.
+A manual run of the release workflow builds everything and publishes nothing, which is also how a change to the workflow itself is tried. With `candidate` set, it builds the macOS binary too, and keeps the files the release would publish, as the artifact `candidate`, its image, as the OCI layout `image`, and the suite that tries them, as `suite`, for 7 days. A tagged release keeps its image as the OCI layout `image` too, for 90 days, the longest GitHub allows.
 
 ## Tenir's images as files
 

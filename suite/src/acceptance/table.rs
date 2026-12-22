@@ -336,7 +336,8 @@ fn cost(found: &Found) -> Option<String> {
     for machine in found.results.iter().filter_map(|r| r.machine.as_ref()) {
         sizes.insert(format!(
             "{} CPUs and {:.0} GiB",
-            machine.cpus, machine.memory
+            machine.cpus,
+            machine.memory.ceil()
         ));
     }
     let peak = found

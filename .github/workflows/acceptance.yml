@@ -7,7 +7,7 @@ name: acceptance
 # to read it.
 #
 # suite/acceptance/groups.yaml says what is tried and on which machine. This
-# workflow looks at each kind of machine first, builds the suite once, starts
+# workflow looks at each kind of machine first, takes one suite for all, starts
 # every group that fits side by side, and ends with one table on the run's
 # page. A group that did not start, or did not end, is in the table all the
 # same: the verdict comes from the list of all checks, whatever the groups
@@ -137,13 +137,24 @@ jobs:
             [ .[] | . as $g | select(any($m[]; .name == $g.runner and .cpus >= $g.cpus and .memoryGiB >= $g.memoryGiB)) ]' <<< "${GROUPS_JSON}")"
           [[ "${fit}" != "[]" ]] || { echo "::error title=too small::no machine is large enough for any group"; exit 1; }
           echo "groups=${fit}" | tee -a "${GITHUB_OUTPUT}"
+      # The candidate's run built it. When it left none, it is built here.
+      - id: built
+        name: The suite, from the candidate's run
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          if gh run download "${CANDIDATE}" --repo "${GITHUB_REPOSITORY}" -n suite -D suite-bin; then
+            echo "here=yes" >> "${GITHUB_OUTPUT}"
+          fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.built.outputs.here != 'yes'
         with:
           shared-key: suite
       - name: The suite, built once for every machine
+        if: steps.built.outputs.here != 'yes'
         run: |
           cargo build --locked --profile suite -p tenir-suite
-          mkdir suite-bin && cp target/suite/tenir-suite suite-bin/
+          mkdir -p suite-bin && cp target/suite/tenir-suite suite-bin/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: acceptance-suite

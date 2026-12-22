@@ -19,8 +19,8 @@ memoryGiB: 14
 
 # Each group has a machine to itself, with a fresh kind cluster of `nodes`
 # nodes, or none. Its checks run one after another. `minutes` is the time
-# the whole group has, and `longest` the time any one check has: about twice
-# what they take when they pass. Two nodes, since a node of these machines
+# the whole group has, and `longest` the time any one check has: at least
+# twice what they take when they pass. Two nodes, since a node of these machines
 # offers 4 CPUs and a platform with its workers asks for about 6.
 groups:
   - name: build
@@ -71,8 +71,8 @@ groups:
   # It makes a second cluster beside the first.
   - name: rebuild
     nodes: 2
-    minutes: 70
-    longest: 65
+    minutes: 45
+    longest: 40
     checks:
       - rebuild-from-record
 
