@@ -1428,9 +1428,9 @@ case_agentnoworker() {
 
 # A pull request in the person's name, made against a stand-in of GitHub that
 # answers its creation as GitHub does, in one line whose body names an image
-# by its digest, then a note and a card of the same shape: no line of the
-# step's logs is read by the secret filter's rule for a password in a URL,
-# taken from the filter's own rules.
+# by its digest, then a note and a card of the same shape: the step's logs
+# keep them as they are, and the secret filter's rule for a password in a
+# URL, taken from the filter's own rules, reads no line of them.
 case_agentlogs() {
   c=${work}/agentlogs
   mkdir -p "${c}/bin" "${c}/logs"
@@ -1490,21 +1490,25 @@ print(v)" "$1" "$2" 2>/dev/null; }
   python3 -I - "${root}/crates/tenir-secrets/src/additional_rules.toml" "${c}/logs" >"${c}/found" <<'EOF'
 import os, re, sys
 rules = open(sys.argv[1]).read()
-block = rules[rules.index('id = "url-embedded-passwords"'):]
+block = rules[rules.index('id = "url-embedded-passwords"'):].split("\n[[rules]]")[0]
 quote = "'" * 3
-start = block.index("regex = " + quote) + len("regex = " + quote)
-rule = re.compile(block[start:block.index(quote, start)])
+# The rule's pattern, then what its allowlist lets through.
+pattern, allowed = [re.compile(p) for p in re.findall(r"^regex(?:es)? = \[?" + quote + "(.*?)" + quote, block, re.S | re.M)]
+def found(line):
+    return any(not allowed.search(m.group(0)) for m in pattern.finditer(line))
+if not found("https://alice:hunter2@registry.test/notes@sha256:" + "2" * 64):
+    print("a password in a URL is not found")
 for name in sorted(os.listdir(sys.argv[2])):
     for n, line in enumerate(open(os.path.join(sys.argv[2], name)), 1):
-        if rule.search(line):
+        if found(line):
             print("%s:%d" % (name, n))
 EOF
   name=agentlogs
   check "the pull request is made and merged against the stand-in" says_line "${c}/out" "person_change ended with 0 as #7"
   check "the step's log keeps what the test reads of GitHub's answer" says "${c}/logs/10-version.log" "  | 7 3333333333333333333333333333333333333333"
   check "and not GitHub's whole answer" silent "${c}/logs/10-version.log" '"html_url"'
-  check "a note naming an image by its digest after a URL is kept" says "${c}/logs/10-version.log" "pushed to https://registry.test/v2/agents/notes:stage-2222 @sha256:2222"
-  check "and the card" says "${c}/logs/card-notes.md" "Serves: https://registry.test/agents/tenir/notes:stage-2222 @sha256:2222"
+  check "a note naming an image by its digest after a URL is kept" says "${c}/logs/10-version.log" "pushed to https://registry.test/v2/agents/notes:stage-2222@sha256:2222"
+  check "and the card" says "${c}/logs/card-notes.md" "Serves: https://registry.test/agents/tenir/notes:stage-2222@sha256:2222"
   check "the filter's rule for a password in a URL reads no line of the logs" [ ! -s "${c}/found" ]
 }
 
@@ -1687,7 +1691,7 @@ write("whoami.json", json.dumps({"hostname": "notes--cd34", "id": "5f0e", "start
 # tenir runs --json prints them.
 json.dump({"workload": "growth/caller", "runs": [
     {"job": "caller-manual-x7k2p", "started": "2026-12-18T10:00:00Z", "state": "succeeded",
-     "result": {"workload": "growth/caller", "run": "x", "outcome": "exited", "exitCode": 0, "logTail": "status 200\nbody: {\"id\":\"5f0e\"}"}},
+     "result": {"workload": "growth/caller", "run": "x", "outcome": "exited", "exitCode": 0, "logTail": "status 200\n{\"id\":\"5f0e\"}"}},
     {"job": "caller-manual-old", "state": "running", "result": None}], "proof": None},
     open(os.path.join(out, "runs.json"), "w"), indent=2)
 # The keeper's titles that wait for ops, made from their sources.
@@ -1830,6 +1834,7 @@ allocation:"
   check "/whoami's starts and host name are read" says_line "${c}/out" "whoami 3 notes--cd34"
   check "a run's state, exit code and lines are read" says_line "${c}/run-of.txt" "succeeded	0"
   check "with the lines it printed" says_line "${c}/run-of.txt" "status 200"
+  check "a line of JSON among them" says_line "${c}/run-of.txt" '{"id":"5f0e"}'
   check "a run with no result has no exit code" says_line "${c}/run-old.txt" "running	"
   check "a run not listed is not found" says_line "${c}/out" "run-none"
   while IFS= read -r t; do

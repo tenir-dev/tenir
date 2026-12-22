@@ -413,14 +413,13 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // 5. A run on demand calls notes.
     let before = notes_sessions(cluster, trace, "before the run").await?;
     let first = run_once(cluster, trace, "caller-calls-1").await?;
-    // The task prints the status on a line of its own, then notes' answer
-    // after "body: ": /whoami's `id` and `starts`. A line that is JSON alone
-    // would read as a record of the worker's, not as the task's output.
+    // The task prints the status on a line of its own, then notes' answer, a
+    // line of JSON: /whoami's `id` and `starts`.
     ensure!(
         first.outcome == Some(tenir_keeper::run::Outcome::Exited)
             && first.exit_code == Some(0)
             && first.lines.lines().any(|l| l == "status 200")
-            && first.lines.lines().any(|l| l.starts_with("body: {")
+            && first.lines.lines().any(|l| l.starts_with('{')
                 && l.contains("\"id\":\"")
                 && l.contains("\"starts\":")),
         "the task's run {}: {:?} with exit code {:?}, its lines: {}",
