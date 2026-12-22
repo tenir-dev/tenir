@@ -13,7 +13,7 @@ use std::process::ExitCode;
 use anyhow::{Context, anyhow};
 use serde_json::Value;
 use tenir_keeper::runs::RunSummary;
-use tenir_keeper::state::{ComponentView, WorkloadView};
+use tenir_keeper::state::{BuildWaits, ComponentView, WorkloadView};
 use tenir_record::values::WorkloadRef;
 
 #[derive(Debug, clap::Args)]
@@ -199,6 +199,8 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
         serde_json::from_value(report["workloads"].clone()).unwrap_or_default();
     let closed: Vec<tenir_keeper::branch::ClosedLine> =
         serde_json::from_value(report["closed"].clone()).unwrap_or_default();
+    let waits: Option<BuildWaits> =
+        serde_json::from_value(report["buildWaits"].clone()).unwrap_or_default();
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -207,10 +209,18 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
             .as_str()
             .context("the keeper's report has no cluster")?,
         report["version"].as_str().unwrap_or("?"),
-        waiting_on_a_person(&report["last"], &closed).unwrap_or_else(|| last(&report["last"])),
+        match &waits {
+            // What it waits for has a line of its own.
+            Some(waits) => format!("building the platform, at its step {}", waits.step),
+            None => waiting_on_a_person(&report["last"], &closed)
+                .unwrap_or_else(|| last(&report["last"])),
+        },
         report["ticks"].as_u64().unwrap_or_default(),
         report["at"].as_str().unwrap_or("-"),
     );
+    if let Some(waits) = &waits {
+        let _ = writeln!(out, "The build waits: {}.", waits.text());
+    }
     if let Some(missing) = report["registryUnread"].as_str() {
         let _ = writeln!(
             out,
@@ -442,6 +452,37 @@ mod tests {
             "{out}"
         );
         assert!(!platform(&report(None)).unwrap().contains("rate limit"));
+    }
+
+    /// What a build waits for has a line of its own, under the first, which
+    /// says no more than the step; a build that waits for nothing reads as
+    /// before.
+    #[test]
+    fn what_the_build_waits_for_is_named() {
+        let mut report = report(None);
+        report["last"] = json!({ "status": "applying", "revision": "aba5d6d", "why": "ax-server: the same words" });
+        report["buildWaits"] = json!({
+            "step": "ax-server",
+            "about": "container server of pod ax-system/ax-server-0 keeps crashing",
+            "why": "container server of pod ax-system/ax-server-0 keeps crashing: it was started again 4 times",
+            "toDo": "Its log says why: `kubectl -n ax-system logs ax-server-0 -c server --previous`",
+            "cure": "mayPass",
+        });
+        let out = platform(&report).unwrap();
+        assert_eq!(
+            out.lines().take(2).collect::<Vec<_>>(),
+            [
+                "lab: Tenir 0.6.2, building the platform, at its step ax-server; 3 ticks, the last at 2026-11-30T10:30:00Z",
+                "The build waits: container server of pod ax-system/ax-server-0 keeps crashing: it was started again 4 times. Its log says why: `kubectl -n ax-system logs ax-server-0 -c server --previous`. It may still pass by itself.",
+            ],
+            "{out}"
+        );
+        report.as_object_mut().unwrap().remove("buildWaits");
+        assert!(
+            platform(&report).unwrap().starts_with(
+                "lab: Tenir 0.6.2, applying aba5d6d: ax-server: the same words; 3 ticks"
+            )
+        );
     }
 
     /// A workload kept with no run of its own names its proof among its

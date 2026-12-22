@@ -74,6 +74,9 @@ pub async fn probe(inputs: &Inputs<'_>) -> (Vec<Finding>, Observed) {
         findings.push(preflight_finding(&context, inputs.kubeconfig, &judged));
         observed.preflight = judged.ok();
     }
+    if !observed.preflight.as_ref().is_some_and(|j| j.database_runs) {
+        findings.extend(volume_finding(inputs.database_volume));
+    }
     (findings, observed)
 }
 
@@ -266,6 +269,30 @@ pub async fn read_preflight(
     }
 }
 
+/// The choice of the volume of Agent Substrate's database: its size, which
+/// no cluster says whether it allows, and the flag that asks for less.
+fn volume_finding(volume: Option<&DatabaseVolume>) -> Option<Finding> {
+    let id = "cluster.database-volume";
+    let size = preflight::database_volume_size(volume).ok()?;
+    let what = format!(
+        "Agent Substrate's database will ask for a volume of {size}. Tenir cannot know whether the quota on the cluster's disks allows it."
+    );
+    Some(if volume.is_some_and(|v| v.size.is_some()) {
+        Finding::found(id, Probe::Cluster, format!("{what} You chose this size."))
+    } else {
+        Finding::choose(
+            id,
+            Probe::Cluster,
+            what,
+            Choice {
+                flag: "--database-volume-size",
+                default: size,
+                options: Vec::new(),
+            },
+        )
+    })
+}
+
 /// The finding on what preflight judged. When it is not met for Secrets
 /// found missing, its fix is the commands that make them, then how to learn
 /// what else is not met, if anything is.
@@ -281,13 +308,23 @@ pub fn preflight_finding(
             Probe::Cluster,
             format!("tenir preflight could not read {context}: {why}."),
         ),
+        // What preflight could not check is no pass.
+        Ok(j) if j.not_met == 0 && !j.not_checked.is_empty() => Finding::unknown(
+            id,
+            Probe::Cluster,
+            format!("tenir preflight on {context}: {}.", j.line()),
+        )
+        .with_fix(format!(
+            "{} says how to check each; onboarding goes on without it",
+            preflight_command(
+                context,
+                kubeconfig.map(|path| path.display().to_string()).as_deref()
+            )
+        )),
         Ok(j) if j.not_met == 0 => Finding::found(
             id,
             Probe::Cluster,
-            format!(
-                "tenir preflight on {context}: {} met, 0 not met, {} unknown.",
-                j.met, j.unknown
-            ),
+            format!("tenir preflight on {context}: {}.", j.line()),
         ),
         Ok(j) => Finding::missing(
             id,
@@ -302,6 +339,17 @@ pub fn preflight_finding(
             preflight_fix(context, kubeconfig, j),
         ),
     }
+}
+
+/// `tenir preflight` on the same cluster, as the person runs it.
+fn preflight_command(context: &str, kubeconfig: Option<&str>) -> String {
+    let kubeconfig = kubeconfig
+        .map(|path| format!(" --kubeconfig {}", shell_word(path)))
+        .unwrap_or_default();
+    format!(
+        "tenir preflight{kubeconfig} --context {}",
+        shell_word(context)
+    )
 }
 
 /// What to do when preflight finds a requirement not met: make the Secrets
@@ -332,11 +380,7 @@ fn preflight_fix(context: &str, kubeconfig: Option<&Path>, judged: &Judged) -> S
         ));
     }
     if judged.not_met > missing.not_met {
-        let mut preflight = String::from("tenir preflight");
-        if let Some(kubeconfig) = &kubeconfig {
-            preflight.push_str(&format!(" --kubeconfig {}", shell_word(kubeconfig)));
-        }
-        preflight.push_str(&format!(" --context {}", shell_word(context)));
+        let preflight = preflight_command(context, kubeconfig.as_deref());
         fix.push(if fix.is_empty() {
             format!("{preflight} says what each needs")
         } else {
@@ -412,6 +456,7 @@ mod tests {
             met: 9,
             not_met: 1,
             unknown: 2,
+            not_checked: vec!["a/b".into(), "c/d".into()],
             not_met_reasons: vec!["kernel: 6.6.12 is below 6.7".into()],
             ..Judged::default()
         });
@@ -438,6 +483,8 @@ mod tests {
             not_met_reasons: vec![
                 "ax/registry: the Secrets acme-registry-push, acme-registry-read are not in tenir-system".into(),
             ],
+            not_checked: Vec::new(),
+            database_runs: false,
             missing_secrets: preflight::MissingSecrets {
                 registry: vec!["acme-registry-push".into(), "acme-registry-read".into()],
                 snapshot: (by_secrets == 2).then(|| "acme-snapshot-keys".into()),

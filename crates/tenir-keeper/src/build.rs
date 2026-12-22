@@ -29,8 +29,10 @@ use tenir_record::values::Timestamp;
 use tenir_record::{ChangeClass, Decision, Id, Name, Snapshot, UndoKind, Version};
 
 use crate::branch::{self, Branch};
+use crate::checks::waits::{Cure, StepWait};
 use crate::execute::{self, Checker, Transition};
 use crate::plan::{self, Planned};
+use crate::state::BuildWaits;
 use crate::{Error, Keeper, RecordSource, Status, changelog, now, past, self_update};
 
 /// The packs that `tenir install` applies before the record holds anything:
@@ -874,76 +876,76 @@ where
                     evidence,
                 }];
                 checks.extend(self.tries(&steps[failing]).await);
+                // The step whose object the cluster gives a reason for, when
+                // Argo CD names another of the same waves, or names one that
+                // only waited for it.
+                let held = self
+                    .held(&steps, index, steps[failing].wave)
+                    .await
+                    .filter(|(_, h)| h.waiting.cure != Cure::Unsaid);
+                let (failing, held) = match held {
+                    Some((k, held)) => (k, Some(held)),
+                    None => (failing, None),
+                };
                 return self
                     .undo_build(
-                        record, platform, build, entry, &steps, failing, checks, head,
+                        record, platform, build, entry, &steps, failing, checks, held, head,
                     )
                     .await;
             }
-            if let Some((object, why)) = unsynced.first() {
+            if !unsynced.is_empty() || !past_wave(step.wave) {
                 let checked = now();
+                let held = self.held(&steps, index, step.wave).await;
                 if !past(since, self.apply_within, checked) {
+                    let until = since
+                        .as_jiff()
+                        .checked_add(self.apply_within)
+                        .map_or_else(|_| since.to_string(), |t| t.to_string());
+                    if let Some((k, held)) = held {
+                        let why = self.waits(&steps[k], &held, Some(&until));
+                        return Ok(Status::Applying {
+                            revision: head.0.clone(),
+                            why,
+                        });
+                    }
+                    let why = match unsynced.first() {
+                        Some((object, why)) => format!("{}: {object}: {why}", step.id),
+                        None => format!("{}: Argo CD applied it, and it is not ready yet", step.id),
+                    };
                     return Ok(Status::Applying {
                         revision: head.0.clone(),
-                        why: format!("{}: {object}: {why}", step.id),
+                        why,
                     });
                 }
-                let checks = vec![CheckRecord {
-                    name: "applied".into(),
-                    result: CheckResult::Failed,
-                    at: checked,
-                    evidence: format!(
-                        "Argo CD did not apply the step's {} objects at {} within {}m of {since}: {object}: {why}",
+                let minutes = self.apply_within.as_secs() / 60;
+                let evidence = match unsynced.first() {
+                    Some((object, why)) => format!(
+                        "Argo CD did not apply the step's {} objects at {} within {minutes}m of {since}: {object}: {why}",
                         step.objects.len(),
-                        head.0,
-                        self.apply_within.as_secs() / 60
+                        head.0
                     ),
-                }];
-                return self
-                    .undo_build(record, platform, build, entry, &steps, index, checks, head)
-                    .await;
-            }
-            if !past_wave(step.wave) {
-                let checked = now();
-                // In a build that serves agents, a pod of the step that waits
-                // for a node says so, with the scheduler's words and the nodes'
-                // room: room is said, and is no gate. A build of a platform of
-                // tasks alone reads nothing more.
-                let unscheduled = if steps.iter().any(|s| s.component.pack.as_str() == "door") {
-                    self.checker
-                        .unschedulable(&self.cluster, &step.component, step.pack, step.step)
-                        .await
-                } else {
-                    None
+                    None => format!(
+                        "Argo CD applied the step at {}, and what it applied was not ready within {minutes}m of {since} (sync wave {})",
+                        head.0, step.wave
+                    ),
                 };
-                if !past(since, self.apply_within, checked) {
-                    let waits = format!(
-                        "{}: Argo CD has not finished the step's wave {} yet",
-                        step.id, step.wave
-                    );
-                    return Ok(Status::Applying {
-                        revision: head.0.clone(),
-                        why: match &unscheduled {
-                            Some(found) => format!("{waits}: {}", found.evidence),
-                            None => waits,
-                        },
-                    });
-                }
+                let (failing, held) = match held {
+                    Some((k, held)) => (k, Some(held)),
+                    None => (index, None),
+                };
                 let mut checks = vec![CheckRecord {
                     name: "applied".into(),
                     result: CheckResult::Failed,
                     at: checked,
-                    evidence: format!(
-                        "Argo CD did not finish the step's wave {} at {} within {}m of {since}",
-                        step.wave,
-                        head.0,
-                        self.apply_within.as_secs() / 60
-                    ),
+                    evidence,
                 }];
-                checks.extend(unscheduled);
-                checks.extend(self.tries(step).await);
+                if unsynced.is_empty() {
+                    checks.extend(self.tries(&steps[failing]).await);
+                }
                 return self
-                    .undo_build(record, platform, build, entry, &steps, index, checks, head)
+                    .undo_build(
+                        record, platform, build, entry, &steps, failing, checks, held, head,
+                    )
                     .await;
             }
             let mut checks = vec![CheckRecord {
@@ -962,25 +964,29 @@ where
                     .check(&self.cluster, &step.component, step.pack, step.step)
                     .await,
             );
-            if checks.iter().any(|c| c.result == CheckResult::Failed) {
-                // As above: a pod of the step that waits for a node, in a
-                // build that serves agents.
-                if steps.iter().any(|s| s.component.pack.as_str() == "door") {
-                    checks.extend(
-                        self.checker
-                            .unschedulable(&self.cluster, &step.component, step.pack, step.step)
-                            .await,
-                    );
+            let failed = checks.iter().any(|c| c.result == CheckResult::Failed);
+            let unknown = checks.iter().find(|c| c.result != CheckResult::Passed);
+            if let Some(unknown) = unknown {
+                let held = self
+                    .checker
+                    .held(&self.cluster, &step.component, step.pack, step.step)
+                    .await
+                    .filter(|h| h.waiting.cure != Cure::Unsaid);
+                if failed {
+                    return self
+                        .undo_build(
+                            record, platform, build, entry, &steps, index, checks, held, head,
+                        )
+                        .await;
                 }
-                return self
-                    .undo_build(record, platform, build, entry, &steps, index, checks, head)
-                    .await;
-            }
-            if let Some(unknown) = checks.iter().find(|c| c.result != CheckResult::Passed) {
+                let why = format!("{}: {}", unknown.name, unknown.evidence);
                 return Ok(Status::Checking {
                     component: step.component.name.to_string(),
                     step: step.step.id.to_string(),
-                    why: format!("{}: {}", unknown.name, unknown.evidence),
+                    why: match held {
+                        Some(held) => format!("{why}; {}", self.waits(step, &held, None)),
+                        None => why,
+                    },
                 });
             }
             let at = now();
@@ -997,6 +1003,51 @@ where
             since = since.max(at);
         }
         self.end_build(record, platform, build, entry).await
+    }
+
+    /// What holds the steps from `index` on, up to those of `wave`, which
+    /// Argo CD applies together: of what each waits for, the one that says
+    /// most, with its step.
+    async fn held(
+        &self,
+        steps: &[BuildStep<'_>],
+        index: usize,
+        wave: u32,
+    ) -> Option<(usize, StepWait)> {
+        let mut best: Option<(usize, StepWait)> = None;
+        for (k, step) in steps.iter().enumerate().skip(index) {
+            if step.wave > wave {
+                continue;
+            }
+            if let Some(found) = self
+                .checker
+                .held(&self.cluster, &step.component, step.pack, step.step)
+                .await
+                && best.as_ref().is_none_or(|(_, b)| found.before(b))
+            {
+                best = Some((k, found));
+            }
+        }
+        best
+    }
+
+    /// Says what the build waits for: in words for the status, and in parts
+    /// for the keeper's report, which `tenir status` and `tenir onboard`
+    /// read.
+    fn waits(&self, step: &BuildStep<'_>, held: &StepWait, until: Option<&str>) -> String {
+        let waits = BuildWaits {
+            step: step.id.clone(),
+            about: held.waiting.short.clone(),
+            why: held.waiting.words(),
+            to_do: held.now.clone(),
+            cure: held.waiting.cure,
+            until: until.map(str::to_owned),
+        };
+        let words = format!("{}: {}", waits.step, waits.text());
+        if let Ok(mut said) = self.build_waits.lock() {
+            *said = Some(waits);
+        }
+        words
     }
 
     /// How many tries the step's failed Jobs had.
@@ -1110,11 +1161,20 @@ where
         mut entry: ChangelogEntry,
         steps: &[BuildStep<'_>],
         failing: usize,
-        checks: Vec<CheckRecord>,
+        mut checks: Vec<CheckRecord>,
+        held: Option<StepWait>,
         head: &Revision,
     ) -> Result<Status, Error> {
         let id = &build.entry;
         let at = now();
+        if let Some(held) = &held {
+            checks.push(CheckRecord {
+                name: "waits-for".into(),
+                result: CheckResult::Failed,
+                at,
+                evidence: held.waiting.words(),
+            });
+        }
         let (before, _) = self.source.record(&Revision(build.from.clone())).await?;
         let had: BTreeSet<Name> = before
             .platforms
@@ -1131,18 +1191,32 @@ where
         let mut next = platform.clone();
         next.components.retain(|c| kept(c));
         next.build = None;
-        let held = self
+        let passed_before = self
             .build_checks
             .lock()
             .map(|held| held.clone())
             .unwrap_or_default();
         let failed = &steps[failing];
-        let evidence: Vec<String> = checks
+        let not_passed: Vec<String> = checks
             .iter()
             .filter(|c| c.result != CheckResult::Passed)
             .map(|c| format!("{}: {}", c.name, c.evidence))
             .collect();
-        let evidence = evidence.join("; ");
+        let step_of = format!(
+            "The {} step of {} {}",
+            failed.step.id, failed.component.name, failed.component.version
+        );
+        // The cluster's own reason alone, when it gives one: what Argo CD and
+        // the checks said of the same failure comes after it, in the pull
+        // request and in the entry.
+        let (failed_how, why, to_do) = match &held {
+            Some(held) => (
+                "could not finish",
+                held.waiting.words(),
+                held.then.as_deref(),
+            ),
+            None => ("failed its checks", not_passed.join("; "), None),
+        };
         let mut failed_checks = Some(checks);
         for step in &mut entry.steps {
             if step.id.as_str() == failed.id {
@@ -1150,7 +1224,7 @@ where
                 step.result = Some(StepResult::Failed);
                 step.checks.extend(failed_checks.take().unwrap_or_default());
                 step.revision = Some(head.0.clone());
-            } else if let Some(passed) = held.get(&(id.clone(), step.id.to_string())) {
+            } else if let Some(passed) = passed_before.get(&(id.clone(), step.id.to_string())) {
                 step.finished_at = Some(passed.at);
                 step.result = Some(StepResult::Passed);
                 step.checks.extend(passed.checks.iter().cloned());
@@ -1161,24 +1235,35 @@ where
             }
         }
         changelog::close(&mut entry, Outcome::Undone);
-        let decision = failed_build_decision(
+        let mut decision = failed_build_decision(
             &self.cluster,
             &failed.component,
             failed.step.id.as_str(),
-            &evidence,
+            &not_passed.join("; "),
             at,
+        );
+        decision.question = format!(
+            "{step_of} {failed_how} in the platform's first build, which is undone whole: {why}{}",
+            to_do.map(|t| format!(". {t}.")).unwrap_or_default()
         );
         let decision_id = Id::new(format!("{id}-{}-check", failed.id))
             .map_err(|e| Error::Change(e.to_string()))?;
-        let title = format!(
-            "{}: the {} step failed its checks",
-            entry.summary, failed.id
-        );
-        let body = format!(
-            "The {} step of {} {} failed its checks: {evidence}\n\nThis pull request undoes the build whole: {} {} out of the platform, and Argo CD prunes their objects, the latest waves first. Argo CD and Tenir stay as `tenir install` applied them. What Agent Substrate's installer made itself, such as its namespace, stays until the next try, whose install converges over it.\n\nThe decision asks ops whether to try again, which opens the build again once this has merged, or to leave {} out of the next build.",
-            failed.step.id,
-            failed.component.name,
-            failed.component.version,
+        let title = match &held {
+            Some(held) => format!(
+                "{}: {}, so the {} step failed its checks",
+                entry.summary, held.waiting.short, failed.id
+            ),
+            None => format!(
+                "{}: the {} step failed its checks",
+                entry.summary, failed.id
+            ),
+        };
+        let mut body = format!("{step_of} {failed_how}: {why}.\n\n");
+        if let Some(to_do) = to_do {
+            body.push_str(&format!("## What to do\n\n{to_do}.\n\n## The undo\n\n"));
+        }
+        body.push_str(&format!(
+            "This pull request undoes the build whole: {} {} out of the platform, and Argo CD, which keeps the cluster as the record says, deletes their objects, the last steps' first. Argo CD and Tenir stay as `tenir install` applied them. What Agent Substrate's installer made itself, such as its namespace and its database, stays, and the next build goes on with it.\n\nThe decision asks ops whether to try again, which opens the build again once this has merged, or to leave {} out of the next build.",
             and_list(&removed),
             if removed.len() == 1 { "comes" } else { "come" },
             if BOOTSTRAP.contains(&failed.component.pack.as_str()) {
@@ -1186,7 +1271,14 @@ where
             } else {
                 format!("{} and what needs it", failed.component.name)
             }
-        );
+        ));
+        // Its own reason comes last in the checks, and is said above.
+        if held.is_some() && not_passed.len() > 1 {
+            body.push_str("\n\n## What the checks said\n");
+            for line in &not_passed[..not_passed.len() - 1] {
+                body.push_str(&format!("\n- {line}"));
+            }
+        }
         self.open(
             record,
             Transition {
@@ -1215,10 +1307,6 @@ fn failed_build_decision(
 ) -> Decision {
     let mut decision =
         execute::failed_decision(cluster, component, Phase::Install, step, &[], evidence, at);
-    decision.question = format!(
-        "The {step} step of {} {} failed its checks in the platform's first build, which is undone whole: {evidence}",
-        component.name, component.version
-    );
     if let Some(retry) = decision
         .options
         .iter_mut()

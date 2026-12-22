@@ -957,9 +957,23 @@ impl Release<'_> {
                 chosen.kubeconfig.as_deref(),
             )));
         }
+        // Before anything is made, and while the flag still chooses it: the
+        // record's charter keeps the size from the next step on.
+        if !judged.database_runs && !state.is_done(StepId::Record) {
+            let volume = chosen.database_volume.as_ref();
+            let size = crate::cmd::preflight::database_volume_size(volume)?;
+            (self.env.tell)(&format!(
+                "Agent Substrate's database will ask for a volume of {size}, and Tenir cannot know whether the quota on the cluster's disks allows it.{}",
+                if volume.is_some_and(|v| v.size.is_some()) {
+                    ""
+                } else {
+                    " To ask for less, stop here and run tenir onboard again with --database-volume-size."
+                }
+            ));
+        }
         Ok(Outcome::Done(Some(format!(
-            "tenir preflight on {context}: {} met, 0 not met, {} unknown",
-            judged.met, judged.unknown
+            "tenir preflight on {context}: {}",
+            judged.line()
         ))))
     }
 

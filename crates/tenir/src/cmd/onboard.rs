@@ -987,12 +987,16 @@ fn text(report: &Report<'_>) -> String {
                     .map(String::as_str)
                     .filter(|o| *o != choice.default)
                     .collect();
+                // A size has no list of others.
+                let or = if others.is_empty() {
+                    String::new()
+                } else {
+                    format!("; or {}", others.join(", "))
+                };
                 let _ = writeln!(
                     out,
-                    "{indent}{}: {} by default; or {}",
-                    choice.flag,
-                    choice.default,
-                    others.join(", ")
+                    "{indent}{}: {} by default{or}",
+                    choice.flag, choice.default
                 );
             }
         }

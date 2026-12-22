@@ -274,14 +274,14 @@ tofu apply -var project=<project> -var region=<region> -var zone=<zone>
 
 ### A database disk the quota allows
 
-Agent Substrate's database claims a 500 GiB volume from the cluster's default StorageClass, and AX's claims 10 GiB. If the region's disk quota does not allow 500 GiB of that kind of disk, the volume is never made and the install fails. On GKE, the default class, `standard-rwo`, makes SSD disks.
+Agent Substrate's database claims a 500 GiB volume from the cluster's default StorageClass, and AX's claims 10 GiB. If the region's disk quota does not allow 500 GiB of that kind of disk, the volume is refused and the platform is not built. Tenir cannot read the quota, so check it before you onboard. On GKE, the default class, `standard-rwo`, makes SSD disks.
 
 You can choose the database's volume when you onboard, with two flags of `tenir onboard`, `tenir init` and `tenir preflight`:
 
 - `--database-volume-size 100Gi` claims a smaller volume. Upstream chose 500 GiB for headroom: a full write-ahead log stops the database. On Persistent Disk, a smaller disk is also slower.
 - `--database-storage-class <class>` makes it from another StorageClass, such as one of `pd-standard` disks. `pd-standard` disks are slower and are not counted against the SSD quota.
 
-The charter keeps them in `databaseVolume: { size, storageClass }`. Agent Substrate's installer makes the volume once, on the platform's first build, so choose before then: an installed platform keeps its volume as it was made. `tenir preflight` judges the size you give, and checks that the cluster has the class you name.
+The charter keeps them in `databaseVolume: { size, storageClass }`. Agent Substrate's installer makes the volume once, on the platform's first build, so choose before then: an installed platform keeps its volume as it was made. `tenir preflight` says the size you give, and checks that the cluster has the class you name.
 
 The onboarding test of 0.8.2 used these flags. Its region's SSD quota was 250 GB, which two nodes' 100 GB disks nearly filled, so it made a StorageClass of `pd-standard` disks and named it with `--database-storage-class`: the database's volume was made from it, at 500Gi, and AX's from the default class. The upgrade's test ran before these flags. Its region's SSD quota was 250 GB too, so it made a StorageClass of `pd-standard` disks the default for the whole cluster, and took the default mark off GKE's own `standard-rwo`. This still works, and it changes the disks of AX's database too. To use SSD disks of 500 GiB instead, ask Google for a higher quota.
 
@@ -303,16 +303,16 @@ YAML
 kubectl annotate --overwrite storageclass standard-rwo storageclass.kubernetes.io/is-default-class=false
 ```
 
-Run these with `kubectl`, once you have the kubeconfig of step 3 (`export KUBECONFIG=$PWD/kubeconfig`). `tenir preflight` then names the class, the size and the quota:
+Run these with `kubectl`, once you have the kubeconfig of step 3 (`export KUBECONFIG=$PWD/kubeconfig`). `tenir preflight` then names the class and the size:
 
 ```text
-met      agent-substrate/default-storage-class: tenir-default is the default StorageClass. A volume of 500Gi will be claimed from tenir-default (provisioner pd.csi.storage.gke.io): on a cloud, its disk quota must allow 500Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume with --database-volume-size, claim it from a StorageClass of a cheaper kind with --database-storage-class, make a StorageClass of a cheaper kind the default, or ask for a higher quota.
+unknown  agent-substrate/default-storage-class: a volume of 500Gi will be asked for, from tenir-default (provisioner pd.csi.storage.gke.io), the default StorageClass, and Tenir cannot know whether the quota on the cluster's disks allows it. If it does not, the volume is refused and the platform is not built: ask for less with --database-volume-size, for a cheaper kind with --database-storage-class, or have the quota raised.
 ```
 
 With `--database-volume-size 100Gi --database-storage-class standard-rwo` instead, it says:
 
 ```text
-met      agent-substrate/default-storage-class: A volume of 100Gi will be claimed from standard-rwo (provisioner pd.csi.storage.gke.io): on a cloud, its disk quota must allow 100Gi, or the volume is never made and the install fails. If it does not, claim a smaller volume with --database-volume-size, name a StorageClass of a cheaper kind with --database-storage-class, or ask for a higher quota.
+unknown  agent-substrate/default-storage-class: a volume of 100Gi will be asked for, from the StorageClass standard-rwo (provisioner pd.csi.storage.gke.io), and Tenir cannot know whether the quota on the cluster's disks allows it. If it does not, the volume is refused and the platform is not built: ask for less with --database-volume-size, for a cheaper kind with --database-storage-class, or have the quota raised.
 ```
 
 ## 2. Choose a bucket for snapshots
@@ -496,7 +496,7 @@ Right after the step `kept`, `tenir status` still said `unmet  its scenarios hav
 
 ### What preflight said
 
-`tenir preflight` reported `10 met, 0 not met, 2 unknown` on both tested clusters. The two it cannot know from the Kubernetes API are the feature gate `ClusterTrustBundleProjection` and the kernel's memory pressure counters (PSI). The runs passed with both unknown; on the two nodes, a pod on each found `/proc/pressure/memory`. There, the room was met:
+`tenir preflight` reported `10 met, 0 not met, 2 unknown` on both tested clusters. The two it cannot know from the Kubernetes API are the feature gate `ClusterTrustBundleProjection` and the kernel's memory pressure counters (PSI). The runs passed with both unknown; on the two nodes, a pod on each found `/proc/pressure/memory`. Releases after 0.9.0 also report the two databases' volumes as unknown, since the API does not show the disk quota. The room was met:
 
 ```text
 met      platform/room: 6607m CPU and 24.9 GiB are free, the platform needs 3200m CPU and 3.2 GiB: 2310m CPU and 1.8 GiB for agent-substrate, 200m CPU and 384 MiB for ax, 190m CPU and 576 MiB for tenir, and 500m CPU and 512 MiB for the worker pool at its least, ...
@@ -528,7 +528,7 @@ What it showed:
 What the cluster needs, as found:
 
 - **The snapshot store.** Cloud Storage's S3 interface still refuses Agent Substrate's uploads ([#184](https://github.com/tenir-dev/tenir/issues/184)), so the store was RustFS 1.0.7, run inside the cluster over plain HTTP, named through the charter's `snapshotStorage` settings.
-- **The database volume.** Agent Substrate's database volume asks for 500Gi unless the charter names a size, and a cloud account's disk quota may refuse that: the build then waits 30 minutes and is undone ([#361](https://github.com/tenir-dev/tenir/issues/361)). The charter of this run named `databaseVolume: { size: "50Gi" }`.
+- **The database volume.** Agent Substrate's database volume asks for 500Gi unless the charter names a size, and a cloud account's disk quota may refuse that. In 0.9.0 the build then waits 30 minutes and is undone without saying why ([#361](https://github.com/tenir-dev/tenir/issues/361)); releases after it say why, while the build waits and in the undo. The charter of this run named `databaseVolume: { size: "50Gi" }`.
 - **Room.** With the sample task, the agent, the task that calls it and the draft's room, the worker pool grew to five workers, and the whole platform asked for about 7 CPUs.
 - **Workflow minutes.** A private record on GitHub's runners spends the account's workflow minutes for every change the gate judges. When the minutes run out, the gate's run does not start, and the status still says that the pull request waits for the gate ([#367](https://github.com/tenir-dev/tenir/issues/367)).
 

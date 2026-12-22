@@ -24,6 +24,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use tenir_keeper::checks::waits::Cure;
+use tenir_keeper::state::BuildWaits;
 use tenir_record::Snapshot;
 use tenir_record::changelog::{ChangelogEntry, Outcome as Ended};
 use tenir_record::values::WorkloadRef;
@@ -31,6 +33,7 @@ use tenir_record::values::WorkloadRef;
 use super::pulls::{Pull, Record, Verdict};
 use super::run::{Approval, Env, Outcome};
 use super::sample::NAME;
+use crate::cmd::login;
 
 /// How long the build may take, from the step's start to the build's end:
 /// the keeper opens it on its next tick, Argo CD applies five components,
@@ -42,6 +45,14 @@ pub const PLACEMENT_LIMIT: Duration = Duration::from_secs(60 * 60);
 
 /// How often GitHub is read while a step waits.
 pub const EVERY: Duration = Duration::from_secs(15);
+
+/// How long the keeper's answer is waited for: what it says of a wait is
+/// said when it comes, and the build does not depend on it.
+const KEEPER_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long the same thing holds the build before a reason that may pass by
+/// itself is said: a build that goes well has many short ones.
+const CALM: Duration = Duration::from_secs(5 * 60);
 
 /// The body of an approval that onboarding gives.
 const APPROVED: &str = "Approved with tenir onboard, in my name, as ops.";
@@ -127,6 +138,69 @@ impl Said {
     }
 }
 
+/// What the build waits for, as the keeper's report says it, said while it
+/// waits: at once when someone has to change something, and once it has
+/// lasted when it may pass by itself. What gives no reason is left to
+/// `tenir status`.
+#[derive(Default)]
+struct Watch {
+    reached: Option<login::Reached>,
+    /// What was said, by the step and what waits there.
+    said: BTreeSet<(String, String)>,
+    /// What waits, and since when this run sees it.
+    since: Option<((String, String), Instant)>,
+}
+
+impl Watch {
+    /// The line to say now, if there is one to say.
+    async fn look(&mut self, keeper: Option<&login::Keeper>) -> Option<String> {
+        let read = tokio::time::timeout(KEEPER_LIMIT, self.read(keeper?)).await;
+        let Ok(Some(waits)) = read else {
+            // A keeper that does not answer now is reached anew next time.
+            self.reached = None;
+            return None;
+        };
+        self.line(waits.as_ref(), Instant::now())
+    }
+
+    /// What the keeper says the build waits for: `None` when it did not
+    /// answer, `Some(None)` when nothing is said to wait.
+    async fn read(&mut self, keeper: &login::Keeper) -> Option<Option<BuildWaits>> {
+        if self.reached.is_none() {
+            self.reached = login::reach(keeper).await.ok();
+        }
+        let address = self.reached.as_ref()?.address().trim_end_matches('/');
+        let answer = reqwest::Client::new()
+            .get(format!("{address}/status"))
+            .send()
+            .await
+            .ok()?;
+        let report: serde_json::Value = answer.error_for_status().ok()?.json().await.ok()?;
+        Some(serde_json::from_value(report["buildWaits"].clone()).unwrap_or_default())
+    }
+
+    fn line(&mut self, waits: Option<&BuildWaits>, now: Instant) -> Option<String> {
+        let Some(waits) = waits else {
+            self.since = None;
+            return None;
+        };
+        let what = (waits.step.clone(), waits.about.clone());
+        let since = match &self.since {
+            Some((same, since)) if *same == what => *since,
+            _ => now,
+        };
+        self.since = Some((what.clone(), since));
+        let lead = match waits.cure {
+            Cure::Someone => "The build needs you",
+            Cure::MayPass if now.duration_since(since) >= CALM => "The build still waits",
+            Cure::MayPass | Cure::Unsaid => return None,
+        };
+        self.said
+            .insert(what)
+            .then(|| format!("{lead}, at its step {}: {}.", waits.step, waits.text()))
+    }
+}
+
 /// What the steps to "kept" read and act with.
 pub struct Ctx {
     pub record: Record,
@@ -136,6 +210,8 @@ pub struct Ctx {
     /// When preflight read the cluster: an entry of the changelog opened
     /// before then is of an earlier cluster of the same name.
     pub since: Option<jiff::Timestamp>,
+    /// Where the keeper answers, once Tenir is installed.
+    pub keeper: Option<login::Keeper>,
 }
 
 impl Ctx {
@@ -166,6 +242,7 @@ impl Ctx {
                 .done
                 .get(super::plan::StepId::Preflight.name())
                 .map(|d| d.at),
+            keeper: state.keeper.clone(),
         })
     }
 
@@ -184,6 +261,7 @@ pub async fn build(ctx: &Ctx, env: &Env<'_>, named: &mut Named) -> anyhow::Resul
     let started = Instant::now();
     let cluster = ctx.record.cluster.clone();
     let mut said = Said::default();
+    let mut watch = Watch::default();
     loop {
         let pulls = ctx.record.open().await?;
         let mut ours = BTreeSet::new();
@@ -220,7 +298,7 @@ pub async fn build(ctx: &Ctx, env: &Env<'_>, named: &mut Named) -> anyhow::Resul
                         .map(|o| format!("{}, {}", o.id, o.summary))
                         .collect();
                     return Ok(Outcome::Waits(format!(
-                        "the platform's first build {id} failed and is undone, and its decision {did} asks you, as ops: {} Answer it with tenir decide {did} <option>, one of: {}. Then run tenir onboard again",
+                        "the platform's first build {id} is undone, and its decision {did} asks you, as ops: {} Answer it with tenir decide {did} <option>, one of: {}. Then run tenir onboard again",
                         decision.question,
                         options.join("; ")
                     )));
@@ -238,17 +316,20 @@ pub async fn build(ctx: &Ctx, env: &Env<'_>, named: &mut Named) -> anyhow::Resul
                     format!("the decision on the build {id} is answered; waiting for the keeper"),
                 );
             }
-            Some((id, _)) if ours.is_empty() => said.once(
-                env.say,
-                format!(
-                    "the build {id} is merged: the keeper checks each of its steps once Argo CD has applied it"
-                ),
-            ),
+            Some((id, _)) if ours.is_empty() => {
+                said.once(
+                    env.say,
+                    format!(
+                        "the build {id} is merged: the keeper checks each of its steps once Argo CD has applied it"
+                    ),
+                );
+                if let Some(line) = watch.look(ctx.keeper.as_ref()).await {
+                    (env.tell)(&line);
+                }
+            }
             None if ours.is_empty() => said.once(
                 env.say,
-                format!(
-                    "waiting for the keeper to open the platform's first build on {cluster}"
-                ),
+                format!("waiting for the keeper to open the platform's first build on {cluster}"),
             ),
             _ => {}
         }
@@ -488,6 +569,53 @@ pub async fn name_others(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn waits(about: &str, cure: Cure) -> BuildWaits {
+        BuildWaits {
+            step: "agent-substrate-install".into(),
+            about: about.into(),
+            why: format!("{about}. The cluster says: `why`"),
+            to_do: Some("Have the quota raised".into()),
+            cure,
+            until: Some("2026-12-22T18:04:11Z".into()),
+        }
+    }
+
+    /// What someone has to change is said at once, and once; what may pass
+    /// only when it has lasted; what has no reason, never.
+    #[test]
+    fn what_a_build_waits_for_is_said_when_it_helps_and_only_once() {
+        let start = Instant::now();
+        let later = start + CALM;
+        let mut watch = Watch::default();
+        let refused = waits(
+            "volume claim ate-system/data-postgres-0 was refused",
+            Cure::Someone,
+        );
+        assert_eq!(
+            watch.line(Some(&refused), start).as_deref(),
+            Some(
+                "The build needs you, at its step agent-substrate-install: volume claim ate-system/data-postgres-0 was refused. The cluster says: `why`. Have the quota raised. Waiting alone does not cure it: at 18:04 UTC Tenir undoes the build and asks ops what to do."
+            )
+        );
+        assert_eq!(watch.line(Some(&refused), later), None);
+        let crashes = waits("container server keeps crashing", Cure::MayPass);
+        let mut watch = Watch::default();
+        assert_eq!(watch.line(Some(&crashes), start), None);
+        // It passed, and came again: its time starts anew.
+        assert_eq!(watch.line(None, start), None);
+        assert_eq!(watch.line(Some(&crashes), later), None);
+        let said = watch.line(Some(&crashes), later + CALM).expect("it lasts");
+        assert!(
+            said.starts_with("The build still waits, at its step ")
+                && said.ends_with("Have the quota raised. It may still pass by itself."),
+            "{said}"
+        );
+        let unsaid = waits("pod ate-system/server-1 is not ready yet", Cure::Unsaid);
+        let mut watch = Watch::default();
+        assert_eq!(watch.line(Some(&unsaid), start), None);
+        assert_eq!(watch.line(Some(&unsaid), later), None);
+    }
 
     fn pull(title: &str, branch: &str, author: &str) -> Pull {
         Pull {

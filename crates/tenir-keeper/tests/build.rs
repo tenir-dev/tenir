@@ -16,6 +16,7 @@ use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine, ObjectRef, ObjectsApp
 use tenir_githost::local::{GateFn, LocalHost};
 use tenir_githost::repo::Identity;
 use tenir_githost::{Files, Gate, GitHost};
+use tenir_keeper::checks::waits::{Cause, Cure, SizeChoice, StepWait, Waiting};
 use tenir_keeper::execute::Checker;
 use tenir_keeper::plan::Inputs;
 use tenir_keeper::{GitDir, Keeper, Status, now};
@@ -194,9 +195,8 @@ struct Checks {
     /// What each step's Jobs say of their tries.
     tried: Option<&'static str>,
     checked: Mutex<BTreeMap<String, usize>>,
-    /// How often a step's pods waiting for a node were asked for: never in
-    /// a build of a platform of tasks alone.
-    unscheduled: std::sync::atomic::AtomicUsize,
+    /// The step that waits, as `component/step`, and what for.
+    held: Option<(&'static str, StepWait)>,
 }
 
 impl Checks {
@@ -249,21 +249,18 @@ impl Checker for Checks {
             .collect()
     }
 
-    async fn unschedulable(
+    async fn held(
         &self,
         _: &Name,
-        _: &Component,
+        component: &Component,
         _: &Pack,
-        _: &Step,
-    ) -> Option<CheckRecord> {
-        self.unscheduled
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Some(CheckRecord {
-            name: "scheduled".into(),
-            result: CheckResult::Failed,
-            at: now(),
-            evidence: "a pod waits for a node".into(),
-        })
+        step: &Step,
+    ) -> Option<StepWait> {
+        let id = format!("{}/{}", component.name, step.id);
+        self.held
+            .as_ref()
+            .filter(|(at, _)| *at == id)
+            .map(|(_, wait)| wait.clone())
     }
 }
 
@@ -278,14 +275,14 @@ impl Checker for &Checks {
         (*self).check(cluster, component, pack, step).await
     }
 
-    async fn unschedulable(
+    async fn held(
         &self,
         cluster: &Name,
         component: &Component,
         pack: &Pack,
         step: &Step,
-    ) -> Option<CheckRecord> {
-        (*self).unschedulable(cluster, component, pack, step).await
+    ) -> Option<StepWait> {
+        (*self).held(cluster, component, pack, step).await
     }
 }
 
@@ -641,15 +638,6 @@ async fn fails_at(step: &'static str) -> (Snapshot, Vec<Status>, Vec<(String, St
         matches!(seen.last(), Some(Status::HeldBack { .. })),
         "{seen:#?}"
     );
-    // A failed step of a build of tasks alone does not ask for the pods
-    // that wait for a node.
-    assert_eq!(
-        keeper
-            .checker
-            .unscheduled
-            .load(std::sync::atomic::Ordering::SeqCst),
-        0
-    );
     let record = main_record(&keeper.host).await;
     // The webhook's messages arrive on their own task.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -940,7 +928,7 @@ async fn a_step_is_checked_once_argo_cd_is_past_its_wave() {
         matches!(
             seen.last(),
             Some(Status::Applying { why, .. })
-                if why == "argo-cd-applications: Argo CD has not finished the step's wave 1 yet"
+                if why == "argo-cd-applications: Argo CD applied it, and it is not ready yet"
         ),
         "{seen:#?}"
     );
@@ -950,12 +938,158 @@ async fn a_step_is_checked_once_argo_cd_is_past_its_wave() {
         ["argo-cd/argo-cd"],
         "{checked:?}"
     );
-    // A build of a platform of tasks alone never asks for the pods that
-    // wait for a node.
-    assert_eq!(
-        checks.unscheduled.load(std::sync::atomic::Ordering::SeqCst),
-        0
+    assert_eq!(keeper.build_waits(), None, "nothing says what it waits for");
+}
+
+/// The database's volume, refused, as a cluster says it.
+fn volume_refused() -> StepWait {
+    let name = "data-postgres-0";
+    StepWait::of(
+        Waiting {
+            namespace: "ate-system".into(),
+            cause: Cause::Volume {
+                name: name.into(),
+                size: "500Gi".into(),
+                stateful_set: Some("postgres".into()),
+                quota: true,
+            },
+            cure: Cure::Someone,
+            short: format!("volume claim ate-system/{name} was refused"),
+            what: format!("volume claim ate-system/{name} asks for 500Gi, and was refused"),
+            said: Some(("The cluster", "Quota 'SSD_TOTAL_GB' exceeded".into())),
+        },
+        Some(&SizeChoice {
+            charter: "charter/lab.yaml".into(),
+            size: "500Gi".into(),
+        }),
+    )
+}
+
+const REFUSED: &str = "volume claim ate-system/data-postgres-0 asks for 500Gi, and was refused. The cluster says: `Quota 'SSD_TOTAL_GB' exceeded`";
+
+/// Two steps are in wave 1, and it is the second that waits: the status
+/// names that one, what it waits for and what to do, long before its time
+/// is up; and once it is up, the undo's pull request, the decision and the
+/// entry say the same.
+#[tokio::test]
+async fn a_build_whose_volume_is_refused_says_so_while_it_waits_and_once_it_is_undone() {
+    let dir = TempDir::new().unwrap();
+    let host =
+        LocalHost::create(dir.path(), &empty(), "tenir[bot]", identity(), gate(true)).unwrap();
+    let (heard, ops) = webhook().await;
+    let checks = Checks {
+        held: Some(("agent-substrate/install", volume_refused())),
+        ..Checks::default()
+    };
+    let mut keeper = keeper(host, AtWaveOne, checks, &ops);
+    let seen = ticks(&keeper, 4).await;
+    let Some(Status::Applying { why, .. }) = seen.last() else {
+        panic!("{seen:#?}");
+    };
+    assert!(
+        why.starts_with(&format!(
+            "agent-substrate-install: {REFUSED}. Have the quota raised: the cluster tries again by itself, and the build goes on. Waiting alone does not cure it: at "
+        )) && why.ends_with(" UTC Tenir undoes the build and asks ops what to do"),
+        "{why}"
     );
+    let waits = keeper.build_waits().expect("the build waits");
+    assert_eq!(
+        (waits.step.as_str(), waits.cure),
+        ("agent-substrate-install", Cure::Someone)
+    );
+
+    keeper.apply_within = std::time::Duration::ZERO;
+    let seen = ticks(&keeper, 10).await;
+    assert!(
+        matches!(seen.last(), Some(Status::HeldBack { .. })),
+        "{seen:#?}"
+    );
+    assert_eq!(keeper.build_waits(), None, "no build is under way");
+    let title = "Build the platform on lab: volume claim ate-system/data-postgres-0 was refused, so the agent-substrate-install step failed its checks";
+    assert_eq!(opened(&seen), [title]);
+    let record = main_record(&keeper.host).await;
+    let (_, entry) = build_entry(&record);
+    let failed = entry
+        .steps
+        .iter()
+        .find(|s| s.result == Some(StepResult::Failed))
+        .unwrap();
+    assert_eq!(failed.id.as_str(), "agent-substrate-install");
+    assert_eq!(failed.checks.last().unwrap().evidence, REFUSED);
+    let decision = record.decisions.values().find(|d| d.is_open()).unwrap();
+    let undo = std::fs::read_dir(dir.path().join("pulls"))
+        .unwrap()
+        .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap())
+        .map(|text| serde_json::from_str::<serde_json::Value>(&text).unwrap())
+        .find(|pull| pull["title"] == title)
+        .expect("the undo's pull request");
+    let (body, checked) = undo["body"]
+        .as_str()
+        .unwrap()
+        .split_once("\n\n## What the checks said\n\n")
+        .expect("what Argo CD said comes last");
+    assert!(
+        checked.starts_with("- applied: Argo CD applied the step at ")
+            && checked.lines().count() == 1,
+        "{checked}"
+    );
+    insta::assert_snapshot!(
+        format!("{body}\n\n--- the decision ---\n\n{}", decision.question),
+        @r"
+    The install step of agent-substrate v1.0.1 could not finish: volume claim ate-system/data-postgres-0 asks for 500Gi, and was refused. The cluster says: `Quota 'SSD_TOTAL_GB' exceeded`.
+
+    ## What to do
+
+    Have the quota raised, then build again. Or ask for less: set `databaseVolume.size` in `charter/lab.yaml` to less than 500Gi, through a pull request, and delete what this try left, which holds no data, since the volume was never made: `kubectl -n ate-system delete statefulset postgres`, then `kubectl -n ate-system delete pvc data-postgres-0`. Then build again.
+
+    ## The undo
+
+    This pull request undoes the build whole: agent-substrate, tenir-workers and ax come out of the platform, and Argo CD, which keeps the cluster as the record says, deletes their objects, the last steps' first. Argo CD and Tenir stay as `tenir install` applied them. What Agent Substrate's installer made itself, such as its namespace and its database, stays, and the next build goes on with it.
+
+    The decision asks ops whether to try again, which opens the build again once this has merged, or to leave agent-substrate and what needs it out of the next build.
+
+    --- the decision ---
+
+    The install step of agent-substrate v1.0.1 could not finish in the platform's first build, which is undone whole: volume claim ate-system/data-postgres-0 asks for 500Gi, and was refused. The cluster says: `Quota 'SSD_TOTAL_GB' exceeded`. Have the quota raised, then build again. Or ask for less: set `databaseVolume.size` in `charter/lab.yaml` to less than 500Gi, through a pull request, and delete what this try left, which holds no data, since the volume was never made: `kubectl -n ate-system delete statefulset postgres`, then `kubectl -n ate-system delete pvc data-postgres-0`. Then build again.
+    "
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(heard.lock().unwrap()[0].1.contains(REFUSED));
+}
+
+/// A reason that may pass is said calmly while the build waits, and it ends
+/// no build: only the step's time does.
+#[tokio::test]
+async fn a_build_that_may_still_go_on_says_so_calmly() {
+    let dir = TempDir::new().unwrap();
+    let host =
+        LocalHost::create(dir.path(), &empty(), "tenir[bot]", identity(), gate(true)).unwrap();
+    let (heard, ops) = webhook().await;
+    let starts = StepWait::of(
+        Waiting {
+            namespace: "ate-system".into(),
+            cause: Cause::Room,
+            cure: Cure::MayPass,
+            short: "pod ate-system/postgres-0 fits on no node".into(),
+            what: "pod ate-system/postgres-0 fits on no node yet, and the cluster is adding one"
+                .into(),
+            said: None,
+        },
+        None,
+    );
+    let checks = Checks {
+        held: Some(("agent-substrate/install", starts)),
+        ..Checks::default()
+    };
+    let keeper = keeper(host, AtWaveOne, checks, &ops);
+    let seen = ticks(&keeper, 6).await;
+    assert!(
+        matches!(seen.last(), Some(Status::Applying { why, .. })
+            if why == "agent-substrate-install: pod ate-system/postgres-0 fits on no node yet, and the cluster is adding one. It may still pass by itself"),
+        "{seen:#?}"
+    );
+    assert_eq!(opened(&seen).len(), 1, "{seen:#?}");
+    assert!(heard.lock().unwrap().is_empty());
 }
 
 /// A keeper that restarts midway checks again what it held: the steps that

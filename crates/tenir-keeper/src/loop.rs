@@ -138,6 +138,7 @@ pub async fn run<H, S, G, C, L, F>(
             .record_sign_in(keeper.sign_in.as_ref().and_then(|s| s.missing()))
             .await;
         shared.record_room(keeper.room_said()).await;
+        shared.record_build_waits(keeper.build_waits()).await;
         if let Some(synced) = keeper.last_ax_sync() {
             shared.record_ax(synced).await;
         }
