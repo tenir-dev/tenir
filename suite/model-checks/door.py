@@ -57,10 +57,11 @@ def clusters_of(v):
                  "@type": T + "extensions.load_balancing_policies.least_request.v3.LeastRequest"}}}]}}}}]},
          "load_assignment": {"cluster_name": f"{v}-pods", "endpoints": [{"lb_endpoints": [tcp(f"{v}-pods.{NS}.svc.cluster.local", 8000)]}]}},
         {"name": f"{v}-picker", "type": "STRICT_DNS", "connect_timeout": "0.5s", "dns_refresh_rate": "2s", "respect_dns_ttl": False,
-         "typed_extension_protocol_options": h2,
+         # A router that stopped answering keeps its streams open for ever,
+         # and a failed health check does not close them: a ping does.
+         "typed_extension_protocol_options": {k: {**o, "explicit_http_config": {"http2_protocol_options": {
+             "connection_keepalive": {"interval": "1s", "timeout": "2s"}}}} for k, o in h2.items()},
          "common_lb_config": {"healthy_panic_threshold": {"value": 0}},
-         # A router that stopped answering keeps its streams open for ever.
-         "close_connections_on_host_health_failure": True,
          "transport_socket_matches": [
              {"name": "health", "match": {"health": True}, "transport_socket": {"name": "envoy.transport_sockets.raw_buffer", "typed_config": {
                  "@type": T + "extensions.transport_sockets.raw_buffer.v3.RawBuffer"}}},
