@@ -254,6 +254,9 @@ pub struct Report {
     /// and that the build went on. Kept until the build's entry closes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room: Option<String>,
+    /// What the build under way waits for, as the last tick saw it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_waits: Option<BuildWaits>,
     /// Where that wait is read, from the keeper's GitHub client.
     #[serde(skip)]
     pub github: Option<tenir_githost::github::RateLimit>,
@@ -315,6 +318,57 @@ pub const PROVEN_AGAIN: &str = "it is proven again on its new template";
 /// How many moves the report keeps, the latest last.
 const MOVES_KEPT: usize = 50;
 
+/// What the build under way waits for, when a step of it is not ready: the
+/// one thing that says most of why, in the cluster's own words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildWaits {
+    /// The step, as `<component>-<step>`.
+    pub step: String,
+    /// What waits, in a few words: the same while the same thing waits.
+    pub about: String,
+    /// What waits and why, with no full stop.
+    pub why: String,
+    /// What someone can do about it now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_do: Option<String>,
+    /// Whether waiting cures it.
+    pub cure: crate::checks::waits::Cure,
+    /// When Tenir undoes the build if it still waits then, as RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+}
+
+impl BuildWaits {
+    /// Why the build waits, what to do about it, and what follows, with no
+    /// full stop at its end.
+    pub fn text(&self) -> String {
+        use crate::checks::waits::Cure;
+        let mut out = self.why.clone();
+        if let Some(to_do) = &self.to_do {
+            out.push_str(&format!(". {to_do}"));
+        }
+        match self.cure {
+            Cure::Someone => {
+                out.push_str(". Waiting alone does not cure it");
+                if let Some(until) = self
+                    .until
+                    .as_deref()
+                    .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+                {
+                    out.push_str(&format!(
+                        ": at {} Tenir undoes the build and asks ops what to do",
+                        until.strftime("%H:%M UTC")
+                    ));
+                }
+            }
+            Cure::MayPass => out.push_str(". It may still pass by itself"),
+            Cure::Unsaid => {}
+        }
+        out
+    }
+}
+
 /// The report the loop writes and the endpoints read.
 #[derive(Debug, Clone)]
 pub struct Shared(pub Arc<RwLock<Report>>);
@@ -347,6 +401,7 @@ impl Shared {
             registry_unread: None,
             github_waits_until: None,
             room: None,
+            build_waits: None,
             github: None,
         })))
     }
@@ -359,6 +414,11 @@ impl Shared {
     /// Keeps what the build under way said of the room.
     pub async fn record_room(&self, room: Option<String>) {
         self.0.write().await.room = room;
+    }
+
+    /// Keeps what the build under way waits for.
+    pub async fn record_build_waits(&self, waits: Option<BuildWaits>) {
+        self.0.write().await.build_waits = waits;
     }
 
     /// Keeps what is missing for the keeper to read the registry.

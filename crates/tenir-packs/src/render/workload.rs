@@ -25,12 +25,13 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tenir_record::Name;
 use tenir_record::agent::template::CREDENTIAL_PLACEHOLDER;
-use tenir_record::charter::{Charter, Credential};
+use tenir_record::charter::{Charter, Credential, WorkloadType};
 use tenir_record::layout::{RecordPath, RelPath, Tree};
 use tenir_record::platform::{Component, Parameter, Placed, Platform};
 
 use super::{Generated, Marks, RenderError, agent, door, session_driver, yaml};
 use crate::Index;
+use crate::needs::{AGENT_SUBSTRATE, Needs};
 
 /// After every component's waves, so that a sync on an empty cluster
 /// applies the workloads' objects last.
@@ -130,11 +131,14 @@ fn parameter(component: &Component, pack: Option<&crate::Pack>, name: &str) -> O
 fn platformed<'a>(
     platform: &'a Platform,
     packs: &Index,
+    needs: &Needs,
     tasks: bool,
 ) -> Result<Platformed<'a>, String> {
     let by_pack = |pack: &str| platform.components.iter().find(|c| c.pack.as_str() == pack);
-    let substrate = by_pack("agent-substrate")
-        .ok_or("the workloads need the agent-substrate component on the platform")?;
+    let substrate = by_pack(AGENT_SUBSTRATE);
+    if substrate.is_none() && needs.contains(AGENT_SUBSTRATE) {
+        return Err("the workloads need the agent-substrate component on the platform".into());
+    }
     // A platform with agents alone has no AX and no worker pool of its own
     // here: what a task needs of them is asked for only when it has a task.
     let (ax, pool) = if tasks {
@@ -172,7 +176,8 @@ fn platformed<'a>(
         ax_namespace: ax
             .and_then(|ax| parameter(ax, packs.get("ax"), "namespace"))
             .unwrap_or_else(|| "ax-system".into()),
-        substrate_namespace: parameter(substrate, packs.get("agent-substrate"), "namespace")
+        substrate_namespace: substrate
+            .and_then(|substrate| parameter(substrate, packs.get(AGENT_SUBSTRATE), "namespace"))
             .unwrap_or_else(|| "ate-system".into()),
         pool_namespace: pool
             .and_then(|pool| parameter(pool, packs.get("worker-pool"), "namespace"))
@@ -227,7 +232,12 @@ pub(super) fn render(
     }
     let at = |i: usize| format!("platform/{cluster}/platform.yaml: workloads[{i}]");
     let mut errors = Vec::new();
-    let on = match platformed(platform, packs, !platform.workloads.is_empty()) {
+    let tasks = !platform.workloads.is_empty();
+    let placed = tasks
+        .then_some(WorkloadType::Task)
+        .into_iter()
+        .chain((!platform.agents.is_empty()).then_some(WorkloadType::Agent));
+    let on = match platformed(platform, packs, &Needs::of(placed), tasks) {
         Ok(on) => on,
         Err(message) => return Err(vec![RenderError::new(at(0), message)]),
     };
