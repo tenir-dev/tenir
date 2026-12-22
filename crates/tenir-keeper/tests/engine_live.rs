@@ -173,16 +173,24 @@ async fn an_engine_job_reaches_only_the_keeper_and_its_model_and_its_answer_is_v
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let k = |args: &[&str], stdin: Option<&[u8]>| kubectl(&kubeconfig, &context, args, stdin);
-    // Where pods reach this machine.
+    // Where pods reach this machine: Docker on a desktop names it, and on
+    // Linux it is the gateway of the node's network.
     let node = format!("{}-control-plane", context.trim_start_matches("kind-"));
-    let found = Command::new("docker")
-        .args(["exec", &node, "getent", "ahostsv4", "host.docker.internal"])
-        .output()
-        .unwrap();
-    let host = String::from_utf8_lossy(&found.stdout)
+    let ask = |args: &[&str]| {
+        let out = Command::new("docker")
+            .args(["exec", &node])
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let named = ask(&["getent", "ahostsv4", "host.docker.internal"]);
+    let route = ask(&["ip", "-4", "route", "show", "default"]);
+    let host = named
         .split_whitespace()
         .next()
-        .expect("the node resolves host.docker.internal")
+        .or_else(|| route.split_whitespace().skip_while(|w| *w != "via").nth(1))
+        .expect("the node knows no way to this machine")
         .to_owned();
 
     // The model's stand-in and the keeper's endpoints, on every interface:

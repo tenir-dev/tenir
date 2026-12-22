@@ -555,10 +555,11 @@ fn judge(check: &str, code: Option<i32>, lines: &[String]) -> (Outcome, String) 
                 [(_, why)] if check == "contract" => (*why).to_owned(),
                 [(name, why)] => format!("{name} failed: {why}"),
                 more => format!(
-                    "{} of {} failed: {}",
+                    "{} of {} failed: {}. The first says: {}",
                     more.len(),
                     more.len() + passed,
-                    more.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")
+                    more.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "),
+                    more[0].1
                 ),
             };
             (Outcome::Failed, why)
@@ -826,7 +827,10 @@ mod tests {
         );
         assert_eq!(
             judge("live-tests", Some(1), &said),
-            (Outcome::Failed, "2 of 3 failed: run, trial".into())
+            (
+                Outcome::Failed,
+                "2 of 3 failed: run, trial. The first says: panicked".into()
+            )
         );
         assert_eq!(judge("live-tests", Some(0), &said).0, Outcome::Passed);
         // The contract test ends with 0 when it was not run: that is no pass.

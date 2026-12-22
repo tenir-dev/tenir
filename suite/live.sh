@@ -108,6 +108,10 @@ else
   made="$("${tenir}" wrap --runner "${runner}" --to "${registry}/tenir" --json "${python_image}")"
   wrapped="$(jq -r .wrapped <<<"${made}")"
   python_image="$(jq -r .original <<<"${made}")"
+  # A worker of Agent Substrate fetches a run's image from its own pod, where
+  # localhost is the pod: it needs the registry's address on the cluster's
+  # network.
+  wrapped="$("${suite}/cluster/registry-address.sh" "${cluster}")/${wrapped#*/}"
   echo "the Tenir image: ${image}"
   echo "the Python image: ${python_image}, wrapped as ${wrapped}"
   echo "the echo image: ${echo_image}"
@@ -170,6 +174,15 @@ settled() {
   return 1
 }
 
+# Why a test failed, in one line: what its panic said, which stands under the
+# line that says where, or its first error, or its last word.
+why() {
+  local said
+  said="$(grep -m1 -A1 'panicked at' "$1" | tail -n1 || true)"
+  [[ -n "${said}" ]] || said="$(grep -m1 error "$1")" || said="$(tail -n1 "$1")"
+  echo "${said}"
+}
+
 contract=(TENIR_CONTRACT_REPOSITORY TENIR_CONTRACT_APP_ID TENIR_CONTRACT_INSTALLATION
   TENIR_CONTRACT_KEY_FILE TENIR_CONTRACT_VERIFY_APP_ID)
 missing=()
@@ -217,7 +230,7 @@ for entry in ${tests[@]+"${tests[@]}"}; do
     > "${logs}/${name}.log" 2>&1; then
     echo "PASS live ${name} (${crate} tests/${file}.rs)"
   else
-    echo "FAIL live ${name} (${crate} tests/${file}.rs): $(grep -m1 -E 'panicked|error' "${logs}/${name}.log" || tail -n1 "${logs}/${name}.log")"
+    echo "FAIL live ${name} (${crate} tests/${file}.rs): $(why "${logs}/${name}.log")"
     status=1
   fi
 done
@@ -229,7 +242,7 @@ elif cargo test --locked -p tenir-githost --test contract -- --ignored --nocaptu
   > "${logs}/contract.log" 2>&1; then
   echo "PASS live contract (tenir-githost tests/contract.rs) on ${TENIR_CONTRACT_REPOSITORY}: $(grep -m1 'closed pull request' "${logs}/contract.log" || true)"
 else
-  echo "FAIL live contract (tenir-githost tests/contract.rs): $(grep -m1 -E 'panicked|error' "${logs}/contract.log" || tail -n1 "${logs}/contract.log")"
+  echo "FAIL live contract (tenir-githost tests/contract.rs): $(why "${logs}/contract.log")"
   status=1
 fi
 echo "the logs: ${logs}"
