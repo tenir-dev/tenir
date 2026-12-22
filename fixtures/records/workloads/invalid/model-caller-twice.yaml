@@ -1,4 +1,4 @@
-# expect: serve.callers[1] | more than once
+# expect: serve.callers[1] | growth/triage appears more than once
 kind: Workload
 version: v1alpha1
 type: model

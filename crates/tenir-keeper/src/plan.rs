@@ -1943,6 +1943,29 @@ mod tests {
             .collect()
     }
 
+    /// A model that is placed keeps what its type needs, whatever becomes of
+    /// its file and of the charter's permission.
+    #[test]
+    fn a_placed_model_keeps_the_packs_of_its_type() {
+        let packs = Index::builtin().unwrap();
+        let mut record = record(&[WorkloadType::Agent]);
+        record.workloads.clear();
+        let planned = |record: &Snapshot| {
+            let plan = plan_by(agents_need_nothing, record, &lab(), &packs, &inputs());
+            plan.components
+                .iter()
+                .map(|p| p.component.name.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(planned(&record), Vec::<String>::new());
+        let placed = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/platforms/valid/models.yaml");
+        let placed: tenir_record::Platform =
+            tenir_record::from_yaml(&std::fs::read_to_string(placed).unwrap()).unwrap();
+        record.platforms.get_mut(&lab()).unwrap().models = placed.models;
+        assert_eq!(planned(&record), ["argo-cd", "tenir"]);
+    }
+
     #[test]
     fn a_type_that_needs_no_agent_substrate_gets_argo_cd_and_tenir_alone() {
         let packs = Index::builtin().unwrap();

@@ -240,7 +240,11 @@ impl Promise {
 /// One class of calls to a model. It has `shape`, and either `slo` or
 /// `sheddable: true`.
 #[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(
+    deny_unknown_fields,
+    rename_all = "camelCase",
+    expecting = "a class of calls, such as { shape: { prompt: 2000, output: 300 }, sheddable: true }"
+)]
 struct TrafficClassFile {
     /// What a call of the class looks like, roughly. Tenir measures the
     /// model with calls of this shape.
@@ -311,7 +315,11 @@ pub struct Conversation {
 /// What a call of a class looks like, in tokens. A token is about four
 /// characters of English.
 #[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(
+    deny_unknown_fields,
+    rename_all = "camelCase",
+    expecting = "what a call looks like, in tokens, such as { prompt: 2000, output: 300 }"
+)]
 struct ShapeFile {
     /// How long the prompt is: a number, or a range such as `30000-100000`.
     #[schemars(with = "Tokens")]
@@ -347,23 +355,27 @@ struct ShapeFile {
 }
 
 fn tokens<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
-    let text = scalar(d, "a number of tokens such as 300")?;
-    match text.parse() {
-        Ok(n) => Ok(Some(n)),
-        Err(_) => Err(D::Error::custom(format!(
-            "{text:?} is not a number of tokens such as 300"
-        ))),
-    }
+    count(d, "a number of tokens such as 300")
 }
 
 fn turns<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
-    let text = scalar(d, "a number of turns such as 8")?;
-    match text.parse() {
-        Ok(n) => Ok(Some(n)),
-        Err(_) => Err(D::Error::custom(format!(
-            "{text:?} is not a number of turns such as 8"
-        ))),
-    }
+    count(d, "a number of turns such as 8")
+}
+
+fn count<'de, D: Deserializer<'de>>(d: D, what: &'static str) -> Result<Option<u32>, D::Error> {
+    let text = scalar(d, what)?;
+    whole(&text)
+        .map(Some)
+        .ok_or_else(|| D::Error::custom(format!("{text:?} is not {what}")))
+}
+
+/// A whole number, written the one way that it is written back: with no sign
+/// and no leading zero.
+fn whole(digits: &str) -> Option<u32> {
+    digits
+        .parse::<u32>()
+        .ok()
+        .filter(|n| n.to_string() == digits)
 }
 
 impl TryFrom<ShapeFile> for Shape {
@@ -480,13 +492,7 @@ impl Tokens {
                 "{text:?} is not a number of tokens such as 2000, or a range such as 30000-100000"
             )
         };
-        // A sign or a leading zero would not be written back as it was.
-        let number = |digits: &str| -> Result<u32, String> {
-            match digits.parse::<u32>() {
-                Ok(n) if n.to_string() == digits => Ok(n),
-                _ => Err(not()),
-            }
-        };
+        let number = |digits: &str| whole(digits).ok_or_else(not);
         let Some((from, to)) = text.split_once('-') else {
             return number(text).map(Tokens::Exactly);
         };
@@ -567,7 +573,10 @@ pub struct Slo {
 
 /// What the calls of a class are promised. It has all three.
 #[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(
+    deny_unknown_fields,
+    expecting = "what the calls are promised, such as { ttft: 1s, tpot: 50ms, goodput: 99% }"
+)]
 struct SloFile {
     /// The longest time to the first token of the answer.
     #[schemars(with = "Latency")]

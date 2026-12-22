@@ -350,7 +350,7 @@ One of: `task` or `agent` or `model`.
 | `run` | `Run` | no | How a task runs. An agent and a model have `serve` instead. |
 | `serve` | `Serve` | no | How an agent is called, per session or per tenant, or who may call a model, which has `callers` here and nothing else. A task has none. |
 | `team` | `Name` | yes | The team that owns the workload. It names the directory: `workloads/<team>/<name>/`. |
-| `traffic` | map of `TrafficClass` | no | The classes of a model's calls, by their names. The order is their priority: when there is no room for all, the first class is served first. A model has at least one class with an `slo`, and only a model has any. |
+| `traffic` | map of `TrafficClass` | no | The classes of a model's calls, by their names. The order is their priority: when there is no room for all, the first class with an `slo` is served first, and a sheddable one after all of those. A model has at least one class with an `slo`, and only a model has any. |
 | `type` | `WorkloadType` | yes |  |
 | `version` | `Version` | yes |  |
 | `whileOpen` | `WhileOpen` | no | What runs while a decision about the workload is open. A model has none: it goes on answering. |
@@ -508,7 +508,7 @@ What a call of a class looks like, in tokens. A token is about four characters o
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `gap` | `Duration` | no | For a conversation: how long passes between an answer and the next call. |
-| `output` | integer | no | How long the answer is. |
+| `output` | integer | yes | How long the answer is. |
 | `prompt` | `Tokens` | yes | How long the prompt is: a number, or a range such as `30000-100000`. |
 | `sharedPrefix` | integer | no | How much of the prompt's start every call of the class shares, such as the instructions. Left out when they share none. |
 | `turns` | integer | no | For a conversation: how many calls it makes, each with what was said before. |
