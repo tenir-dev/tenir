@@ -140,6 +140,7 @@ use tenir_keeper::trial::{ClusterTrials, TrialSettings};
 use tenir_record::agent::AgentFile;
 use tenir_record::changelog::CheckResult;
 
+use super::NOT_BUILT;
 use super::common::{self, lab};
 
 #[path = "agent_called_by_task.rs"]
@@ -891,7 +892,8 @@ async fn place_notes<'c>(
             .context("the fixture's declaration")?,
     )?;
     let (record, mut inputs) =
-        common::prepare_from(cluster, files, true, common::ArgoImages::Installed)?;
+        common::prepare_from(cluster, files, true, common::ArgoImages::Installed)
+            .context(NOT_BUILT)?;
     // This checkout's image goes by one name in these scenarios: the
     // release's tag it is loaded under. `prepare_from` gives the keeper the
     // name the suite built it into, and the keeper renders that name into
@@ -991,7 +993,8 @@ async fn place_notes<'c>(
         true,
     )
     .await
-    .map_err(|e| with_pods_not_ready(cluster, e))?;
+    .map_err(|e| with_pods_not_ready(cluster, e))
+    .context(NOT_BUILT)?;
     let said_of_agents = || -> Vec<String> {
         keeper
             .agents_said()

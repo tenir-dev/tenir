@@ -210,6 +210,26 @@ async fn rebuild_and_check(
             ("KUBECONFIG", kubeconfig.clone()),
         ],
     )?;
+    let rebuilt = Cluster {
+        work: suite.work.clone(),
+        kubeconfig: kubeconfig.clone().into(),
+        context: format!("kind-{REBUILT}"),
+    };
+    // With more nodes than one, kind keeps its control plane for itself, and
+    // half the cluster's room with it: open it, as suite/cluster/up.sh opens
+    // the suite's own (run 50537058495 found no node for AX's database).
+    let taint = "node-role.kubernetes.io/control-plane";
+    if rebuilt
+        .kubectl(&[
+            "get",
+            "nodes",
+            "-o",
+            "jsonpath={.items[*].spec.taints[*].key}",
+        ])?
+        .contains(taint)
+    {
+        rebuilt.kubectl(&["taint", "nodes", "-l", taint, &format!("{taint}-")])?;
+    }
     // Its nodes reach the suite's registry under its address on the
     // cluster's network, as the suite's own nodes do: the charter names it
     // so (suite/cluster/registry-address.sh).
@@ -218,11 +238,6 @@ async fn rebuild_and_check(
         &format!("suite/cluster/registry-address.sh {REBUILT}"),
         &[],
     )?;
-    let rebuilt = Cluster {
-        work: suite.work.clone(),
-        kubeconfig: kubeconfig.clone().into(),
-        context: format!("kind-{REBUILT}"),
-    };
     println!("  an empty cluster: {}", rebuilt.context);
     // The bucket's keys are never in the record: ops make their Secret
     // again, with kubectl.
@@ -230,15 +245,23 @@ async fn rebuild_and_check(
 
     // REBUILD.md's commands, with kubectl alone pointed at it.
     let env = [("KUBECONFIG", kubeconfig.clone())];
-    for step in steps {
+    for (n, step) in steps.iter().enumerate() {
         println!("  $ {step}");
         let command = format!(
             "kubectl config use-context {} >/dev/null && {step}",
             rebuilt.context
         );
         if let Err(e) = sh(checkout, &command, &env) {
+            println!("  {e:#}");
             diagnose(&rebuilt);
-            return Err(e);
+            let cause = crate::acceptance::cause(&rebuilt)
+                .map(|cause| format!(", since {cause}"))
+                .unwrap_or_default();
+            bail!(
+                "command {} of the {} in REBUILD.md did not succeed{cause}: {step}",
+                n + 1,
+                steps.len()
+            );
         }
     }
 

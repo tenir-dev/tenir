@@ -1,0 +1,292 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+name: acceptance
+
+# A release candidate's acceptance, which suite.yml calls when it is started
+# with a candidate. docs/contributing/releasing.md says how to run it and how
+# to read it.
+#
+# suite/acceptance/groups.yaml says what is tried and on which machine. This
+# workflow looks at each kind of machine first, builds the suite once, starts
+# every group that fits side by side, and ends with one table on the run's
+# page. A group that did not start, or did not end, is in the table all the
+# same: the verdict comes from the list of all checks, whatever the groups
+# left. The run is green when the candidate is accepted, and only then.
+#
+# After a failure that has nothing to do with the candidate, "Re-run failed
+# jobs" tries the groups that did not pass again, and the table says so.
+on:
+  workflow_call:
+    inputs:
+      candidate:
+        type: string
+        required: true
+      scenarios:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  packages: read
+  # The candidate's files, and what the other jobs of this run left.
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  GH_TOKEN: ${{ github.token }}
+  TENIR_ACCEPTANCE_SCENARIOS: ${{ inputs.scenarios }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      groups: ${{ steps.groups.outputs.groups }}
+      machines: ${{ steps.groups.outputs.machines }}
+      version: ${{ steps.groups.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The groups that need no key of ours, or of those the ones that hold a
+      # check that is asked for, each with its machine and what it needs.
+      - id: groups
+        name: The groups and their machines
+        run: |
+          groups="$(yq -o=json suite/acceptance/groups.yaml | jq -c '
+            . as $all | (env.TENIR_ACCEPTANCE_SCENARIOS | [splits("\\s+")] - [""]) as $asked
+            | [ .groups[] | select(.keys == null)
+                | select(($asked | length) == 0 or any(.checks[]; IN($asked[])))
+                | { name, checks, cluster: (.nodes != null),
+                    stepMinutes: (.minutes + 8), jobMinutes: (.minutes + 25),
+                    runner: (.runner // $all.runner), cpus: (.cpus // $all.cpus),
+                    memoryGiB: (.memoryGiB // $all.memoryGiB) } ]')"
+          [[ "${groups}" != "[]" ]] \
+            || { echo "::error title=acceptance::no group holds any of: ${TENIR_ACCEPTANCE_SCENARIOS}"; exit 1; }
+          {
+            echo "groups=${groups}"
+            echo "machines=$(jq -c '[.[].runner] | unique' <<< "${groups}")"
+            echo "version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          } | tee -a "${GITHUB_OUTPUT}"
+
+  # Each kind of machine says what it is before anything is built for it.
+  machine:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.plan.outputs.machines) }}
+    name: machine, ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: What it is, and which groups it is too small for
+        env:
+          RUNNER: ${{ matrix.runner }}
+          GROUPS_JSON: ${{ needs.plan.outputs.groups }}
+        run: |
+          suite/acceptance/machine.sh "${RUNNER}" | tee "machine-${RUNNER}.json"
+          small="$(jq -r --slurpfile m "machine-${RUNNER}.json" --arg runner "${RUNNER}" '
+            [ .[] | select(.runner == $runner)
+              | select($m[0].cpus < .cpus or $m[0].memoryGiB < .memoryGiB) | .name ] | join(", ")' <<< "${GROUPS_JSON}")"
+          if [[ -n "${small}" ]]; then
+            echo "::error title=too small::${RUNNER} is too small for: ${small}. They are not run, so the release is not accepted. suite/acceptance/groups.yaml says what they need."
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: machine-${{ matrix.runner }}
+          path: machine-${{ matrix.runner }}.json
+          overwrite: true
+          if-no-files-found: error
+
+  suite:
+    needs: [plan, machine]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      groups: ${{ steps.fit.outputs.groups }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # What would keep every group from starting stops here, before the
+      # build.
+      - name: The candidate is of this commit
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          read -r sha conclusion < <(gh run view "${CANDIDATE}" --repo "${GITHUB_REPOSITORY}" --json headSha,conclusion -q '"\(.headSha) \(.conclusion)"') || true
+          if [[ "${sha:-}" != "${GITHUB_SHA}" || "${conclusion:-}" != success ]]; then
+            echo "::error title=candidate::run ${CANDIDATE} ended with ${conclusion:-nothing} on ${sha:-no commit}, and this is ${GITHUB_SHA}: build the candidate from this commit first"
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: machine-*
+          path: machines
+          merge-multiple: true
+      - id: fit
+        name: The groups that fit their machines
+        env:
+          GROUPS_JSON: ${{ needs.plan.outputs.groups }}
+        run: |
+          fit="$(jq -c --argjson m "$(jq -s . machines/*.json)" '
+            [ .[] | . as $g | select(any($m[]; .name == $g.runner and .cpus >= $g.cpus and .memoryGiB >= $g.memoryGiB)) ]' <<< "${GROUPS_JSON}")"
+          [[ "${fit}" != "[]" ]] || { echo "::error title=too small::no machine is large enough for any group"; exit 1; }
+          echo "groups=${fit}" | tee -a "${GITHUB_OUTPUT}"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: suite
+      - name: The suite, built once for every machine
+        run: |
+          cargo build --locked --profile suite -p tenir-suite
+          mkdir suite-bin && cp target/suite/tenir-suite suite-bin/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: acceptance-suite
+          path: suite-bin
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
+
+  group:
+    needs: [plan, suite]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.suite.outputs.groups) }}
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    # The group ends itself within its minutes, with what it saw. The rest is
+    # for the steps around it.
+    timeout-minutes: ${{ matrix.jobMinutes }}
+    env:
+      # As ci.yml's job sets it, whose build of the tests this job starts from.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      # A runner's disk has less room than the kind nodes and the platform's
+      # images take. These toolchains are not used here.
+      - name: Room on the disk
+        if: matrix.cluster
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: contains(matrix.checks, 'gate-cases') || contains(matrix.checks, 'live-tests')
+        with:
+          shared-key: check
+          save-if: false
+      - name: crane, which copies the pack images into the kind registry
+        if: matrix.cluster
+        env:
+          ACTOR: ${{ github.actor }}
+        run: |
+          curl -fsSL -o crane.tar.gz https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
+          echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  crane.tar.gz" | sha256sum -c -
+          tar -xzf crane.tar.gz crane && sudo mv crane /usr/local/bin/crane && rm crane.tar.gz
+          crane auth login ghcr.io -u "${ACTOR}" --password-stdin <<< "${GH_TOKEN}"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: acceptance-suite
+          path: ${{ runner.temp }}
+      - name: The group
+        # Were the group not to end itself, this ends it with time left to
+        # keep what it wrote.
+        timeout-minutes: ${{ matrix.stepMinutes }}
+        env:
+          # Go builds the kind that Agent Substrate's script pins, with the
+          # release of Go its tools ask for.
+          GOTOOLCHAIN: auto
+          CANDIDATE: ${{ inputs.candidate }}
+          GROUP: ${{ matrix.name }}
+          RUNNER: ${{ matrix.runner }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          TENIR_SUITE_CHROME: /usr/bin/google-chrome
+          TENIR_SUITE_BIN: ${{ runner.temp }}/tenir-suite
+          TENIR_ACCEPTANCE_LOGS: ${{ runner.temp }}/acceptance
+        run: |
+          chmod +x "${TENIR_SUITE_BIN}"
+          TENIR_ACCEPTANCE_MACHINE="$(suite/acceptance/machine.sh "${RUNNER}")"
+          export TENIR_ACCEPTANCE_MACHINE
+          suite/acceptance.sh "v${VERSION}" --candidate "${CANDIDATE}" --only "${GROUP}" --no-table
+      # The group's last act is to mask its logs and to take out each one
+      # that the secret filter still finds something in. For a group that was
+      # stopped before that, it is done here: its logs matter the most.
+      - id: left
+        name: What it leaves
+        if: always()
+        env:
+          LOGS: ${{ runner.temp }}/acceptance
+        run: |
+          mkdir -p "${RUNNER_TEMP}/results"
+          cp "${LOGS}"/results-*.json "${RUNNER_TEMP}/results/"
+          [[ -f "${LOGS}/CLEAN" ]] || "${RUNNER_TEMP}/tenir-suite" --acceptance clean "${LOGS}"
+          [[ -f "${LOGS}/CLEAN" ]] && echo "clean=yes" >> "${GITHUB_OUTPUT}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: results-${{ matrix.name }}
+          path: ${{ runner.temp }}/results
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.left.outputs.clean == 'yes'
+        with:
+          name: acceptance-logs-${{ matrix.name }}
+          path: ${{ runner.temp }}/acceptance
+          retention-days: 30
+          overwrite: true
+
+  verdict:
+    needs: [plan, machine, suite, group]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: suite
+        continue-on-error: true
+        with:
+          name: acceptance-suite
+          path: ${{ runner.temp }}
+      # The table is the suite's own, so it is built here when its job never
+      # came to it.
+      - name: The suite, when its job left none
+        if: steps.suite.outcome != 'success'
+        run: cargo build --locked --profile suite -p tenir-suite && cp target/suite/tenir-suite "${RUNNER_TEMP}/"
+      - name: The table
+        if: always()
+        env:
+          TENIR_ACCEPTANCE_COMMIT: ${{ github.sha }}
+          TENIR_ACCEPTANCE_CANDIDATE: ${{ inputs.candidate }}
+          TENIR_ACCEPTANCE_TABLE: ${{ runner.temp }}/table.md
+          TENIR_ACCEPTANCE_TROUBLE: ${{ needs.suite.result != 'success' && 'nothing was started, since the job "suite" did not end well' || '' }}
+        run: |
+          code=0
+          if chmod +x "${RUNNER_TEMP}/tenir-suite"; then
+            mkdir -p "${RUNNER_TEMP}/found"
+            suite/acceptance/github.sh "${GITHUB_RUN_ID}" "${RUNNER_TEMP}/found"
+            "${RUNNER_TEMP}/tenir-suite" --acceptance table "${RUNNER_TEMP}/found" || code=$?
+          else
+            code=1
+            printf '# Not accepted\n\nThe suite does not build from this commit, so nothing was tried.\n' > "${TENIR_ACCEPTANCE_TABLE}"
+          fi
+          cat "${TENIR_ACCEPTANCE_TABLE}" >> "${GITHUB_STEP_SUMMARY}"
+          exit "${code}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: acceptance-table
+          path: ${{ runner.temp }}/table.md
+          retention-days: 90
+          overwrite: true

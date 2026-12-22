@@ -12,27 +12,133 @@ How a release of Tenir is made, and what it carries. Releases are made by the re
 
 ## Making a release
 
-1. Update `version` in the workspace's `Cargo.toml` and move the `[Unreleased]` entries of [CHANGELOG.md](../../CHANGELOG.md) under the new version, in a pull request. The version's entry is the release's notes, after the line that names the image by digest, as `scripts/release-notes.sh` writes them: its opening paragraph says what moving to it asks, and it lists what the release does not do yet. The docs also name the release in places that change with the version, which the same pull request changes: the install lines of the README, the version lines, the `follows --at-least` example and the image tag of the CLI reference, the pin table of the upgrading guide, the `tenir` row of the packs reference, the uninstalling guide's sentence on the release's commands, and the example tags in the section on Tenir's images as files; `git grep -n '<the last release>' -- README.md docs`, with the previous release's version in place of the words, finds them, and the mentions that name a run that happened, or an older release, stay. From its opening until the tag, nothing else merges into `main`, so that what is tried is what is tagged.
-2. Once CI is green on it, build the candidate from its head, a manual run of the release workflow with candidate set, and run its acceptance, below:
+You need write access to `tenir-dev/tenir` and [`gh`](https://cli.github.com), signed in. The examples release 0.9.1 from a branch named `release-0.9.1`; put your version and branch in their place. A release takes most of a day, and nearly all of it is waiting: about half an hour for the candidate, then its acceptance.
+
+Three words come back on this page. The *candidate* is the release as it would be published, built before its tag and shown to nobody. Its *acceptance* tries every check Tenir has on it. The *table* is what the acceptance leaves you to read.
+
+### 1. Open the release's pull request
+
+On a branch from `main`:
+
+1. Set `version` in the workspace's `Cargo.toml`, and run `cargo check` so that `Cargo.lock` follows.
+2. In [CHANGELOG.md](../../CHANGELOG.md), move the `[Unreleased]` entries under the new version. This entry becomes the release's notes. Its opening paragraph says what moving to the release asks of its users, and it lists what the release does not do yet.
+3. Change the docs that name the last release. This finds them:
 
    ```bash
-   gh workflow run release.yml --repo tenir-dev/tenir --ref <its branch> -f candidate=true
+   git grep -n '0\.9\.0' -- README.md docs
    ```
 
-3. Once the acceptance has passed, squash-merge the pull request, check that the merge commit's tree is the tree of the head that was tried, and tag the merge commit:
+   Change the README's install lines, the version lines, the `follows --at-least` example and the image tag of the CLI reference, the pin table of the upgrading guide, the `tenir` row of the packs reference, the uninstalling guide's sentence on the release's commands, and the example tags on this page. Leave a mention that tells of a run that happened, or of an older release.
 
-   ```bash
-   git tag -a v0.4.1 -m "Tenir 0.4.1"
-   git push origin v0.4.1
-   ```
+Open the pull request and wait until CI is green. From here until the tag, merge nothing else into `main`: what you tag must be what was tried.
 
-   The tags so far are annotated and not signed. `git tag -s` makes a signed one instead, where the person who tags has a signing key set up.
+### 2. Build the candidate
 
-4. The release workflow checks that the tag matches the version in `Cargo.toml`, runs the full CI on the tagged commit, builds the binaries and the image, and publishes the release only if every step passed. Then it copies the release to `dl.tenir.dev`.
+```bash
+gh workflow run release.yml --repo tenir-dev/tenir --ref release-0.9.1 -f candidate=true
+gh run list --repo tenir-dev/tenir --workflow release.yml --limit 1
+```
 
-A tag whose release failed is never moved. That version is skipped, and the next patch release replaces it, with notes that say so.
+The second command shows the run's number, which the next step needs. The run takes about half an hour. It builds everything the release would publish, publishes none of it, and keeps it for 7 days.
 
-A manual run of the release workflow builds everything and publishes nothing, which is how a change to the workflow itself is tried. With candidate set, it builds the macOS binary too, and keeps the files the release would publish, as the artifact `candidate`, and its image, as the OCI layout `image`, for 7 days. A tagged release keeps its image as the OCI layout `image` too, for 90 days, the longest GitHub allows.
+### 3. Run its acceptance
+
+```bash
+gh workflow run suite.yml --repo tenir-dev/tenir --ref release-0.9.1 -f candidate=<the candidate's run>
+```
+
+Start it from the commit the candidate was built from. Any other is refused in the first minutes.
+
+The groups of checks run side by side, each on a machine of its own. In its first minutes, each kind of machine says how large it is; if one is too small for its work, an error on the run's page says so and names what it leaves out. You can read the page or leave it: when everything has ended, the table is at the top of the run's page, and in the file `table.md` of its artifact `acceptance-table`.
+
+GitHub's machines do not hold the keys of the live contract test and the onboarding test. The table lists those checks as not run, so this run alone never accepts a release. Someone who holds the keys runs them on their own machine, from the candidate's commit, with the number of the acceptance run you just started:
+
+```bash
+suite/acceptance.sh v0.9.1 --candidate <the candidate's run> --only keys --github <the acceptance's run>
+```
+
+This can run at the same time. It tries the checks that need the keys, waits for GitHub's run, and prints one table that holds both. That is the table you decide on. [What the keys part needs](#what-the-keys-part-needs) is below.
+
+### 4. Read the table
+
+Every check has one line, whether it ran or not:
+
+- **passed**: it ran on this candidate and held.
+- **failed**: it ran and did not hold. The reason stands beside it.
+- **not run**: nobody has tried it on this candidate. The reason stands beside it. It counts as much as a failure.
+
+The last line is the verdict, *accepted* or *not accepted*. A release is accepted when every check passed, and only then. There is nothing to weigh: if the table says not accepted, do not tag.
+
+What to do then depends on the reason:
+
+- **The candidate is at fault.** Fix it in the pull request, then start again from step 2. A new commit needs a new candidate, and no result carries over from the old one.
+- **Something outside it failed**, such as a download. On the run's page, choose *Re-run failed jobs*. Only the groups that did not pass run again, and the table says which checks passed on a later try.
+- **The machine was too small, or the time ran out.** Change what the group asks for in [`suite/acceptance/groups.yaml`](../../suite/acceptance/groups.yaml), as [Where the acceptance runs](#where-the-acceptance-runs) says. Never take the check out.
+
+When a reason is not enough, the artifact `acceptance-logs-<group>` holds the group's logs. Each check has a log of its own. After a failure, `cluster/<check>.txt` holds the cluster at that moment, and `cluster/events.txt` everything the cluster reported from the start.
+
+### 5. Merge and tag
+
+Once the table says *accepted*, squash-merge the pull request. Then check that `main` holds what was tried. The two commands must print the same line:
+
+```bash
+git fetch origin
+git rev-parse <the candidate's commit>^{tree}
+git rev-parse origin/main^{tree}
+```
+
+Tag the merge commit:
+
+```bash
+git tag -a v0.9.1 -m "Tenir 0.9.1" origin/main
+git push origin v0.9.1
+```
+
+The tags so far are annotated and not signed. `git tag -s` makes a signed one, where the person who tags has a signing key set up.
+
+### 6. Watch it publish
+
+The tag starts the release workflow. It checks that the tag matches the version in `Cargo.toml`, runs the full CI on the tagged commit, builds the binaries and the image, and publishes the release only if every step passed. Then it copies the release to `dl.tenir.dev`. Check that the new version is what a stranger gets:
+
+```bash
+curl -fsSL https://dl.tenir.dev/latest
+```
+
+If the workflow failed before the release was published, never move the tag. That version is skipped: the next patch release replaces it, and its notes say so.
+
+## Where the acceptance runs
+
+[`suite/acceptance/groups.yaml`](../../suite/acceptance/groups.yaml) is the one place that says it. It puts the checks in groups. Each group has a machine to itself and runs beside the others, and the file gives its runner, the CPUs and memory it needs, its cluster's nodes, its time and its checks. A scenario that no group names fails the suite's own tests, so a new one cannot be forgotten.
+
+To move the acceptance to another kind of machine, change `runner` at the top of that file. A group can name a runner of its own. A private repository's `ubuntu-latest` has 2 CPUs where a public one's has 4, so when a repository turns private this line has to name a runner with 4 CPUs and 16 GB.
+
+A group stops at the first failure that leaves nothing to learn from the checks after it: when the platform cannot be built, the table gives the reason once, and the checks that needed the platform are not run. Runs of candidates wait for each other, all in one line.
+
+To try one check on a candidate, name it. Everything else is then not run, so such a run accepts nothing:
+
+```bash
+gh workflow run suite.yml --repo tenir-dev/tenir --ref release-0.9.1 -f candidate=<run> -f scenarios=first-task
+```
+
+### On one machine
+
+`suite/acceptance.sh v0.9.1` runs every group, one after another, on a machine with Docker, and prints the same table. With no `--candidate` it tries a published release, from a checkout of its tag. `--only <group>` runs one group. The nodes' kernel must count memory pressure (PSI): GitHub's Linux runner does, Rancher Desktop's VM does not, and there `conflict-allocation` and `engine-eval` are not run. The script's opening comment says what else it needs.
+
+### What the keys part needs
+
+- The live contract test, `contract`, needs the `tenir` app's key and a repository, in the variables that [`suite/live.sh`](../../suite/live.sh) names.
+- The onboarding test, `onboarding`, installs the candidate with its install line and runs `tenir onboard` until the sample task is kept. It needs its seed in `TENIR_ONBOARD_SEED` and its record in `TENIR_ONBOARD_RESET`, which the test resets. `TENIR_ONBOARD_WHERE` says which cluster, registry and bucket it uses, and the candidate's image goes to `TENIR_IMAGE_REPOSITORY`, a repository that the gate's runner can pull. [Testing](testing.md#the-onboarding-test) explains each.
+- `onboarding-agent` goes on from there to an agent, kept and called. It needs the sample images, which the workflow `sample-images` builds, in a folder that `TENIR_ACCEPTANCE_SAMPLES` names:
+
+  ```bash
+  gh run download <run> --repo tenir-dev/tenir --name sample-images --dir samples
+  ```
+
+A check whose needs are not met is not run, and its line says what was missing.
+
+## What the release workflow keeps
+
+A manual run of the release workflow builds everything and publishes nothing, which is also how a change to the workflow itself is tried. With `candidate` set, it builds the macOS binary too, and keeps the files the release would publish, as the artifact `candidate`, and its image, as the OCI layout `image`, for 7 days. A tagged release keeps its image as the OCI layout `image` too, for 90 days, the longest GitHub allows.
 
 ## Tenir's images as files
 
@@ -47,24 +153,6 @@ tenir copy-images --to registry.example.com/acme --registry-config push.json --f
 ```
 
 Starting the workflow needs write access to `tenir-dev/tenir`, and `gh run download` needs a GitHub sign-in. Carry the folder to the machine that copies, and copy from it into your mirror with `tenir copy-images --from-layouts tenir-images`. Every manifest and blob is checked against its digest as it is read.
-
-## The acceptance run
-
-`suite/acceptance.sh <tag>` runs a release through the gate's proofs, every scenario of a full run, the live tests, the console scenario and the onboarding test, with the release's own artifacts; its opening comment says what it needs. Before the tag, `--candidate <run>` runs it on a candidate's files and image instead, on the commit the run was made from. `--only <part>`, given once or more, runs the parts named: `gate`, `cluster`, `contract` and `onboarding`.
-
-A release's acceptance needs every scenario run, `conflict-allocation` and `engine-eval` among them, so the scenarios run where the nodes' kernel counts memory pressure (PSI). Where it does not, the run stops before the scenarios. GitHub's Linux runner counts it; Rancher Desktop's VM does not. The onboarding test and the live contract test need the keys and the onboarding test's seed, which stay on the machine that holds them. So the run is split, and its parts can run at once:
-
-- **The cluster**, on GitHub's runner. The suite workflow, started with the candidate's run, runs `suite/acceptance.sh v<version> --candidate <run> --only cluster`: every scenario of a full run, the live tests but the contract test, and the console scenario in the runner's Chrome. It keeps the logs as the artifact `acceptance-logs`.
-
-  ```bash
-  gh workflow run suite.yml --repo tenir-dev/tenir --ref <its branch> -f candidate=<run>
-  ```
-
-- **The rest**, on the machine that holds the keys and the seed: `suite/acceptance.sh v<version> --candidate <run> --except cluster` runs the gate's proofs, the live contract test, and the onboarding test, `suite/onboard.sh`. The onboarding test copies the packs' images from `ghcr.io/tenir-dev`, without signing in. The onboarding test installs the candidate with its line, from the candidate's files served on that machine, and runs `tenir onboard` until the sample task is kept. It needs the test's seed in `TENIR_ONBOARD_SEED`, and its record in `TENIR_ONBOARD_RESET`, which the test resets, as [Testing](testing.md#the-onboarding-test) says. The candidate's image goes to `TENIR_IMAGE_REPOSITORY`, a repository that the gate's runner can pull, such as a registry on that machine.
-
-Without `--only` or `--except`, one machine runs every part. For a published release, the onboarding test installs from `dl.tenir.dev`.
-
-As the suite workflow is written, the cluster part tries no agent and cannot pass ([#369](https://github.com/tenir-dev/tenir/issues/369)). It runs on one node, where a full run leaves the seven agent scenarios out without counting them as not run, and its scenarios include `rebuild-from-record`, which failed there for want of room and has no recorded pass on GitHub's runners: it needs about 6 CPUs and a runner has 4, as [Testing](testing.md#the-end-to-end-suite) says. The onboarding part cannot ask for the onboarding test's agent part either. So 0.9.0 was tried another way before its tag. The suite workflow ran the scenarios on its code, with kind clusters of two nodes: 25 of the 26 passed, and `rebuild-from-record` failed for want of room. The onboarding test with its agent part, `suite/onboard.sh --agent`, took a GKE cluster from empty to an agent kept and called with the candidate's `tenir 0.9.0`, and every step passed.
 
 ## dl.tenir.dev
 
