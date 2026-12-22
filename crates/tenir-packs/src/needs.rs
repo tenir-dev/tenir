@@ -1,9 +1,11 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Which components each type of workload needs on the cluster. This table is
-//! the only place that says so: the planner installs and removes by it, and
-//! the renderer asks it what a placed workload stands on.
+//! Which components each type of workload needs on the cluster. The
+//! planner installs and removes by this table, and the renderer asks it what a
+//! placed workload stands on. Two lists in `tenir-keeper` repeat part of it and
+//! change with it: `AGENTS_NEED` in `materialise.rs`, what an agent waits for
+//! before it is placed, and `pool` in `trial.rs`, what a task's trial runs in.
 
 use tenir_record::charter::WorkloadType;
 

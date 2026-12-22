@@ -1,8 +1,8 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `tenir preflight`: what the cluster offers, against what every pack needs,
-//! and against the room the whole platform needs, the worker pool that the
+//! `tenir preflight`: what the cluster offers, against what the platform
+//! needs, and against the room it needs as a whole, the worker pool that the
 //! charter's allocations make room for included. It reads the cluster
 //! through a client that can only read. Of the registry it checks what it
 //! can judge without a credential of its own: that one is named for wrapped
@@ -362,7 +362,7 @@ pub(crate) fn read_charter(file: &Path) -> anyhow::Result<Charter> {
 /// no pool: one of no workers.
 ///
 /// For a charter that lets agents run the count is an estimate, and the pool
-/// says so (row B8): a team's `atOnce` counts its tasks' runs, and the planner
+/// says so: a team's `atOnce` counts its tasks' runs, and the planner
 /// counts each accepted agent's own `atOnce`, which the gate holds to the
 /// team's CPU and memory alone. Agents with many small sessions need more
 /// workers than the charter's `atOnce` says. The count is the same as for

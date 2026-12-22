@@ -220,7 +220,7 @@ The `source` is a sentence that says where upstream states the requirement: the 
 | `registry` | The workers can pull from the charter's registry. |
 | `snapshotStorage` | The settings say where snapshots go (`storage.snapshotLocation`), and the Secret the object-store plugin reads, if any, is in Agent Substrate's namespace, as its metadata shows: the one the settings name, or `ate-snapshot-store-keys` for a bucket in the form of 0.8.0 and 0.8.1. Tenir never reads the Secret, and it judges no store by its kind: the first snapshot that Agent Substrate writes proves the store works. Unknown when nothing is given. |
 
-`tenir preflight` reads a cluster and judges it against the requirements of every pack in the release, or, with `--charter`, of the packs that the workload types in the charter's `mayRun` need, each as met, not met or unknown, with its source and a reason. A fact it could not read makes its requirements unknown, never met. See the [CLI reference](cli.md) for its options. The keeper does not judge requirements again before it installs a component.
+`tenir preflight` reads a cluster and judges it against the requirements of every pack in the release, or, with `--charter`, of the packs that the workload types in the charter's `mayRun` need and of the registry for every type, each as met, not met or unknown, with its source and a reason. A fact it could not read makes its requirements unknown, never met. See the [CLI reference](cli.md) for its options. The keeper does not judge requirements again before it installs a component.
 
 ### Room for the whole platform
 
