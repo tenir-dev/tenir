@@ -186,17 +186,23 @@ async fn github_with(scopes: &str) -> MockServer {
     server
 }
 
-/// The recorded responses, with none of the workloads of Agent Substrate
-/// and AX that ran on the cluster recorded: onboarding starts without them.
+/// The recorded responses, with none of the workloads and the pods of Agent
+/// Substrate and AX that ran on the cluster recorded: onboarding starts
+/// without them.
 fn responses_without_the_platform() -> serde_json::Map<String, Value> {
     let mut responses: serde_json::Map<String, Value> =
         serde_json::from_str(RECORDED_CLUSTER).expect("recorded responses");
+    let theirs = ["ate-system", "ax-system"];
     for (at, body) in &mut responses {
-        if ["ate-system", "ax-system"]
+        if theirs
             .iter()
             .any(|ns| at.starts_with(&format!("/apis/apps/v1/namespaces/{ns}/")))
         {
             body["items"] = json!([]);
+        } else if at.starts_with("/api/v1/pods?") {
+            body["items"].as_array_mut().expect("pods").retain(|pod| {
+                !theirs.contains(&pod["metadata"]["namespace"].as_str().expect("a namespace"))
+            });
         }
     }
     responses
