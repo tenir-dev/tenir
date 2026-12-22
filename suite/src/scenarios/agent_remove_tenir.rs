@@ -1094,7 +1094,7 @@ fn door_selector() -> String {
     format!("app.kubernetes.io/name={}", door::DEPLOYMENT)
 }
 
-/// The record's applications that Argo CD still holds, of the two the
+/// The record's applications that Argo CD still holds, of those the
 /// uninstall deletes.
 fn record_applications(cluster: &Cluster) -> anyhow::Result<Vec<String>> {
     Ok(cluster
@@ -1107,7 +1107,7 @@ fn record_applications(cluster: &Cluster) -> anyhow::Result<Vec<String>> {
             "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}",
         ])?
         .lines()
-        .filter(|n| matches!(*n, "tenir-system" | "tenir-apps"))
+        .filter(|n| matches!(*n, "tenir-system" | "tenir-apps" | "tenir-models"))
         .map(str::to_owned)
         .collect())
 }

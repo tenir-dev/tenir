@@ -135,7 +135,7 @@ Once `tenir/verify` has passed on the pull request, run `tenir accept growth/rel
 
 ### When it is not kept
 
-`tenir status growth/release-notes` says why: a scenario failed, a run broke a promise, or a decision is open. `tenir runs` shows each run's exit code, and `tenir runs --json` the end of its log. When Tenir needs the team to choose, it opens a decision, and `tenir status` lists it with its options. Answer it with `tenir decide <id> <option>`.
+`tenir status growth/release-notes` says why: a scenario failed, a run broke a promise, or a decision is open. `tenir runs` shows each run's exit code, and `tenir runs growth/release-notes --log <run>` prints the end of its log. When Tenir needs the team to choose, it opens a decision, and `tenir status` lists it with its options. Answer it with `tenir decide <id> <option>`.
 
 ## 4. A workload that calls a model
 

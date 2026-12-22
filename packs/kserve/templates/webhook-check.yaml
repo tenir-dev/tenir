@@ -1,0 +1,91 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+# Asks the API server to create an empty preset without keeping it. The API
+# server calls KServe's webhook for that and refuses the preset when the call
+# fails, so the Job completes only once the webhook answers with a certificate
+# the API server trusts and has read its settings. KServe's pod says it is
+# ready before that. Until then the Job is tried again. The release on the pod
+# makes an upgrade ask again.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kserve-webhook-check
+  namespace: kserve
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kserve-webhook-check
+  namespace: kserve
+rules:
+  - apiGroups: [serving.kserve.io]
+    resources: [llminferenceserviceconfigs]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kserve-webhook-check
+  namespace: kserve
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kserve-webhook-check
+subjects:
+  - kind: ServiceAccount
+    name: kserve-webhook-check
+    namespace: kserve
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kserve-webhook-check
+  namespace: kserve
+data:
+  object.yaml: |
+    apiVersion: serving.kserve.io/v1alpha2
+    kind: LLMInferenceServiceConfig
+    metadata:
+      name: tenir-webhook-check
+      namespace: kserve
+    spec: {}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kserve-webhook-check
+  namespace: kserve
+spec:
+  backoffLimit: 8
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels: { app: kserve-webhook-check }
+      annotations:
+        tenir.dev/release: {{ component.version }}
+    spec:
+      restartPolicy: OnFailure
+      serviceAccountName: kserve-webhook-check
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: ask
+          image: {{ images.kubectl }}
+          # No --request-timeout: with any setting of the connection given, kubectl
+          # does not look for the cluster its pod runs in, and asks localhost.
+          args:
+            - create
+            - --dry-run=server
+            - --filename=/check/object.yaml
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: check, mountPath: /check }
+      volumes:
+        - name: check
+          configMap:
+            name: kserve-webhook-check
