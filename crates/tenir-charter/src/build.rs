@@ -15,8 +15,8 @@ pub const BOOTSTRAP: &[&str] = &["argo-cd", "tenir"];
 /// Whether a cluster's platform, as one revision holds it, is empty: there is
 /// no platform file, or the one there holds only components of the packs
 /// `argo-cd` and `tenir`, none under a change, with no build under way and
-/// no task or agent placed. A cluster whose platform was removed down to those counts
-/// too: nothing runs on it.
+/// no task or agent placed. A cluster whose platform was removed down to those
+/// counts too: nothing runs on it.
 pub fn empty(platform: Option<&Platform>) -> bool {
     platform.is_none_or(|p| {
         p.build.is_none()

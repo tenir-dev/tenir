@@ -17,8 +17,9 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tenir_cluster::Reader;
+use tenir_packs::Needs;
 use tenir_packs::sizing::{self, PoolSize};
-use tenir_record::charter::{Allocation, DatabaseVolume, ImageCredentialProvider};
+use tenir_record::charter::{Allocation, DatabaseVolume, ImageCredentialProvider, WorkloadType};
 
 use super::gh::GitHub;
 use super::plan;
@@ -37,6 +38,11 @@ pub fn worker_pool() -> PoolSize {
         serde_saphyr::from_str(text).unwrap_or_else(|e| unreachable!("{text}: {e}"))
     };
     sizing::charter_pool([&share(TEAM_SHARE)], Some(&share(DRAFT_SHARE)))
+}
+
+/// What the workloads that the charter allows, tasks alone, need.
+pub fn needs() -> Needs {
+    Needs::of([WorkloadType::Task])
 }
 
 /// Why a repository that holds anything else is refused.
@@ -346,6 +352,7 @@ pub async fn make(
         preflight::Judging {
             volume: inputs.database_volume,
             pool: Some(&worker_pool()),
+            needs: Some(&needs()),
         },
     )?;
     // The keys' folder: the apps' keys go there next.
@@ -501,6 +508,12 @@ mod tests {
             (pool.replicas, pool.cpu.as_str(), pool.memory.as_str()),
             (3, "750m", "1Gi")
         );
+    }
+
+    #[test]
+    fn preflight_judges_what_the_charter_s_one_type_needs() {
+        assert!(TEMPLATE.contains("mayRun:\n  - { type: task, sandbox: gvisor }\nallocations:"));
+        assert_eq!(needs(), Needs::of([WorkloadType::Task]));
     }
 
     #[test]
