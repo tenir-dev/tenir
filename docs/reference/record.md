@@ -7,13 +7,15 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `allocations` | object | no | Each team's share of the cluster, and the `draft` allocation. |
-| `authority` | map of `Authority` | yes | For every class of change, whether Tenir may make it alone, must ask the owning crew, or must never make it. |
+| `authority` | map of `Authority` | yes | For every class of change, whether Tenir may make it alone, must ask the owning crew, or must never make it. `model-climb` and `model-expose` may be left out, and are then read as `ask`. |
 | `bot` | `Login` | yes | The login that Tenir's pull requests come from. |
-| `callers` | object | no | Who may be named as a caller of each team's agents, besides the team's own tasks and agents. A caller outside it is a change of the class `reach`, which goes to ops. |
+| `callers` | object | no | Who may be named as a caller of each team's agents and models, besides the team's own tasks and agents. A caller outside it is a change of the class `reach`, which goes to ops. |
+| `checkpoints` | `Checkpoints` | no | Where the models' files are kept on the cluster, and what reads them where they are published. |
 | `cluster` | `Name` | yes | The cluster this charter governs. It names the file: `charter/<cluster>.yaml`. |
 | `console` | `Console` | no | Tenir's console, in this cluster. Without it, no console runs. |
 | `credentials` | object | no | What each credential named under `reach` is, by name. |
 | `databaseVolume` | `DatabaseVolume` | no | The volume of Agent Substrate's database, which its installer makes once, on a new install. Without it, 500Gi from the cluster's default StorageClass. |
+| `gpus` | object | no | What each type of GPU on the cluster is, by the name that the allocations and the models use for it. A model runs on a type that is described here. |
 | `imageCredentialProvider` | `ImageCredentialProvider` | no | The nodes' image credential provider, for a registry that asks the nodes to sign in. Without it, Agent Substrate pulls sandbox images anonymously. |
 | `kind` | `CharterKind` | yes |  |
 | `mayRun` | list of `MayRun` | yes | The kinds of workload that may run on the cluster. |
@@ -35,7 +37,9 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 | `atOnce` | integer | yes | How many runs may exist at once. |
 | `cpu` | `Quantity` | yes |  |
 | `expiresAfter` | `Duration` | no | How long a draft workload lives. Only the `draft` allocation has it. |
+| `gpus` | object | no | The GPUs that the team's models may hold at once, all together, by type. A model takes its CPU and memory from what the charter's `gpus` give with each GPU, not from `cpu` and `memory` here. Only a team's allocation has it. |
 | `memory` | `Quantity` | yes |  |
+| `proofs` | `Proofs` | no | What proving the team's models may cost. Only a team's allocation has it. |
 | `sessions` | integer | no | The most sessions that the team's agents may have at once, running or suspended, all together. Without it, the charter sets no cap. Only a team's allocation has it. |
 
 ### `Authority`
@@ -50,7 +54,7 @@ One of: string.
 
 ### `Callers`
 
-Who may be named as a caller of one team's agents, besides the team's own tasks and agents, which need no entry.
+Who may be named as a caller of one team's agents and models, besides the team's own tasks and agents, which need no entry.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -64,6 +68,15 @@ One of: `Charter`.
 ### `CharterState`
 
 One of: `active` or `held`.
+
+### `Checkpoints`
+
+Where the files of the models are kept on the cluster, and what reads them where they are published. Without it, each copy of a model downloads its own files, from places that ask for no sign-in.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `readSecret` | `Name` | no | The Secret that reads a model whose files ask for a sign-in. Ops make it, in `tenir-system` and in each `tenir-models-<team>`. Tenir never copies it. |
+| `storageClass` | `StorageClassName` | no | A StorageClass whose volumes many nodes can mount at once (ReadWriteMany). With it, Tenir downloads a model once into a volume of its team's, and the pods that serve it reach no network of their own. |
 
 ### `Console`
 
@@ -117,6 +130,18 @@ One of: string.
 
 One of: `argo-cd`.
 
+### `GpuType`
+
+One type of GPU on the cluster, as ops describe it.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `cpuPerGpu` | `Quantity` | yes | How much of the node's CPU goes with each GPU. |
+| `memory` | `Quantity` | yes | The memory of one GPU. |
+| `memoryPerGpu` | `Quantity` | yes | How much of the node's memory goes with each GPU. |
+| `nodes` | map of string | yes | The labels of the nodes that have this GPU: a node with all of them is one. |
+| `perNode` | integer | yes | How many of these GPUs one node has. |
+
 ### `Host`
 
 A host name such as api.github.com.
@@ -150,6 +175,7 @@ One of: string.
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `gitops` | `GitOps` | no | The GitOps engine already on the cluster. Without it, Tenir installs Argo CD. |
+| `prometheus` | `PrometheusAddress` | no | The Prometheus already on the cluster, by its address. Tenir reads how fast the models answer from it. Without it, Tenir installs a small one with the first model. |
 | `registry` | `RegistryPath` | no | The older form of `registry`: one registry that Tenir pushes the images it wraps to and pulls every pack image from, with the Secrets tenir-registry-push and tenir-registry-read. A charter names the registry here or under `registry`, not both. |
 
 ### `Name`
@@ -187,6 +213,20 @@ One of: string.
 | `until` | `Date` | no |  |
 | `version` | string | yes | The version or commit it stays at. |
 
+### `PrometheusAddress`
+
+Where the cluster's Prometheus answers, such as http://prometheus.monitoring.svc:9090.
+
+One of: string.
+
+### `Proofs`
+
+What proving a team's models may cost.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `gpuHoursPerWeek` | integer | yes | The most hours of GPU time that proofs may take in a week, all of the team's models together. One GPU for one hour is one. |
+
 ### `Quantity`
 
 A Kubernetes quantity such as 4, 500m or 8Gi.
@@ -220,9 +260,9 @@ One of: string.
 
 ### `Sandbox`
 
-The sandboxes a workload may run in. This release uses gVisor only.
+What a workload runs in: `gvisor` for a task and an agent, which are a team's own code, and `none` for a model, whose server runs none of it.
 
-One of: `gvisor`.
+One of: `gvisor` or `none`.
 
 ### `Slack`
 
@@ -291,9 +331,9 @@ One of: `v1alpha1`.
 
 ### `WorkloadType`
 
-The kinds of workload: a task runs to its end, and an agent serves HTTP until it is retired.
+The kinds of workload: a task runs to its end, an agent serves HTTP until it is retired, and a model answers prompts until it is retired.
 
-One of: `task` or `agent`.
+One of: `task` or `agent` or `model`.
 
 ## `workloads/<team>/<name>/workload.yaml`
 
@@ -469,9 +509,9 @@ One of: string.
 
 ### `WorkloadType`
 
-The kinds of workload: a task runs to its end, and an agent serves HTTP until it is retired.
+The kinds of workload: a task runs to its end, an agent serves HTTP until it is retired, and a model answers prompts until it is retired.
 
-One of: `task` or `agent`.
+One of: `task` or `agent` or `model`.
 
 ## `workloads/<team>/<name>/scenarios/<scenario>/scenario.yaml`
 
@@ -656,7 +696,7 @@ One of: `alone` or `ask` or `never`.
 
 What kind of change a change is. Every class but `workload-new-version` has a row in the charter's authority table; a new version of a workload is always the owner's to accept.
 
-One of: `workload-same-version` or `workload-new-version` or `platform-patch` or `platform-upgrade` or `platform-install` or `platform-swap` or `platform-remove` or `reach` or `allocation` or `team`.
+One of: `workload-same-version` or `workload-new-version` or `platform-patch` or `platform-upgrade` or `platform-install` or `platform-swap` or `platform-remove` or `reach` or `allocation` or `team` or `model-climb` or `model-expose`.
 
 ### `ChangelogKind`
 
@@ -750,6 +790,7 @@ One of: string.
 | `cluster` | `Name` | yes |  |
 | `components` | list of `Component` | no |  |
 | `kind` | `PlatformKind` | yes |  |
+| `models` | list of `PlacedModel` | no | The models on the platform, each with the versions that run. |
 | `release` | string | yes | The Tenir release whose packs the platform follows. |
 | `version` | `Version` | yes |  |
 | `workloads` | list of `Placed` | no | The workloads whose objects are on the platform, each as it was last accepted: a change to a workload file reaches the cluster only when Tenir materialises it here. |
@@ -862,6 +903,51 @@ An absolute directory that a session keeps, such as /data.
 
 One of: string.
 
+### `KvCache`
+
+How the prompts already read are stored on the GPU.
+
+One of: `fp8`.
+
+### `ModelGpu`
+
+The GPUs of one copy of a model.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `count` | integer | yes |  |
+| `type` | `Name` | yes | The type, by its name in the charter's `gpus`. |
+
+### `ModelPhase`
+
+Where a version of a model is in its life.
+
+One of: `proving` or `serving` or `leaving`.
+
+### `ModelSource`
+
+Where a model's files are: hf://owner/model:revision, s3://bucket/folder or pvc://claim/folder.
+
+One of: string.
+
+### `ModelVersion`
+
+One way of running a model.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `cpuTier` | `Quantity` | no | The memory outside the GPU that keeps prompts already read, for each copy. Left out when there is none. |
+| `gpu` | `ModelGpu` | yes | The GPUs of one copy. |
+| `id` | string | yes | Eight characters computed from every field below down to `mtp`. Tenir writes it. |
+| `kvCache` | `KvCache` | no | How the prompts already read are stored on the GPU. Left out when it is the engine's own choice. |
+| `maxModelLen` | integer | yes | The longest prompt and answer together, in tokens. |
+| `mtp` | integer | no | How many tokens the model guesses ahead at each step. Left out when it guesses none. |
+| `phase` | `ModelPhase` | yes | Where the version is in its life. |
+| `replicas` | integer | yes | How many copies run. |
+| `router` | `Router` | yes | How a prompt finds the copy that answers it. |
+| `source` | `ModelSource` | yes | Where the model's files are, at one commit for good. |
+| `weight` | integer | yes | Out of 100 calls to the model, how many this version answers. |
+
 ### `Name`
 
 Lowercase letters, digits and inner hyphens, as in a Kubernetes namespace.
@@ -930,6 +1016,16 @@ An agent as it was placed: everything of its accepted file that renders. Its fil
 | `version` | `Name` | no | The name of the version this entry's form is, the one new sessions get, when it is not the name its image gives ([`image_version_name`]): set on a version that was placed beside another, whose name was chosen then. Absent on an agent's first version, whose name its image gives, as it always did. |
 | `workload` | `WorkloadRef` | yes |  |
 
+### `PlacedModel`
+
+A model on the platform.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `name` | `Name` | yes | The model's name in the team's folder. |
+| `team` | `Name` | yes | The team that owns the model. |
+| `versions` | list of `ModelVersion` | yes | The versions that run: one, or two while one takes over from the other. |
+
 ### `PlatformKind`
 
 One of: `Platform`.
@@ -939,6 +1035,12 @@ One of: `Platform`.
 A Kubernetes quantity such as 4, 500m or 8Gi.
 
 One of: string or number.
+
+### `Router`
+
+How a prompt finds the copy of the model that answers it.
+
+One of: `blind` or `cacheAware` or `precise`.
 
 ### `Schedule`
 

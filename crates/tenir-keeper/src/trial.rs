@@ -29,6 +29,7 @@ use kube::api::{ListParams, LogParams};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tenir_ax::{Ax, AxApi, Gateway, Repository, Workspace};
+use tenir_charter::models::NOT_READY;
 use tenir_cluster::jobs::{JobState, result_of};
 use tenir_cluster::{Reader, Writer};
 use tenir_oci::registry::CredentialSource;
@@ -513,6 +514,7 @@ impl ClusterTrials {
                     WorkloadType::Task => {
                         tenir_oci::inspect(image, &architecture, read, endpoints).await
                     }
+                    WorkloadType::Model => return done(vec![NOT_READY.into()]),
                 };
                 match inspected {
                     Ok(inspection) => Some(inspection),
@@ -531,7 +533,7 @@ impl ClusterTrials {
                                     fenced_tail(&format!("{said}."))
                                 )
                             }
-                            WorkloadType::Task => {
+                            WorkloadType::Task | WorkloadType::Model => {
                                 format!("Tenir could not read the image: {e}.")
                             }
                         };
@@ -649,6 +651,7 @@ impl ClusterTrials {
         match declaration.declared.workload_type {
             WorkloadType::Agent => return self.stage(declaration, record, cluster).await,
             WorkloadType::Task => {}
+            WorkloadType::Model => return done(vec![NOT_READY.into()]),
         }
         let Some(charter) = record.charters.get(cluster) else {
             return done(vec!["The cluster has no charter.".into()]);

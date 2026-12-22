@@ -21,6 +21,9 @@ pub fn of(kind: WorkloadType) -> &'static [&'static str] {
     match kind {
         WorkloadType::Task => &[AGENT_SUBSTRATE, WORKER_POOL, AX],
         WorkloadType::Agent => &[AGENT_SUBSTRATE, WORKER_POOL, DOOR],
+        // No pack of this release serves a model yet. The packs that do are
+        // named here when they come.
+        WorkloadType::Model => &[],
     }
 }
 
@@ -81,7 +84,7 @@ impl Needs {
 mod tests {
     use super::*;
 
-    const TYPES: [WorkloadType; 2] = [WorkloadType::Task, WorkloadType::Agent];
+    const TYPES: [WorkloadType; 3] = [WorkloadType::Task, WorkloadType::Agent, WorkloadType::Model];
 
     #[test]
     fn the_union_holds_each_pack_once_with_argo_cd_first_and_tenir_last() {
@@ -94,6 +97,7 @@ mod tests {
             Needs::of([WorkloadType::Agent]).packs(),
             [ARGO_CD, AGENT_SUBSTRATE, WORKER_POOL, DOOR, TENIR]
         );
+        assert_eq!(Needs::of([WorkloadType::Model]).packs(), [ARGO_CD, TENIR]);
         assert_eq!(
             Needs::of(TYPES).packs(),
             [ARGO_CD, AGENT_SUBSTRATE, WORKER_POOL, AX, DOOR, TENIR]
@@ -104,7 +108,7 @@ mod tests {
     fn a_type_that_needs_no_pack_of_its_own_still_needs_argo_cd_and_tenir() {
         let table = |kind| match kind {
             WorkloadType::Task => of(kind),
-            WorkloadType::Agent => &[],
+            WorkloadType::Agent | WorkloadType::Model => &[],
         };
         let alone = Needs::by(table, [WorkloadType::Agent]);
         assert_eq!(alone.packs(), [ARGO_CD, TENIR]);

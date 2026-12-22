@@ -1,0 +1,24 @@
+# expect: models[0].name | support/support-assistant is placed more than once
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.9.0
+workloads:
+  - workload: support/support-assistant
+    image: ghcr.io/acme/assistant@sha256:6161616161616161616161616161616161616161616161616161616161616161
+    original: ghcr.io/acme/assistant@sha256:6060606060606060606060606060606060606060606060606060606060606060
+    command: [/run]
+    finishWithin: 10m
+    allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }
+models:
+  - team: support
+    name: support-assistant
+    versions:
+      - id: 5e4673b0
+        source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
+        gpu: { type: nvidia-h100-80gb, count: 1 }
+        maxModelLen: 131072
+        router: blind
+        replicas: 1
+        weight: 100
+        phase: serving

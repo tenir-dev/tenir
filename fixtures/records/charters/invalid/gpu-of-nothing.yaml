@@ -1,0 +1,31 @@
+# expect: gpus.nvidia-h100-80gb.memory | must be more than zero
+# expect: gpus.nvidia-h100-80gb.cpuPerGpu | must be more than zero
+# expect: gpus.nvidia-h100-80gb.memoryPerGpu | must be more than zero
+# expect: gpus.nvidia-h100-80gb.perNode | must be at least 1
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams: { support: [sam] }
+mayRun: [{ type: model, sandbox: none }]
+gpus:
+  nvidia-h100-80gb:
+    nodes: { cloud.google.com/gke-accelerator: nvidia-h100-80gb }
+    memory: 0
+    perNode: 0
+    cpuPerGpu: 0
+    memoryPerGpu: 0
+allocations:
+  support: { cpu: "4", memory: 8Gi, atOnce: 2, gpus: { nvidia-h100-80gb: 6 } }
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask

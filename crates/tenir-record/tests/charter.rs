@@ -148,3 +148,38 @@ fn the_registry_block_names_what_the_older_form_fixed() {
 
     assert!(charter("minimal.yaml").registry().is_none());
 }
+
+#[test]
+fn a_charter_speaks_of_models_only_once_it_lets_them_run() {
+    let charters = common::assert_all_load::<Charter>("charters/valid");
+    let charter = |file: &str| {
+        &charters
+            .iter()
+            .find(|(path, _)| path.file_name().is_some_and(|f| f == file))
+            .unwrap()
+            .1
+    };
+    let (climb, expose) = (AuthorityClass::ModelClimb, AuthorityClass::ModelExpose);
+    let support = Name::new("support").unwrap();
+    let h100 = Name::new("nvidia-h100-80gb").unwrap();
+
+    let models = charter("models.yaml");
+    assert!(models.allows(WorkloadType::Model, Sandbox::None));
+    assert!(!models.allows(WorkloadType::Model, Sandbox::Gvisor));
+    assert_eq!(models.authority(climb), Authority::Alone);
+    assert_eq!(models.authority(expose), Authority::Never);
+    let share = models.team_allocation(&support).unwrap();
+    assert_eq!(share.gpus[&h100], 6);
+    assert_eq!(share.proofs.as_ref().unwrap().gpu_hours_per_week, 12);
+
+    let smallest = charter("models-smallest.yaml");
+    assert_eq!(smallest.authority(climb), Authority::Ask);
+    assert_eq!(smallest.authority(expose), Authority::Ask);
+    assert_eq!(smallest.classes().count(), AuthorityClass::ALL.len());
+
+    let before = charter("lab.yaml");
+    assert_eq!(before.authority(climb), Authority::Ask);
+    let classes: Vec<AuthorityClass> = before.classes().collect();
+    assert!(!classes.contains(&climb) && !classes.contains(&expose));
+    assert_eq!(classes.len(), AuthorityClass::ALL.len() - 2);
+}

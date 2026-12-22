@@ -455,7 +455,7 @@
       "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
     },
     "WorkloadType": {
-      "description": "The kinds of workload: a task runs to its end, and an agent serves HTTP\nuntil it is retired.",
+      "description": "The kinds of workload: a task runs to its end, an agent serves HTTP until\nit is retired, and a model answers prompts until it is retired.",
       "oneOf": [
         {
           "description": "An image that runs to its end, on a schedule or on demand.",
@@ -466,6 +466,11 @@
           "description": "An image that serves HTTP, run as one actor for each session or\ntenant.",
           "type": "string",
           "const": "agent"
+        },
+        {
+          "description": "A model that Tenir serves on the team's GPUs. The team brings no\nimage: it names the model, and Tenir runs it.",
+          "type": "string",
+          "const": "model"
         }
       ]
     }

@@ -14,6 +14,7 @@ pub mod charter;
 pub mod class;
 pub mod decision;
 pub mod layout;
+pub mod model;
 pub mod name;
 pub mod parse;
 pub mod patch;

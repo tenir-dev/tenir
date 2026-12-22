@@ -4,6 +4,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Added
+
+- The record can say what serving a model needs, before Tenir serves one: a charter lets a team serve models (`mayRun: [{ type: model, sandbox: none }]`), describes the cluster's GPUs under `gpus`, gives a team some of them and a week's limit for proofs, and names where the models' files are and the cluster's own Prometheus. Until models are ready, the gate refuses one and says so. A charter you have stays valid as it is.
+
 ## [0.9.0] - 2026-12-19
 
 **0.9.0 keeps agents as long-running services: a team declares an image that serves HTTP, and Tenir drafts it, tries it, places it behind the door with the team's session driver, and proves it with its scenarios. A platform that runs 0.8.2 moves to it with no change to its charter or its record, and a platform of tasks alone keeps its plan.** The keeper of 0.8.2 finds 0.9.0 among the tags of the repository its own image comes from and opens Tenir's move. Every record file valid before stays valid; a task whose `run` is empty loses its empty `run:` key when Tenir next writes its file.

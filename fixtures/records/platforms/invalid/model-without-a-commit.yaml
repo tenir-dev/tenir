@@ -1,0 +1,26 @@
+# expect: models[0].versions[0].source | names the revision main, which can move
+# expect: models[0].versions[1].source | names no revision
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.9.0
+models:
+  - team: support
+    name: support-assistant
+    versions:
+      - id: c34213af
+        source: hf://Qwen/Qwen3-8B:main
+        gpu: { type: nvidia-h100-80gb, count: 1 }
+        maxModelLen: 131072
+        router: blind
+        replicas: 1
+        weight: 100
+        phase: serving
+      - id: b4371f0c
+        source: hf://Qwen/Qwen3-8B
+        gpu: { type: nvidia-h100-80gb, count: 1 }
+        maxModelLen: 131072
+        router: blind
+        replicas: 1
+        weight: 0
+        phase: proving

@@ -1,0 +1,28 @@
+# A version that takes over from another, which ends the answers it began.
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.9.0
+models:
+  - team: support
+    name: support-assistant
+    versions:
+      - id: 5e4673b0
+        source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
+        gpu: { type: nvidia-h100-80gb, count: 1 }
+        maxModelLen: 131072
+        router: blind
+        replicas: 1
+        weight: 20
+        phase: leaving
+      - id: fa78ff25
+        source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
+        gpu: { type: nvidia-h100-80gb, count: 1 }
+        maxModelLen: 131072
+        router: cacheAware
+        cpuTier: 60Gi
+        kvCache: fp8
+        mtp: 1
+        replicas: 1
+        weight: 80
+        phase: serving

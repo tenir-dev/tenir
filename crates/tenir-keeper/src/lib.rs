@@ -1098,6 +1098,9 @@ where
             if dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared {
                 continue;
             }
+            if !declare::drafts(dir.workload.workload_type) {
+                continue;
+            }
             // A head whose trial refused the image is not tried again: the
             // refusal on its pull request says so, after a restart too.
             if trying::refused_on(&comments, charter, &status.head) {
@@ -1169,7 +1172,7 @@ where
             // and tries again, as for a task.
             let is_agent = match dir.workload.workload_type {
                 WorkloadType::Agent => true,
-                WorkloadType::Task => false,
+                WorkloadType::Task | WorkloadType::Model => false,
             };
             if is_agent {
                 // What the keeper takes of the image stays within an
@@ -3231,6 +3234,7 @@ where
                 components: Vec::new(),
                 workloads: Vec::new(),
                 agents: Vec::new(),
+                models: Vec::new(),
             });
         // A first build under way is one change: its steps are checked in
         // order, and it ends, done or undone whole, in one pull request.
