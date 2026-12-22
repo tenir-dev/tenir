@@ -17,7 +17,8 @@ The rights that hold this, all rendered from the `tenir` pack and the renderer:
 
 | Grant | What it allows |
 | --- | --- |
-| ClusterRole `tenir-reader` | `get`, `list` and `watch` on the core group without `secrets`, and on a fixed list of other groups, none of which holds Secrets. No write. |
+| ClusterRole `tenir-reader` | `get`, `list` and `watch` on the core group without `secrets`, and on a fixed list of other groups, none of which holds Secrets. On a platform that has KServe, also on the kinds a model is served with, each by name. No write. |
+| Role `tenir-keeper-pin` in Argo CD's namespace | `patch` on Tenir's applications, by name, to pin them to the commit the keeper accepted. |
 | Role `tenir-keeper` in `tenir-system` | Jobs, CronJobs and ConfigMaps; deleting pods; reading pod logs; events and leases. Secrets only by name: the webhook Secrets the charter's `notify` names, and no other. |
 | Role `tenir-keeper-runs` in each runs namespace | `create` on Jobs, and nothing else. |
 | Pod Security on `tenir-system` | The `restricted` level is enforced, so a Job the keeper makes cannot mount the node. |

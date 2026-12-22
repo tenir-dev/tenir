@@ -1915,17 +1915,33 @@ fn models_have_a_project_and_an_application_once_kserve_is_installed() {
 
     let rights = objects(&tree, files[2]);
     let reader = object(&rights, "ClusterRole", "tenir-reader");
-    let rule = reader["rules"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| {
-            r["apiGroups"]
-                .as_array()
-                .is_some_and(|groups| groups.contains(&"serving.kserve.io".into()))
-        })
-        .expect("the keeper reads the models' kinds");
-    assert_eq!(rule["verbs"], serde_json::json!(["get", "list", "watch"]));
+    // Each kind by name: another kind of these groups can hold a credential.
+    let mut read = BTreeMap::new();
+    for rule in reader["rules"].as_array().unwrap() {
+        for group in rule["apiGroups"].as_array().into_iter().flatten() {
+            read.insert(group.as_str().unwrap(), rule);
+        }
+    }
+    for (group, kinds) in [
+        ("cert-manager.io", &["certificates", "issuers"][..]),
+        ("inference.networking.k8s.io", &["inferencepools"]),
+        ("keda.sh", &["scaledobjects"]),
+        ("llm-d.ai", &["inferenceobjectives"]),
+        (
+            "serving.kserve.io",
+            &["llminferenceserviceconfigs", "llminferenceservices"],
+        ),
+    ] {
+        assert_eq!(
+            read[group]["resources"],
+            serde_json::json!(kinds),
+            "{group}"
+        );
+        assert_eq!(
+            read[group]["verbs"],
+            serde_json::json!(["get", "list", "watch"])
+        );
+    }
 
     // Nothing else of the three files changes.
     let without = |objects: Vec<Value>| -> Vec<Value> {

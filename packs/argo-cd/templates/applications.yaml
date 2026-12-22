@@ -77,7 +77,10 @@ spec:
 {%- if "kserve" in installed %}
 {#- The models' application is apart from tenir-apps, so that a model that is
     slow to start holds up no task. As the project does, it comes and goes with
-    KServe. It has no finalizer, so what it applied stays when it goes. #}
+    KServe. It has no finalizer, so what it applied stays when it goes. It
+    starts at the record's branch, and the keeper pins it at its next tick, as
+    it does the others: until then it applies what is on the branch, judged or
+    not, within what its project admits. #}
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
@@ -107,6 +110,13 @@ spec:
       allowEmpty: true
     syncOptions:
       - ApplyOutOfSyncOnly=true
+    # When the record is applied to an empty cluster, the models' kinds and
+    # namespaces come some minutes after this application. It tries for about
+    # half an hour, and not for ever: a sync that is tried again keeps its
+    # commit, so a newer one waits behind it.
+    retry:
+      limit: 6
+      backoff: { duration: 30s, factor: 2, maxDuration: 10m }
 ---
 {%- endif %}
 # The keeper's one right in Argo CD's namespace: to pin Tenir's
