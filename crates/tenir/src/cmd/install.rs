@@ -19,6 +19,14 @@ use tenir_packs::render::{ArgoCd, render_bootstrap};
 use tenir_record::platform::{Component, Parameter, Platform, PlatformKind};
 use tenir_record::{Name, RecordPath, Snapshot, Version};
 
+/// The second namespace of Agent Substrate's, whose name its installer
+/// fixes.
+pub(crate) const POD_CERTIFICATES: &str = "podcertificate-controller-system";
+
+/// The guide to an empty cluster, for a person who has the program alone.
+pub(crate) const UNINSTALLING: &str =
+    "https://github.com/tenir-dev/tenir/blob/main/docs/guides/uninstalling.md";
+
 const SECRETS: &str = include_str!("../../assets/install/secrets.yaml");
 const ARGO_CD_REPOSITORY: &str = include_str!("../../assets/install/argo-cd-repository.yaml");
 
@@ -151,6 +159,99 @@ pub(crate) fn namespace(packs: &tenir_packs::Index, pack: &str) -> String {
         .unwrap_or_default()
 }
 
+/// What a removal takes off the cluster, as a person knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Part {
+    /// Argo CD's applications and projects of the record.
+    Applications,
+    /// The keeper, in Tenir's namespace.
+    Keeper,
+    /// What the keeper may do outside its namespace.
+    Rights,
+}
+
+/// Objects that go together: one command for a person, one or more requests
+/// for `tenir onboard down`.
+#[derive(Debug)]
+pub(crate) struct Removal {
+    pub part: Part,
+    pub api_version: &'static str,
+    /// The kinds, each with its resource's name, in the order they go.
+    pub kinds: &'static [(&'static str, &'static str)],
+    pub namespace: Option<String>,
+    pub names: Vec<String>,
+}
+
+impl Removal {
+    /// The command that deletes them all, such as `kubectl -n argocd delete
+    /// role tenir-keeper-pin --ignore-not-found`.
+    fn command(&self) -> String {
+        let namespace = self
+            .namespace
+            .as_ref()
+            .map(|n| format!("-n {n} "))
+            .unwrap_or_default();
+        let kinds: Vec<String> = self.kinds.iter().map(|(k, _)| k.to_lowercase()).collect();
+        format!(
+            "kubectl {namespace}delete {} {} --ignore-not-found",
+            kinds.join(","),
+            self.names.join(" ")
+        )
+    }
+}
+
+/// Everything that removes Tenir from a cluster, in order: what `tenir
+/// install --uninstall` prints, and what `tenir onboard down` deletes. Argo
+/// CD stops applying the record first, so that it puts nothing back.
+pub(crate) fn removals() -> anyhow::Result<Vec<Removal>> {
+    const ARGO_CD: &str = "argoproj.io/v1alpha1";
+    const RBAC: &str = "rbac.authorization.k8s.io/v1";
+    let packs = super::packs()?;
+    let argo = namespace(&packs, "argo-cd");
+    let tenir = namespace(&packs, "tenir");
+    let both = || vec!["tenir-system".to_owned(), "tenir-apps".to_owned()];
+    Ok(vec![
+        Removal {
+            part: Part::Applications,
+            api_version: ARGO_CD,
+            kinds: &[("Application", "applications")],
+            namespace: Some(argo.clone()),
+            names: both(),
+        },
+        Removal {
+            part: Part::Applications,
+            api_version: ARGO_CD,
+            kinds: &[("AppProject", "appprojects")],
+            namespace: Some(argo.clone()),
+            names: both(),
+        },
+        Removal {
+            part: Part::Rights,
+            api_version: RBAC,
+            kinds: &[("RoleBinding", "rolebindings"), ("Role", "roles")],
+            namespace: Some(argo),
+            names: vec!["tenir-keeper-pin".to_owned()],
+        },
+        Removal {
+            part: Part::Keeper,
+            api_version: "v1",
+            kinds: &[("Namespace", "namespaces")],
+            namespace: None,
+            names: vec![tenir],
+        },
+        Removal {
+            part: Part::Rights,
+            api_version: RBAC,
+            kinds: &[
+                ("ClusterRoleBinding", "clusterrolebindings"),
+                ("ClusterRole", "clusterroles"),
+            ],
+            namespace: None,
+            names: vec!["tenir-reader".to_owned()],
+        },
+    ])
+}
+
 /// What to delete, in order, to remove Tenir from a cluster, and what stays.
 /// Removing Tenir stops the keeping, not the work.
 pub fn uninstall(args: &Install) -> anyhow::Result<String> {
@@ -158,7 +259,15 @@ pub fn uninstall(args: &Install) -> anyhow::Result<String> {
         Name::new(args.cluster.as_str()).map_err(|e| anyhow::anyhow!("--cluster: {e}"))?;
     let packs = super::packs()?;
     let argo = namespace(&packs, "argo-cd");
-    let tenir = namespace(&packs, "tenir");
+    let (mut following, mut keeping) = (String::new(), String::new());
+    let mut keeper = false;
+    for removal in removals()? {
+        // The keeper's namespace begins the second step.
+        keeper |= removal.part == Part::Keeper;
+        let step = if keeper { &mut keeping } else { &mut following };
+        step.push_str(&removal.command());
+        step.push('\n');
+    }
     let argo_stays = match args.gitops {
         Gitops::ArgoCd => format!(
             "# - Argo CD, in {argo}, as it was before Tenir. It no longer applies the record."
@@ -174,13 +283,10 @@ pub fn uninstall(args: &Install) -> anyhow::Result<String> {
          \n\
          # 1. Argo CD stops applying the record. Its applications carry no finalizer,\n\
          #    so the objects they applied stay as they are.\n\
-         kubectl -n {argo} delete application tenir-system tenir-apps --ignore-not-found\n\
-         kubectl -n {argo} delete appproject tenir-system tenir-apps --ignore-not-found\n\
-         kubectl -n {argo} delete rolebinding,role tenir-keeper-pin --ignore-not-found\n\
+         {following}\
          \n\
          # 2. The keeper, its settings, its Secrets and its accounts.\n\
-         kubectl delete namespace {tenir} --ignore-not-found\n\
-         kubectl delete clusterrolebinding,clusterrole tenir-reader --ignore-not-found\n\
+         {keeping}\
          \n\
          # What stays, and keeps working:\n\
          # - The scheduled runs: each workload's CronJob in its team's runs namespace,\n\
@@ -193,7 +299,6 @@ pub fn uninstall(args: &Install) -> anyhow::Result<String> {
          #   and, cluster-wide, the guard on that right. The agents placed and let in\n\
          #   keep answering their callers. Changes merged to the record no longer\n\
          #   reach them, and an agent still marked to be tried serves nobody.\n\
-         #   docs/guides/uninstalling.md says how to take them off.\n\
          # - Agent Substrate, AX, the worker pool and the credential provider's policy,\n\
          #   as the record last rendered them, with one cluster-wide grant:\n\
          #   tenir-agent-substrate-installer, which binds cluster-admin to\n\
@@ -201,11 +306,15 @@ pub fn uninstall(args: &Install) -> anyhow::Result<String> {
          #   and upgrade Jobs. Delete it, and the tenir-install namespace, once\n\
          #   nothing will install or upgrade Agent Substrate again.\n\
          {argo_stays}\n\
+         # - In {argo}, the Secret tenir-record-repository, which Argo CD read the record\n\
+         #   with: it holds the private key of Tenir's GitHub App. To delete it:\n\
+         #   kubectl -n {argo} delete secret tenir-record-repository\n\
          # - The grants the platform gave the keeper's account, tenir-keeper-egress-log\n\
          #   and the trial access in the worker pool's namespace. They name an account\n\
          #   that is gone.\n\
          # - The record repository. Its platform/{cluster}/REBUILD.md rebuilds the\n\
          #   platform on an empty cluster without Tenir.\n\
+         # To remove what stays too: {UNINSTALLING}\n\
          #\n\
          # What stops: proofs, repairs, decisions, notifications, drafts and their\n\
          # retirement, and runs on demand with `tenir run`.\n"

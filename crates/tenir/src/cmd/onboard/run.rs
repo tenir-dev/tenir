@@ -738,6 +738,18 @@ impl Release<'_> {
         {
             return Ok(Outcome::Waits(why));
         }
+        // After `down`, Kubernetes can still be deleting Tenir's namespace,
+        // which takes nothing new until it is gone.
+        if let Some(why) = super::down::leaving(
+            state.chosen.kubeconfig.as_deref(),
+            &context,
+            &chosen.cluster,
+            self.env.say,
+        )
+        .await?
+        {
+            return Ok(Outcome::Waits(why));
+        }
         let question = format!(
             "Apply Tenir's bootstrap manifests to the cluster {}?",
             chosen.cluster
@@ -869,26 +881,7 @@ impl Release<'_> {
     /// person's own sign-in, the gate's app, and Tenir's bot.
     async fn to_kept(&self, state: &State) -> anyhow::Result<super::approve::Ctx> {
         let chosen = &self.plan.chosen;
-        let (Some(record), Some(verify), Some(tenir)) = (
-            state.record.clone(),
-            state.apps.verify.clone(),
-            state.apps.tenir.clone(),
-        ) else {
-            anyhow::bail!("the record repository and the two apps are not made yet");
-        };
-        let sign_in = crate::cmd::login::identity().await?;
-        Ok(super::approve::Ctx {
-            record: super::pulls::Record {
-                github: super::gh::GitHub::signed_in(&self.env.api, &sign_in).await?,
-                repository: record.repository,
-                login: sign_in.login,
-                verify_app: verify.id,
-                cluster: chosen.cluster.clone(),
-            },
-            bot: format!("{}[bot]", tenir.slug),
-            team: chosen.team.clone(),
-            since: state.done.get(StepId::Preflight.name()).map(|d| d.at),
-        })
+        super::approve::Ctx::of(state, &self.env.api, &chosen.cluster, &chosen.team).await
     }
 
     /// The person's cluster, read through their context with preflight,

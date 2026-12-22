@@ -813,12 +813,15 @@ where
                         .any(|s| s.objects.iter().any(|o| o.is(applied)))
                 })
         };
-        // A step's time to be applied runs from the later of the build's
-        // merge and the previous step's pass.
+        // A step's time to be applied runs from the latest of the build's
+        // merge, the previous step's pass, and when Argo CD was given the
+        // application: a build that Tenir was taken off in the middle of
+        // goes on once Tenir is installed again, however long after.
         let mut since = match branch::branch(&self.host, &format!("{prefix}{id}")).await? {
             Branch::Merged(found) => found.merged_at.unwrap_or(entry.opened_at),
             _ => entry.opened_at,
         };
+        since = since.max(self.followed_since().await.unwrap_or(since));
         for (index, step) in steps.iter().enumerate() {
             let held = self
                 .build_checks

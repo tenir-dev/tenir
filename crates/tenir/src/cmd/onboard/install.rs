@@ -8,8 +8,8 @@
 //! by hand. The registry's Secrets are the person's: the keeper and Tenir's
 //! service accounts name them, and Tenir writes none. Then it waits until the keeper is ready, and keeps where it
 //! answers: its Service, which a later command reaches through a
-//! port-forward of the person's own. `down` removes what `tenir install
-//! --uninstall` lists, through the same context, and nothing else.
+//! port-forward of the person's own. [`remove`] deletes what `tenir install
+//! --uninstall` lists, and nothing else.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use super::record;
 use super::state::App;
 use crate::cmd::apply;
-use crate::cmd::install::{self as bootstrap, Gitops, Install};
+use crate::cmd::install::{self as bootstrap, Gitops, Install, Part};
 use crate::cmd::login::{Keeper, KeeperService};
 
 /// The keeper's Deployment and Service, as `tenir install` names them.
@@ -188,70 +188,40 @@ fn with_credentials(objects: Vec<Value>, inputs: &Inputs<'_>) -> anyhow::Result<
     Ok(with)
 }
 
-/// What `tenir install --uninstall` lists, deleted through the context, in
-/// its order: Argo CD's applications and projects of the record, then the
-/// keeper's namespace and its cluster-wide reader. What the record built
-/// stays, and so do the cluster and Argo CD. The objects deleted, by name.
-pub async fn remove(
-    kubeconfig: Option<&Path>,
-    context: &str,
-    say: &dyn Fn(&str),
-) -> anyhow::Result<Vec<String>> {
-    let packs = crate::cmd::packs()?;
-    let argo = bootstrap::namespace(&packs, "argo-cd");
-    let tenir = bootstrap::namespace(&packs, "tenir");
-    let (client, server) = apply::client(kubeconfig, context).await?;
-    say(&format!(
-        "removing what Tenir installed from {server}, through the context {context}"
-    ));
-    let argo_cd = "argoproj.io/v1alpha1";
-    let rbac = "rbac.authorization.k8s.io/v1";
-    let objects: [(&str, &str, &str, Option<&str>, &str); 7] = [
-        (
-            argo_cd,
-            "Application",
-            "applications",
-            Some(&argo),
-            "tenir-system",
-        ),
-        (
-            argo_cd,
-            "Application",
-            "applications",
-            Some(&argo),
-            "tenir-apps",
-        ),
-        (
-            argo_cd,
-            "AppProject",
-            "appprojects",
-            Some(&argo),
-            "tenir-system",
-        ),
-        (
-            argo_cd,
-            "AppProject",
-            "appprojects",
-            Some(&argo),
-            "tenir-apps",
-        ),
-        ("v1", "Namespace", "namespaces", None, &tenir),
-        (
-            rbac,
-            "ClusterRoleBinding",
-            "clusterrolebindings",
-            None,
-            "tenir-reader",
-        ),
-        (rbac, "ClusterRole", "clusterroles", None, "tenir-reader"),
-    ];
+/// Deletes what `tenir install --uninstall` lists, in its order, and gives
+/// the parts that something of was there. What the record built stays, and
+/// so do the cluster and Argo CD. A deletion that fails says what went
+/// before it.
+pub async fn remove(client: &kube::Client) -> anyhow::Result<Vec<Part>> {
     let mut gone = Vec::new();
-    for (api_version, kind, plural, namespace, name) in objects {
-        if apply::delete(&client, api_version, kind, plural, namespace, name).await? {
-            gone.push(match namespace {
-                Some(namespace) => format!("{kind} {namespace}/{name}"),
-                None => format!("{kind} {name}"),
-            });
+    let mut names: Vec<String> = Vec::new();
+    for removal in bootstrap::removals()? {
+        let namespace = removal.namespace.as_deref();
+        for (kind, plural) in removal.kinds {
+            for name in &removal.names {
+                let there =
+                    apply::delete(client, removal.api_version, kind, plural, namespace, name)
+                        .await
+                        .with_context(|| {
+                            if names.is_empty() {
+                                "nothing was removed".to_owned()
+                            } else {
+                                format!(
+                                    "Tenir is only partly removed: {} went. Once the cause is fixed, run tenir onboard down again",
+                                    names.join(", ")
+                                )
+                            }
+                        })?;
+                if there {
+                    names.push(match namespace {
+                        Some(namespace) => format!("{kind} {namespace}/{name}"),
+                        None => format!("{kind} {name}"),
+                    });
+                    if !gone.contains(&removal.part) {
+                        gone.push(removal.part);
+                    }
+                }
+            }
         }
     }
     Ok(gone)

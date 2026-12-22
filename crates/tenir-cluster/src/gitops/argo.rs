@@ -37,12 +37,14 @@ impl<'r> ArgoCd<'r> {
     }
 
     async fn application(&self, app: &AppRef) -> Result<Value, Error> {
-        Ok(self
-            .reader
+        Ok(self.found(app).await?.data)
+    }
+
+    async fn found(&self, app: &AppRef) -> Result<DynamicObject, Error> {
+        self.reader
             .get_dynamic(&applications(), Some(&app.namespace), &app.name)
             .await?
-            .ok_or_else(|| Error::Missing(format!("application {}/{}", app.namespace, app.name)))?
-            .data)
+            .ok_or_else(|| Error::Missing(format!("application {}/{}", app.namespace, app.name)))
     }
 }
 
@@ -132,6 +134,12 @@ impl GitOpsEngine for ArgoCd<'_> {
         api.patch(&app.name, &PatchParams::default(), &Patch::Merge(&patch))
             .await?;
         Ok(())
+    }
+
+    /// When the Application was made.
+    async fn since(&self, app: &AppRef) -> Result<Option<jiff::Timestamp>, Error> {
+        let made = self.found(app).await?.metadata.creation_timestamp;
+        Ok(made.and_then(|t| jiff::Timestamp::from_second(t.0.as_second()).ok()))
     }
 
     async fn applied(&self, app: &AppRef, revision: &str) -> Result<Applied, Error> {

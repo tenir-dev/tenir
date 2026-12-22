@@ -46,7 +46,7 @@ The rest of the platform requests:
 | The worker pool of `tenir onboard`'s charter: three workers of 750m and 1 GiB | 2250m | 3072 MiB |
 | The platform, with Agent Substrate | 4950m | about 5.7 GiB |
 
-`tenir preflight` adds these up and reports them as one requirement, `platform/room`, with the worker pool that the charter's allocations make room for, or, without a charter, the pool's one worker for AX's canary. [Packs](packs.md#room-for-the-whole-platform) says how it sizes the pool. Kubernetes' own pods come on top, and the pods that request nothing still use memory. That is why the [quickstart](../quickstart.md) asks for about 6 CPUs and 8 GiB free.
+`tenir preflight` adds these up and reports them as one requirement, `platform/room`, with the worker pool that the charter's allocations make room for, or, without a charter, the pool's one worker for AX's canary. What runs already is not counted again. [Packs](packs.md#room-for-the-whole-platform) says how it sizes the pool. Kubernetes' own pods come on top, and the pods that request nothing still use memory. That is why the [quickstart](../quickstart.md) asks for about 6 CPUs and 8 GiB free.
 
 ## The exit record
 

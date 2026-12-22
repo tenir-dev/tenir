@@ -328,7 +328,7 @@ From then on, Tenir keeps it. When a promise stops holding, Tenir says why on th
 
 ## Clean up
 
-> `tenir onboard down` removes from the cluster what `tenir install --uninstall` lists, through the context onboarding installed Tenir through. It deletes no cluster: the cluster, its registry and what the platform built stay.
+> `tenir onboard down` removes from the cluster what `tenir install --uninstall` lists, through the context onboarding installed Tenir through. The platform it built stays, and it says whether that is ready.
 
 To take Tenir off the cluster, see [Uninstalling](uninstalling.md). The cluster, the registry and the bucket stay yours, and so do the record repository and the two GitHub apps, until you delete them.
 

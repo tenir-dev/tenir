@@ -606,13 +606,7 @@ If a step fails, answering `retry` runs the step again: Tenir deletes its Jobs, 
 tenir onboard down --context gke_<project>_<zone>_<cluster>
 ```
 
-It asks first, unless you pass `--yes`. In the test it said:
-
-```text
-Removed from tenir, through the context <context>: Application argocd/tenir-system, Application argocd/tenir-apps, AppProject argocd/tenir-system, AppProject argocd/tenir-apps, Namespace tenir-system, ClusterRoleBinding tenir-reader, ClusterRole tenir-reader. The cluster, the registry and the record stay, and tenir onboard installs Tenir again.
-```
-
-With `tenir-system` went the registry's Secrets that you made there in [step 4](#4-onboard), `tenir-registry-push` and `tenir-registry-read`, which 0.8.2 did not say. To install Tenir again, make them again first. In the test, `tenir onboard` run again stopped at the step `install` on preflight's finding, which named them but gave no command ([#269](https://github.com/tenir-dev/tenir/issues/269)). `tenir onboard down` now names them among what goes, and the finding gives the `kubectl` commands that make them.
+It asks first, unless you pass `--yes`, and says what was removed, what stays, whether what stays is ready, and what to do next. With `tenir-system` go the registry's Secrets that you made there in [step 4](#4-onboard), `tenir-registry-push` and `tenir-registry-read`. To put Tenir back, run `tenir onboard` again: it gives the `kubectl` commands that make them again, then installs Tenir.
 
 It removes Tenir only, not the platform. These stay:
 
@@ -620,7 +614,7 @@ It removes Tenir only, not the platform. These stay:
 - the images in your registry, and the bucket;
 - the record repository and the two apps on GitHub.
 
-[Uninstalling](uninstalling.md) says what each of these does and how to remove it. To remove everything Google holds, run `tofu destroy` with the same variables, in the folder that holds the state. GKE keeps the disks of the volumes when a cluster is deleted, so the tested setup's clean-up deleted those disks too. Check for them.
+[Uninstalling](uninstalling.md#remove-what-stays) says what each of these holds, and gives the commands that remove them in order. To remove everything Google holds, do that first, then run `tofu destroy` with the same variables, in the folder that holds the state. GKE keeps the disks of the volumes when a cluster is deleted with its claims still there, and bills for them: the tested setup's clean-up deleted those disks by hand. Check for them.
 
 ## Related
 

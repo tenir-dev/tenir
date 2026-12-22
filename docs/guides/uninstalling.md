@@ -1,20 +1,44 @@
 # Uninstalling Tenir
 
-This guide takes Tenir off a cluster, and says what stays and what stops. It is for ops: the people who installed Tenir and may delete namespaces and cluster roles.
+This guide takes Tenir off a cluster, says what stays and what stops, and then, if you want everything gone, takes you to an empty cluster. It is for ops: the people who installed Tenir and may delete namespaces and cluster roles.
 
-Tenir keeps a cluster's agent platform; it does not run the work. Removing it stops the keeping and leaves the work running. Scheduled runs go on, the agents that Tenir placed and let in keep answering their callers, and the record repository holds enough to rebuild the platform without Tenir. An agent still tried before it serves when the keeper goes, its entry in `platform.yaml` marked `trying: true`, serves nobody for good: its file lists only the team's trial account as its caller, and only the keeper lets the callers in.
+Tenir keeps a cluster's agent platform; it does not run the work. So there are two steps, and the first is enough for most:
 
-## With one command
+1. [Take Tenir off](#take-tenir-off). The platform it built stays, and the work goes on. You can put Tenir back at any time.
+2. [Remove what stays](#remove-what-stays). This deletes the platform, its databases and the teams' work, and cannot be undone.
 
-On a cluster that `tenir onboard` set up, `tenir onboard down` deletes what the commands on this page delete, except the Role and the RoleBinding `tenir-keeper-pin` in `argocd` ([#298](https://github.com/tenir-dev/tenir/issues/298)): the third command of step 1 below removes those. It goes through the context that onboarding was given, and asks first unless you pass `--yes`.
+## Take Tenir off
+
+On a cluster that `tenir onboard` set up:
 
 ```bash
 tenir onboard down
 ```
 
-To see each command first, or on a cluster that was set up by hand, print the commands and run them yourself.
+It asks first, unless you pass `--yes`, and goes through the context that onboarding was given. Then it says what was removed, what stays, whether what stays is ready, and what to do next:
 
-## Print the commands
+```text
+Tenir is off lab.
+Removed: the keeper, with its namespace tenir-system and the Secrets in it; its rights on the cluster; Argo CD's applications and projects of the record.
+Stays: Agent Substrate, AX, the workers and Argo CD, all ready. The registry and the record stay too. 1 scheduled task goes on as before.
+Next: nothing needs doing. tenir onboard puts Tenir back. It gives the command that makes the registry's Secret tenir-registry-push again. To remove what stays too: https://github.com/tenir-dev/tenir/blob/main/docs/guides/uninstalling.md
+```
+
+Some things only Tenir can finish. When one of them is under way, `down` says so before it removes anything, with `--yes` too:
+
+| What it finds | What happens without Tenir | To have it finished first |
+| --- | --- | --- |
+| The first build failed, and the pull request that undoes it has not merged | Nothing undoes the build: what it installed stays, half installed | Run `tenir onboard`, approve the pull request, and run `down` once it has merged |
+| The first build is under way | It stops where it is. Nothing checks or undoes it | Run `tenir onboard` until the build is done |
+| An upgrade, a removal or a change of settings is under way | It stops where it is. If it paused the scheduled tasks, they stay paused | Wait until `tenir status` no longer shows it |
+| An agent is still being tried | It serves nobody | Wait until it serves |
+| Something of the platform is not ready | Nothing repairs it | Find out why first |
+
+You can take Tenir off all the same. `tenir onboard` later puts it back, and it goes on from there.
+
+On a cluster that was set up by hand, or to see each command first, print the commands and run them yourself.
+
+### Print the commands
 
 `tenir install --uninstall` prints the commands for one cluster, in order, with the namespaces of the packs in the release you run. It prints only; nothing is deleted until you run them.
 
@@ -28,7 +52,7 @@ If Argo CD was on the cluster before Tenir, add `--gitops argo-cd`. The commands
 tenir install --cluster lab --uninstall --gitops argo-cd
 ```
 
-## Run them
+### Run them
 
 Run the commands in order, with `kubectl` pointed at the cluster and an identity that may delete namespaces, cluster roles and cluster role bindings. The commands name no context: check which cluster `kubectl` points at first, with `kubectl config current-context`, or add `--context <your-context>` to each. For the cluster `lab` with Tenir 0.9.0's packs they are:
 
@@ -46,7 +70,7 @@ kubectl delete clusterrolebinding,clusterrole tenir-reader --ignore-not-found
 What each step deletes:
 
 1. **Argo CD's applications for the record**, `tenir-system` and `tenir-apps`, and their projects. Argo CD then stops applying the record. The applications carry no finalizer, so deleting them leaves the objects they applied as they are. This step comes first: while Argo CD applies the record, it would put the keeper back. Its third command deletes the Role and the RoleBinding `tenir-keeper-pin`, which let the keeper patch those two applications.
-2. **The keeper**: its namespace, `tenir-system`, with its Deployment, settings, Secrets and accounts. Then its cluster-wide reader, `tenir-reader`. The registry's Secrets that you made in `tenir-system` go with that namespace, whether you run these commands or `tenir onboard down`: make them again before you put Tenir back. The copies of the pull Secret that you made in `tenir-door` and in each team's runs namespace for agents are in other namespaces and stay.
+2. **The keeper**: its namespace, `tenir-system`, with its Deployment, settings, Secrets and accounts. Then its cluster-wide reader, `tenir-reader`. The Secrets that you made in `tenir-system`, such as the registry's, go with that namespace, whether you run these commands or `tenir onboard down`: make them again before you put Tenir back. The copies of the pull Secret that you made in `tenir-door` and in each team's runs namespace for agents are in other namespaces and stay.
 
 ## What stays
 
@@ -69,17 +93,25 @@ What each step deletes:
 - **One cluster-wide grant.** The ClusterRoleBinding `tenir-agent-substrate-installer` binds `cluster-admin` to the service account `agent-substrate-installer` in the namespace `tenir-install`. Agent Substrate's install and upgrade Jobs run under it, and it does not go when they end. Delete it, and the `tenir-install` namespace, once nothing will install or upgrade Agent Substrate again:
 
   ```bash
-  kubectl delete clusterrolebinding tenir-agent-substrate-installer
   kubectl delete namespace tenir-install
+  kubectl delete clusterrolebinding tenir-agent-substrate-installer
   ```
 
-- **Argo CD.** When Tenir installed it, because the cluster had none, it stays in `argocd` and no longer applies the record. Remove it as [Argo CD's own documentation](https://argo-cd.readthedocs.io/en/stable/operator-manual/installation/) says, if nothing else uses it. When Argo CD was there before Tenir, it stays as it was.
+- **Argo CD.** When Tenir installed it, because the cluster had none, it stays in `argocd` and no longer applies the record. When Argo CD was there before Tenir, it stays as it was.
+- **Argo CD's access to the record**: the Secret `tenir-record-repository` in `argocd`. It holds the private key of Tenir's GitHub App. If you do not mean to put Tenir back, delete it:
+
+  ```bash
+  kubectl -n argocd delete secret tenir-record-repository
+  ```
+
 - **Grants the platform gave the keeper's account**: the Role and RoleBinding `tenir-keeper-egress-log` in Agent Substrate's namespace, and the trial access `tenir-trial` in the worker pool's namespace. They name an account that no longer exists.
 - **The record repository.** `platform/<cluster>/REBUILD.md` lists the commands that rebuild the platform on an empty cluster with `kubectl` alone, without Tenir.
 
 ## Taking the agents off
 
-Do this after step 1 above: while Argo CD applies the record, it puts these objects back. And do it only when no caller needs the agents: the door stops answering them. Take the door first, then each team's driver.
+To take off the agents alone, and keep the scheduled runs. To remove everything, go to [Remove what stays](#remove-what-stays) instead.
+
+Do this after Tenir is off: while Argo CD applies the record, it puts these objects back. And do it only when no caller needs the agents: the door stops answering them. Take the door first, then each team's driver.
 
 ```bash
 kubectl delete namespace tenir-door
@@ -109,13 +141,139 @@ Delete the namespace itself only when the team has no scheduled run and you no l
 
 Tenir prints no command for what Agent Substrate holds. The team's atespace and the actors of the agents' sessions stay until you remove them there or remove Agent Substrate. Agent Substrate's router still admits the door's identity, `spiffe://cluster.local/ns/tenir-door/sa/door`, and each team's atespace still makes the account `session-driver` of the team's runs namespace its editor. Until you change that in Agent Substrate or remove it, let nobody make a namespace `tenir-door`, or an account `session-driver` in a runs namespace.
 
+## Remove what stays
+
+This empties the cluster of everything Tenir brought. **It deletes data for good**: read the next section before the first command. Do it only once [Tenir is off](#take-tenir-off): while Argo CD applies the record, it puts back what you delete.
+
+### What holds data
+
+| Where | What it holds | Deleted with |
+| --- | --- | --- |
+| The volume claim `data-postgres-0` in `ate-system`, 500Gi unless the charter sets another size | Agent Substrate's database: the agents' sessions and which snapshot is whose | The namespace `ate-system` |
+| The volume claim `data-ax-postgres-0` in `ax-system`, 10Gi | AX's database: the tasks and their history | The namespace `ax-system` |
+| The Secrets in each `tenir-runs-<team>` | The team's credentials, which you made there | The team's namespace |
+| `/var/lib/ate` on each node | Agent Substrate's cache of images, and its working files | The node itself |
+| Your snapshot bucket | What the agents' sessions kept. Without the database, nothing finds its way in it | Nothing here. You delete it |
+| Your registry | The images Tenir built and pushed | Nothing here. You delete them |
+| The record repository | What the platform was, and each change with its evidence | Nothing here. Keep it, to rebuild from |
+
+To keep a database, back it up before you go on. To see whether the disks go with their claims:
+
+```bash
+kubectl get pv -o custom-columns=CLAIM:.spec.claimRef.namespace,NAME:.spec.claimRef.name,SIZE:.spec.capacity.storage,ON-DELETE:.spec.persistentVolumeReclaimPolicy,VOLUME:.metadata.name
+```
+
+`Delete` means that the disk is deleted with its claim. `Retain` means that it stays, with its data: note its name.
+
+### The commands
+
+Check which cluster `kubectl` points at, with `kubectl config current-context`: these commands name none. Then run them in this order. Each waits until what it deletes is gone. "Not found", and "the server doesn't have a resource type", mean that a thing was not there, as after a build that stopped part way.
+
+1. The agents' door, and each team's namespace, with its schedules, runs and credentials:
+
+   ```bash
+   kubectl delete namespace tenir-door --ignore-not-found
+   kubectl delete namespace -l app.kubernetes.io/managed-by=tenir,tenir.dev/team
+   for policy in $(kubectl get validatingadmissionpolicybinding,validatingadmissionpolicy -o name | grep /tenir-keeper-trial-); do kubectl delete "$policy"; done
+   ```
+
+2. The installer of Agent Substrate, so that no Job of it puts anything back:
+
+   ```bash
+   kubectl delete namespace tenir-install --ignore-not-found
+   kubectl delete clusterrolebinding tenir-agent-substrate-installer --ignore-not-found
+   ```
+
+3. The workers, then their settings. Agent Substrate's controller must still run here: only it lets go of the settings.
+
+   ```bash
+   kubectl delete namespace tenir-workers --ignore-not-found
+   kubectl delete sandboxconfigs.ate.dev --all --timeout=60s
+   ```
+
+   If the second command times out, the controller is not running, as after a build that failed. Let go of the settings yourself:
+
+   ```bash
+   kubectl patch sandboxconfigs.ate.dev gvisor-default --type merge -p '{"metadata":{"finalizers":null}}'
+   ```
+
+4. AX, with its database:
+
+   ```bash
+   kubectl delete namespace ax-system --ignore-not-found
+   ```
+
+5. Agent Substrate, with its database:
+
+   ```bash
+   kubectl delete namespace ate-system podcertificate-controller-system --ignore-not-found
+   kubectl delete crd workerpools.ate.dev sandboxconfigs.ate.dev csidriverconfigs.ate.dev --ignore-not-found
+   kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy sandboxconfig-assets --ignore-not-found
+   kubectl delete clusterrolebinding,clusterrole ate-api-server ate-controller atelet podcert-ate-dev-signer k8s-credential-provider-secret-reader --ignore-not-found
+   kubectl delete clustertrustbundle podidentity.podcert.ate.dev:identity:primary-bundle servicedns.podcert.ate.dev:identity:primary-bundle postgres.podcert.ate.dev:identity:primary-bundle egress-mitm.ate.dev:mitm:primary-bundle --ignore-not-found
+   ```
+
+6. Argo CD, only if Tenir installed it and nothing else uses it: every application that it applies stops being applied, yours too. This lists what it still applies:
+
+   ```bash
+   kubectl get applications.argoproj.io --all-namespaces
+   ```
+
+   If that lists nothing, delete Argo CD:
+
+   ```bash
+   kubectl delete namespace argocd --ignore-not-found
+   kubectl delete crd applications.argoproj.io applicationsets.argoproj.io appprojects.argoproj.io --ignore-not-found
+   kubectl delete clusterrolebinding,clusterrole argocd-application-controller argocd-applicationset-controller argocd-server --ignore-not-found
+   ```
+
+   If Argo CD stays, take the key of Tenir's GitHub App out of it instead:
+
+   ```bash
+   kubectl -n argocd delete secret tenir-record-repository --ignore-not-found
+   ```
+
+7. Check. Both commands print nothing once it is all gone:
+
+   ```bash
+   kubectl get namespace,crd,clusterrole,clusterrolebinding,validatingadmissionpolicy,validatingadmissionpolicybinding -o name | grep -E 'tenir|ate[.-](system|dev)|ate-api-server|ate-controller|atelet|ax-system|podcert|sandboxconfig|k8s-credential-provider'
+   kubectl get clustertrustbundle -o name | grep 'ate.dev'
+   ```
+
+The names are the packs' own. If `platform.yaml` gives a component another `namespace`, use that one.
+
+### What a cloud goes on billing for
+
+Deleting a claim, or even the cluster, does not always stop the bill. Look for these in your cloud's console or its command line:
+
+- **Disks.** A volume whose reclaim policy is `Retain` leaves its disk behind: `kubectl get pv` still lists it, as `Released`, and you delete the disk itself in your cloud. Deleting the cluster before its claims can leave disks too, since what deletes them goes with the cluster. So delete the claims first, as above, and give a disk with `Delete` a minute to go. Then look for disks that no machine uses.
+- **The snapshot bucket**, by what it holds.
+- **The registry**, by the images it holds.
+- **The machines.** An empty cluster costs what it did, until you make it smaller or delete it.
+
+On GitHub, delete the two apps, Tenir's and `tenir-verify`, in your account's or organisation's settings once nothing uses them. On your machine, `~/.config/tenir/` holds their keys, your sign-in and what onboarding chose.
+
+### Bring the platform back from the record
+
+The record says what the platform was. `platform/<cluster>/REBUILD.md` in it says what an empty cluster needs, then lists the `kubectl` commands that build the same components on it, at the same versions, without Tenir. Argo CD is one of them: once you make the Secret that lets it read the record, as `REBUILD.md` shows, it brings back the teams' namespaces and their scheduled tasks.
+
+It does not bring back what was never in Git: the databases, the sessions, the runs' history and the Secrets. Make the Secrets again yourself: the snapshot store's in `ate-system` before Agent Substrate, and each team's credentials in its `tenir-runs-<team>`.
+
 ## What stops
 
 Everything the keeper does: proofs, repairs, decisions, notifications, drafts and their retirement, and runs on demand with `tenir run`. Changes merged into the record after this are not applied, because Argo CD no longer reads it.
 
 ## Putting Tenir back
 
-Install it again with `tenir install`, as the first time, with the same record repository. See [onboarding by hand](onboarding-by-hand.md#7-install-tenir-on-the-cluster).
+Where `tenir onboard` set Tenir up, run it again:
+
+```bash
+tenir onboard
+```
+
+It installs Tenir on the same cluster, through the same context, beside the platform that is there. First it needs the registry's Secret in `tenir-system` again, and it gives the commands that make it. Make any other Secret that you had there yourself, such as [Slack's](slack.md) or [the console's](console.md). If `down` left a build or an upgrade in the middle, Tenir goes on with it: its steps get their whole time again.
+
+By hand, install it with `tenir install`, as the first time, with the same record repository. See [onboarding by hand](onboarding-by-hand.md#7-install-tenir-on-the-cluster).
 
 ## Related
 

@@ -25,8 +25,8 @@ use tenir_cluster::collect::{Collection, Installed};
 use tenir_cluster::{Ask, Collector, Reader};
 use tenir_oci::registry::{Access, CredentialSource, Probe, ProbeReport};
 use tenir_packs::requirements::{
-    Capacity, HeldBack, NamedObject, Node, RegistryAccess, ServerVersion, SnapshotStorageSeen,
-    StorageClass,
+    Capacity, HeldBack, NamedObject, Node, RegistryAccess, Running, ServerVersion,
+    SnapshotStorageSeen, StorageClass,
 };
 use tenir_packs::sizing::{self, PoolSize};
 use tenir_packs::{Finding, Index, Observations, Status, evaluate, platform_room};
@@ -412,7 +412,10 @@ pub(crate) async fn collect(
     storage: Option<&SnapshotStorage>,
 ) -> anyhow::Result<Observed> {
     let index = super::packs()?;
-    let mut ask = Ask::default();
+    let mut ask = Ask {
+        pods_in: pack_namespaces(&index).into_keys().collect(),
+        ..Ask::default()
+    };
     for pack in index.packs() {
         for requirement in &pack.requires {
             if let tenir_packs::Check::ApiResources { group, .. } = &requirement.check
@@ -594,7 +597,7 @@ pub(crate) fn judge(observed: Observed, judging: Judging<'_>) -> anyhow::Result<
 }
 
 fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
-    let observations = observations(&observed);
+    let observations = observations(index, &observed);
     let parameters = parameters(judging.volume);
     let none = BTreeMap::new();
     let mut findings: Vec<Finding> = index
@@ -614,7 +617,8 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
         .filter_map(|f| f.value())
         .collect();
     let platform = platform(&installed);
-    // What is on the cluster already requests its room there already.
+    // What is on the cluster already requests its room there already, in
+    // observations that do not tell its pods apart.
     let there: Vec<&str> = platform.iter().map(|c| c.name).collect();
     findings.push(platform_room(
         index.packs(),
@@ -661,8 +665,54 @@ fn parameters(volume: Option<&DatabaseVolume>) -> BTreeMap<String, BTreeMap<Stri
     BTreeMap::from([("agent-substrate".to_owned(), substrate)])
 }
 
-fn observations(observed: &Observed) -> Observations {
+/// The namespaces that the packs' pods run in, each with its pack: the one
+/// its parameter names by default, and Agent Substrate's second one, which
+/// its installer makes.
+fn pack_namespaces(index: &Index) -> BTreeMap<String, String> {
+    let named = index.packs().filter_map(|pack| {
+        let namespace = super::install::namespace(index, pack.name.as_str());
+        (!namespace.is_empty()).then(|| (namespace, pack.name.to_string()))
+    });
+    named
+        .chain([(
+            super::install::POD_CERTIFICATES.to_owned(),
+            "agent-substrate".to_owned(),
+        )])
+        .collect()
+}
+
+/// What each pack's pods request already, by pack, and what those of them
+/// that wait for a node ask in all.
+fn running(
+    index: &Index,
+    collection: &Collection,
+) -> Option<(BTreeMap<String, Running>, (u64, u64))> {
+    let packs = pack_namespaces(index);
+    let mut running: BTreeMap<String, Running> = BTreeMap::new();
+    let mut waiting = (0, 0);
+    for pods in collection.pods_in.as_ref()? {
+        let Some(pack) = packs.get(&pods.namespace) else {
+            continue;
+        };
+        let runs = running.entry(pack.clone()).or_default();
+        runs.cpu_millis += u128::from(pods.running.cpu_millis);
+        runs.memory_bytes += u128::from(pods.running.memory_bytes);
+        runs.waiting |= pods.waiting.pods > 0;
+        waiting.0 += pods.waiting.cpu_millis;
+        waiting.1 += pods.waiting.memory_bytes;
+    }
+    Some((running, waiting))
+}
+
+fn observations(index: &Index, observed: &Observed) -> Observations {
     let collection = &observed.collection;
+    let running = running(index, collection);
+    // A platform's pod that waits for a node holds nothing yet: what it
+    // asks is in the room its pack needs, and counts once.
+    let waiting = running
+        .as_ref()
+        .map(|(_, asked)| *asked)
+        .unwrap_or_default();
     let nodes = collection.nodes.value();
     let api_resources = collection.api_groups.value().and_then(|_| {
         let mut served: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -687,8 +737,8 @@ fn observations(observed: &Observed) -> Observations {
             Some(Capacity {
                 allocatable_cpu_millis: cpu,
                 allocatable_memory_bytes: memory,
-                requested_cpu_millis: requests.cpu_millis.into(),
-                requested_memory_bytes: requests.memory_bytes.into(),
+                requested_cpu_millis: requests.cpu_millis.saturating_sub(waiting.0).into(),
+                requested_memory_bytes: requests.memory_bytes.saturating_sub(waiting.1).into(),
                 taking_pods: nodes.iter().filter(|n| n.schedulable).count(),
                 held_back: nodes
                     .iter()
@@ -730,6 +780,7 @@ fn observations(observed: &Observed) -> Observations {
                 .collect()
         }),
         capacity,
+        running: running.map(|(running, _)| running),
         registry: observed.registry.as_ref().map(|seen| RegistryAccess {
             registry: seen.wraps.clone(),
             anonymous_pull: match (&seen.probe, &seen.unanswered) {
