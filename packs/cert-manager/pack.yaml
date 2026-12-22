@@ -9,8 +9,8 @@ pin:
 # KServe v0.21.0 tests with v1.17.0 (kserve-deps.env), which upstream no longer
 # supports and never listed for Kubernetes 1.34 or later. This pin is a release
 # that upstream supports, on Kubernetes 1.36, the one version that KServe and
-# Agent Substrate have in common. KServe asks cert-manager for one Issuer and one Certificate, of the
-# kinds in v1, and for the authority in its webhooks.
+# Agent Substrate have in common. KServe asks cert-manager for one Issuer and
+# one Certificate, of the kinds in v1, and for the authority in its webhooks.
 #
 # upstream/cert-manager.yaml is cert-manager v1.21.4's cert-manager.yaml as it
 # is (https://github.com/cert-manager/cert-manager/releases/download/v1.21.4/cert-manager.yaml,
@@ -68,12 +68,25 @@ steps:
       undo: restore
       renders: [webhook-check.yaml]
       checks: [webhook-answers]
-  # The removal takes cert-manager's kinds away, and with them every
-  # certificate and issuer on the cluster, those of other users included.
+  # Other users' certificates and issuers stay, and nothing renews them any more:
+  # Argo CD tracks no custom resource definition, so it never deletes one, and the
+  # namespace is kept (see `patches`), since it holds the keys of every
+  # ClusterIssuer.
   remove:
     - id: cert-manager
       class: platform-remove
       undo: none
+patches:
+  # A ClusterIssuer's Secrets are in this namespace, whoever made it: the keys of
+  # an authority, an ACME account, a DNS provider. A removal takes what Tenir
+  # applied in it, and leaves the namespace and those.
+  - target: Namespace/cert-manager
+    patch:
+      - op: add
+        path: /metadata/annotations
+        value:
+          argocd.argoproj.io/sync-options: Prune=false
+          argocd.argoproj.io/compare-options: IgnoreExtraneous
 checks:
   - id: kinds
     check:

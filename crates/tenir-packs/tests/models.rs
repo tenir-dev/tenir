@@ -141,6 +141,24 @@ fn every_image_is_pinned_wherever_it_is_named() {
     );
 }
 
+/// The keys of every `ClusterIssuer` are in cert-manager's namespace, whoever
+/// made it: a removal leaves the namespace, and Argo CD is in sync without it.
+#[test]
+fn a_removal_leaves_the_namespace_that_holds_issuers_keys() {
+    let tree = rendered(|_| {});
+    let cert_manager = objects(&tree, "cert-manager");
+    let annotations =
+        &object(&cert_manager, "Namespace", "cert-manager")["metadata"]["annotations"];
+    assert_eq!(
+        annotations["argocd.argoproj.io/sync-options"],
+        "Prune=false"
+    );
+    assert_eq!(
+        annotations["argocd.argoproj.io/compare-options"],
+        "IgnoreExtraneous"
+    );
+}
+
 #[test]
 fn with_a_mirror_every_image_comes_from_it() {
     let tree = rendered(|files| {
@@ -490,7 +508,7 @@ fn kserve_s_settings_are_those_of_models_alone() {
         serde_json::from_str(settings["storageInitializer"].as_str().unwrap()).unwrap();
     assert_eq!(
         storage["enableModelcar"], false,
-        "a model that names an image would run it"
+        "an oci:// address would run an image that nothing pins"
     );
     // Off unless the settings turn it on.
     assert!(

@@ -3,8 +3,9 @@
 {#- The two kinds a model's router is described with, as KServe v0.21.0's
     published chart helm-chart-kserve-llmisvc-resources-v0.21.0.tgz renders
     them, without the empty status it writes: InferencePool, of the Gateway API
-    Inference Extension, and llm-d's InferenceObjective. A cluster may bring one of its own, as GKE does with
-    InferencePool: `crdsInCluster` names it, and Tenir leaves it alone. -#}
+    Inference Extension, and llm-d's InferenceObjective. A cluster may bring
+    one of its own, as GKE does with InferencePool: `crdsInCluster` names it,
+    and Tenir leaves it alone. -#}
 {%- set in_cluster = params.crdsInCluster | split(",") %}
 {%- if "inferencepools.inference.networking.k8s.io" not in in_cluster %}
 ---

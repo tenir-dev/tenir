@@ -15,10 +15,10 @@ pin:
 # installed. Only models need it.
 #
 # The files under upstream/ are what KServe v0.21.0's published charts render
-# with `helm template kserve-llmisvc <chart> --namespace kserve`, unchanged and split by what a
-# step applies, with upstream's licence in LICENSE. The charts are the release's
-# own assets, not the ones in the tag's source, which still name images of the
-# release candidate:
+# with `helm template kserve-llmisvc <chart> --namespace kserve`, unchanged and
+# split by what a step applies, with upstream's licence in LICENSE. The charts are
+# the release's own assets, not the ones in the tag's source, which still name
+# images of the release candidate:
 # - helm-chart-kserve-llmisvc-crd-minimal-v0.21.0.tgz (sha256
 #   626fb90875f123de8bd78347ffa8a4c93a3248ea1080a059624d860b8d14f10d): the three
 #   kinds, each in a file of its own. The minimal chart leaves the descriptions
@@ -71,8 +71,8 @@ parameters:
   # and never applies, upgrades or removes them. The keeper does not install this
   # pack while the cluster has one that is not named here
   # (crates/tenir-keeper/src/checks/platform.rs, `survey`). The value stays as it
-  # was at the install: naming one that Tenir applied would remove it, and every
-  # object of its kind.
+  # was at the install: Tenir would no longer upgrade one that it applied and that
+  # is named here later.
   - name: crdsInCluster
     from: cluster.crds
     default: ""
@@ -139,10 +139,11 @@ steps:
       checks: [controller]
   # Argo CD deletes in the reverse order of the waves: the preset first, while
   # the controller still runs. KServe holds this preset for as long as the
-  # cluster has any LLMInferenceService, and a preset that someone else made has a
-  # finalizer that only the controller takes off, so its kind would stay in
-  # deletion. Deleting the kinds deletes every model on the cluster. So every model
-  # and every other preset goes before this step.
+  # cluster has any LLMInferenceService, another user's in any namespace included,
+  # so every one goes before this step. The namespace goes with everything in it.
+  # The kinds stay, since Argo CD tracks no custom resource definition. An object
+  # of theirs that is left keeps a finalizer that only the controller takes off:
+  # it cannot be deleted until someone takes that off by hand.
   remove:
     - id: kserve
       class: platform-remove
@@ -166,7 +167,9 @@ patches:
   # and claimed devices, which Tenir's models do not use: it writes none of them,
   # and still reads them, to look for leftovers. ConfigMaps it would write only for
   # a certificate bundle that the settings do not name.
-  # It can still read every Secret and ConfigMap on the cluster.
+  # It can still read every Secret and ConfigMap on the cluster, those of a GitOps
+  # engine and of cert-manager included, so whoever controls it can take over the
+  # cluster. That cannot be narrowed: it watches Secrets in every namespace.
   # A change that lets a model use one of the others gives its writes back, in
   # templates/rights.yaml.
   - target: ClusterRole/kserve-llmisvc-manager-role
@@ -189,7 +192,10 @@ patches:
           - apiGroups: [serving.kserve.io]
             resources: [localmodelcaches, localmodelnamespacecaches]
             verbs: [get, list, watch]
-          # It moves stored models to a kind's new version, and says so on it.
+          # It moves stored models to a kind's new version, and says so on it. At
+          # v0.21.0 there is nothing to move. When a later pin has a new version,
+          # one object where the controller may not write stops it for good: look
+          # for such objects before that upgrade.
           - apiGroups: [apiextensions.k8s.io]
             resources: [customresourcedefinitions]
             resourceNames: [llminferenceserviceconfigs.serving.kserve.io, llminferenceservices.serving.kserve.io]
@@ -249,16 +255,17 @@ patches:
         path: /spec/template/spec/containers/0/env/-
         value: { name: PREVENT_WELL_KNOWN_CONFIG_DELETION, value: "false" }
   # The settings of KServe's other controllers, which this pack does not
-  # install. They name images that nothing here runs, by tag alone. And no model
-  # comes as an image (`oci://`): its address would name an image that runs beside
-  # the server, and nothing would pin it.
+  # install. They name images that nothing here runs, by tag alone. And
+  # `oci://`, whose address names an image that runs beside the server, is off,
+  # since nothing would pin that image. `oci+native://` has no setting that turns
+  # it off: what renders a model refuses it.
   - target: ConfigMap/inferenceservice-config
     patch:
       - op: replace
         path: /data/storageInitializer
         value: |-
           {
-              "image" : "kserve/storage-initializer:v0.21.0",
+              "image" : "{{ images.storageInitializer }}",
               "memoryRequest": "100Mi",
               "memoryLimit": "1Gi",
               "cpuRequest": "100m",

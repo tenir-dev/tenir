@@ -993,9 +993,10 @@ enum PullRead {
 impl<P: Probe + Sync> PlatformChecks<P> {
     /// What of KServe's kinds the cluster has from someone else.
     async fn kserve_there(&self, component: &Component) -> Found {
-        const OWN: [&str; 3] = [
+        const OWN: [&str; 4] = [
             "clusterstoragecontainers.serving.kserve.io",
             "inferenceservices.serving.kserve.io",
+            "llminferenceserviceconfigs.serving.kserve.io",
             "llminferenceservices.serving.kserve.io",
         ];
         // Those of a model's router, which a cluster may bring without KServe,
@@ -1018,7 +1019,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
         if !own.is_empty() {
             return Found::Foreign {
                 difference: format!(
-                    "a KServe that Tenir did not install is on the cluster, with the kinds {}: this release's pack would replace its settings",
+                    "the cluster already has KServe's kinds {}, and Tenir installs no KServe over another: it would replace that one's settings. If they are only what a removed KServe left, this one of Tenir's included, delete their objects and then the kinds, and this goes on. An object that stays in deletion waits for a finalizer that KServe no longer takes off: remove it by hand",
                     own.join(", ")
                 ),
             };
@@ -1032,10 +1033,8 @@ impl<P: Probe + Sync> PlatformChecks<P> {
         }
         Found::Foreign {
             difference: format!(
-                "the cluster already has the kinds {}, and Tenir applies none over them. Set the parameter crdsInCluster of the component {} to \"{}\": Tenir then uses them as they are, and never upgrades or removes them",
+                "the cluster already has the kinds {}, which are not Tenir's, and this release installs no KServe beside them",
                 router.join(", "),
-                component.name,
-                router.join(","),
             ),
         }
     }
@@ -2724,12 +2723,23 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
             }
             // Its kinds are cluster-wide, so a cluster has room for one of
             // each, wherever its pods run. The survey comes before the
-            // install's first step, so what is there is not Tenir's.
-            "cert-manager" => match self.kinds_there(&["certificates.cert-manager.io"]).await {
+            // install's first step, so what is there is another's, or what
+            // a removal or an install that was undone left.
+            "cert-manager" => match self
+                .kinds_there(&[
+                    "certificaterequests.cert-manager.io",
+                    "certificates.cert-manager.io",
+                    "challenges.acme.cert-manager.io",
+                    "clusterissuers.cert-manager.io",
+                    "issuers.cert-manager.io",
+                    "orders.acme.cert-manager.io",
+                ])
+                .await
+            {
                 Ok(there) if there.is_empty() => Found::Nothing,
                 Ok(there) => Found::Foreign {
                     difference: format!(
-                        "the cluster already has a cert-manager, with the kind {}, and Tenir installs none over it. Take the component cert-manager out of the platform file: KServe then takes its certificate from the one that is there, which Tenir never upgrades or removes",
+                        "the cluster already has cert-manager's kinds {}, and Tenir installs no cert-manager over another. This release cannot use one that is there. If they are only what a removed cert-manager left, one of Tenir's included, delete them and this goes on: every certificate and issuer goes with them",
                         there.join(", ")
                     ),
                 },

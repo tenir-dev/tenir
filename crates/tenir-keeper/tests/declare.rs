@@ -398,7 +398,7 @@ impl tenir_keeper::trial::Trials for Stages {
         Box<dyn std::future::Future<Output = tenir_keeper::trial::Progress> + Send + 'a>,
     > {
         Box::pin(async move {
-            let agent = declaration.declared.is_agent();
+            let agent = declaration.declared.workload_type.has_sessions();
             self.steps
                 .lock()
                 .unwrap()

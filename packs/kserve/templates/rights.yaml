@@ -2,8 +2,10 @@
     SPDX-License-Identifier: Apache-2.0 -#}
 # What KServe's controller writes, apart from its own settings: a model's
 # Deployment, its Services and the certificate it makes for each, and what it
-# says of the model. The rights are bound in each namespace that holds models,
-# by a RoleBinding that comes with the first model there, and nowhere else.
+# says of the model. The rights are to be bound in each namespace that holds
+# models, by a RoleBinding there, and nowhere else. Such a namespace has to enforce
+# a Pod Security level: whoever writes a Deployment without one can write a pod
+# that takes over its node.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

@@ -66,6 +66,7 @@ use tenir_githost::{ChangeStatus, Gate, GitHost, Revision};
 use tenir_packs::model::{Action, Step};
 use tenir_packs::{Index, Pack};
 use tenir_record::changelog::{ChangelogEntry, CheckRecord, CheckResult, Outcome, StepResult};
+use tenir_record::charter::WorkloadType;
 use tenir_record::platform::{Component, InChange, Phase, Platform, PlatformKind};
 use tenir_record::values::Timestamp;
 use tenir_record::{Id, Name, RecordError, RecordPath, Snapshot, Version};
@@ -1180,7 +1181,11 @@ where
             // An agent whose image was not read, or not staged where the
             // charter names a registry, gets no draft: Tenir says why once
             // and tries again, as for a task.
-            if dir.workload.is_agent() {
+            let is_agent = match dir.workload.workload_type {
+                WorkloadType::Agent => true,
+                WorkloadType::Task => false,
+            };
+            if is_agent {
                 // What the keeper takes of the image stays within an
                 // agent's bounds, whatever the stage printed.
                 let mut found = *found;
