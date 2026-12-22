@@ -6,6 +6,7 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ### Fixed
 
+- `tenir preflight --charter` judges only the packs that the workload types in the charter's `mayRun` need: a charter that allows agents and no tasks is no longer refused for AX's volume or for its nodes' architecture, and AX's room is not counted. The registry is still judged for every type, since Tenir copies each one's images there.
 - **A run's log shows what the task printed.** A line of JSON comes back, without what Agent Substrate's worker added to it, and a scenario's `output` check judges it with the rest. Its keys come back sorted and without spaces, and an empty line still cannot come back: the worker keeps neither. [What a run's log holds](docs/reference/upstream.md#what-a-runs-log-holds) lists the rest. An agent's lines in the format of the runner's log or gVisor's stay, two alike lines both stay, and a run whose last line has no newline is read as ended. The secret filter no longer takes an image's digest after a URL for a password. `tenir runs <workload> --log <run>` prints the end of a run's log (#355, #365).
 
 ## [0.9.0] - 2026-12-19
