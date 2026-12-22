@@ -234,7 +234,7 @@ pub fn card_holds_on(
         })?;
     let charter = crate::actions::charter(main)
         .map_err(|e| NotSaid::Unread(format!("the charter on main cannot be read: {e}")))?;
-    if w.is_agent()
+    if w.workload_type.has_sessions()
         && let Some(a) = &w.allocation
     {
         let others: Vec<&Workload> = main

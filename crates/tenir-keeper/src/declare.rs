@@ -10,7 +10,7 @@
 //! `drafting` mark.
 
 use tenir_githost::{ChangeRef, ChangeStatus, Comment, GitHost, Revision};
-use tenir_record::charter::Charter;
+use tenir_record::charter::{Charter, WorkloadType};
 use tenir_record::layout::RecordPath;
 use tenir_record::values::WorkloadRef;
 use tenir_record::workload::{Completeness, Workload};
@@ -150,21 +150,26 @@ where
                 });
             } else {
                 let image = dir.workload.image.to_string();
-                let said = if dir.workload.is_agent() {
-                    let stage = match charter.registry() {
-                        Some(registry) => format!(
-                            "copies it into {} by its digest with nothing added",
-                            registry.wraps()
-                        ),
-                        None => "does not copy it, since the charter names no registry".to_owned(),
-                    };
-                    format!(
-                        "Tenir is drafting the agent `{workload}`: it inspects `{image}`, {stage}, tries it once where the trial needs nothing a person must approve, and posts the completed workload file on this pull request with what it read and what the trial found, or why it was not tried.\n\n{DRAFTING}\n{AGENT}"
-                    )
-                } else {
-                    format!(
-                        "Tenir is drafting `{workload}`: it inspects `{image}`, wraps it, runs it once under the draft allocation, then posts its card here with the drafted files, which `tenir accept` commits in your name.\n\n{DRAFTING}"
-                    )
+                let said = match dir.workload.workload_type {
+                    WorkloadType::Agent => {
+                        let stage = match charter.registry() {
+                            Some(registry) => format!(
+                                "copies it into {} by its digest with nothing added",
+                                registry.wraps()
+                            ),
+                            None => {
+                                "does not copy it, since the charter names no registry".to_owned()
+                            }
+                        };
+                        format!(
+                            "Tenir is drafting the agent `{workload}`: it inspects `{image}`, {stage}, tries it once where the trial needs nothing a person must approve, and posts the completed workload file on this pull request with what it read and what the trial found, or why it was not tried.\n\n{DRAFTING}\n{AGENT}"
+                        )
+                    }
+                    WorkloadType::Task => {
+                        format!(
+                            "Tenir is drafting `{workload}`: it inspects `{image}`, wraps it, runs it once under the draft allocation, then posts its card here with the drafted files, which `tenir accept` commits in your name.\n\n{DRAFTING}"
+                        )
+                    }
                 };
                 host.comment(&status.change, &said).await?;
                 picked.push(PickedUp::Draft(Box::new(Declaration {

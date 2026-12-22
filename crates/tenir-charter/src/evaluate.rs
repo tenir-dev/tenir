@@ -16,7 +16,7 @@ use tenir_record::agent::{
     AGENT_NAME_MAX, ANSWER_LIMIT_SECONDS, Caller, RESUME_LIMIT_SECONDS, TASK_TEMPLATE_END,
     TEAM_NAME_MAX,
 };
-use tenir_record::charter::{Authority, Charter, Sandbox};
+use tenir_record::charter::{Authority, Charter, Sandbox, WorkloadType};
 use tenir_record::decision::Crew;
 use tenir_record::snapshot::{RecordError, Snapshot};
 use tenir_record::values::{Login, WorkloadRef};
@@ -339,18 +339,18 @@ impl Judge<'_> {
             ));
         }
         // Before what it still needs: a name that no draft mends.
-        if workload.is_agent() && w.name.as_str().contains("--") {
+        if kind.has_sessions() && w.name.as_str().contains("--") {
             return refused(format!(
                 "an agent's name may not contain \"--\": its actors are named after it, as <agent>--<hash> ({w})"
             ));
         }
-        if workload.is_agent() && w.name.as_str().ends_with(TASK_TEMPLATE_END) {
+        if kind.has_sessions() && w.name.as_str().ends_with(TASK_TEMPLATE_END) {
             return refused(format!(
                 "an agent's name may not end in \"{TASK_TEMPLATE_END}\": a task's template in the same atespace is named that way, and the session driver would take it for the agent's ({w})"
             ));
         }
         // A name that no draft mends either: the team's.
-        if let Some(holds) = tenir_atespace(w.team.as_str()).filter(|_| workload.is_agent()) {
+        if let Some(holds) = tenir_atespace(w.team.as_str()).filter(|_| kind.has_sessions()) {
             return refused(format!(
                 "team {team} may not have an agent: a team that has agents gets an Agent Substrate atespace named after it, which its session driver edits, and {team} is an atespace Tenir names itself, {holds}. Ops can give the team another name in the charter",
                 team = w.team
@@ -382,7 +382,7 @@ impl Judge<'_> {
                 team = caller.team
             ));
         }
-        if workload.is_agent() && w.name.as_str().len() > AGENT_NAME_MAX {
+        if kind.has_sessions() && w.name.as_str().len() > AGENT_NAME_MAX {
             return refused(format!(
                 "an agent's name is at most {AGENT_NAME_MAX} characters, so that its template and actors, named <agent>-<hash> and <agent>--<hash>, stay within the 63 that a Kubernetes name allows ({w} has {})",
                 w.name.as_str().len()
@@ -403,10 +403,11 @@ impl Judge<'_> {
             &c.change,
             Change::WorkloadChanged { fields, .. } if !fields.iter().any(|f| f == "image")
         );
-        if workload.is_agent()
-            && brings_image
-            && let Some(why) = image_outside_registry(workload, charter)
-        {
+        let outside = match kind {
+            WorkloadType::Agent if brings_image => image_outside_registry(workload, charter),
+            WorkloadType::Agent | WorkloadType::Task => None,
+        };
+        if let Some(why) = outside {
             return refused(why);
         }
         let resize = matches!(
@@ -508,7 +509,7 @@ impl Judge<'_> {
         let mut broken = Vec::new();
         for (w, dir) in &self.head.workloads {
             let workload = &dir.workload;
-            if !workload.is_agent()
+            if !workload.workload_type.has_sessions()
                 || workload.completeness(dir.scenarios.len()) == Completeness::Declared
             {
                 continue;
@@ -554,20 +555,23 @@ impl Judge<'_> {
                 ));
             }
         }
-        if workload.is_agent() && !workload.reach.repositories.is_empty() {
-            return Some(
-                "an agent names reach.repositories, and the first version checks no repository out for an agent: remove it, or a reach that does nothing misleads"
-                    .to_owned(),
-            );
-        }
-        if !workload.is_agent()
-            && !workload.reach.agents.is_empty()
-            && w.name.as_str().len() > WORKLOAD_NAME_MAX_FOR_RUNS
-        {
-            return Some(format!(
-                "it may reach agents, and its name has {} characters where its runs carry at most {WORKLOAD_NAME_MAX_FOR_RUNS} whole: the actor of a scenario or trial run is named <task>--<suffix> in at most 63, an agent tells the task by the name before the last \"--\", and a name is never cut. Shorten the name, or remove reach.agents",
-                w.name.as_str().len()
-            ));
+        match workload.workload_type {
+            WorkloadType::Agent if !workload.reach.repositories.is_empty() => {
+                return Some(
+                    "an agent names reach.repositories, and the first version checks no repository out for an agent: remove it, or a reach that does nothing misleads"
+                        .to_owned(),
+                );
+            }
+            WorkloadType::Task
+                if !workload.reach.agents.is_empty()
+                    && w.name.as_str().len() > WORKLOAD_NAME_MAX_FOR_RUNS =>
+            {
+                return Some(format!(
+                    "it may reach agents, and its name has {} characters where its runs carry at most {WORKLOAD_NAME_MAX_FOR_RUNS} whole: the actor of a scenario or trial run is named <task>--<suffix> in at most 63, an agent tells the task by the name before the last \"--\", and a name is never cut. Shorten the name, or remove reach.agents",
+                    w.name.as_str().len()
+                ));
+            }
+            WorkloadType::Agent | WorkloadType::Task => {}
         }
         if let Some(why) = self.agent_reach(w, workload, resize) {
             return Some(why);
@@ -598,7 +602,7 @@ impl Judge<'_> {
         }
         if serve.move_everyone
             && let Some(before) = self.base.workloads.get(w).map(|b| &b.workload)
-            && before.is_agent()
+            && before.workload_type.has_sessions()
         {
             if !same_files(before.kept_files(), workload.kept_files()) {
                 return Some(format!(
@@ -639,7 +643,7 @@ impl Judge<'_> {
                     "it may reach agent {named}, which the record does not hold: remove it from reach.agents"
                 ));
             };
-            if !agent.workload.is_agent() {
+            if !agent.workload.workload_type.has_sessions() {
                 return Some(format!(
                     "it may reach {named}, which is not an agent: remove it from reach.agents"
                 ));
@@ -1058,26 +1062,30 @@ fn beyond_charter(
                 // An agent's `atOnce` counts sessions, which are not runs: the
                 // charter's limit on runs at once counts a team's runs, and
                 // only a task is one.
-                let agent = workload.is_agent();
+                let counts_runs = workload.workload_type.has_runs();
+                let unit = match workload.workload_type {
+                    WorkloadType::Task => "runs",
+                    WorkloadType::Agent => "sessions",
+                };
                 let runs = u128::from(a.at_once);
                 if a.cpu.millis() * runs > share.cpu.millis()
                     || a.memory.millis() * runs > share.memory.millis()
-                    || (!agent && a.at_once > share.at_once)
+                    || (counts_runs && a.at_once > share.at_once)
                 {
                     out.push((
                         ChangeClass::Allocation,
                         format!(
                             "{} {} of {} CPU and {} exceed {team}'s allocation of {} CPU, {}{}",
                             a.at_once,
-                            if agent { "sessions" } else { "runs" },
+                            unit,
                             a.cpu,
                             a.memory,
                             share.cpu,
                             share.memory,
-                            if agent {
-                                String::new()
-                            } else {
+                            if counts_runs {
                                 format!(" and {} runs at once", share.at_once)
+                            } else {
+                                String::new()
                             }
                         ),
                     ));
@@ -1097,11 +1105,11 @@ fn beyond_charter(
                     // Only tasks count as runs at once.
                     let at_once: u64 = others
                         .iter()
-                        .filter(|o| !o.is_agent())
+                        .filter(|o| o.workload_type.has_runs())
                         .filter_map(|o| o.allocation.as_ref())
                         .map(|o| u64::from(o.at_once))
                         .sum::<u64>()
-                        + if agent { 0 } else { u64::from(a.at_once) };
+                        + if counts_runs { u64::from(a.at_once) } else { 0 };
                     if cpu > share.cpu.millis()
                         || memory > share.memory.millis()
                         || at_once > u64::from(share.at_once)
@@ -1115,17 +1123,17 @@ fn beyond_charter(
                                 mib(memory),
                                 // An agent's `atOnce` counts sessions, which
                                 // are no runs: only tasks count here.
-                                if agent {
-                                    String::new()
-                                } else {
+                                if counts_runs {
                                     format!(" and {at_once} runs at once")
+                                } else {
+                                    String::new()
                                 },
                                 share.cpu,
                                 share.memory,
-                                if agent {
-                                    String::new()
-                                } else {
+                                if counts_runs {
                                     format!(" and {} runs at once", share.at_once)
+                                } else {
+                                    String::new()
                                 }
                             ),
                         ));
@@ -1232,7 +1240,7 @@ fn image_outside_registry(workload: &Workload, charter: &Charter) -> Option<Stri
 /// define: its file could not be rendered, and no one's approval mends that.
 /// It asks the charter the way the renderer does.
 fn agent_credential_undefined(workload: &Workload, charter: &Charter) -> Option<String> {
-    if !workload.is_agent() {
+    if !workload.workload_type.has_sessions() {
         return None;
     }
     let model = workload.reach.model.as_ref()?;
@@ -1257,7 +1265,7 @@ fn agent_render_faults(
     charter: &Charter,
 ) -> Vec<(&'static str, String)> {
     let mut faults = Vec::new();
-    if !workload.is_agent() {
+    if !workload.workload_type.has_sessions() {
         return faults;
     }
     if let Some(allocation) = &workload.allocation {
