@@ -254,11 +254,10 @@ async fn rebuild_and_check(
         if let Err(e) = sh(checkout, &command, &env) {
             println!("  {e:#}");
             diagnose(&rebuilt);
-            let cause = crate::acceptance::cause(&rebuilt)
-                .map(|cause| format!(", since {cause}"))
-                .unwrap_or_default();
+            let why = crate::acceptance::cause(&rebuilt)
+                .map_or_else(|| format!(": {step}"), |cause| format!(", since {cause}"));
             bail!(
-                "command {} of the {} in REBUILD.md did not succeed{cause}: {step}",
+                "command {} of the {} in REBUILD.md did not succeed{why}",
                 n + 1,
                 steps.len()
             );

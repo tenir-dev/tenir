@@ -218,11 +218,10 @@ impl Run<'_> {
     /// Makes the group's kind cluster and loads the images into its
     /// registry; gives why it could not.
     fn bring_up(&mut self) -> anyhow::Result<Option<String>> {
-        let Some(nodes) = self.group.nodes else {
+        if self.group.nodes.is_none() {
             return Ok(None);
-        };
-        let mut command = Command::new(root().join("suite/acceptance/cluster.sh"));
-        command.env("TENIR_SUITE_NODES", nodes.to_string());
+        }
+        let command = Command::new(root().join("suite/acceptance/cluster.sh"));
         let ran = self.process("cluster-up", command, Duration::from_secs(20 * 60), None)?;
         if ran.ended.is_none_or(|status| !status.success()) {
             let last = ran.lines.last().cloned().unwrap_or_default();
@@ -350,6 +349,10 @@ impl Run<'_> {
         story: Option<&str>,
     ) -> anyhow::Result<Ran> {
         let began = Instant::now();
+        // The group's cluster, and any other that a scenario makes beside it.
+        if let Some(nodes) = self.group.nodes {
+            command.env("TENIR_SUITE_NODES", nodes.to_string());
+        }
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -665,8 +668,8 @@ fn held_back(lines: &[String]) -> Option<String> {
 }
 
 /// A reason as one line that a person can read: the keeper's status as what it
-/// waits for, a commit as its first seven characters, and no more than fits
-/// a row of the table.
+/// waits for, commits and digests cut short, and no more than fits a row of
+/// the table.
 pub fn short(why: &str) -> String {
     const MOST: usize = 300;
     let mut text = why.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -678,25 +681,31 @@ pub fn short(why: &str) -> String {
         let start = text[..open].trim_end().rfind(' ').map_or(0, |at| at + 1);
         text = format!("{}{}{}", &text[..start], &text[said..end], &text[end + 3..]);
     }
-    let words: Vec<String> = text
-        .split(' ')
-        .map(|word| {
-            let hex = |c: char| c.is_ascii_hexdigit();
-            match word.find(hex) {
-                Some(at) if word[at..].chars().take_while(|c| hex(*c)).count() == 40 => {
-                    format!("{}{}", &word[..at + 7], &word[at + 40..])
-                }
-                _ => word.to_owned(),
-            }
-        })
-        .collect();
-    let text = words.join(" ");
+    let text = short_hashes(&text);
     if text.chars().count() <= MOST {
         return text;
     }
     let cut: String = text.chars().take(MOST).collect();
     let end = cut.rfind(' ').unwrap_or(cut.len());
     format!("{}…", &cut[..end])
+}
+
+/// A commit or a digest as its first seven characters.
+fn short_hashes(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let hex = rest.bytes().take_while(u8::is_ascii_hexdigit).count();
+        if hex >= 40 {
+            out.push_str(&rest[..7]);
+            rest = &rest[hex..];
+        } else {
+            let step = hex.max(c.len_utf8());
+            out.push_str(&rest[..step]);
+            rest = &rest[step..];
+        }
+    }
+    out
 }
 
 fn took(spent: Duration) -> String {
@@ -864,6 +873,13 @@ mod tests {
         assert_eq!(
             short("merged at\n  0075755345969ebeba762e8154eaa5b45b4b7394, then nothing"),
             "merged at 0075755, then nothing"
+        );
+        assert_eq!(
+            short(&format!(
+                "ax-runner-layer:28c@sha256:{} is not in é",
+                "7c1a".repeat(16)
+            )),
+            "ax-runner-layer:28c@sha256:7c1a7c1 is not in é"
         );
         let long = short(&"word ".repeat(200));
         assert!(long.ends_with("word…") && long.chars().count() <= 301);
