@@ -116,7 +116,7 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
                 continue;
             };
             let accepted = &dir.workload;
-            if !accepted.is_agent() {
+            if !accepted.workload_type.has_sessions() {
                 wrong(format!("places {w} as an agent, and its file is not one"));
                 continue;
             }
@@ -368,7 +368,6 @@ fn trial_faults(
     head: &Snapshot,
     charter: Option<&tenir_record::charter::Charter>,
 ) -> Vec<String> {
-    use tenir_record::charter::WorkloadType;
     let w = &entry.workload;
     let mut faults = Vec::new();
     // `trial` names the declaration's pull request, and a pull request's
@@ -394,7 +393,7 @@ fn trial_faults(
     // past the gate that way, and is kept for it.
     let declared = match head.workload(w.team.as_str(), w.name.as_str()) {
         None => None,
-        Some(dir) if !dir.workload.is_agent() => {
+        Some(dir) if !dir.workload.workload_type.has_sessions() => {
             faults.push(format!(
                 "places a trial of {w}, whose file in the record is not an agent's: a trial runs a declared agent's image"
             ));
@@ -451,11 +450,7 @@ fn trial_faults(
             "places a trial of {w} on a cluster that has no charter"
         )),
         Some(charter) => {
-            if !charter
-                .may_run
-                .iter()
-                .any(|m| m.kind == WorkloadType::Agent)
-            {
+            if !charter.may_run.iter().any(|m| m.kind.has_sessions()) {
                 faults.push(format!(
                     "places a trial of {w}: the charter does not allow agents (mayRun has no type agent)"
                 ));

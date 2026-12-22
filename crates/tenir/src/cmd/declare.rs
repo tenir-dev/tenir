@@ -215,7 +215,7 @@ mod tests {
         )
         .unwrap();
         let workload: Workload = from_yaml(&text).unwrap();
-        assert!(workload.is_agent());
+        assert!(workload.workload_type.has_sessions());
         assert_eq!(workload.completeness(0), Completeness::Declared);
         let serve = workload.serve.unwrap();
         assert_eq!(serve.callers, callers);
