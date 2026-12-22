@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tenir_githost::Gate;
+use tenir_record::charter::WorkloadType;
 use tokio::sync::RwLock;
 
 /// The outcome of one tick.
@@ -253,6 +254,9 @@ pub struct Report {
     /// and that the build went on. Kept until the build's entry closes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room: Option<String>,
+    /// What the build under way waits for, as the last tick saw it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_waits: Option<BuildWaits>,
     /// Where that wait is read, from the keeper's GitHub client.
     #[serde(skip)]
     pub github: Option<tenir_githost::github::RateLimit>,
@@ -314,6 +318,57 @@ pub const PROVEN_AGAIN: &str = "it is proven again on its new template";
 /// How many moves the report keeps, the latest last.
 const MOVES_KEPT: usize = 50;
 
+/// What the build under way waits for, when a step of it is not ready: the
+/// one thing that says most of why, in the cluster's own words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildWaits {
+    /// The step, as `<component>-<step>`.
+    pub step: String,
+    /// What waits, in a few words: the same while the same thing waits.
+    pub about: String,
+    /// What waits and why, with no full stop.
+    pub why: String,
+    /// What someone can do about it now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_do: Option<String>,
+    /// Whether waiting cures it.
+    pub cure: crate::checks::waits::Cure,
+    /// When Tenir undoes the build if it still waits then, as RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+}
+
+impl BuildWaits {
+    /// Why the build waits, what to do about it, and what follows, with no
+    /// full stop at its end.
+    pub fn text(&self) -> String {
+        use crate::checks::waits::Cure;
+        let mut out = self.why.clone();
+        if let Some(to_do) = &self.to_do {
+            out.push_str(&format!(". {to_do}"));
+        }
+        match self.cure {
+            Cure::Someone => {
+                out.push_str(". Waiting alone does not cure it");
+                if let Some(until) = self
+                    .until
+                    .as_deref()
+                    .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+                {
+                    out.push_str(&format!(
+                        ": at {} Tenir undoes the build and asks ops what to do",
+                        until.strftime("%H:%M UTC")
+                    ));
+                }
+            }
+            Cure::MayPass => out.push_str(". It may still pass by itself"),
+            Cure::Unsaid => {}
+        }
+        out
+    }
+}
+
 /// The report the loop writes and the endpoints read.
 #[derive(Debug, Clone)]
 pub struct Shared(pub Arc<RwLock<Report>>);
@@ -346,6 +401,7 @@ impl Shared {
             registry_unread: None,
             github_waits_until: None,
             room: None,
+            build_waits: None,
             github: None,
         })))
     }
@@ -358,6 +414,11 @@ impl Shared {
     /// Keeps what the build under way said of the room.
     pub async fn record_room(&self, room: Option<String>) {
         self.0.write().await.room = room;
+    }
+
+    /// Keeps what the build under way waits for.
+    pub async fn record_build_waits(&self, waits: Option<BuildWaits>) {
+        self.0.write().await.build_waits = waits;
     }
 
     /// Keeps what is missing for the keeper to read the registry.
@@ -578,50 +639,54 @@ pub fn card(
         line("wrapped", placed.image.to_string());
         line("command", placed.command.join(" "));
     }
-    if let Some(serve) = workload.serve.as_ref().filter(|_| workload.is_agent()) {
-        let per = text(&serve.per);
-        let within = |what: &str, d: &Option<tenir_record::values::Duration>| {
-            d.as_ref()
-                .map(|d| format!("{what} {}", text(d)))
-                .unwrap_or_default()
-        };
-        let targets = [
-            within("resumes within", &serve.resume_within),
-            within("answers within", &serve.answer_within),
-        ]
-        .iter()
-        .filter(|t| !t.is_empty())
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-        line(
-            "serves",
-            format!(
-                "an agent, one copy per {per}{}",
-                if targets.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {targets}")
-                }
-            ),
-        );
-        line("callers", joined(&serve.callers));
-        line("keeps", joined(workload.kept_files()));
-    } else if workload.is_agent() {
-        line("serves", "an agent, one copy per session".to_owned());
-    } else {
-        let when = workload
-            .run
-            .schedule
-            .as_ref()
-            .map_or("on demand".to_owned(), |s| format!("on {}", text(s)));
-        let within = workload
-            .run
-            .finish_within
-            .as_ref()
-            .map(|d| format!(", within {}", text(d)))
-            .unwrap_or_default();
-        line("runs", format!("{when}{within}"));
+    match (workload.workload_type, workload.serve.as_ref()) {
+        (WorkloadType::Agent, Some(serve)) => {
+            let per = text(&serve.per);
+            let within = |what: &str, d: &Option<tenir_record::values::Duration>| {
+                d.as_ref()
+                    .map(|d| format!("{what} {}", text(d)))
+                    .unwrap_or_default()
+            };
+            let targets = [
+                within("resumes within", &serve.resume_within),
+                within("answers within", &serve.answer_within),
+            ]
+            .iter()
+            .filter(|t| !t.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+            line(
+                "serves",
+                format!(
+                    "an agent, one copy per {per}{}",
+                    if targets.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {targets}")
+                    }
+                ),
+            );
+            line("callers", joined(&serve.callers));
+            line("keeps", joined(workload.kept_files()));
+        }
+        (WorkloadType::Agent, None) => {
+            line("serves", "an agent, one copy per session".to_owned());
+        }
+        (WorkloadType::Task, _) => {
+            let when = workload
+                .run
+                .schedule
+                .as_ref()
+                .map_or("on demand".to_owned(), |s| format!("on {}", text(s)));
+            let within = workload
+                .run
+                .finish_within
+                .as_ref()
+                .map(|d| format!(", within {}", text(d)))
+                .unwrap_or_default();
+            line("runs", format!("{when}{within}"));
+        }
     }
     if let Some(model) = &workload.reach.model {
         line("model", model.to_string());
@@ -631,20 +696,23 @@ pub fn card(
     if let Some(a) = &workload.allocation {
         line(
             "allocation",
-            if workload.is_agent() {
-                format!(
-                    "{} CPU, {} memory per session, {} running at once",
-                    a.cpu.as_str(),
-                    a.memory.as_str(),
-                    a.at_once
-                )
-            } else {
-                format!(
-                    "{} CPU, {} memory, {} at once",
-                    a.cpu.as_str(),
-                    a.memory.as_str(),
-                    a.at_once
-                )
+            match workload.workload_type {
+                WorkloadType::Agent => {
+                    format!(
+                        "{} CPU, {} memory per session, {} running at once",
+                        a.cpu.as_str(),
+                        a.memory.as_str(),
+                        a.at_once
+                    )
+                }
+                WorkloadType::Task => {
+                    format!(
+                        "{} CPU, {} memory, {} at once",
+                        a.cpu.as_str(),
+                        a.memory.as_str(),
+                        a.at_once
+                    )
+                }
             },
         );
     }
@@ -760,8 +828,9 @@ pub fn workload_views(
         let names: Vec<&tenir_record::Name> = dir.scenarios.keys().collect();
         let on = placed(w);
         let open_decisions = decisions(w);
-        let (state, because) = match dir.workload.completeness(dir.scenarios.len()) {
-            Completeness::Declared => (
+        let completeness = dir.workload.completeness(dir.scenarios.len());
+        let (state, because) = match (completeness, dir.workload.workload_type) {
+            (Completeness::Declared, WorkloadType::Task | WorkloadType::Agent) => (
                 WorkloadState::Proposed,
                 if agent_on(w).is_some() {
                     format!(
@@ -776,18 +845,20 @@ pub fn workload_views(
                     )
                 },
             ),
-            _ if !dir.workload.is_agent() && agent_on(w).is_some() => (
+            (Completeness::Draft | Completeness::Complete, WorkloadType::Task)
+                if agent_on(w).is_some() =>
+            (
                 WorkloadState::Unmet,
                 format!(
                     "it is a task now, and it is placed on {cluster} as an agent: {}",
                     removal(w)
                 ),
             ),
-            Completeness::Draft if dir.workload.is_agent() => (
+            (Completeness::Draft, WorkloadType::Agent) => (
                 WorkloadState::Draft,
                 format!("accepted without scenarios; {}", agent_words(w, dir)),
             ),
-            Completeness::Draft => (
+            (Completeness::Draft, WorkloadType::Task) => (
                 WorkloadState::Draft,
                 "accepted without scenarios: it runs on best effort and expires unless its owner adds scenarios".to_owned(),
             ),
@@ -796,7 +867,7 @@ pub fn workload_views(
             // While a new version is placed beside it, the version that
             // serves keeps its own verdict: a proof of the new version
             // decides whether new sessions get it, and nothing else.
-            Completeness::Complete if dir.workload.is_agent() => match agent_on(w) {
+            (Completeness::Complete, WorkloadType::Agent) => match agent_on(w) {
                 Some(placed)
                     if !placed.trying
                         && (crate::materialise::agent_placed_as_accepted(placed, &dir.workload)
@@ -880,7 +951,7 @@ pub fn workload_views(
                     format!("accepted; {}", agent_words(w, dir)),
                 ),
             },
-            Completeness::Complete => match on {
+            (Completeness::Complete, WorkloadType::Task) => match on {
                 Some(p) if crate::materialise::placed_as_accepted(p, &dir.workload) => {
                     let stem = crate::checks::scenario::stem(p);
                     let proof = record

@@ -5388,7 +5388,7 @@ mod tests {
         text.push_str(std::str::from_utf8(&declared).unwrap());
         let workload: tenir_record::workload::Workload =
             tenir_record::parse::from_yaml(&text).unwrap();
-        assert!(workload.is_agent());
+        assert!(workload.workload_type.has_sessions());
         assert_eq!(
             workload.completeness(0),
             tenir_record::workload::Completeness::Declared

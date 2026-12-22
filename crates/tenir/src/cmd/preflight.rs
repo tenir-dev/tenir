@@ -1,8 +1,8 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `tenir preflight`: what the cluster offers, against what every pack needs,
-//! and against the room the whole platform needs, the worker pool that the
+//! `tenir preflight`: what the cluster offers, against what the platform
+//! needs, and against the room it needs as a whole, the worker pool that the
 //! charter's allocations make room for included. It reads the cluster
 //! through a client that can only read. Of the registry it checks what it
 //! can judge without a credential of its own: that one is named for wrapped
@@ -24,12 +24,15 @@ use serde::{Deserialize, Serialize};
 use tenir_cluster::collect::{Collection, Installed};
 use tenir_cluster::{Ask, Collector, Reader};
 use tenir_oci::registry::{Access, CredentialSource, Probe, ProbeReport};
+use tenir_packs::index::WORKER_POOL;
+use tenir_packs::needs::Needs;
 use tenir_packs::requirements::{
     Capacity, HeldBack, NamedObject, Node, RegistryAccess, ServerVersion, SnapshotStorageSeen,
     StorageClass,
 };
 use tenir_packs::sizing::{self, PoolSize};
-use tenir_packs::{Finding, Index, Observations, Status, evaluate, platform_room};
+use tenir_packs::{Finding, Index, Observations, Pack, Status, evaluate, platform_room};
+use tenir_record::Name;
 use tenir_record::charter::{Charter, DRAFT, DatabaseVolume, SnapshotStorage, WorkloadType};
 
 use super::snapshot_storage::SnapshotStorageArgs;
@@ -77,11 +80,12 @@ pub struct Preflight {
     /// has it. Without it, the cluster's default.
     #[arg(long, value_name = "CLASS")]
     pub database_storage_class: Option<String>,
-    /// The charter to judge with, such as charter/lab.yaml. Preflight counts
-    /// the worker pool that its allocations make room for, in the room the
+    /// The charter to judge with, such as charter/lab.yaml. Preflight judges
+    /// the packs that the workload types in its mayRun need, counts the
+    /// worker pool that its allocations make room for, in the room the
     /// platform needs, and judges its databaseVolume, its registry and its
-    /// snapshotStorage, each in either form. Without it, the pool is counted at
-    /// its least, one worker for AX's canary.
+    /// snapshotStorage, each in either form. Without it, every pack is judged,
+    /// and the pool is counted at its least, one worker for AX's canary.
     #[arg(
         long,
         value_name = "FILE",
@@ -262,7 +266,13 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
             args.database_storage_class.as_deref(),
         )?,
     };
-    let pool = charter.as_ref().map(pool_of);
+    let needs = charter
+        .as_ref()
+        .map(|charter| Needs::of(charter.may_run.iter().map(|m| m.kind)));
+    let pool = charter
+        .as_ref()
+        .zip(needs.as_ref())
+        .map(|(charter, needs)| pool_of(charter, needs));
     let storage = storage_of(charter.as_ref(), &args.snapshot_storage)?;
     // The registry named for wrapped images: the charter's, in either
     // form, or the flags'.
@@ -281,6 +291,7 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
     let judging = Judging {
         volume: volume.as_ref(),
         pool: pool.as_ref(),
+        needs: needs.as_ref(),
     };
     let observed = match &args.observations {
         Some(file) => {
@@ -339,29 +350,29 @@ pub(crate) fn read_charter(file: &Path) -> anyhow::Result<Charter> {
 
 /// The worker pool that the charter's allocations make room for: its
 /// teams' and its draft's. It follows the planner's rule (`tenir-keeper`'s
-/// `plan`): the planner builds a pool when the record holds a task or an
-/// agent, and counts every accepted workload's allocation in it, an agent's
-/// `atOnce` sessions as a task's runs. Preflight judges before any workload
-/// is accepted, so it reads what the charter allows instead: a charter that
-/// lets tasks or agents run is counted from its teams' allocations and its
-/// draft's, as a charter of tasks has always been, because a team's
+/// `plan`): the planner builds a pool when the record holds a workload of a
+/// type that runs in one, as `needs` says, and counts every accepted
+/// workload's allocation in it, an agent's `atOnce` sessions as a task's
+/// runs. Preflight judges before any workload is accepted, so it reads what
+/// the charter allows instead: a charter that lets such a type run is
+/// counted from its teams' allocations and its draft's, as a charter of
+/// tasks has always been, because a team's
 /// allocation is the share that its agents' running sessions are counted
-/// against, as its tasks' runs are. A charter that lets neither run has none
-/// built from them: the pool's least.
+/// against, as its tasks' runs are. A charter that lets no such type run has
+/// no pool: one of no workers.
 ///
 /// For a charter that lets agents run the count is an estimate, and the pool
-/// says so (row B8): a team's `atOnce` counts its tasks' runs, and the planner
+/// says so: a team's `atOnce` counts its tasks' runs, and the planner
 /// counts each accepted agent's own `atOnce`, which the gate holds to the
 /// team's CPU and memory alone. Agents with many small sessions need more
 /// workers than the charter's `atOnce` says. The count is the same as for
 /// tasks; the pool carries only the words.
-fn pool_of(charter: &Charter) -> PoolSize {
-    if !charter
-        .may_run
-        .iter()
-        .any(|m| matches!(m.kind, WorkloadType::Task | WorkloadType::Agent))
-    {
-        return sizing::charter_pool([], None);
+fn pool_of(charter: &Charter, needs: &Needs) -> PoolSize {
+    if !needs.contains(WORKER_POOL) {
+        return PoolSize {
+            replicas: 0,
+            ..sizing::charter_pool([], None)
+        };
     }
     let mut size = sizing::charter_pool(
         charter
@@ -379,12 +390,22 @@ fn pool_of(charter: &Charter) -> PoolSize {
 }
 
 /// What preflight judges with, from the charter: Agent Substrate's database
-/// volume, and the worker pool that its allocations make room for. Without
-/// a pool, the pool is counted at its least.
+/// volume, the worker pool that its allocations make room for, and what the
+/// types in its `mayRun` need. Without a pool, the pool is counted at its
+/// least; without needs, every pack of the release is judged.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Judging<'a> {
     pub volume: Option<&'a DatabaseVolume>,
     pub pool: Option<&'a PoolSize>,
+    pub needs: Option<&'a Needs>,
+}
+
+impl Judging<'_> {
+    /// Whether the platform will hold `pack`.
+    fn needs(&self, pack: &Pack) -> bool {
+        self.needs
+            .is_none_or(|needs| needs.contains(pack.name.as_str()))
+    }
 }
 
 async fn observe(
@@ -494,10 +515,49 @@ pub(crate) struct Judged {
     pub unknown: usize,
     /// Each requirement not met, as `<pack>/<id>: <reason>`.
     pub not_met_reasons: Vec<String>,
+    /// Each requirement that preflight could not check, as `<pack>/<id>`.
+    pub not_checked: Vec<String>,
+    /// Agent Substrate runs on the cluster already, so the volume of its
+    /// database is made, and no size of it is left to choose.
+    #[serde(skip)]
+    pub database_runs: bool,
     /// The Secrets found missing that make a requirement not met, for the
     /// commands that make them.
     #[serde(skip)]
     pub missing_secrets: MissingSecrets,
+}
+
+impl Judged {
+    /// The verdict in one line, with no full stop.
+    pub fn line(&self) -> String {
+        counts(self.met, self.not_met, &self.not_checked)
+    }
+}
+
+/// How many requirements are met and not met, and which of them preflight
+/// could not check: a number alone would read as a pass.
+fn counts(met: usize, not_met: usize, not_checked: &[String]) -> String {
+    let counts = format!(
+        "{met} met, {not_met} not met, {} unknown",
+        not_checked.len()
+    );
+    match not_checked {
+        [] => counts,
+        [one] => format!("{counts}: Tenir could not check {one}, so check it yourself"),
+        [rest @ .., last] => format!(
+            "{counts}: Tenir could not check {} and {last}, so check each yourself",
+            rest.join(", ")
+        ),
+    }
+}
+
+/// The findings that preflight could not check, as `<pack>/<id>`.
+fn not_checked(findings: &[Finding]) -> Vec<String> {
+    findings
+        .iter()
+        .filter(|f| f.status == Status::Unknown)
+        .map(|f| format!("{}/{}", f.pack, f.id))
+        .collect()
 }
 
 /// The Secrets that preflight found missing, each of which alone makes a
@@ -589,10 +649,15 @@ pub(crate) fn judge(observed: Observed, judging: Judging<'_>) -> anyhow::Result<
             .iter()
             .map(|f| format!("{}/{}: {}", f.pack, f.id, f.reason))
             .collect(),
+        not_checked: not_checked(&report.findings),
+        database_runs: runs(&report.platform).any(|name| name == "agent-substrate"),
         missing_secrets,
     })
 }
 
+/// Judges the packs that the charter's workloads need. The registry is
+/// judged whichever pack asks for it: Tenir copies the images of every type
+/// there.
 fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
     let observations = observations(&observed);
     let parameters = parameters(judging.volume);
@@ -600,11 +665,19 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
     let mut findings: Vec<Finding> = index
         .packs()
         .flat_map(|pack| {
+            let needed = judging.needs(pack);
+            let registry = |id: &Name| {
+                pack.requires
+                    .iter()
+                    .any(|r| r.id == *id && matches!(r.check, tenir_packs::Check::Registry))
+            };
             evaluate(
                 pack,
                 &observations,
                 parameters.get(pack.name.as_str()).unwrap_or(&none),
             )
+            .into_iter()
+            .filter(move |finding| needed || registry(&finding.id))
         })
         .collect();
     let installed: Vec<&Installed> = observed
@@ -614,10 +687,28 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
         .filter_map(|f| f.value())
         .collect();
     let platform = platform(&installed);
+    // A pack that runs has its database, so nothing is left to know of its
+    // volume.
+    for pack in index
+        .packs()
+        .filter(|p| runs(&platform).any(|name| name == p.name.as_str()))
+    {
+        for requirement in pack.requires.iter().filter(|r| r.claims.is_some()) {
+            for finding in &mut findings {
+                if finding.pack == pack.name && finding.id == requirement.id {
+                    finding.status = Status::Met;
+                    finding.reason = format!(
+                        "{} runs already, and its database has its volume",
+                        pack.name
+                    );
+                }
+            }
+        }
+    }
     // What is on the cluster already requests its room there already.
     let there: Vec<&str> = platform.iter().map(|c| c.name).collect();
     findings.push(platform_room(
-        index.packs(),
+        index.packs().filter(|pack| judging.needs(pack)),
         &there,
         judging.pool,
         &observations,
@@ -643,6 +734,23 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
         platform,
         observed,
     }
+}
+
+/// The size of the volume that Agent Substrate's database asks for: the
+/// one `volume` names, or the pack's default.
+pub(crate) fn database_volume_size(volume: Option<&DatabaseVolume>) -> anyhow::Result<String> {
+    let index = super::packs()?;
+    let given = parameters(volume);
+    index
+        .packs()
+        .filter(|pack| pack.name.as_str() == "agent-substrate")
+        .flat_map(|pack| pack.requires.iter().map(move |r| (pack, r)))
+        .find_map(|(pack, requirement)| {
+            let claims = requirement.claims.as_ref()?;
+            let given = given.get(pack.name.as_str());
+            Some(claims.claim(pack, |name| given?.get(name).cloned()).size)
+        })
+        .context("the agent-substrate pack claims no volume")
 }
 
 /// The packs' parameters that the requirements are judged with, by pack,
@@ -810,6 +918,14 @@ fn component(
     })
 }
 
+/// The components of the platform whose every workload is ready.
+fn runs(platform: &[Component]) -> impl Iterator<Item = &'static str> {
+    platform
+        .iter()
+        .filter(|c| c.workloads > 0 && c.ready == c.workloads)
+        .map(|c| c.name)
+}
+
 fn platform(installed: &[&Installed]) -> Vec<Component> {
     let mut found = Vec::new();
     for namespace in installed {
@@ -881,11 +997,13 @@ fn text(report: &Report) -> String {
         described(&report.platform, "none")
     );
     let s = &report.summary;
-    let _ = writeln!(
-        out,
-        "\n{} met, {} not met, {} unknown.",
-        s.met, s.not_met, s.unknown
-    );
+    let not_checked = not_checked(&report.findings);
+    let line = counts(s.met, s.not_met, &not_checked);
+    let _ = if not_checked.is_empty() {
+        writeln!(out, "\n{line}.")
+    } else {
+        writeln!(out, "\n{line}, as its line above says.")
+    };
     out
 }
 
@@ -1021,8 +1139,13 @@ mod tests {
         charter
     }
 
+    fn pool_of_types(types: &str) -> PoolSize {
+        let charter = allowing(types);
+        pool_of(&charter, &Needs::of(charter.may_run.iter().map(|m| m.kind)))
+    }
+
     fn pool(types: &str) -> (u32, String, String) {
-        let size = pool_of(&allowing(types));
+        let size = pool_of_types(types);
         (
             size.replicas,
             size.cpu.as_str().to_owned(),
@@ -1032,11 +1155,12 @@ mod tests {
 
     /// A charter that lets agents run and no task has its pool counted from
     /// its allocations, as the planner builds one for an agent alone; one
-    /// that lets tasks run counts exactly as before; neither is the least.
+    /// that lets tasks run counts exactly as before; one that lets neither
+    /// run has no worker.
     #[test]
     fn the_pool_is_counted_for_a_charter_that_allows_agents() {
         let least = (1, "500m".to_owned(), "512Mi".to_owned());
-        assert_eq!(pool(""), least, "neither");
+        assert_eq!(pool("").0, 0, "neither");
         let tasks = pool("task");
         assert_eq!(
             tasks,
@@ -1061,7 +1185,7 @@ mod tests {
     #[test]
     fn the_count_for_agents_is_the_charters_and_says_it_is_an_estimate() {
         let words = |types: &str| {
-            let pool = pool_of(&allowing(types));
+            let pool = pool_of_types(types);
             platform_room([], &[], Some(&pool), &Observations::default()).reason
         };
         // The count is what the charter's atOnce gives, for agents as for
@@ -1078,6 +1202,61 @@ mod tests {
         );
         // A charter with tasks only gets the words it always got.
         assert!(!words("task").contains("estimate"));
-        assert!(!pool_of(&allowing("task")).estimated);
+        assert!(!pool_of_types("task").estimated);
+    }
+
+    /// What is judged of the recorded cluster, with nothing of the platform
+    /// on it, for a charter whose workloads have `needs`: the requirements,
+    /// by pack and id, and the reason of the platform's room.
+    fn judged_for(needs: Option<&Needs>) -> (Vec<String>, String) {
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/preflight/ax-e2e.json"),
+        )
+        .expect("the observations");
+        let mut observed: Observed = serde_json::from_str(&text).expect("observed");
+        observed.collection.installed.clear();
+        let pool = needs.map(|needs| pool_of(&allowing("task agent"), needs));
+        let judging = Judging {
+            pool: pool.as_ref(),
+            needs,
+            ..Judging::default()
+        };
+        let findings = report(&super::super::packs().unwrap(), observed, judging).findings;
+        let room = findings.last().expect("the room").reason.clone();
+        let ids = findings
+            .iter()
+            .map(|f| format!("{}/{}", f.pack, f.id))
+            .collect();
+        (ids, room)
+    }
+
+    #[test]
+    fn only_the_packs_that_the_charter_s_types_need_are_judged() {
+        let (every, _) = judged_for(None);
+        let (tasks, _) = judged_for(Some(&Needs::of([WorkloadType::Task])));
+        assert_eq!(tasks, every, "the door asks nothing of a cluster");
+
+        let (agents, room) = judged_for(Some(&Needs::of([WorkloadType::Agent])));
+        let ax: Vec<&String> = agents.iter().filter(|id| id.starts_with("ax/")).collect();
+        assert_eq!(ax, ["ax/registry"], "an agent's image goes there too");
+        assert!(agents.contains(&"agent-substrate/kubernetes-version".to_owned()));
+        assert!(!room.contains(" for ax"), "{room}");
+        assert!(room.contains(" for the worker pool"), "{room}");
+    }
+
+    /// A made-up type that needs no pack of its own: Argo CD's and Tenir's
+    /// requirements alone, and no worker in the room.
+    #[test]
+    fn a_type_that_needs_no_agent_substrate_is_not_judged_for_it() {
+        let (ids, room) = judged_for(Some(&Needs::by(|_| &[], [WorkloadType::Task])));
+        assert_eq!(ids, ["ax/registry", "platform/room"]);
+        assert!(
+            room.contains(
+                "the platform needs 190m CPU and 576 MiB: 190m CPU and 576 MiB for tenir"
+            ),
+            "{room}"
+        );
+        assert!(!room.contains("worker"), "{room}");
     }
 }

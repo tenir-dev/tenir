@@ -178,7 +178,7 @@ The `tenir` pack has no `images`. The keeper's image is its `image` parameter, o
 
 ## `requires`
 
-What the cluster must offer. Each requirement has an `id`, a `source` and a `check`. A `defaultStorageClass` check also takes `claims`, the volume the pack claims from that class: `tenir preflight` tells its size, since a cloud's disk quota must allow it. `claims` is a size, such as `10Gi`, or the pack's parameters that set the volume, `{ sizeParameter, storageClassParameter }`. The size parameter's default must be a size. Preflight then judges the size and the StorageClass that the charter gives, or the defaults, and a volume claimed from a StorageClass it names needs that class instead of a default one:
+What the cluster must offer. Each requirement has an `id`, a `source` and a `check`. A `defaultStorageClass` check also takes `claims`, the volume the pack claims from that class: `tenir preflight` says its size, and reports it as unknown, since a cluster does not show whether the quota on its disks allows it. `claims` is a size, such as `10Gi`, or the pack's parameters that set the volume, `{ sizeParameter, storageClassParameter }`. The size parameter's default must be a size. Preflight then judges the size and the StorageClass that the charter gives, or the defaults, and a volume claimed from a StorageClass it names needs that class instead of a default one:
 
 ```yaml
 # packs/agent-substrate/pack.yaml
@@ -215,16 +215,16 @@ The `source` is a sentence that says where upstream states the requirement: the 
 | `nodeArchitecture: [...]` | Every node has the same architecture, one of these (`amd64`, `arm64`). |
 | `kernel: { min, backports }` | Every node runs at least `min`, or at least one of the `backports` in that backport's older series. A backport must be older than `min`. A vendor kernel that looks older is unknown, since it may carry the backport. |
 | `memoryPressure` | Every node's kernel counts memory pressure (PSI). The API does not show it, so this is always reported as unknown, with where to look on a node. Without it, Tenir does not learn that a run was killed for memory: [How the upstream projects behave](upstream.md#usage-records) says why. |
-| `defaultStorageClass` | A StorageClass is marked as the default, or, when the volume claimed names a StorageClass, the cluster has that class. |
+| `defaultStorageClass` | A StorageClass is marked as the default, or, when the volume claimed names a StorageClass, the cluster has that class. With a volume to claim, it is unknown at best: whether the quota on the cluster's disks allows the size is known only once the volume is made or refused. |
 | `room: { cpu, memory, largestPod }` | What the pack's own pods request. Neither may be zero. It is judged with every other pack's room and the worker pool's, as one requirement: see [Room for the whole platform](#room-for-the-whole-platform). `largestPod: { name, cpu, memory }`, optional, is the one of those pods that asks the most, which one node must have free on its own: a build that serves agents names it when no node has that much free. |
 | `registry` | The workers can pull from the charter's registry. |
 | `snapshotStorage` | The settings say where snapshots go (`storage.snapshotLocation`), and the Secret the object-store plugin reads, if any, is in Agent Substrate's namespace, as its metadata shows: the one the settings name, or `ate-snapshot-store-keys` for a bucket in the form of 0.8.0 and 0.8.1. Tenir never reads the Secret, and it judges no store by its kind: the first snapshot that Agent Substrate writes proves the store works. Unknown when nothing is given. |
 
-`tenir preflight` reads a cluster and judges it against the requirements of every pack in the release, each as met, not met or unknown, with its source and a reason. A fact it could not read makes its requirements unknown, never met. See the [CLI reference](cli.md) for its options. The keeper does not judge requirements again before it installs a component.
+`tenir preflight` reads a cluster and judges it against the requirements of every pack in the release, or, with `--charter`, of the packs that the workload types in the charter's `mayRun` need and of the registry for every type, each as met, not met or unknown, with its source and a reason. A fact it could not read makes its requirements unknown, never met. See the [CLI reference](cli.md) for its options. The keeper does not judge requirements again before it installs a component.
 
 ### Room for the whole platform
 
-A pack's `room` is what its own pods request. Preflight does not judge each one alone: a cluster with room for Agent Substrate alone left the database or the workers Pending ([#200](https://github.com/tenir-dev/tenir/issues/200)). It adds up the rooms of every pack in the release and the worker pool's workers, and reports one requirement, `platform/room`. It is met when the nodes that take pods have that much CPU and memory free, beyond what the pods there request already, and the reason names each part.
+A pack's `room` is what its own pods request. Preflight does not judge each one alone: a cluster with room for Agent Substrate alone left the database or the workers Pending ([#200](https://github.com/tenir-dev/tenir/issues/200)). It adds up the rooms of the packs it judges and the worker pool's workers, and reports one requirement, `platform/room`. It is met when the nodes that take pods have that much CPU and memory free, beyond what the pods there request already, and the reason names each part.
 
 | Part | CPU | Memory |
 | --- | --- | --- |
