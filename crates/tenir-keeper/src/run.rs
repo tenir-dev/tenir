@@ -871,8 +871,8 @@ mod tests {
         }
     }
 
-    /// The log grows by one script entry per read; the last repeats. An
-    /// entry of `None` is a failed read.
+    /// The log grows by one script entry per read, and stays as it is after
+    /// the last. An entry of `None` is a failed read; as the last, it repeats.
     struct FakeLogs {
         script: Mutex<VecDeque<Option<Vec<String>>>>,
         log: Mutex<Vec<String>>,
@@ -894,7 +894,9 @@ mod tests {
                 if script.len() > 1 {
                     script.pop_front().unwrap()
                 } else {
-                    script.front().cloned().unwrap_or(Some(Vec::new()))
+                    script
+                        .front_mut()
+                        .map_or(Some(Vec::new()), |last| last.as_mut().map(std::mem::take))
                 }
             };
             let mut log = self.log.lock().unwrap();
@@ -1135,8 +1137,8 @@ mod tests {
         assert_eq!(result.ran_for_seconds, Some(192.5));
         assert_eq!(
             result.ready_after_seconds,
-            Some(1.0),
-            "from the resume to the command's start"
+            Some(1.000_000_001),
+            "from the resume to the command's start, a nanosecond past the second"
         );
         assert!(result.usage_complete);
         assert_eq!(
