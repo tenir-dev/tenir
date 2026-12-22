@@ -205,7 +205,7 @@ Tenir reads no registry credential file and writes no registry credential Secret
 
 The keeper's account reads no Secret but the webhooks the charter names. It never holds the model key: only the Jobs that need it mount it. It holds the push credential only when the charter names no `registry.readSecret`, since it then reads the registry with `registry.pushSecret`; name a read-only Secret there to keep the push credential in the wrap Jobs alone. The keeper hands its GitHub token to `git` through the environment, never as an argument, and an error names only the `git` subcommand.
 
-**The secret filter** removes known secret shapes, using gitleaks' rules and Stakpak's. Text passes through it before it reaches an engine job, before `/status` serves it, before the end of a trial's log goes onto a card, before a notification is posted, and before the agent's model sees what the agent read.
+**The secret filter** removes known secret shapes, using gitleaks' rules and Stakpak's. An image's digest after a URL, as in `https://ghcr.io/acme/notes:1.0@sha256:…`, is not taken for a password; where the text could be either, it is hidden. Text passes through it before it reaches an engine job, before `/status` serves it, before the end of a trial's log goes onto a card, before a notification is posted, and before the agent's model sees what the agent read.
 
 ## Reach
 
