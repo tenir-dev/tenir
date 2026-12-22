@@ -234,7 +234,7 @@
           "$ref": "#/$defs/Quantity"
         },
         "proofs": {
-          "description": "What proving the team's models may cost. Only a team's allocation has\nit.",
+          "description": "What proving the team's models may cost. Without it, Tenir asks ops\nbefore each proof. Only a team's allocation has it.",
           "anyOf": [
             {
               "$ref": "#/$defs/Proofs"

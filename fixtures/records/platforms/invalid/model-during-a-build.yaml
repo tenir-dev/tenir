@@ -1,4 +1,4 @@
-# expect: workloads | nothing is placed while a build is under way
+# expect: models | nothing is placed while a build is under way
 kind: Platform
 version: v1alpha1
 cluster: lab

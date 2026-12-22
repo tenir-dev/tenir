@@ -1,6 +1,6 @@
-# expect: gpus.nvidia-h100-80gb.memory | must be more than zero
+# expect: gpus.nvidia-h100-80gb.memory | is less than 1Gi
 # expect: gpus.nvidia-h100-80gb.cpuPerGpu | must be more than zero
-# expect: gpus.nvidia-h100-80gb.memoryPerGpu | must be more than zero
+# expect: gpus.nvidia-h100-80gb.memoryPerGpu | is less than 1Gi
 # expect: gpus.nvidia-h100-80gb.perNode | must be at least 1
 kind: Charter
 version: v1alpha1

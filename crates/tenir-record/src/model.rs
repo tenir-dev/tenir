@@ -40,6 +40,10 @@ use crate::values::{ModelSource, Quantity, WorkloadRef};
 /// one, inside Kubernetes's 63.
 pub const NAME_MAX: usize = 30;
 
+/// The most characters in the name of a team that has models: its namespace
+/// is `tenir-models-<team>`, inside Kubernetes's 63.
+pub const TEAM_NAME_MAX: usize = 50;
+
 /// The most versions of one model at once: the one that serves, and one that
 /// is proving or leaving.
 pub const VERSIONS_MAX: usize = 2;
@@ -64,7 +68,8 @@ pub struct ModelVersion {
     /// Eight characters computed from the version's settings, which are every
     /// field but `replicas`, `weight` and `phase`. Tenir writes it.
     pub id: String,
-    /// Where the model's files are, at one commit for good.
+    /// Where the model's files are. A source on Hugging Face names one
+    /// commit, so its files never change.
     pub source: ModelSource,
     /// The GPUs of one copy.
     pub gpu: ModelGpu,
@@ -99,6 +104,7 @@ pub struct ModelGpu {
     /// The type, by its name in the charter's `gpus`.
     #[serde(rename = "type")]
     pub kind: Name,
+    /// How many of them one copy has.
     pub count: u32,
 }
 
@@ -108,7 +114,7 @@ pub struct ModelGpu {
 )]
 #[serde(rename_all = "camelCase")]
 pub enum Router {
-    /// Any copy, in turn.
+    /// Any copy.
     Blind,
     /// The copy that most likely read the start of the prompt before.
     CacheAware,
@@ -174,6 +180,19 @@ impl PlacedModel {
             errors.push(
                 format!("{field}.name"),
                 format!("is {length} characters: a model's name has at most {NAME_MAX}"),
+            );
+        }
+        if self.name.as_str().starts_with(|c: char| c.is_ascii_digit()) {
+            errors.push(
+                format!("{field}.name"),
+                format!("{} starts with a digit: a model's name starts with a letter, as its Service's does", self.name),
+            );
+        }
+        let length = self.team.as_str().len();
+        if length > TEAM_NAME_MAX {
+            errors.push(
+                format!("{field}.team"),
+                format!("is {length} characters: the name of a team with models has at most {TEAM_NAME_MAX}, so that its namespace tenir-models-<team> stays within Kubernetes's 63"),
             );
         }
         match self.versions.len() {

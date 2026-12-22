@@ -39,7 +39,7 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 | `expiresAfter` | `Duration` | no | How long a draft workload lives. Only the `draft` allocation has it. |
 | `gpus` | object | no | The GPUs that the team's models may hold at once, all together, by type. A model takes its CPU and memory from what the charter's `gpus` give with each GPU, not from `cpu` and `memory` here. Only a team's allocation has it. |
 | `memory` | `Quantity` | yes |  |
-| `proofs` | `Proofs` | no | What proving the team's models may cost. Only a team's allocation has it. |
+| `proofs` | `Proofs` | no | What proving the team's models may cost. Without it, Tenir asks ops before each proof. Only a team's allocation has it. |
 | `sessions` | integer | no | The most sessions that the team's agents may have at once, running or suspended, all together. Without it, the charter sets no cap. Only a team's allocation has it. |
 
 ### `Authority`
@@ -915,7 +915,7 @@ The GPUs of one copy of a model.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `count` | integer | yes |  |
+| `count` | integer | yes | How many of them one copy has. |
 | `type` | `Name` | yes | The type, by its name in the charter's `gpus`. |
 
 ### `ModelPhase`
@@ -945,7 +945,7 @@ One way of running a model.
 | `phase` | `ModelPhase` | yes | Where the version is in its life. |
 | `replicas` | integer | yes | How many copies run. |
 | `router` | `Router` | yes | How a prompt finds the copy that answers it. |
-| `source` | `ModelSource` | yes | Where the model's files are, at one commit for good. |
+| `source` | `ModelSource` | yes | Where the model's files are. A source on Hugging Face names one commit, so its files never change. |
 | `weight` | integer | yes | Out of 100 calls to the model, how many this version answers. |
 
 ### `Name`

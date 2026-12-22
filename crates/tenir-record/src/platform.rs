@@ -887,9 +887,10 @@ impl Validate for Platform {
                     );
                 }
             }
-            if !self.workloads.is_empty() || !self.agents.is_empty() || !self.models.is_empty() {
+            let nothing = self.workloads.is_empty() && self.agents.is_empty();
+            if !nothing || !self.models.is_empty() {
                 errors.push(
-                    "workloads",
+                    if nothing { "models" } else { "workloads" },
                     "nothing is placed while a build is under way: a placement is a change of its own",
                 );
             }

@@ -816,10 +816,11 @@ impl PrometheusAddress {
             return wrong("it is neither http:// nor https://");
         };
         if rest.contains('@') {
-            return wrong("it holds a user or a password, which never go in the record");
+            // The address is left out: a refusal is published on the change.
+            return Err("it holds a user or a password, which never go in the record: give the address alone, such as http://prometheus.monitoring.svc:9090".into());
         }
         if rest.contains(['?', '#']) {
-            return wrong("it has a query");
+            return wrong("something follows its path");
         }
         let (origin, path) = rest.split_once('/').unwrap_or((rest, ""));
         if let Err(why) = StorageEndpoint::parse(&format!("{scheme}://{origin}")) {

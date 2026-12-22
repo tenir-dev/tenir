@@ -346,6 +346,7 @@
       "type": "object",
       "properties": {
         "count": {
+          "description": "How many of them one copy has.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0
@@ -450,7 +451,7 @@
           "$ref": "#/$defs/Router"
         },
         "source": {
-          "description": "Where the model's files are, at one commit for good.",
+          "description": "Where the model's files are. A source on Hugging Face names one\ncommit, so its files never change.",
           "$ref": "#/$defs/ModelSource"
         },
         "weight": {
@@ -772,7 +773,7 @@
       "description": "How a prompt finds the copy of the model that answers it.",
       "oneOf": [
         {
-          "description": "Any copy, in turn.",
+          "description": "Any copy.",
           "type": "string",
           "const": "blind"
         },
