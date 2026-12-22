@@ -6,6 +6,7 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ### Fixed
 
+- `tenir preflight --charter` judges only the packs that the workload types in the charter's `mayRun` need: a charter that allows agents and no tasks is no longer refused for AX's volume or for its nodes' architecture, and AX's room is not counted. The registry is still judged for every type, since Tenir copies each one's images there.
 - **Leaving Tenir.** `tenir onboard down` says what was removed, what stays and whether it is ready, and what to do next. Before it removes anything, it says when only Tenir can finish something: a failed first build that waits to be undone, or a build or an upgrade under way ([#364](https://github.com/tenir-dev/tenir/issues/364)). It now also removes the keeper's right in Argo CD's namespace, `tenir-keeper-pin`, and it and `tenir install --uninstall` go by one list ([#298](https://github.com/tenir-dev/tenir/issues/298)). Installing Tenir again beside its platform no longer fails `platform/room`: preflight counts only the room needed beyond what runs already ([#270](https://github.com/tenir-dev/tenir/issues/270)). A build or an upgrade that `down` interrupted goes on after that install with its steps' whole time, instead of being undone at once. [Uninstalling](docs/guides/uninstalling.md) gives the commands to an empty cluster, in order, with what holds data and what a cloud goes on billing for ([#299](https://github.com/tenir-dev/tenir/issues/299)).
 
 ## [0.9.0] - 2026-12-19

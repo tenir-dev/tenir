@@ -253,6 +253,7 @@ pub async fn read_preflight(
         let judging = preflight::Judging {
             volume,
             pool: Some(&pool),
+            needs: Some(&super::record::needs()),
         };
         preflight::judge(observed, judging).map_err(|e| format!("{e:#}"))
     };
