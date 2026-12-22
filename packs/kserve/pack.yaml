@@ -71,8 +71,8 @@ parameters:
   # and never applies, upgrades or removes them. The keeper does not install this
   # pack while the cluster has one that is not named here
   # (crates/tenir-keeper/src/checks/platform.rs, `survey`). The value stays as it
-  # was at the install: naming one that Tenir applied would remove it, and every
-  # object of its kind.
+  # was at the install: Tenir would no longer upgrade one that it applied and that
+  # is named here later.
   - name: crdsInCluster
     from: cluster.crds
     default: ""
@@ -139,10 +139,10 @@ steps:
       checks: [controller]
   # Argo CD deletes in the reverse order of the waves: the preset first, while
   # the controller still runs. KServe holds this preset for as long as the
-  # cluster has any LLMInferenceService, and a preset that someone else made has a
-  # finalizer that only the controller takes off, so its kind would stay in
-  # deletion. Deleting the kinds deletes every model on the cluster. So every model
-  # and every other preset goes before this step.
+  # cluster has any LLMInferenceService, so every model goes before this step. The
+  # kinds stay, since Argo CD does not track custom resource definitions. An
+  # object of theirs that is left can then no longer be deleted: its finalizer is
+  # one that only the controller takes off.
   remove:
     - id: kserve
       class: platform-remove

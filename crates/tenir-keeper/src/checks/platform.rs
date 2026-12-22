@@ -1018,7 +1018,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
         if !own.is_empty() {
             return Found::Foreign {
                 difference: format!(
-                    "a KServe that Tenir did not install is on the cluster, with the kinds {}: this release's pack would replace its settings",
+                    "the cluster already has KServe's kinds {}, and Tenir installs no KServe over another: it would replace that one's settings. If KServe was removed and only its kinds are left, delete them and this goes on: every object of those kinds goes with them",
                     own.join(", ")
                 ),
             };
@@ -2729,7 +2729,7 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
                 Ok(there) if there.is_empty() => Found::Nothing,
                 Ok(there) => Found::Foreign {
                     difference: format!(
-                        "the cluster already has a cert-manager, with the kind {}, and Tenir installs none over it. Take the component cert-manager out of the platform file: KServe then takes its certificate from the one that is there, which Tenir never upgrades or removes",
+                        "the cluster already has a cert-manager, with the kind {}, and Tenir installs none over it. Take the component cert-manager out of the platform file: KServe then takes its certificate from the one that is there, which Tenir never upgrades or removes. If cert-manager was removed and only its kinds are left, delete them and this goes on: every certificate and issuer goes with them",
                         there.join(", ")
                     ),
                 },

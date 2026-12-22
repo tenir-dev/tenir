@@ -988,7 +988,7 @@ async fn the_survey_installs_no_second_cert_manager_and_no_second_kserve() {
                 "inferenceservices.serving.kserve.io",
                 "llminferenceservices.serving.kserve.io",
             ][..],
-            "a KServe that Tenir did not install",
+            "Tenir installs no KServe over another",
         ),
     ] {
         let survey = async |fake: Fake| {

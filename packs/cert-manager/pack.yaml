@@ -68,8 +68,9 @@ steps:
       undo: restore
       renders: [webhook-check.yaml]
       checks: [webhook-answers]
-  # The removal takes cert-manager's kinds away, and with them every
-  # certificate and issuer on the cluster, those of other users included.
+  # Argo CD never deletes a kind: it does not track custom resource definitions.
+  # So cert-manager's kinds stay, and with them every certificate and issuer on
+  # the cluster, those of other users included. Nothing renews them any more.
   remove:
     - id: cert-manager
       class: platform-remove
