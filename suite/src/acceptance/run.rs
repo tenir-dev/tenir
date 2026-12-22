@@ -7,8 +7,8 @@
 //! Nothing here waits longer than it must. A check has a limit, and so has
 //! the group, which ends in time to say what it saw. Once a check fails,
 //! those that could only repeat its failure are not run, and say so: the ones
-//! that go on from what it leaves, and, when no platform could be built, the
-//! ones that would build the same one again.
+//! that go on from what it leaves, and, when no platform could be built, every
+//! one that would build a platform on what is left of it.
 
 use std::io::{BufRead, BufReader, Write as _};
 use std::os::unix::process::CommandExt as _;
@@ -42,18 +42,8 @@ pub fn goes_on_from(check: &str) -> Option<&'static str> {
     }
 }
 
-/// Which platform a scenario builds: this release's, or one with a previous
-/// release of a component, of the scenario's own.
-fn platform_of(check: &str) -> &str {
-    match check {
-        "substrate-upgrade" | "upgrade" | "agent-upgrade" => check,
-        _ => "this release's",
-    }
-}
-
 /// Why a check would say nothing new, after how the ones before it ended.
 fn pointless(check: &str, before: &[Check]) -> Option<String> {
-    let failed = |c: &&Check| c.outcome == Outcome::Failed;
     if let Some(first) = goes_on_from(check)
         && let Some(first) = before
             .iter()
@@ -66,8 +56,7 @@ fn pointless(check: &str, before: &[Check]) -> Option<String> {
     }
     before
         .iter()
-        .filter(failed)
-        .find(|c| c.why.starts_with(NOT_BUILT) && platform_of(&c.name) == platform_of(check))
+        .find(|c| c.outcome == Outcome::Failed && c.why.starts_with(NOT_BUILT))
         .map(|c| format!("{NOT_BUILT}, as {} found", c.name))
 }
 
@@ -682,6 +671,13 @@ pub fn short(why: &str) -> String {
         let start = text[..open].trim_end().rfind(' ').map_or(0, |at| at + 1);
         text = format!("{}{}{}", &text[..start], &text[said..end], &text[end + 3..]);
     }
+    // `unexpected: Foreign { component: "…", difference: "…" }`: the difference.
+    if let Some(open) = text.find("unexpected: Foreign { component: \"")
+        && let Some(said) = text[open..].find("difference: \"").map(|at| open + at + 13)
+        && let Some(end) = text[said..].find("\" }").map(|at| said + at)
+    {
+        text = format!("{}{}{}", &text[..open], &text[said..end], &text[end + 3..]);
+    }
     let text = short_hashes(&text);
     if text.chars().count() <= MOST {
         return text;
@@ -750,8 +746,16 @@ mod tests {
                 .unwrap()
                 .contains("goes on from build-from-empty")
         );
-        // Another platform may still build.
-        assert_eq!(pointless("upgrade", &before), None);
+        // Nor does another platform build on what is left of the first.
+        let half = [check(
+            "substrate-upgrade",
+            Outcome::Failed,
+            "the platform was not built: no node has room",
+        )];
+        assert_eq!(
+            pointless("upgrade", &half).unwrap(),
+            "the platform was not built, as substrate-upgrade found"
+        );
         // A failure after the platform stood says nothing of the next.
         let before = [check("fault-step", Outcome::Failed, "no decision")];
         assert_eq!(pointless("fault-worker", &before), None);
@@ -873,6 +877,12 @@ mod tests {
                 "the keeper did not finish within 900s; last: Applying { revision: \"0075755345969ebeba762e8154eaa5b45b4b7394\", why: \"argo-cd: wave 1 is not done\" }"
             ),
             "the keeper did not finish within 900s; last: argo-cd: wave 1 is not done"
+        );
+        assert_eq!(
+            short(
+                "the platform was not built: unexpected: Foreign { component: \"ax\", difference: \"an AX that Tenir did not build runs in ax-system\" }"
+            ),
+            "the platform was not built: an AX that Tenir did not build runs in ax-system"
         );
         assert_eq!(
             short("merged at\n  0075755345969ebeba762e8154eaa5b45b4b7394, then nothing"),
