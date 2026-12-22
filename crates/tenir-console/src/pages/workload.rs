@@ -13,6 +13,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use serde::Serialize;
+use tenir_record::charter::WorkloadType;
 use tenir_record::values::WorkloadRef;
 use tenir_record::workload::{AskFirst, WhileOpen, Workload};
 
@@ -177,8 +178,9 @@ pub fn card(
     scenarios: &[String],
     command: Option<&[String]>,
 ) -> (Vec<Row>, Vec<Row>) {
-    if workload.is_agent() {
-        return agent_card(workload, scenarios);
+    match workload.workload_type {
+        WorkloadType::Agent => return agent_card(workload, scenarios),
+        WorkloadType::Task => {}
     }
     let when = workload
         .run
@@ -434,9 +436,10 @@ pub fn runs_part(facts: &Facts<'_>, workload: &str, runs: &Result<Vec<Run>, Keep
             }
         });
     // An agent serves sessions, and no run starts or ends: the page says so.
-    let agent = facts
-        .file(workload)
-        .is_some_and(|dir| dir.workload.is_agent());
+    let agent = match facts.file(workload).map(|dir| dir.workload.workload_type) {
+        Some(WorkloadType::Agent) => true,
+        Some(WorkloadType::Task) | None => false,
+    };
     let placed = WorkloadRef::parse(workload).is_ok_and(|w| {
         facts
             .platform()

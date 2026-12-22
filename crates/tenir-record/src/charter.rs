@@ -177,6 +177,24 @@ impl WorkloadType {
             WorkloadType::Agent => "agent",
         }
     }
+
+    /// Whether it is placed as an agent of the platform file: one Agent
+    /// Substrate actor for each session or tenant, named after the workload.
+    pub fn has_sessions(self) -> bool {
+        match self {
+            WorkloadType::Agent => true,
+            WorkloadType::Task => false,
+        }
+    }
+
+    /// Whether it is placed as a task of the platform file: runs that end,
+    /// which its `atOnce` and its team's limit on runs at once count.
+    pub fn has_runs(self) -> bool {
+        match self {
+            WorkloadType::Task => true,
+            WorkloadType::Agent => false,
+        }
+    }
 }
 
 impl fmt::Display for WorkloadType {

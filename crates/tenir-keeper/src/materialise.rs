@@ -27,14 +27,14 @@ use crate::{Error, Status, execute};
 /// task: one that is more than declared. A placed task that the record does
 /// not accept comes off, in a change of its own.
 pub fn accepts(dir: &WorkloadDir) -> bool {
-    dir.workload.workload_type == WorkloadType::Task
+    dir.workload.workload_type.has_runs()
         && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
 }
 
 /// Whether the record accepts the workload of `dir` as an agent: one that is
 /// more than declared.
 pub fn accepts_agent(dir: &WorkloadDir) -> bool {
-    dir.workload.workload_type == WorkloadType::Agent
+    dir.workload.workload_type.has_sessions()
         && dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
 }
 
@@ -637,7 +637,10 @@ pub async fn materialise<H: GitHost + Sync>(
     let accepted: Vec<(&WorkloadRef, &Workload)> = record
         .workloads
         .iter()
-        .filter(|(_, dir)| accepts(dir) || accepts_agent(dir))
+        .filter(|(_, dir)| match dir.workload.workload_type {
+            WorkloadType::Task => accepts(dir),
+            WorkloadType::Agent => accepts_agent(dir),
+        })
         .map(|(w, dir)| (w, &dir.workload))
         .collect();
     let mut failed = None;
@@ -657,7 +660,7 @@ pub async fn materialise<H: GitHost + Sync>(
     {
         if !accepted
             .iter()
-            .any(|(w, f)| **w == placed.workload && f.is_agent())
+            .any(|(w, f)| **w == placed.workload && f.workload_type.has_sessions())
         {
             said.insert(placed.workload.clone(), REMOVAL_WAITS.to_owned());
             waits.get_or_insert(Status::Materialising {
@@ -667,14 +670,17 @@ pub async fn materialise<H: GitHost + Sync>(
         }
     }
     let charter = record.charters.get(cluster);
-    let agents_allowed =
-        charter.is_some_and(|c| c.may_run.iter().any(|m| m.kind == WorkloadType::Agent));
+    let agents_allowed = charter.is_some_and(|c| c.may_run.iter().any(|m| m.kind.has_sessions()));
     // An entry already placed that no longer renders stops every change of
     // the platform until it is mended: the failure is that
     // agent's, and an agent still to place waits for it.
     let mut unrendered: Option<(WorkloadRef, String)> = None;
     for (workload, file) in &accepted {
-        if file.is_agent() {
+        let is_agent = match file.workload_type {
+            WorkloadType::Agent => true,
+            WorkloadType::Task => false,
+        };
+        if is_agent {
             // An accepted agent's trial's entry is no placement of it.
             let again = platform
                 .agents
@@ -1081,12 +1087,7 @@ pub async fn unplace<H: GitHost + Sync>(
         .workloads
         .iter()
         .map(|p| &p.workload)
-        .filter(|w| {
-            !record
-                .workloads
-                .get(*w)
-                .is_some_and(|dir| accepts(dir) && !dir.workload.is_agent())
-        })
+        .filter(|w| !record.workloads.get(*w).is_some_and(accepts))
         .collect();
     let Some(first) = gone.first() else {
         return Ok(None);

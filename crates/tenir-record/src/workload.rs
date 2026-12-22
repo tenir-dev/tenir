@@ -802,10 +802,6 @@ impl Workload {
         self.run.schedule.is_some()
     }
 
-    pub fn is_agent(&self) -> bool {
-        self.workload_type == WorkloadType::Agent
-    }
-
     /// Whether `other` would become the same session version as this one:
     /// the same image, ready path, CPU and memory limits and kept
     /// directories, which are what an agent's template holds. A change that
