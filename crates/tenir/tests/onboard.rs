@@ -6485,7 +6485,12 @@ async fn down_removes_only_what_tenir_installed_and_a_run_again_installs_it() {
     .expect("context");
     std::fs::set_permissions(&context, std::fs::Permissions::from_mode(0o600)).expect("chmod");
     let reader = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/tenir-reader";
-    deleting(&sample._cluster, &[reader]).await;
+    // A platform without KServe has no project and no application for models.
+    let models = [
+        "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/tenir-models",
+        "/apis/argoproj.io/v1alpha1/namespaces/argocd/appprojects/tenir-models",
+    ];
+    deleting(&sample._cluster, &[reader, models[0], models[1]]).await;
 
     // It asks first, and removes nothing without the person's word.
     let output = sample.run(&["down"]);
