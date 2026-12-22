@@ -494,10 +494,49 @@ pub(crate) struct Judged {
     pub unknown: usize,
     /// Each requirement not met, as `<pack>/<id>: <reason>`.
     pub not_met_reasons: Vec<String>,
+    /// Each requirement that preflight could not check, as `<pack>/<id>`.
+    pub not_checked: Vec<String>,
+    /// Agent Substrate runs on the cluster already, so the volume of its
+    /// database is made, and no size of it is left to choose.
+    #[serde(skip)]
+    pub database_runs: bool,
     /// The Secrets found missing that make a requirement not met, for the
     /// commands that make them.
     #[serde(skip)]
     pub missing_secrets: MissingSecrets,
+}
+
+impl Judged {
+    /// The verdict in one line, with no full stop.
+    pub fn line(&self) -> String {
+        counts(self.met, self.not_met, &self.not_checked)
+    }
+}
+
+/// How many requirements are met and not met, and which of them preflight
+/// could not check: a number alone would read as a pass.
+fn counts(met: usize, not_met: usize, not_checked: &[String]) -> String {
+    let counts = format!(
+        "{met} met, {not_met} not met, {} unknown",
+        not_checked.len()
+    );
+    match not_checked {
+        [] => counts,
+        [one] => format!("{counts}: Tenir could not check {one}, so check it yourself"),
+        [rest @ .., last] => format!(
+            "{counts}: Tenir could not check {} and {last}, so check each yourself",
+            rest.join(", ")
+        ),
+    }
+}
+
+/// The findings that preflight could not check, as `<pack>/<id>`.
+fn not_checked(findings: &[Finding]) -> Vec<String> {
+    findings
+        .iter()
+        .filter(|f| f.status == Status::Unknown)
+        .map(|f| format!("{}/{}", f.pack, f.id))
+        .collect()
 }
 
 /// The Secrets that preflight found missing, each of which alone makes a
@@ -589,6 +628,8 @@ pub(crate) fn judge(observed: Observed, judging: Judging<'_>) -> anyhow::Result<
             .iter()
             .map(|f| format!("{}/{}: {}", f.pack, f.id, f.reason))
             .collect(),
+        not_checked: not_checked(&report.findings),
+        database_runs: runs(&report.platform).any(|name| name == "agent-substrate"),
         missing_secrets,
     })
 }
@@ -614,6 +655,24 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
         .filter_map(|f| f.value())
         .collect();
     let platform = platform(&installed);
+    // A pack that runs has its database, so nothing is left to know of its
+    // volume.
+    for pack in index
+        .packs()
+        .filter(|p| runs(&platform).any(|name| name == p.name.as_str()))
+    {
+        for requirement in pack.requires.iter().filter(|r| r.claims.is_some()) {
+            for finding in &mut findings {
+                if finding.pack == pack.name && finding.id == requirement.id {
+                    finding.status = Status::Met;
+                    finding.reason = format!(
+                        "{} runs already, and its database has its volume",
+                        pack.name
+                    );
+                }
+            }
+        }
+    }
     // What is on the cluster already requests its room there already.
     let there: Vec<&str> = platform.iter().map(|c| c.name).collect();
     findings.push(platform_room(
@@ -643,6 +702,23 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
         platform,
         observed,
     }
+}
+
+/// The size of the volume that Agent Substrate's database asks for: the
+/// one `volume` names, or the pack's default.
+pub(crate) fn database_volume_size(volume: Option<&DatabaseVolume>) -> anyhow::Result<String> {
+    let index = super::packs()?;
+    let given = parameters(volume);
+    index
+        .packs()
+        .filter(|pack| pack.name.as_str() == "agent-substrate")
+        .flat_map(|pack| pack.requires.iter().map(move |r| (pack, r)))
+        .find_map(|(pack, requirement)| {
+            let claims = requirement.claims.as_ref()?;
+            let given = given.get(pack.name.as_str());
+            Some(claims.claim(pack, |name| given?.get(name).cloned()).size)
+        })
+        .context("the agent-substrate pack claims no volume")
 }
 
 /// The packs' parameters that the requirements are judged with, by pack,
@@ -810,6 +886,14 @@ fn component(
     })
 }
 
+/// The components of the platform whose every workload is ready.
+fn runs(platform: &[Component]) -> impl Iterator<Item = &'static str> {
+    platform
+        .iter()
+        .filter(|c| c.workloads > 0 && c.ready == c.workloads)
+        .map(|c| c.name)
+}
+
 fn platform(installed: &[&Installed]) -> Vec<Component> {
     let mut found = Vec::new();
     for namespace in installed {
@@ -881,11 +965,13 @@ fn text(report: &Report) -> String {
         described(&report.platform, "none")
     );
     let s = &report.summary;
-    let _ = writeln!(
-        out,
-        "\n{} met, {} not met, {} unknown.",
-        s.met, s.not_met, s.unknown
-    );
+    let not_checked = not_checked(&report.findings);
+    let line = counts(s.met, s.not_met, &not_checked);
+    let _ = if not_checked.is_empty() {
+        writeln!(out, "\n{line}.")
+    } else {
+        writeln!(out, "\n{line}, as its line above says.")
+    };
     out
 }
 

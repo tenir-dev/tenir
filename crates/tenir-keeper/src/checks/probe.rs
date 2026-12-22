@@ -12,7 +12,7 @@ use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{
-    ConfigMap, PersistentVolumeClaim, Pod, PodSpec, Service, ServiceAccount,
+    ConfigMap, Event, PersistentVolumeClaim, Pod, PodSpec, Service, ServiceAccount,
 };
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use k8s_openapi::api::networking::v1::NetworkPolicy;
@@ -31,8 +31,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::platform::{
     ArgsRolled, Bindings, InitState, JobState, LeaseRead, LiveObject, NodeRoom, PodAddress,
-    PolicyRead, PoolState, Probe, PullWait, RollState, Room, Unscheduled, Workload,
+    PolicyRead, PoolState, Probe, PullWait, RollState, Room, Workload,
 };
+use super::waits::Seen;
 
 /// The canary task: a command in AX's default task image.
 #[derive(Debug, Clone)]
@@ -313,30 +314,6 @@ pub fn room_of(nodes: &[k8s_openapi::api::core::v1::Node], pods: &[Pod]) -> Room
     }
 }
 
-/// The pods that wait for a node: `Pending`, not being deleted, with the
-/// condition `PodScheduled` false for `Unschedulable`, each with the
-/// scheduler's message.
-pub fn unschedulable_of(pods: &[Pod]) -> Vec<Unscheduled> {
-    pods.iter()
-        .filter(|p| p.metadata.deletion_timestamp.is_none())
-        .filter_map(|p| {
-            let status = p.status.as_ref()?;
-            if status.phase.as_deref() != Some("Pending") {
-                return None;
-            }
-            let condition = status.conditions.iter().flatten().find(|c| {
-                c.type_ == "PodScheduled"
-                    && c.status == "False"
-                    && c.reason.as_deref() == Some("Unschedulable")
-            })?;
-            Some(Unscheduled {
-                pod: p.metadata.name.clone().unwrap_or_default(),
-                message: condition.message.clone().unwrap_or_default(),
-            })
-        })
-        .collect()
-}
-
 /// The containers of the pods that run, init containers too, and that wait
 /// with `ErrImagePull`, `ImagePullBackOff`, or the reasons the kubelet gives
 /// a runtime's own failed pull (`RegistryUnavailable`, as CRI-O says a
@@ -397,7 +374,7 @@ pub fn waiting_to_pull(pods: &[Pod]) -> Vec<PullWait> {
 }
 
 /// Whether a pod has ended: evicted, failed or finished.
-fn ended(pod: &Pod) -> bool {
+pub(super) fn ended(pod: &Pod) -> bool {
     matches!(
         pod.status.as_ref().and_then(|s| s.phase.as_deref()),
         Some("Failed" | "Succeeded")
@@ -1549,13 +1526,20 @@ impl Probe for KubeProbe {
         Ok(room_of(&nodes.items, &pods.items))
     }
 
-    async fn unschedulable(&self, namespace: &str) -> Result<Vec<Unscheduled>, String> {
-        let pods = self
+    async fn seen(&self, namespace: &str) -> Result<Seen, String> {
+        let all = ListParams::default();
+        let pods = self.reader.list_in::<Pod>(namespace, &all).await;
+        let claims = self
             .reader
-            .list_in::<Pod>(namespace, &ListParams::default())
-            .await
-            .map_err(text)?;
-        Ok(unschedulable_of(&pods.items))
+            .list_in::<PersistentVolumeClaim>(namespace, &all)
+            .await;
+        // What the pods say is worth saying without the claims and events.
+        let events = self.reader.list_in::<Event>(namespace, &all).await;
+        Ok(Seen {
+            pods: pods.map_err(text)?.items,
+            claims: claims.map(|l| l.items).unwrap_or_default(),
+            events: events.map(|l| l.items).unwrap_or_default(),
+        })
     }
 
     async fn rolls(&self, to: &str) -> Result<Vec<(String, RollState)>, String> {
@@ -2614,38 +2598,6 @@ VQQDDAtpc3N1ZXIudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABEM98xrs
         assert_eq!(
             room.free_words(),
             "the schedulable nodes have 4 CPU and 10.5 GiB free in all, the freest, worker-a, 3500m CPU and 7.5 GiB"
-        );
-    }
-
-    /// A pod waits for a node when it is Pending with the scheduler's
-    /// `Unschedulable`; one being deleted, or Pending for another reason
-    /// (its image pulls), does not.
-    #[test]
-    fn the_pods_that_wait_for_a_node_are_read_with_the_scheduler_s_words() {
-        let unschedulable = json!({ "status": { "conditions": [{
-            "type": "PodScheduled", "status": "False", "reason": "Unschedulable",
-            "message": "0/1 nodes are available: 1 Insufficient cpu. preemption: 0/1 nodes are available: 1 No preemption victims found for incoming pod.",
-        }] } });
-        let pods = vec![
-            pod("workers-a", "Pending", unschedulable.clone()),
-            pod(
-                "workers-b",
-                "Pending",
-                json!({ "status": { "conditions": [{ "type": "PodScheduled", "status": "True" }] } }),
-            ),
-            pod("workers-c", "Running", json!({})),
-            pod(
-                "workers-d",
-                "Pending",
-                json!({ "metadata": { "deletionTimestamp": "2026-12-11T09:00:00Z" }, "status": unschedulable["status"].clone() }),
-            ),
-        ];
-        assert_eq!(
-            unschedulable_of(&pods),
-            [Unscheduled {
-                pod: "workers-a".into(),
-                message: "0/1 nodes are available: 1 Insufficient cpu. preemption: 0/1 nodes are available: 1 No preemption victims found for incoming pod.".into(),
-            }]
         );
     }
 
