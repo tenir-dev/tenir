@@ -118,15 +118,21 @@ async fn the_27b_fits_one_gpu_of_80_gib() {
     let c = read(&qwen_27b(), "main").await.unwrap();
     let fit = fit(&c, node(8, 80), traffic(130_000, 1_000)).unwrap();
     assert_eq!((fit.gpus, fit.max_model_len), (1, 131_072));
-    assert_eq!(fit.cache_bytes, 76 * GIB - 30_866_866_928);
-    assert_eq!(fit.cache_tokens, Some(774_192));
+    // 92 of its 100 parts, less 4 GiB to work in and the weights.
+    assert_eq!(
+        fit.cache_bytes,
+        80 * GIB * 92 / 100 - 4 * GIB - 30_866_866_928
+    );
+    assert_eq!(fit.cache_tokens, Some(669_335));
 }
 
 #[tokio::test]
 async fn a_smaller_gpu_takes_the_fewest_that_hold_it() {
     let c = read(&qwen_27b(), "main").await.unwrap();
     let gpus = |node| fit(&c, node, traffic(130_000, 1_000)).map(|f| f.gpus);
-    assert_eq!(gpus(node(8, 24)), Ok(2));
+    assert_eq!(gpus(node(8, 32)), Ok(2));
+    // Two of these would hold it, were a server to fill them to the last byte.
+    assert_eq!(gpus(node(8, 24)), Ok(4));
     assert_eq!(gpus(node(8, 16)), Ok(4));
     // Three GPUs are used as two, and eight as four: it has four KV heads.
     assert!(gpus(node(3, 16)).is_err());
@@ -174,7 +180,7 @@ async fn a_single_file_gives_its_size_in_its_header() {
     let e = fit(&c, node(8, 4), traffic(1_000, 1_000)).unwrap_err();
     assert_eq!(
         e.to_string(),
-        "`HuggingFaceTB/SmolLM2-135M-Instruct` needs 4.3 GiB of GPU memory on one node: 0.3 GiB for its weights, 4.0 GiB to work in and 0.1 GiB to hold one request of 2,048 tokens; it can use only one of a node's 8 GPUs, which has 4.0 GiB; choose a smaller or more compressed version of the model, or ask ops for GPUs with more memory"
+        "`HuggingFaceTB/SmolLM2-135M-Instruct` needs 4.3 GiB of GPU memory on one node: 0.3 GiB for its weights, 4.0 GiB to work in and 0.1 GiB to hold one request of 2,048 tokens; it can use only one of a node's 8 GPUs, which has 4.0 GiB, of which a model can fill 3.6 GiB; choose a smaller or more compressed version of the model, or ask ops for GPUs with more memory"
     );
 }
 
@@ -211,17 +217,17 @@ async fn a_model_that_does_not_fit_says_so_with_its_numbers() {
     };
     assert_eq!(
         said(node(1, 24)),
-        "`Qwen/Qwen3.6-27B-FP8` needs 39.0 GiB of GPU memory on one node: 28.8 GiB for its weights, 4.0 GiB to work in and 6.3 GiB to hold one request of 102,400 tokens; a node that Tenir may use here has one GPU of 24.0 GiB; choose a smaller or more compressed version of the model, or ask ops for GPUs with more memory"
+        "`Qwen/Qwen3.6-27B-FP8` needs 39.0 GiB of GPU memory on one node: 28.8 GiB for its weights, 4.0 GiB to work in and 6.3 GiB to hold one request of 102,400 tokens; a node that Tenir may use here has one GPU of 24.0 GiB, of which a model can fill 22.0 GiB; choose a smaller or more compressed version of the model, or ask ops for GPUs with more memory"
     );
     // Its weights fit here, so a shorter request would help.
     assert!(said(node(1, 36)).contains("; choose a smaller or more compressed version of the model, declare a shorter prompt or answer, or ask ops"));
     assert!(
         said(node(2, 16))
-            .contains("; a node that Tenir may use here has 2 GPUs of 16.0 GiB, 32.0 GiB in all; ")
+            .contains("; a node that Tenir may use here has 2 GPUs of 16.0 GiB, of which a model can fill 29.4 GiB in all; ")
     );
     assert!(
         said(node(8, 10))
-            .contains("; it can use only 4 of a node's 8 GPUs of 10.0 GiB, 40.0 GiB in all; ")
+            .contains("; it can use only 4 of a node's 8 GPUs of 10.0 GiB, of which a model can fill 36.7 GiB in all; ")
     );
     assert!(said(node(0, 80)).contains("; a node that Tenir may use here has no GPU; "));
 }

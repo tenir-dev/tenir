@@ -5,6 +5,7 @@
 
 use std::fmt;
 
+use super::inspect::Node;
 use crate::draft::shown;
 
 /// Why Tenir cannot go on with a checkpoint. Its text is one sentence: what
@@ -59,10 +60,9 @@ pub struct Short {
     pub cache_bytes: u64,
     /// The cache is counted as the most it can be.
     pub at_most: bool,
-    pub gpus: u32,
-    pub gpu_bytes: u64,
     /// The GPUs of one node, of which the model can use `gpus`.
-    pub gpus_per_node: u32,
+    pub node: Node,
+    pub gpus: u32,
 }
 
 impl Refusal {
@@ -104,7 +104,7 @@ impl fmt::Display for Short {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let before = self.weights_bytes.saturating_add(self.working_bytes);
         let all = before.saturating_add(self.cache_bytes);
-        let has = self.gpu_bytes.saturating_mul(self.gpus.into());
+        let has = self.node.usable(self.gpus);
         write!(
             f,
             "{} needs {} of GPU memory on one node: {} for its weights, {} to work in and {}{} to hold one request of {} tokens; ",
@@ -116,23 +116,25 @@ impl fmt::Display for Short {
             needed(self.cache_bytes),
             grouped(self.tokens),
         )?;
-        let gpu = there(self.gpu_bytes);
-        match (self.gpus, self.gpus_per_node) {
+        let gpu = there(self.node.gpu_bytes);
+        let fill = there(has);
+        match (self.gpus, self.node.gpus) {
             (0, _) | (_, 0) => write!(f, "a node that Tenir may use here has no GPU")?,
-            (1, 1) => write!(f, "a node that Tenir may use here has one GPU of {gpu}")?,
+            (1, 1) => write!(
+                f,
+                "a node that Tenir may use here has one GPU of {gpu}, of which a model can fill {fill}"
+            )?,
             (1, node) => write!(
                 f,
-                "it can use only one of a node's {node} GPUs, which has {gpu}"
+                "it can use only one of a node's {node} GPUs, which has {gpu}, of which a model can fill {fill}"
             )?,
             (gpus, node) if gpus == node => write!(
                 f,
-                "a node that Tenir may use here has {gpus} GPUs of {gpu}, {} in all",
-                there(has)
+                "a node that Tenir may use here has {gpus} GPUs of {gpu}, of which a model can fill {fill} in all"
             )?,
             (gpus, node) => write!(
                 f,
-                "it can use only {gpus} of a node's {node} GPUs of {gpu}, {} in all",
-                there(has)
+                "it can use only {gpus} of a node's {node} GPUs of {gpu}, of which a model can fill {fill} in all"
             )?,
         }
         let shorter = if before < has {

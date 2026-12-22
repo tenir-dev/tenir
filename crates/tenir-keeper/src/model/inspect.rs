@@ -17,6 +17,11 @@ const CONFIG_BYTES_MAX: u64 = 1 << 20;
 /// The most of an index that Tenir reads. It names each tensor and its file.
 const INDEX_BYTES_MAX: u64 = 32 << 20;
 
+/// How much of a GPU's memory the model server fills, out of 100: the rest is
+/// left to the driver. It is vLLM's own default, and Tenir starts the server
+/// with it, so that what is said of a model here is what its server does.
+pub const GPU_SHARE: u64 = 92;
+
 /// The memory that a GPU needs beside the weights and the cache: about
 /// 4 GiB, an estimate until a run on the GPU measures it.
 pub const WORKING_BYTES: u64 = 4 << 30;
@@ -59,6 +64,14 @@ pub struct Node {
     /// The memory of one GPU.
     pub gpu_bytes: u64,
     pub gpus: u32,
+}
+
+impl Node {
+    /// What a model server can fill of `gpus` of them, all together.
+    pub(super) fn usable(self, gpus: u32) -> u64 {
+        let all = u128::from(self.gpu_bytes) * u128::from(gpus);
+        u64::try_from(all * u128::from(GPU_SHARE) / 100).unwrap_or(u64::MAX)
+    }
 }
 
 /// The longest request that the team declares.
@@ -289,8 +302,7 @@ pub fn fit(checkpoint: &Checkpoint, node: Node, traffic: Traffic) -> Result<Fit,
         }
         most = gpus;
         let left = node
-            .gpu_bytes
-            .saturating_mul(gpus.into())
+            .usable(gpus)
             .saturating_sub(checkpoint.weights_bytes)
             .saturating_sub(WORKING_BYTES * u64::from(gpus));
         if left > 0 && left >= request {
@@ -313,7 +325,6 @@ pub fn fit(checkpoint: &Checkpoint, node: Node, traffic: Traffic) -> Result<Fit,
         cache_bytes: request,
         at_most: checkpoint.kv.at_most.is_some(),
         gpus: most,
-        gpu_bytes: node.gpu_bytes,
-        gpus_per_node: node.gpus,
+        node,
     })))
 }
