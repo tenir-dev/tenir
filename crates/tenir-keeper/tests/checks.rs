@@ -978,14 +978,22 @@ async fn the_survey_installs_no_second_cert_manager_and_no_second_kserve() {
     for (pack, kinds, says) in [
         (
             "cert-manager",
-            &["certificates.cert-manager.io"][..],
-            "Take the component cert-manager out of the platform file",
+            &[
+                "certificaterequests.cert-manager.io",
+                "certificates.cert-manager.io",
+                "challenges.acme.cert-manager.io",
+                "clusterissuers.cert-manager.io",
+                "issuers.cert-manager.io",
+                "orders.acme.cert-manager.io",
+            ][..],
+            "Tenir installs no cert-manager over another",
         ),
         (
             "kserve",
             &[
                 "clusterstoragecontainers.serving.kserve.io",
                 "inferenceservices.serving.kserve.io",
+                "llminferenceserviceconfigs.serving.kserve.io",
                 "llminferenceservices.serving.kserve.io",
             ][..],
             "Tenir installs no KServe over another",
@@ -1031,7 +1039,7 @@ const ROUTER_KINDS: [&str; 2] = [
 
 /// A cluster that brings a kind of a model's router, as GKE does, keeps it:
 /// KServe is installed only once the platform file names each one that is
-/// there, and the message says what to write.
+/// there.
 #[tokio::test]
 async fn the_survey_applies_no_router_kind_over_the_cluster_s_own() {
     use tenir_keeper::adopt::Found;
@@ -1041,6 +1049,7 @@ async fn the_survey_applies_no_router_kind_over_the_cluster_s_own() {
         fake.missing_kinds = [
             "clusterstoragecontainers.serving.kserve.io",
             "inferenceservices.serving.kserve.io",
+            "llminferenceserviceconfigs.serving.kserve.io",
             "llminferenceservices.serving.kserve.io",
         ]
         .iter()
@@ -1062,27 +1071,23 @@ async fn the_survey_applies_no_router_kind_over_the_cluster_s_own() {
     };
     let [objectives, pools] = ROUTER_KINDS;
     let both = ROUTER_KINDS.join(",");
-    for (there, named, set) in [
-        (&[pools][..], "", pools),
-        (&[objectives], "", objectives),
-        (&[pools], objectives, pools),
-        (&ROUTER_KINDS, pools, both.as_str()),
+    for (there, named) in [
+        (&[pools][..], ""),
+        (&[objectives], ""),
+        (&[pools], objectives),
+        (&ROUTER_KINDS, pools),
         // The renderer splits at the commas alone, so a space hides a name.
         (
             &ROUTER_KINDS,
             "inferenceobjectives.llm-d.ai, inferencepools.inference.networking.k8s.io",
-            both.as_str(),
         ),
     ] {
         let Found::Foreign { difference } = survey(there, named).await else {
             panic!("{there:?} with {named:?} is applied over");
         };
-        assert!(
-            difference.contains(&format!(
-                "crdsInCluster of the component kserve to \"{set}\""
-            )),
-            "{difference}"
-        );
+        for kind in there {
+            assert!(difference.contains(kind), "{difference}");
+        }
     }
     assert_eq!(survey(&[pools], pools).await, Found::Nothing);
     assert_eq!(survey(&ROUTER_KINDS, &both).await, Found::Nothing);
