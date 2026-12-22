@@ -246,7 +246,9 @@ jobs:
 
   verdict:
     needs: [plan, machine, suite, group]
-    if: always()
+    # After a failure too. A run that a person cancels says so itself, and
+    # makes way for the next candidate.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

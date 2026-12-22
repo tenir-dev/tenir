@@ -39,19 +39,20 @@ gh workflow run release.yml --repo tenir-dev/tenir --ref release-0.9.1 -f candid
 gh run list --repo tenir-dev/tenir --workflow release.yml --limit 1
 ```
 
-The second command shows the run's number, which the next step needs. The run takes about half an hour. It builds everything the release would publish, publishes none of it, and keeps it for 7 days.
+The second command shows the run and its number, the ID, which the next step needs. The run takes about half an hour. It builds everything the release would publish, publishes none of it, and keeps it for 7 days.
 
 ### 3. Run its acceptance
 
 ```bash
 gh workflow run suite.yml --repo tenir-dev/tenir --ref release-0.9.1 -f candidate=<the candidate's run>
+gh run list --repo tenir-dev/tenir --workflow suite.yml --limit 1
 ```
 
 Start it from the commit the candidate was built from. Any other is refused in the first minutes.
 
-The groups of checks run side by side, each on a machine of its own. In its first minutes, each kind of machine says how large it is; if one is too small for its work, an error on the run's page says so and names what it leaves out. You can read the page or leave it: when everything has ended, the table is at the top of the run's page, and in the file `table.md` of its artifact `acceptance-table`.
+The groups of checks run side by side, each on a machine of its own. In its first minutes, each kind of machine says how large it is; if one is too small for its work, an error on the run's page says so and names what it leaves out. Nothing needs you until the end. Then the table stands on the run's page, under the jobs, and in its artifact `acceptance-table`.
 
-GitHub's machines do not hold the keys of the live contract test and the onboarding test. The table lists those checks as not run, so this run alone never accepts a release. Someone who holds the keys runs them on their own machine, from the candidate's commit, with the number of the acceptance run you just started:
+GitHub's machines do not hold the keys of the live contract test and the onboarding test. The table lists those checks as not run, so this run alone never accepts a release. Someone who holds the keys runs them on their own machine, from the candidate's commit, with the number of the run you just started:
 
 ```bash
 suite/acceptance.sh v0.9.1 --candidate <the candidate's run> --only keys --github <the acceptance's run>

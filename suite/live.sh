@@ -86,7 +86,16 @@ else
   docker build --quiet -t "${registry}/tenir/samples/echo:suite" fixtures/agents/echo >/dev/null
   docker push --quiet "${registry}/tenir/samples/echo:suite" >/dev/null
   echo_image="${registry}/tenir/samples/echo@$(crane digest "${registry}/tenir/samples/echo:suite")"
-  crane copy "${python_upstream}" "${registry}/tenir/samples/python:3.12-slim" >/dev/null
+  # The same image, by its digest, from whichever registry gives it: each
+  # limits what one address may read.
+  copied=""
+  for library in docker.io/library public.ecr.aws/docker/library mirror.gcr.io/library; do
+    if crane copy "${library}/${python_upstream#docker.io/library/}" "${registry}/tenir/samples/python:3.12-slim" >/dev/null; then
+      copied=yes
+      break
+    fi
+  done
+  [[ -n "${copied}" ]] || { echo "no registry gives the image ${python_upstream}" >&2; exit 1; }
   python_image="${registry}/tenir/samples/python@${python_upstream#*@}"
   pinned="$(sed -n 's/^  runnerLayer: //p' packs/ax/pack.yaml)"
   tagged="${pinned%@*}"
