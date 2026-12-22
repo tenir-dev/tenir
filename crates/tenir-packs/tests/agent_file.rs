@@ -144,17 +144,9 @@ fn release_helper(snapshot: &Snapshot) -> (WorkloadRef, Workload) {
 
 /// The one live version that a record's workload gives: its own image.
 fn only_version(workload: &Workload) -> SessionVersion {
-    let digest = workload
-        .image
-        .digest()
-        .unwrap()
-        .trim_start_matches("sha256:");
-    SessionVersion::of(
-        workload,
-        name(&format!("v{}", &digest[..8])),
-        workload.image.clone(),
-    )
-    .unwrap()
+    let image = workload.image.clone().expect("an agent's image");
+    let digest = image.digest().unwrap().trim_start_matches("sha256:");
+    SessionVersion::of(workload, name(&format!("v{}", &digest[..8])), image.clone()).unwrap()
 }
 
 #[test]
@@ -974,10 +966,10 @@ fn a_placed_agent_s_file_names_each_live_version_and_one_version_renders_as_befo
     );
 
     let mut next = workload.clone();
-    next.image = ImageRef::parse(
+    next.image = Some(ImageRef::parse(
         "ghcr.io/acme/agents/release-helper@sha256:9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0",
     )
-    .unwrap();
+    .unwrap());
     next.reach.model = Some(name("growth-anthropic"));
     let beside = first.beside(&w, &next).unwrap();
     let file = placed_agent_file(&beside, &charter).unwrap();
@@ -1074,10 +1066,10 @@ fn going_back_is_refused_when_the_charter_renders_the_earlier_form_otherwise() {
         .name
         .clone();
     let mut next = workload.clone();
-    next.image = ImageRef::parse(
+    next.image = Some(ImageRef::parse(
         "ghcr.io/acme/agents/release-helper@sha256:9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0",
     )
-    .unwrap();
+    .unwrap());
     let serving = first
         .beside(&w, &next)
         .unwrap()

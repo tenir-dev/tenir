@@ -624,3 +624,20 @@ fn the_keeper_s_resize_drops_move_everyone() {
     back.serve.as_mut().unwrap().move_everyone = true;
     assert_eq!(back, marked, "nothing else changes");
 }
+
+/// A platform file that Tenir writes again, unchanged, keeps its text's
+/// meaning, and says nothing of models where there is none.
+#[test]
+fn the_models_of_a_platform_are_written_as_they_are_read() {
+    for (path, platform) in common::assert_all_load::<Platform>("platforms/valid") {
+        let text = serde_saphyr::to_string(&platform).unwrap();
+        assert_eq!(
+            text.contains("models:"),
+            !platform.models.is_empty(),
+            "{}: {text}",
+            path.display()
+        );
+        let again: Platform = tenir_record::from_yaml(&text).unwrap();
+        assert_eq!(again, platform, "{}", path.display());
+    }
+}

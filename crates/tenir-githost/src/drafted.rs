@@ -321,7 +321,7 @@ pub fn image_differs(drafted: &[u8], head: &[u8]) -> Option<(String, String)> {
             .and_then(|text| {
                 tenir_record::parse::from_yaml::<tenir_record::workload::Workload>(text).ok()
             })
-            .map(|w| w.image.to_string())
+            .and_then(|w| w.image.map(|image| image.to_string()))
     };
     let (tried, now) = (image(drafted)?, image(head)?);
     (tried != now).then_some((now, tried))

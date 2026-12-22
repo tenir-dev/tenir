@@ -59,3 +59,28 @@ fn changes_come_in_a_stable_order() {
         "{reverse:?}"
     );
 }
+
+/// The order of a model's classes is their priority, so another order is a
+/// change of its own, which a comparison without order would not see.
+#[test]
+fn another_order_of_a_model_s_classes_is_a_change() {
+    let path = "workloads/support/answers/workload.yaml".to_string();
+    let text =
+        std::fs::read_to_string(common::fixtures().join("records/workloads/valid/model.yaml"))
+            .unwrap();
+    let read = |text: &str| {
+        let files = std::collections::BTreeMap::from([(path.clone(), text.as_bytes().to_vec())]);
+        let (snapshot, errors) = Snapshot::from_files(files);
+        assert!(errors.is_empty(), "{errors:#?}");
+        snapshot
+    };
+    let (chat, rest) = text.split_once("  documents:").unwrap();
+    let (head, chat) = chat.split_once("  chat:").unwrap();
+    let (documents, rest) = rest.split_once("  batch:").unwrap();
+    let moved = format!("{head}  documents:{documents}  chat:{chat}  batch:{rest}");
+    let got: Vec<String> = changes(&read(&text), &read(&moved))
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(got, ["workload support/answers changed: traffic"]);
+}

@@ -1,0 +1,5 @@
+# expect: . | missing field `image`
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
