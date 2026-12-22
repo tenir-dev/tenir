@@ -848,7 +848,7 @@ string_deserialize!(PrometheusAddress);
 string_schema!(
     PrometheusAddress,
     "^https?://[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(:[1-9][0-9]{0,4})?(/[A-Za-z0-9._-]+)*/?$",
-    "Where the cluster's Prometheus answers, such as http://prometheus.monitoring.svc:9090."
+    "Where the cluster's Prometheus answers, such as `http://prometheus.monitoring.svc:9090`."
 );
 
 /// Where a model's files are: `hf://owner/model` on Hugging Face, with a

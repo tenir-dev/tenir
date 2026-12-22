@@ -215,7 +215,7 @@ One of: string.
 
 ### `PrometheusAddress`
 
-Where the cluster's Prometheus answers, such as http://prometheus.monitoring.svc:9090.
+Where the cluster's Prometheus answers, such as `http://prometheus.monitoring.svc:9090`.
 
 One of: string.
 
