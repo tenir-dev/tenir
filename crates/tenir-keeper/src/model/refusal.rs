@@ -6,11 +6,13 @@
 use std::fmt;
 
 use super::inspect::Node;
+use super::source::FILES_MAX;
 use crate::draft::shown;
 
-/// Why Tenir cannot go on with a checkpoint. Its text is one sentence: what
-/// was found, and what to do next. What comes from the checkpoint or from
-/// the declaration is in a code span, so nothing in it renders.
+/// Why Tenir cannot go on with a checkpoint of the Hugging Face hub. Its text
+/// is one sentence: what was found, and what to do next. What comes from the
+/// checkpoint or from the declaration is in a code span, so nothing in it
+/// renders.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     /// The repository is not there, or it is private: the source answers
@@ -26,7 +28,12 @@ pub enum Refusal {
     /// The weights are in another format, in the files `found`.
     NotSafetensors { model: String, found: Vec<String> },
     /// Loading it would run Python files of the checkpoint.
-    NeedsItsCode { model: String, architecture: String },
+    NeedsItsCode { model: String, code: Code },
+    /// Nothing is wrong with it: Tenir cannot count the memory of a model
+    /// that is described this way.
+    Unclear { model: String },
+    /// The repository has more files than Tenir lists.
+    TooManyFiles { model: String },
     /// It does not fit one node.
     DoesNotFit(Box<Short>),
     /// The longest prompt and its answer are more than the model reads.
@@ -48,18 +55,31 @@ pub enum Refusal {
     },
 }
 
+/// What the repository's own code is needed for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Code {
+    /// To build a model of this architecture.
+    Architecture(String),
+    /// To read its configuration, whose model type is this when it has one.
+    Configuration(Option<String>),
+    /// To turn text into tokens.
+    Tokenizer,
+}
+
 /// The numbers of a model that does not fit, for the most GPUs of one node
 /// that it can be spread over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Short {
     pub model: String,
+    /// The weights as they are loaded, and as the files hold them.
     pub weights_bytes: u64,
+    pub stored_bytes: u64,
     pub working_bytes: u64,
     /// The longest request, in tokens, and what its cache takes.
     pub tokens: u64,
     pub cache_bytes: u64,
-    /// The cache is counted as the most it can be.
-    pub at_most: bool,
+    /// The cache is counted as the least it can be.
+    pub at_least: bool,
     /// The GPUs of one node, of which the model can use `gpus`.
     pub node: Node,
     pub gpus: u32,
@@ -105,14 +125,21 @@ impl fmt::Display for Short {
         let before = self.weights_bytes.saturating_add(self.working_bytes);
         let all = before.saturating_add(self.cache_bytes);
         let has = self.node.usable(self.gpus);
+        let at_least = if self.at_least { "at least " } else { "" };
+        // A few numbers at 32 bits are in many files, and change nothing.
+        let halved = self.weights_bytes < self.stored_bytes - self.stored_bytes / 100;
         write!(
             f,
-            "{} needs {} of GPU memory on one node: {} for its weights, {} to work in and {}{} to hold one request of {} tokens; ",
+            "{} needs {at_least}{} of GPU memory on one node: {} for its weights{}, {} to work in and {at_least}{} to hold one request of {} tokens; ",
             shown(&self.model),
             needed(all),
             needed(self.weights_bytes),
+            if halved {
+                " (loaded at 16 bits for each number, fewer than its files have)"
+            } else {
+                ""
+            },
             needed(self.working_bytes),
-            if self.at_most { "up to " } else { "" },
             needed(self.cache_bytes),
             grouped(self.tokens),
         )?;
@@ -217,14 +244,31 @@ impl fmt::Display for Refusal {
                     ", and Tenir serves only weights in safetensors files, which cannot hold code; choose a version of the model that has `.safetensors` files, or convert it to one"
                 )
             }
-            Self::NeedsItsCode {
-                model,
-                architecture,
-            } => write!(
+            Self::NeedsItsCode { model, code } => {
+                let what = match code {
+                    Code::Architecture(name) => format!("for its architecture {}", shown(name)),
+                    Code::Configuration(Some(name)) => {
+                        format!("for its model type {}", shown(name))
+                    }
+                    Code::Configuration(None) => "to read its configuration".to_owned(),
+                    Code::Tokenizer => "to turn text into tokens".to_owned(),
+                };
+                write!(
+                    f,
+                    "{} loads only with Python code from its own repository, {what}, and Tenir runs no code that comes with a model; choose a model that loads without it",
+                    shown(model)
+                )
+            }
+            Self::Unclear { model } => write!(
                 f,
-                "{} loads only with Python code from its own repository, for its architecture {}, and Tenir runs no code that comes with a model; choose a model that loads without it",
+                "Tenir cannot work out how much memory {} needs yet; choose another model",
+                shown(model)
+            ),
+            Self::TooManyFiles { model } => write!(
+                f,
+                "{} has more than {} files, which is more than Tenir reads of a model; choose a version of the model with fewer files",
                 shown(model),
-                shown(architecture)
+                grouped(FILES_MAX as u64)
             ),
             Self::DoesNotFit(short) => short.fmt(f),
             Self::PromptTooLong {

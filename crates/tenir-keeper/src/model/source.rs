@@ -18,6 +18,10 @@ pub struct File {
     pub hash: String,
 }
 
+/// The most files that Tenir lists of a repository. The most seen in a real
+/// one was 436.
+pub const FILES_MAX: usize = 20_000;
+
 /// Why a source did not give what it was asked for.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SourceError {
@@ -37,6 +41,9 @@ pub enum SourceError {
     NoFile,
     #[error("the file is larger than what was asked for")]
     TooLarge,
+    /// The repository has more files than Tenir lists.
+    #[error("the repository has too many files")]
+    TooManyFiles,
     /// No answer, or none that can be used. Asking again later can work.
     /// The text is for a log: it holds no address and no credential.
     #[error("no usable answer: {0}")]
@@ -44,6 +51,10 @@ pub enum SourceError {
 }
 
 /// One checkpoint's repository, at any revision.
+///
+/// A [`super::Refusal`] speaks of a model on the Hugging Face hub: its page,
+/// its revisions, its token. A source of another kind needs sentences of its
+/// own there.
 pub trait Source: Send + Sync {
     /// The repository's name, as the team wrote it.
     fn name(&self) -> &str;

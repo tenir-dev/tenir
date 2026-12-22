@@ -11,7 +11,9 @@ use super::*;
 const GIB: u64 = 1 << 30;
 
 /// A fixture as its hub serves it: every file is listed, and only those
-/// that the fixture holds can be read.
+/// that the fixture holds can be read. It holds no large file: a file of
+/// weights starts with a header that says 16 bits, as the real one does, and
+/// the file about its tokens is empty.
 fn fixture(folder: &str, name: &str, commit: &str) -> InMemory {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/models")
@@ -19,17 +21,43 @@ fn fixture(folder: &str, name: &str, commit: &str) -> InMemory {
     let list = std::fs::read_to_string(root.join("files.json")).unwrap();
     let mut source = InMemory::new(name, commit);
     for mut file in hub::listed(&list) {
-        let held = [file.path.clone(), format!("{}.header", file.path)]
+        let mut held = [file.path.clone(), format!("{}.header", file.path)]
             .iter()
             .find_map(|held| std::fs::read(root.join(held)).ok())
             .unwrap_or_default();
-        // A trimmed index is as large as what is left of it.
-        if file.path.ends_with(".index.json") {
+        if file.path == "tokenizer_config.json" {
+            held = b"{}".into();
+        }
+        // A trimmed file is as large as what is left of it.
+        if file.path.ends_with(".json") && !held.is_empty() {
             file.size = held.len() as u64;
+        }
+        if file.path.ends_with(".safetensors") && held.is_empty() {
+            held = header("BF16", file.size - HEADER);
         }
         source = source.with(file, &held);
     }
     source
+}
+
+/// The bytes before the tensors in a file that starts with [`header`].
+const HEADER: u64 = 8 + 100;
+
+/// The start of a safetensors file whose tensors are all of one type.
+fn header(dtype: &str, bytes: u64) -> Vec<u8> {
+    let json = format!(r#"{{"w":{{"dtype":"{dtype}","data_offsets":[0,{bytes}]}}}}"#);
+    let mut header = (HEADER - 8).to_le_bytes().to_vec();
+    header.extend(format!("{json:100}").bytes());
+    header
+}
+
+/// The `config.json` of a model that has no more here.
+fn config_of(folder: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/models")
+        .join(folder)
+        .join("config.json");
+    std::fs::read_to_string(path).unwrap()
 }
 
 fn qwen_27b() -> InMemory {
@@ -87,6 +115,16 @@ async fn refused(source: &InMemory) -> Refusal {
     read(source, "main").await.unwrap_err()
 }
 
+/// Layers that keep every token.
+fn every(layers: u32, heads: u32, head_bytes: u64) -> Vec<Kept> {
+    vec![Kept {
+        layers,
+        heads,
+        head_bytes,
+        last: None,
+    }]
+}
+
 #[tokio::test]
 async fn a_hybrid_model_counts_only_its_full_attention_layers() {
     let c = read(&qwen_27b(), "main").await.unwrap();
@@ -106,9 +144,9 @@ async fn a_hybrid_model_counts_only_its_full_attention_layers() {
             "full_attention"
         ]
     );
-    assert_eq!((c.kv.layers, c.kv.of_layers), (16, 64));
-    assert_eq!(c.kv.bytes_per_token, 64 * 1024);
-    assert_eq!((&c.kv.recent, &c.kv.at_most), (&None, &None));
+    assert_eq!((c.kv.of_layers, &c.kv.unsure), (64, &None));
+    assert_eq!(c.kv.most, every(16, 4, 1024));
+    assert_eq!(c.kv.most[0].bytes_per_token(1), 64 * 1024);
     // Its index gives no size, so this is the size of its 66 files.
     assert_eq!(c.weights_bytes, 30_866_866_928);
 }
@@ -123,7 +161,7 @@ async fn the_27b_fits_one_gpu_of_80_gib() {
         fit.cache_bytes,
         80 * GIB * 92 / 100 - 4 * GIB - 30_866_866_928
     );
-    assert_eq!(fit.cache_tokens, Some(669_335));
+    assert_eq!((fit.cache_tokens, fit.known), (Some(669_335), true));
 }
 
 #[tokio::test]
@@ -134,9 +172,10 @@ async fn a_smaller_gpu_takes_the_fewest_that_hold_it() {
     // Two of these would hold it, were a server to fill them to the last byte.
     assert_eq!(gpus(node(8, 24)), Ok(4));
     assert_eq!(gpus(node(8, 16)), Ok(4));
-    // Three GPUs are used as two, and eight as four: it has four KV heads.
+    // It has four KV heads, and eight GPUs keep each of them twice.
+    assert_eq!(gpus(node(8, 11)), Ok(8));
+    // Three GPUs are used as two.
     assert!(gpus(node(3, 16)).is_err());
-    assert!(gpus(node(8, 9)).is_err());
 }
 
 #[tokio::test]
@@ -148,8 +187,7 @@ async fn the_4b_takes_its_size_from_its_index() {
     );
     let c = read(&source, "main").await.unwrap();
     assert_eq!(c.weights_bytes, 9_319_737_856);
-    assert_eq!((c.kv.layers, c.kv.of_layers), (8, 32));
-    assert_eq!(c.kv.bytes_per_token, 32 * 1024);
+    assert_eq!((c.kv.of_layers, c.kv.most), (32, every(8, 4, 1024)));
     assert_eq!(c.quantization, None);
 }
 
@@ -162,11 +200,10 @@ async fn a_dense_model_counts_every_layer() {
     );
     let c = read(&source, "main").await.unwrap();
     assert_eq!(c.weights_bytes, 15_231_233_024);
-    assert_eq!((c.kv.layers, c.kv.of_layers), (28, 28));
     assert_eq!((c.kv_heads, c.head_dim), (4, 128));
-    assert_eq!(c.kv.bytes_per_token, 57_344);
     // It has a window's size and does not use it.
-    assert_eq!((&c.kv.recent, &c.kv.at_most), (&None, &None));
+    assert_eq!((c.kv.of_layers, &c.kv.unsure), (28, &None));
+    assert_eq!(c.kv.most, every(28, 4, 512));
 }
 
 #[tokio::test]
@@ -174,9 +211,9 @@ async fn a_single_file_gives_its_size_in_its_header() {
     let c = read(&smollm(), "main").await.unwrap();
     assert_eq!(c.weight_files, ["model.safetensors"]);
     assert_eq!(c.weights_bytes, 269_030_016);
-    assert_eq!((c.kv_heads, c.head_dim), (3, 64));
-    assert_eq!(c.kv.bytes_per_token, 23_040);
-    // Its three KV heads cannot be split in two.
+    assert_eq!((c.heads, c.kv_heads, c.head_dim), (9, 3, 64));
+    assert_eq!(c.kv.most, every(30, 3, 256));
+    // Its nine heads cannot be split in two.
     let e = fit(&c, node(8, 4), traffic(1_000, 1_000)).unwrap_err();
     assert_eq!(
         e.to_string(),
@@ -226,8 +263,8 @@ async fn a_model_that_does_not_fit_says_so_with_its_numbers() {
             .contains("; a node that Tenir may use here has 2 GPUs of 16.0 GiB, of which a model can fill 29.4 GiB in all; ")
     );
     assert!(
-        said(node(8, 10))
-            .contains("; it can use only 4 of a node's 8 GPUs of 10.0 GiB, of which a model can fill 36.7 GiB in all; ")
+        said(node(6, 10))
+            .contains("; it can use only 4 of a node's 6 GPUs of 10.0 GiB, of which a model can fill 36.7 GiB in all; ")
     );
     assert!(said(node(0, 80)).contains("; a node that Tenir may use here has no GPU; "));
 }
@@ -320,13 +357,37 @@ async fn a_pickled_copy_beside_safetensors_is_left_alone() {
 #[tokio::test]
 async fn a_model_that_needs_its_own_code_is_refused() {
     let config = LLAMA
-        .replace("LlamaForCausalLM", "InternLM2ForCausalLM")
+        .replace("LlamaForCausalLM", "OwnForCausalLM")
         .replacen('{', r#"{"auto_map":{"AutoModel":"modeling.X"},"#, 1);
     let source = with_config(&config, &[("a.safetensors", b".")]);
     assert_eq!(
         refused(&source).await.to_string(),
-        "`x/y` loads only with Python code from its own repository, for its architecture `InternLM2ForCausalLM`, and Tenir runs no code that comes with a model; choose a model that loads without it"
+        "`x/y` loads only with Python code from its own repository, for its architecture `OwnForCausalLM`, and Tenir runs no code that comes with a model; choose a model that loads without it"
     );
+    // Its architecture is known here, and its type is not.
+    let config = LLAMA.replacen(
+        '{',
+        r#"{"model_type":"own","auto_map":{"AutoConfig":"configuration.X"},"#,
+        1,
+    );
+    let source = with_config(&config, &[("a.safetensors", b".")]);
+    let said = refused(&source).await.to_string();
+    assert!(said.contains(", for its model type `own`, and "), "{said}");
+    let config = config.replace(r#""model_type":"own","#, "");
+    let source = with_config(&config, &[("a.safetensors", b".")]);
+    let said = refused(&source).await.to_string();
+    assert!(said.contains(", to read its configuration, and "), "{said}");
+    // The model loads, and its tokenizer does not.
+    let tokenizer = br#"{"auto_map":{"AutoTokenizer":["tokenization.X",null]}}"#;
+    let source = with_config(
+        LLAMA,
+        &[
+            ("a.safetensors", b"."),
+            ("tokenizer_config.json", tokenizer),
+        ],
+    );
+    let said = refused(&source).await.to_string();
+    assert!(said.contains(", to turn text into tokens, and "), "{said}");
 }
 
 #[tokio::test]
@@ -384,14 +445,193 @@ async fn a_file_tenir_cannot_use_is_named() {
 #[tokio::test]
 async fn an_index_that_lies_about_the_size_is_not_believed() {
     let index = br#"{"metadata":{"total_size":1},"weight_map":{"a":"a.safetensors"}}"#;
-    let source = with_config(
-        LLAMA,
-        &[
-            ("a.safetensors", &[0; 1000]),
-            ("model.safetensors.index.json", index),
-        ],
+    let source = with_config(LLAMA, &[("model.safetensors.index.json", index)])
+        .with(file("a.safetensors", HEADER + 1000), &header("F16", 1000));
+    let c = read(&source, "main").await.unwrap();
+    assert_eq!(c.weights_bytes, HEADER + 1000);
+}
+
+/// The hub's own count of this model's size is its number of parameters.
+#[tokio::test]
+async fn a_compressed_cache_is_not_counted_as_a_whole_one() {
+    let source = fixture(
+        "glm-4.7-flash",
+        "zai-org/GLM-4.7-Flash",
+        "7dd20894a642a0aa287e9827cb1a1f7f91386b67",
     );
-    assert_eq!(read(&source, "main").await.unwrap().weights_bytes, 1000);
+    let c = read(&source, "main").await.unwrap();
+    assert!((62_000_000_000..63_000_000_000).contains(&c.weights_bytes));
+    assert_eq!(c.kv.most, every(47, 1, 1_152));
+    let fit = fit(&c, node(1, 80), traffic(64_536, 1_000)).unwrap();
+    assert_eq!((fit.max_model_len, fit.known), (65_536, true));
+}
+
+#[tokio::test]
+async fn a_model_is_split_over_more_gpus_than_it_has_kv_heads() {
+    let source = fixture(
+        "qwen3-next-80b-a3b-instruct",
+        "Qwen/Qwen3-Next-80B-A3B-Instruct",
+        "9c7f2fbe84465e40164a94cc16cd30b6999b0cc7",
+    );
+    let c = read(&source, "main").await.unwrap();
+    assert_eq!((c.heads, c.kv_heads), (16, 2));
+    assert_eq!(c.weights_bytes, 162_649_725_440);
+    assert_eq!(c.kv.most, every(12, 2, 1024));
+    let gpus = |node| fit(&c, node, traffic(31_768, 1_000)).map(|f| f.gpus);
+    assert_eq!(gpus(node(8, 80)), Ok(4));
+    assert_eq!(gpus(node(8, 40)), Ok(8));
+    assert!(gpus(node(2, 80)).is_err());
+}
+
+/// Its layers that keep only the last tokens still set memory aside for the
+/// batches under way.
+#[tokio::test]
+async fn layers_with_a_window_need_more_than_the_window() {
+    let source = fixture(
+        "gemma-4-31b-it",
+        "google/gemma-4-31B-it",
+        "842da3794eaa0b77d5f08bae87a17459d91ff475",
+    );
+    let c = read(&source, "main").await.unwrap();
+    assert_eq!(c.weights_bytes, 62_546_177_752);
+    assert_eq!(c.kv.unsure, None);
+    let on = |gpus| fit(&c, node(gpus, 80), traffic(31_768, 1_000));
+    assert!(matches!(on(1), Err(Refusal::DoesNotFit(_))));
+    assert_eq!(on(2).map(|f| f.gpus), Ok(2));
+
+    let source = fixture(
+        "gemma-3-27b-it",
+        "unsloth/gemma-3-27b-it",
+        "7a5a3053dbd5d1d58e48159e87b9df2fc545a49a",
+    );
+    let c = read(&source, "main").await.unwrap();
+    // Its file has a window and no list of layers: 1 in 6 keeps everything.
+    let kept: Vec<_> = c.kv.most.iter().map(|k| (k.layers, k.last)).collect();
+    assert_eq!(kept, [(10, None), (52, Some(1024))]);
+    let fit = fit(&c, node(1, 80), traffic(130_072, 1_000)).unwrap();
+    assert_eq!((fit.max_model_len, fit.known), (131_072, true));
+}
+
+/// Nothing is wrong with these files, and no sentence says so.
+#[tokio::test]
+async fn a_model_tenir_cannot_count_yet_is_not_blamed() {
+    for folder in [
+        "falcon-40b",
+        "bloom-560m",
+        "mamba-codestral-7b",
+        "whisper-large-v3",
+    ] {
+        let source = with_config(&config_of(folder), &[("a.safetensors", b".")]);
+        assert_eq!(
+            refused(&source).await.to_string(),
+            "Tenir cannot work out how much memory `x/y` needs yet; choose another model",
+            "{folder}"
+        );
+    }
+}
+
+/// Between the least and the most that the cache can take, only a run tells.
+#[tokio::test]
+async fn a_model_that_may_fit_is_not_refused() {
+    let config = LLAMA.replacen('{', r#"{"mamba_d_state":16,"#, 1);
+    let source = with_config(&config, &[]).with(
+        file("model.safetensors", HEADER + 4 * GIB),
+        &header("BF16", 4 * GIB),
+    );
+    let c = read(&source, "main").await.unwrap();
+    assert!(c.kv.unsure.is_some());
+    let on = |gib| fit(&c, node(1, gib), traffic(4_000, 0));
+    let sure = on(80).unwrap();
+    assert!(sure.known && sure.cache_tokens.is_some());
+    // 8.28 GiB can be filled, and the cache takes up to 32 MiB of the rest.
+    assert!(on(9).unwrap().known);
+    let mut c = c;
+    c.weights_bytes = node(1, 9).usable(1) - inspect::WORKING_BYTES - (1 << 20);
+    let perhaps = fit(&c, node(1, 9), traffic(4_000, 0)).unwrap();
+    assert_eq!((perhaps.gpus, perhaps.max_model_len), (1, 4_096));
+    assert_eq!((perhaps.known, perhaps.cache_tokens), (false, None));
+    assert_eq!(perhaps.cache_bytes, 1 << 20);
+    // Its weights alone are too much here, however little the cache takes.
+    let said = fit(&c, node(1, 8), traffic(4_000, 0)).unwrap_err();
+    let said = said.to_string();
+    assert!(said.starts_with("`x/y` needs at least 8.3 GiB"), "{said}");
+}
+
+#[tokio::test]
+async fn weights_of_32_bits_count_as_they_are_loaded() {
+    let source = with_config(LLAMA, &[]).with(
+        file("model.safetensors", HEADER + 100 * GIB),
+        &header("F32", 100 * GIB),
+    );
+    let c = read(&source, "main").await.unwrap();
+    assert_eq!((c.weights_bytes, c.stored_bytes), (50 * GIB, 100 * GIB));
+    assert_eq!(
+        fit(&c, node(1, 80), traffic(1_000, 0)).map(|f| f.gpus),
+        Ok(1)
+    );
+    let said = fit(&c, node(1, 40), traffic(1_000, 0)).unwrap_err();
+    let said = said.to_string();
+    assert!(
+        said.contains(": 50.0 GiB for its weights (loaded at 16 bits for each number, fewer than its files have), 4.0 GiB to work in "),
+        "{said}"
+    );
+    // With an index, its largest file tells for all of them.
+    let index = br#"{"weight_map":{"a":"1.safetensors","b":"2.safetensors"}}"#;
+    let source = with_config(LLAMA, &[("model.safetensors.index.json", index)])
+        .with(file("1.safetensors", 1_000), b"")
+        .with(file("2.safetensors", HEADER + 3_000), &header("F32", 3_000));
+    let c = read(&source, "main").await.unwrap();
+    assert_eq!(c.stored_bytes, HEADER + 4_000);
+    assert_eq!(c.weights_bytes, (HEADER + 4_000) / 2);
+}
+
+#[tokio::test]
+async fn a_revision_that_no_repository_can_have_is_not_asked_for() {
+    for revision in ["a b", "main\n", "\u{0}", "\u{a0}"] {
+        let e = read(&smollm(), revision).await.unwrap_err();
+        assert!(matches!(e, Refusal::NoRevision { .. }), "{revision:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_repository_of_too_many_files_is_not_an_outage() {
+    let e = refused(&smollm().failing(SourceError::TooManyFiles)).await;
+    assert!(!e.can_pass());
+    assert_eq!(
+        e.to_string(),
+        "`HuggingFaceTB/SmolLM2-135M-Instruct` has more than 20,000 files, which is more than Tenir reads of a model; choose a version of the model with fewer files"
+    );
+}
+
+/// A source that never answers.
+struct Silent;
+
+impl Source for Silent {
+    fn name(&self) -> &'static str {
+        "x/y"
+    }
+    fn has_credential(&self) -> bool {
+        false
+    }
+    async fn commit(&self, _: &str) -> Result<String, SourceError> {
+        std::future::pending().await
+    }
+    async fn files(&self, _: &str) -> Result<Vec<File>, SourceError> {
+        std::future::pending().await
+    }
+    async fn read(&self, _: &str, _: &str, _: u64) -> Result<Vec<u8>, SourceError> {
+        std::future::pending().await
+    }
+    async fn range(&self, _: &str, _: &str, _: u64, _: u64) -> Result<Vec<u8>, SourceError> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reading_a_model_has_an_end() {
+    let e = read(&Silent, "main").await.unwrap_err();
+    assert!(e.can_pass());
+    assert!(matches!(e, Refusal::NoAnswer { .. }));
 }
 
 /// The hub itself, without a token. Run it by name, with `--ignored`.

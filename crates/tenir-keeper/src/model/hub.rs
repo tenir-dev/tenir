@@ -14,7 +14,7 @@ use reqwest::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_RANGE, HeaderValue
 use reqwest::{Response, StatusCode, Url};
 use serde::Deserialize;
 
-use super::source::{File, Source, SourceError};
+use super::source::{FILES_MAX, File, Source, SourceError};
 use crate::draft::shown;
 
 const HUB: &str = "https://huggingface.co";
@@ -29,14 +29,16 @@ const PAUSE: Duration = Duration::from_secs(1);
 const REDIRECTS_MAX: usize = 5;
 
 /// The most of an answer about a revision, or of one page of a list.
-const LIST_BYTES_MAX: u64 = 8 << 20;
+const LIST_BYTES_MAX: u64 = 4 << 20;
 /// The most pages of a list of files. The hub puts up to 1,000 on a page.
-const PAGES_MAX: usize = 20;
+const PAGES_MAX: usize = FILES_MAX / 1_000;
 
 /// Why a repository on the hub cannot be asked for at all.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NotUsable {
-    #[error("{0} is not the name of a model on Hugging Face; write it as `owner/model`")]
+    #[error(
+        "{0} is not the full name of a model on Hugging Face; write the model's full name, as `owner/model`, from its page"
+    )]
     Name(String),
     /// It says nothing of what is in the token.
     #[error(
@@ -388,6 +390,9 @@ impl Source for Hub {
         for _ in 0..PAGES_MAX {
             let (page, next) = self.json::<Vec<Entry>>(url.clone()).await?;
             files.extend(page.into_iter().filter_map(Entry::file));
+            if files.len() > FILES_MAX {
+                return Err(SourceError::TooManyFiles);
+            }
             let Some(next) = next else {
                 return Ok(files);
             };
@@ -397,7 +402,7 @@ impl Source for Hub {
                 .filter(|next| next.origin() == self.hub.origin())
                 .ok_or_else(|| no_answer("the list's next page is on another host"))?;
         }
-        Err(no_answer("the list of files is too long"))
+        Err(SourceError::TooManyFiles)
     }
 
     async fn read(&self, commit: &str, path: &str, at_most: u64) -> Result<Vec<u8>, SourceError> {
@@ -506,6 +511,20 @@ mod tests {
             .map(|f| (f.path.as_str(), f.size, f.hash.as_str()))
             .collect();
         assert_eq!(read, [("onnx/x", 3, "git:cd"), ("w", 9, "sha256:ab")]);
+    }
+
+    #[tokio::test]
+    async fn a_list_without_an_end_is_too_many_files() {
+        let server = MockServer::start().await;
+        let tree = format!("/api/models/{NAME}/tree/{COMMIT}");
+        let next = format!(r#"<{}{tree}?cursor=more>; rel="next""#, server.uri());
+        let page = ResponseTemplate::new(200)
+            .insert_header("link", next.as_str())
+            .set_body_string("[]");
+        serves(&server, &tree, page).await;
+        let files = at(&server, None).files(COMMIT).await;
+        assert_eq!(files, Err(SourceError::TooManyFiles));
+        assert_eq!(tokens(&server).await.len(), PAGES_MAX);
     }
 
     /// The hub redirects a large file to another host. The token goes to
@@ -689,7 +708,7 @@ mod tests {
         }
         assert_eq!(
             Hub::new("gpt2", None).unwrap_err().to_string(),
-            "`gpt2` is not the name of a model on Hugging Face; write it as `owner/model`"
+            "`gpt2` is not the full name of a model on Hugging Face; write the model's full name, as `owner/model`, from its page"
         );
     }
 }
