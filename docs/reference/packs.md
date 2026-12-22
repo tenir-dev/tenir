@@ -25,7 +25,15 @@ Packs ship inside the Tenir release: the `tenir` binary carries them, and one re
 | `door` | release `v1.0.1` | Tenir's entry point for agents: Agent Substrate's own Envoy (the `envoyDataplane` image its router runs), two pods in `tenir-door` behind the Service `agents`, each with Tenir's key relay beside Envoy, on the image the keeper itself runs. Its routes and the session drivers it asks come from the record's accepted agents, by the renderer. It reaches a team's driver at the headless Service `session-driver` in `tenir-runs-<team>`, holds every ready replica, asks each every second by gRPC's health protocol whether it leads (the service `tenir.session_driver.v1.Leader`), and sends its questions and access log to the replica that answers `SERVING` alone; with none, or when the driver does not answer within 3 seconds or cannot be reached, it refuses the request itself, 503 with `Retry-After: 2`, `tenir-door-refusal: no-driver` and a sentence that names the request's id. A door pod that stops drains its agents' listener and waits for the requests in flight, at least 10 seconds and at most 315, within a grace period of 330; when its stop listener refuses, answers anything but 200 or never answers, so that the drain cannot start, it waits 10 seconds and stops, as door pods did before the drain. Envoy drains a listener at once whenever it drains one, so a change of the door's listeners does the same to callers: when a team's first agent is placed or its last one taken off, which changes the agents' listener, every connection is told to close at its next answer (`connection: close`, or GOAWAY on HTTP/2) and its caller reconnects; no request is cut. With agents and a pull Secret in the charter (`registry.pullSecret`), the user makes that Secret in `tenir-door` too, since the key relay runs Tenir's image there: the door's `pull-secret` check reads the key relay's container, says which Secret the charter names and where, with the kubelet's cause, and the install or upgrade waits on it while the registry refuses the caller; Tenir writes none. |
 | `ax` | commit `28c414720e32` | [AX](https://github.com/google/ax)'s server and its PostgreSQL. Its images are built by Tenir's pipeline at the pinned commit. |
 | `argo-cd` | release `v3.6.1` | Argo CD, for a cluster that has no GitOps engine. Upstream's manifest as it is, with its images pinned. |
+| `cert-manager` | release `v1.17.0` | [cert-manager](https://github.com/cert-manager/cert-manager), for a cluster that has none: the certificate of KServe's webhook comes from it. Upstream's manifest as it is, with its images pinned. |
+| `kserve` | release `v0.21.0` | [KServe](https://github.com/kserve/kserve)'s controller for language models (`LLMInferenceService`), its kinds, and the one preset that a model without a router needs. The files are what upstream's published charts render, with its images pinned. |
 | `tenir` | release `v0.9.0`, this release | The keeper itself, its rights, and what the engine's jobs may reach. It renders no Secret, so a sync never overwrites one that ops created. |
+
+Only models need `cert-manager` and `kserve`, and no charter can allow a model yet, so nothing installs them. Preflight does not judge a cluster against what they ask, and `tenir copy-images` does not copy their images.
+
+A cluster that has its own cert-manager keeps it: Tenir uses it and never upgrades or removes it. The keeper installs neither pack over what it finds. Before the `cert-manager` pack's first step it looks for the kind `certificates.cert-manager.io`, and before the `kserve` pack's for KServe's own kinds. When one is there, or when it cannot read whether one is, it installs nothing and says why.
+
+KServe's controller has rights over the whole cluster. The pack takes away its writes to roles, service accounts, ingresses, gateways, routes and autoscalers, which a model without a router does not need. It can still read, create, change and delete Secrets, Services and Deployments in every namespace. A comment in `packs/kserve/pack.yaml` lists the rest.
 
 The end-to-end suite keeps two packs of its own under `suite/packs/`: `suite-fault`, whose check never passes, and `previous/ax`, the AX pack of the previous Tenir release, for the upgrade scenario. Neither is part of a release.
 
@@ -172,7 +180,7 @@ images:
 
 Templates use the names, as `{{ images.server }}`. The [section on images](#how-images-are-pinned-and-mirrored) says where they come from and how they reach a cluster.
 
-A pack may list images that no template names. The Agent Substrate pack lists the images its installer runs, as Agent Substrate `v1.0.1`'s manifests pin them. The keeper's platform checks fail a component when a workload one of its `ready` checks looks at runs an image whose digest no installed pack pins, so the list is what the cluster is allowed to run.
+The renderer pins only what the pack lists, so `images` holds every image that the pack's manifests name, in an argument or a setting too. A pack may list images that no template names. The Agent Substrate pack lists the images its installer runs, as Agent Substrate `v1.0.1`'s manifests pin them. The keeper's platform checks fail a component when a workload one of its `ready` checks looks at runs an image whose digest no installed pack pins, so the list is what the cluster is allowed to run.
 
 The `tenir` pack has no `images`. The keeper's image is its `image` parameter, or, when that is empty, this release's image by tag, `ghcr.io/tenir-dev/tenir:<version>`.
 
@@ -220,11 +228,11 @@ The `source` is a sentence that says where upstream states the requirement: the 
 | `registry` | The workers can pull from the charter's registry. |
 | `snapshotStorage` | The settings say where snapshots go (`storage.snapshotLocation`), and the Secret the object-store plugin reads, if any, is in Agent Substrate's namespace, as its metadata shows: the one the settings name, or `ate-snapshot-store-keys` for a bucket in the form of 0.8.0 and 0.8.1. Tenir never reads the Secret, and it judges no store by its kind: the first snapshot that Agent Substrate writes proves the store works. Unknown when nothing is given. |
 
-`tenir preflight` reads a cluster and judges it against the requirements of every pack in the release, each as met, not met or unknown, with its source and a reason. A fact it could not read makes its requirements unknown, never met. See the [CLI reference](cli.md) for its options. The keeper does not judge requirements again before it installs a component.
+`tenir preflight` reads a cluster and judges it against the requirements of every pack in the release but the two for models, each as met, not met or unknown, with its source and a reason. A fact it could not read makes its requirements unknown, never met. See the [CLI reference](cli.md) for its options. The keeper does not judge requirements again before it installs a component.
 
 ### Room for the whole platform
 
-A pack's `room` is what its own pods request. Preflight does not judge each one alone: a cluster with room for Agent Substrate alone left the database or the workers Pending ([#200](https://github.com/tenir-dev/tenir/issues/200)). It adds up the rooms of every pack in the release and the worker pool's workers, and reports one requirement, `platform/room`. It is met when the nodes that take pods have that much CPU and memory free, beyond what the pods there request already, and the reason names each part.
+A pack's `room` is what its own pods request. Preflight does not judge each one alone: a cluster with room for Agent Substrate alone left the database or the workers Pending ([#200](https://github.com/tenir-dev/tenir/issues/200)). It adds up the rooms of every pack in the release but the two for models, and the worker pool's workers, and reports one requirement, `platform/room`. It is met when the nodes that take pods have that much CPU and memory free, beyond what the pods there request already, and the reason names each part.
 
 | Part | CPU | Memory |
 | --- | --- | --- |
@@ -617,7 +625,7 @@ spec:
 
 Files under `upstream/` are not templates. The renderer takes them as they are, and changes two things:
 
-- every `image:` that names one of the pack's images by its tag alone, as upstream manifests do, is pointed at the pinned reference, or at its copy in the charter's mirror;
+- every text that names one of the pack's images by its tag alone, as upstream manifests do, is pointed at the pinned reference, or at its copy in the charter's mirror: an `image:`, an argument such as cert-manager's `--acme-http01-solver-image=`, or the JSON that KServe keeps in a ConfigMap. An image that the pack pins on `docker.io` is also found without that registry in its name;
 - when the step has a `namespace`, objects that name no namespace and are not of a cluster-wide kind get it.
 
 Anything else the pack changes in them, it names in [`patches`](#patches).
@@ -834,6 +842,7 @@ The tests in `crates/tenir-packs/tests/` render the shipped packs against fixtur
 | Test file | What it shows |
 | --- | --- |
 | `packs.rs` | Snapshots of what each shipped pack renders, for cases such as Agent Substrate on kind, with the settings a charter passes on, on GCS with settings alone, and with a charter of 0.8.0 or 0.8.1's bucket, the worker pool at three sizes, AX from the charter's registry, Argo CD's projects, and a first build's waves, with the `WorkerPool`'s dry-run mark and `tenir-system`'s retry limit, which the build's end takes out. Besides the snapshots: steps render in order with rising sync waves, every image is pinned by digest, Argo CD's objects get their namespace, the copies list each image once, pack images come from the charter's mirror alone, the keeper reads only the webhook Secrets the charter names, the keeper and Tenir's service accounts use the registry Secrets the charter names, and AX reads Secrets only in its own namespace and the runs namespaces. |
+| `models.rs` | The two packs for models: every image their manifests name is pinned by digest, in arguments and settings too, and comes from the charter's mirror when it names one; each webhook is proven before what it admits; the kinds too large for a client-side apply are applied by the server; KServe's controller gets no right that upstream's manifest does not give it, and writes only what a model without a router needs. |
 | `classes.rs` | Every parameter of every shipped pack has a `change`, and removing one stops the packs from loading. |
 | `render.rs` | The renderer's rules: an install renders its steps so far, a removal keeps the install's files and adds its own, an upgrade renders at the target, the same input gives the same bytes, every error names its file, and a patch names one object. |
 | `upgrade_together.rs` | In a release that moves several components, one whose turn has not come keeps its files, every step renders and passes the gate, an undo brings back what was there, and no version comes in that neither the release pins nor the record runs. |

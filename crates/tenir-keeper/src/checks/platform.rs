@@ -1003,6 +1003,16 @@ enum PullRead {
 }
 
 impl<P: Probe + Sync> PlatformChecks<P> {
+    /// Which of these custom resource definitions the cluster has.
+    async fn kinds_there(&self, names: &[&str]) -> Result<Vec<String>, String> {
+        let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+        let missing = self.probe.missing_crds(&names).await?;
+        Ok(names
+            .into_iter()
+            .filter(|name| !missing.contains(name))
+            .collect())
+    }
+
     /// Why a team's session driver has no replica that leads, or nothing
     /// when one does. A replica leads while it holds
     /// the driver's Lease and renews it, so the Deployment must have a
@@ -2664,6 +2674,42 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
                     _ => Found::Nothing,
                 }
             }
+            // Its kinds are cluster-wide, so a cluster has room for one of
+            // each, wherever its pods run. The survey comes before the
+            // install's first step, so what is there is not Tenir's.
+            "cert-manager" => match self.kinds_there(&["certificates.cert-manager.io"]).await {
+                Ok(there) if there.is_empty() => Found::Nothing,
+                Ok(there) => Found::Foreign {
+                    difference: format!(
+                        "the cluster already has a cert-manager, with the kind {}: Tenir uses the one that is there, never upgrades or removes it, and installs no second one",
+                        there.join(", ")
+                    ),
+                },
+                Err(e) => Found::Foreign {
+                    difference: format!(
+                        "whether the cluster has a cert-manager could not be read: {e}"
+                    ),
+                },
+            },
+            "kserve" => match self
+                .kinds_there(&[
+                    "clusterstoragecontainers.serving.kserve.io",
+                    "inferenceservices.serving.kserve.io",
+                    "llminferenceservices.serving.kserve.io",
+                ])
+                .await
+            {
+                Ok(there) if there.is_empty() => Found::Nothing,
+                Ok(there) => Found::Foreign {
+                    difference: format!(
+                        "a KServe that Tenir did not install is on the cluster, with the kinds {}: this release's pack would replace its settings",
+                        there.join(", ")
+                    ),
+                },
+                Err(e) => Found::Foreign {
+                    difference: format!("whether the cluster has a KServe could not be read: {e}"),
+                },
+            },
             _ => Found::Nothing,
         }
     }

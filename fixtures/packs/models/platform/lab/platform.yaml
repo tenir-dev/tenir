@@ -1,0 +1,13 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.2.0
+components:
+  - name: cert-manager
+    pack: cert-manager
+    version: v1.17.0
+    reason: KServe's webhook takes its certificate from cert-manager.
+  - name: kserve
+    pack: kserve
+    version: v0.21.0
+    reason: Models run under KServe.

@@ -1,0 +1,281 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+kind: Pack
+name: kserve
+pin:
+  release: v0.21.0
+  # KServe's webhook and its kinds' conversion take their certificate from
+  # cert-manager. On a cluster that has its own, that pack is no component,
+  # and the need holds all the same.
+  needs:
+    cert-manager: v1.17.x
+# KServe's controller for language models, LLMInferenceService, with its kinds
+# and the one preset a model without a router needs. Its other controllers,
+# for InferenceService, inference graphs and the local model cache, are not
+# installed. Only models need it.
+#
+# The files under upstream/ are what KServe v0.21.0's published charts render
+# with `helm template <chart> --namespace kserve`, unchanged and split by what a
+# step applies, with upstream's licence in LICENSE. The charts are the release's
+# own assets, not the ones in the tag's source, which still name images of the
+# release candidate:
+# - helm-chart-kserve-llmisvc-crd-minimal-v0.21.0.tgz (sha256
+#   626fb90875f123de8bd78347ffa8a4c93a3248ea1080a059624d860b8d14f10d): the three
+#   kinds, each in a file of its own. The minimal chart leaves the descriptions
+#   out, which halves what every record holds;
+# - helm-chart-kserve-llmisvc-resources-v0.21.0.tgz (sha256
+#   2ae1edda48da4907d5d333972e60178cc8847a2db56f676d3adb6507777dd361):
+#   controller.yaml and storage-container.yaml, and the kinds in
+#   templates/inference-kinds.yaml. Left out: InferencePool's older version and
+#   InferenceModelRewrite, which the controller does without;
+# - helm-chart-kserve-runtime-configs-v0.21.0.tgz (sha256
+#   6252708fa5bb8b3d80623706d48bff636a7cba9b264c40dcded848e9fa5148af), with
+#   kserve.llmisvcConfigs.enabled=true: preset.yaml. Left out: the twelve
+#   presets for a router, a scheduler, disaggregation, several workers, the
+#   latency predictor, the tokenizer and tracing. The controller looks a preset
+#   up only when a model uses what it is for
+#   (pkg/controller/v1alpha2/llmisvc/config_merge.go).
+#
+# Models' pods serve plain HTTP: KServe's enableLLMInferenceServiceTLS is off
+# where the settings do not name it, and they do not.
+#
+# The namespace, `kserve`, is not a parameter: KServe's controller reads its
+# settings and presets there, and its webhook's certificate names it.
+images:
+  controller: docker.io/kserve/llmisvc-controller:v0.21.0@sha256:be2261cc76509324d80a5b9998cd35c9d9e8d681453f21223c37fe0b5ea9f52c
+  # What fetches a model's files before its server starts. KServe's settings and
+  # its storage container name it.
+  storageInitializer: docker.io/kserve/storage-initializer:v0.21.0@sha256:3a3a6a8053478c8d8d90f96fc5e54c1892c07784102dda70104374d4f89a3672
+  # The model server the preset runs: vLLM as llm-d builds it, for NVIDIA GPUs.
+  server: ghcr.io/llm-d/llm-d-cuda:v0.9.0@sha256:094fb7bc018af54cb6a93999f72b0f38b7c89960f285f3718fbd95adc192fc27
+  # What asks the webhook. The same image as Agent Substrate's backup step.
+  kubectl: registry.k8s.io/kubectl:v1.37.0@sha256:5ed410ebac5dc976cc717098994dcdb29bbbd38f6bd65f582311f5be4ba719cf
+requires:
+  - id: kubernetes-version
+    source: "KServe v0.21.0, docs/samples/llmisvc/e2e-gpt-oss/README.md: Kubernetes 1.32+. Its tests run on 1.34.4 (.github/actions/minikube-setup/action.yml), and docs/samples/storage/oci-image-volume/README.md measures it on 1.36.1, the newest it names"
+    check:
+      kubernetes: { min: "1.32", max: "1.36" }
+  - id: room
+    source: "KServe v0.21.0, helm-chart-kserve-llmisvc-resources-v0.21.0.tgz: the controller's requests. A model's own pods come on top"
+    check:
+      room: { cpu: 100m, memory: 300Mi, largestPod: { name: llmisvc-controller-manager, cpu: 100m, memory: 300Mi } }
+parameters:
+  # The names, separated by commas, of the kinds in
+  # templates/inference-kinds.yaml that the cluster has from someone else, such
+  # as GKE's own inferencepools.inference.networking.k8s.io. Tenir uses those
+  # and never applies, upgrades or removes them. It is set when KServe is
+  # installed and stays: naming one that Tenir applied would remove it, and
+  # every object of its kind.
+  - name: crdsInCluster
+    from: cluster.crds
+    default: ""
+    change: { class: platform-upgrade, undo: restore }
+moves:
+  patch: { class: platform-patch, undo: revert }
+  other: { class: platform-upgrade, undo: restore }
+# Upstream's order: the kinds, the controller with its webhook and the
+# certificate, then the objects its webhook must admit. The first build applies
+# all of it in one sync, so the webhook's step comes before the presets: Argo CD
+# starts a wave only once the Job of the one before has completed.
+steps:
+  install:
+    - id: kinds
+      class: platform-install
+      undo: revert
+      renders:
+        - namespace.yaml
+        - upstream/clusterstoragecontainers.yaml
+        - upstream/llminferenceserviceconfigs.yaml
+        - upstream/llminferenceservices.yaml
+        - inference-kinds.yaml
+      checks: [kinds]
+    - id: controller
+      class: platform-install
+      undo: revert
+      renders: [upstream/controller.yaml]
+      checks: [controller]
+    - id: webhook
+      class: platform-install
+      undo: revert
+      renders: [webhook-check.yaml]
+      checks: [webhook-answers]
+    # The API server refuses the preset unless the webhook admits it, so that
+    # it is applied is the proof.
+    - id: presets
+      class: platform-install
+      undo: revert
+      renders: [upstream/storage-container.yaml, upstream/preset.yaml]
+      checks: [controller]
+  upgrade:
+    - id: kinds
+      class: platform-upgrade
+      undo: restore
+      renders:
+        - namespace.yaml
+        - upstream/clusterstoragecontainers.yaml
+        - upstream/llminferenceserviceconfigs.yaml
+        - upstream/llminferenceservices.yaml
+        - inference-kinds.yaml
+      checks: [kinds]
+    - id: controller
+      class: platform-upgrade
+      undo: restore
+      renders: [upstream/controller.yaml]
+      checks: [controller]
+    - id: webhook
+      class: platform-upgrade
+      undo: restore
+      renders: [webhook-check.yaml]
+      checks: [webhook-answers]
+    - id: presets
+      class: platform-upgrade
+      undo: restore
+      renders: [upstream/storage-container.yaml, upstream/preset.yaml]
+      checks: [controller]
+  # Argo CD deletes in the reverse order of the waves: the preset first, while
+  # the controller still runs. KServe holds a preset that a model refers to, and
+  # deleting the kinds deletes every model on the cluster, so the models go
+  # before this step.
+  remove:
+    - id: kserve
+      class: platform-remove
+      undo: none
+patches:
+  # Two of the kinds are too large for the copy of itself that a client-side
+  # apply keeps in an annotation (262144 bytes), so the API server merges them.
+  - target: CustomResourceDefinition/llminferenceservices.serving.kserve.io
+    patch:
+      - { op: add, path: /metadata/annotations/argocd.argoproj.io~1sync-options, value: ServerSideApply=true }
+  - target: CustomResourceDefinition/llminferenceserviceconfigs.serving.kserve.io
+    patch:
+      - { op: add, path: /metadata/annotations/argocd.argoproj.io~1sync-options, value: ServerSideApply=true }
+  # The controller's rights across the cluster. Upstream's are broad: with them
+  # it can write every role, role binding and cluster role binding, service
+  # account, ingress, autoscaler, gateway and route. Those serve a router, an
+  # autoscaler, several workers per replica and claimed devices, which Tenir's
+  # models do not use. For these the controller keeps its reads, since it lists
+  # and watches some of the kinds from its start and looks for leftovers to
+  # delete, and loses its writes. What it can still do in every namespace:
+  # - read, create, change and delete Secrets, Services and Deployments, which
+  #   it makes for a model wherever the model is;
+  # - read, create and change ConfigMaps;
+  # - read Pods, and everything listed below with get, list and watch alone.
+  # A change that lets a model use one of the others gives its writes back here.
+  - target: ClusterRole/kserve-llmisvc-manager-role
+    patch:
+      - op: replace
+        path: /rules
+        value:
+          - apiGroups: [""]
+            resources: [configmaps]
+            verbs: [create, get, list, patch, update, watch]
+          - apiGroups: [""]
+            resources: [events]
+            verbs: [create, patch, update]
+          - apiGroups: [""]
+            resources: [pods, serviceaccounts]
+            verbs: [get, list, watch]
+          - apiGroups: [""]
+            resources: [secrets, services]
+            verbs: [create, delete, get, list, patch, update, watch]
+          - apiGroups: [apps]
+            resources: [deployments]
+            verbs: [create, delete, get, list, patch, update, watch]
+          - apiGroups: [serving.kserve.io]
+            resources: [llminferenceserviceconfigs, llminferenceservices]
+            verbs: [create, delete, get, list, patch, update, watch]
+          - apiGroups: [serving.kserve.io]
+            resources: [llminferenceserviceconfigs/finalizers, llminferenceservices/finalizers]
+            verbs: [update]
+          - apiGroups: [serving.kserve.io]
+            resources: [llminferenceserviceconfigs/status, llminferenceservices/status]
+            verbs: [get, patch, update]
+          - apiGroups: [serving.kserve.io]
+            resources: [localmodelcaches, localmodelnamespacecaches]
+            verbs: [get, list, watch]
+          # It moves stored models to a kind's new version, and says so on it.
+          - apiGroups: [apiextensions.k8s.io]
+            resources: [customresourcedefinitions]
+            resourceNames: [llminferenceserviceconfigs.serving.kserve.io, llminferenceservices.serving.kserve.io]
+            verbs: [get, list, watch]
+          - apiGroups: [apiextensions.k8s.io]
+            resources: [customresourcedefinitions/status]
+            resourceNames: [llminferenceserviceconfigs.serving.kserve.io, llminferenceservices.serving.kserve.io]
+            verbs: [patch, update]
+          # Its metrics endpoint asks the API server who calls.
+          - apiGroups: [authentication.k8s.io]
+            resources: [tokenreviews]
+            verbs: [create]
+          - apiGroups: [authorization.k8s.io]
+            resources: [subjectaccessreviews]
+            verbs: [create]
+          - apiGroups: [autoscaling]
+            resources: [horizontalpodautoscalers]
+            verbs: [get, list, watch]
+          - apiGroups: [discovery.k8s.io]
+            resources: [endpointslices]
+            verbs: [get, list, watch]
+          - apiGroups: [gateway.networking.k8s.io]
+            resources: [gatewayclasses, gateways, httproutes]
+            verbs: [get, list, watch]
+          - apiGroups: [inference.networking.k8s.io]
+            resources: [inferencemodels, inferenceobjectives, inferencepools]
+            verbs: [get, list, watch]
+          - apiGroups: [inference.networking.x-k8s.io]
+            resources: [inferencemodelrewrites, inferencemodels, inferenceobjectives, inferencepoolimports, inferencepools]
+            verbs: [get, list, watch]
+          - apiGroups: [keda.sh]
+            resources: [scaledobjects]
+            verbs: [get, list, watch]
+          - apiGroups: [leaderworkerset.x-k8s.io]
+            resources: [leaderworkersets]
+            verbs: [get, list, watch]
+          - apiGroups: [llm-d.ai]
+            resources: [inferencemodelrewrites, inferenceobjectives]
+            verbs: [get, list, watch]
+          - apiGroups: [llmd.ai]
+            resources: [variantautoscalings]
+            verbs: [list]
+          - apiGroups: [networking.k8s.io]
+            resources: [ingresses]
+            verbs: [get, list, watch]
+          - apiGroups: [rbac.authorization.k8s.io]
+            resources: [clusterrolebindings, rolebindings, roles]
+            verbs: [get, list, watch]
+          - apiGroups: [resource.k8s.io]
+            resources: [resourceclaims, resourceclaimtemplates]
+            verbs: [get, list, watch]
+  # The webhook refuses the deletion of a preset KServe knows by name, which
+  # would hold up this pack's removal. One that a model refers to is still held.
+  - target: Deployment/llmisvc-controller-manager
+    patch:
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: { name: PREVENT_WELL_KNOWN_CONFIG_DELETION, value: "false" }
+  # The settings of KServe's other controllers, which this pack does not
+  # install. They name images that nothing here runs, by tag alone.
+  - target: ConfigMap/inferenceservice-config
+    patch:
+      - { op: remove, path: /data/_example }
+      - { op: remove, path: /data/agent }
+      - { op: remove, path: /data/batcher }
+      - { op: remove, path: /data/explainers }
+      - { op: remove, path: /data/localModel }
+      - { op: remove, path: /data/logger }
+      - { op: remove, path: /data/router }
+checks:
+  # Argo CD goes on past a kind only once the API server has established it.
+  - id: kinds
+    check:
+      crds:
+        - clusterstoragecontainers.serving.kserve.io
+        - inferenceobjectives.llm-d.ai
+        - inferencepools.inference.networking.k8s.io
+        - llminferenceserviceconfigs.serving.kserve.io
+        - llminferenceservices.serving.kserve.io
+  - id: controller
+    check:
+      ready: { kind: Deployment, namespace: kserve, name: llmisvc-controller-manager }
+  - id: webhook-answers
+    check:
+      jobComplete: { namespace: kserve, name: kserve-webhook-check }

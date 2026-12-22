@@ -1,0 +1,92 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+kind: Pack
+name: cert-manager
+pin:
+  release: v1.17.0
+# What the certificates of KServe's webhook come from. Only models need it.
+#
+# upstream/cert-manager.yaml is cert-manager v1.17.0's cert-manager.yaml as it
+# is (https://github.com/cert-manager/cert-manager/releases/download/v1.17.0/cert-manager.yaml,
+# sha256 ea3b9018be5ac6afb462570d0c0445d4a561c18d1d321cf4051d6ee134d60e67),
+# with upstream's licence in LICENSE. It names its images by tag; the renderer
+# pins them to these digests, the ACME solver's too, which upstream names in
+# an argument of the controller.
+#
+# A cluster that has a cert-manager keeps its own: Tenir uses it, and never
+# upgrades or removes it. This pack is then no component of the platform, as
+# the argo-cd pack is none on a cluster with a GitOps engine. A second
+# cert-manager would take over the first one's cluster-wide kinds, roles and
+# webhooks, so the keeper stops before it installs this pack on a cluster that
+# has cert-manager's kinds (crates/tenir-keeper/src/checks/platform.rs,
+# `survey`).
+images:
+  controller: quay.io/jetstack/cert-manager-controller:v1.17.0@sha256:424263d7a11b54b56b26953d22bf28bd87338056b518dd007e391ad0b702c5f0
+  webhook: quay.io/jetstack/cert-manager-webhook:v1.17.0@sha256:6e8f1c96b7acd9526b7dec7ce8af45e4a774877e24be183e3ce36a25c9d5ed3b
+  cainjector: quay.io/jetstack/cert-manager-cainjector:v1.17.0@sha256:63ea34d0e82ebfd91242498c54ad104d6bce7a56c7a2e24de5461aabd744a9b2
+  acmesolver: quay.io/jetstack/cert-manager-acmesolver:v1.17.0@sha256:43b6cd6af3de83720f523419eddd50299d15c616229f7842c2e36578d9c612af
+  # What asks the webhook. The same image as Agent Substrate's backup step.
+  kubectl: registry.k8s.io/kubectl:v1.37.0@sha256:5ed410ebac5dc976cc717098994dcdb29bbbd38f6bd65f582311f5be4ba719cf
+# No room is stated: upstream's pods request no CPU and no memory.
+requires:
+  - id: kubernetes-version
+    source: "cert-manager, Supported Releases (https://cert-manager.io/docs/releases/): 1.17 on Kubernetes 1.29 to 1.33. KServe v0.21.0 tests with cert-manager v1.17.0 (kserve-deps.env) on Kubernetes 1.34.4 (.github/actions/minikube-setup/action.yml)"
+    check:
+      kubernetes: { min: "1.29", max: "1.34" }
+moves:
+  patch: { class: platform-patch, undo: revert }
+  other: { class: platform-upgrade, undo: restore }
+steps:
+  install:
+    - id: cert-manager
+      class: platform-install
+      undo: revert
+      renders: [upstream/cert-manager.yaml]
+      checks: [kinds, controller, cainjector, webhook]
+    # The webhook's pod is ready before the API server can call it: its
+    # certificate's authority is written into the webhook's configuration
+    # afterwards. This step passes once the API server has called it.
+    - id: webhook
+      class: platform-install
+      undo: revert
+      renders: [webhook-check.yaml]
+      checks: [webhook-answers]
+  upgrade:
+    - id: cert-manager
+      class: platform-upgrade
+      undo: restore
+      renders: [upstream/cert-manager.yaml]
+      checks: [kinds, controller, cainjector, webhook]
+    - id: webhook
+      class: platform-upgrade
+      undo: restore
+      renders: [webhook-check.yaml]
+      checks: [webhook-answers]
+  # The removal takes cert-manager's kinds away, and with them every
+  # certificate and issuer on the cluster, those of other users included.
+  remove:
+    - id: cert-manager
+      class: platform-remove
+      undo: none
+checks:
+  - id: kinds
+    check:
+      crds:
+        - certificaterequests.cert-manager.io
+        - certificates.cert-manager.io
+        - challenges.acme.cert-manager.io
+        - clusterissuers.cert-manager.io
+        - issuers.cert-manager.io
+        - orders.acme.cert-manager.io
+  - id: controller
+    check:
+      ready: { kind: Deployment, namespace: cert-manager, name: cert-manager }
+  - id: cainjector
+    check:
+      ready: { kind: Deployment, namespace: cert-manager, name: cert-manager-cainjector }
+  - id: webhook
+    check:
+      ready: { kind: Deployment, namespace: cert-manager, name: cert-manager-webhook }
+  - id: webhook-answers
+    check:
+      jobComplete: { namespace: cert-manager, name: cert-manager-webhook-check }

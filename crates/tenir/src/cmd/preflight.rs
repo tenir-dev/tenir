@@ -594,6 +594,9 @@ pub(crate) fn judge(observed: Observed, judging: Judging<'_>) -> anyhow::Result<
 }
 
 fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
+    // No charter can allow a model yet, so no cluster has to meet what the
+    // packs for models ask.
+    let index = &index.without(tenir_packs::index::MODELS);
     let observations = observations(&observed);
     let parameters = parameters(judging.volume);
     let none = BTreeMap::new();

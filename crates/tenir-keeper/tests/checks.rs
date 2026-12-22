@@ -86,6 +86,8 @@ struct Fake {
     ready: BTreeMap<(String, String), i64>,
     images: BTreeMap<(String, String), Vec<String>>,
     missing: BTreeSet<(String, String)>,
+    /// The custom resource definitions the cluster does not have.
+    missing_kinds: BTreeSet<String>,
     /// What a GET answers, by path, where not 200: the status and the body.
     answers: BTreeMap<String, (u16, String)>,
     extra: Vec<(String, LiveObject)>,
@@ -204,6 +206,7 @@ impl Fake {
             images.insert((ns.to_owned(), name.to_owned()), vec![pinned(pack, image)]);
         }
         Fake {
+            missing_kinds: BTreeSet::new(),
             leases: BTreeMap::new(),
             lease_reads: std::sync::atomic::AtomicU64::new(0),
             leases_unreadable: false,
@@ -354,8 +357,15 @@ impl Probe for Fake {
                 read
             }))
     }
-    async fn missing_crds(&self, _: &[String]) -> Result<Vec<String>, String> {
-        Ok(Vec::new())
+    async fn missing_crds(&self, names: &[String]) -> Result<Vec<String>, String> {
+        if self.unreachable {
+            return Err("the API server did not answer".into());
+        }
+        Ok(names
+            .iter()
+            .filter(|name| self.missing_kinds.contains(*name))
+            .cloned()
+            .collect())
     }
     async fn account_pull_secrets(
         &self,
@@ -948,6 +958,68 @@ async fn the_survey_adopts_substrate_at_the_pinned_release_and_refuses_the_rest(
                     .into()
         }
     );
+}
+
+/// A cluster keeps the cert-manager or the KServe it has: Tenir installs
+/// neither over it, nor over one it could not look for.
+#[tokio::test]
+async fn the_survey_installs_no_second_cert_manager_and_no_second_kserve() {
+    use tenir_keeper::adopt::Found;
+    let packs = Index::builtin().unwrap();
+    let component = |pack: &str| -> tenir_record::platform::Component {
+        serde_json::from_value(serde_json::json!({
+            "name": pack,
+            "pack": pack,
+            "version": packs.get(pack).unwrap().pin.version(),
+            "reason": "A model needs it.",
+        }))
+        .unwrap()
+    };
+    for (pack, kinds, says) in [
+        (
+            "cert-manager",
+            &["certificates.cert-manager.io"][..],
+            "Tenir uses the one that is there, never upgrades or removes it",
+        ),
+        (
+            "kserve",
+            &[
+                "clusterstoragecontainers.serving.kserve.io",
+                "inferenceservices.serving.kserve.io",
+                "llminferenceservices.serving.kserve.io",
+            ][..],
+            "a KServe that Tenir did not install",
+        ),
+    ] {
+        let survey = async |fake: Fake| {
+            checks(fake)
+                .survey(&lab(), &component(pack), packs.get(pack).unwrap())
+                .await
+        };
+        let missing = |but: Option<&str>| {
+            let mut fake = Fake::healthy(&packs);
+            fake.missing_kinds = kinds
+                .iter()
+                .filter(|kind| Some(**kind) != but)
+                .map(ToString::to_string)
+                .collect();
+            fake
+        };
+        assert_eq!(survey(missing(None)).await, Found::Nothing, "{pack}");
+        for kind in kinds {
+            let Found::Foreign { difference } = survey(missing(Some(kind))).await else {
+                panic!("{pack}: {kind} is there");
+            };
+            assert!(difference.contains(kind), "{difference}");
+            assert!(difference.contains(says), "{difference}");
+        }
+        let mut unread = Fake::healthy(&packs);
+        unread.unreachable = true;
+        assert!(
+            matches!(survey(unread).await, Found::Foreign { difference } if difference.contains("could not be read")),
+            "{pack}"
+        );
+    }
 }
 
 /// What the install step's check of its Job, and the words about its tries,
