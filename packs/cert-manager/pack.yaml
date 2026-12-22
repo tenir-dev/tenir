@@ -3,12 +3,18 @@
 kind: Pack
 name: cert-manager
 pin:
-  release: v1.17.0
+  release: v1.21.4
 # What the certificates of KServe's webhook come from. Only models need it.
 #
-# upstream/cert-manager.yaml is cert-manager v1.17.0's cert-manager.yaml as it
-# is (https://github.com/cert-manager/cert-manager/releases/download/v1.17.0/cert-manager.yaml,
-# sha256 ea3b9018be5ac6afb462570d0c0445d4a561c18d1d321cf4051d6ee134d60e67),
+# KServe v0.21.0 tests with v1.17.0 (kserve-deps.env), which upstream no longer
+# supports and never listed for Kubernetes 1.34 or later. This pin is a release
+# that upstream supports, on the versions that KServe and Agent Substrate have in
+# common. KServe asks cert-manager for one Issuer and one Certificate, of the
+# kinds in v1, and for the authority in its webhooks.
+#
+# upstream/cert-manager.yaml is cert-manager v1.21.4's cert-manager.yaml as it
+# is (https://github.com/cert-manager/cert-manager/releases/download/v1.21.4/cert-manager.yaml,
+# sha256 f991562a22be0eebbcc6d77da3cb12ae600648774a193f36233ecbeeff230e41),
 # with upstream's licence in LICENSE. It names its images by tag; the renderer
 # pins them to these digests, the ACME solver's too, which upstream names in
 # an argument of the controller.
@@ -21,18 +27,18 @@ pin:
 # has cert-manager's kinds (crates/tenir-keeper/src/checks/platform.rs,
 # `survey`).
 images:
-  controller: quay.io/jetstack/cert-manager-controller:v1.17.0@sha256:424263d7a11b54b56b26953d22bf28bd87338056b518dd007e391ad0b702c5f0
-  webhook: quay.io/jetstack/cert-manager-webhook:v1.17.0@sha256:6e8f1c96b7acd9526b7dec7ce8af45e4a774877e24be183e3ce36a25c9d5ed3b
-  cainjector: quay.io/jetstack/cert-manager-cainjector:v1.17.0@sha256:63ea34d0e82ebfd91242498c54ad104d6bce7a56c7a2e24de5461aabd744a9b2
-  acmesolver: quay.io/jetstack/cert-manager-acmesolver:v1.17.0@sha256:43b6cd6af3de83720f523419eddd50299d15c616229f7842c2e36578d9c612af
+  controller: quay.io/jetstack/cert-manager-controller:v1.21.4@sha256:797e6681925f16de9db1661c1aa59404ee47588e0a0a2ab2223a5747bc81a287
+  webhook: quay.io/jetstack/cert-manager-webhook:v1.21.4@sha256:28d1af89de94754473c10924624a9089cf6eaaf5881e119ec2ea89a53ce71924
+  cainjector: quay.io/jetstack/cert-manager-cainjector:v1.21.4@sha256:453ca3e493397081a3331ae22109eda02c37cda0f6798d6117c2645f3127f520
+  acmesolver: quay.io/jetstack/cert-manager-acmesolver:v1.21.4@sha256:f057492e8473fdb09018bd534fa293dfe554356a90a0e753b3bdd3b680a7c3fa
   # What asks the webhook. The same image as Agent Substrate's backup step.
   kubectl: registry.k8s.io/kubectl:v1.37.0@sha256:5ed410ebac5dc976cc717098994dcdb29bbbd38f6bd65f582311f5be4ba719cf
 # No room is stated: upstream's pods request no CPU and no memory.
 requires:
   - id: kubernetes-version
-    source: "cert-manager, Supported Releases (https://cert-manager.io/docs/releases/): 1.17 on Kubernetes 1.29 to 1.33. KServe v0.21.0 tests with cert-manager v1.17.0 (kserve-deps.env) on Kubernetes 1.34.4 (.github/actions/minikube-setup/action.yml)"
+    source: "cert-manager, Supported Releases (https://cert-manager.io/docs/releases/): 1.21 on Kubernetes 1.33 to 1.36"
     check:
-      kubernetes: { min: "1.29", max: "1.34" }
+      kubernetes: { min: "1.33", max: "1.36" }
 moves:
   patch: { class: platform-patch, undo: revert }
   other: { class: platform-upgrade, undo: restore }

@@ -42,7 +42,7 @@ SOFTWARE.
 
 ## cert-manager's manifests
 
-`packs/cert-manager/upstream/cert-manager.yaml` is the `cert-manager.yaml` of cert-manager v1.17.0's release, unchanged, from <https://github.com/cert-manager/cert-manager>. It is licensed under the Apache License, Version 2.0; `packs/cert-manager/LICENSE` holds upstream's copy. The images it names are cert-manager's own, pulled from `quay.io/jetstack`.
+`packs/cert-manager/upstream/cert-manager.yaml` is the `cert-manager.yaml` of cert-manager v1.21.4's release, unchanged, from <https://github.com/cert-manager/cert-manager>. It is licensed under the Apache License, Version 2.0; `packs/cert-manager/LICENSE` holds upstream's copy. The images it names are cert-manager's own, pulled from `quay.io/jetstack`.
 
 ## KServe's manifests
 

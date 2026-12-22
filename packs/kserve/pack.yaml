@@ -8,7 +8,7 @@ pin:
   # cert-manager. On a cluster that has its own, that pack is no component,
   # and the need holds all the same.
   needs:
-    cert-manager: v1.17.x
+    cert-manager: v1.21.x
 # KServe's controller for language models, LLMInferenceService, with its kinds
 # and the one preset a model without a router needs. Its other controllers,
 # for InferenceService, inference graphs and the local model cache, are not
