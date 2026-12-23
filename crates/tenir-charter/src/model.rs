@@ -218,7 +218,9 @@ pub(crate) fn broken_by_charter(
     let kind = WorkloadType::Model;
     let forbids = was.allows(kind, kind.sandbox()) && !now.allows(kind, kind.sandbox());
     let gone = |gpu: &Name| was.gpus.contains_key(gpu) && !now.gpus.contains_key(gpu);
-    let (mut broken, mut moving, mut retired) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut broken, mut retired) = (Vec::new(), Vec::new());
+    // What only a version that runs asks for, on trial and answering.
+    let (mut trying, mut serving) = (Vec::new(), Vec::new());
     for w in &models {
         let file = head.workloads.get(w).and_then(accepted_model);
         // What the file asks for, and what only a version that runs does.
@@ -263,7 +265,8 @@ pub(crate) fn broken_by_charter(
         match (file, accepted_before) {
             (Some(_), _) => {
                 tell(&mut broken, asked);
-                tell(&mut moving, runs);
+                let open = find(placed, w).is_some_and(answers);
+                tell(if open { &mut serving } else { &mut trying }, runs);
             }
             // One that this same change retires is still its team's to
             // retire first.
@@ -307,9 +310,20 @@ pub(crate) fn broken_by_charter(
         "Ops can keep what the charter says there, or the team changes or retires the model first"
             .to_owned()
     });
-    say("what runs, and no file asks for it", &moving, &|them| {
+    const RUNS: &str = "what runs, and no file asks for it";
+    say(RUNS, &trying, &|them| {
         format!(
             "Tenir has to move {them} to another version first: make this change again after that"
+        )
+    });
+    // Both versions run while callers move, and the file is held to both.
+    say(RUNS, &serving, &|them| {
+        let (files_have, teams_retire) = match them {
+            "it" => ("its file has", "its team retires it"),
+            _ => ("their files have", "their teams retire them"),
+        };
+        format!(
+            "Tenir has to move {them} to another version first: make this change again after that. Both versions run while the callers move, so {files_have} to allow the GPUs of both until then, or {teams_retire}"
         )
     });
     say(
@@ -321,13 +335,21 @@ pub(crate) fn broken_by_charter(
 }
 
 /// The callers that a change of the charter of `cluster` no longer lets
-/// call, for each accepted model that names some, and what becomes of them.
-/// Nothing but the model's own file ends their access: ops may have approved
-/// a caller for one model without giving it to the team in the charter, so
-/// the charter alone does not say who calls.
+/// call, for each model that names some, accepted or still answering, and
+/// what becomes of them. Nothing but the model's own file ends their access:
+/// ops may have approved a caller for one model without giving it to the team
+/// in the charter, so the charter alone does not say who calls.
 pub(crate) fn callers_kept(base: &Snapshot, head: &Snapshot, cluster: &Name) -> Vec<String> {
     let (Some(was), Some(now)) = (base.charters.get(cluster), head.charters.get(cluster)) else {
         return Vec::new();
+    };
+    let names = |w: &WorkloadRef, callers: &[&Caller]| {
+        let names: Vec<String> = callers.iter().map(ToString::to_string).collect();
+        format!(
+            "callers.{} no longer lets {} call model {w}",
+            w.team,
+            names.join(", ")
+        )
     };
     let mut told = Vec::new();
     for (w, model) in accepted_models(head) {
@@ -340,13 +362,6 @@ pub(crate) fn callers_kept(base: &Snapshot, head: &Snapshot, cluster: &Name) -> 
             .iter()
             .filter(|c| was.lets_call(team, c) && !now.lets_call(team, c))
             .partition(|c| open.is_some_and(|m| m.callers.contains(c)));
-        let names = |callers: &[&Caller]| {
-            let names: Vec<String> = callers.iter().map(ToString::to_string).collect();
-            format!(
-                "callers.{team} no longer lets {} call model {w}",
-                names.join(", ")
-            )
-        };
         if !call.is_empty() {
             let keep = match call.len() {
                 1 => format!("that caller keeps its access until {team} takes it"),
@@ -354,20 +369,46 @@ pub(crate) fn callers_kept(base: &Snapshot, head: &Snapshot, cluster: &Name) -> 
             };
             told.push(format!(
                 "{}, and {keep} out of serve.callers in {file}",
-                names(&call)
+                names(w, &call)
             ));
         }
         if !wait.is_empty() {
             let them = if wait.len() == 1 { "it" } else { "them" };
             let when = match open {
                 None => "when the model opens",
-                Some(_) => "with its next change of the model",
+                Some(_) => "with a change of its own",
             };
             told.push(format!(
                 "{}, and {file} still names {them}: Tenir lets {them} in {when}, unless {team} takes {them} out of serve.callers, which ops can ask for",
-                names(&wait)
+                names(w, &wait)
             ));
         }
+    }
+    // Those that only the entry still has: its file is gone, or names them no
+    // more, and they call until Tenir's own change.
+    for entry in placed_models(head, cluster).iter().filter(|m| serves(m)) {
+        let (w, team) = (entry.workload(), &entry.team);
+        let file = head.workloads.get(&w).and_then(accepted_model);
+        let left: Vec<&Caller> = entry
+            .callers
+            .iter()
+            .filter(|c| was.lets_call(team, c) && !now.lets_call(team, c))
+            .filter(|c| file.is_none_or(|f| !f.callers.contains(c)))
+            .collect();
+        if left.is_empty() {
+            continue;
+        }
+        let (keep, them) = match left.len() {
+            1 => ("that caller keeps its access", "it"),
+            _ => ("those callers keep their access", "them"),
+        };
+        let until = match file {
+            None => "Tenir takes the model off, which its team retired".to_owned(),
+            Some(_) => {
+                format!("Tenir takes {them} out too: the model's file no longer names {them}")
+            }
+        };
+        told.push(format!("{}, and {keep} until {until}", names(&w, &left)));
     }
     told
 }
@@ -596,7 +637,7 @@ fn entry_faults(
         ));
     }
     if !was.is_some_and(|was| takes_no_more(was, entry)) {
-        faults.extend(gpu_faults(entry, model));
+        faults.extend(gpu_faults(was, entry, model));
     }
     if !stays {
         faults.extend(length_faults(entry, model));
@@ -870,7 +911,11 @@ fn changed_beside_opening(entry: &PlacedModel, was: &PlacedModel) -> Vec<String>
 
 /// Every version and every copy together hold no more than the accepted
 /// file allows, and only the types it names.
-fn gpu_faults(entry: &PlacedModel, model: &ModelWorkload) -> Vec<String> {
+fn gpu_faults(
+    was: Option<&PlacedModel>,
+    entry: &PlacedModel,
+    model: &ModelWorkload,
+) -> Vec<String> {
     let w = entry.workload();
     held_by_entry(entry)
         .into_iter()
@@ -879,22 +924,31 @@ fn gpu_faults(entry: &PlacedModel, model: &ModelWorkload) -> Vec<String> {
                 "places {w} on {count} {gpu}, a type that its accepted file does not name: as long as a version runs on {gpu}, the file names it under allocation.gpus"
             )),
             Some(allowed) if count > u128::from(*allowed) => {
-                let least = least_of(entry, gpu);
-                let how = if least <= u128::from(*allowed) {
-                    "run fewer copies".to_owned()
-                } else {
-                    match entry.versions.as_slice() {
-                        [v] => format!(
-                            "one copy of its version {} takes {least}, so it needs a version with fewer in each copy",
-                            v.id
-                        ),
-                        _ => format!(
-                            "one copy of each of its versions takes {least}, so it needs one version less"
-                        ),
-                    }
+                let allowed = u128::from(*allowed);
+                let least = least_of(&entry.versions, gpu);
+                // What was there takes this much already, whatever comes.
+                let stays = |v: &&ModelVersion| {
+                    was.is_some_and(|was| was.versions.iter().any(|b| same_version(b, v)))
+                };
+                let kept = least_of(entry.versions.iter().filter(stays), gpu);
+                let on: Vec<&ModelVersion> = running_on(&entry.versions, gpu).collect();
+                let accept = "or have its team accept more under allocation.gpus";
+                let how = match on.as_slice() {
+                    _ if least <= allowed => format!("run fewer copies, {accept}"),
+                    _ if kept > allowed => format!(
+                        "what it had there takes {kept} with one copy of each version, so leave its versions and copies as they are, {accept}"
+                    ),
+                    [v] => format!(
+                        "one copy of its version {} takes {least}, so it needs a version with fewer in each copy, {accept}",
+                        v.id
+                    ),
+                    _ => format!(
+                        "one copy of each of its {} versions there takes {least}, so it needs one version less there, {accept}",
+                        on.len()
+                    ),
                 };
                 Some(format!(
-                    "places {w} on {count} {gpu}, all its versions and copies together, and its accepted file allows {allowed}: {how}, or have its team accept more under allocation.gpus"
+                    "places {w} on {count} {gpu}, all its versions and copies together, and its accepted file allows {allowed}: {how}"
                 ))
             }
             Some(_) => None,
@@ -975,7 +1029,7 @@ fn team_faults(
                         "{other} still runs on {holds}, and the record no longer accepts it: Tenir takes it off first"
                     ));
                 };
-                let least = least_of(m, gpu);
+                let least = least_of(&m.versions, gpu);
                 (holds > allowed).then(|| {
                     let how = if least <= allowed {
                         "Tenir runs fewer copies of it first".to_owned()
@@ -994,13 +1048,20 @@ fn team_faults(
     faults
 }
 
-/// The least GPUs of the type that a placed model can come down to with the
-/// versions it has: one copy of each that runs.
-fn least_of(entry: &PlacedModel, gpu: &Name) -> u128 {
-    entry
-        .versions
-        .iter()
-        .filter(|v| v.gpu.kind == *gpu && v.replicas > 0)
+/// Those of the versions that have a copy on GPUs of the type.
+fn running_on<'a>(
+    versions: impl IntoIterator<Item = &'a ModelVersion>,
+    gpu: &Name,
+) -> impl Iterator<Item = &'a ModelVersion> {
+    versions
+        .into_iter()
+        .filter(move |v| v.gpu.kind == *gpu && v.replicas > 0)
+}
+
+/// The least GPUs of the type that these versions of a model can come down
+/// to: one copy of each that runs.
+fn least_of<'a>(versions: impl IntoIterator<Item = &'a ModelVersion>, gpu: &Name) -> u128 {
+    running_on(versions, gpu)
         .map(|v| u128::from(v.gpu.count))
         .sum()
 }
@@ -1092,7 +1153,8 @@ fn proof_stem(w: &WorkloadRef, id: &str) -> String {
 /// already was made for what the record said then. It has a step for each
 /// class that is promised something, named after the class. That those steps
 /// measured the promises that the entry has now is not in the entry of the
-/// changelog: the keeper sees to it, as it does for the proof of an agent.
+/// changelog: the keeper that proves a model has to see to it, as it does for
+/// the proof of an agent.
 fn proof(base: &Snapshot, head: &Snapshot, cluster: &Name, entry: &PlacedModel, id: &str) -> Proof {
     let w = entry.workload();
     let stem = proof_stem(&w, id);
@@ -1828,8 +1890,36 @@ mod tests {
         );
         assert_eq!(
             said[1],
-            "callers.growth no longer lets pod:helpdesk/web call model growth/answers, and workloads/growth/answers/workload.yaml still names it: Tenir lets it in with its next change of the model, unless growth takes it out of serve.callers, which ops can ask for"
+            "callers.growth no longer lets pod:helpdesk/web call model growth/answers, and workloads/growth/answers/workload.yaml still names it: Tenir lets it in with a change of its own, unless growth takes it out of serve.callers, which ops can ask for"
         );
+    }
+
+    /// A caller that only the entry still has calls until Tenir's change: of
+    /// a model that was retired, and of one whose file dropped the caller.
+    #[test]
+    fn a_dropped_caller_is_told_while_only_the_entry_has_it() {
+        let none = |charter: &mut Charter| charter.callers.clear();
+        let mut record = tree("models-serving");
+        record.workloads.remove(&answers());
+        let (base, head) = charters(|_| {}, none, &record);
+        const RETIRED: &str = "callers.growth no longer lets support/triage, pod:helpdesk/web call model growth/answers, and those callers keep their access until Tenir takes the model off, which its team retired";
+        let said = callers_kept(&base, &head, &lab());
+        assert!(said.contains(&RETIRED.to_owned()), "{said:#?}");
+
+        let mut record = tree("models-serving");
+        let web = Caller::parse("pod:helpdesk/web").unwrap();
+        accepted(&mut record).callers.retain(|c| *c != web);
+        let (base, head) = charters(|_| {}, none, &record);
+        const DROPPED: &str = "callers.growth no longer lets pod:helpdesk/web call model growth/answers, and that caller keeps its access until Tenir takes it out too: the model's file no longer names it";
+        let said = callers_kept(&base, &head, &lab());
+        assert!(said.contains(&DROPPED.to_owned()), "{said:#?}");
+
+        // On trial, it answers nobody, and nobody keeps anything.
+        let mut record = tree("models-proving");
+        record.workloads.remove(&answers());
+        let (base, head) = charters(|_| {}, none, &record);
+        let said = callers_kept(&base, &head, &lab()).join(" ");
+        assert!(!said.contains("growth/answers"), "{said}");
     }
 
     fn gpu(name: &str) -> Name {
@@ -1851,7 +1941,7 @@ mod tests {
         let (base, head) = charters(|_| {}, no_h100, &record);
         assert_eq!(
             broken_by_charter(&base, &head, &lab()).unwrap(),
-            "the change would break what runs, and no file asks for it: model growth/answers: gpus no longer describes nvidia-h100-80gb, which its version 5e4673b0 runs on. Tenir has to move it to another version first: make this change again after that"
+            "the change would break what runs, and no file asks for it: model growth/answers: gpus no longer describes nvidia-h100-80gb, which its version 5e4673b0 runs on. Tenir has to move it to another version first: make this change again after that. Both versions run while the callers move, so its file has to allow the GPUs of both until then, or its team retires it"
         );
         // So it is for a copy that is larger than what the file allows.
         let mut record = tree("models-serving");
@@ -1865,8 +1955,32 @@ mod tests {
         let (base, head) = charters(per_node(2), per_node(1), &record);
         assert_eq!(
             broken_by_charter(&base, &head, &lab()).unwrap(),
-            "the change would break what runs, and no file asks for it: model growth/answers: gpus.nvidia-h100-80gb.perNode is less than the 2 that one copy of its version 5e4673b0 has. Tenir has to move it to another version first: make this change again after that"
+            "the change would break what runs, and no file asks for it: model growth/answers: gpus.nvidia-h100-80gb.perNode is less than the 2 that one copy of its version 5e4673b0 has. Tenir has to move it to another version first: make this change again after that. Both versions run while the callers move, so its file has to allow the GPUs of both until then, or its team retires it"
         );
+    }
+
+    /// One on trial answers nobody, so another version just takes its place.
+    /// And one whose file asks for what it runs on is its team's to change:
+    /// the type that goes is said once.
+    #[test]
+    fn a_charter_says_who_acts_first() {
+        let no_h100 = |charter: &mut Charter| {
+            charter.gpus.remove(&gpu(H100));
+        };
+        let mut record = tree("models-proving");
+        accepted(&mut record).gpus = BTreeMap::from([(gpu(L4), 2)]);
+        let (base, head) = charters(|_| {}, no_h100, &record);
+        let said = broken_by_charter(&base, &head, &lab()).unwrap();
+        assert!(
+            said.ends_with(
+                "Tenir has to move it to another version first: make this change again after that"
+            ),
+            "{said}"
+        );
+        let (base, head) = charters(|_| {}, no_h100, &tree("models-serving"));
+        let said = broken_by_charter(&base, &head, &lab()).unwrap();
+        assert!(!said.contains("runs on"), "{said}");
+        assert!(said.contains("which its file asks for"), "{said}");
     }
 
     /// What the base's charter lacks already is not told of a change that
@@ -2102,6 +2216,12 @@ mod tests {
         let failed = PROOF
             .replace("result: passed", "result: failed")
             .replace("outcome: done", "outcome: failed");
+        // A step that failed is not mended by an outcome that says done.
+        let bad = PROOF.replace("result: passed", "result: failed");
+        let (base, head, _) = opened_with(&id(1), &bad);
+        let said = faults(&base, &head);
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(said[0].contains("-1 did not pass"), "{said:#?}");
         let open = PROOF.replace("outcome: done\n", "");
         // (the number and text of one, the ones of another, what is said)
         for (one, two, why) in [
@@ -2147,7 +2267,7 @@ mod tests {
             assert_eq!(
                 said[0],
                 if gpus.contains_key(&gpu(H100)) {
-                    "places growth/answers on 4 nvidia-h100-80gb, all its versions and copies together, and its accepted file allows 1: one copy of its version 5e4673b0 takes 2, so it needs a version with fewer in each copy, or have its team accept more under allocation.gpus"
+                    "places growth/answers on 4 nvidia-h100-80gb, all its versions and copies together, and its accepted file allows 1: what it had there takes 2 with one copy of each version, so leave its versions and copies as they are, or have its team accept more under allocation.gpus"
                 } else {
                     "places growth/answers on 4 nvidia-h100-80gb, a type that its accepted file does not name: as long as a version runs on nvidia-h100-80gb, the file names it under allocation.gpus"
                 }
@@ -2180,8 +2300,45 @@ mod tests {
         let said = faults(&base, &head);
         assert_eq!(said.len(), 1, "{said:#?}");
         assert!(
-            said[0].contains("allows 1: one copy of each of its versions takes 2, so it needs one version less, or have its team accept more"),
+            said[0].contains("allows 1: one copy of each of its 2 versions there takes 2, so it needs one version less there, or have its team accept more"),
             "{said:#?}"
+        );
+    }
+
+    /// What a refusal for the GPUs says to do is something the gate then lets
+    /// through.
+    #[test]
+    fn a_refusal_for_the_gpus_names_a_way_out() {
+        // One that serves on more than its lowered file allows, and another
+        // type beside it: less of the other one is no help.
+        let two = BTreeMap::from([(gpu(H100), 1), (gpu(L4), 2)]);
+        let mut base = tree("models-serving");
+        entry(&mut base).versions[0].gpu.count = 2;
+        accepted(&mut base).gpus = two;
+        let mut head = base.clone();
+        let mut beside = tree("models-beside").platforms[&lab()].models[0].versions[1].clone();
+        beside.gpu.kind = gpu(L4);
+        beside.id = beside.computed_id();
+        entry(&mut head).versions.push(beside);
+        let said = faults(&base, &head).join("\n");
+        assert!(
+            said.contains("on 2 nvidia-h100-80gb, all its versions and copies together, and its accepted file allows 1: what it had there takes 2 with one copy of each version, so leave its versions"),
+            "{said}"
+        );
+        assert_eq!(faults(&base, &base), Vec::<String>::new());
+
+        // A first version with more in a copy than the file allows.
+        let mut head = tree("models-proving");
+        entry(&mut head).versions[0].gpu.count = 3;
+        let id = entry(&mut head).versions[0].computed_id();
+        entry(&mut head).versions[0].id = id.clone();
+        accepted(&mut head).gpus = BTreeMap::from([(gpu(H100), 2)]);
+        let mut base = head.clone();
+        base.platforms.get_mut(&lab()).unwrap().models.clear();
+        let said = faults(&base, &head).join("\n");
+        assert!(
+            said.contains(&format!("allows 2: one copy of its version {id} takes 3, so it needs a version with fewer in each copy, or have")),
+            "{said}"
         );
     }
 
