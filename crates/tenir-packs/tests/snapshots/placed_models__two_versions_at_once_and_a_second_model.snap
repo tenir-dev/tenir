@@ -458,6 +458,7 @@ spec:
       startupProbe:
         failureThreshold: 360
         periodSeconds: 10
+        terminationGracePeriodSeconds: 30
     initContainers:
     - command:
       - /bin/sh
@@ -1004,6 +1005,13 @@ spec:
         value: "1"
       - name: USER
         value: llm-d
+      lifecycle:
+        postStart:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - rm -f /dev/shm/vllm_offload_*
       livenessProbe:
         terminationGracePeriodSeconds: 30
       name: main
@@ -1018,6 +1026,7 @@ spec:
       startupProbe:
         failureThreshold: 360
         periodSeconds: 10
+        terminationGracePeriodSeconds: 30
     initContainers:
     - command:
       - /bin/sh
@@ -1506,6 +1515,7 @@ spec:
       startupProbe:
         failureThreshold: 360
         periodSeconds: 10
+        terminationGracePeriodSeconds: 30
     initContainers:
     - command:
       - /bin/sh

@@ -448,6 +448,7 @@ spec:
       startupProbe:
         failureThreshold: 360
         periodSeconds: 10
+        terminationGracePeriodSeconds: 30
     initContainers:
     - env:
       - name: STORAGE_ALLOW_PATTERNS

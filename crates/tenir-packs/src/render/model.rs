@@ -101,14 +101,21 @@ const SHARED_MI: u64 = 1_024;
 /// What a copy keeps of its memory for the engine itself when it has a CPU
 /// tier: 8Gi for the images and sounds it prepared, since vLLM keeps up to
 /// 4Gi in its API server and 4Gi in its engine unless told otherwise
-/// (`mm_processor_cache_gb`), and 4Gi for each of these two processes and the
-/// workers beside them, one for each GPU. The second half is an estimate, and
-/// no run has measured it.
+/// (`mm_processor_cache_gb`), and 4Gi for each process: these two, and with
+/// several GPUs a worker for each. With one, its engine does the work itself.
+/// What a process takes is an estimate, and no run has measured it.
+///
+/// Each process also maps the whole tier, which takes 8 bytes for each 4 KiB
+/// of it.
 ///
 /// What the server reads of the model's files is no part of it: the kernel
 /// takes that memory back when the tier fills it.
-const ENGINE_MI: u64 = 12 * 1_024;
+const ENGINE_MI: u64 = 16 * 1_024;
 const WORKER_MI: u64 = 4 * 1_024;
+const MAPPED: u64 = 512;
+/// The files of `/dev/shm` that hold a CPU tier. The server names a new one at
+/// each start and removes it only when it stops in order.
+const TIER_FILES: &str = "/dev/shm/vllm_offload_*";
 /// The name that KServe gives the volume of a `pvc://` source, which it then
 /// does not add again: one pod mounts one claim once.
 const SOURCE_VOLUME: &str = "kserve-pvc-source";
@@ -436,15 +443,22 @@ fn cpu_tier(version: &ModelVersion, memory_mi: u64) -> Result<Option<u64>, Strin
         return Ok(None);
     };
     let size = whole(tier.millis().div_ceil(1000 << 20));
-    let kept = SHARED_MI + ENGINE_MI + WORKER_MI * u64::from(version.gpu.count);
-    let most = memory_mi.saturating_sub(kept);
+    let workers = match u64::from(version.gpu.count) {
+        1 => 0,
+        gpus => gpus,
+    };
+    let kept = SHARED_MI + ENGINE_MI + WORKER_MI * workers;
+    // The engine and each worker map it. The API server does not.
+    let most = memory_mi.saturating_sub(kept) * MAPPED / (MAPPED + 1 + workers);
+    // In whole Gi, as people write it.
+    let most = most / 1_024 * 1_024;
     if size <= most {
         return Ok(Some(size));
     }
     let why = format!(
         "one copy has {} of memory in all, by the charter's memoryPerGpu, and the engine needs {} of it",
         memory(memory_mi),
-        memory(kept)
+        memory(if most == 0 { kept } else { memory_mi - most })
     );
     Err(if most == 0 {
         format!("cpuTier is {tier}, and there is no room for one: {why}")
@@ -497,7 +511,11 @@ fn server(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
                 "requests": { "cpu": cpu, "memory": memory_all, GPU: gpus },
                 "limits": { "memory": memory_all, GPU: gpus },
             },
-            "startupProbe": { "periodSeconds": 10, "failureThreshold": STARTUP_TRIES },
+            "startupProbe": {
+                "periodSeconds": 10,
+                "failureThreshold": STARTUP_TRIES,
+                "terminationGracePeriodSeconds": FROZEN_GRACE_SECONDS,
+            },
             "livenessProbe": { "terminationGracePeriodSeconds": FROZEN_GRACE_SECONDS },
         }],
     });
@@ -509,6 +527,12 @@ fn server(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
             "name": SHARED_VOLUME,
             "emptyDir": { "medium": "Memory", "sizeLimit": memory(tier + SHARED_MI) },
         }));
+        // The volume outlives a container that was killed, and the file it
+        // left would leave no room for the next one's. The server makes its
+        // own long after this ran: the preset asks for its version first.
+        pod["containers"][0]["lifecycle"] = json!({
+            "postStart": { "exec": { "command": ["/bin/sh", "-c", format!("rm -f {TIER_FILES}")] } },
+        });
     }
     // What the server's pod does before it starts, by where the files are:
     // it waits for the volume to hold them, fetches them itself, or neither.

@@ -765,7 +765,7 @@ fn a_cpu_tier_has_its_room() {
         })
     };
     // The most that fits, and amounts that Kubernetes writes another way.
-    assert_eq!(tier("183Gi", "200Gi"), Ok((json!("183Gi"), json!("184Gi"))));
+    assert_eq!(tier("182Gi", "200Gi"), Ok((json!("182Gi"), json!("183Gi"))));
     assert_eq!(tier("61440Mi", "200Gi"), Ok((json!("60Gi"), json!("61Gi"))));
     assert_eq!(
         tier("60G", "200Gi"),
@@ -773,9 +773,9 @@ fn a_cpu_tier_has_its_room() {
     );
     let at = "platform/lab/platform.yaml: models[0].versions[1]";
     assert_eq!(
-        tier("184Gi", "200Gi"),
+        tier("183Gi", "200Gi"),
         Err(format!(
-            "{at}: cpuTier is 184Gi, and may be 183Gi at most: one copy has 200Gi of memory in all, by the charter's memoryPerGpu, and the engine needs 17Gi of it"
+            "{at}: cpuTier is 183Gi, and may be 182Gi at most: one copy has 200Gi of memory in all, by the charter's memoryPerGpu, and the engine needs 18Gi of it"
         ))
     );
     assert_eq!(
@@ -784,6 +784,24 @@ fn a_cpu_tier_has_its_room() {
             "{at}: cpuTier is 1Gi, and there is no room for one: one copy has 16Gi of memory in all, by the charter's memoryPerGpu, and the engine needs 17Gi of it"
         ))
     );
+}
+
+/// A server that was killed leaves its tier's file behind, and the next one in
+/// the same pod has no room beside it.
+#[test]
+fn a_cpu_tier_is_removed_before_the_next_start() {
+    let tree = rendered(|_, _| {});
+    let hooks = |name: &str| merged(&tree, name)["containers"][0]["lifecycle"].clone();
+    let with = hooks("support-assistant-fa78ff25");
+    assert_eq!(
+        with["postStart"]["exec"]["command"],
+        json!(["/bin/sh", "-c", "rm -f /dev/shm/vllm_offload_*"])
+    );
+    let own = json!(["/bin/sleep", "15"]);
+    assert_eq!(with["preStop"]["exec"]["command"], own, "the preset's own");
+    let without = hooks("support-assistant-5e4673b0");
+    assert_eq!(without["postStart"], json!(null));
+    assert_eq!(without["preStop"]["exec"]["command"], own);
 }
 
 /// What is frozen is not kept for the ten minutes that a stopping pod has.
@@ -796,6 +814,9 @@ fn a_frozen_server_or_router_goes_at_once() {
     assert_eq!(probe["terminationGracePeriodSeconds"], 30);
     assert_eq!(probe["httpGet"]["path"], "/health", "the preset's own");
     assert_eq!(probe["failureThreshold"], 10);
+    let probe = &pod["containers"][0]["startupProbe"];
+    assert_eq!(probe["terminationGracePeriodSeconds"], 30);
+    assert_eq!(probe["httpGet"]["path"], "/health", "the preset's own");
     let deployment = object(&tree, "Deployment", "triage-9667cf89-router");
     let probe = &deployment["spec"]["template"]["spec"]["containers"][0]["livenessProbe"];
     assert_eq!(probe["terminationGracePeriodSeconds"], 30);
