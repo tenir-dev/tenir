@@ -762,6 +762,11 @@ const _: () = assert!(
 /// it. CI's job `door` runs this command in the real Envoy's container, and
 /// against a stop listener that refuses, answers 404, and never answers.
 pub fn stop_command() -> Vec<String> {
+    stop_command_within(STOP_MOST_SECONDS)
+}
+
+/// The same, for a door that waits up to `most` seconds.
+pub(super) fn stop_command_within(most: u64) -> Vec<String> {
     let script = format!(
         r#"# The door's stop: Envoy drains, and the pod waits for the requests in flight.
 # ask METHOD PATH: the stop listener's status and, when it gave one, Envoy's count;
@@ -803,7 +808,6 @@ done
         drain = STOP_DRAIN_PATH,
         active = STOP_ACTIVE_PATH,
         least = STOP_LEAST_SECONDS,
-        most = STOP_MOST_SECONDS,
         ask = STOP_ASK_SECONDS,
     );
     vec!["/bin/bash".to_owned(), "-c".to_owned(), script]

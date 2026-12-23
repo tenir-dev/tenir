@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -62,6 +63,8 @@ type call struct {
 	client      *http.Client
 	method      string
 	within      time.Duration
+	// How many bytes the prompt has besides its own words.
+	long int
 }
 
 type answer struct {
@@ -71,6 +74,7 @@ type answer struct {
 	err     error
 	reached reached
 	took    time.Duration
+	serial  string // of the certificate the door showed
 }
 
 // refusal is what an OpenAI client reads.
@@ -101,11 +105,14 @@ func (w *world) send(c call) answer {
 	defer cancel()
 	var body io.Reader
 	if c.method == http.MethodPost {
-		body = strings.NewReader(`{"messages":[{"role":"user","content":"` + promptCanary + `"}]}`)
+		body = strings.NewReader(`{"messages":[{"role":"user","content":"` + promptCanary + strings.Repeat("a", c.long) + `"}]}`)
 	}
 	req, err := http.NewRequestWithContext(ctx, c.method, "https://"+doorHost+c.path, body)
 	if err != nil {
 		return answer{err: err}
+	}
+	if body != nil {
+		req.Header.Set("content-type", "application/json")
 	}
 	if c.token != "" {
 		req.Header.Set("authorization", "Bearer "+c.token)
@@ -121,6 +128,9 @@ func (w *world) send(c call) answer {
 	defer res.Body.Close()
 	text, err := io.ReadAll(res.Body)
 	a := answer{code: res.StatusCode, header: res.Header, body: string(text), err: err, took: time.Since(began)}
+	if res.TLS != nil && len(res.TLS.PeerCertificates) > 0 {
+		a.serial = res.TLS.PeerCertificates[0].SerialNumber.String()
+	}
 	_ = json.Unmarshal(text, &a.reached)
 	return a
 }
@@ -135,6 +145,9 @@ func refused(what string, a answer, code int, kind string, words ...string) {
 	}
 	check(ok, "%s: %d %s (%v)", what, a.code, strings.TrimSpace(a.body), a.err)
 }
+
+// longPrompt is how many bytes about 100,000 tokens are.
+const longPrompt = 500_000
 
 // atOnce is how many requests are on their way at a time.
 const atOnce = 8
@@ -301,6 +314,7 @@ func (w *world) asRendered(e *envoy, f *files) {
 			"x-llm-d-inference-objective": "forged", "x-gateway-inference-objective": "forged",
 			"x-gateway-destination-endpoint": "127.0.0.1:1", "x-prefiller-host-port": "127.0.0.1:1",
 			"x-slo-ttft-ms": "1", "x-session-token": "forged", "x-data-parallel-host-port": "127.0.0.1:1",
+			"prefer": "if-available", "epp-profile": "decode", "x-session-id": "forged", "x-of-a-later-router": "forged",
 		}})
 		h := a.reached.Headers
 		v := w.versionOf(a)
@@ -322,6 +336,13 @@ func (w *world) asRendered(e *envoy, f *files) {
 			}
 		}
 		check(dropped && h["x-request-id"] != "mine" && !strings.Contains(h["x-forwarded-for"], "10.0.0.1"), "no steering header, credential or address of the caller's own passes: x-request-id %s, x-forwarded-for %s", h["x-request-id"], h["x-forwarded-for"])
+		var shown []string
+		for name := range v.router.last().headers {
+			shown = append(shown, name)
+		}
+		slices.Sort(shown)
+		check(slices.Equal(shown, []string{":method", ":path", "content-length", "content-type", "x-llm-d-inference-objective", "x-request-id"}),
+			"the router is shown what it needs and nothing else a caller sent: %v", shown)
 		check(strings.Contains(a.reached.Body, promptCanary) && strings.Contains(v.router.last().body, promptCanary), "the prompt reaches both whole")
 		leaked := ""
 		for name := range a.header {
@@ -378,8 +399,9 @@ func (w *world) asRendered(e *envoy, f *files) {
 	for _, path := range []string{"/v1/embeddings", "/metrics", "/tokenize", "/v1/chat/completions/x", "/v1/load_lora_adapter", "", "/v1/../metrics"} {
 		refused("another path of the server, "+path, w.send(call{path: assistant + path, token: caller}), 404, "unknown_path", "/v1/chat/completions")
 	}
-	a = w.send(call{path: assistant + "/v1%2Fchat/completions", token: caller})
-	check(a.code == 400, "an escaped slash is refused: %d", a.code)
+	refused("an escaped slash", w.send(call{path: assistant + "/v1%2Fchat/completions", token: caller}), 400, "request_refused", "no escaped slash")
+	refused("an upgrade to another protocol", w.send(call{path: chatPath, token: caller, headers: map[string]string{"connection": "upgrade", "upgrade": "websocket"}}),
+		403, "request_refused", "no Upgrade header")
 
 	// The proof's path.
 	proof := w.pod("tenir-models-support", "tenir-proof")
@@ -411,6 +433,19 @@ func (w *world) asRendered(e *envoy, f *files) {
 	// does not pass.
 	pods = tally(w.many(400, chat), byPod)
 	check(pods[older.id+"/pod-1"]+pods[newer.id+"/pod-1"] == 400, "a chosen pod that takes no connection: another one answers: %v", pods)
+	// A prompt of about 100,000 tokens, longer than a stream's window.
+	for _, client := range []*http.Client{w.client, w.client2} {
+		long := chat
+		long.client, long.long = client, longPrompt
+		answers := w.many(20, long)
+		whole := 0
+		for _, a := range answers {
+			if a.code == 200 && len(a.reached.Body) > longPrompt {
+				whole++
+			}
+		}
+		check(whole == 20, "a long prompt goes to another pod too, and arrives whole: %d of 20, %v", whole, tally(answers, byPod))
+	}
 	older.pods[1].stop()
 	newer.pods[1].stop()
 	a = w.send(chat)
@@ -439,7 +474,7 @@ func (w *world) asRendered(e *envoy, f *files) {
 		r.refusal = refuse(typev3.StatusCode_TooManyRequests, "inference error: ResourceExhausted")
 	})
 	a = w.send(call{path: chatPath, token: caller, headers: map[string]string{"tenir-class": "batch"}})
-	refused("batch work is refused", a, 429, "batch_refused", "no room for batch work")
+	refused("batch work is refused", a, 429, "model_full", "no room for this request")
 	check(a.header.Get("retry-after") == "30", "and it says when to come back: %q", a.header.Get("retry-after"))
 	w.routers(func(r *router) {
 		r.refusal = refuse(typev3.StatusCode_InternalServerError, "no pods available in datastore")
@@ -454,6 +489,7 @@ func (w *world) asRendered(e *envoy, f *files) {
 	w.routerDies(chat)
 	w.routerFreezes(chat)
 	w.routerStops(chat)
+	w.renewed(e, chat)
 	w.reload(e, f, caller)
 }
 
@@ -635,6 +671,23 @@ func (w *world) stopRouters(on bool) {
 	})
 }
 
+// renewed puts another certificate in the place of the door's, as the kubelet
+// does once cert-manager renewed it.
+func (w *world) renewed(e *envoy, chat call) {
+	first := w.send(chat).serial
+	if err := place(filepath.Join(e.dir, "run/door/serving"), 2, map[string][]byte{"tls.crt": w.pki.renewedCert, "tls.key": w.pki.renewedKey}); err != nil {
+		check(false, "the renewed certificate: %v", err)
+		return
+	}
+	var a answer
+	took, shown := eventually(10*time.Second, func() bool {
+		w.client.CloseIdleConnections()
+		a = w.send(chat)
+		return a.code == 200 && a.serial != first
+	})
+	check(shown, "a renewed certificate is shown to new connections, with no restart, after %s: %d", took.Round(100*time.Millisecond), a.code)
+}
+
 // reload moves every request to the newer version while requests are sent.
 func (w *world) reload(e *envoy, f *files, caller string) {
 	next, err := w.files()
@@ -808,6 +861,31 @@ func (w *world) variants() []variant {
 			},
 		},
 		{
+			name:   "without the list of what the router is shown",
+			change: func(f *files) { remove(f.filter("ask_router"), "forward_rules") },
+			holds: func(name string) {
+				settle()
+				c := chat
+				c.headers = map[string]string{"tenir-class": "chat", "prefer": "if-available"}
+				v := w.versionOf(w.send(c))
+				check(v != nil && v.router.last().headers["prefer"] == "if-available", "%s, a caller's own header reaches it", name)
+			},
+		},
+		{
+			name:   "without keeping a long prompt",
+			change: func(f *files) { remove(f.routes, "resources", 0, "virtual_hosts", 0, "request_body_buffer_limit") },
+			holds: func(name string) {
+				settle()
+				older.pods[0].stop()
+				newer.pods[0].stop()
+				time.Sleep(500 * time.Millisecond)
+				c := chat
+				c.client, c.long = w.client2, longPrompt
+				refused(name+", one has no second try", w.send(c), 503, "no_pod_ready")
+				_ = errors.Join(older.pods[0].start(), newer.pods[0].start())
+			},
+		},
+		{
 			name:   "without keeping the route",
 			change: func(f *files) { remove(f.filter("ask_router"), "route_cache_action") },
 			holds: func(name string) {
@@ -914,7 +992,7 @@ func (w *world) variants() []variant {
 			holds: func(name string) {
 				settle()
 				a := w.send(call{path: chatPath, token: caller, headers: map[string]string{"x-test-pod": "silent"}})
-				refused(name, a, 504, "no_answer_in_time", "sent nothing")
+				refused(name, a, 504, "no_answer_in_time", "Nothing came")
 			},
 		},
 		{

@@ -1048,6 +1048,8 @@ fn context(
             "relay": charted.model_door.relay,
             "relayImage": charted.model_door.relay_image,
             "keeper": charted.model_door.keeper,
+            "stop": super::door::stop_command_within(super::model_door::STOP_MOST_SECONDS),
+            "stopGrace": super::model_door::STOP_GRACE_SECONDS,
         },
         "registry": charted.registry(),
     }))

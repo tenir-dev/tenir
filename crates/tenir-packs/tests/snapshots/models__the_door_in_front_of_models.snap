@@ -458,10 +458,19 @@ data:
                 typed_config:
                   "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
                   failure_mode_allow: true
+                  forward_rules:
+                    allowed_headers:
+                      patterns:
+                      - exact: ":method"
+                      - exact: ":path"
+                      - exact: ":status"
+                      - exact: content-length
+                      - exact: content-type
+                      - exact: x-request-id
+                      - exact: x-llm-d-inference-objective
                   grpc_service:
                     envoy_grpc:
                       cluster_name: key_relay
-                  message_timeout: 10s
                   metadata_options:
                     receiving_namespaces:
                       untyped:
@@ -541,8 +550,8 @@ data:
                 - body_format_override:
                     json_format:
                       error:
-                        code: batch_refused
-                        message: The model has no room for batch work right now, and serves the other classes first. Send the request again later.
+                        code: model_full
+                        message: The model has no room for this request right now. It refuses batch work first, so that its other classes are served. Send the request again later.
                         param: null
                         type: rate_limit_error
                   filter:
@@ -577,7 +586,7 @@ data:
                     json_format:
                       error:
                         code: no_answer_in_time
-                        message: The model sent nothing for 10 minutes, so the door gave up. Send the request again, or ask for a shorter answer.
+                        message: Nothing came for 10 minutes, from you or from the model, so the door gave up. Send the request again, or ask for a shorter answer.
                         param: null
                         type: server_error
                   filter:
@@ -604,6 +613,19 @@ data:
                       key: retry-after
                       value: "5"
                   status_code: 503
+                - body_format_override:
+                    json_format:
+                      error:
+                        code: request_refused
+                        message: The door does not take a request of this form. Send it with no escaped slash in the path and no Upgrade header.
+                        param: null
+                        type: invalid_request_error
+                  filter:
+                    extension_filter:
+                      name: envoy.access_loggers.extension_filters.cel
+                      typed_config:
+                        "@type": type.googleapis.com/envoy.extensions.access_loggers.filters.cel.v3.ExpressionFilter
+                        expression: response.code_details in ['path_normalization_failed', 'upgrade_failed']
                 - body_format_override:
                     json_format:
                       error:
@@ -832,7 +854,7 @@ spec:
   template:
     metadata:
       annotations:
-        tenir.dev/config: 6f02a3b6887c996591ae6a8c59d1a58d72b25b067436e96a080ae78ca778c7eb
+        tenir.dev/config: 0f560a6cd405c60e685973280206964c0a641eaa110094c56ef4b1d524477a80
       labels:
         app.kubernetes.io/name: door
     spec:
@@ -858,10 +880,10 @@ spec:
               - |
                 # The door's stop: Envoy drains, and the pod waits for the requests in flight.
                 # ask METHOD PATH: the stop listener's status and, when it gave one, Envoy's count;
-                # each read waits 5 s at most, and none goes past 315 s.
+                # each read waits 5 s at most, and none goes past 600 s.
                 ask() {
                   local line code="" value="" rc left until=$((SECONDS + 5))
-                  [ "$until" -le 315 ] || until=315
+                  [ "$until" -le 600 ] || until=600
                   exec 3<>/dev/tcp/127.0.0.1/8082 || return 1
                   printf '%s %s HTTP/1.1\r\nhost: stop\r\nconnection: close\r\ncontent-length: 0\r\n\r\n' "$1" "$2" >&3
                   while left=$((until - SECONDS)); [ "$left" -gt 0 ]; do
@@ -886,7 +908,7 @@ spec:
                   *) sleep 10; exit 0 ;;
                 esac
                 sleep 10
-                while [ "$SECONDS" -lt 315 ]; do
+                while [ "$SECONDS" -lt 600 ]; do
                   [ "$(ask GET /active)" = "200 0" ] && exit 0
                   sleep 1
                 done
@@ -975,7 +997,7 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       serviceAccountName: door
-      terminationGracePeriodSeconds: 330
+      terminationGracePeriodSeconds: 615
       topologySpreadConstraints:
       - labelSelector:
           matchLabels:
@@ -1116,7 +1138,7 @@ data:
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       connect_timeout: 2s
       load_assignment:
-        cluster_name: routes-4f9ec3d524526630dfc8398d55c906e83b162de1db6aea97e5c6b793173c534f
+        cluster_name: routes-e7469b8b082bed07a1f6f5fad27dc69267ef887cca2d82e2b7edd165809bf520
         endpoints:
         - lb_endpoints:
           - endpoint:
@@ -1124,7 +1146,7 @@ data:
                 socket_address:
                   address: "127.0.0.1"
                   port_value: 8081
-      name: routes-4f9ec3d524526630dfc8398d55c906e83b162de1db6aea97e5c6b793173c534f
+      name: routes-e7469b8b082bed07a1f6f5fad27dc69267ef887cca2d82e2b7edd165809bf520
       type: STATIC
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       circuit_breakers:
@@ -1164,6 +1186,13 @@ data:
                   - key: x-gateway-destination-endpoint
       name: support/support-assistant-5e4673b0/pods
       type: STRICT_DNS
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          common_http_protocol_options:
+            idle_timeout: 4s
+          explicit_http_config:
+            http_protocol_options: {}
       upstream_connection_options:
         tcp_keepalive:
           keepalive_interval: 10
@@ -1285,6 +1314,13 @@ data:
                   - key: x-gateway-destination-endpoint
       name: support/support-assistant-fa78ff25/pods
       type: STRICT_DNS
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          common_http_protocol_options:
+            idle_timeout: 4s
+          explicit_http_config:
+            http_protocol_options: {}
       upstream_connection_options:
         tcp_keepalive:
           keepalive_interval: 10
@@ -1406,6 +1442,13 @@ data:
                   - key: x-gateway-destination-endpoint
       name: support/triage-9667cf89/pods
       type: STRICT_DNS
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          common_http_protocol_options:
+            idle_timeout: 4s
+          explicit_http_config:
+            http_protocol_options: {}
       upstream_connection_options:
         tcp_keepalive:
           keepalive_interval: 10
@@ -1489,9 +1532,9 @@ data:
           keepalive_interval: 2
           keepalive_probes: 3
           keepalive_time: 5
-    version_info: 4f9ec3d524526630dfc8398d55c906e83b162de1db6aea97e5c6b793173c534f
+    version_info: e7469b8b082bed07a1f6f5fad27dc69267ef887cca2d82e2b7edd165809bf520
   routes-version: |
-    4f9ec3d524526630dfc8398d55c906e83b162de1db6aea97e5c6b793173c534f
+    e7469b8b082bed07a1f6f5fad27dc69267ef887cca2d82e2b7edd165809bf520
   routes.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
@@ -1504,6 +1547,7 @@ data:
       - domains:
         - "*"
         name: models
+        request_body_buffer_limit: 4194304
         routes:
         - match:
             headers:
@@ -1511,13 +1555,13 @@ data:
               present_match: true
             - name: ":path"
               string_match:
-                exact: /routes/4f9ec3d524526630dfc8398d55c906e83b162de1db6aea97e5c6b793173c534f
+                exact: /routes/e7469b8b082bed07a1f6f5fad27dc69267ef887cca2d82e2b7edd165809bf520
             - name: ":method"
               string_match:
                 exact: GET
-            path: /routes/4f9ec3d524526630dfc8398d55c906e83b162de1db6aea97e5c6b793173c534f
+            path: /routes/e7469b8b082bed07a1f6f5fad27dc69267ef887cca2d82e2b7edd165809bf520
           route:
-            cluster: routes-4f9ec3d524526630dfc8398d55c906e83b162de1db6aea97e5c6b793173c534f
+            cluster: routes-e7469b8b082bed07a1f6f5fad27dc69267ef887cca2d82e2b7edd165809bf520
             prefix_rewrite: /ready
             timeout: 5s
         - match:
@@ -1603,7 +1647,7 @@ data:
               - name: envoy.retry_host_predicates.previous_hosts
                 typed_config:
                   "@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate
-              retry_on: connect-failure,refused-stream
+              retry_on: connect-failure,refused-stream,reset-before-request
             timeout: 0s
             weighted_clusters:
               clusters:
@@ -1699,7 +1743,7 @@ data:
               - name: envoy.retry_host_predicates.previous_hosts
                 typed_config:
                   "@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate
-              retry_on: connect-failure,refused-stream
+              retry_on: connect-failure,refused-stream,reset-before-request
             timeout: 0s
             weighted_clusters:
               clusters:
@@ -1775,7 +1819,7 @@ data:
               - name: envoy.retry_host_predicates.previous_hosts
                 typed_config:
                   "@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate
-              retry_on: connect-failure,refused-stream
+              retry_on: connect-failure,refused-stream,reset-before-request
             timeout: 0s
             weighted_clusters:
               clusters:
@@ -1849,7 +1893,7 @@ data:
               - name: envoy.retry_host_predicates.previous_hosts
                 typed_config:
                   "@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate
-              retry_on: connect-failure,refused-stream
+              retry_on: connect-failure,refused-stream,reset-before-request
             timeout: 0s
             weighted_clusters:
               clusters:
@@ -1921,7 +1965,7 @@ data:
               tenir.door:
                 class: named
                 model: support/triage@9667cf89
-                refused: Only the proof of version 9667cf89 may, until the version serves. Call /support/triage/v1 instead.
+                refused: Only the proof of version 9667cf89 may. The model's callers use /support/triage/v1, once a version of it serves.
           name: support/triage@9667cf89 named
           route:
             idle_timeout: 600s
@@ -1936,7 +1980,7 @@ data:
               - name: envoy.retry_host_predicates.previous_hosts
                 typed_config:
                   "@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate
-              retry_on: connect-failure,refused-stream
+              retry_on: connect-failure,refused-stream,reset-before-request
             timeout: 0s
             weighted_clusters:
               clusters:
@@ -1990,7 +2034,7 @@ data:
               tenir.door:
                 class: none
                 model: support/triage@9667cf89
-                refused: Only the proof of version 9667cf89 may, until the version serves. Call /support/triage/v1 instead.
+                refused: Only the proof of version 9667cf89 may. The model's callers use /support/triage/v1, once a version of it serves.
           name: support/triage@9667cf89 none
           route:
             idle_timeout: 600s
@@ -2005,7 +2049,7 @@ data:
               - name: envoy.retry_host_predicates.previous_hosts
                 typed_config:
                   "@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate
-              retry_on: connect-failure,refused-stream
+              retry_on: connect-failure,refused-stream,reset-before-request
             timeout: 0s
             weighted_clusters:
               clusters:
@@ -2048,7 +2092,7 @@ data:
               tenir.door:
                 class: unknown
                 model: support/triage@9667cf89
-                refused: Only the proof of version 9667cf89 may, until the version serves. Call /support/triage/v1 instead.
+                refused: Only the proof of version 9667cf89 may. The model's callers use /support/triage/v1, once a version of it serves.
           name: support/triage@9667cf89 unknown
           route:
             idle_timeout: 600s
@@ -2063,7 +2107,7 @@ data:
               - name: envoy.retry_host_predicates.previous_hosts
                 typed_config:
                   "@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate
-              retry_on: connect-failure,refused-stream
+              retry_on: connect-failure,refused-stream,reset-before-request
             timeout: 0s
             weighted_clusters:
               clusters:
@@ -2104,7 +2148,7 @@ data:
               tenir.door:
                 class: none
                 model: support/triage@9667cf89
-                refused: Only the proof of version 9667cf89 may, until the version serves. Call /support/triage/v1 instead.
+                refused: Only the proof of version 9667cf89 may. The model's callers use /support/triage/v1, once a version of it serves.
           name: support/triage@9667cf89 models
           route:
             idle_timeout: 600s
@@ -2119,7 +2163,7 @@ data:
               - name: envoy.retry_host_predicates.previous_hosts
                 typed_config:
                   "@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate
-              retry_on: connect-failure,refused-stream
+              retry_on: connect-failure,refused-stream,reset-before-request
             timeout: 0s
             weighted_clusters:
               clusters:
@@ -2216,7 +2260,7 @@ data:
                       - any: true
                       principals:
                       - any: true
-    version_info: 4f9ec3d524526630dfc8398d55c906e83b162de1db6aea97e5c6b793173c534f
+    version_info: e7469b8b082bed07a1f6f5fad27dc69267ef887cca2d82e2b7edd165809bf520
 kind: ConfigMap
 metadata:
   annotations:

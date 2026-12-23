@@ -49,12 +49,12 @@ A caller sends an OpenAI client to `https://door.tenir-models.svc/<team>/<model>
 
 For each request the door:
 
-1. drops the headers by which a caller could steer the model's router;
+1. drops the headers by which a caller could steer the model's pods or the door;
 2. verifies the token against the API server's keys, and looks the caller up in the model's `callers`;
 3. picks a version by the weights in the record;
 4. sets the objective of the class that the request names in `Tenir-Class`. A class the model does not have passes without one, and is counted apart;
-5. asks that version's router which pod should answer. While the router is down, frozen or stopping, any ready pod of the version answers;
-6. calls the pod. When the connection fails, it tries another one.
+5. asks that version's router which pod should answer. The router sees the prompt, the class's objective and the headers that describe the request, and no other header a caller sent. While the router is down, frozen or stopping, any ready pod of the version answers;
+6. calls the pod. When the connection fails, it tries another one, for a request of up to 4 MiB.
 
 A version that is being proven has only the path `/<team>/<model>@<id>/v1`, which admits the service account `tenir-proof` of `tenir-models-<team>`. Callers that are Tenir's own tasks and agents are not admitted yet: their tokens have another issuer.
 
@@ -68,14 +68,14 @@ Without an answer of the model, a caller reads one sentence with the next step, 
 | 404 | `model_being_proven` | the model's first version is still being proven |
 | 404 | `model_retired` | the model's last version is ending its answers |
 | 404 | `unknown_path` | the model is there, and does not answer on that path |
-| 429 | `batch_refused` | the router has no room for work that may be refused |
+| 429 | `model_full` | the model has no room for the request. It refuses batch work first |
 | 503 | `no_pod_ready` | no pod of the model can take the request |
 | 503 | `door_overloaded`, `tokens_not_checked` | the door is short of memory, or cannot read the cluster's signing keys |
 | 504 | `no_answer_in_time` | nothing came for ten minutes |
 
 An error of the model's own server passes as it is, and a streamed answer that breaks is cut, not rewritten. The door logs one line for each request, with the model, the class, the caller, the status, the pod and the times, and never a prompt, an answer or a path.
 
-The routes and clusters are the ConfigMap `door-routes`, which the record holds under `models/door/` and Tenir renders from `models` in `platform.yaml`. Every pod takes a new version of it without a restart. The rest is the pack's own, and a change of it rolls the pods. A pod that stops finishes the answers in flight for at most 315 seconds.
+The routes and clusters are the ConfigMap `door-routes`, which the record holds under `models/door/` and Tenir renders from `models` in `platform.yaml`. Every pod takes a new version of it without a restart. The rest is the pack's own, and a change of it rolls the pods. A pod that stops finishes the answers in flight for at most ten minutes.
 
 The end-to-end suite keeps two packs of its own under `suite/packs/`: `suite-fault`, whose check never passes, and `previous/ax`, the AX pack of the previous Tenir release, for the upgrade scenario. Neither is part of a release.
 
